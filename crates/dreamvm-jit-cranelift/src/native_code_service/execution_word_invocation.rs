@@ -1922,6 +1922,13 @@ fn execute(
                                 .map_err(|_| ())?;
                             projection.and_then(|projection| {
                                 let body_debit = i32::try_from(projection.body_debit()).ok()?;
+                                #[cfg(test)]
+                                observation::record_forward_budget(
+                                    module.metadata.source_identity,
+                                    call.source.offset.index(),
+                                    body_budget,
+                                    body_debit,
+                                );
                                 if body_budget <= body_debit
                                     || !reader.argument_forwarding_observers_current()
                                 {
@@ -1970,6 +1977,8 @@ fn execute(
                         #[cfg(test)]
                         let projected_forward =
                             matches!(&call.operation, ProjectedCallOperation::Forward { .. });
+                        #[cfg(all(test, feature = "repeated-pure-forwarding-jit"))]
+                        let forwarding_bound = forwarding_binding.is_some();
                         x.fill(encode(NativeIntegerSlot::Nil)?);
                         x[0] = value;
                         metadata[0] = i64::from(reductions.saturating_sub(cost)) as u64;
@@ -2012,6 +2021,10 @@ fn execute(
                                 entry_cost,
                                 cost,
                             );
+                        }
+                        #[cfg(all(test, feature = "repeated-pure-forwarding-jit"))]
+                        if forwarding_bound {
+                            observation::pause_after_forward_binding();
                         }
                         continue;
                     }
@@ -2421,6 +2434,7 @@ pub(super) mod observation {
         pub forward_projections: u64,
         pub forward_source_debits: i64,
         pub forward_bif_debits: i64,
+        pub forward_equal_budget_refusals: u64,
         pub forward_misses: u64,
         pub forward_fallbacks: u64,
         pub exits: [u64; 5],
@@ -2436,8 +2450,17 @@ pub(super) mod observation {
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,term_head:None,forward_source_offset:None,opaque_identity:None,counts:Counts{entered_child_stop:None,calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,opaque_alias_observations:0,opaque_aliases_valid:true,opaque_root_relocated:false,opaque_return_alias:None,forward_projections:0,forward_source_debits:0,forward_bif_debits:0,forward_misses:0,forward_fallbacks:0,exits:[0;5],}
+            source:None,capacity:256,term_head:None,forward_source_offset:None,opaque_identity:None,counts:Counts{entered_child_stop:None,calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,opaque_alias_observations:0,opaque_aliases_valid:true,opaque_root_relocated:false,opaque_return_alias:None,forward_projections:0,forward_source_debits:0,forward_bif_debits:0,forward_equal_budget_refusals:0,forward_misses:0,forward_fallbacks:0,exits:[0;5],}
         }) };
+    }
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    std::thread_local! {
+        static AFTER_FORWARD_BINDING: std::cell::RefCell<Option<ForwardBindingPause>> = const { std::cell::RefCell::new(None) };
+    }
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    struct ForwardBindingPause {
+        qualified: std::sync::mpsc::SyncSender<()>,
+        observer_updated: std::sync::mpsc::Receiver<Result<(), String>>,
     }
     pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
         WATCH.set(Watch {
@@ -2463,6 +2486,7 @@ pub(super) mod observation {
                 forward_projections: 0,
                 forward_source_debits: 0,
                 forward_bif_debits: 0,
+                forward_equal_budget_refusals: 0,
                 forward_misses: 0,
                 forward_fallbacks: 0,
                 exits: [0; 5],
@@ -2474,6 +2498,36 @@ pub(super) mod observation {
         let mut watch = WATCH.get();
         watch.forward_source_offset = Some(call_offset);
         WATCH.set(watch);
+    }
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    pub(in crate::native_code_service) fn pause_on_next_forward_binding(
+        qualified: std::sync::mpsc::SyncSender<()>,
+        observer_updated: std::sync::mpsc::Receiver<Result<(), String>>,
+    ) {
+        AFTER_FORWARD_BINDING.with(|slot| {
+            *slot.borrow_mut() = Some(ForwardBindingPause {
+                qualified,
+                observer_updated,
+            });
+        });
+    }
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    pub(super) fn pause_after_forward_binding() {
+        let pause = AFTER_FORWARD_BINDING.with(|slot| slot.borrow_mut().take());
+        if let Some(pause) = pause {
+            pause
+                .qualified
+                .send(())
+                .expect("observer updater remains at the forwarding frontier");
+            match pause
+                .observer_updated
+                .recv_timeout(std::time::Duration::from_secs(5))
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => panic!("observer update failed at forwarding frontier: {error}"),
+                Err(error) => panic!("observer update missed forwarding frontier: {error}"),
+            }
+        }
     }
     pub(super) fn record_opaque_alias(source: BeamSourceIdentity, evidence: Option<(bool, u64)>) {
         let mut watch = WATCH.get();
@@ -2556,6 +2610,21 @@ pub(super) mod observation {
             watch.counts.forward_projections += 1;
             watch.counts.forward_source_debits += i64::from(source_debit);
             watch.counts.forward_bif_debits += i64::from(total_debit) - i64::from(source_debit);
+            WATCH.set(watch);
+        }
+    }
+    pub(super) fn record_forward_budget(
+        source: BeamSourceIdentity,
+        call_offset: usize,
+        remaining_body_budget: i32,
+        body_debit: i32,
+    ) {
+        let mut watch = WATCH.get();
+        if matches!(source, BeamSourceIdentity::RawBeam(source) if Some(source) == watch.source)
+            && watch.forward_source_offset == Some(call_offset)
+            && remaining_body_budget == body_debit
+        {
+            watch.counts.forward_equal_budget_refusals += 1;
             WATCH.set(watch);
         }
     }

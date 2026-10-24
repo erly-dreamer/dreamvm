@@ -3653,6 +3653,415 @@ mod tests {
         Arc::new(lower(&repr, bif_table).expect("committed fixture must lower"))
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "repeated-pure-forwarding-jit"
+    ))]
+    #[derive(Clone, Copy)]
+    enum ForwardingObserverChange {
+        SelectedCallCount,
+        DebuggerRegistration,
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "repeated-pure-forwarding-jit"
+    ))]
+    enum ForwardingObserverUpdate {
+        TraceGeneration(u64),
+        DebuggerSession(u32),
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "repeated-pure-forwarding-jit"
+    ))]
+    fn change_forwarding_observer(
+        vm: &dreamvm_bif_erlang::vm_registries::VmRegistries,
+        pid: &dreamvm_term::Pid,
+        change: ForwardingObserverChange,
+    ) -> Result<ForwardingObserverUpdate, String> {
+        match change {
+            ForwardingObserverChange::DebuggerRegistration => {
+                let session = vm
+                    .selected_debugger_register(
+                        pid.clone(),
+                        |candidate| candidate == pid,
+                        |row| Ok::<_, ()>(row),
+                    )
+                    .map_err(|()| "selected debugger registration commit failed".to_owned())?
+                    .ok_or_else(|| "selected debugger was already registered".to_owned())?;
+                if !vm.debugger_attachment_active() {
+                    return Err("selected debugger registration did not attach".to_owned());
+                }
+                Ok(ForwardingObserverUpdate::DebuggerSession(session))
+            }
+            ForwardingObserverChange::SelectedCallCount => {
+                use dreamvm_bif_erlang::trace::{
+                    SelectedCallCountOperation, SelectedTraceCallPatternOptions,
+                    SelectedTraceCallPatternPreparation, SelectedTracePatternPublication,
+                    publish_selected_call_pattern_options_if_generation,
+                    selected_trace_pattern_generation,
+                };
+                use dreamvm_trace::registry::{MetaTracer, MfaKey, SESSION_DEFAULT};
+
+                let generation = selected_trace_pattern_generation(vm);
+                let module = Atom::known("erlang");
+                let function = Atom::known("++");
+                let mut preparation = SelectedTraceCallPatternPreparation::default();
+                if !preparation
+                    .resume(&[(module, function, 2)], usize::MAX, |_| {})
+                    .map_err(|_| "selected call-count rows could not be prepared".to_owned())?
+                {
+                    return Err("selected call-count preparation was incomplete".to_owned());
+                }
+                let key = MfaKey {
+                    module: "erlang".to_owned(),
+                    function: "++".to_owned(),
+                    arity: 2,
+                };
+                let (next_generation, retired) =
+                    publish_selected_call_pattern_options_if_generation(
+                        vm,
+                        generation,
+                        SESSION_DEFAULT,
+                        (
+                            key,
+                            SelectedTraceCallPatternOptions {
+                                call_count: Some(SelectedCallCountOperation::Enable),
+                                ..Default::default()
+                            },
+                            None::<&MetaTracer>,
+                        ),
+                        &mut preparation,
+                        SelectedTracePatternPublication::Enable,
+                        |_| {},
+                    )
+                    .map_err(|_| {
+                        "selected call-count pattern publication was refused".to_owned()
+                    })?;
+                retired.retire().map_err(|_| {
+                    "displaced selected call-count state panicked on retirement".to_owned()
+                })?;
+                if next_generation <= generation {
+                    return Err(
+                        "selected call-count publication did not advance generation".to_owned()
+                    );
+                }
+                Ok(ForwardingObserverUpdate::TraceGeneration(next_generation))
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "repeated-pure-forwarding-jit"
+    ))]
+    fn real_scheduler_forwarding_observer_change(change: ForwardingObserverChange) {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        use erly_etf::Term;
+
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("callext_bif_loop", &bifs);
+        let readback_module = lowered_fixture_module("apply_intercept_dispatch_test", &bifs);
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("the append observer fixture has a raw BEAM source"),
+        };
+        let head = module
+            .functions
+            .iter()
+            .find(|head| {
+                head.arity == 2
+                    && module
+                        .atom_image
+                        .get(head.name)
+                        .is_some_and(|name| name.as_str() == "run")
+            })
+            .expect("real append loop head");
+        let entry_ip = *module
+            .label_offsets
+            .get(&head.entry)
+            .expect("append loop entry offset");
+        let arity = head.arity;
+        let (start, end) = crate::compiler::function_instruction_range(&module, head);
+        let append_offset = (start..end)
+            .find(|offset| {
+                matches!(&module.instructions[*offset], dreamvm_ir::Instruction::CallExt { dest, .. }
+                    if module.atom_image.get(dest.module).unwrap().as_str() == "erlang"
+                        && module.atom_image.get(dest.function).unwrap().as_str() == "++"
+                        && dest.arity == 2)
+            })
+            .expect("the exact append CallExt source");
+        let (construction, provider) =
+            execution_word_invocation::build_selected_integer((*plan).clone());
+        let service = provider.upgrade().expect("integer service owner");
+        let waiter = pending(service.request_integer_head(
+            &module,
+            entry_ip,
+            arity,
+            &bifs,
+            declaration(plan.limits()),
+        ));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        drop(service);
+
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("real append scheduler");
+        let interpreter_module = Arc::clone(&module);
+        let activated = scheduler
+            .activate_portable_module(module)
+            .expect("real append module publication");
+        let callable = scheduler
+            .code_server()
+            .admit_current_module(&Atom::known("callext_bif_loop"))
+            .expect("actual current append generation");
+        assert!(
+            provider
+                .upgrade()
+                .expect("service remains retained")
+                .integer_entry_ready(&callable, entry_ip, arity),
+            "the original entry is ready before observation changes"
+        );
+        let function = scheduler
+            .atom_table()
+            .intern("call_run")
+            .expect("append wrapper atom");
+        let singleton = Term::List {
+            elements: vec![Term::SmallInteger(0)],
+            tail: Box::new(Term::Nil),
+        };
+        let entry = scheduler
+            .prepare_selected_direct_entry(function, &[Term::Integer(4), singleton.clone()])
+            .expect("ordinary wrapper entry");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("actual resident caller");
+        let vm = Arc::clone(&scheduler.arc_environment().vm_registries);
+        let generation_before = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&vm);
+        let (qualified_tx, qualified_rx) = std::sync::mpsc::sync_channel(1);
+        let (updated_tx, updated_rx) = std::sync::mpsc::sync_channel(1);
+        execution_word_invocation::observation::begin_forward(source, append_offset);
+        execution_word_invocation::observation::pause_on_next_forward_binding(
+            qualified_tx,
+            updated_rx,
+        );
+        let observer_pid = pid.clone();
+        let updater_vm = Arc::clone(&vm);
+        let updater = std::thread::spawn(move || {
+            let update = qualified_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|error| format!("forwarding binding was not reached: {error}"))
+                .and_then(|()| change_forwarding_observer(&updater_vm, &observer_pid, change));
+            let release = update
+                .as_ref()
+                .map(|_| ())
+                .map_err(std::string::ToString::to_string);
+            let _ = updated_tx.send(release);
+            update
+        });
+
+        let reductions_before = vm.runtime_metrics.reductions_total();
+        let mut actual = None;
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                    actual = Some(dreamvm_etf::owned_to_etf(value).expect("append result"));
+                    break;
+                }
+                RunResult::Exited(owner, reason, _) if owner == pid => {
+                    panic!("append exited abnormally after observer change: {reason:?}")
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("append raised after observer change: {error:?}")
+                }
+                _ => {}
+            }
+        }
+        let native_reductions = vm.runtime_metrics.reductions_total() - reductions_before;
+        assert_eq!(
+            actual.expect("bounded append completion after observer change"),
+            singleton,
+            "the original selected BIF preserves its value"
+        );
+        let update = updater
+            .join()
+            .expect("observer updater completes without panic")
+            .expect("actual observer publication succeeds");
+        if let ForwardingObserverUpdate::TraceGeneration(generation) = &update {
+            assert!(*generation > generation_before);
+            assert_eq!(
+                dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&vm),
+                *generation,
+                "the selected trace publication remains current"
+            );
+        }
+        if matches!(&update, ForwardingObserverUpdate::TraceGeneration(_)) {
+            let readback_owner = scheduler
+                .activate_portable_module(readback_module)
+                .expect("real trace readback apply module publication");
+            let dynamic_apply = scheduler
+                .atom_table()
+                .intern("dynamic_apply")
+                .expect("generic apply atom");
+            let entry = scheduler
+                .prepare_selected_direct_entry(
+                    dynamic_apply,
+                    &[
+                        Term::Atom(Atom::known("erlang")),
+                        Term::Atom(Atom::known("trace_info")),
+                        Term::List {
+                            elements: vec![
+                                Term::Tuple(vec![
+                                    Term::Atom(Atom::known("erlang")),
+                                    Term::Atom(Atom::known("++")),
+                                    Term::SmallInteger(2),
+                                ]),
+                                Term::Atom(Atom::known("call_count")),
+                            ],
+                            tail: Box::new(Term::Nil),
+                        },
+                    ],
+                )
+                .expect("trace_info readback through the real apply path");
+            let driver =
+                scheduler.spawn_activated_module(readback_owner, entry, Default::default());
+            let mut call_count = None;
+            for _ in 0..5000 {
+                match scheduler.run_one() {
+                    RunResult::Exited(owner, SchedulerExitReason::Normal, value)
+                        if owner == driver =>
+                    {
+                        let erly_etf::Term::Tuple(ref values) =
+                            dreamvm_etf::owned_to_etf(value).expect("trace_info result")
+                        else {
+                            panic!("call_count readback must return a tuple");
+                        };
+                        assert_eq!(
+                            values.first(),
+                            Some(&erly_etf::Term::Atom(Atom::known("call_count")))
+                        );
+                        call_count = match values.get(1) {
+                            Some(erly_etf::Term::SmallInteger(count)) => Some(i32::from(*count)),
+                            Some(erly_etf::Term::Integer(count)) => i32::try_from(*count).ok(),
+                            _ => None,
+                        };
+                        break;
+                    }
+                    RunResult::Exception(owner, error) if owner == driver => {
+                        panic!("trace_info readback raised {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                call_count,
+                Some(3),
+                "the three append calls after the initial host projection are observed"
+            );
+        }
+        match update {
+            ForwardingObserverUpdate::TraceGeneration(_) => {}
+            ForwardingObserverUpdate::DebuggerSession(session) => {
+                assert!(vm.debugger_attachment_active());
+                assert!(
+                    vm.selected_debugger_unregister(&pid, i64::from(session), |valid| {
+                        Ok::<_, ()>(valid)
+                    })
+                    .expect("debugger unregister commit")
+                );
+                assert!(!vm.debugger_attachment_active());
+            }
+        }
+        let counts = execution_word_invocation::observation::snapshot();
+        assert_eq!(counts.forward_projections, 1, "{counts:?}");
+        assert_eq!(counts.forward_source_debits, 1, "{counts:?}");
+        assert_eq!(counts.forward_bif_debits, 0, "{counts:?}");
+        assert!(
+            counts.forward_misses > 0,
+            "changed observer refuses reuse: {counts:?}"
+        );
+        assert!(
+            counts.forward_fallbacks > 0,
+            "the original source falls back: {counts:?}"
+        );
+
+        let mut interpreter_bifs = BifTable::new();
+        interpreter_bifs.extend_process_bif_resolver();
+        let interpreter_environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut interpreter = Scheduler::with_environment(
+            dreamvm_atom_table::AtomTable::default(),
+            interpreter_bifs,
+            interpreter_environment,
+        )
+        .expect("interpreter comparison scheduler");
+        let interpreter_activated = interpreter
+            .activate_portable_module(interpreter_module)
+            .expect("interpreter append module publication");
+        let function = interpreter
+            .atom_table()
+            .intern("call_run")
+            .expect("interpreter wrapper atom");
+        let entry = interpreter
+            .prepare_selected_direct_entry(function, &[Term::Integer(4), singleton.clone()])
+            .expect("interpreter wrapper entry");
+        let pid = interpreter
+            .try_spawn_activated_boot_driver(interpreter_activated, entry)
+            .expect("interpreter append process");
+        let reductions_before = interpreter
+            .vm_registries()
+            .runtime_metrics
+            .reductions_total();
+        let mut interpreter_actual = None;
+        for _ in 0..10000 {
+            match interpreter.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                    interpreter_actual =
+                        Some(dreamvm_etf::owned_to_etf(value).expect("interpreter result"));
+                    break;
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("interpreter append raised: {error:?}")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            interpreter_actual.expect("bounded interpreter append completion"),
+            singleton
+        );
+        assert_eq!(
+            native_reductions,
+            interpreter
+                .vm_registries()
+                .runtime_metrics
+                .reductions_total()
+                - reductions_before,
+            "live observer refusal preserves the ordinary whole-call debit"
+        );
+    }
+
     fn limits(max_entries: usize, max_inflight: usize) -> VmNativeTextLimits {
         let nz_usize = |value| NonZeroUsize::new(value).expect("test limit is nonzero");
         let nz_u64 = |value| NonZeroU64::new(value).expect("test limit is nonzero");
@@ -9798,6 +10207,8 @@ mod tests {
         #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
         let change_iteration_count =
             u64::try_from(change_iterations).expect("positive operand-changing loop count");
+        #[cfg(feature = "repeated-pure-forwarding-jit")]
+        let exact_budget;
         let (native_reductions, fallback_native_reductions, change_native_reductions) = {
             let mut run_case = |function: &dreamvm_term::AtomIndex,
                                 forward_offset: usize,
@@ -9939,6 +10350,10 @@ mod tests {
             assert_eq!(fallback.forward_projections, 0, "{fallback:?}");
             assert_eq!(fallback.forward_misses, 1, "{fallback:?}");
             assert_eq!(fallback.forward_fallbacks, 1, "{fallback:?}");
+            #[cfg(feature = "repeated-pure-forwarding-jit")]
+            {
+                exact_budget = run_case(&call_run, append_offset, 3000, &singleton);
+            }
             (
                 native_reductions,
                 fallback_native_reductions,
@@ -10032,6 +10447,258 @@ mod tests {
             fallback_native_reductions, interpreter_fallback_reductions,
             "a declined projection preserves the ordinary fallback reduction total"
         );
+        #[cfg(feature = "repeated-pure-forwarding-jit")]
+        {
+            let (actual, boundary, native_reductions) = exact_budget;
+            assert_eq!(actual, singleton, "exact-budget refusal preserves output");
+            assert!(
+                boundary.forward_equal_budget_refusals > 0,
+                "the original CallExt reaches exact entry-plus-body debit: {boundary:?}"
+            );
+            assert!(
+                boundary.forward_projections > 0,
+                "the equality refusal follows an admitted generated forwarding binding: {boundary:?}"
+            );
+            assert_eq!(boundary.forward_bif_debits, 0, "{boundary:?}");
+            assert_eq!(
+                boundary.forward_source_debits,
+                i64::try_from(boundary.forward_projections)
+                    .expect("bounded exact-budget projection count")
+            );
+            assert!(
+                boundary.forward_fallbacks >= boundary.forward_equal_budget_refusals,
+                "each strict equality refusal returns to its original source: {boundary:?}"
+            );
+            let (interpreter_actual, interpreter_reductions) =
+                run_interpreter_case(&interpreter_call_run, 3000, &singleton);
+            assert_eq!(interpreter_actual, singleton);
+            assert_eq!(
+                native_reductions, interpreter_reductions,
+                "strict equality refusal preserves whole-call reductions"
+            );
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    #[test]
+    fn real_scheduler_forwarding_rechecks_published_trace_generation() {
+        real_scheduler_forwarding_observer_change(ForwardingObserverChange::SelectedCallCount);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    #[test]
+    fn real_scheduler_forwarding_rechecks_actual_debugger_attachment() {
+        real_scheduler_forwarding_observer_change(ForwardingObserverChange::DebuggerRegistration);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    #[test]
+    fn real_scheduler_forwarding_binding_ends_before_major_gc_and_resume() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        use erly_etf::Term;
+
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("callext_bif_loop", &bifs);
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("the append lifecycle fixture has a raw BEAM source"),
+        };
+        let head = module
+            .functions
+            .iter()
+            .find(|head| {
+                head.arity == 2
+                    && module
+                        .atom_image
+                        .get(head.name)
+                        .is_some_and(|name| name.as_str() == "run")
+            })
+            .expect("real append loop head");
+        let entry_ip = *module
+            .label_offsets
+            .get(&head.entry)
+            .expect("append loop entry offset");
+        let arity = head.arity;
+        let (start, end) = crate::compiler::function_instruction_range(&module, head);
+        let append_offset = (start..end)
+            .find(|offset| {
+                matches!(&module.instructions[*offset], dreamvm_ir::Instruction::CallExt { dest, .. }
+                    if module.atom_image.get(dest.module).unwrap().as_str() == "erlang"
+                        && module.atom_image.get(dest.function).unwrap().as_str() == "++"
+                        && dest.arity == 2)
+            })
+            .expect("the exact append CallExt source");
+        let (construction, provider) =
+            execution_word_invocation::build_selected_integer((*plan).clone());
+        let service = provider.upgrade().expect("integer service owner");
+        let waiter = pending(service.request_integer_head(
+            &module,
+            entry_ip,
+            arity,
+            &bifs,
+            declaration(plan.limits()),
+        ));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        drop(service);
+
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("real append scheduler");
+        let activated = scheduler
+            .activate_portable_module(module)
+            .expect("real append module publication");
+        let callable = scheduler
+            .code_server()
+            .admit_current_module(&Atom::known("callext_bif_loop"))
+            .expect("actual current append generation");
+        assert!(
+            provider
+                .upgrade()
+                .expect("service remains retained")
+                .integer_entry_ready(&callable, entry_ip, arity),
+            "the original entry is ready before the lifecycle boundary"
+        );
+
+        let call_run = scheduler
+            .atom_table()
+            .intern("call_run")
+            .expect("ordinary wrapper atom");
+        let singleton = Term::List {
+            elements: vec![Term::SmallInteger(0)],
+            tail: Box::new(Term::Nil),
+        };
+        let entry = scheduler
+            .prepare_selected_direct_entry(call_run, &[Term::Integer(10_000), singleton.clone()])
+            .expect("ordinary append wrapper entry");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("actual resident append caller");
+        scheduler
+            .test_with_resident_mut_preserving_membership(&pid, |process| {
+                process.flags.trace_flags |= dreamvm_trace::flags::TRACE_SCHED;
+            })
+            .expect("the original append process remains resident");
+        let vm = Arc::clone(&scheduler.arc_environment().vm_registries);
+        execution_word_invocation::observation::begin_forward(source, append_offset);
+
+        let mut yielded = false;
+        for _ in 0..100 {
+            match scheduler.run_one() {
+                RunResult::Yielded(owner) if owner == pid => {
+                    let counts = execution_word_invocation::observation::snapshot();
+                    if counts.forward_projections > 0 {
+                        yielded = true;
+                        break;
+                    }
+                }
+                RunResult::Exited(owner, _, _) if owner == pid => {
+                    panic!("long append completed before a real native budget yield")
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("long append raised before its first native budget yield: {error:?}")
+                }
+                _ => {}
+            }
+        }
+        let before_gc = execution_word_invocation::observation::snapshot();
+        assert!(
+            yielded,
+            "the actual append caller reaches a public scheduler yield after forwarding: {before_gc:?}"
+        );
+        assert!(
+            before_gc.forward_projections > 0,
+            "the public yield follows an admitted forwarding reader: {before_gc:?}"
+        );
+        assert_eq!(
+            before_gc.forward_source_debits,
+            i64::try_from(before_gc.forward_projections).expect("bounded forwarding count"),
+            "each forwarding reader retains its original source debit"
+        );
+        assert_eq!(before_gc.forward_bif_debits, 0, "{before_gc:?}");
+        let resumes_at_yield = before_gc.resumes;
+        let collections_before = vm.gc_accounting.totals().0;
+        dreamvm_gc::reset_gc_observation();
+        assert!(scheduler.test_request_major_gc(&pid, &pid, 97641));
+
+        let mut collected = false;
+        for _ in 0..1000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, _, _) if owner == pid => {
+                    panic!("long append completed before its requested collection")
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("long append raised while its collection was pending: {error:?}")
+                }
+                _ => {}
+            }
+            let collections = vm.gc_accounting.totals().0;
+            if collections > collections_before {
+                collected = true;
+                break;
+            }
+            assert_eq!(
+                execution_word_invocation::observation::snapshot().resumes,
+                resumes_at_yield,
+                "the native continuation does not resume before the requested collection commits"
+            );
+        }
+        assert!(collected, "the original caller's major collection commits");
+        let gc_observation = dreamvm_gc::take_gc_observation();
+        assert!(
+            gc_observation.major_full_sweep_passes > 0,
+            "the real major collection completes: {gc_observation:?}"
+        );
+        let at_collection = execution_word_invocation::observation::snapshot();
+
+        let mut actual = None;
+        for _ in 0..10_000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                    actual = Some(dreamvm_etf::owned_to_etf(value).expect("append result"));
+                    break;
+                }
+                RunResult::Exited(owner, reason, _) if owner == pid => {
+                    panic!("append exited abnormally after collection: {reason:?}")
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("append raised after collection: {error:?}")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            actual.expect("bounded append completion after collection"),
+            singleton,
+            "the original selected BIF preserves its value"
+        );
+        let after_gc = execution_word_invocation::observation::snapshot();
+        assert!(
+            after_gc.forward_projections > at_collection.forward_projections,
+            "a new reader requalifies forwarding after collection: before={at_collection:?}, after={after_gc:?}"
+        );
+        assert!(
+            after_gc.resumes > 0,
+            "the suspended native caller resumes: {after_gc:?}"
+        );
+        assert_eq!(
+            after_gc.forward_source_debits,
+            i64::try_from(after_gc.forward_projections).expect("bounded forwarding count"),
+            "each post-GC host projection carries its original source debit"
+        );
+        assert_eq!(after_gc.forward_bif_debits, 0, "{after_gc:?}");
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]

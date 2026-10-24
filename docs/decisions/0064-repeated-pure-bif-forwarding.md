@@ -49,6 +49,16 @@ source control also changes the two current words at one `CallExt` site from
 ordinal zero to ordinal one, with a distinct right operand, then repeats the
 same pair. Keep the existing arithmetic and link controls. Run the targeted
 source, budget, observer, reload and ownership tests on the same candidate.
+The runtime observer control must change the selected `erlang:++/2` call-count
+pattern after a successful binding, verify fallback at the original BIF source,
+and read the remaining append count through the real `trace_info` path. The
+existing native trace interrupt control covers the full `run/2` trace barrier.
+A separate control must attach the actual debugger between binding and
+generated reentry. Exercise a real scheduler-visible budget yield followed by
+committed major collection and resume, requiring a fresh forwarding binding
+after collection. The exact-budget refusal must reach equality between the
+remaining body budget and the original BIF debit and retain its source and
+reduction result.
 Do not use a win against an intermediate regression as evidence of recovery
 against the pre-C1/C3 reference.
 
