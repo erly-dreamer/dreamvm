@@ -8006,7 +8006,7 @@ mod tests {
                                     .expect(
                                         "the retained caller root belongs to the selected heap",
                                     );
-                                Some(fixture_root_generation(heap.young_len, heap.old_len))
+                                Some(fixture_root_generation(&heap))
                             } else {
                                 None
                             };
@@ -8912,7 +8912,14 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
-    fn fixture_root_generation(young_len: usize, old_len: usize) -> FixtureRootGeneration {
+    fn fixture_root_generation(
+        heap: &dreamvm_process::ProcessHeapObservation,
+    ) -> FixtureRootGeneration {
+        let old_len = heap.gc_info.old_heap_size;
+        let young_len = heap
+            .live_words
+            .checked_sub(old_len)
+            .expect("selected generation stocks sum to the complete occupied words");
         match (young_len, old_len) {
             (young, 0) if young > 0 => FixtureRootGeneration::Young,
             (0, old) if old > 0 => FixtureRootGeneration::Old,
@@ -9082,8 +9089,7 @@ mod tests {
             let heap_before = scheduler
                 .test_selected_process_heap_observation(&pid)
                 .expect("the frozen parent belongs to the selected process heap");
-            let parent_generation =
-                fixture_root_generation(heap_before.young_len, heap_before.old_len);
+            let parent_generation = fixture_root_generation(&heap_before);
             let collections = scheduler.vm_registries().gc_accounting.totals().0;
             match mode {
                 dreamvm_process::GcRequest::Major => {
