@@ -4,7 +4,9 @@
 //! not select a persistent product, grant a binding, or permit invocation.
 
 use core::mem::{offset_of, size_of};
+use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicU64;
+use dreamvm_interp::NativeArgumentForwardingBinding;
 #[cfg(feature = "execution-word-jit")]
 use dreamvm_native_statepoint::NativeIntegerParentWord;
 use dreamvm_native_statepoint::{INTEGER_CURRENT_Y_WORDS, INTEGER_RUNNING_X_WORDS};
@@ -34,6 +36,86 @@ pub(crate) struct RuntimePrefix {
 pub(crate) struct CodePrefix {
     pub(crate) header: AbiHeader,
     pub(crate) target: *const MachineChildTarget<'static>,
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    pub(crate) forwarding_target: *const ArgumentForwardingTarget<'static>,
+}
+
+/// Private source-bound data read by one qualified generated body.
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "repeated-pure-forwarding-jit"), allow(dead_code))]
+pub(crate) struct ArgumentForwardingTarget<'reader> {
+    pub(crate) valid: u64,
+    pub(crate) source: u64,
+    pub(crate) successor: u64,
+    pub(crate) arguments: [u64; 2],
+    pub(crate) ordinal: u64,
+    pub(crate) debit: u64,
+    pub(crate) callable_epoch: u64,
+    pub(crate) trace_generation: *const AtomicU64,
+    pub(crate) expected_trace_generation: u64,
+    pub(crate) debugger_attached: *const AtomicBool,
+    _reader: core::marker::PhantomData<&'reader NativeArgumentForwardingBinding<'reader>>,
+}
+
+#[cfg_attr(not(feature = "repeated-pure-forwarding-jit"), allow(dead_code))]
+pub(crate) struct ArgumentForwardingTargetCell<'reader> {
+    target: std::cell::Cell<ArgumentForwardingTarget<'reader>>,
+    _reader: core::marker::PhantomData<&'reader NativeArgumentForwardingBinding<'reader>>,
+}
+
+#[cfg_attr(not(feature = "repeated-pure-forwarding-jit"), allow(dead_code))]
+impl<'reader> ArgumentForwardingTargetCell<'reader> {
+    pub(crate) fn new() -> Self {
+        Self {
+            target: std::cell::Cell::new(ArgumentForwardingTarget::inactive()),
+            _reader: core::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn set(&self, binding: NativeArgumentForwardingBinding<'reader>) {
+        self.target
+            .set(ArgumentForwardingTarget::from_binding(binding));
+    }
+
+    fn as_ptr(&self) -> *const ArgumentForwardingTarget<'reader> {
+        self.target.as_ptr().cast_const()
+    }
+}
+
+#[cfg_attr(not(feature = "repeated-pure-forwarding-jit"), allow(dead_code))]
+impl<'reader> ArgumentForwardingTarget<'reader> {
+    pub(crate) fn inactive() -> Self {
+        Self {
+            valid: 0,
+            source: 0,
+            successor: 0,
+            arguments: [0; 2],
+            ordinal: 0,
+            debit: 0,
+            callable_epoch: 0,
+            trace_generation: core::ptr::null(),
+            expected_trace_generation: 0,
+            debugger_attached: core::ptr::null(),
+            _reader: core::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn from_binding(binding: NativeArgumentForwardingBinding<'reader>) -> Self {
+        Self {
+            valid: 1,
+            source: binding.source(),
+            successor: binding.successor(),
+            arguments: binding.arguments(),
+            ordinal: binding.ordinal(),
+            debit: binding.debit(),
+            callable_epoch: binding.callable_epoch(),
+            trace_generation: binding.trace_generation_ptr(),
+            expected_trace_generation: binding.expected_trace_generation(),
+            debugger_attached: binding.debugger_attached_ptr(),
+            _reader: core::marker::PhantomData,
+        }
+    }
 }
 
 #[repr(C)]
@@ -93,6 +175,10 @@ impl<'borrow> MachineChildTarget<'borrow> {
             || debit == 0
             || !code.target.is_null()
         {
+            return None;
+        }
+        #[cfg(feature = "repeated-pure-forwarding-jit")]
+        if !code.forwarding_target.is_null() {
             return None;
         }
         Some(Self {
@@ -330,7 +416,11 @@ pub(crate) fn integer_provider_requirements() -> dreamvm_native_code::ArtifactAb
 pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fingerprint {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
-    digest.update(b"DREAM.execution-word-integer.provider-layout.v1\0");
+    digest.update(if cfg!(feature = "repeated-pure-forwarding-jit") {
+        b"DREAM.execution-word-integer.provider-layout.forwarding-v1\0".as_slice()
+    } else {
+        b"DREAM.execution-word-integer.provider-layout.v1\0".as_slice()
+    });
     digest.update(b"canonical-arguments.scalar-bank-deopt.v1\0");
     digest.update(ABI_MAGIC);
     for requirement in [
@@ -382,6 +472,8 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
     }
     for value in [
         offset_of!(CodePrefix, target),
+        #[cfg(feature = "repeated-pure-forwarding-jit")]
+        offset_of!(CodePrefix, forwarding_target),
         offset_of!(FramePrefix, child),
         offset_of!(FramePrefix, receipt),
         offset_of!(MachineChildTarget<'static>, entry),
@@ -415,6 +507,7 @@ pub(crate) struct IntegerEntryInputs<'borrow> {
     parents: &'borrow mut [NativeIntegerParentWord],
     metadata: &'borrow mut [u64; 4],
     machine_child: Option<MachineChildInputs<'borrow>>,
+    _forwarding_target: Option<&'borrow ArgumentForwardingTargetCell<'borrow>>,
 }
 #[cfg(feature = "execution-word-jit")]
 impl<'borrow> IntegerEntryInputs<'borrow> {
@@ -432,10 +525,13 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
         observed: u64,
         resume: u64,
         parent_count: usize,
+        forwarding_target: Option<&'borrow ArgumentForwardingTargetCell<'borrow>>,
     ) -> Option<Self> {
         if parents.len() > (1 << 20) || parent_count > parents.len() {
             return None;
         }
+        #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
+        let _ = forwarding_target;
         fn header<T>(kind: AbiKind) -> AbiHeader {
             AbiHeader::new(
                 kind,
@@ -445,6 +541,7 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
         }
         Some(Self {
             machine_child: None,
+            _forwarding_target: forwarding_target,
             runtime: RuntimePrefix {
                 header: header::<RuntimePrefix>(AbiKind::RUNTIME_CTX),
                 interrupt: epoch,
@@ -452,6 +549,10 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
             code: CodePrefix {
                 header: header::<CodePrefix>(AbiKind::CODE_CTX),
                 target: core::ptr::null(),
+                #[cfg(feature = "repeated-pure-forwarding-jit")]
+                forwarding_target: forwarding_target.map_or(core::ptr::null(), |target| {
+                    target.as_ptr().cast::<ArgumentForwardingTarget<'static>>()
+                }),
             },
             frame: FramePrefix {
                 header: header::<FramePrefix>(AbiKind::NATIVE_FRAME),
@@ -568,6 +669,7 @@ mod tests {
             0,
             0,
             0,
+            None,
         )
         .expect("a well-formed parent bank");
 

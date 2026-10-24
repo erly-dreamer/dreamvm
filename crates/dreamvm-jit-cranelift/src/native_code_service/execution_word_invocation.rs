@@ -1718,6 +1718,7 @@ fn execute(
                         observed_epoch,
                         0,
                         0,
+                        None,
                     )
                     .ok_or(())?;
                     Some((
@@ -1762,6 +1763,14 @@ fn execute(
                 (None, None, None) => None,
                 _ => return Err(()),
             };
+            let mut child_receipt = child_receipt;
+            #[cfg(feature = "repeated-pure-forwarding-jit")]
+            let forwarding_target =
+                crate::execution_word_lowering::entry_adapter::ArgumentForwardingTargetCell::new();
+            #[cfg(feature = "repeated-pure-forwarding-jit")]
+            let forwarding_target_ref = Some(&forwarding_target);
+            #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
+            let forwarding_target_ref = None;
             let mut inputs = IntegerEntryInputs::new(
                 reader.code_epoch(),
                 &mut bank.x,
@@ -1772,11 +1781,14 @@ fn execute(
                 observed_epoch,
                 resume,
                 parent_count,
+                forwarding_target_ref,
             )
             .ok_or(())?;
-            if let (Some(target), Some((_, frame)), Some(receipt)) =
-                (target.as_ref(), child_contexts, child_receipt)
-            {
+            if let (Some(target), Some((_, frame)), Some(receipt)) = (
+                target.as_ref(),
+                child_contexts.as_mut(),
+                child_receipt.as_deref_mut(),
+            ) {
                 inputs = inputs.with_machine_child(target, frame, receipt);
             }
             let result = loop {
@@ -1819,7 +1831,10 @@ fn execute(
                 );
                 #[cfg(test)]
                 deep_external_observation::record_parent_bank(request, capacity as usize);
-                let (x, _, parents, metadata) = inputs.banks_mut();
+                let (x, y, parents, metadata) = inputs.banks_mut();
+                let fallback_x = *x;
+                let fallback_y = *y;
+                let fallback_metadata = *metadata;
                 let reductions = i32::try_from(metadata[0] as i64).map_err(|_| ())?;
                 if reductions > entry_reductions || metadata[1] != observed_epoch {
                     return Err(());
@@ -1867,6 +1882,8 @@ fn execute(
                             .map_err(|_| ())?,
                     };
                     let body_budget = reductions.checked_sub(entry_cost).unwrap_or(i32::MIN);
+                    #[cfg(feature = "repeated-pure-forwarding-jit")]
+                    let mut forwarding_binding = None;
                     let result = match &call.operation {
                         ProjectedCallOperation::Arithmetic { op, a, b }
                             if body_budget > call.cost =>
@@ -1897,13 +1914,31 @@ fn execute(
                                 None
                             }
                         }
-                        ProjectedCallOperation::Forward { bif } => reader
-                            .probe_argument_forwarding(*bif, [decode(x[0])?, decode(x[1])?])
-                            .map_err(|_| ())?
-                            .filter(|(_, cost)| body_budget > *cost)
-                            .map(|(ordinal, cost)| {
-                                (Ok(x[ordinal]), cost.saturating_add(entry_cost))
-                            }),
+                        ProjectedCallOperation::Forward { bif }
+                            if reader.argument_forwarding_observers_current() =>
+                        {
+                            let projection = reader
+                                .probe_argument_forwarding(*bif, [decode(x[0])?, decode(x[1])?])
+                                .map_err(|_| ())?;
+                            projection.and_then(|projection| {
+                                let body_debit = i32::try_from(projection.body_debit()).ok()?;
+                                if body_budget <= body_debit
+                                    || !reader.argument_forwarding_observers_current()
+                                {
+                                    return None;
+                                }
+                                #[cfg(feature = "repeated-pure-forwarding-jit")]
+                                if projection.has_constant_cost() {
+                                    forwarding_binding =
+                                        Some((call.source, call.successor, projection, entry_cost));
+                                }
+                                Some((
+                                    Ok(x[projection.ordinal()]),
+                                    body_debit.saturating_add(entry_cost),
+                                ))
+                            })
+                        }
+                        ProjectedCallOperation::Forward { .. } => None,
                         ProjectedCallOperation::FixedCounter { bif, result } => reader
                             .try_fixed_counter_add(
                                 *bif,
@@ -1927,7 +1962,75 @@ fn execute(
                     if let Some((value, cost)) = result {
                         let value = value?;
                         #[cfg(test)]
-                        if matches!(&call.operation, ProjectedCallOperation::Forward { .. }) {
+                        let projected_forward =
+                            matches!(&call.operation, ProjectedCallOperation::Forward { .. });
+                        x.fill(encode(NativeIntegerSlot::Nil)?);
+                        x[0] = value;
+                        metadata[0] = i64::from(reductions.saturating_sub(cost)) as u64;
+                        metadata[2] = call.successor as u64 + 1;
+                        #[cfg(feature = "repeated-pure-forwarding-jit")]
+                        if let Some((source, successor, projection, entry_cost)) =
+                            forwarding_binding
+                        {
+                            drop(inputs);
+                            let Some(binding) = reader.qualify_argument_forwarding_binding(
+                                source,
+                                successor,
+                                projection,
+                                entry_cost,
+                                observed_epoch,
+                            ) else {
+                                bank.x = fallback_x;
+                                bank.y = fallback_y;
+                                scratch.metadata = fallback_metadata;
+                                let forwarding_target_ref = Some(&forwarding_target);
+                                inputs = IntegerEntryInputs::new(
+                                    reader.code_epoch(),
+                                    &mut bank.x,
+                                    &mut bank.y,
+                                    &mut bank.parents,
+                                    &mut scratch.metadata,
+                                    entry_reductions,
+                                    observed_epoch,
+                                    resume,
+                                    parent_count,
+                                    forwarding_target_ref,
+                                )
+                                .ok_or(())?;
+                                if let (Some(target), Some((_, frame)), Some(receipt)) = (
+                                    target.as_ref(),
+                                    child_contexts.as_mut(),
+                                    child_receipt.as_deref_mut(),
+                                ) {
+                                    inputs = inputs.with_machine_child(target, frame, receipt);
+                                }
+                                break Ok((status, original_x, original_y, original_metadata));
+                            };
+                            forwarding_target.set(binding);
+                            let forwarding_target_ref = Some(&forwarding_target);
+                            inputs = IntegerEntryInputs::new(
+                                reader.code_epoch(),
+                                &mut bank.x,
+                                &mut bank.y,
+                                &mut bank.parents,
+                                &mut scratch.metadata,
+                                entry_reductions,
+                                observed_epoch,
+                                resume,
+                                parent_count,
+                                forwarding_target_ref,
+                            )
+                            .ok_or(())?;
+                            if let (Some(target), Some((_, frame)), Some(receipt)) = (
+                                target.as_ref(),
+                                child_contexts.as_mut(),
+                                child_receipt.as_deref_mut(),
+                            ) {
+                                inputs = inputs.with_machine_child(target, frame, receipt);
+                            }
+                        }
+                        #[cfg(test)]
+                        if projected_forward {
                             observation::record_forward_projection(
                                 module.metadata.source_identity,
                                 call.source.offset.index(),
@@ -1935,10 +2038,6 @@ fn execute(
                                 cost,
                             );
                         }
-                        x.fill(encode(NativeIntegerSlot::Nil)?);
-                        x[0] = value;
-                        metadata[0] = i64::from(reductions.saturating_sub(cost)) as u64;
-                        metadata[2] = call.successor as u64 + 1;
                         continue;
                     }
                 }

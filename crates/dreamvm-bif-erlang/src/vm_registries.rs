@@ -1515,6 +1515,18 @@ impl VmRegistries {
         self.debugger_enabled.load(Ordering::Acquire)
     }
 
+    /// Report whether a debugger is attached to this VM.
+    #[doc(hidden)]
+    pub fn debugger_attachment_active(&self) -> bool {
+        self.debugger_attached.load(Ordering::Acquire)
+    }
+
+    /// Return the read-only address used by a synchronous generated observer.
+    #[doc(hidden)]
+    pub fn debugger_attachment_gate_ptr(&self) -> *const AtomicBool {
+        &self.debugger_attached
+    }
+
     /// Set whether debugger line breakpoints are enabled (`+Dibpl true|false`).
     pub fn set_debugger_line_breakpoints(&self, enabled: bool) {
         self.debugger_line_breakpoints

@@ -5,7 +5,7 @@ use dreamvm_native_statepoint::{
     INTEGER_CURRENT_Y_WORDS, INTEGER_RUNNING_X_WORDS, IntegerRecursionBeforeInstructionSite,
     IntegerRecursionInstructionDebit, StatepointLocation,
 };
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(feature = "test-observability")]
 std::thread_local! {
@@ -656,7 +656,110 @@ pub struct NativeLocalCallLoan<'loan, 'heap> {
     process: &'loan mut ProcessImpl,
     heap: &'loan mut dreamvm_gc::ProcessTermScope<'heap>,
     request: &'loan NativeLocalCallEntryRequest,
+    forwarding_observer: Option<NativeArgumentForwardingObserver<'loan>>,
     published: bool,
+}
+
+#[derive(Clone, Copy)]
+struct NativeArgumentForwardingObserver<'observer> {
+    vm: &'observer dreamvm_bif_erlang::VmRegistries,
+    expected_trace_generation: u64,
+}
+
+/// Exact result of the ordinary canonical forwarding probe.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct NativeArgumentForwardingProjection {
+    /// Selected argument ordinal.
+    ordinal: usize,
+    /// Current resolved body debit after the ordinary latency policy.
+    body_debit: u32,
+    /// Whether the selected row resolves to a constant cost model.
+    constant_cost: bool,
+    /// Original tagged argument words used by the canonical probe.
+    arguments: [u64; 2],
+    bif: dreamvm_bif_erlang::BifRef,
+}
+
+impl NativeArgumentForwardingProjection {
+    /// Selected argument ordinal from the canonical probe.
+    #[doc(hidden)]
+    pub fn ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    /// Current resolved body debit after the ordinary latency policy.
+    #[doc(hidden)]
+    pub fn body_debit(&self) -> u32 {
+        self.body_debit
+    }
+
+    /// Whether the selected row resolves to a constant cost model.
+    #[doc(hidden)]
+    pub fn has_constant_cost(&self) -> bool {
+        self.constant_cost
+    }
+}
+
+/// Successful canonical probe bound to one exact CallExt and reader.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct NativeArgumentForwardingBinding<'reader> {
+    source: u64,
+    successor: u64,
+    arguments: [u64; 2],
+    ordinal: u64,
+    debit: u64,
+    callable_epoch: u64,
+    expected_trace_generation: u64,
+    vm: &'reader dreamvm_bif_erlang::VmRegistries,
+}
+
+impl<'reader> NativeArgumentForwardingBinding<'reader> {
+    #[doc(hidden)]
+    pub fn source(&self) -> u64 {
+        self.source
+    }
+
+    #[doc(hidden)]
+    pub fn successor(&self) -> u64 {
+        self.successor
+    }
+
+    #[doc(hidden)]
+    pub fn arguments(&self) -> [u64; 2] {
+        self.arguments
+    }
+
+    #[doc(hidden)]
+    pub fn ordinal(&self) -> u64 {
+        self.ordinal
+    }
+
+    #[doc(hidden)]
+    pub fn debit(&self) -> u64 {
+        self.debit
+    }
+
+    #[doc(hidden)]
+    pub fn callable_epoch(&self) -> u64 {
+        self.callable_epoch
+    }
+
+    #[doc(hidden)]
+    pub fn trace_generation_ptr(&self) -> *const AtomicU64 {
+        &self.vm.selected_trace_pattern_generation
+    }
+
+    #[doc(hidden)]
+    pub fn expected_trace_generation(&self) -> u64 {
+        self.expected_trace_generation
+    }
+
+    #[doc(hidden)]
+    pub fn debugger_attached_ptr(&self) -> *const AtomicBool {
+        self.vm.debugger_attachment_gate_ptr()
+    }
 }
 
 /// Original context-backed call custody with no retained process or heap borrow.
@@ -845,6 +948,7 @@ impl ProcessImpl {
             process: self,
             heap: scope,
             request,
+            forwarding_observer: None,
             published: false,
         }))
     }
@@ -2710,6 +2814,7 @@ impl NativeLocalCallLoan<'_, '_> {
                             request: self.request,
                             binary: std::cell::RefCell::new(None),
                             forwarding_shape: std::cell::Cell::new(None),
+                            forwarding_observer: self.forwarding_observer,
                             fixed_counter_result: std::cell::Cell::new(None),
                             fixed_counter_atom: std::cell::RefCell::new(None),
                             counter: std::cell::RefCell::new((
@@ -2781,6 +2886,7 @@ impl NativeLocalCallLoan<'_, '_> {
                             request: self.request,
                             binary: std::cell::RefCell::new(None),
                             forwarding_shape: std::cell::Cell::new(None),
+                            forwarding_observer: self.forwarding_observer,
                             fixed_counter_result: std::cell::Cell::new(None),
                             fixed_counter_atom: std::cell::RefCell::new(None),
                             counter: std::cell::RefCell::new((
@@ -3751,7 +3857,9 @@ pub struct NativeLocalCallReader<'reader, 'owner, 'effect> {
     terms: &'reader dreamvm_term::RegionSetTermReadLoan<'owner>,
     request: &'reader NativeLocalCallEntryRequest,
     binary: std::cell::RefCell<Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>>,
-    forwarding_shape: std::cell::Cell<Option<([ProcessWord; 2], usize)>>,
+    forwarding_shape:
+        std::cell::Cell<Option<(dreamvm_bif_erlang::BifRef, [ProcessWord; 2], usize)>>,
+    forwarding_observer: Option<NativeArgumentForwardingObserver<'reader>>,
     fixed_counter_result: std::cell::Cell<Option<(ProcessWord, &'static erly_symbols::Atom)>>,
     fixed_counter_atom: std::cell::RefCell<Option<erly_symbols::Atom>>,
     counter: std::cell::RefCell<(
@@ -4033,7 +4141,7 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         &self,
         bif: BifRef,
         arguments: [NativeIntegerSlot; 2],
-    ) -> Result<Option<(usize, i32)>, NativeLocalCallEntryRefusal> {
+    ) -> Result<Option<NativeArgumentForwardingProjection>, NativeLocalCallEntryRefusal> {
         let mut words = [dreamvm_term::execution_word_proof().nil(); 2];
         for (word, argument) in words.iter_mut().zip(arguments) {
             *word = match argument {
@@ -4059,8 +4167,10 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
             let cached = self
                 .forwarding_shape
                 .get()
-                .filter(|(retained, _)| *retained == words);
-            let projected = if let Some((_, ordinal)) = cached
+                .filter(|(retained_bif, retained_words, _)| {
+                    *retained_bif == bif && *retained_words == words
+                });
+            let projected = if let Some((_, _, ordinal)) = cached
                 && table.is_selected_argument_forwarding(bif)
             {
                 table
@@ -4070,7 +4180,7 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
             } else {
                 let projected = table.probe_argument_forwarding(bif, args);
                 self.forwarding_shape
-                    .set(projected.map(|(ordinal, _)| (words, ordinal)));
+                    .set(projected.map(|(ordinal, _)| (bif, words, ordinal)));
                 projected
             };
             Ok(projected.map(|(ordinal, cost)| {
@@ -4079,10 +4189,122 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
                     .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
                     .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
                     .unwrap_or(0)
-                    .min(i32::MAX as u32) as i32;
-                (ordinal, cost)
+                    .min(i32::MAX as u32);
+                NativeArgumentForwardingProjection {
+                    ordinal,
+                    body_debit: cost,
+                    constant_cost: table
+                        .entry_view(bif)
+                        .is_some_and(|entry| entry.cost_model.constant().is_some()),
+                    arguments: words
+                        .map(|word| dreamvm_term::execution_word_proof().execution_bits(word)),
+                    bif,
+                }
             }))
         }
+    }
+
+    /// Whether the original dispatcher still qualifies the inactive observer
+    /// set captured when this reader began.
+    #[doc(hidden)]
+    pub fn argument_forwarding_observers_current(&self) -> bool {
+        self.forwarding_observer.is_some_and(|observer| {
+            observer
+                .vm
+                .selected_trace_pattern_generation
+                .load(Ordering::Acquire)
+                == observer.expected_trace_generation
+                && !observer.vm.debugger_attachment_active()
+        })
+    }
+
+    /// Bind one successful canonical probe to its original CallExt source.
+    ///
+    /// A dynamic cost model keeps the ordinary per-call probe and deliberately
+    /// cannot create a generated forwarding permission.
+    #[doc(hidden)]
+    pub fn qualify_argument_forwarding_binding(
+        &self,
+        source: InstructionSource,
+        successor: usize,
+        projection: NativeArgumentForwardingProjection,
+        entry_debit: i32,
+        expected_epoch: u64,
+    ) -> Option<NativeArgumentForwardingBinding<'reader>> {
+        let Some(observer) = self.forwarding_observer else {
+            return None;
+        };
+        if !self.argument_forwarding_observers_current()
+            || projection.ordinal >= 2
+            || entry_debit < 0
+            || source.offset.index().checked_add(1) != Some(successor)
+            || source.function.module != self.request.owner.module().semantic_identity()
+        {
+            return None;
+        }
+        let module = self.request.owner.module();
+        let Some(Instruction::CallExt { arity: 2, dest }) =
+            module.instructions.get(source.offset.index())
+        else {
+            return None;
+        };
+        let Some(table) = self.bif_table.as_deref() else {
+            return None;
+        };
+        let source_bif = dest.bif_ref().or_else(|| {
+            table.lookup(
+                module.atom(dest.module).atom().as_str(),
+                module.atom(dest.function).atom().as_str(),
+                dest.arity,
+            )
+        });
+        let function = self.request.owner.function_at_ip(source.offset.index())?;
+        let successor_function = self.request.owner.function_at_ip(successor)?;
+        if dest.arity != 2
+            || function.entry.0 != source.function.entry.0
+            || successor_function.entry.0 != source.function.entry.0
+            || source_bif != Some(projection.bif)
+            || !table.is_selected_argument_forwarding(projection.bif)
+        {
+            return None;
+        }
+        let Some(constant_cost) = table
+            .entry_view(projection.bif)
+            .and_then(|entry| entry.cost_model.constant())
+        else {
+            return None;
+        };
+        let constant_body_debit = table
+            .external_call_body_cost(projection.bif, constant_cost)
+            .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0)
+            .min(i32::MAX as u32);
+        if !projection.constant_cost || projection.body_debit != constant_body_debit {
+            return None;
+        }
+        let Some(debit) = u64::try_from(entry_debit)
+            .ok()
+            .and_then(|entry| entry.checked_add(u64::from(projection.body_debit)))
+        else {
+            return None;
+        };
+        if debit == 0 || self.code_epoch().load(Ordering::Acquire) != expected_epoch {
+            return None;
+        }
+        if !self.argument_forwarding_observers_current() {
+            return None;
+        }
+        Some(NativeArgumentForwardingBinding {
+            source: source.offset.index() as u64 + 1,
+            successor: successor as u64 + 1,
+            arguments: projection.arguments,
+            ordinal: projection.ordinal as u64,
+            debit,
+            callable_epoch: expected_epoch,
+            expected_trace_generation: observer.expected_trace_generation,
+            vm: observer.vm,
+        })
     }
 
     /// Invoke the canonical fixed counter body inside this original heap loan.
@@ -4229,6 +4451,19 @@ impl Drop for NativeLocalCallLoan<'_, '_> {
 }
 
 impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
+    fn forwarding_observer(&self) -> Option<NativeArgumentForwardingObserver<'_>> {
+        let vm = self.proc_ctx.as_deref()?.vm_registries?;
+        let before = vm.selected_trace_pattern_generation.load(Ordering::Acquire);
+        if !self.selected_call_trace_is_idle() || vm.debugger_attachment_active() {
+            return None;
+        }
+        let after = vm.selected_trace_pattern_generation.load(Ordering::Acquire);
+        (before == after).then_some(NativeArgumentForwardingObserver {
+            vm,
+            expected_trace_generation: after,
+        })
+    }
+
     /// Inspect the original process-owned bank after a native entry refusal.
     /// A refused loan cannot hand ordinary bytecode a frozen frame.
     #[doc(hidden)]
@@ -4974,6 +5209,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let term_context = process_bif_ctx
             .term_context
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        let forwarding_observer = self.forwarding_observer();
         self.process.gates.expire_debugger_x_context();
         let process = &mut *self.process;
         let context = self
@@ -4986,6 +5222,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     process,
                     heap,
                     request,
+                    forwarding_observer,
                     published: false,
                 },
                 context,
@@ -5370,6 +5607,7 @@ impl ProcessImpl {
                 process: self,
                 heap,
                 request,
+                forwarding_observer: None,
                 published: false,
             }
             .publish_integer_bank_before_instruction(packet, frame, site)
@@ -5456,6 +5694,7 @@ impl ProcessImpl {
             process: self,
             heap,
             request,
+            forwarding_observer: None,
             published: false,
         }
         .publish_before_instruction_impl(

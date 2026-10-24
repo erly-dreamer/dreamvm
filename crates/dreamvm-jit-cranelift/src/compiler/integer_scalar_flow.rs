@@ -195,6 +195,23 @@ fn events(draft: &IntegerBodyDraft, child: Option<&ChildMemory>) -> Option<BTree
         insert(child.debit, Event::ExternalDebit)?;
         insert(child.returned_reductions, Event::ChildReturn)?;
     }
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    for forwarding in &draft.forwardings {
+        // The completed forwarding proof qualifies the source, guarded
+        // constant debit and successor. Join its actual subtraction to the
+        // same current-budget induction used by machine-child admission.
+        let InstructionData::Binary {
+            opcode: Opcode::Isub,
+            args,
+        } = function.dfg.insts[forwarding.debit]
+        else {
+            return None;
+        };
+        if !same(function, args[1], forwarding.debit_value) {
+            return None;
+        }
+        insert(forwarding.debit, Event::ExternalDebit)?;
+    }
     Some(events)
 }
 
@@ -216,7 +233,7 @@ fn record_index(function: &Function, address: Value) -> Option<Value> {
     Some(args[0])
 }
 
-fn edge_value(
+pub(super) fn edge_value(
     function: &Function,
     value: Value,
     target: Block,

@@ -373,12 +373,13 @@ mod selected_native_entry;
 pub use dreamvm_native_statepoint::TermControlPlan;
 pub use selected_native_entry::NativeMachineChildSite;
 pub use selected_native_entry::{
-    NativeBinaryStep, NativeExternalCallerRetirement, NativeIntegerBank, NativeIntegerBankResume,
-    NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallContextLoan,
-    NativeLocalCallEntryMode, NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal,
-    NativeLocalCallEntryRequest, NativeLocalCallKind, NativeLocalCallLoan, NativeLocalCallReader,
-    NativeReadyExternalCall, NativeTermControlInvocationEscape, NativeTermControlInvocationScope,
-    NativeTermControlLoan, NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
+    NativeArgumentForwardingBinding, NativeArgumentForwardingProjection, NativeBinaryStep,
+    NativeExternalCallerRetirement, NativeIntegerBank, NativeIntegerBankResume, NativeIntegerFrame,
+    NativeIntegerParent, NativeIntegerSlot, NativeLocalCallContextLoan, NativeLocalCallEntryMode,
+    NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,
+    NativeLocalCallKind, NativeLocalCallLoan, NativeLocalCallReader, NativeReadyExternalCall,
+    NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
+    NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
 };
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]

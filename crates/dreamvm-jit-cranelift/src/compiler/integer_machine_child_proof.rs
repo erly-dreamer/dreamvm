@@ -545,6 +545,375 @@ fn publication_writes(draft: &IntegerBodyDraft, params: &[Value]) -> Option<BTre
     Some(writes)
 }
 
+/// Qualify the reader-owned forwarding record through the actual completed
+/// loads, guard edges and SSA transfer. The receipt supplies instruction
+/// locators; it cannot authorize an address, debit or result on its own.
+#[cfg(feature = "repeated-pure-forwarding-jit")]
+fn forwarding_reads(draft: &IntegerBodyDraft, params: &[Value]) -> Option<BTreeSet<Inst>> {
+    use crate::execution_word_lowering::entry_adapter::ArgumentForwardingTarget as Target;
+    use dreamvm_native_statepoint::StatepointLocation;
+
+    let function = &draft.context.func;
+    let cfg = ControlFlowGraph::with_function(function);
+    let dom = DominatorTree::with_function(function, &cfg);
+    let mut reads = BTreeSet::new();
+    let mut sources = BTreeSet::new();
+    for forwarding in &draft.forwardings {
+        if !sources.insert(forwarding.source) {
+            return None;
+        }
+        let successor = draft
+            .semantic_site(forwarding.source)?
+            .actions()
+            .iter()
+            .find_map(|action| match &action.kind {
+                ControlFlowEdgeKind::CallReturn {
+                    target: CallTarget::External { target },
+                } if target.arity == 2 => action.target.map(|target| target.source()),
+                _ => None,
+            })?;
+        let source_block = *draft.source_blocks.get(&forwarding.source.offset.index())?;
+        let live_x_after = draft.live_x_after(forwarding.source)?;
+        if successor != forwarding.successor
+            || forwarding.live_x_after != live_x_after
+            || successor.function != forwarding.source.function
+            || successor.offset.index() != forwarding.source.offset.index().checked_add(1)?
+            || draft.source_blocks.get(&successor.offset.index())
+                != Some(&forwarding.successor_block)
+            || function.layout.inst_block(forwarding.target_load) != Some(source_block)
+        {
+            return None;
+        }
+        let fallback = draft.exits.iter().find(|exit| {
+            exit.source == forwarding.source
+                && exit.block == forwarding.fallback
+                && exit.exit as u32 == 3
+        })?;
+        let guards = [
+            forwarding.target_guard,
+            forwarding.active_guard,
+            forwarding.observer_guard,
+            forwarding.guard_branch,
+        ];
+        if cfg
+            .pred_iter(fallback.block)
+            .map(|pred| pred.inst)
+            .collect::<BTreeSet<_>>()
+            != guards.into_iter().collect()
+        {
+            return None;
+        }
+        let branch_condition = |branch| {
+            let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[branch] else {
+                return None;
+            };
+            (blocks[1].block(&function.dfg.value_lists) == fallback.block).then_some(arg)
+        };
+        let target = *function.dfg.inst_results(forwarding.target_load).first()?;
+        if !same(function, target, forwarding.target)
+            || !same(
+                function,
+                loaded(function, target, offset_of!(CodePrefix, forwarding_target))?,
+                params[11],
+            )
+            || !compared_constant(
+                function,
+                branch_condition(forwarding.target_guard)?,
+                IntCC::NotEqual,
+                target,
+                0,
+            )
+            || !reads.insert(forwarding.target_load)
+        {
+            return None;
+        }
+        let offsets = [
+            offset_of!(Target<'static>, valid),
+            offset_of!(Target<'static>, source),
+            offset_of!(Target<'static>, successor),
+            offset_of!(Target<'static>, arguments),
+            offset_of!(Target<'static>, arguments) + 8,
+            offset_of!(Target<'static>, ordinal),
+            offset_of!(Target<'static>, debit),
+            offset_of!(Target<'static>, callable_epoch),
+            offset_of!(Target<'static>, trace_generation),
+            offset_of!(Target<'static>, expected_trace_generation),
+            offset_of!(Target<'static>, debugger_attached),
+        ];
+        if forwarding.field_loads.len() != offsets.len() {
+            return None;
+        }
+        let mut fields = Vec::new();
+        for ((recorded, inst), offset) in forwarding.field_loads.iter().zip(offsets) {
+            let value = *function.dfg.inst_results(*inst).first()?;
+            if *recorded != offset
+                || !same(function, loaded(function, value, offset)?, target)
+                || definition(function, value) != Some(*inst)
+                || !parent_guard(function, &cfg, &dom, forwarding.target_guard, *inst)
+                || (offset != offsets[0]
+                    && !parent_guard(function, &cfg, &dom, forwarding.active_guard, *inst))
+                || !reads.insert(*inst)
+            {
+                return None;
+            }
+            fields.push(value);
+        }
+        if !compared_constant(
+            function,
+            branch_condition(forwarding.active_guard)?,
+            IntCC::Equal,
+            fields[0],
+            1,
+        ) || !compared_constant(
+            function,
+            branch_condition(forwarding.observer_guard)?,
+            IntCC::NotEqual,
+            fields[8],
+            0,
+        ) || !compared_constant(
+            function,
+            branch_condition(forwarding.observer_guard)?,
+            IntCC::NotEqual,
+            fields[10],
+            0,
+        ) || !same(function, fields[6], forwarding.debit_value)
+        {
+            return None;
+        }
+        let mut atomics = Vec::new();
+        for (inst, address, ty) in [
+            (forwarding.trace_load, fields[8], I64),
+            (
+                forwarding.debugger_load,
+                fields[10],
+                cranelift_codegen::ir::types::I8,
+            ),
+            (forwarding.epoch_load, params[7], I64),
+        ] {
+            let InstructionData::LoadNoOffset {
+                opcode: Opcode::AtomicLoad,
+                arg,
+                ..
+            } = function.dfg.insts[inst]
+            else {
+                return None;
+            };
+            let value = *function.dfg.inst_results(inst).first()?;
+            if !same(function, arg, address)
+                || function.dfg.value_type(value) != ty
+                || !parent_guard(function, &cfg, &dom, forwarding.observer_guard, inst)
+                || !reads.insert(inst)
+            {
+                return None;
+            }
+            atomics.push(value);
+        }
+        let InstructionData::Binary {
+            opcode: Opcode::Isub,
+            args: debit_args,
+        } = function.dfg.insts[forwarding.debit]
+        else {
+            return None;
+        };
+        let remaining = debit_args[0];
+        let conditions = [
+            compared_constant(
+                function,
+                forwarding.guard,
+                IntCC::Equal,
+                fields[1],
+                forwarding.source.offset.index().checked_add(1)? as u64,
+            ),
+            compared_constant(
+                function,
+                forwarding.guard,
+                IntCC::Equal,
+                fields[2],
+                successor.offset.index().checked_add(1)? as u64,
+            ),
+            conjunction_contains(function, forwarding.guard, &|value| {
+                comparison(
+                    function,
+                    value,
+                    IntCC::Equal,
+                    fields[3],
+                    forwarding.arguments[0],
+                )
+            }),
+            conjunction_contains(function, forwarding.guard, &|value| {
+                comparison(
+                    function,
+                    value,
+                    IntCC::Equal,
+                    fields[4],
+                    forwarding.arguments[1],
+                )
+            }),
+            compared_constant(
+                function,
+                forwarding.guard,
+                IntCC::UnsignedLessThan,
+                fields[5],
+                2,
+            ),
+            compared_constant(
+                function,
+                forwarding.guard,
+                IntCC::UnsignedGreaterThan,
+                fields[6],
+                0,
+            ),
+            compared_constant(
+                function,
+                forwarding.guard,
+                IntCC::UnsignedLessThanOrEqual,
+                fields[6],
+                i32::MAX as u64,
+            ),
+            conjunction_contains(function, forwarding.guard, &|value| {
+                comparison(function, value, IntCC::Equal, fields[7], params[6])
+            }),
+            conjunction_contains(function, forwarding.guard, &|value| {
+                comparison(function, value, IntCC::Equal, atomics[2], fields[7])
+            }),
+            conjunction_contains(function, forwarding.guard, &|value| {
+                comparison(function, value, IntCC::Equal, atomics[0], fields[9])
+            }),
+            compared_constant(function, forwarding.guard, IntCC::Equal, atomics[1], 0),
+            conjunction_contains(function, forwarding.guard, &|value| {
+                comparison(
+                    function,
+                    value,
+                    IntCC::SignedGreaterThan,
+                    remaining,
+                    fields[6],
+                )
+            }),
+        ];
+        if conditions.contains(&false)
+            || forwarding.checks.len() != conditions.len()
+            || forwarding.checks.iter().any(|check| {
+                !conjunction_contains(function, forwarding.guard, &|value| {
+                    same(function, value, *check)
+                })
+            })
+            || !same(
+                function,
+                branch_condition(forwarding.guard_branch)?,
+                forwarding.guard,
+            )
+            || !same(function, debit_args[1], fields[6])
+            || function.layout.inst_block(forwarding.debit) != Some(forwarding.accepted)
+            || !parent_guard(
+                function,
+                &cfg,
+                &dom,
+                forwarding.guard_branch,
+                forwarding.debit,
+            )
+        {
+            return None;
+        }
+        let InstructionData::Brif { blocks, .. } = function.dfg.insts[forwarding.guard_branch]
+        else {
+            return None;
+        };
+        if blocks[0].block(&function.dfg.value_lists) != forwarding.accepted {
+            return None;
+        }
+        // Every rejected edge publishes the current original operands. Join
+        // actual fallback phis to those comparisons rather than accepting
+        // cached token words or receipt-only argument labels.
+        for (index, argument) in forwarding.arguments.iter().enumerate() {
+            let (_, _, word) = fallback.term_stores.iter().find(|(location, _, _)| {
+                matches!(location.location, StatepointLocation::RunningXBank { index: actual }
+                    if usize::from(actual) == index)
+            })?;
+            for branch in guards {
+                let InstructionData::Brif { blocks, .. } = &function.dfg.insts[branch] else {
+                    return None;
+                };
+                if !same(
+                    function,
+                    scalar_flow::edge_value(function, *word, fallback.block, &blocks[1])?,
+                    *argument,
+                ) {
+                    return None;
+                }
+            }
+        }
+        let selected = definition(function, forwarding.selected)?;
+        let selected_args = function.dfg.inst_args(selected);
+        if function.dfg.insts[selected].opcode() != Opcode::Select
+            || selected_args.len() != 3
+            || !compared_constant(function, selected_args[0], IntCC::Equal, fields[5], 0)
+            || !same(function, selected_args[1], forwarding.arguments[0])
+            || !same(function, selected_args[2], forwarding.arguments[1])
+            || !same(function, forwarding.selected, forwarding.result)
+            || !dom.dominates(forwarding.debit, selected, &function.layout)
+            || forwarding.dead_x_values.len()
+                != (1..dreamvm_native_statepoint::INTEGER_RUNNING_X_WORDS)
+                    .filter(|index| live_x_after & (1u8 << index) == 0)
+                    .count()
+            || forwarding
+                .dead_x_values
+                .iter()
+                .any(|value| constant(function, *value) != Some(dreamvm_term::fixnum::NIL_WORD))
+        {
+            return None;
+        }
+        let terminal = function.layout.last_inst(forwarding.accepted)?;
+        let InstructionData::Jump { destination, .. } = &function.dfg.insts[terminal] else {
+            return None;
+        };
+        if destination.block(&function.dfg.value_lists) != forwarding.successor_block {
+            return None;
+        }
+        for (index, value) in forwarding.successor_x.iter().enumerate() {
+            let actual =
+                scalar_flow::edge_value(function, *value, forwarding.successor_block, destination)?;
+            if if index == 0 {
+                !same(function, actual, forwarding.selected)
+            } else if live_x_after & (1u8 << index) != 0 {
+                let (_, _, original) = fallback.term_stores.iter().find(|(location, _, _)| {
+                    matches!(location.location, StatepointLocation::RunningXBank { index: original }
+                        if usize::from(original) == index)
+                })?;
+                let InstructionData::Brif { blocks, .. } =
+                    &function.dfg.insts[forwarding.guard_branch]
+                else {
+                    return None;
+                };
+                !same(
+                    function,
+                    actual,
+                    scalar_flow::edge_value(function, *original, fallback.block, &blocks[1])?,
+                )
+            } else {
+                constant(function, actual) != Some(dreamvm_term::fixnum::NIL_WORD)
+            } {
+                return None;
+            }
+        }
+        // Forwarding introduces no memory writes, callback or additional
+        // transfer after acceptance, only this debit and SSA result choice.
+        if function
+            .layout
+            .block_insts(forwarding.accepted)
+            .any(|inst| {
+                let opcode = function.dfg.insts[inst].opcode();
+                opcode.can_load()
+                    || opcode.can_store()
+                    || opcode.is_call()
+                    || (opcode.is_branch() && inst != terminal)
+            })
+        {
+            return None;
+        }
+    }
+    Some(reads)
+}
+
 /// Close every memory instruction, including detached/unreachable ones. There
 /// are no address aliases to normalize beyond SSA aliases and the one bounded
 /// parent-record expression above. Unknown bases, widths and opcodes refuse.
@@ -553,6 +922,7 @@ fn verify_body_memory(
     params: &[Value],
     child: Option<&ChildMemory>,
     bounded_pops: &BTreeSet<Inst>,
+    forwarding: &BTreeSet<Inst>,
 ) -> Option<()> {
     let function = &draft.context.func;
     let cfg = ControlFlowGraph::with_function(function);
@@ -588,6 +958,9 @@ fn verify_body_memory(
             return None;
         }
         function.layout.inst_block(inst)?;
+        if forwarding.contains(&inst) {
+            continue;
+        }
         let (base, offset, write) = match function.dfg.insts[inst] {
             InstructionData::Load {
                 opcode: Opcode::Load,
@@ -1155,6 +1528,19 @@ pub(crate) fn verify_body(
         if op.can_store()
             || op.is_call()
             || draft.debits.iter().any(|debit| debit.instruction == inst)
+            || {
+                #[cfg(feature = "repeated-pure-forwarding-jit")]
+                {
+                    draft
+                        .forwardings
+                        .iter()
+                        .any(|forwarding| forwarding.debit == inst)
+                }
+                #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
+                {
+                    false
+                }
+            }
         {
             let block = function.layout.inst_block(inst)?;
             if block != draft.refusal.block && block != draft.defensive_refusal.block {
@@ -1172,8 +1558,18 @@ pub(crate) fn verify_body(
         }
     }
     let mut child_memory = None;
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    let forwarding = forwarding_reads(draft, params)?;
+    #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
+    let forwarding = BTreeSet::new();
     match (expected, call) {
         (None, None) => {}
+        #[cfg(feature = "repeated-pure-forwarding-jit")]
+        (Some((source, _)), None)
+            if draft
+                .forwardings
+                .iter()
+                .any(|forwarding| forwarding.source == source) => {}
         (Some((source, arity)), Some((call, Opcode::CallIndirect))) => {
             let (escaped, memory) = verify_call(draft, function, params, source, arity, call)?;
             returns.insert(escaped);
@@ -1182,7 +1578,13 @@ pub(crate) fn verify_body(
         _ => return None,
     }
     let bounded_pops = scalar_flow::verify(draft, params, child_memory.as_ref())?;
-    verify_body_memory(draft, params, child_memory.as_ref(), &bounded_pops)?;
+    verify_body_memory(
+        draft,
+        params,
+        child_memory.as_ref(),
+        &bounded_pops,
+        &forwarding,
+    )?;
     for index in 0..function.dfg.num_insts() {
         let inst = Inst::from_u32(u32::try_from(index).ok()?);
         if function.dfg.insts[inst].opcode() == Opcode::Return && !returns.contains(&inst) {
@@ -2175,6 +2577,166 @@ mod tests {
             .find(|(_, opcode)| *opcode == Opcode::CallIndirect)
             .unwrap()
             .0
+    }
+
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    #[test]
+    fn forwarding_guards_are_actual_completed_comparisons() {
+        let (original, identity) = draft("callext_bif_loop", "run");
+        assert_eq!(original.forwardings.len(), 1);
+        assert!(verify_body(&original, identity).is_some());
+        let checks = original.forwardings[0].checks.len();
+        for index in 0..checks + 3 {
+            let (mut draft, identity) = draft("callext_bif_loop", "run");
+            let forwarding = &draft.forwardings[0];
+            let function = &mut draft.context.func;
+            if index < checks {
+                let compare = definition(function, forwarding.checks[index]).unwrap();
+                let InstructionData::IntCompare { cond, .. } = &mut function.dfg.insts[compare]
+                else {
+                    panic!("forwarding check is an actual comparison");
+                };
+                *cond = if *cond == IntCC::Equal {
+                    IntCC::NotEqual
+                } else {
+                    IntCC::Equal
+                };
+            } else {
+                let branch = [
+                    forwarding.target_guard,
+                    forwarding.active_guard,
+                    forwarding.observer_guard,
+                ][index - checks];
+                let always = FuncCursor::new(function)
+                    .at_inst(branch)
+                    .ins()
+                    .iconst(I8, 1);
+                function.dfg.inst_args_mut(branch)[0] = always;
+            }
+            assert!(verify_body(&draft, identity).is_none(), "guard {index}");
+        }
+    }
+
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    #[test]
+    fn forwarding_memory_is_exact_and_guarded_before_each_read() {
+        let (original, _) = draft("callext_bif_loop", "run");
+        let fields = original.forwardings[0].field_loads.len();
+        for index in 0..fields + 7 {
+            let (mut draft, identity) = draft("callext_bif_loop", "run");
+            let forwarding = &draft.forwardings[0];
+            let function = &mut draft.context.func;
+            if index <= fields {
+                let inst = if index == fields {
+                    forwarding.target_load
+                } else {
+                    forwarding.field_loads[index].1
+                };
+                let InstructionData::Load { offset, .. } = &mut function.dfg.insts[inst] else {
+                    panic!("forwarding record field is a load");
+                };
+                *offset = (i32::from(*offset) + 8).into();
+            } else {
+                let atomics = [
+                    forwarding.trace_load,
+                    forwarding.debugger_load,
+                    forwarding.epoch_load,
+                ];
+                let atomic = atomics[(index - fields - 1) % 3];
+                if index <= fields + 3 {
+                    function.dfg.inst_args_mut(atomic)[0] = forwarding.target;
+                } else {
+                    // Even an unchanged address cannot be read before the
+                    // original null/active/observer admission chain.
+                    function.layout.remove_inst(atomic);
+                    function.layout.insert_inst(atomic, forwarding.target_load);
+                }
+            }
+            assert!(verify_body(&draft, identity).is_none(), "load {index}");
+        }
+    }
+
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    #[test]
+    fn forwarding_cannot_redefine_source_liveness() {
+        let (mut draft, identity) = draft("callext_bif_loop", "run");
+        draft.forwardings[0].live_x_after ^= 1 << 1;
+        assert!(verify_body(&draft, identity).is_none());
+    }
+
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    #[test]
+    fn forwarding_cannot_change_the_debit_operand_result_or_successor() {
+        for mutation in 0..7 {
+            let (mut draft, identity) = draft("callext_bif_loop", "run");
+            let forwarding = &draft.forwardings[0];
+            let function = &mut draft.context.func;
+            let selected = definition(function, forwarding.selected).unwrap();
+            let jump = function.layout.last_inst(forwarding.accepted).unwrap();
+            match mutation {
+                0 => {
+                    // Selecting a token's cached word is not permission to
+                    // substitute it for the current tagged SSA operand.
+                    let cached = function.dfg.inst_results(forwarding.field_loads[3].1)[0];
+                    function.dfg.inst_args_mut(selected)[1] = cached;
+                }
+                1 => {
+                    let choose = definition(function, function.dfg.inst_args(selected)[0]).unwrap();
+                    let one = FuncCursor::new(function)
+                        .at_inst(choose)
+                        .ins()
+                        .iconst(I64, 1);
+                    function.dfg.inst_args_mut(choose)[1] = one;
+                }
+                2 => {
+                    function.dfg.inst_args_mut(forwarding.debit)[1] = forwarding.arguments[0];
+                }
+                3 => {
+                    let current = function.dfg.inst_args(forwarding.debit)[0];
+                    let extra = FuncCursor::new(function)
+                        .at_inst(forwarding.debit)
+                        .ins()
+                        .isub(current, forwarding.debit_value);
+                    function.dfg.inst_args_mut(forwarding.debit)[0] = extra;
+                }
+                4 => {
+                    // A detached subtraction cannot remain a debit witness.
+                    function.layout.remove_inst(forwarding.debit);
+                }
+                5 => {
+                    let InstructionData::Jump { destination, .. } = &mut function.dfg.insts[jump]
+                    else {
+                        panic!("forwarding continues by a jump");
+                    };
+                    destination.set_block(forwarding.fallback, &mut function.dfg.value_lists);
+                }
+                _ => {
+                    let value = function.dfg.resolve_aliases(forwarding.successor_x[0]);
+                    let ValueDef::Param(block, index) = function.dfg.value_def(value) else {
+                        panic!("forwarding successor joins its result with canonical reload");
+                    };
+                    assert_eq!(block, forwarding.successor_block);
+                    let dfg = &mut function.dfg;
+                    let InstructionData::Jump { destination, .. } = &mut dfg.insts[jump] else {
+                        panic!("forwarding continues by a jump");
+                    };
+                    let mut ordinal = 0;
+                    destination.update_args(&mut dfg.value_lists, |arg| {
+                        let arg = if ordinal == index {
+                            forwarding.arguments[0].into()
+                        } else {
+                            arg
+                        };
+                        ordinal += 1;
+                        arg
+                    });
+                }
+            }
+            assert!(
+                verify_body(&draft, identity).is_none(),
+                "forwarding mutation {mutation}"
+            );
+        }
     }
 
     fn insert_effect(function: &mut Function, anchor: Inst, mutation: usize, detached: bool) {

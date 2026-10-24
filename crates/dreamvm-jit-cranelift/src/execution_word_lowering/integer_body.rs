@@ -17,6 +17,8 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_interp::StandardCost;
+#[cfg(feature = "repeated-pure-forwarding-jit")]
+use dreamvm_ir::CallTarget;
 use dreamvm_ir::{
     CompilerExecutionIr, ControlFlowEdgeKind, DreamModule, ExecutionAction, ExecutionInstruction,
     FrameState, FunctionIr, Instruction, InstructionReachability, InstructionSite,
@@ -140,6 +142,36 @@ pub(crate) struct IntegerBodyDebit {
     pub(crate) after_debit: Block,
 }
 
+/// Actual generated source-bound BIF forwarding and its single semantic debit.
+#[cfg(feature = "repeated-pure-forwarding-jit")]
+pub(crate) struct IntegerBodyForwarding {
+    pub(crate) source: InstructionSource,
+    pub(crate) successor: InstructionSource,
+    pub(crate) target_load: Inst,
+    pub(crate) target: Value,
+    pub(crate) target_guard: Inst,
+    pub(crate) active_guard: Inst,
+    pub(crate) field_loads: Vec<(usize, Inst)>,
+    pub(crate) checks: Vec<Value>,
+    pub(crate) trace_load: Inst,
+    pub(crate) debugger_load: Inst,
+    pub(crate) epoch_load: Inst,
+    pub(crate) observer_guard: Inst,
+    pub(crate) debit: Inst,
+    pub(crate) debit_value: Value,
+    pub(crate) guard: Value,
+    pub(crate) guard_branch: Inst,
+    pub(crate) accepted: Block,
+    pub(crate) fallback: Block,
+    pub(crate) arguments: [Value; 2],
+    pub(crate) selected: Value,
+    pub(crate) result: Value,
+    pub(crate) live_x_after: u8,
+    pub(crate) dead_x_values: Vec<Value>,
+    pub(crate) successor_x: [Value; INTEGER_RUNNING_X_WORDS],
+    pub(crate) successor_block: Block,
+}
+
 /// Shared invalid-input/invalid-coordinate exit. It reports scalar state only
 /// and is never evidence of complete materialization or a resumable activation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +190,8 @@ pub(crate) struct IntegerBodyDraft {
     pub(crate) execution: Vec<CompilerExecutionIr>,
     pub(crate) initialization: Vec<IntegerRecursionInitialization>,
     pub(crate) debits: Vec<IntegerBodyDebit>,
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    pub(crate) forwardings: Vec<IntegerBodyForwarding>,
     pub(crate) refusal: IntegerBodyRefusal,
     pub(crate) defensive_refusal: IntegerBodyRefusal,
     pub(crate) parent_record_bytes: i64,
@@ -167,7 +201,19 @@ pub(crate) struct IntegerBodyDraft {
     /// Actual scalar SSA at block entry, checked against every CFG edge and
     /// the finite debit, parent and canonical reload transitions.
     pub(crate) scalar_entries: BTreeMap<Block, [Value; 2]>,
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    pub(crate) source_blocks: BTreeMap<usize, Block>,
     pub(crate) canonical_inputs: Vec<IntegerBodyCanonicalInput>,
+}
+
+impl IntegerBodyDraft {
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    pub(crate) fn live_x_after(&self, source: InstructionSource) -> Option<u8> {
+        self.execution.iter().find_map(|execution| {
+            let live_after = live_registers_after(execution);
+            live_after.get(&source).map(x_register_mask)
+        })
+    }
 }
 
 impl IntegerBodyDraft {
@@ -624,6 +670,71 @@ struct Site {
     source: InstructionSource,
     initialized: InitializedWords,
     y_words: u16,
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    live_x_after: u8,
+}
+
+#[cfg(feature = "repeated-pure-forwarding-jit")]
+fn live_registers_after(
+    execution: &CompilerExecutionIr,
+) -> BTreeMap<InstructionSource, BTreeSet<Register>> {
+    let instructions: Vec<_> = execution.instructions().collect();
+    let by_source: BTreeMap<_, _> = instructions
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.source, index))
+        .collect();
+    let mut live_in = vec![BTreeSet::new(); instructions.len()];
+    loop {
+        let mut changed = false;
+        for (index, node) in instructions.iter().enumerate().rev() {
+            let mut input = BTreeSet::new();
+            for action in node.actions() {
+                if let Some(target) = action
+                    .target
+                    .map(|coordinate| coordinate.source())
+                    .and_then(|source| by_source.get(&source).copied())
+                {
+                    input.extend(live_in[target].iter().copied());
+                }
+            }
+            for definition in node.term_definitions() {
+                input.remove(definition);
+            }
+            input.extend(node.term_uses().iter().copied());
+            if input != live_in[index] {
+                live_in[index] = input;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    instructions
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            let live_after = node
+                .actions()
+                .iter()
+                .filter_map(|action| action.target.map(|coordinate| coordinate.source()))
+                .filter_map(|source| by_source.get(&source).copied())
+                .flat_map(|target| live_in[target].iter().copied())
+                .collect();
+            (node.source, live_after)
+        })
+        .collect()
+}
+
+#[cfg(feature = "repeated-pure-forwarding-jit")]
+fn x_register_mask(registers: &BTreeSet<Register>) -> u8 {
+    registers.iter().fold(0, |live, register| match register {
+        Register::X(index) if usize::from(*index) < INTEGER_RUNNING_X_WORDS => {
+            live | (1u8 << usize::from(*index))
+        }
+        _ => live,
+    })
 }
 
 struct Variables {
@@ -702,6 +813,8 @@ pub(crate) fn lower_integer_body(
             .map_err(|_| RecursiveCallPublicationError::Semantic)?;
         let initialization = initialized_function_words(module, function, &facts)?;
         let execution = facts.compiler_execution_ir();
+        #[cfg(feature = "repeated-pure-forwarding-jit")]
+        let live_after = live_registers_after(&execution);
         executions
             .try_reserve(1)
             .map_err(|_| RecursiveCallPublicationError::Storage)?;
@@ -735,6 +848,11 @@ pub(crate) fn lower_integer_body(
                     source: node.source,
                     initialized,
                     y_words,
+                    #[cfg(feature = "repeated-pure-forwarding-jit")]
+                    live_x_after: live_after
+                        .get(&node.source)
+                        .map(x_register_mask)
+                        .unwrap_or_default(),
                 },
             );
             for action in node.actions() {
@@ -754,6 +872,51 @@ pub(crate) fn lower_integer_body(
         initializations.push(initialization.proof);
         executions.push(execution);
     }
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    let forwarding_sites: BTreeMap<usize, (dreamvm_bif_erlang::BifRef, usize)> = executions
+        .iter()
+        .flat_map(|execution| execution.instructions())
+        .filter_map(|node| {
+            if !matches!(
+                module.instructions.get(node.source.offset.index()),
+                Some(Instruction::CallExt { arity: 2, .. })
+            ) {
+                return None;
+            }
+            node.actions()
+                .iter()
+                .find_map(|action| {
+                    let ControlFlowEdgeKind::CallReturn {
+                        target: CallTarget::External { target },
+                    } = &action.kind
+                    else {
+                        return None;
+                    };
+                    if target.arity != 2 {
+                        return None;
+                    }
+                    let bif = bif_table.lookup(
+                        target.module.as_str(),
+                        target.function.as_str(),
+                        target.arity,
+                    )?;
+                    if !bif_table.is_selected_argument_forwarding(bif) {
+                        return None;
+                    }
+                    if !bif_table
+                        .entry_view(bif)
+                        .is_some_and(|entry| entry.cost_model.constant().is_some())
+                    {
+                        return None;
+                    }
+                    let successor = action.target?.offset.index();
+                    (node.source.offset.index().checked_add(1) == Some(successor)
+                        && node.source.function == action.target?.function)
+                        .then_some((bif, successor))
+                })
+                .map(|(bif, successor)| (node.source.offset.index(), (bif, successor)))
+        })
+        .collect();
     let mut publication_sources = BTreeSet::new();
     let mut external_successors = BTreeSet::new();
     for (instruction, &ip) in instructions.iter().zip(source_ips) {
@@ -885,6 +1048,8 @@ pub(crate) fn lower_integer_body(
     let mut frontend = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
     let mut pending_exits = Vec::new();
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    let mut forwardings = Vec::new();
     let entry = builder.create_block();
     let fresh = builder.create_block();
     let resume_dispatch = builder.create_block();
@@ -1389,6 +1554,32 @@ pub(crate) fn lower_integer_body(
                 builder.ins().jump(handoff, &[]);
             }
             Instruction::CallExt { .. } | Instruction::CallExtOnly { .. } => {
+                #[cfg(feature = "repeated-pure-forwarding-jit")]
+                if let Some((_, successor_ip)) = forwarding_sites.get(&ip).copied()
+                    && let Instruction::CallExt { arity: 2, .. } = instruction
+                    && variables.tagged_words
+                    && successor_ip == next_ip
+                {
+                    let successor = sites
+                        .get(&successor_ip)
+                        .copied()
+                        .ok_or(RecursiveCallPublicationError::Semantic)?;
+                    let forwarding = emit_argument_forwarding(
+                        &mut builder,
+                        site,
+                        successor,
+                        next.ok_or(RecursiveCallPublicationError::Semantic)?,
+                        inputs,
+                        &variables,
+                        &mut pending_exits,
+                        site.live_x_after,
+                    )?;
+                    forwardings
+                        .try_reserve(1)
+                        .map_err(|_| RecursiveCallPublicationError::Storage)?;
+                    forwardings.push(forwarding);
+                    continue;
+                }
                 if machine_site == Some(ip)
                     && let Instruction::CallExt { arity, .. } = instruction
                 {
@@ -1747,6 +1938,8 @@ pub(crate) fn lower_integer_body(
         execution: executions,
         initialization: initializations,
         debits,
+        #[cfg(feature = "repeated-pure-forwarding-jit")]
+        forwardings,
         defensive_refusal,
         refusal: IntegerBodyRefusal {
             block: refused,
@@ -1757,6 +1950,8 @@ pub(crate) fn lower_integer_body(
         running_x_words: INTEGER_RUNNING_X_WORDS as u32,
         current_y_words: INTEGER_CURRENT_Y_WORDS as u32,
         scalar_entries: variables.scalar_entries.into_inner(),
+        #[cfg(feature = "repeated-pure-forwarding-jit")]
+        source_blocks: blocks,
         canonical_inputs,
     };
     draft
@@ -2339,6 +2534,253 @@ fn source_debit(instruction: &Instruction) -> u32 {
     } else {
         StandardCost::cost(instruction)
     }
+}
+
+#[cfg(feature = "repeated-pure-forwarding-jit")]
+fn emit_argument_forwarding(
+    builder: &mut FunctionBuilder<'_>,
+    site: Site,
+    successor: Site,
+    successor_block: Block,
+    inputs: Inputs,
+    variables: &Variables,
+    pending: &mut Vec<(Block, Site, IntegerBodyExit)>,
+    live_x_after: u8,
+) -> Result<IntegerBodyForwarding, RecursiveCallPublicationError> {
+    use crate::execution_word_lowering::entry_adapter::ArgumentForwardingTarget as Target;
+    use crate::execution_word_lowering::entry_adapter::CodePrefix;
+
+    let fallback = exit_block(builder, site, IntegerBodyExit::Deopt, pending)?;
+    let target_address = builder.ins().load(
+        I64,
+        MemFlagsData::new(),
+        inputs.code_context,
+        core::mem::offset_of!(CodePrefix, forwarding_target) as i32,
+    );
+    let target_load = builder.func.dfg.value_def(target_address).unwrap_inst();
+    let target_present = builder.ins().icmp_imm(IntCC::NotEqual, target_address, 0);
+    let target_block = builder.create_block();
+    let target_guard = builder
+        .ins()
+        .brif(target_present, target_block, &[], fallback, &[]);
+    switch_to_block(builder, target_block, variables);
+
+    let mut field_loads = Vec::new();
+    field_loads
+        .try_reserve_exact(11)
+        .map_err(|_| RecursiveCallPublicationError::Storage)?;
+    let active = load_forwarding_field(
+        builder,
+        target_address,
+        core::mem::offset_of!(Target<'static>, valid),
+        &mut field_loads,
+    );
+    let active = builder.ins().icmp_imm(IntCC::Equal, active, 1);
+    let active_block = builder.create_block();
+    let active_guard = builder.ins().brif(active, active_block, &[], fallback, &[]);
+    switch_to_block(builder, active_block, variables);
+
+    let load_field = |builder: &mut FunctionBuilder<'_>, offset, field_loads| {
+        load_forwarding_field(builder, target_address, offset, field_loads)
+    };
+    let source = load_field(
+        builder,
+        core::mem::offset_of!(Target<'static>, source),
+        &mut field_loads,
+    );
+    let after = load_field(
+        builder,
+        core::mem::offset_of!(Target<'static>, successor),
+        &mut field_loads,
+    );
+    let argument0 = load_field(
+        builder,
+        core::mem::offset_of!(Target<'static>, arguments),
+        &mut field_loads,
+    );
+    let argument1 = load_field(
+        builder,
+        core::mem::offset_of!(Target<'static>, arguments) + 8,
+        &mut field_loads,
+    );
+    let ordinal = load_field(
+        builder,
+        core::mem::offset_of!(Target<'static>, ordinal),
+        &mut field_loads,
+    );
+    let debit_value = load_field(
+        builder,
+        core::mem::offset_of!(Target<'static>, debit),
+        &mut field_loads,
+    );
+    let callable_epoch = load_field(
+        builder,
+        core::mem::offset_of!(Target<'static>, callable_epoch),
+        &mut field_loads,
+    );
+    let trace_pointer = load_field(
+        builder,
+        core::mem::offset_of!(Target<'static>, trace_generation),
+        &mut field_loads,
+    );
+    let expected_trace_generation = load_field(
+        builder,
+        core::mem::offset_of!(Target<'static>, expected_trace_generation),
+        &mut field_loads,
+    );
+    let debugger_pointer = load_field(
+        builder,
+        core::mem::offset_of!(Target<'static>, debugger_attached),
+        &mut field_loads,
+    );
+
+    let trace_present = builder.ins().icmp_imm(IntCC::NotEqual, trace_pointer, 0);
+    let debugger_present = builder.ins().icmp_imm(IntCC::NotEqual, debugger_pointer, 0);
+    let observer_pointers = builder.ins().band(trace_present, debugger_present);
+    let observer_block = builder.create_block();
+    let observer_guard = builder
+        .ins()
+        .brif(observer_pointers, observer_block, &[], fallback, &[]);
+    switch_to_block(builder, observer_block, variables);
+
+    let trace_generation = builder
+        .ins()
+        .atomic_load(I64, MemFlagsData::new(), trace_pointer);
+    let trace_load = builder.func.dfg.value_def(trace_generation).unwrap_inst();
+    let debugger_attached = builder
+        .ins()
+        .atomic_load(I8, MemFlagsData::new(), debugger_pointer);
+    let debugger_load = builder.func.dfg.value_def(debugger_attached).unwrap_inst();
+    let current_epoch = builder
+        .ins()
+        .atomic_load(I64, MemFlagsData::new(), inputs.interrupt);
+    let epoch_load = builder.func.dfg.value_def(current_epoch).unwrap_inst();
+
+    let arguments = [
+        builder.use_var(variables.x[0]),
+        builder.use_var(variables.x[1]),
+    ];
+    let mut checks = Vec::new();
+    checks
+        .try_reserve_exact(13)
+        .map_err(|_| RecursiveCallPublicationError::Storage)?;
+    checks.push(builder.ins().icmp_imm(
+        IntCC::Equal,
+        source,
+        selector_for(site.source.offset.index())? as i64,
+    ));
+    checks.push(builder.ins().icmp_imm(
+        IntCC::Equal,
+        after,
+        selector_for(successor.source.offset.index())? as i64,
+    ));
+    checks.push(builder.ins().icmp(IntCC::Equal, argument0, arguments[0]));
+    checks.push(builder.ins().icmp(IntCC::Equal, argument1, arguments[1]));
+    checks.push(builder.ins().icmp_imm(IntCC::UnsignedLessThan, ordinal, 2));
+    checks.push(
+        builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, debit_value, 0),
+    );
+    checks.push(builder.ins().icmp_imm(
+        IntCC::UnsignedLessThanOrEqual,
+        debit_value,
+        i64::from(i32::MAX),
+    ));
+    checks.push(
+        builder
+            .ins()
+            .icmp(IntCC::Equal, callable_epoch, inputs.observed),
+    );
+    checks.push(
+        builder
+            .ins()
+            .icmp(IntCC::Equal, current_epoch, callable_epoch),
+    );
+    checks.push(
+        builder
+            .ins()
+            .icmp(IntCC::Equal, trace_generation, expected_trace_generation),
+    );
+    checks.push(builder.ins().icmp_imm(IntCC::Equal, debugger_attached, 0));
+    let remaining = builder.use_var(variables.reductions);
+    checks.push(
+        builder
+            .ins()
+            .icmp(IntCC::SignedGreaterThan, remaining, debit_value),
+    );
+    let mut guard = checks[0];
+    for check in checks.iter().copied().skip(1) {
+        guard = builder.ins().band(guard, check);
+    }
+    let accepted = builder.create_block();
+    let guard_branch = builder.ins().brif(guard, accepted, &[], fallback, &[]);
+    switch_to_block(builder, accepted, variables);
+
+    let debit = builder.ins().isub(remaining, debit_value);
+    builder.def_var(variables.reductions, debit);
+    let first_argument = builder.ins().icmp_imm(IntCC::Equal, ordinal, 0);
+    let selected = builder
+        .ins()
+        .select(first_argument, arguments[0], arguments[1]);
+    builder.def_var(variables.x[0], selected);
+    let nil = builder.ins().iconst(I64, NIL_WORD as i64);
+    let mut dead_x_values = Vec::new();
+    dead_x_values
+        .try_reserve_exact(INTEGER_RUNNING_X_WORDS - 1)
+        .map_err(|_| RecursiveCallPublicationError::Storage)?;
+    for (index, variable) in variables.x.iter().enumerate().skip(1) {
+        if live_x_after & (1u8 << index) == 0 {
+            builder.def_var(*variable, nil);
+            dead_x_values.push(builder.use_var(*variable));
+        }
+    }
+    builder.ins().jump(successor_block, &[]);
+    builder.switch_to_block(successor_block);
+    let successor_x = std::array::from_fn(|index| builder.use_var(variables.x[index]));
+
+    Ok(IntegerBodyForwarding {
+        source: site.source,
+        successor: successor.source,
+        target_load,
+        target: target_address,
+        target_guard,
+        active_guard,
+        field_loads,
+        checks,
+        trace_load,
+        debugger_load,
+        epoch_load,
+        observer_guard,
+        debit: builder.func.dfg.value_def(debit).unwrap_inst(),
+        debit_value,
+        guard,
+        guard_branch,
+        accepted,
+        fallback,
+        arguments,
+        selected,
+        result: selected,
+        live_x_after,
+        dead_x_values,
+        successor_x,
+        successor_block,
+    })
+}
+
+#[cfg(feature = "repeated-pure-forwarding-jit")]
+fn load_forwarding_field(
+    builder: &mut FunctionBuilder<'_>,
+    target: Value,
+    offset: usize,
+    loads: &mut Vec<(usize, Inst)>,
+) -> Value {
+    let value = builder
+        .ins()
+        .load(I64, MemFlagsData::new(), target, offset as i32);
+    let instruction = builder.func.dfg.value_def(value).unwrap_inst();
+    loads.push((offset, instruction));
+    value
 }
 
 fn charge(
