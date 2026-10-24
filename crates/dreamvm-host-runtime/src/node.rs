@@ -84,6 +84,7 @@ use dreamvm_sched::{
     ChildReceipt as PendingChildReceipt, ChildSpawnError, ProcessLinkWitness, SpawnChildRequest,
 };
 
+#[cfg(feature = "beam")]
 use dreamvm_term::OwnedTermRolePath;
 
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, next_ref_counter, ref_counter_words};

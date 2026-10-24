@@ -1291,7 +1291,8 @@ pub fn classify_import_error(error: &ImportError) -> &'static str {
         ImportError::Timeout => "timeout",
         ImportError::Unavailable => "unavailable",
         ImportError::EncodingUnavailable => "encoding_unavailable",
-        ImportError::Decode(_) => "decode",
+        ImportError::Decode { .. } => "decode",
+        ImportError::DecodeRejected { .. } => "decode_rejected",
         ImportError::Dispatch { .. } => "dispatch",
         ImportError::VmStopped => "vm_stopped",
         ImportError::InvalidReply(_) => "invalid_reply",
@@ -1704,7 +1705,7 @@ mod tests {
         };
         let error = crate::decode_as::<_, NestedNumbers>(&service, value)
             .expect_err("binary is not integer");
-        let CallError::Decode(error) = error else {
+        let CallError::Decode { error, .. } = error else {
             panic!("conversion failure must retain its typed source");
         };
         assert_eq!(error, ConvError::wrong_type("u64", "binary"));
@@ -2001,10 +2002,16 @@ mod tests {
                 .is_some_and(|error| error.is::<NodeDestError>())
         );
 
-        let decode = EvalError::Decode(ConvError::wrong_type("integer", "float"));
+        let decode = EvalError::Decode {
+            source: value(),
+            error: ConvError::wrong_type("integer", "float"),
+        };
         assert!(decode.source().is_some_and(|error| error.is::<ConvError>()));
 
-        let fiber_decode = FiberCallError::Decode(ConvError::wrong_type("tuple", "integer"));
+        let fiber_decode = FiberCallError::Decode {
+            source: value(),
+            error: ConvError::wrong_type("tuple", "integer"),
+        };
         assert!(
             fiber_decode
                 .source()
@@ -2052,7 +2059,10 @@ mod tests {
                 .is_some_and(|error| error.is::<dreamvm_test::OracleParseError>())
         );
 
-        let import = ImportError::Decode(conversion);
+        let import = ImportError::Decode {
+            source: value(),
+            error: conversion,
+        };
         assert!(import.source().is_some_and(|error| error.is::<ConvError>()));
 
         let import_dispatch = ImportError::Dispatch {
