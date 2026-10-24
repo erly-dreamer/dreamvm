@@ -45,12 +45,21 @@ struct Probe {
 struct SubtractProbe {
     pid: DreamPid,
     initial_budget: i32,
-    resume_fcalls: Vec<i32>,
-    traps: Vec<(usize, i32)>,
+    resumes: Vec<SubtractResume>,
+    traps: Vec<usize>,
     reductions: u32,
     body: Option<usize>,
     refuse_comparison: bool,
     refused: bool,
+}
+
+#[derive(Debug)]
+struct SubtractResume {
+    before: i32,
+    after: i32,
+    public_cost: u32,
+    turn: u64,
+    collections: u64,
 }
 
 thread_local! {
@@ -253,7 +262,7 @@ pub(super) fn resume_erlang_subtract(
     YieldingResumeTerminal,
 ) {
     let address = core::ptr::from_mut(continuation).cast::<()>() as usize;
-    PROBE.with(|probe| {
+    let before = PROBE.with(|probe| {
         let mut probe = probe.borrow_mut();
         let probe = probe.subtract.as_mut().unwrap();
         assert_eq!(
@@ -261,32 +270,40 @@ pub(super) fn resume_erlang_subtract(
             address,
             "original body custody"
         );
-        if probe.resume_fcalls.is_empty() {
+        if probe.resumes.is_empty() {
             // Set the real running allowance at the first production resume,
             // following the fenced encoder's established low-budget probe.
             destination.task.interp.fcalls = probe.initial_budget;
         }
-        probe.resume_fcalls.push(destination.task.interp.fcalls);
+        destination.task.interp.fcalls
     });
+    let metrics = &destination.environment.vm_registries;
+    let turn = metrics.runtime_metrics.context_switches();
+    let collections = metrics.gc_accounting.totals().0;
     let mut context = YieldingResumeContext::new(destination);
     let step = continuation.resume(&mut context);
     let terminal = context.into_terminal();
     PROBE.with(|probe| {
         let mut probe = probe.borrow_mut();
         let probe = probe.subtract.as_mut().unwrap();
-        match &step {
+        let public_cost = match &step {
             Ok(
                 YieldingBifStep::Yielded { reductions } | YieldingBifStep::Complete { reductions },
-            ) => probe.reductions += reductions,
+            ) => *reductions,
             Ok(YieldingBifStep::BudgetExhausted { reductions }) => {
-                probe.reductions += reductions;
-                probe.traps.push((
-                    probe.resume_fcalls.len() - 1,
-                    destination.task.interp.fcalls,
-                ));
+                probe.traps.push(probe.resumes.len());
+                *reductions
             }
-            _ => {}
-        }
+            _ => 0,
+        };
+        probe.reductions += public_cost;
+        probe.resumes.push(SubtractResume {
+            before,
+            after: destination.task.interp.fcalls,
+            public_cost,
+            turn,
+            collections,
+        });
     });
     (step, terminal)
 }
@@ -571,29 +588,32 @@ fn real_ets_member_semantic_slices_preserve_public_reductions() {
                             .atom(dest.function)
                             .is_some_and(|atom| atom.atom().as_str() == "member")
                     {
-                        Some((ip, task.interp.fcalls))
+                        let return_ip = task.interp.call_stack.last()?.return_ip;
+                        Some((ip, return_ip, task.interp.fcalls))
                     } else {
                         None
                     }
                 }).flatten();
-                if let Some((ip, fcalls)) = member_state {
+                if let Some((ip, return_ip, fcalls)) = member_state {
                     // Lexical service returns Waiting under the current run loop.
-                    // A second snapshot at the same call with fewer physical
-                    // calls and unchanged public reductions proves private work
-                    // resumed inside the first (deep-key) member invocation.
-                    if let Some((wait_ip, wait_fcalls, wait_reductions)) = first_member_wait {
-                        if ip == wait_ip && fcalls < wait_fcalls {
+                    // The two member_reds invocations share the callee IP.
+                    // Bind the deep call's original caller return site as well
+                    // before comparing private work and public reductions.
+                    if let Some((wait_ip, wait_return_ip, wait_fcalls, wait_reductions)) = first_member_wait {
+                        if ip == wait_ip && return_ip == wait_return_ip && fcalls < wait_fcalls {
                             let reductions = scheduler
                                 .test_with_resident(&caller, |process| process.reductions)
                                 .expect("member caller remains resident");
                             assert_eq!(reductions, wait_reductions);
                             first_member_private_work = true;
+                        } else if ip != wait_ip || return_ip != wait_return_ip {
+                            first_member_completed = true;
                         }
                     } else if matches!(&step, crate::RunResult::Waiting(pid) if pid == &caller) {
                         let reductions = scheduler
                             .test_with_resident(&caller, |process| process.reductions)
                             .expect("waiting member caller remains resident");
-                        first_member_wait = Some((ip, fcalls, reductions));
+                        first_member_wait = Some((ip, return_ip, fcalls, reductions));
                     }
                 } else if first_member_wait.is_some() {
                     first_member_completed = true;
@@ -1133,9 +1153,9 @@ fn check_map_root_operations(iterator_entry: Option<&'static str>, refuse_order_
         .unwrap();
 }
 
-/// A private physical refill cannot authorize the next logical OTP invocation.
-/// The comparison refusal exercises the existing real retry caller, followed
-/// by an ordinary requested major collection before that same body resumes.
+/// Private Service preserves its positive allowance; ordinary or collection
+/// exhaustion may open another turn while the original BIF invocation lives.
+/// The comparison refusal also retains its source through a requested major GC.
 #[cfg(feature = "test-observability")]
 #[test]
 fn erlang_subtract_retains_low_budget_across_physical_cuts_and_retry() {
@@ -1219,7 +1239,7 @@ fn erlang_subtract_retains_low_budget_across_physical_cuts_and_retry() {
                     probe.borrow_mut().subtract = Some(SubtractProbe {
                         pid: caller.clone(),
                         initial_budget,
-                        resume_fcalls: Vec::new(),
+                        resumes: Vec::new(),
                         traps: Vec::new(),
                         reductions: 0,
                         body: None,
@@ -1273,15 +1293,49 @@ fn erlang_subtract_retains_low_budget_across_physical_cuts_and_retry() {
                         "OTP phase receipt"
                     );
                     assert_eq!(probe.traps.len(), 1, "one genuine logical trap");
-                    let (index, remaining) = probe.traps[0];
-                    if initial_budget > 0 {
+                    assert_eq!(probe.resumes[0].before, initial_budget);
+                    let index = probe.traps[0];
+                    let mut retained_service = false;
+                    for pair in probe.resumes[..=index].windows(2) {
+                        let [prior, next] = pair else { unreachable!() };
+                        let remaining = prior
+                            .after
+                            .saturating_sub(i32::try_from(prior.public_cost).unwrap());
+                        if prior.turn == next.turn {
+                            assert!(
+                                next.before <= remaining,
+                                "same-turn allowance grows: {:?}",
+                                probe.resumes
+                            );
+                        } else {
+                            assert!(next.turn > prior.turn);
+                            // This fixture seeds at most one reduction. Every
+                            // real collection costs at least one, so a GC can
+                            // exhaust that remaining allowance before reentry.
+                            assert!(
+                                remaining <= 0
+                                    || (remaining <= 1 && next.collections > prior.collections),
+                                "only exhaustion can end the retained turn: {:?}",
+                                probe.resumes
+                            );
+                        }
+                        if remaining > 0 && prior.collections == next.collections {
+                            assert_eq!(
+                                next.turn, prior.turn,
+                                "private Service cannot refill: {:?}",
+                                probe.resumes
+                            );
+                            retained_service = true;
+                        }
+                    }
+                    if initial_budget > 0 && !refuse {
                         assert!(
-                            remaining > initial_budget,
-                            "a private physical refill precedes the logical trap"
+                            retained_service,
+                            "the real body crosses a positive-budget Service cut"
                         );
                     }
                     assert_eq!(
-                        probe.resume_fcalls[index + 1],
+                        probe.resumes[index + 1].before,
                         dreamvm_interp::LatencyPolicy::SLOT_BUDGET,
                         "logical exhaustion forces a fresh ordinary schedule entry"
                     );

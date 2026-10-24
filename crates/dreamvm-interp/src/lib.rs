@@ -10333,13 +10333,22 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     instr,
                     Instruction::Call { .. } | Instruction::CallOnly { .. } | Instruction::Return
                 );
+            let quantum_exhausted =
+                cost != 0 && LatencyPolicy::should_yield(fcalls) && !call_or_return_admission;
             if self.preemptible
                 && LatencyPolicy::ALLOW_PREEMPTION
                 && !resumed_local_entry
-                && ((cost != 0 && LatencyPolicy::should_yield(fcalls) && !call_or_return_admission)
+                && (quantum_exhausted
                     || steps >= SLOT_STEP_CAP
                     || dreamvm_gc::young_alloc_pressure())
             {
+                if !quantum_exhausted {
+                    // Pressure and the step cap stop before this instruction
+                    // executes or acquires a paid source. Its replay must pay
+                    // the original debit once. A true quantum stop keeps the
+                    // existing exhaustion debit, including any overshoot.
+                    fcalls = fcalls_before_instruction;
+                }
                 // Boundary: flush the loop-locals so the signal drain and the
                 // scheduler observe the live position/budget.
                 self.process.ip = ip;

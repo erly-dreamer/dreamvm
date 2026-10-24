@@ -8237,15 +8237,59 @@ fn real_recursive_external_entry_charges_each_invocation_once() {
 
 #[test]
 fn real_call_ext_original_argument_completion_invokes_once_and_charges_once() {
-    check_real_call_ext_original_argument_completion(false);
+    check_real_call_ext_original_argument_completion(false, 100);
 }
 
 #[test]
 fn real_paid_call_ext_original_argument_completion_invokes_once_and_charges_once() {
-    check_real_call_ext_original_argument_completion(true);
+    check_real_call_ext_original_argument_completion(true, 100);
 }
 
-fn check_real_call_ext_original_argument_completion(prepaid: bool) {
+#[test]
+fn real_call_ext_implementation_stops_preserve_last_or_exhausted_allowance() {
+    for budget in [1, 0, -1] {
+        for prepaid in [false, true] {
+            check_real_call_ext_original_argument_completion(prepaid, budget);
+        }
+    }
+}
+
+#[test]
+fn real_send_quantum_stop_keeps_its_debit_when_pressure_and_step_cap_coincide() {
+    let atoms = Arc::new(make_atom_table());
+    let bifs = BifTable::new();
+    let module = activate_test_module(
+        lower_test_module(
+            dreamvm_test_fixtures::fixture_bytes("dream_reduction_model_probe"),
+            &bifs,
+        ),
+        &atoms,
+    );
+    let ip = module
+        .module()
+        .instructions
+        .iter()
+        .position(|instruction| matches!(instruction, Instruction::Send))
+        .expect("the real measurement fixture sends its child result");
+    for before in [1, 0, -1] {
+        let mut process = make_process();
+        process.ip = ip;
+        process.fcalls = before;
+        dreamvm_gc::arm_alloc_pressure_cap(1, 0);
+        let stopped = test_dispatcher(&mut process, &module, &bifs, None)
+            .with_slot_steps(SLOT_STEP_CAP)
+            .run();
+        dreamvm_gc::clear_alloc_pressure_cap();
+        assert!(matches!(
+            stopped,
+            Err(InterpError::Yielded { resume_ip }) if resume_ip == ip
+        ));
+        assert_eq!(process.fcalls, before - 1, "retain the true quantum debit");
+        assert!(process.gates.paid_call_source().is_none());
+    }
+}
+
+fn check_real_call_ext_original_argument_completion(prepaid: bool, initial_budget: i32) {
     let atoms = Arc::new(make_atom_table());
     let bifs = BifTable::new();
     let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
@@ -8287,7 +8331,7 @@ fn check_real_call_ext_original_argument_completion(prepaid: bool) {
         .resolve_function(&erly_symbols::Atom::known("append"), 2)
         .unwrap();
     process.seed_activated_dispatch_module(&module);
-    process.fcalls = 100;
+    process.fcalls = initial_budget;
     let proof = dreamvm_term::execution_word_proof();
     let right = proof
         .atom(atoms.intern("not_a_list").unwrap().index())
@@ -8318,40 +8362,60 @@ fn check_real_call_ext_original_argument_completion(prepaid: bool) {
             let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
             context.term_context = Some(&terms);
             context.vm_registries = Some(&vm);
-            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
-                .with_preemptible(false);
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
+            // Reach the real charged instruction without running its body.
+            let image = dispatcher.cur_module.owner().dispatch_borrow();
+            let mut ip = dispatcher.process.ip;
+            let mut fcalls = dispatcher.process.fcalls;
+            while !matches!(&image.instructions[ip], Instruction::CallExt { .. }) {
+                assert!(matches!(
+                    &image.instructions[ip],
+                    Instruction::Allocate { .. }
+                        | Instruction::Line { .. }
+                        | Instruction::Label { .. }
+                ));
+                assert!(
+                    dispatcher
+                        .dispatch_instr(
+                            &image.instructions[ip],
+                            &image,
+                            fcalls,
+                            &mut ip,
+                            &mut fcalls,
+                        )
+                        .is_ok()
+                );
+            }
+            dispatcher.process.ip = ip;
             if prepaid {
-                // Execute the committed fixture's zero-cost entry prefix, then
-                // retain its actual CallExt debit as an admission retry would.
-                let image = dispatcher.cur_module.owner().dispatch_borrow();
-                let mut ip = dispatcher.process.ip;
-                let mut fcalls = dispatcher.process.fcalls;
-                while !matches!(&image.instructions[ip], Instruction::CallExt { .. }) {
-                    assert!(matches!(
-                        &image.instructions[ip],
-                        Instruction::Allocate { .. }
-                            | Instruction::Line { .. }
-                            | Instruction::Label { .. }
-                    ));
-                    assert!(
-                        dispatcher
-                            .dispatch_instr(
-                                &image.instructions[ip],
-                                &image,
-                                fcalls,
-                                &mut ip,
-                                &mut fcalls,
-                            )
-                            .is_ok()
-                    );
-                }
-                dispatcher.process.ip = ip;
                 dispatcher.process.fcalls = fcalls - 1;
                 *dispatcher.process.gates.paid_call_source_mut() = Some(PaidCallSource {
                     owner: Arc::clone(&dispatcher.cur_module.owner().record),
                     ip,
                 });
             }
+            for pressure in [true, false] {
+                let before = dispatcher.process.fcalls;
+                if pressure {
+                    dreamvm_gc::arm_alloc_pressure_cap(1, 0);
+                }
+                dispatcher.slot_steps = if pressure { 0 } else { SLOT_STEP_CAP };
+                let stopped = dispatcher.run_slot();
+                dreamvm_gc::clear_alloc_pressure_cap();
+                assert!(matches!(
+                    stopped,
+                    Err(InterpError::Yielded { resume_ip }) if resume_ip == ip
+                ));
+                assert_eq!(dispatcher.process.ip, ip);
+                assert_eq!(dispatcher.process.fcalls, before, "no unexecuted debit");
+                assert_eq!(
+                    dispatcher.process.gates.paid_call_source().is_some(),
+                    prepaid
+                );
+                assert_eq!(dispatcher.test_inline_stateless_bif_invocations, 0);
+            }
+            dispatcher.preemptible = false;
+            dispatcher.slot_steps = 0;
             let result = dispatcher
                 .run_slot()
                 .expect("the real CallExt fixture returns normally");
@@ -8370,7 +8434,7 @@ fn check_real_call_ext_original_argument_completion(prepaid: bool) {
         "the original-argument CallExt takes the direct completion branch"
     );
     assert_eq!(
-        100 - final_fcalls,
+        initial_budget - final_fcalls,
         3,
         "CallExt, lowered CallOnly, and identity Return debit once; ++/2 owns continuation cost"
     );

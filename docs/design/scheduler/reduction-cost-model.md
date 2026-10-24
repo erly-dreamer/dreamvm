@@ -76,7 +76,10 @@ keep their original accounted dispatch path.
 `StandardCost` defines instruction costs, and `LatencyPolicy` scales BIF costs
 by its compile-time multiplier.
 The separate instruction-count slot cap bounds call-free execution without
-adding process-visible reductions.
+adding process-visible reductions. A pressure or instruction-cap stop before
+instruction admission restores its tentative debit before retaining the same
+instruction pointer. Replay pays once; a true reduction-exhaustion stop keeps
+its original debit and overshoot.
 
 `process_info(self(), reductions)` includes the current turn's in-flight spend
 in addition to the cumulative count from completed turns. This makes a process
