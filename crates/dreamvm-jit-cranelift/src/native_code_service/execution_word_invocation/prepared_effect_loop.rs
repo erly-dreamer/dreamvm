@@ -274,6 +274,7 @@ pub(crate) fn invoke<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'term_scope, 'pla
     arity: u32,
 ) -> PreparedEffectLoopEntry
 where
+    'term_scope: 'heap,
     'heap: 'dispatch,
     'dispatch: 'loan,
     'heap: 'loan,
@@ -317,7 +318,7 @@ where
             AbiVersion::new(2, 1),
             AbiLayout::of::<PreparedEffectLoopRuntimePrefix>(),
         ),
-        callout: callout::<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>,
+        callout: callout::<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'term_scope, 'plan, 'brand>,
         code_epoch: core::ptr::from_ref(code_epoch),
         trace_generation: core::ptr::from_ref(trace_generation),
     };
@@ -395,10 +396,11 @@ where
     PreparedEffectLoopEntry::Entered(result)
 }
 
-extern "C" fn callout<'call, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
+extern "C" fn callout<'call, 'scope, 'loan, 'dispatch, 'heap, 'term_scope, 'plan, 'brand>(
     raw_frame: *mut (),
 ) -> u32
 where
+    'term_scope: 'heap,
     'heap: 'dispatch,
     'dispatch: 'loan,
     'heap: 'loan,

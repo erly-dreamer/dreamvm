@@ -1158,7 +1158,7 @@ fn prepare_prepared_effect_loop_materialization(
         if new_top > process.y_stack.len() {
             process
                 .y_stack
-                .try_reserve_exact((new_top - process.y_stack.len()))
+                .try_reserve_exact(new_top - process.y_stack.len())
                 .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
             if process.y_stack.capacity() < new_top {
                 return Err(NativeLocalCallEntryRefusal::Allocation);
@@ -6732,8 +6732,7 @@ impl<'loan, 'dispatch, 'heap, 'term_scope>
             process.native_local_call.active = None;
             let receive_candidate_active = process.has_active_resident_receive_candidate();
             let result = if !receive_candidate_active {
-                let caller_erl_pid = &process.pid;
-                drain_signals(context, caller_erl_pid)
+                drain_signals(context)
             } else {
                 Ok(())
             };

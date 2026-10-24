@@ -640,6 +640,7 @@ impl<'scope, 'heap, 'dispatch, 'ctx> SelectedNativeRunScope<'scope, 'heap, 'disp
                 'bound,
                 'loan,
                 'dispatch,
+                'ctx,
                 'heap,
                 'plan,
             >,

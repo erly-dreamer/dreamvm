@@ -64,8 +64,8 @@ and narrow trace/alias regressions. A fetch change cannot expose a MONITOR not
 yet published. Native monitor acknowledgement has its own contract. Preserve
 both rather than applying one timing rule to every home.
 
-Complete the integrated workspace qualification and refresh the retained CPU
-basket before selecting the next implementation boundary. Focused accounting,
+Refresh the retained CPU basket before selecting the next implementation
+boundary. Focused accounting,
 monitor-publication, native handoff and reduction checks pass; final release
 checks in both repositories remain open. The current-owner allocation cache,
 retained logical allowance and pressure-replay contracts live in their owning

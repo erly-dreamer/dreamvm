@@ -943,8 +943,10 @@ result and emitted target.
 The plan fingerprint brands this expanded result contract independently of
 the unchanged helper signature and runtime ABI. No term comparison or atom
 ordering is reproduced in generated code. Its ordinary-factory consumer checks
-the unchanged result after repeated native returns and a natural heap-pending
-handoff. Independent interpreter execution uses the same original fixture.
+the unchanged result after repeated native returns. The transaction's explicit
+receive and GC, together with the compound-key control, retain the pending
+handoff proof. Independent interpreter execution uses the same original
+fixture.
 This qualifies the retained execution route, not its release cost or default
 activation.
 

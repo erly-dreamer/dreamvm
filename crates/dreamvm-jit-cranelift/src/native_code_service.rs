@@ -6290,6 +6290,12 @@ mod tests {
                 calls.term_calls > 0,
                 "{function_name}: actual callback enters native: {calls:?}"
             );
+            if function_name == "load_and_run" {
+                assert!(
+                    calls.term_pending > 0,
+                    "intentional receive and GC leave native through a pending receipt: {calls:?}"
+                );
+            }
             if reentry {
                 if cold_reentry {
                     assert!(
@@ -6314,10 +6320,6 @@ mod tests {
                     "ordinary retained callback returns native: {calls:?}"
                 );
                 assert!(calls.term_returns <= 5001);
-                assert!(
-                    calls.term_pending > 0,
-                    "natural heap pressure leaves native through its pending receipt: {calls:?}"
-                );
                 continue;
             }
             if ordinary {
@@ -6340,18 +6342,24 @@ mod tests {
                 if externally_killed || reloaded || trace_takeover {
                     0
                 } else if limited {
-                    2
+                    1
                 } else {
                     4 - u64::from(refused)
                 },
                 "each original returning call executes once: {effects:?}"
             );
+            if limited {
+                // max_heap_size can enforce its cap before the explicit
+                // garbage_collect call is reached.
+                assert_eq!(effects.call_ext_completed, 0, "{effects:?}");
+                assert_eq!(effects.call_ext_handoffs, 1, "{effects:?}");
+            }
             assert_eq!(
                 effects.call_ext_opcode_debits,
                 if externally_killed || reloaded || trace_takeover {
                     0
                 } else if limited {
-                    2
+                    1
                 } else {
                     4 - u64::from(refused)
                 },

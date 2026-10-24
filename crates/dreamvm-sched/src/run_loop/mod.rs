@@ -1625,41 +1625,6 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
         };
     }
 
-    #[cfg(feature = "prepared-effect-loop-jit")]
-    if request.entry_mode() == dreamvm_interp::NativeLocalCallEntryMode::PreparedEffectLoop {
-        let native_started = std::time::Instant::now();
-        let entered = dispatcher.with_native_term_entry(|dispatcher| {
-            executor.enter_in_scope(
-                crate::SelectedNativeRunScope::with_dispatcher(
-                    dispatcher,
-                    epoch,
-                    Some(identity_runtime_owner),
-                    parked_native_callers,
-                )
-                .with_trace_generation(trace_generation)
-                .with_quiet_refill(quiet_refill),
-                request,
-            )
-        });
-        if let Some(entered) = entered {
-            return DispatcherSlotOutcome::Native(
-                entered,
-                native_started.elapsed(),
-                dispatcher.slot_steps(),
-            );
-        }
-        return run_dispatcher_with_native_term_entry(
-            dispatcher,
-            Some(executor),
-            None,
-            parked_native_callers,
-            epoch,
-            trace_generation,
-            identity_runtime_owner,
-            quiet_refill,
-        );
-    }
-
     let native_started = std::time::Instant::now();
     let workspace = match Task::try_prepare_lexical_semantic_workspace_slot(workspace_slot) {
         Ok(workspace) => workspace,
