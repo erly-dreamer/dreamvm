@@ -37,7 +37,7 @@ impl ProcessKernel {
         environment: &Arc<crate::Environment>,
         request: dreamvm_interp::NativeLocalCallEntryRequest,
         zero_charge_lexical_root_admissions: &mut usize,
-    ) -> Result<(i32, NativeStepOutcome), ResidentSeatError> {
+    ) -> Result<NativeStepOutcome, ResidentSeatError> {
         assert_ne!(
             request.entry_mode(),
             dreamvm_interp::NativeLocalCallEntryMode::Direct,
@@ -134,7 +134,7 @@ impl ProcessKernel {
                         NativeStepOutcome::ProtocolFailure { displaced }
                     }
                 };
-                (task.interp.fcalls, outcome)
+                outcome
             })
             .expect("native execution returns the original BEAM lease");
         lease.restore_origin()?;

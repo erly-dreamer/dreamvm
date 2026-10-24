@@ -194,64 +194,68 @@ fn shutdown_retire_ports(
     first
 }
 
-/// One scheduler drive's exact reduction-accounting phase.
+/// One Task's logical budget and already published ordinary-work prefix.
 ///
-/// A resident may finish before dispatch starts, or a selected service may
-/// finish the slot before the ordinary schedule-out epilogue. Only the latter
-/// has a live budget to fold. Consuming that phase keeps the early-return and
-/// ordinary paths on one exactly-once rule.
+/// Interpreter budget and virtual work remain in `ProcessImpl`. Service may
+/// publish completed work without closing that budget. Running observations
+/// and later folds add only the suffix beyond this prefix.
 #[derive(Default)]
-struct SlotReductionAccounting {
-    open: bool,
+pub(crate) struct SlotReductionAccounting {
+    pub(crate) open: bool,
+    accounted_prefix: u64,
 }
 
 impl SlotReductionAccounting {
-    fn open(&mut self) {
-        debug_assert!(
-            !self.open,
-            "a scheduler slot opens reduction accounting once"
-        );
-        self.open = true;
-    }
-
     fn begin_turn(
         &mut self,
         process: &mut ProcessImpl,
         metrics: &dreamvm_resources::runtime_metrics::RuntimeMetrics,
     ) {
+        assert!(!self.open, "only a closed logical turn gets a fresh budget");
         process.reset_slot_reductions();
-        self.open();
+        self.open = true;
+        self.accounted_prefix = 0;
         metrics.add_context_switch();
     }
 
-    fn current_spent(&self, reported: u64) -> u64 {
-        if self.open { reported } else { 0 }
-    }
-
-    fn take_spent(&mut self, reported: u64) -> Option<u64> {
-        if !self.open {
-            return None;
+    pub(crate) fn current_spent(&self, reported: u64) -> u64 {
+        if self.open {
+            reported.saturating_sub(self.accounted_prefix)
+        } else {
+            0
         }
-        let spent = self.current_spent(reported);
-        self.open = false;
-        Some(spent)
     }
 
-    /// Fold one logical turn into its resident and VM counters exactly once.
-    /// A quiet turn may refuse if its exact backend disappears, leaving this
-    /// phase open for the real boundary to publish.
+    pub(crate) fn close(&mut self) {
+        self.open = false;
+        self.accounted_prefix = 0;
+    }
+
+    /// A postlease producer already publishes this charge to Process and VM.
+    /// Retain any earlier uncommitted suffix rather than acknowledging it too.
+    pub(crate) fn acknowledge_published_charge(&mut self, before: u64, after: u64) {
+        if self.open {
+            self.accounted_prefix = self
+                .accounted_prefix
+                .saturating_add(after.saturating_sub(before));
+        }
+    }
+
+    /// Publish the current suffix once without granting a new budget.
     fn fold(
         &mut self,
         reported: u64,
         metrics: &dreamvm_resources::runtime_metrics::RuntimeMetrics,
         charge_resident: impl FnOnce(u64) -> bool,
     ) -> bool {
-        if !self.open || !charge_resident(self.current_spent(reported)) {
+        if !self.open {
             return false;
         }
-        let spent = self
-            .take_spent(reported)
-            .expect("an admitted turn retains open accounting");
+        let spent = self.current_spent(reported);
+        if !charge_resident(spent) {
+            return false;
+        }
+        self.accounted_prefix = reported;
         metrics.add_reductions(spent);
         true
     }
@@ -283,6 +287,7 @@ impl SlotReductionAccounting {
             process.fcalls = prior;
             return None;
         }
+        self.close();
         self.begin_turn(process, metrics);
         *logical_slot_clock = logical_slot_clock.wrapping_add(1);
         #[cfg(all(feature = "beam", feature = "test-observability"))]
@@ -5985,11 +5990,11 @@ impl Scheduler {
         // future and the pending index owns its publication.
         let mut selected_trap_retry_exclusions = Vec::new();
         // No resident word, Task borrow or resource owner crosses retirement.
-        // This records only the original slot's exact identity and accounting.
+        // Logical budget accounting remains with the original Task. Only its
+        // physical slice identity, trace and timing state cross retirement.
         type SameSlotContinuation = (
             dreamvm_term::Pid,
             crate::resident_store::ResidentAddress,
-            i32,
             bool,
             std::time::Duration,
             u32,
@@ -6469,7 +6474,7 @@ impl Scheduler {
                     );
                 let pre_long_schedule_mfa = resuming_slot
                     .as_ref()
-                    .and_then(|state| state.7.clone())
+                    .and_then(|state| state.6.clone())
                     .or_else(|| {
                         long_schedule_timing_on.then(|| {
                             let module = task
@@ -6484,20 +6489,11 @@ impl Scheduler {
                 }
                 let mut post_effect = PostBeamSlotEffect::None;
                 let mut on_load_returned = false;
-                let mut schedule_trace_armed = resuming_slot.as_ref().is_some_and(|state| state.3);
+                let mut schedule_trace_armed = resuming_slot.as_ref().is_some_and(|state| state.2);
                 let mut gc_retry_seat: Option<GcRetrySeat> = None;
-                // `finish_slot!` is also used by selected service boundaries
-                // that return before the ordinary schedule-out epilogue. Arm
-                // accounting only after the true slot budget is installed, and
-                // consume it through one shared fold so every exit charges once.
-                let mut reduction_accounting = SlotReductionAccounting::default();
-                if let Some(state) = &resuming_slot {
-                    task.interp.fcalls = state.2;
-                    reduction_accounting.open();
-                }
                 macro_rules! fold_slot_reductions {
                     () => {{
-                        reduction_accounting.fold(
+                        task.reduction_accounting.fold(
                             task.interp.current_slot_reductions(),
                             &slot.env.vm_registries.runtime_metrics,
                             |spent| {
@@ -6510,7 +6506,7 @@ impl Scheduler {
                 }
                 macro_rules! finish_turn_classification {
                     () => {{
-                        if (reduction_accounting.open && task.interp.fcalls <= 0)
+                        if (task.reduction_accounting.open && task.interp.fcalls <= 0)
                             || active_kernel.process().pending_trap.is_some()
                             || matches!(
                                 &post_effect,
@@ -6632,6 +6628,11 @@ impl Scheduler {
                             on_load_terminal_effect.replace(Some(effect));
                         }
                         fold_slot_reductions!();
+                        if selected_turn_completion.get() == crate::BeamTurnCompletion::ScheduleOut
+                            || active_kernel.has_selected_terminal()
+                        {
+                            task.reduction_accounting.close();
+                        }
                         if let Some(seat) = gc_retry_seat.take() {
                             slot.pending_profile_events.restore_gc_retry_seat(seat);
                         }
@@ -7088,7 +7089,7 @@ impl Scheduler {
                         let resume_target = active_kernel
                             .process()
                             .pending_selected_introspect_requires_resume();
-                        let current_slot_spent = reduction_accounting
+                        let current_slot_spent = task.reduction_accounting
                             .current_spent(task.interp.current_slot_reductions());
                         match active_kernel.complete_running_selected_introspect(
                                 &slot.env.bifs.process_bif_table,
@@ -7186,9 +7187,19 @@ impl Scheduler {
                 // signal-cap check.
 
                 if resuming_slot.is_none() {
-                    // Reset reduction budget for this slot.
-                    reduction_accounting
-                        .begin_turn(&mut task.interp, &slot.env.vm_registries.runtime_metrics);
+                    // Service resumes the original logical allowance. A retained
+                    // post-dispatch GC finishes that original outcome before any
+                    // later executable entry can open another turn.
+                    let completing_gc = task.pending_post_dispatch_gc.as_ref()
+                        .and_then(|seat| seat[0].as_ref())
+                        .and_then(PendingGc::post_dispatch)
+                        .is_some();
+                    if !task.reduction_accounting.open && !completing_gc {
+                        task.reduction_accounting.begin_turn(
+                            &mut task.interp,
+                            &slot.env.vm_registries.runtime_metrics,
+                        );
+                    }
 
                     // Admission of the in edge gates the body, even when the tracer
                     // destination needs a later capacity retry. A published exact
@@ -7403,7 +7414,7 @@ impl Scheduler {
 
                 let mut lexical_semantic_read_used = false;
                 let mut zero_charge_lexical_root_admissions =
-                    resuming_slot.as_ref().map_or(0, |state| state.6);
+                    resuming_slot.as_ref().map_or(0, |state| state.5);
 
                 let mut selected_native_fiber_wait =
                     gc_retry_seat.as_ref().expect("an admitted GC seat")[0]
@@ -8154,7 +8165,7 @@ impl Scheduler {
                                     native_settlement.take().expect("published native outcome"),
                                     resuming_slot
                                         .as_ref()
-                                        .map_or(0, |state| state.5),
+                                        .map_or(0, |state| state.4),
                                 )));
                                 break (
                                     Err(InterpError::Yielded {
@@ -8267,7 +8278,7 @@ impl Scheduler {
 
                             {
                                 task.with_lexical_semantic_workspace_slot(
-                                    |interp, workspace_slot, home_module, parked_native_callers| {
+                                    |interp, workspace_slot, home_module, parked_native_callers, reduction_accounting| {
                                         // Every resident view is created below the Task's
                                         // higher-ranked loan. `ProcessBifCtx` is invariant
                                         // over this lifetime because it holds mutable
@@ -8446,7 +8457,7 @@ impl Scheduler {
                                                         )
                                                         .with_slot_steps(resuming_slot
                                                             .as_ref()
-                                                            .map_or(0, |state| state.5));
+                                                            .map_or(0, |state| state.4));
                                                         let result = dispatcher.with_native_resume(
                                                             |dispatcher| {
                                                                 continuation.resume_in_scope(
@@ -8471,7 +8482,7 @@ impl Scheduler {
                                                     )
                                                     .with_slot_steps(resuming_slot
                                                         .as_ref()
-                                                        .map_or(0, |state| state.5));
+                                                        .map_or(0, |state| state.4));
                                                     let result = dispatcher.with_native_resume(|dispatcher| {
                                                         continuation.resume_in_scope(
                                                             crate::SelectedNativeRunScope::with_dispatcher(
@@ -8535,7 +8546,7 @@ impl Scheduler {
                                                     )
                                                     .with_slot_steps(resuming_slot
                                                         .as_ref()
-                                                        .map_or(0, |state| state.5));
+                                                        .map_or(0, |state| state.4));
                                                     #[cfg(all(feature = "beam", feature = "test-observability"))]
                                                     crate::effect_counters::record_dispatcher_run();
                                                     match run_dispatcher_with_native_term_entry(
@@ -8578,7 +8589,7 @@ impl Scheduler {
                                             )
                                             .with_slot_steps(resuming_slot
                                                 .as_ref()
-                                                .map_or(0, |state| state.5));
+                                                .map_or(0, |state| state.4));
                                             #[cfg(all(feature = "beam", feature = "test-observability"))]
                                             crate::effect_counters::record_dispatcher_run();
                                             match run_dispatcher_with_lazy_native_term_workspace(
@@ -10342,7 +10353,7 @@ impl Scheduler {
                                     .expect(
                                         "accepted introspection retains its pre-service holder",
                                     );
-                                let current_slot_spent = reduction_accounting
+                                let current_slot_spent = task.reduction_accounting
                                     .current_spent(task.interp.current_slot_reductions());
                                 match active_kernel
                             .complete_running_selected_introspect(
@@ -10674,15 +10685,14 @@ impl Scheduler {
                                 .as_ref()
                                 .map(|(_, _, steps)| *steps)
                         })
-                        .unwrap_or_else(|| resuming_slot.as_ref().map_or(0, |state| state.5));
+                        .unwrap_or_else(|| resuming_slot.as_ref().map_or(0, |state| state.4));
                     next_same_slot.replace(Some((
                         erl_pid.clone(),
                         active_kernel.schedule_resident_address(),
-                        task.interp.fcalls,
                         schedule_trace_armed,
                         resuming_slot
                             .as_ref()
-                            .map_or(std::time::Duration::ZERO, |state| state.4)
+                            .map_or(std::time::Duration::ZERO, |state| state.3)
                             + slot_elapsed.unwrap_or_default(),
                         slot_steps,
                         zero_charge_lexical_root_admissions,
@@ -10716,14 +10726,13 @@ impl Scheduler {
                     }
                     let prior_elapsed = resuming_slot
                         .as_ref()
-                        .map_or(std::time::Duration::ZERO, |state| state.4);
+                        .map_or(std::time::Duration::ZERO, |state| state.3);
                     next_same_slot.replace(Some((
                         erl_pid.clone(),
                         active_kernel.schedule_resident_address(),
-                        task.interp.fcalls,
                         schedule_trace_armed,
                         prior_elapsed + slot_elapsed.unwrap_or_default(),
-                        resuming_slot.as_ref().map_or(0, |state| state.5),
+                        resuming_slot.as_ref().map_or(0, |state| state.4),
                         zero_charge_lexical_root_admissions,
                         pre_long_schedule_mfa.clone(),
                     )));
@@ -10734,7 +10743,7 @@ impl Scheduler {
                     elapsed
                         + resuming_slot
                             .as_ref()
-                            .map_or(std::time::Duration::ZERO, |state| state.4)
+                            .map_or(std::time::Duration::ZERO, |state| state.3)
                 });
                 #[cfg(feature = "test-observability")]
                 {
@@ -11647,22 +11656,9 @@ impl Scheduler {
                     {
                         let proc = active_kernel.process_mut();
 
-                        // Charge the collection's reduction cost to the
-                        // process now that the GC closure's `proc.heap` borrow has
-                        // released. DREAM runs the GC at the slot boundary, after
-                        // the slot's per-instruction `spent` has already folded into
-                        // `proc.reductions` (the overshoot-carry block above) and
-                        // before the next slot resets `task.interp.fcalls` to
-                        // `SLOT_BUDGET`. So the faithful charge is added directly to
-                        // the process reduction tally rather than to `fcalls` (which
-                        // the reset would discard). The effect matches OTP's
-                        // `BUMP_REDS(p, gc_cost(...))`: the GC-heavy process's
-                        // reduction count reflects the collection work, pacing it
-                        // against allocation-light processes and matching the
-                        // proportionality `process_info(reductions)` observers
-                        // expect. Scaled by the policy cost multiplier (1:1 under
-                        // `LatencyPolicy`) to stay consistent with every other
-                        // charge.
+                        // Collection already reports its completed work directly
+                        // to Process and VM counters. It is outside the retained
+                        // interpreter receipt and must not enter its later fold.
                         let gc_reds = gc_reds_cell.get();
                         if gc_reds > 0 {
                             let scaled = (gc_reds as u64)
@@ -12090,9 +12086,8 @@ impl Scheduler {
                         // already runnable at that priority. This is what prevents a tight
                         // loop in one process from starving another runnable process.
                         //
-                        // `fcalls` is reset to `SLOT_BUDGET` at the top of the next
-                        // `run_one` slot that dequeues this PID, so the budget is fresh
-                        // on resume.
+                        // A true schedule-out closes the logical allowance. A
+                        // positive-budget Service return keeps it for reentry.
                         //
                         // OTP reduction exhaustion reaches `erts_schedule` when `fcalls`
                         // goes non-positive. Loader-selected `i_yield` instead publishes
@@ -12408,6 +12403,12 @@ impl Scheduler {
                         .is_some_and(PendingGc::has_trace),
                 );
                 finish_turn_classification!();
+                fold_slot_reductions!();
+                if selected_turn_completion.get() == crate::BeamTurnCompletion::ScheduleOut
+                    || active_kernel.has_selected_terminal()
+                {
+                    task.reduction_accounting.close();
+                }
                 (slot_result, post_effect)
             };
             let process_scope = process_accounting.enter();
@@ -12463,19 +12464,18 @@ impl Scheduler {
                     assert!(matches!(&driven, Ok(Some(_))));
                     let scope = process_accounting.enter();
                     let started = std::time::Instant::now();
-                    continuation.5 = request.slot_steps();
-                    let (fcalls, outcome) = kernel
+                    continuation.4 = request.slot_steps();
+                    let outcome = kernel
                         .drive_native_local_call(
                             &continuation.0,
                             continuation.1,
                             query_environment,
                             request,
-                            &mut continuation.6,
+                            &mut continuation.5,
                         )
                         .expect("a native boundary retains its exact selected resident");
                     drop(scope);
-                    continuation.2 = fcalls;
-                    continuation.4 += started.elapsed();
+                    continuation.3 += started.elapsed();
                     same_slot_native_settlement = settle_restored_native_outcome(
                         outcome,
                         &continuation.0,
@@ -13778,32 +13778,71 @@ mod absolute_deadline_tests {
 #[cfg(test)]
 mod slot_reduction_accounting_tests {
     use super::{LatencyPolicy, SlotReductionAccounting};
+    use dreamvm_resources::runtime_metrics::RuntimeMetrics;
 
     #[test]
     fn predispatch_finish_does_not_fold_stale_budget_state() {
         let mut accounting = SlotReductionAccounting::default();
-
-        assert_eq!(accounting.take_spent(17), None);
+        let metrics = RuntimeMetrics::new();
+        assert!(!accounting.fold(17, &metrics, |_| panic!("a closed turn has no work")));
+        assert_eq!(accounting.current_spent(17), 0);
     }
 
     #[test]
-    fn ordinary_slot_exit_folds_exactly_once() {
-        let mut accounting = SlotReductionAccounting::default();
-        accounting.open();
+    fn service_folds_only_new_work_without_closing_the_allowance() {
+        let mut accounting = SlotReductionAccounting {
+            open: true,
+            accounted_prefix: 0,
+        };
+        let metrics = RuntimeMetrics::new();
+        let mut resident = 0;
+        for (reported, suffix) in [(37, 37), (37, 0), (83, 46)] {
+            assert_eq!(accounting.current_spent(reported), suffix);
+            assert!(accounting.fold(reported, &metrics, |spent| {
+                resident += spent;
+                true
+            }));
+            assert!(accounting.open);
+            assert_eq!(accounting.current_spent(reported), 0);
+        }
+        assert_eq!(resident, 83);
+        assert_eq!(metrics.reductions_total(), resident);
+        accounting.close();
+        assert!(!accounting.fold(83, &metrics, |_| panic!("closed")));
+    }
 
-        assert_eq!(accounting.take_spent(37), Some(37));
-        assert_eq!(accounting.take_spent(37), None);
+    #[test]
+    fn refused_publication_retains_the_uncommitted_suffix() {
+        let mut accounting = SlotReductionAccounting {
+            open: true,
+            accounted_prefix: 11,
+        };
+        let metrics = RuntimeMetrics::new();
+        assert!(!accounting.fold(37, &metrics, |_| false));
+        assert_eq!(accounting.current_spent(37), 26);
+        assert_eq!(metrics.reductions_total(), 0);
+    }
+
+    #[test]
+    fn published_service_work_does_not_hide_an_earlier_unfolded_suffix() {
+        let mut accounting = SlotReductionAccounting {
+            open: true,
+            accounted_prefix: 37,
+        };
+        accounting.acknowledge_published_charge(40, 45);
+        assert_eq!(accounting.current_spent(45), 3);
     }
 
     #[test]
     fn precomputed_overshoot_receipt_is_not_clamped() {
-        let mut accounting = SlotReductionAccounting::default();
-        accounting.open();
-
-        assert_eq!(
-            accounting.take_spent(LatencyPolicy::SLOT_BUDGET as u64 + 23),
-            Some(LatencyPolicy::SLOT_BUDGET as u64 + 23)
-        );
+        let mut accounting = SlotReductionAccounting {
+            open: true,
+            accounted_prefix: 37,
+        };
+        let metrics = RuntimeMetrics::new();
+        let reported = LatencyPolicy::SLOT_BUDGET as u64 + 23;
+        assert!(accounting.fold(reported, &metrics, |spent| spent == reported - 37));
+        assert_eq!(metrics.reductions_total(), reported - 37);
     }
 }
 

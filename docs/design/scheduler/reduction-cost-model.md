@@ -81,7 +81,20 @@ adding process-visible reductions.
 `process_info(self(), reductions)` includes the current turn's in-flight spend
 in addition to the cumulative count from completed turns. This makes a process
 able to observe work it has already performed without waiting for a context
-switch.
+switch. Positive-budget collection, materialization and required signal Service
+retain the same allowance. Each scheduler return publishes only newly completed
+ordinary work, and running observations add only the suffix not yet published.
+Parked and foreign observations use the original Process tally. Explicit yield,
+budget exhaustion, actual receive or asynchronous trap wait and terminal
+completion close the turn; a retained collection completion cannot open one.
+
+`Task` keeps the accounting phase and published prefix, while `ProcessImpl`
+alone keeps `fcalls` and virtual adjustment. Same-pid callback entry moves these
+owners into the child and parks its caller without a second live allowance.
+Postlease work which directly updates public counters acknowledges its debit
+in that prefix. Collection's separate direct charge stays outside this receipt.
+Physical schedule trace pairs and long-schedule timing describe execution
+slices independently of this logical budget boundary.
 
 ### BIF descriptors
 

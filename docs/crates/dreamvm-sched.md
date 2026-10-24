@@ -150,6 +150,19 @@ charges its logical work before surrendering physical allowance; private
 service slices retain anti-spin bounds. A successful process-BIF return or
 message removal honors the existing GC-desired yield before further bytecode.
 
+A Task retains its logical reduction allowance across positive-budget GC,
+materialization and signal Service returns. Its accounting phase records the
+ordinary prefix already published to Process and VM counters; running snapshots
+and subsequent folds include only the remaining suffix. `ProcessImpl` remains
+the sole owner of remaining reductions and virtual-work adjustment. True waits,
+explicit yields, exhaustion and terminal completion close that allowance.
+Postlease trace producers acknowledge their already published work, and GC
+keeps its existing direct charge. Same-pid callback application moves the
+allowance with the executing Task while its original caller parks closed.
+Complete Task movement and rollback retain that scalar accounting state.
+Physical schedule trace pairs and long-schedule timing keep their slice policy;
+an implementation-only departure grants no new logical allowance.
+
 ## Arrivals, signals, and wake invariants
 
 A logical BEAM turn parks one outgoing local process MONITOR in its existing

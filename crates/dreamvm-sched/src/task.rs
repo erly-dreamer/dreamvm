@@ -4423,6 +4423,9 @@ pub struct Task {
     /// counter. Mutated exclusively by `Dispatcher::run()` during a slot.
     pub interp: ProcessImpl,
 
+    /// Original logical allowance retained across implementation-only Service.
+    pub(crate) reduction_accounting: crate::run_loop::SlotReductionAccounting,
+
     /// The loaded module this task executes against.
     ///
     /// Tasks from the same code generation share this immutable value. Loading
@@ -4555,6 +4558,7 @@ impl Task {
         Self {
             pid,
             interp,
+            reduction_accounting: crate::run_loop::SlotReductionAccounting::default(),
             module,
             profile_runnable: false,
             pending_schedule_in: None,
@@ -4578,6 +4582,23 @@ impl Task {
             parked_native_callers: Vec::new(),
             process_apply_parent: None,
         }
+    }
+
+    /// Work already published by a postlease Service producer still consumes
+    /// the original allowance, without entering the next ordinary fold again.
+    pub(crate) fn charge_published_reductions(&mut self, cost: u32) {
+        let before = self.interp.current_slot_reductions();
+        self.interp.charge_reductions(cost);
+        self.reduction_accounting.acknowledge_published_charge(
+            before,
+            self.interp.current_slot_reductions(),
+        );
+    }
+
+    /// Move one process's allowance with its same-pid executing Task.
+    pub(crate) fn swap_reduction_turn(&mut self, other: &mut Self) {
+        self.interp.swap_slot_reductions(&mut other.interp);
+        std::mem::swap(&mut self.reduction_accounting, &mut other.reduction_accounting);
     }
 
     /// Actual caller task retained by process-owned application.
@@ -4695,6 +4716,7 @@ impl Task {
             interp,
             module,
             profile_runnable,
+            reduction_accounting,
             pending_schedule_in,
             terminal_cleanup,
             pending_post_dispatch_gc,
@@ -4755,6 +4777,7 @@ impl Task {
         let _: &Pid = pid;
         let _: &Arc<ActivatedExecutionModule> = module;
         let _: &bool = profile_runnable;
+        let _: &crate::run_loop::SlotReductionAccounting = reduction_accounting;
         let _: &Option<dreamvm_process::DirectoryGeneration> = pending_schedule_in;
         // The spare cohort is empty, so it owns neither words nor detached sources.
         let _: &Option<crate::process_kernel::TaskTerminalCleanupSpare> = terminal_cleanup;
@@ -4873,6 +4896,7 @@ impl Task {
             &'scope mut Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>,
             &'scope Arc<ActivatedExecutionModule>,
             &'scope mut Vec<crate::selected_native_execution::NativeExternalCallerControl>,
+            &'scope mut crate::run_loop::SlotReductionAccounting,
         ) -> R,
     {
         let Self {
@@ -4880,6 +4904,7 @@ impl Task {
             module,
             lexical_semantic_workspace,
             parked_native_callers,
+            reduction_accounting,
             ..
         } = self;
         lend(
@@ -4887,6 +4912,7 @@ impl Task {
             lexical_semantic_workspace,
             module,
             parked_native_callers,
+            reduction_accounting,
         )
     }
 
@@ -6389,6 +6415,7 @@ pub(crate) struct TaskOwnerMetadata {
     pid: Pid,
     module: Arc<ActivatedExecutionModule>,
     profile_runnable: bool,
+    reduction_accounting: crate::run_loop::SlotReductionAccounting,
     pending_schedule_in: Option<dreamvm_process::DirectoryGeneration>,
     terminal_cleanup: bool,
     pending_post_dispatch_gc: Option<crate::run_loop::GcRetrySeatFlight>,
@@ -6518,6 +6545,7 @@ impl Task {
             pid,
             module,
             profile_runnable,
+            reduction_accounting,
             pending_schedule_in,
             terminal_cleanup,
             pending_post_dispatch_gc,
@@ -6564,6 +6592,7 @@ impl Task {
             pid,
             module,
             profile_runnable,
+            reduction_accounting,
             pending_schedule_in,
             terminal_cleanup: terminal_cleanup.is_some(),
             pending_post_dispatch_gc,
@@ -6609,6 +6638,7 @@ impl TaskOwnerMetadata {
             pid,
             module,
             profile_runnable,
+            reduction_accounting,
             pending_schedule_in,
             terminal_cleanup: cleanup_present,
             pending_post_dispatch_gc,
@@ -6639,6 +6669,7 @@ impl TaskOwnerMetadata {
             pid,
             module,
             profile_runnable,
+            reduction_accounting,
             pending_schedule_in,
             terminal_cleanup,
             pending_post_dispatch_gc,

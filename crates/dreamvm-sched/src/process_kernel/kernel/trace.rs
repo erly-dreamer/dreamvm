@@ -158,8 +158,7 @@ impl ProcessKernel {
                                                 )
                                             },
                                         );
-                                    task.interp
-                                        .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+                                    task.charge_published_reductions(u32::try_from(work).unwrap_or(u32::MAX));
                                     prepared
                                 })
                                 .map_err(|_| ()),
@@ -899,8 +898,7 @@ impl ProcessKernel {
         let complete = pending.complete;
         let restored = self.with_beam_task_mut(pid, |task| {
             assert!(task.pending_resident_materialization.is_none());
-            task.interp
-                .charge_reductions(u32::try_from(total_work).unwrap_or(u32::MAX));
+            task.charge_published_reductions(u32::try_from(total_work).unwrap_or(u32::MAX));
             task.pending_resident_materialization
                 .set(Some(Materialization::RootlessTrace(pending)));
         });
@@ -1381,8 +1379,12 @@ impl ProcessKernel {
                 task.pending_resident_materialization.as_mut()
             {
                 use crate::task::PendingResidentOrdinarySendTrace as Trace;
-                task.interp
-                    .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+                let before = task.interp.current_slot_reductions();
+                task.interp.charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+                task.reduction_accounting.acknowledge_published_charge(
+                    before,
+                    task.interp.current_slot_reductions(),
+                );
                 let spent = u64::try_from(work).unwrap_or(u64::MAX);
                 let process = resident.process_mut();
                 process.reductions = process.reductions.saturating_add(spent);
@@ -1445,8 +1447,7 @@ impl ProcessKernel {
         }
         self.with_beam_task_mut(pid, |task| {
             assert!(task.pending_resident_materialization.is_none());
-            task.interp
-                .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+            task.charge_published_reductions(u32::try_from(work).unwrap_or(u32::MAX));
             task.pending_resident_materialization
                 .set(Some(Purpose::NameRegistry(pending)));
         })
@@ -1758,11 +1759,9 @@ impl ProcessKernel {
             ) {
                 return;
             }
-            // Slot accounting has already closed before this callback loan.
-            // Account physical callback work independently of the saturated
-            // slot counter, which the next slot resets.
-            task.interp
-                .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+            // Publish callback work directly while retaining its debit in
+            // the original logical allowance. The next fold owes no duplicate.
+            task.charge_published_reductions(u32::try_from(work).unwrap_or(u32::MAX));
             let spent = u64::try_from(work).unwrap_or(u64::MAX);
             let process = resident.process_mut();
             process.reductions = process.reductions.saturating_add(spent);
@@ -3713,8 +3712,7 @@ impl ProcessKernel {
             process.reductions = process.reductions.saturating_add(spent)
         });
         self.with_beam_task_mut(pid, |task| {
-            task.interp
-                .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX))
+            task.charge_published_reductions(u32::try_from(work).unwrap_or(u32::MAX))
         });
         if let Some(vm) = &self.vm_registries {
             vm.runtime_metrics.add_reductions(spent);

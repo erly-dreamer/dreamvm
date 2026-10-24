@@ -8188,6 +8188,16 @@ impl ProcessImpl {
         self.virtual_reduction_adjustment = 0;
     }
 
+    /// Move the original logical allowance between same-pid execution tasks.
+    #[doc(hidden)]
+    pub fn swap_slot_reductions(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.fcalls, &mut other.fcalls);
+        std::mem::swap(
+            &mut self.virtual_reduction_adjustment,
+            &mut other.virtual_reduction_adjustment,
+        );
+    }
+
     /// Completed ordinary work in the running slot, excluding virtual work.
     #[doc(hidden)]
     pub fn current_slot_reductions(&self) -> u64 {

@@ -16,6 +16,7 @@ run() ->
              fun() -> signal_flush(Dead) end,
              fun() -> cancel(Dead) end,
              fun() -> reduction_boundary(Dead) end,
+             fun() -> allocation_reduction_boundary(Dead) end,
              fun() -> link_flush(Dead) end,
              fun() -> unresolved_does_not_flush(Dead) end,
              fun live_exit/0,
@@ -138,6 +139,32 @@ reduction_boundary(Dead) ->
 
 spin(0) -> ok;
 spin(N) -> spin(N - 1).
+
+%% Copying the original message for every self-inspection forces collection
+%% and materialization Service. Those returns must consume the same logical
+%% allowance until reduction exhaustion publishes the pending MONITOR.
+allocation_reduction_boundary(Dead) ->
+    Marker = make_ref(),
+    self() ! {ordinary, Marker, lists:seq(1, 32)},
+    Ref = monitor(process, Dead, [priority, {tag, Marker}]),
+    Ready = poll_priority_monitor(Marker, Ref, 1000),
+    First = receive
+        {Marker, Ref, process, Dead, noproc} -> priority;
+        {ordinary, Marker, _} -> ordinary
+    after 0 -> missing end,
+    {allocation_reduction_boundary, Ready, First =:= priority}.
+
+poll_priority_monitor(_Marker, _Ref, 0) -> false;
+poll_priority_monitor(Marker, Ref, Attempts) ->
+    {messages, Messages} = process_info(self(), messages),
+    case lists:any(fun
+        ({Tag, Monitor, process, _, noproc}) -> Tag =:= Marker andalso Monitor =:= Ref;
+        (_) -> false
+    end, Messages) of
+        true -> true;
+        false -> poll_priority_monitor(Marker, Ref, Attempts - 1)
+    end.
+
 
 link_flush(Dead) ->
     process_flag(trap_exit, true),

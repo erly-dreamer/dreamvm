@@ -9077,7 +9077,7 @@ impl<'store> RunLease<'store> {
             caught: true,
             result: None,
         });
-        let parent = parent_storage
+        let mut parent: Box<[crate::task::ProcessApplyParent; 1]> = parent_storage
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| panic!("one preadmitted callback parent"));
@@ -9087,6 +9087,10 @@ impl<'store> RunLease<'store> {
             unreachable!()
         };
         child.interp.install_process_dictionary_for_home(dictionary);
+        let crate::task::ProcessApplyHome::Callback { caller, .. } = &mut parent[0].home else {
+            unreachable!("one original callback caller")
+        };
+        child.swap_reduction_turn(caller);
         child.process_apply_parent = Some(parent);
         self.process_mut().status = ProcessStatus::Runnable;
     }
@@ -9119,6 +9123,7 @@ impl<'store> RunLease<'store> {
         caller
             .interp
             .install_process_dictionary_for_home(child.interp.take_process_dictionary_for_home());
+        caller.swap_reduction_turn(child);
         let prior = std::mem::replace(
             &mut self.body_mut().execution,
             ResidentExecution::Active(ActiveExecution::Beam(caller)),

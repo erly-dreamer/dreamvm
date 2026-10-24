@@ -2356,8 +2356,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let spent = u64::try_from(work).unwrap_or(u64::MAX);
         resident.process_mut().reductions = resident.process().reductions.saturating_add(spent);
         vm.runtime_metrics.add_reductions(spent);
-        task.interp
-            .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+        task.charge_published_reductions(u32::try_from(work).unwrap_or(u32::MAX));
         if outcome.is_ok()
             && let crate::task::PendingResidentOrdinarySendTrace::Filter {
                 evaluation: Some(evaluation),
