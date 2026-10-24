@@ -40,6 +40,8 @@ impl RustProcess for RecordingHost {
 fn nodeup_refusal_retains_fifo_then_precedes_regsend_without_action() {
     let mut scheduler =
         Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
+    let clock = scheduler.enable_virtual_clock();
+    clock.freeze();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let net_kernel = scheduler
         .atom_table()
@@ -103,6 +105,10 @@ fn nodeup_refusal_retains_fifo_then_precedes_regsend_without_action() {
         "the recovered NodeUp is the sole published host message",
     );
 
+    let service_delay = scheduler
+        .time_until_next_timer()
+        .expect("the admitted host retains its original GeneralService deadline");
+    clock.advance(service_delay);
     scheduler.drive_context().drive_rust_hosts_for_bench();
     scheduler.test_drain_dist_inbox();
     assert_eq!(

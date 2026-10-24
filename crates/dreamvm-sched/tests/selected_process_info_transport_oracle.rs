@@ -2353,18 +2353,13 @@ fn process_info_promotion_refusal_retains_exact_request_and_source() {
             clock.advance(delay);
         }
         dreamvm_term::arm_shared_root_publication_fault_after(1);
-        for _ in 0..DRIVE_BUDGET {
-            // Admit queued sibling ingress, then observe one bounded Service
-            // pass before the full driver can retry immediate progress.
-            {
-                let mut drive = scenario.schedulers[TARGET_HOME].drive_context();
-                drive.test_drain_scheduler_inbox();
-                drive.drive_rust_hosts_for_bench();
-            }
-            if !dreamvm_term::shared_root_publication_fault_is_armed() {
-                break;
-            }
-        }
+        let scheduler = &mut scenario.schedulers[TARGET_HOME];
+        // Admit every queued sibling notice, then drain one actual resident
+        // Action frontier and one GeneralService pass. The host bench seam
+        // omits Action draining, while run_one may immediately retry a
+        // refused service before returning.
+        while scheduler.test_drain_scheduler_inbox() {}
+        scheduler.test_drain_resident_actions_and_services();
         assert!(
             !dreamvm_term::shared_root_publication_fault_is_armed(),
             "the actual result promotion reaches the armed root-publication refusal"

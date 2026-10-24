@@ -5482,6 +5482,21 @@ impl Scheduler {
         self.drain_scheduler_inbox()
     }
 
+    /// Drain one resident Action frontier and one GeneralService pass.
+    ///
+    /// This is the no-bytecode owner-service boundary used by one ordinary
+    /// scheduler slot, without its later dispatch or another immediate pass.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_drain_resident_actions_and_services(&mut self) {
+        self.kernel
+            .claim_resident_home()
+            .expect("test resident operations run on the scheduler home thread");
+        let _vm_global_guard = self.install_vm_globals();
+        self.drain_resident_signal_wakeups();
+        self.drain_pending_resident_services();
+    }
+
     /// Apply one distribution FIFO front without dispatching a resident.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
