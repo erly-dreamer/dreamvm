@@ -8362,39 +8362,45 @@ fn check_real_call_ext_original_argument_completion(prepaid: bool, initial_budge
             let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
             context.term_context = Some(&terms);
             context.vm_registries = Some(&vm);
-            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
-            // Reach the real charged instruction without running its body.
-            let image = dispatcher.cur_module.owner().dispatch_borrow();
-            let mut ip = dispatcher.process.ip;
-            let mut fcalls = dispatcher.process.fcalls;
-            while !matches!(&image.instructions[ip], Instruction::CallExt { .. }) {
-                assert!(matches!(
-                    &image.instructions[ip],
-                    Instruction::Allocate { .. }
-                        | Instruction::Line { .. }
-                        | Instruction::Label { .. }
-                ));
-                assert!(
-                    dispatcher
-                        .dispatch_instr(
-                            &image.instructions[ip],
-                            &image,
-                            fcalls,
-                            &mut ip,
-                            &mut fcalls,
-                        )
-                        .is_ok()
-                );
-            }
-            dispatcher.process.ip = ip;
-            if prepaid {
-                dispatcher.process.fcalls = fcalls - 1;
-                *dispatcher.process.gates.paid_call_source_mut() = Some(PaidCallSource {
-                    owner: Arc::clone(&dispatcher.cur_module.owner().record),
-                    ip,
-                });
-            }
+            let mut ip = process.ip;
             for pressure in [true, false] {
+                // A physical terminal saves the active owner into Process.
+                // The next Dispatcher restores that same owner and gates.
+                let mut dispatcher =
+                    test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
+                if pressure {
+                    // Reach the real charged instruction without running its
+                    // body on the first slice.
+                    let image = dispatcher.cur_module.owner().dispatch_borrow();
+                    let mut fcalls = dispatcher.process.fcalls;
+                    while !matches!(&image.instructions[ip], Instruction::CallExt { .. }) {
+                        assert!(matches!(
+                            &image.instructions[ip],
+                            Instruction::Allocate { .. }
+                                | Instruction::Line { .. }
+                                | Instruction::Label { .. }
+                        ));
+                        assert!(
+                            dispatcher
+                                .dispatch_instr(
+                                    &image.instructions[ip],
+                                    &image,
+                                    fcalls,
+                                    &mut ip,
+                                    &mut fcalls,
+                                )
+                                .is_ok()
+                        );
+                    }
+                    dispatcher.process.ip = ip;
+                    if prepaid {
+                        dispatcher.process.fcalls = fcalls - 1;
+                        *dispatcher.process.gates.paid_call_source_mut() = Some(PaidCallSource {
+                            owner: Arc::clone(&dispatcher.cur_module.owner().record),
+                            ip,
+                        });
+                    }
+                }
                 let before = dispatcher.process.fcalls;
                 if pressure {
                     dreamvm_gc::arm_alloc_pressure_cap(1, 0);
@@ -8414,8 +8420,8 @@ fn check_real_call_ext_original_argument_completion(prepaid: bool, initial_budge
                 );
                 assert_eq!(dispatcher.test_inline_stateless_bif_invocations, 0);
             }
-            dispatcher.preemptible = false;
-            dispatcher.slot_steps = 0;
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
+                .with_preemptible(false);
             let result = dispatcher
                 .run_slot()
                 .expect("the real CallExt fixture returns normally");
