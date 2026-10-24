@@ -1564,12 +1564,13 @@ impl HeapParts<'_> {
             dreamvm_term::collection_allocation_observation::CollectionAllocationPhase::Begin,
         );
         let started = Instant::now();
+        let heap_before = self.region_set.heap_word_observation();
         let before_observation = self.policy.observation(
             self.region_set,
+            heap_before,
             self.region_set.occupied_cold_record_words(),
         );
         let (young_before, old_before) = self.region_set.generation_word_lens();
-        let heap_before = self.region_set.heap_word_observation();
         let binary_young_before = self.policy.binary_vheap_policy.bin_vheap;
         let mut words = Vec::<ExecutionWord>::new();
         words
@@ -1791,14 +1792,16 @@ impl HeapParts<'_> {
                 dreamvm_term::collection_allocation_observation::CollectionAllocationPhase::Begin,
             );
         }
+        let heap_words = self.region_set.heap_word_observation();
         let before = match &phase {
             ProcessRegionCollectionAdmission::Prepare(request) => ProcessRegionCollectionBefore {
                 request: *request,
                 observation: self.policy.observation(
                     self.region_set,
+                    heap_words,
                     self.region_set.occupied_cold_record_words(),
                 ),
-                words: self.region_set.heap_word_observation(),
+                words: heap_words,
                 excluded_roots,
                 started: Instant::now(),
             },
@@ -1808,9 +1811,10 @@ impl HeapParts<'_> {
             && (before.observation
                 != self.policy.observation(
                     self.region_set,
+                    heap_words,
                     self.region_set.occupied_cold_record_words(),
                 )
-                || before.words != self.region_set.heap_word_observation()
+                || before.words != heap_words
                 || before.excluded_roots != excluded_roots)
         {
             return Err((phase, RegionSetCollectionRejection::DeferredSourceChanged));

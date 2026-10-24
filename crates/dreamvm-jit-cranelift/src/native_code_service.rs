@@ -8000,6 +8000,27 @@ mod tests {
                             )
                         {
                             let collections = scheduler.vm_registries().gc_accounting.totals().0;
+                            let caller_root_generation = if native {
+                                let heap = scheduler
+                                    .test_selected_process_heap_observation(&pid)
+                                    .expect(
+                                        "the retained caller root belongs to the selected heap",
+                                    );
+                                Some(fixture_root_generation(heap.young_len, heap.old_len))
+                            } else {
+                                None
+                            };
+                            if native
+                                && action == RetainedCallerAction::MinorGc
+                                && head == "hold_pause"
+                                && !recursive
+                            {
+                                assert_eq!(
+                                    caller_root_generation,
+                                    Some(FixtureRootGeneration::Old),
+                                    "the controlled grow_pause fixture reaches an Old caller root before Minor GC"
+                                );
+                            }
                             let old = scheduler
                                 .test_retained_native_integer_banks(&pid)
                                 .and_then(|(_, _, _, word)| word);
@@ -8030,11 +8051,30 @@ mod tests {
                                     .test_retained_native_integer_banks(&pid)
                                     .unwrap()
                                     .3;
-                                assert!(old.is_some() && rewritten.is_some());
-                                assert_ne!(
-                                    old, rewritten,
-                                    "moving collection rewrites the attached caller bank"
-                                );
+                                let old = old.expect("the retained caller bank has its root");
+                                let rewritten = rewritten
+                                    .expect("collection preserves the retained caller bank root");
+                                match (action, caller_root_generation) {
+                                    (RetainedCallerAction::MajorGc, _) => assert_ne!(
+                                        old, rewritten,
+                                        "Major GC rewrites the attached caller bank root"
+                                    ),
+                                    (
+                                        RetainedCallerAction::MinorGc,
+                                        Some(FixtureRootGeneration::Old),
+                                    ) => assert_eq!(
+                                        old, rewritten,
+                                        "Minor GC preserves the attached Old caller bank root"
+                                    ),
+                                    (
+                                        RetainedCallerAction::MinorGc,
+                                        Some(FixtureRootGeneration::Young),
+                                    ) => assert_ne!(
+                                        old, rewritten,
+                                        "Minor GC rewrites the attached Young caller bank root"
+                                    ),
+                                    _ => unreachable!("only explicit GC actions reach this branch"),
+                                }
                             }
                         }
                         let function = scheduler
@@ -8864,6 +8904,27 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FixtureRootGeneration {
+        Young,
+        Old,
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    fn fixture_root_generation(young_len: usize, old_len: usize) -> FixtureRootGeneration {
+        match (young_len, old_len) {
+            (young, 0) if young > 0 => FixtureRootGeneration::Young,
+            (0, old) if old > 0 => FixtureRootGeneration::Old,
+            _ => panic!(
+                "the controlled fixture root must occupy exactly one direct generation: \
+                 young_len={young_len}, old_len={old_len}"
+            ),
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
     fn real_scheduler_opaque_parent_term(
         native_capacity: Option<usize>,
         collect: FrozenParentCollection,
@@ -9021,6 +9082,8 @@ mod tests {
             let heap_before = scheduler
                 .test_selected_process_heap_observation(&pid)
                 .expect("the frozen parent belongs to the selected process heap");
+            let parent_generation =
+                fixture_root_generation(heap_before.young_len, heap_before.old_len);
             let collections = scheduler.vm_registries().gc_accounting.totals().0;
             match mode {
                 dreamvm_process::GcRequest::Major => {
@@ -9059,10 +9122,29 @@ mod tests {
             let rewritten_parent = scheduler
                 .test_frozen_native_integer_parent_word(&pid)
                 .expect("moving GC preserves the frozen bank before native reentry");
-            assert_ne!(
-                rewritten_parent, frozen_parent,
-                "moving GC rewrites the actual opaque parent slot while native control is frozen"
-            );
+            match (mode, parent_generation) {
+                (dreamvm_process::GcRequest::Major, _) => assert_ne!(
+                    rewritten_parent, frozen_parent,
+                    "Major GC rewrites the actual opaque parent slot while native control is frozen"
+                ),
+                (dreamvm_process::GcRequest::Minor, FixtureRootGeneration::Old) => assert_eq!(
+                    rewritten_parent, frozen_parent,
+                    "Minor GC preserves the actual Old opaque parent slot while native control is frozen"
+                ),
+                (dreamvm_process::GcRequest::Minor, FixtureRootGeneration::Young) => assert_ne!(
+                    rewritten_parent, frozen_parent,
+                    "Minor GC rewrites the actual Young opaque parent slot while native control is frozen"
+                ),
+            }
+            if matches!(collect, FrozenParentCollection::Unwinding(_))
+                && mode == dreamvm_process::GcRequest::Minor
+            {
+                assert_eq!(
+                    parent_generation,
+                    FixtureRootGeneration::Young,
+                    "the existing shallow unwind fixture retains a Young root for Minor movement"
+                );
+            }
             if matches!(collect, FrozenParentCollection::Unwinding(_)) {
                 interrupt_before = before.exits[2];
                 scheduler.test_trace_code_barrier();

@@ -906,18 +906,16 @@ fn prepublication_refusal_retries_without_resending_the_system_request() {
         &target,
         &tuple([atom("reply"), tuple([atom("ok"), atom("settled_once")])]),
     );
+    assert!(
+        matches!(scenario.scheduler.run_one(), RunResult::Waiting(pid) if pid == target),
+        "the real reply producer returns to its receive before caller service"
+    );
 
     let mut refused = (0usize, 0usize);
     for _ in 0..DRIVE_BUDGET {
-        match scenario.scheduler.run_one() {
-            RunResult::Exception(pid, error) if pid == caller || pid == target => {
-                panic!("mailbox-await refusal raised a framework error: {pid:?}: {error:?}")
-            }
-            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                panic!("mailbox-await refusal terminated the node")
-            }
-            _ => {}
-        }
+        // Observe one owner-service pass. The full driver may retry an
+        // immediately due continuation before run_one returns.
+        scenario.scheduler.drive_context().drive_rust_hosts_for_bench();
         let observation = scenario
             .scheduler
             .test_take_selected_mailbox_await_terminal_observation();

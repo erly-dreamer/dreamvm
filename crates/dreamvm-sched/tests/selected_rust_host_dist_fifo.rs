@@ -69,7 +69,8 @@ fn nodeup_refusal_retains_fifo_then_precedes_regsend_without_action() {
     });
 
     ProcessKernel::test_force_next_selected_rust_host_mailbox_prepublication_refusal();
-    let _ = scheduler.run_one();
+    // Keep publication and callback service as separate bounded owner passes.
+    scheduler.test_drain_dist_inbox();
     let observation = scheduler.test_selected_nodeup_rust_host_retry_observation(&host);
     assert_eq!(
         observation,
@@ -83,7 +84,7 @@ fn nodeup_refusal_retains_fifo_then_precedes_regsend_without_action() {
         "prepublication refusal cannot invoke the Rust host",
     );
 
-    let _ = scheduler.run_one();
+    scheduler.test_drain_dist_inbox();
     assert_eq!(
         *seen
             .lock()
@@ -102,7 +103,8 @@ fn nodeup_refusal_retains_fifo_then_precedes_regsend_without_action() {
         "the recovered NodeUp is the sole published host message",
     );
 
-    let _ = scheduler.run_one();
+    scheduler.drive_context().drive_rust_hosts_for_bench();
+    scheduler.test_drain_dist_inbox();
     assert_eq!(
         *seen
             .lock()
@@ -122,7 +124,7 @@ fn nodeup_refusal_retains_fifo_then_precedes_regsend_without_action() {
     );
 
     let regsend_dispatch_turn = (1..=4).find(|_| {
-        let _ = scheduler.run_one();
+        scheduler.drive_context().drive_rust_hosts_for_bench();
         seen.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()

@@ -5482,6 +5482,17 @@ impl Scheduler {
         self.drain_scheduler_inbox()
     }
 
+    /// Apply one distribution FIFO front without dispatching a resident.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_drain_dist_inbox(&mut self) {
+        self.kernel
+            .claim_resident_home()
+            .expect("test resident operations run on the scheduler home thread");
+        let _vm_global_guard = self.install_vm_globals();
+        self.drain_dist_inbox();
+    }
+
     /// Picks the highest-priority runnable process, runs it for one
     /// scheduler slot, and returns the outcome. Returns `RunResult::Drained`
     /// if no runnable processes remain.

@@ -724,6 +724,7 @@ impl ProcessTermScope<'_> {
     pub fn observation(&self) -> ProcessHeapObservation {
         self.policy.observation(
             self.region.owner(),
+            self.region.heap_word_observation(),
             self.region.occupied_cold_record_words(),
         )
     }

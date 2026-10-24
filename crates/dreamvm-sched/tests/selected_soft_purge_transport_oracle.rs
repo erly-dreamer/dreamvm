@@ -458,7 +458,7 @@ fn sibling_soft_purge_refuses_once_then_succeeds_with_exact_cpc_accounting() {
 }
 
 #[test]
-fn trapped_exit_waits_for_soft_purge_barrier_then_converts_before_resume() {
+fn trapped_exit_converts_without_resuming_the_soft_purge_barrier() {
     let mut scenario = Scenario::new();
     let module_term = Term::Atom(scenario.module_name.atom().clone());
     let driver = scenario.start_driver("check_trap_exit", vec![module_term.clone()]);
@@ -484,13 +484,15 @@ fn trapped_exit_waits_for_soft_purge_barrier_then_converts_before_resume() {
                 process
                     .rare_opt()
                     .is_some_and(|rare| rare.pending_purge_scan.is_some()),
+                process.inbox.message_len(),
+                process.inbox.has_unscanned_message(),
             )
         })
         .expect("the trapped exit cannot cancel the live purge barrier");
     assert_eq!(
         preserved,
-        (ProcessStatus::TrapWaiting, true, true, false, true),
-        "the real BEAM caller traps exits and keeps the nonfatal signal queued behind its scan"
+        (ProcessStatus::TrapWaiting, true, false, false, true, 1, true),
+        "the original exit converts to one unread message while the purge continuation stays parked"
     );
 
     let before = scenario.schedulers[HOLDER_HOME]

@@ -667,8 +667,12 @@ impl ProcessHeapPolicy {
             || self.binary_old_vheap_full()
     }
 
-    fn observation(&self, region: &RegionSetOwner, cold_words: usize) -> ProcessHeapObservation {
-        let words = region.heap_word_observation();
+    fn observation(
+        &self,
+        region: &RegionSetOwner,
+        words: dreamvm_term::RegionSetHeapWordObservation,
+        cold_words: usize,
+    ) -> ProcessHeapObservation {
         let cold_allocation_words = cold_words.saturating_sub(self.cold_collection_baseline_words);
         let old_full = self.old_limit != 0 && words.old_words >= self.old_limit;
         let minor_escalates =
@@ -858,6 +862,7 @@ impl ProcessHeap {
     fn observe_fields(&self) -> ProcessHeapObservation {
         self.policy.observation(
             &self.region_set,
+            self.region_set.heap_word_observation(),
             self.region_set.occupied_cold_record_words(),
         )
     }

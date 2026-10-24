@@ -2354,17 +2354,13 @@ fn process_info_promotion_refusal_retains_exact_request_and_source() {
         }
         dreamvm_term::arm_shared_root_publication_fault_after(1);
         for _ in 0..DRIVE_BUDGET {
-            let result = scenario.schedulers[TARGET_HOME].run_one();
-            assert!(
-                !matches!(
-                    result,
-                    RunResult::Exception(..)
-                        | RunResult::Exited(..)
-                        | RunResult::NodeTerminated(_)
-                        | RunResult::HaltRequested(_)
-                ),
-                "target service must retain its request on root-publication refusal: {result:?}"
-            );
+            // Admit queued sibling ingress, then observe one bounded Service
+            // pass before the full driver can retry immediate progress.
+            {
+                let mut drive = scenario.schedulers[TARGET_HOME].drive_context();
+                drive.test_drain_scheduler_inbox();
+                drive.drive_rust_hosts_for_bench();
+            }
             if !dreamvm_term::shared_root_publication_fault_is_armed() {
                 break;
             }

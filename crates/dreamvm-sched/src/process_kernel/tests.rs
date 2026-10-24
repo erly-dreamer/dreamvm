@@ -1997,7 +1997,8 @@ fn receive_trace_batch_settles_before_bound_owner_migration() {
         .nominate_pending_service(&receiver, 0, 0)
         .unwrap();
     assert!(!scheduler.is_online());
-    let _ = scheduler.run_one();
+    // Observe settlement before the full driver can advance evacuation.
+    scheduler.drive_context().drive_rust_hosts_for_bench();
     let kernel = &mut scheduler.kernel;
     kernel.with_resident_mut(&receiver, |process| process.set_scheduler_binding(1));
     assert!(
