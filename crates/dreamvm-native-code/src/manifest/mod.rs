@@ -173,6 +173,88 @@ mod tests {
         .expect("closed leaf manifest")
     }
 
+    fn selected_integer_manifest(
+        admission_schema: u32,
+        code_layout: AbiLayout,
+    ) -> Result<ArtifactManifest, ArtifactManifestError> {
+        use crate::NativeExecutionProduct;
+
+        let mut dimensions = key().dimensions().clone();
+        dimensions.product = NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21;
+        dimensions.schemas = ArtifactSchemaVersions::new(
+            ARTIFACT_MANIFEST_ENCODING_VERSION,
+            7,
+            1,
+            1,
+            admission_schema,
+            2,
+            2,
+            2,
+        );
+        let key = PersistentArtifactKey::try_new_execution_word_integer(
+            fixture_source(),
+            dimensions,
+            Fingerprint::new([0x51; 32]),
+            Fingerprint::new([0x61; 32]),
+        )
+        .expect("selected integer product carries both commitments");
+        let entry = NativeFunctionIdentity::new(2, NativeFunctionRole::ExecutionWordIntegerEntry);
+        let body = NativeFunctionIdentity::new(2, NativeFunctionRole::ExecutionWordIntegerBody);
+        let version = NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21.abi_version();
+        let requirements = ArtifactAbiRequirements::new(
+            AbiRequirement {
+                kind: AbiKind::RUNTIME_CTX,
+                minimum_version: version,
+                minimum_layout: AbiLayout::new(32, 8),
+            },
+            AbiRequirement {
+                kind: AbiKind::CODE_CTX,
+                minimum_version: version,
+                minimum_layout: code_layout,
+            },
+            AbiRequirement {
+                kind: AbiKind::NATIVE_FRAME,
+                minimum_version: version,
+                minimum_layout: AbiLayout::new(112, 8),
+            },
+            HELPER_CATALOG_VERSION,
+            NativeHelper::COUNT as u32,
+        );
+        ArtifactManifest::try_new(
+            key,
+            ArtifactObjectIdentity::from_bytes(b"object"),
+            requirements,
+            vec![
+                ArtifactDefinition::new(
+                    entry,
+                    ArtifactDefinitionLinkage::CatalogEntry,
+                    ArtifactCallConvention::SystemV,
+                    8,
+                    vec![body],
+                    Vec::new(),
+                ),
+                ArtifactDefinition::new(
+                    body,
+                    ArtifactDefinitionLinkage::InternalBody,
+                    ArtifactCallConvention::SystemV,
+                    8,
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            ],
+            Vec::new(),
+            vec![ArtifactRelocation::new(
+                entry,
+                4,
+                body,
+                ArtifactRelocationKind::PltRelative,
+                ArtifactRelocationEncoding::X86Branch,
+                32,
+                -4,
+            )],
+        )
+    }
+
     fn truncated_with_count(bytes: &[u8], offset: usize, count: usize) -> Vec<u8> {
         let mut truncated = bytes[..offset + 8].to_vec();
         truncated[offset..].copy_from_slice(&(count as u64).to_le_bytes());
@@ -392,6 +474,25 @@ mod tests {
             ),
             Err(ArtifactManifestError::RelocationOffset { .. })
         ));
+    }
+
+    #[test]
+    fn integer_manifest_admission_selects_one_exact_code_prefix_layout() {
+        selected_integer_manifest(4, AbiLayout::new(32, 8))
+            .expect("ordinary ABI 2.1 retains its exact 32-byte code prefix");
+        selected_integer_manifest(5, AbiLayout::new(40, 8))
+            .expect("forwarding admission uses its exact 40-byte code prefix");
+
+        for (admission, layout) in [
+            (4, AbiLayout::new(40, 8)),
+            (5, AbiLayout::new(32, 8)),
+            (6, AbiLayout::new(40, 8)),
+        ] {
+            assert!(matches!(
+                selected_integer_manifest(admission, layout),
+                Err(ArtifactManifestError::IntegerProductGraph)
+            ));
+        }
     }
 
     #[test]

@@ -494,7 +494,9 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
     }
     #[cfg(feature = "repeated-pure-forwarding-jit")]
     {
-        digest.update(b"forwarding-target.source-words-observers-once-debit.v1\0");
+        digest.update(
+            b"forwarding-target.source-current-words-callable-epoch-trace-generation-debugger-strict-entry-body-debit-once.v1\0",
+        );
         for value in [
             offset_of!(ArgumentForwardingTarget<'static>, valid),
             offset_of!(ArgumentForwardingTarget<'static>, source),
@@ -517,8 +519,10 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
 
 // Construct the same physical prefixes used by emission. All pointed-to
 // storage is borrowed for one synchronous call and cannot escape the loan.
+// Reader qualification outlives individual adapter borrows, so replacing its
+// target can end one bank borrow without ending the original reader.
 #[cfg(feature = "execution-word-jit")]
-pub(crate) struct IntegerEntryInputs<'borrow> {
+pub(crate) struct IntegerEntryInputs<'borrow, 'reader> {
     runtime: RuntimePrefix,
     code: CodePrefix,
     frame: FramePrefix,
@@ -527,10 +531,10 @@ pub(crate) struct IntegerEntryInputs<'borrow> {
     parents: &'borrow mut [NativeIntegerParentWord],
     metadata: &'borrow mut [u64; 4],
     machine_child: Option<MachineChildInputs<'borrow>>,
-    _forwarding_target: Option<&'borrow ArgumentForwardingTargetCell<'borrow>>,
+    _forwarding_target: Option<&'borrow ArgumentForwardingTargetCell<'reader>>,
 }
 #[cfg(feature = "execution-word-jit")]
-impl<'borrow> IntegerEntryInputs<'borrow> {
+impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
     #[allow(
         clippy::too_many_arguments,
         reason = "the exact entry borrows its independent banks and scalar inputs without another owner"
@@ -545,7 +549,7 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
         observed: u64,
         resume: u64,
         parent_count: usize,
-        forwarding_target: Option<&'borrow ArgumentForwardingTargetCell<'borrow>>,
+        forwarding_target: Option<&'borrow ArgumentForwardingTargetCell<'reader>>,
     ) -> Option<Self> {
         if parents.len() > (1 << 20) || parent_count > parents.len() {
             return None;

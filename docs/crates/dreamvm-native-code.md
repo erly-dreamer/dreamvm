@@ -508,6 +508,12 @@ exact selected prefixes and one entry-to-body local 32-bit x86 relocation.
 Historical manifests refuse these new roles. The concrete producer recomputes
 layout identity from the actual prefix types and emitted signature/exit
 contract; manifest declarations remain subject to the safe physical loader.
+For this product, admission schema 4 pairs with the exact 32-byte code context;
+the default-off repeated-forwarding candidate uses admission schema 5 and the
+exact 40-byte code context. The manifest rejects unknown admission schemas and
+either cross-pair, so an artifact cannot claim the larger prefix under the
+ordinary layout or vice versa. The provider fingerprint separately binds the
+candidate fields and guard/debit meaning.
 
 
 The sealed text descriptor admits the selected integer manifest with its

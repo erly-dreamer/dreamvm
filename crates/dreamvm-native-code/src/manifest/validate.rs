@@ -186,7 +186,15 @@ impl ArtifactManifest {
                 }
             }
             NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
-                self.validate_integer_graph(AbiLayout::new(32, 8), AbiLayout::new(112, 8))?;
+                let code_layout = match self.key.dimensions().schemas.admission() {
+                    // The ordinary ABI 2.1 entry reads only CodePrefix.target.
+                    4 => AbiLayout::new(32, 8),
+                    // The candidate binds a reader-qualified forwarding target
+                    // after the original machine-child target.
+                    5 => AbiLayout::new(40, 8),
+                    _ => return Err(ArtifactManifestError::IntegerProductGraph),
+                };
+                self.validate_integer_graph(code_layout, AbiLayout::new(112, 8))?;
             }
         }
         Ok(())

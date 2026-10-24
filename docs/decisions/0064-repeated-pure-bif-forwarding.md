@@ -29,9 +29,12 @@ the original entry plus body debit. Dynamic cost models and observer misses
 keep the existing unpaid host/interpreter path. The token ends with its reader,
 before collection, refill, suspension, publication or owner transfer.
 
-The candidate has its own code-prefix layout requirement and provider
-fingerprint. Artifacts produced for the other layout must be refused at
-build, reload and ready binding. The existing canonical BIF probe remains the
+The ordinary product keeps admission schema 4 with its exact 32-byte code
+prefix. The candidate uses admission schema 5 with its exact 40-byte code
+prefix. The manifest rejects unknown schemas and either cross-pair; the key's
+provider fingerprint also binds the candidate field layout and guard/debit
+meaning. Artifacts from the other layout therefore fail artifact admission
+before reload or ready binding. The existing canonical BIF probe remains the
 only source of append semantics; this candidate does not inspect list cells or
 add a second append implementation.
 

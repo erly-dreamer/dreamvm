@@ -676,10 +676,27 @@ impl NativeArgumentForwardingObserver<'_> {
     }
 }
 
+type NativeArgumentForwardingShape = std::cell::Cell<Option<(BifRef, [ProcessWord; 2], usize)>>;
+
 /// Exact result of the ordinary canonical forwarding probe.
+/// A projection cannot escape the reader that qualified its heap words.
+///
+/// ```compile_fail
+/// use dreamvm_interp::{NativeArgumentForwardingProjection, NativeIntegerSlot,
+///     NativeLocalCallReader};
+/// use dreamvm_term::BifRef;
+///
+/// fn escape(reader: &NativeLocalCallReader<'_, '_, '_>, bif: BifRef)
+///     -> NativeArgumentForwardingProjection<'static>
+/// {
+///     reader.probe_argument_forwarding(bif, [NativeIntegerSlot::Nil; 2])
+///         .unwrap().unwrap()
+/// }
+/// ```
 #[doc(hidden)]
 #[derive(Clone, Copy)]
-pub struct NativeArgumentForwardingProjection {
+pub struct NativeArgumentForwardingProjection<'reader> {
+    origin: &'reader NativeArgumentForwardingShape,
     /// Selected argument ordinal.
     ordinal: usize,
     /// Current resolved body debit after the ordinary latency policy.
@@ -691,7 +708,7 @@ pub struct NativeArgumentForwardingProjection {
     bif: BifRef,
 }
 
-impl NativeArgumentForwardingProjection {
+impl NativeArgumentForwardingProjection<'_> {
     /// Selected argument ordinal from the canonical probe.
     #[doc(hidden)]
     pub fn ordinal(&self) -> usize {
@@ -715,6 +732,7 @@ impl NativeArgumentForwardingProjection {
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct NativeArgumentForwardingBinding<'reader> {
+    _origin: &'reader NativeArgumentForwardingShape,
     source: u64,
     successor: u64,
     arguments: [u64; 2],
@@ -3867,7 +3885,7 @@ pub struct NativeLocalCallReader<'reader, 'owner, 'effect> {
     terms: &'reader dreamvm_term::RegionSetTermReadLoan<'owner>,
     request: &'reader NativeLocalCallEntryRequest,
     binary: std::cell::RefCell<Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>>,
-    forwarding_shape: std::cell::Cell<Option<(BifRef, [ProcessWord; 2], usize)>>,
+    forwarding_shape: NativeArgumentForwardingShape,
     forwarding_observer: Option<NativeArgumentForwardingObserver<'reader>>,
     fixed_counter_result: std::cell::Cell<Option<(ProcessWord, &'static erly_symbols::Atom)>>,
     fixed_counter_atom: std::cell::RefCell<Option<erly_symbols::Atom>>,
@@ -4150,7 +4168,7 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         &self,
         bif: BifRef,
         arguments: [NativeIntegerSlot; 2],
-    ) -> Result<Option<NativeArgumentForwardingProjection>, NativeLocalCallEntryRefusal> {
+    ) -> Result<Option<NativeArgumentForwardingProjection<'_>>, NativeLocalCallEntryRefusal> {
         if !self.argument_forwarding_allowed() || !self.argument_forwarding_observers_current() {
             return Ok(None);
         }
@@ -4203,6 +4221,7 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
                     .unwrap_or(0)
                     .min(i32::MAX as u32);
                 NativeArgumentForwardingProjection {
+                    origin: &self.forwarding_shape,
                     ordinal,
                     body_debit: cost,
                     constant_cost: table
@@ -4241,15 +4260,17 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
     /// A dynamic cost model keeps the ordinary per-call probe and deliberately
     /// cannot create a generated forwarding permission.
     #[doc(hidden)]
-    pub fn qualify_argument_forwarding_binding(
-        &self,
+    pub fn qualify_argument_forwarding_binding<'projection>(
+        &'projection self,
         source: InstructionSource,
         successor: usize,
-        projection: NativeArgumentForwardingProjection,
+        projection: NativeArgumentForwardingProjection<'projection>,
         entry_debit: i32,
         expected_epoch: u64,
-    ) -> Option<NativeArgumentForwardingBinding<'reader>> {
-        if !self.argument_forwarding_allowed() {
+    ) -> Option<NativeArgumentForwardingBinding<'projection>> {
+        if !self.argument_forwarding_allowed()
+            || !std::ptr::eq(projection.origin, &self.forwarding_shape)
+        {
             return None;
         }
         let observer = self.forwarding_observer?;
@@ -4300,7 +4321,11 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         if !projection.constant_cost || projection.body_debit != constant_body_debit {
             return None;
         }
-        let Some(debit) = u64::try_from(entry_debit)
+        let canonical_entry_debit = self.external_call_entry_cost(source).ok()?;
+        if entry_debit != canonical_entry_debit {
+            return None;
+        }
+        let Some(debit) = u64::try_from(canonical_entry_debit)
             .ok()
             .and_then(|entry| entry.checked_add(u64::from(projection.body_debit)))
         else {
@@ -4313,6 +4338,7 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
             return None;
         }
         Some(NativeArgumentForwardingBinding {
+            _origin: projection.origin,
             source: source.offset.index() as u64 + 1,
             successor: successor as u64 + 1,
             arguments: projection.arguments,
@@ -4473,7 +4499,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let vm = context.vm_registries?;
         let before = vm.selected_trace_pattern_generation.load(Ordering::Acquire);
         let trace_idle = self.selected_call_trace_is_idle();
-        let lexical_workspace_clear = context.lexical_semantics.as_ref().is_some_and(|semantic| {
+        let lexical_workspace_clear = context.lexical_semantics.as_ref().is_none_or(|semantic| {
             semantic.workspace.is_clear() && !semantic.workspace.has_instruction_barrier()
         });
         if !trace_idle

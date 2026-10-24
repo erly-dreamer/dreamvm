@@ -559,7 +559,7 @@ fn forwarding_reads(draft: &IntegerBodyDraft, params: &[Value]) -> Option<BTreeS
     let mut reads = BTreeSet::new();
     let mut sources = BTreeSet::new();
     for forwarding in &draft.forwardings {
-        if !sources.insert(forwarding.source) {
+        if !sources.insert(forwarding.source.offset.index()) {
             return None;
         }
         let successor = draft
@@ -2704,11 +2704,11 @@ mod tests {
                     function.layout.remove_inst(forwarding.debit);
                 }
                 5 => {
-                    let InstructionData::Jump { destination, .. } = &mut function.dfg.insts[jump]
-                    else {
+                    let dfg = &mut function.dfg;
+                    let InstructionData::Jump { destination, .. } = &mut dfg.insts[jump] else {
                         panic!("forwarding continues by a jump");
                     };
-                    destination.set_block(forwarding.fallback, &mut function.dfg.value_lists);
+                    destination.set_block(forwarding.fallback, &mut dfg.value_lists);
                 }
                 _ => {
                     let value = function.dfg.resolve_aliases(forwarding.successor_x[0]);

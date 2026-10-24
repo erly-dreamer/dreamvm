@@ -18,8 +18,8 @@ pub(crate) enum IntegerTextProviderError {
     Key,
     #[error("selected prepared build closure refused")]
     Prepared,
-    #[error("selected integer object backend refused")]
-    Artifact,
+    #[error("selected integer object backend refused during {stage}")]
+    Artifact { stage: &'static str },
     #[error("selected integer entry adapter refused")]
     Adapter,
     #[error("selected integer commitments differ from actual producer inputs")]
@@ -92,10 +92,24 @@ impl PreparedIntegerTextArtifactBuild {
         let mut dimensions = current_static_artifact_dimensions(runtime);
         dimensions.product =
             crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT;
-        // Admission version 7 binds the selected integer body and its
+        // Lowering schema 7 binds the selected integer body and its
         // independently verified canonical input and parent-flow contract.
-        dimensions.schemas =
-            ArtifactSchemaVersions::new(ARTIFACT_MANIFEST_ENCODING_VERSION, 7, 1, 1, 4, 2, 2, 2);
+        // Admission schema 5 identifies the candidate's larger code prefix.
+        let admission_schema = if cfg!(feature = "repeated-pure-forwarding-jit") {
+            5
+        } else {
+            4
+        };
+        dimensions.schemas = ArtifactSchemaVersions::new(
+            ARTIFACT_MANIFEST_ENCODING_VERSION,
+            7,
+            1,
+            1,
+            admission_schema,
+            2,
+            2,
+            2,
+        );
         let key = PersistentArtifactKey::try_new_execution_word_integer(
             module.metadata.source_identity,
             dimensions,
@@ -193,7 +207,9 @@ impl PreparedIntegerTextArtifactBuild {
         let plan = prepared
             .into_consumer_for_key(&key)
             .map_err(|_| Error::Prepared)?;
-        let mut object = baseline_object_module(&key).map_err(|_| Error::Artifact)?;
+        let mut object = baseline_object_module(&key).map_err(|_| Error::Artifact {
+            stage: "backend initialization",
+        })?;
         let arena =
             ArtifactModuleBindingArena::declare(&mut object, &plan).map_err(|_| Error::Prepared)?;
         let body_id = arena.definitions[&body_identity].func_id;
@@ -228,18 +244,32 @@ impl PreparedIntegerTextArtifactBuild {
             .map_err(|_| Error::Prepared)?;
         object
             .define_function(body_id, &mut body)
-            .map_err(|_| Error::Artifact)?;
+            .map_err(|_| Error::Artifact {
+                stage: "integer body definition",
+            })?;
         object
             .define_function(adapter.function, &mut adapter.context)
-            .map_err(|_| Error::Artifact)?;
+            .map_err(|_| Error::Artifact {
+                stage: "entry adapter definition",
+            })?;
         let product = object.finish();
         let mut buffer = BoundedObjectBuffer::new(Some(max_object_bytes));
         let emission = product.object.emit(&mut buffer);
-        let (bytes, _) = buffer.finish(emission).map_err(|_| Error::Artifact)?;
-        let inspected = inspect_artifact_module_object(&bytes, &plan, &BTreeMap::new())
-            .map_err(|_| Error::Artifact)?;
-        let manifest = artifact_manifest_from_inspection(&key, &bytes, &plan, &inspected)
-            .map_err(|_| Error::Artifact)?;
+        let (bytes, _) = buffer.finish(emission).map_err(|_| Error::Artifact {
+            stage: "object emission",
+        })?;
+        let inspected =
+            inspect_artifact_module_object(&bytes, &plan, &BTreeMap::new()).map_err(|_| {
+                Error::Artifact {
+                    stage: "object inspection",
+                }
+            })?;
+        let manifest =
+            artifact_manifest_from_inspection(&key, &bytes, &plan, &inspected).map_err(|_| {
+                Error::Artifact {
+                    stage: "manifest construction",
+                }
+            })?;
         let machine_child_proof = body_proof
             .seal_object(entry_proof, key.digest(), &bytes)
             .ok_or(Error::Prepared)?;

@@ -210,8 +210,15 @@ impl IntegerBodyDraft {
     #[cfg(feature = "repeated-pure-forwarding-jit")]
     pub(crate) fn live_x_after(&self, source: InstructionSource) -> Option<u8> {
         self.execution.iter().find_map(|execution| {
+            if !execution
+                .instructions()
+                .iter()
+                .any(|node| node.source == source)
+            {
+                return None;
+            }
             let live_after = live_registers_after(execution);
-            live_after.get(&source).map(x_register_mask)
+            live_after.get(&source.offset.index()).map(x_register_mask)
         })
     }
 }
@@ -675,14 +682,12 @@ struct Site {
 }
 
 #[cfg(feature = "repeated-pure-forwarding-jit")]
-fn live_registers_after(
-    execution: &CompilerExecutionIr,
-) -> BTreeMap<InstructionSource, BTreeSet<Register>> {
-    let instructions: Vec<_> = execution.instructions().collect();
+fn live_registers_after(execution: &CompilerExecutionIr) -> BTreeMap<usize, BTreeSet<Register>> {
+    let instructions = execution.instructions();
     let by_source: BTreeMap<_, _> = instructions
         .iter()
         .enumerate()
-        .map(|(index, node)| (node.source, index))
+        .map(|(index, node)| (node.source.offset.index(), index))
         .collect();
     let mut live_in = vec![BTreeSet::new(); instructions.len()];
     loop {
@@ -693,7 +698,7 @@ fn live_registers_after(
                 if let Some(target) = action
                     .target
                     .map(|coordinate| coordinate.source())
-                    .and_then(|source| by_source.get(&source).copied())
+                    .and_then(|source| by_source.get(&source.offset.index()).copied())
                 {
                     input.extend(live_in[target].iter().copied());
                 }
@@ -713,16 +718,15 @@ fn live_registers_after(
     }
     instructions
         .iter()
-        .enumerate()
-        .map(|(index, node)| {
+        .map(|node| {
             let live_after = node
                 .actions()
                 .iter()
                 .filter_map(|action| action.target.map(|coordinate| coordinate.source()))
-                .filter_map(|source| by_source.get(&source).copied())
+                .filter_map(|source| by_source.get(&source.offset.index()).copied())
                 .flat_map(|target| live_in[target].iter().copied())
                 .collect();
-            (node.source, live_after)
+            (node.source.offset.index(), live_after)
         })
         .collect()
 }
@@ -850,7 +854,7 @@ pub(crate) fn lower_integer_body(
                     y_words,
                     #[cfg(feature = "repeated-pure-forwarding-jit")]
                     live_x_after: live_after
-                        .get(&node.source)
+                        .get(&node.source.offset.index())
                         .map(x_register_mask)
                         .unwrap_or_default(),
                 },
@@ -873,7 +877,7 @@ pub(crate) fn lower_integer_body(
         executions.push(execution);
     }
     #[cfg(feature = "repeated-pure-forwarding-jit")]
-    let forwarding_sites: BTreeMap<usize, (dreamvm_bif_erlang::BifRef, usize)> = executions
+    let forwarding_sites: BTreeMap<usize, (dreamvm_term::BifRef, usize)> = executions
         .iter()
         .flat_map(|execution| execution.instructions())
         .filter_map(|node| {
@@ -909,13 +913,18 @@ pub(crate) fn lower_integer_body(
                     {
                         return None;
                     }
-                    let successor = action.target?.offset.index();
+                    let successor = action.target?.offset().index();
                     (node.source.offset.index().checked_add(1) == Some(successor)
-                        && node.source.function == action.target?.function)
-                        .then_some((bif, successor))
+                        && node.source.function == action.target?.function())
+                    .then_some((bif, successor))
                 })
                 .map(|(bif, successor)| (node.source.offset.index(), (bif, successor)))
         })
+        .collect();
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    let forwarding_successors: BTreeSet<usize> = forwarding_sites
+        .values()
+        .map(|(_, successor)| *successor)
         .collect();
     let mut publication_sources = BTreeSet::new();
     let mut external_successors = BTreeSet::new();
@@ -1050,6 +1059,8 @@ pub(crate) fn lower_integer_body(
     let mut pending_exits = Vec::new();
     #[cfg(feature = "repeated-pure-forwarding-jit")]
     let mut forwardings = Vec::new();
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    let mut source_x_entries = BTreeMap::new();
     let entry = builder.create_block();
     let fresh = builder.create_block();
     let resume_dispatch = builder.create_block();
@@ -1332,6 +1343,16 @@ pub(crate) fn lower_integer_body(
     };
     for (&ip, &block) in &blocks {
         switch_to_block(&mut builder, block, &variables);
+        #[cfg(feature = "repeated-pure-forwarding-jit")]
+        if forwarding_successors.contains(&ip) {
+            // Capture the source block's SSA entry before this instruction
+            // writes any register. Every X variable has a canonical entry
+            // definition, including slots unused by the source IR.
+            source_x_entries.insert(
+                ip,
+                std::array::from_fn(|index| builder.use_var(variables.x[index])),
+            );
+        }
         let local = local_by_ip[&ip];
         let instruction = &instructions[local];
         let site = sites[&ip];
@@ -1802,6 +1823,12 @@ pub(crate) fn lower_integer_body(
             }
             _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
         }
+    }
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    for forwarding in &mut forwardings {
+        forwarding.successor_x = *source_x_entries
+            .get(&forwarding.successor.offset.index())
+            .ok_or(RecursiveCallPublicationError::Semantic)?;
     }
     switch_to_block(&mut builder, return_dispatch, &variables);
     let coordinate = builder.block_params(return_dispatch)[0];
@@ -2580,9 +2607,10 @@ fn emit_argument_forwarding(
     let active_guard = builder.ins().brif(active, active_block, &[], fallback, &[]);
     switch_to_block(builder, active_block, variables);
 
-    let load_field = |builder: &mut FunctionBuilder<'_>, offset, field_loads| {
-        load_forwarding_field(builder, target_address, offset, field_loads)
-    };
+    let load_field =
+        |builder: &mut FunctionBuilder<'_>, offset: usize, field_loads: &mut Vec<(usize, Inst)>| {
+            load_forwarding_field(builder, target_address, offset, field_loads)
+        };
     let source = load_field(
         builder,
         core::mem::offset_of!(Target<'static>, source),
@@ -2680,7 +2708,7 @@ fn emit_argument_forwarding(
     checks.push(
         builder
             .ins()
-            .icmp(IntCC::UnsignedGreaterThan, debit_value, 0),
+            .icmp_imm(IntCC::UnsignedGreaterThan, debit_value, 0),
     );
     checks.push(builder.ins().icmp_imm(
         IntCC::UnsignedLessThanOrEqual,
@@ -2735,9 +2763,10 @@ fn emit_argument_forwarding(
             dead_x_values.push(builder.use_var(*variable));
         }
     }
-    builder.ins().jump(successor_block, &[]);
-    builder.switch_to_block(successor_block);
+    // Keep a valid edge snapshot until the successor's normal source visit
+    // supplies its actual SSA block entry.
     let successor_x = std::array::from_fn(|index| builder.use_var(variables.x[index]));
+    builder.ins().jump(successor_block, &[]);
 
     Ok(IntegerBodyForwarding {
         source: site.source,

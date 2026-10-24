@@ -9662,15 +9662,45 @@ mod tests {
                     .expect("ordinary activated append generation");
                 service.integer_entry_ready(&callable, entry_ip, arity)
             };
-            assert!(
-                ready || Instant::now() < ready_deadline,
-                "ordinary Scheduler nomination publishes the default integer head"
-            );
+            if !ready && Instant::now() >= ready_deadline {
+                let state = lock(&service.inner.state);
+                let cold = state
+                    .cold_entries
+                    .iter()
+                    .flatten()
+                    .find(|row| {
+                        row.source == source && row.entry_ip == entry_ip && row.arity == arity
+                    })
+                    .map(|row| {
+                        let policy = match row.policy {
+                            ColdEntryPolicy::Observing => "observing",
+                            ColdEntryPolicy::UnsupportedHead => "unsupported-head",
+                            ColdEntryPolicy::Pending => "pending",
+                            ColdEntryPolicy::InterpreterOnly => "interpreter-only",
+                            ColdEntryPolicy::NoDefinitions => "no-definitions",
+                        };
+                        (row.count, policy)
+                    });
+                let entry = state
+                    .find_integer_head(source, entry_ip, arity)
+                    .map(|index| match &state.entry(index).state {
+                        EntryState::Building { .. } => "building",
+                        EntryState::Owned { .. } => "owned",
+                    });
+                panic!(
+                    "ordinary Scheduler nomination did not publish the default integer head: lifecycle={:?}, counters={:?}, entry={entry:?}, cold={cold:?}",
+                    state.lifecycle, state.counters
+                );
+            }
             if !ready {
                 std::thread::yield_now();
             }
         }
 
+        let call_change = scheduler
+            .atom_table()
+            .intern("call_change")
+            .expect("call_change atom");
         let change_function = scheduler
             .atom_table()
             .intern("run_change")
@@ -9758,55 +9788,58 @@ mod tests {
         }
 
         let iterations = 4_i32;
+        #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
         let iteration_count = u64::try_from(iterations).expect("positive loop count");
         let multiple = Term::List {
             elements: vec![Term::SmallInteger(0), Term::SmallInteger(1)],
             tail: Box::new(Term::Nil),
         };
         let change_iterations = 3_i32;
+        #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
         let change_iteration_count =
             u64::try_from(change_iterations).expect("positive operand-changing loop count");
         let (native_reductions, fallback_native_reductions, change_native_reductions) = {
-            let mut run_case =
-                |function: &Atom, forward_offset: usize, iterations: i32, accumulator: &Term| {
-                    let entry = scheduler
-                        .prepare_selected_direct_entry(
-                            function.clone(),
-                            &[Term::Integer(iterations), accumulator.clone()],
-                        )
-                        .expect("ordinary append loop entry");
-                    let pid = scheduler
-                        .try_spawn_activated_boot_driver(Arc::clone(&activated), entry)
-                        .expect("ordinary append loop process");
-                    let reductions_before =
-                        scheduler.vm_registries().runtime_metrics.reductions_total();
-                    execution_word_invocation::observation::begin_forward(source, forward_offset);
-                    let mut result = None;
-                    for _ in 0..10000 {
-                        match scheduler.run_one() {
-                            RunResult::Exited(owner, SchedulerExitReason::Normal, value)
-                                if owner == pid =>
-                            {
-                                result =
-                                    Some(dreamvm_etf::owned_to_etf(value).expect("loop result"));
-                                break;
-                            }
-                            RunResult::Exited(owner, reason, _) if owner == pid => {
-                                panic!("real append loop exited abnormally: {reason:?}")
-                            }
-                            RunResult::Exception(owner, error) if owner == pid => {
-                                panic!("real append loop raised: {error:?}")
-                            }
-                            _ => {}
-                        }
-                    }
-                    (
-                        result.expect("bounded real append loop completes"),
-                        execution_word_invocation::observation::snapshot(),
-                        scheduler.vm_registries().runtime_metrics.reductions_total()
-                            - reductions_before,
+            let mut run_case = |function: &dreamvm_term::AtomIndex,
+                                forward_offset: usize,
+                                iterations: i32,
+                                accumulator: &Term| {
+                let entry = scheduler
+                    .prepare_selected_direct_entry(
+                        function.clone(),
+                        &[Term::Integer(iterations), accumulator.clone()],
                     )
-                };
+                    .expect("ordinary append loop entry");
+                let pid = scheduler
+                    .try_spawn_activated_boot_driver(Arc::clone(&activated), entry)
+                    .expect("ordinary append loop process");
+                let reductions_before =
+                    scheduler.vm_registries().runtime_metrics.reductions_total();
+                execution_word_invocation::observation::begin_forward(source, forward_offset);
+                let mut result = None;
+                for _ in 0..10000 {
+                    match scheduler.run_one() {
+                        RunResult::Exited(owner, SchedulerExitReason::Normal, value)
+                            if owner == pid =>
+                        {
+                            result = Some(dreamvm_etf::owned_to_etf(value).expect("loop result"));
+                            break;
+                        }
+                        RunResult::Exited(owner, reason, _) if owner == pid => {
+                            panic!("real append loop exited abnormally: {reason:?}")
+                        }
+                        RunResult::Exception(owner, error) if owner == pid => {
+                            panic!("real append loop raised: {error:?}")
+                        }
+                        _ => {}
+                    }
+                }
+                (
+                    result.expect("bounded real append loop completes"),
+                    execution_word_invocation::observation::snapshot(),
+                    scheduler.vm_registries().runtime_metrics.reductions_total()
+                        - reductions_before,
+                )
+            };
 
             let (actual, forwarded, native_reductions) =
                 run_case(&call_run, append_offset, iterations, &singleton);
@@ -9840,7 +9873,7 @@ mod tests {
             assert_eq!(forwarded.calls, iteration_count + 1, "{forwarded:?}");
 
             let (actual, change_forwarded, change_reductions) = run_case(
-                &change_function,
+                &call_change,
                 change_append_offset,
                 change_iterations,
                 &singleton,
@@ -9931,11 +9964,13 @@ mod tests {
             .atom_table()
             .intern("call_run")
             .expect("interpreter call_run atom");
-        let interpreter_change_function = interpreter
+        let interpreter_call_change = interpreter
             .atom_table()
-            .intern("run_change")
-            .expect("interpreter operand-changing atom");
-        let mut run_interpreter_case = |function: &Atom, iterations: i32, accumulator: &Term| {
+            .intern("call_change")
+            .expect("interpreter call_change atom");
+        let mut run_interpreter_case = |function: &dreamvm_term::AtomIndex,
+                                        iterations: i32,
+                                        accumulator: &Term| {
             let entry = interpreter
                 .prepare_selected_direct_entry(
                     function.clone(),
@@ -9984,7 +10019,7 @@ mod tests {
             "forwarding preserves the whole-call reduction total"
         );
         let (interpreter_actual, interpreter_change_reductions) =
-            run_interpreter_case(&interpreter_change_function, change_iterations, &singleton);
+            run_interpreter_case(&interpreter_call_change, change_iterations, &singleton);
         assert_eq!(interpreter_actual, singleton);
         assert_eq!(
             change_native_reductions, interpreter_change_reductions,

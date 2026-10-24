@@ -1738,7 +1738,7 @@ fn execute(
                     }
                     None => (None, 0, None, None),
                 };
-            let child_contexts = match child_inputs.as_mut() {
+            let mut child_contexts = match child_inputs.as_mut() {
                 Some(inputs) => {
                     if !inputs.refresh() {
                         return Err(());
