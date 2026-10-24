@@ -16,11 +16,11 @@
 //! Typed mismatches go to channel-specific foreign callbacks. After an
 //! envelope selects a callback channel, payload projection or storage refusals
 //! go to its typed decode-rejection callback, whose default stops with
-//! `system_limit` or `badarg`. Storage refusal while selecting the envelope
-//! stops with `system_limit` before a callback channel exists. Unknown calls
-//! stop with `{bad_call, Request}`, and unknown casts and info messages are
-//! dropped. Override the relevant callback when an open protocol is
-//! intentional.
+//! `system_limit` or `badarg`. Before a callback channel is selected, storage
+//! refusal stops with `system_limit`, and failure to publish a magic-reference
+//! recovery edge stops with `badarg`. Unknown calls stop with
+//! `{bad_call, Request}`, and unknown casts and info messages are dropped.
+//! Override the relevant callback when an open protocol is intentional.
 
 use std::future::Future;
 use std::marker::PhantomData;
@@ -1022,13 +1022,27 @@ impl<S> TypedAction<S> {
     }
 }
 
-fn decode_rejection_exit_reason(rejection: &OwnedDecodeRejection) -> OwnedTerm {
-    let reason = if matches!(rejection, OwnedDecodeRejection::Storage) {
+pub(crate) fn open_envelope_decode_rejection_exit_atom(
+    rejection: &OwnedDecodeRejection,
+) -> Option<&'static str> {
+    match rejection {
+        OwnedDecodeRejection::Storage | OwnedDecodeRejection::MagicReference => {
+            Some(decode_rejection_exit_atom(rejection))
+        }
+        _ => None,
+    }
+}
+
+fn decode_rejection_exit_atom(rejection: &OwnedDecodeRejection) -> &'static str {
+    if matches!(rejection, OwnedDecodeRejection::Storage) {
         "system_limit"
     } else {
         "badarg"
-    };
-    OwnedTerm::portable_atom(Atom::known(reason))
+    }
+}
+
+fn decode_rejection_exit_reason(rejection: &OwnedDecodeRejection) -> OwnedTerm {
+    OwnedTerm::portable_atom(Atom::known(decode_rejection_exit_atom(rejection)))
 }
 
 /// Owned BEAM inputs and one-shot state continuation for a typed callback.
@@ -2488,25 +2502,21 @@ async fn serve_typed_owned<T: TypedGenServer>(
     match delivery {
         OpenGenServerDelivery::DecodeRejected { source, rejection } => {
             crate::process_tier::retire_native_home_value(source);
-            match rejection {
-                OwnedDecodeRejection::Storage => {
-                    apply_action(
-                        tx,
-                        timer,
-                        pid,
-                        reply_router,
-                        service,
-                        TypedAction::Stop {
-                            reason: OwnedTerm::portable_atom(Atom::known("system_limit")),
-                        },
-                    )
-                    .await
-                }
-                rejection => {
-                    crate::process_tier::retire_native_home_value(rejection);
-                    panic!("open typed gen-server decoder rejected its envelope invariant")
-                }
-            }
+            let Some(reason) = open_envelope_decode_rejection_exit_atom(&rejection) else {
+                crate::process_tier::retire_native_home_value(rejection);
+                panic!("open typed gen-server decoder rejected its envelope invariant")
+            };
+            apply_action(
+                tx,
+                timer,
+                pid,
+                reply_router,
+                service,
+                TypedAction::Stop {
+                    reason: OwnedTerm::portable_atom(Atom::known(reason)),
+                },
+            )
+            .await
         }
         OpenGenServerDelivery::Call { msg, from } => {
             let dispatch = T::Calls::dispatch_owned(
@@ -3050,6 +3060,24 @@ mod selected_decode_tests {
                 .as_portable_atom()
                 .map(Atom::as_str),
             Some("badarg")
+        );
+    }
+
+    #[test]
+    fn open_envelope_policy_returns_only_bounded_exit_atoms() {
+        // Both raw and typed service drivers use this shared owner policy.
+        assert_eq!(
+            open_envelope_decode_rejection_exit_atom(&OwnedDecodeRejection::Storage),
+            Some("system_limit")
+        );
+        assert_eq!(
+            open_envelope_decode_rejection_exit_atom(&OwnedDecodeRejection::MagicReference),
+            Some("badarg")
+        );
+        assert_eq!(
+            open_envelope_decode_rejection_exit_atom(&OwnedDecodeRejection::Projection),
+            None,
+            "other causes remain invariant failures in both service drivers"
         );
     }
 }

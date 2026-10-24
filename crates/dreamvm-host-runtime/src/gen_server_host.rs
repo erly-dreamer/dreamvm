@@ -8,6 +8,11 @@
 //! Initialization runs before the drive task starts. A failed initialization
 //! removes the registered name and process slot. Callback panics become BEAM
 //! exit reasons so links, monitors, and supervisors observe the failure.
+//!
+//! Before a callback channel is known, envelope storage refusal stops the
+//! service with `system_limit`; refusal to publish a magic-reference recovery
+//! edge stops it with `badarg`. Both raw and typed drivers retire the exact
+//! envelope before stopping.
 
 use std::future::Future;
 use std::marker::PhantomData;
@@ -2474,25 +2479,23 @@ async fn serve_one_facade_owned<G: RawGenServer>(
     match delivery {
         OpenGenServerDelivery::DecodeRejected { source, rejection } => {
             crate::process_tier::retire_native_home_value(source);
-            match rejection {
-                dreamvm_nif::OwnedDecodeRejection::Storage => {
-                    apply_selected_facade_action::<G>(
-                        tx,
-                        timer,
-                        pid,
-                        state.reply_router,
-                        raw::Action::Stop {
-                            reason: EtfTerm::Atom(Atom::known("system_limit")),
-                            state: state.inner,
-                        },
-                    )
-                    .await
-                }
-                rejection => {
-                    crate::process_tier::retire_native_home_value(rejection);
-                    panic!("open gen-server decoder rejected its envelope invariant")
-                }
-            }
+            let Some(reason) =
+                crate::typed_gen_server::open_envelope_decode_rejection_exit_atom(&rejection)
+            else {
+                crate::process_tier::retire_native_home_value(rejection);
+                panic!("open gen-server decoder rejected its envelope invariant")
+            };
+            apply_selected_facade_action::<G>(
+                tx,
+                timer,
+                pid,
+                state.reply_router,
+                raw::Action::Stop {
+                    reason: EtfTerm::Atom(Atom::known(reason)),
+                    state: state.inner,
+                },
+            )
+            .await
         }
         OpenGenServerDelivery::Call { msg, from } => {
             let caller = from.caller().to_erly();

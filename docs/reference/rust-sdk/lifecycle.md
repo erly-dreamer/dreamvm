@@ -70,6 +70,10 @@ for storage refusal and `badarg` for other codec refusals. A call callback
 uses its ordinary reply action and can inspect or retain the rejected request.
 See [Messaging](messaging.md) and [Terms and the Rust codec](terms-and-codec.md).
 
+Before either raw or typed callback channel is selected, an envelope storage
+refusal stops the service with `system_limit`; a failure to publish a required
+magic-reference recovery edge stops it with `badarg`.
+
 ## BEAM exceptions in Rust
 
 `Node::eval` runs an MFA in a fresh BEAM process. If that code raises, the
