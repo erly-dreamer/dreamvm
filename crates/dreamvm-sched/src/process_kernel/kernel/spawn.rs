@@ -580,7 +580,6 @@ impl ProcessKernel {
     /// Clone the scheduler-thread child-spawn sender.
     #[must_use]
     pub fn spawn_child_sender(&self) -> crate::spawn_child::ChildRequestSender {
-        self.external_ingress_active.store(true, Ordering::Relaxed);
         let sender = crate::spawn_child::ChildRequestSender::new(
             self.spawn_child_tx.clone(),
             self.selected_ingress_gate.clone(),

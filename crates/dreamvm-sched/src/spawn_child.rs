@@ -5305,7 +5305,9 @@ mod tests {
             .expect("the ingress wake test runtime starts");
         let _entered = runtime.enter();
         let mut kernel = crate::ProcessKernel::new();
+        assert!(!kernel.external_ingress_is_active());
         let sender = kernel.spawn_child_sender();
+        assert!(!kernel.external_ingress_is_active());
         let plan = ChildPlan::new(
             SpawnOpts::default(),
             Box::new(|admission, _receiver| {
@@ -5316,6 +5318,7 @@ mod tests {
         std::thread::spawn(move || sender.send(request).expect("the child lane remains open"))
             .join()
             .expect("the child producer publishes its request");
+        assert!(!kernel.external_ingress_is_active());
 
         // Publication before park retains a permit when the child lane is
         // the kernel's only off-owner producer.
@@ -5325,6 +5328,42 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(2),
             "child publication wakes its owner before the idle backstop"
         );
+        assert!(kernel.take_one_spawn_child_request().is_some());
+    }
+
+    #[test]
+    fn first_child_publication_wakes_a_dormant_process_kernel() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("the ingress wake test runtime starts");
+        let _entered = runtime.enter();
+        let mut kernel = crate::ProcessKernel::new();
+        let sender = kernel.spawn_child_sender();
+        assert!(!kernel.external_ingress_is_active());
+        let plan = ChildPlan::new(
+            SpawnOpts::default(),
+            Box::new(|admission, _receiver| {
+                admission.seat_rust_process(IdleProcess, ChildConfig::new("wake-child"))
+            }),
+        );
+        let (request, _reply) = SpawnChildRequest::new_blocking(plan);
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            sender.send(request).expect("the child lane remains open");
+        });
+
+        let started = std::time::Instant::now();
+        kernel.park_for_io_public(10_000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the first child publication wakes its owner before the idle backstop"
+        );
+        producer
+            .join()
+            .expect("the child producer publishes its request");
+        assert!(!kernel.external_ingress_is_active());
         assert!(kernel.take_one_spawn_child_request().is_some());
     }
 

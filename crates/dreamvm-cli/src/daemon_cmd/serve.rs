@@ -1007,6 +1007,8 @@ pub(super) async fn run_until_signal(
     // wait for the five-second idle backstop before the scheduler applies the
     // prepared module.
     let scheduler_notify = scheduler.scheduler_inbox_notify();
+    // Host effects and child lifecycle requests publish to this existing wake.
+    let ingress_notify = scheduler.host_runtime_wake_notify();
     // Active-mode socket-delivery wake signal. A socket reader task that pushes
     // a `SocketMessage` (an `{active, once|true|N}` delivery to a parked
     // `receive {tcp, S, _}`) fires this so the idle select drains the delivery
@@ -1294,15 +1296,17 @@ pub(super) async fn run_until_signal(
             //   4. Scheduler-inbox notify -- cross-scheduler work or an
             //      off-thread module preparation completed; loop immediately
             //      so run_one applies it.
-            //   5. Socket-delivery notify -- a socket reader task pushed an
+            //   5. Ingress notify: a host effect or child lifecycle request
+            //      was published; loop immediately so run_one applies it.
+            //   6. Socket-delivery notify: a socket reader task pushed an
             //      active-mode `SocketMessage` (an `{active, once|true|N}`
             //      delivery to a parked `receive {tcp, S, _}`); loop immediately
             //      so deliver_async_io_messages drains it. Unlike a raw inbound
-            //      dist frame (arm 5's concern), this IS event-driven: the reader
+            //      dist frame, this IS event-driven: the reader
             //      fires the notify the moment it buffers a read, so a parked
             //      idle scheduler does not wait out the re-poll -- the fix for
             //      the `{active, once}` stall that blocked ssh handshakes.
-            //   6. Idle re-poll deadline -- the wait that bounds how long an
+            //   7. Idle re-poll deadline: the wait that bounds how long an
             //      INBOUND dist frame can sit unread in a peer's socket buffer.
             //
             // Why arm 3 is NOT enough for inbound frames: `dist_notify` is
@@ -1319,7 +1323,7 @@ pub(super) async fn run_until_signal(
             //
             // With zero connected peers there is nothing to poll, so the longer
             // `idle_timeout` backstop is used to keep a quiescent single node
-            // from spinning (it still wakes promptly on arm 1/2/3).
+            // from spinning while the event notifications still wake it promptly.
             let idle_wait = if distribution.node().nodes_connected().is_empty() {
                 idle_timeout
             } else {
@@ -1336,6 +1340,7 @@ pub(super) async fn run_until_signal(
                 _ = distribution.wait_listener_ready(), if distribution.listener_is_running() => {}
                 _ = dist_notify.notified() => {}
                 _ = scheduler_notify.notified() => {}
+                _ = ingress_notify.notified() => {}
                 _ = socket_notify.notified() => {}
                 _ = tokio::time::sleep(idle_wait) => {}
             }

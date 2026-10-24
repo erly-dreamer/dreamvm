@@ -1485,6 +1485,15 @@ impl ProcessKernel {
         {
             return Some(request);
         }
+        // Request retirement owns a finite Inbox prefix. Reserve its existing
+        // lazy receive-table storage before the alias or monitor can publish;
+        // refusal leaves this exact request at the FIFO head.
+        let cleanup_storage = self.with_resident_mut(&caller, |process| {
+            process.inbox.try_reserve_native_request_cleanup_frontier()
+        });
+        if !matches!(cleanup_storage, Some(Ok(()))) {
+            return Some(request);
+        }
         let alias = match self
             .state
             .reserve_selected_process_alias(request.reference.clone(), caller.clone())

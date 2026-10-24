@@ -1114,8 +1114,9 @@ impl ProcessKernel {
             .next_request_deadline()
             .map(|deadline| wait.min(deadline.saturating_duration_since(Instant::now())))
             .unwrap_or(wait);
-        if self.external_ingress_active.load(Ordering::Relaxed)
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        // Child lifecycle publication shares this wake without activating
+        // host ingress. Always arm it so the first publication can wake park.
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
             && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         {
             let ingress = &self.external_ingress_notify;

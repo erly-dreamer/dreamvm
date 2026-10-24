@@ -1076,6 +1076,9 @@ pub struct RecvMarkerTable {
     pub next_token: i64,
     /// Monotonic counter for allocation ordering.
     pub next_alloc_order: u64,
+    /// Fixed ordinary Inbox prefix admitted for one selected request cleanup.
+    /// This owner is independent of the bounded selective-receive marker slots.
+    native_request_cleanup_end: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1152,10 +1155,6 @@ pub struct Inbox {
     /// Visible inner message queues, distinct from the fetched middle prefix.
     receive_inner_end: usize,
     priority_receive_inner_end: usize,
-    /// Fixed ordinary Inbox prefix admitted after request alias shutdown.
-    /// Positions follow the same physical insertion/removal law as receives;
-    /// later arrivals and the independent priority lane cannot extend it.
-    native_request_cleanup_end: Option<usize>,
     /// Packed count of [`InboxEntry::Message`] entries and the exact number of
     /// in-place term slots [`Self::visit_roots_mut`] will expose from on-heap
     /// messages and their live sequence-trace labels.
@@ -1331,8 +1330,6 @@ impl Inbox {
             priority_receive_private_end: 0,
             receive_inner_end: 0,
             priority_receive_inner_end: 0,
-            native_request_cleanup_end: None,
-
             message_counts: InboxMessageCounts::default(),
             deferred_message_count: 0,
             signal_count: 0,
@@ -2165,19 +2162,51 @@ impl Inbox {
         })
     }
 
+    /// Admit the cold receive-table owner for one future request cleanup.
+    ///
+    /// This reserves the table independently of its fixed marker slots so an
+    /// empty Inbox and a table with all required markers both have capacity.
+    /// Call before publishing the request alias or monitor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if storage for the receive table cannot be reserved.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "admission reports only whether the existing receive table can be reserved"
+    )]
+    pub fn try_reserve_native_request_cleanup_frontier(&mut self) -> Result<(), ()> {
+        if self.recv_markers.is_none() {
+            self.recv_markers = Some(RecvMarkerTableBox::try_new()?);
+        }
+        Ok(())
+    }
+
     /// Freeze already published ordinary mail for one owner-managed request
     /// cleanup. Retrying admission preserves the original cutoff. Deferred
     /// payload placeholders already in this prefix retain their positions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if receive-table storage was not admitted before publication.
     #[doc(hidden)]
     pub fn begin_native_request_cleanup(&mut self) -> bool {
-        if self.native_request_cleanup_end.is_some() {
+        let table = self
+            .recv_markers
+            .as_ref()
+            .expect("request cleanup receive-table storage was admitted before publication");
+        if table.native_request_cleanup_end.is_some() {
             return false;
         }
         // Place the already normalized suffix behind the same owner fetch
         // frontier. Later Arrival fronts insert at or beyond this cutoff;
         // they cannot be moved into the old cleanup prefix.
         self.fetch_normalized_receive_prefix();
-        self.native_request_cleanup_end = Some(self.entries.len());
+        self.recv_markers
+            .as_mut()
+            .expect("admitted request cleanup storage remains installed")
+            .native_request_cleanup_end = Some(self.entries.len());
         true
     }
 
@@ -2185,7 +2214,9 @@ impl Inbox {
     /// through ordinary receive and trace settlement.
     #[doc(hidden)]
     pub fn finish_native_request_cleanup(&mut self) {
-        self.native_request_cleanup_end = None;
+        if let Some(table) = self.recv_markers.as_mut() {
+            table.native_request_cleanup_end = None;
+        }
     }
 
     /// An accepted payload in the cleanup prefix still needs its original
@@ -2193,10 +2224,18 @@ impl Inbox {
     /// while such a placeholder remains.
     #[doc(hidden)]
     pub fn native_request_cleanup_has_deferred(&self) -> bool {
-        self.native_request_cleanup_end.is_some_and(|end| {
-            self.entries.iter().take(end).any(|entry| matches!(entry,
-                InboxEntry::Signal(signal) if matches!(signal.as_ref(), Signal::DeferredMessage { .. })))
-        })
+        self.recv_markers
+            .as_ref()
+            .and_then(|table| table.native_request_cleanup_end)
+            .is_some_and(|end| {
+                self.entries.iter().take(end).any(|entry| {
+                    matches!(
+                        entry,
+                        InboxEntry::Signal(signal)
+                            if matches!(signal.as_ref(), Signal::DeferredMessage { .. })
+                    )
+                })
+            })
     }
 
     /// Scan only the frozen ordinary prefix. Priority mail is never selected
@@ -2205,7 +2244,11 @@ impl Inbox {
         &self,
         cursor: &mut ResidentMailboxAwaitCursor,
     ) -> Result<Option<ResidentMailboxAwaitCandidate>, ResidentReceiveCandidateRejection> {
-        let Some(end) = self.native_request_cleanup_end else {
+        let Some(end) = self
+            .recv_markers
+            .as_ref()
+            .and_then(|table| table.native_request_cleanup_end)
+        else {
             return Err(ResidentReceiveCandidateRejection::Stale);
         };
         let generation = self.receive_generation()?;
@@ -2905,7 +2948,11 @@ impl Inbox {
     }
 
     fn adjust_receive_for_ordinary_removal(&mut self, index: usize) {
-        if let Some(end) = self.native_request_cleanup_end.as_mut() {
+        if let Some(end) = self
+            .recv_markers
+            .as_mut()
+            .and_then(|table| table.native_request_cleanup_end.as_mut())
+        {
             *end = end.saturating_sub(usize::from(index < *end));
         }
         self.receive_private_end = self
@@ -2965,7 +3012,10 @@ impl Inbox {
     }
 
     fn adjust_native_request_cleanup_for_insertion(&mut self, index: usize) {
-        if let Some(end) = self.native_request_cleanup_end.as_mut()
+        if let Some(end) = self
+            .recv_markers
+            .as_mut()
+            .and_then(|table| table.native_request_cleanup_end.as_mut())
             && index < *end
         {
             *end += 1;
@@ -3017,7 +3067,6 @@ impl Inbox {
             priority_receive_private_end,
             receive_inner_end,
             priority_receive_inner_end,
-            native_request_cleanup_end,
             message_counts,
             deferred_message_count,
             signal_count,
@@ -3037,7 +3086,6 @@ impl Inbox {
         let _: &mut usize = priority_receive_private_end;
         let _: &mut usize = receive_inner_end;
         let _: &mut usize = priority_receive_inner_end;
-        let _: &mut Option<usize> = native_request_cleanup_end;
         let _: &mut InboxMessageCounts = message_counts;
         let _: &mut usize = deferred_message_count;
         let _: &mut usize = signal_count;
@@ -4271,6 +4319,13 @@ mod receive_fetch_tests;
 mod request_cleanup_tests {
     use super::*;
 
+    fn begin_cleanup(inbox: &mut Inbox) -> bool {
+        inbox
+            .try_reserve_native_request_cleanup_frontier()
+            .expect("request cleanup receive storage is admitted");
+        inbox.begin_native_request_cleanup()
+    }
+
     fn publish(inbox: &mut Inbox, value: i64, priority: bool) {
         let word = dreamvm_term::execution_word_proof().small(value).unwrap();
         let reservation = inbox
@@ -4280,16 +4335,81 @@ mod request_cleanup_tests {
     }
 
     #[test]
+    fn empty_inbox_admits_cleanup_storage_without_consuming_a_marker() {
+        let mut inbox = Inbox::new();
+        assert!(inbox.recv_markers.is_none());
+        inbox
+            .try_reserve_native_request_cleanup_frontier()
+            .expect("the empty inbox admits its cold cleanup owner");
+        let table = inbox.recv_markers.as_ref().unwrap();
+        assert!(
+            table
+                .slots
+                .iter()
+                .all(|slot| slot.state == RecvMarkerState::Free)
+        );
+        assert!(table.native_request_cleanup_end.is_none());
+
+        assert!(inbox.begin_native_request_cleanup());
+        assert_eq!(
+            inbox
+                .recv_markers
+                .as_ref()
+                .unwrap()
+                .native_request_cleanup_end,
+            Some(0)
+        );
+        assert!(!inbox.begin_native_request_cleanup());
+        inbox.finish_native_request_cleanup();
+        assert!(
+            inbox
+                .recv_markers
+                .as_ref()
+                .unwrap()
+                .native_request_cleanup_end
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cleanup_frontier_does_not_consume_or_limit_required_markers() {
+        let mut inbox = Inbox::new();
+        for index in 0..RECV_MARKER_BLOCK_SIZE {
+            assert!(inbox.reserve_required_recv_marker([index as u32, 0, 0]));
+        }
+        assert!(
+            inbox
+                .recv_markers
+                .as_ref()
+                .unwrap()
+                .slots
+                .iter()
+                .all(|slot| matches!(slot.state, RecvMarkerState::RequiredPending { .. }))
+        );
+
+        inbox
+            .try_reserve_native_request_cleanup_frontier()
+            .expect("the cleanup frontier is independent of all marker slots");
+        assert!(begin_cleanup(&mut inbox));
+        assert!(
+            inbox
+                .recv_markers
+                .as_ref()
+                .unwrap()
+                .slots
+                .iter()
+                .all(|slot| matches!(slot.state, RecvMarkerState::RequiredPending { .. }))
+        );
+    }
+
+    #[test]
     fn cleanup_does_not_follow_later_ordinary_or_priority_arrivals() {
         let mut inbox = Inbox::new();
         publish(&mut inbox, 1, false);
-        assert!(inbox.begin_native_request_cleanup());
+        assert!(begin_cleanup(&mut inbox));
         publish(&mut inbox, 2, false);
         publish(&mut inbox, 3, true);
-        assert!(
-            !inbox.begin_native_request_cleanup(),
-            "retry retains the first cutoff"
-        );
+        assert!(!begin_cleanup(&mut inbox), "retry retains the first cutoff");
         let mut cursor = inbox.resident_mailbox_await_cursor().unwrap();
         let first = inbox
             .next_native_request_cleanup_candidate(&mut cursor)
@@ -4319,7 +4439,7 @@ mod request_cleanup_tests {
         let mut inbox = Inbox::new();
         publish(&mut inbox, 1, false);
         publish(&mut inbox, 2, false);
-        inbox.begin_native_request_cleanup();
+        begin_cleanup(&mut inbox);
         publish(&mut inbox, 3, false);
         let mut cursor = inbox.resident_mailbox_await_cursor().unwrap();
         inbox.remove_entry(0);
@@ -4345,7 +4465,7 @@ mod request_cleanup_tests {
             id: 1,
             publication: None,
         });
-        inbox.begin_native_request_cleanup();
+        begin_cleanup(&mut inbox);
         publish(&mut inbox, 2, false);
         assert!(inbox.native_request_cleanup_has_deferred());
         let mut cursor = inbox.resident_mailbox_await_cursor().unwrap();

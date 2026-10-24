@@ -1945,7 +1945,7 @@ impl ProcessKernel {
         self.external_ingress_notify_handle()
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(any(test, feature = "beam"))]
     pub(crate) fn external_ingress_is_active(&self) -> bool {
         self.external_ingress_active.load(Ordering::Relaxed)
     }
