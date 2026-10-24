@@ -1303,6 +1303,27 @@ impl TermBuildNode {
                     .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 Ok(placement)
             }
+            Self::FlatMap { pair_count, .. } => {
+                let placement = TermBuildNodePlacement::Direct {
+                    offset: *direct_words,
+                    kind: DirectKind::Boxed,
+                };
+                let map_words = pair_count
+                    .checked_add(3)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let key_tuple_words = if *pair_count == 0 {
+                    0
+                } else {
+                    pair_count
+                        .checked_add(1)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?
+                };
+                *direct_words = direct_words
+                    .checked_add(map_words)
+                    .and_then(|words| words.checked_add(key_tuple_words))
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                Ok(placement)
+            }
             Self::Binary { payload, .. } => {
                 let payload = payload
                     .as_ref()
@@ -1351,14 +1372,15 @@ impl TermBuildNode {
         }
     }
 
-    pub(super) fn selected_seal_direct_shape(
+    pub(super) fn selected_seal_direct_shapes(
         &self,
-    ) -> Result<Option<(DirectStartShape, usize)>, RegionSetTermBuildRejection> {
+    ) -> Result<[(DirectStartShape, usize); 2], RegionSetTermBuildRejection> {
+        let empty = (DirectStartShape::Vacant, 0);
         match self {
-            Self::Tuple { fields } if fields.is_empty() => Ok(None),
-            Self::TupleUpdate { fields, .. } if fields.is_empty() => Ok(None),
-            Self::Cons { .. } => Ok(Some((DirectStartShape::Cons, 2))),
-            Self::Tuple { .. } | Self::TupleUpdate { .. } => Ok(Some((
+            Self::Tuple { fields } if fields.is_empty() => Ok([empty; 2]),
+            Self::TupleUpdate { fields, .. } if fields.is_empty() => Ok([empty; 2]),
+            Self::Cons { .. } => Ok([(DirectStartShape::Cons, 2), empty]),
+            Self::Tuple { .. } | Self::TupleUpdate { .. } => Ok([(
                 DirectStartShape::Boxed,
                 match self {
                     Self::Tuple { fields } => fields.len(),
@@ -1367,8 +1389,30 @@ impl TermBuildNode {
                 }
                 .checked_add(1)
                 .ok_or(RegionSetTermBuildRejection::Capacity)?,
-            ))),
-            Self::BinaryView { .. } => Ok(Some((DirectStartShape::Boxed, 6))),
+            ), empty]),
+            Self::FlatMap { pair_count, .. } => {
+                let key_tuple_words = if *pair_count == 0 {
+                    0
+                } else {
+                    pair_count
+                        .checked_add(1)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?
+                };
+                Ok([
+                    (
+                        DirectStartShape::Boxed,
+                        pair_count
+                            .checked_add(3)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                    ),
+                    if key_tuple_words == 0 {
+                        empty
+                    } else {
+                        (DirectStartShape::Boxed, key_tuple_words)
+                    },
+                ])
+            }
+            Self::BinaryView { .. } => Ok([(DirectStartShape::Boxed, 6), empty]),
             Self::Binary { payload, .. } => {
                 let payload = payload
                     .as_ref()
@@ -1384,9 +1428,9 @@ impl TermBuildNode {
                         .checked_add(payload.bytes().len().div_ceil(BEAM_WORD_BYTES))
                         .ok_or(RegionSetTermBuildRejection::Capacity)?
                 };
-                Ok(Some((DirectStartShape::Boxed, words)))
+                Ok([(DirectStartShape::Boxed, words), empty])
             }
-            _ => Ok(None),
+            _ => Ok([empty; 2]),
         }
     }
 }

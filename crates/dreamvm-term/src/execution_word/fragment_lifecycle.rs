@@ -3750,6 +3750,13 @@ impl ImmutableLiteralSourceOrigin {
         self.vm.same_vm(vm)
     }
 
+    pub(in crate::execution_word) fn matches_literal_area(
+        &self,
+        area: &ResidentLiteralArea,
+    ) -> bool {
+        self.fragment == area.fragment_identity() && area.belongs_to_vm(&self.vm)
+    }
+
     pub(super) fn persistent_publication(&self) -> Option<&Arc<PersistentTermValuePublication>> {
         match &self.qualification {
             ImmutableLiteralSourceQualification::PersistentValue(publication) => Some(publication),
@@ -6233,6 +6240,8 @@ pub struct ResidentLiteralArea {
 struct ResidentLiteralAreaInner {
     fragment: SharedImmutableFragment,
     roots: Box<[ResolvedFragmentRoot]>,
+    root_ids: Box<[RootId]>,
+    root_semantic_words: Box<[u64]>,
     segment: SegmentId,
     original_semantic_words: u64,
     original_physical_words: u64,
@@ -6285,9 +6294,23 @@ impl Drop for ResidentLiteralAreaAdmission {
 }
 
 impl ResidentLiteralAreaAdmission {
+    /// Borrow the exact source protected by this in-flight admission.
+    #[must_use]
+    pub fn area(&self) -> &ResidentLiteralArea {
+        &self.area
+    }
+
     /// Consume the in-flight claim after the resident binding is published.
     #[must_use]
-    pub(in crate::execution_word) fn into_published_area(self) -> ResidentLiteralArea {
+    /// Release the transient admission after the destination holder and
+    /// publication boundary have either committed or fully rolled back.
+    ///
+    /// The returned handle retains the immutable area for the installed
+    /// process binding. Dropping this claim lets a retiring publisher proceed
+    /// to its exact target snapshot.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_published_area(self) -> ResidentLiteralArea {
         self.area.clone()
     }
 }
@@ -6302,13 +6325,21 @@ impl ResidentLiteralArea {
     pub(in crate::execution_word) fn from_roots(
         roots: Vec<SharedFragmentRoot>,
         original_semantic_words: u64,
+        root_semantic_words: Box<[u64]>,
     ) -> Result<Self, ResidentLiteralAreaBuildRejection> {
         let Some(first) = roots.first() else {
             return Err(ResidentLiteralAreaBuildRejection::EmptyRoots);
         };
+        if root_semantic_words.len() != roots.len() {
+            return Err(ResidentLiteralAreaBuildRejection::InvalidRoot);
+        }
         let fragment = first.fragment.clone();
         let mut coordinates = Vec::new();
         coordinates
+            .try_reserve_exact(roots.len())
+            .map_err(|_| ResidentLiteralAreaBuildRejection::Allocation)?;
+        let mut root_ids = Vec::new();
+        root_ids
             .try_reserve_exact(roots.len())
             .map_err(|_| ResidentLiteralAreaBuildRejection::Allocation)?;
         let mut segment = None;
@@ -6325,6 +6356,7 @@ impl ResidentLiteralArea {
             }
             segment = Some(root_segment);
             coordinates.push(coordinate);
+            root_ids.push(root.root.clone());
         }
         let segment = segment.expect("a nonempty area has a source segment");
         let original_physical_words = fragment
@@ -6337,6 +6369,8 @@ impl ResidentLiteralArea {
             inner: Arc::new(ResidentLiteralAreaInner {
                 fragment,
                 roots: coordinates.into_boxed_slice(),
+                root_ids: root_ids.into_boxed_slice(),
+                root_semantic_words,
                 segment,
                 original_semantic_words,
                 original_physical_words,
@@ -6440,10 +6474,42 @@ impl ResidentLiteralArea {
             .outstanding
     }
 
+    /// Whether a runtime publisher has enabled new admissions.
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.inner
+            .admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .publication
+            == ResidentLiteralAreaPublicationState::Live
+    }
+
+    /// Whether the publisher has permanently closed new area admissions.
+    #[must_use]
+    pub fn is_retiring(&self) -> bool {
+        self.inner
+            .admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .publication
+            == ResidentLiteralAreaPublicationState::Retiring
+    }
+
     /// Number of original publication roots retained by this area.
     #[must_use]
     pub fn root_count(&self) -> usize {
         self.inner.roots.len()
+    }
+
+    /// Return the independently measured semantic size of one published root.
+    ///
+    /// Repeated references to a literal root each use this amount when
+    /// preparing message-copy work. The complete area census remains
+    /// sharing-aware across roots.
+    #[must_use]
+    pub fn root_semantic_words(&self, index: usize) -> Option<u64> {
+        self.inner.root_semantic_words.get(index).copied()
     }
 
     /// Whether two handles retain the same published source area.
@@ -6459,6 +6525,45 @@ impl ResidentLiteralArea {
         index: usize,
     ) -> Option<ResolvedFragmentRoot> {
         self.inner.roots.get(index).copied()
+    }
+
+    pub(in crate::execution_word) fn root_index(
+        &self,
+        coordinate: ResolvedFragmentRoot,
+    ) -> Option<usize> {
+        self.inner
+            .roots
+            .iter()
+            .position(|candidate| *candidate == coordinate)
+    }
+
+    pub(in crate::execution_word) fn select_root(
+        &self,
+        index: usize,
+    ) -> Option<SharedFragmentRoot> {
+        self.select_internal_root(*self.inner.roots.get(index)?)
+    }
+
+    /// Select one checked object locus within the immutable area.
+    ///
+    /// Area children keep their original Fragment coordinates. This creates a
+    /// purpose-local root capability for copying that exact object without
+    /// adding it to the area's published root set.
+    pub(in crate::execution_word) fn select_internal_root(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Option<SharedFragmentRoot> {
+        let location = resolved.root_location();
+        let backing = self.inner.fragment.backing.fragment_storage();
+        if backing.resolve_location(location) != Some(resolved) {
+            return None;
+        }
+        let mut root = self.inner.root_ids.first()?.clone();
+        root.selector = location.same_backing_selector();
+        Some(SharedFragmentRoot {
+            fragment: self.inner.fragment.clone(),
+            root,
+        })
     }
 
     pub(in crate::execution_word) fn root_word(
@@ -6484,6 +6589,10 @@ impl ResidentLiteralArea {
 
     pub(in crate::execution_word) fn fragment_identity(&self) -> UniqueFragmentIdentity {
         self.inner.fragment.identity()
+    }
+
+    pub(in crate::execution_word) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
+        self.inner.fragment.backing.vm().same_vm(vm)
     }
 
     pub(in crate::execution_word) fn segment(&self) -> SegmentId {

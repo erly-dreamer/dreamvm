@@ -273,6 +273,7 @@ pub use pid_route::{PidRouteRelation, RoutedPidSignal, RoutedPidSignalError};
 pub use process::{
     PendingInternalSystemCodeCheck, PendingInternalSystemTask, PendingPersistentLiteralRelease,
     PersistentLiteralReleaseDependency, PersistentLiteralReleaseNativePhase,
+    PersistentLiteralReleaseScanState,
     PreparedInternalSystemCodeChecks,
 };
 

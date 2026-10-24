@@ -67,6 +67,42 @@ impl RegionSetDetachNode {
         }
         match self.coordinate {
             RegionSetDetachCoordinate::Direct { space, index } => {
+                if self.shape == FragmentObjectShape::FlatMap {
+                    let (pair_count, keys_tuple) = direct_flat_map_shape(source, space, index)?;
+                    if self.field_count != pair_count + 1 {
+                        return Err(invalid());
+                    }
+                    let field_index = if field == 0 {
+                        index + 2
+                    } else {
+                        index
+                            .checked_add(2)
+                            .and_then(|base| base.checked_add(field))
+                            .ok_or(RegionSetFragmentDetachRejection::Capacity)?
+                    };
+                    let word = if field == 0 {
+                        keys_tuple
+                    } else {
+                        source
+                            .word(space, field_index)
+                            .map_err(|_| invalid())?
+                            .decode_execution()
+                            .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?
+                    };
+                    if field != 0
+                        && source.start(space, field_index).map_err(|_| invalid())?
+                            != DirectStartShape::Interior
+                    {
+                        return Err(invalid());
+                    }
+                    return Ok((
+                        word,
+                        RelocationWordLocation::Direct {
+                            space,
+                            index: field_index,
+                        },
+                    ));
+                }
                 let first = index
                     .checked_add(usize::from(self.shape == FragmentObjectShape::Tuple))
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
@@ -313,6 +349,7 @@ pub(super) fn detach_direct_plan(
             shape: FragmentObjectShape::Cons,
             source_span: 2,
             fragment_span: 2,
+            field_count: 2,
             binary_window: None,
         }),
         DirectStartShape::Boxed => {
@@ -334,8 +371,23 @@ pub(super) fn detach_direct_plan(
                     shape: FragmentObjectShape::Tuple,
                     source_span: span,
                     fragment_span: span,
+                    field_count: span - 1,
                     binary_window: None,
                 }),
+                ObjectKind::FlatMap => {
+                    let (pair_count, _) = direct_flat_map_shape(source, space, index)?;
+                    Ok(RegionSetDetachDirectPlan {
+                        shape: FragmentObjectShape::FlatMap,
+                        source_span: span,
+                        fragment_span: pair_count
+                            .checked_add(3)
+                            .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                        field_count: pair_count
+                            .checked_add(1)
+                            .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                        binary_window: None,
+                    })
+                }
                 kind @ (ObjectKind::Binary | ObjectKind::BitBinary) => {
                     let binary_window = source
                         .validate_binary_window(space, index, header)
@@ -352,6 +404,7 @@ pub(super) fn detach_direct_plan(
                         } else {
                             span
                         },
+                        field_count: 0,
                         binary_window: Some(binary_window),
                     })
                 }
@@ -364,6 +417,80 @@ pub(super) fn detach_direct_plan(
             Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
         }
     }
+}
+
+pub(super) fn direct_flat_map_shape(
+    source: &LiveB5Source<'_>,
+    space: DirectSpace,
+    index: usize,
+) -> Result<(usize, ExecutionWord), RegionSetFragmentDetachRejection> {
+    let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+    let header = match source
+        .word(space, index)
+        .map_err(|_| invalid())?
+        .decode_control()
+        .map_err(|_| invalid())?
+    {
+        ObjectStorageControl::Header(header) if header.kind() == ObjectKind::FlatMap => header,
+        _ => return Err(invalid()),
+    };
+    let payload = usize::try_from(header.payload_words()).map_err(|_| invalid())?;
+    let pair_count = payload.checked_sub(2).ok_or_else(invalid)?;
+    let count_word = source.word(space, index + 1).map_err(|_| invalid())?;
+    if count_word.raw()
+        != u64::try_from(pair_count).map_err(|_| RegionSetFragmentDetachRejection::Capacity)?
+    {
+        return Err(invalid());
+    }
+    let keys_tuple = source
+        .word(space, index + 2)
+        .map_err(|_| invalid())?
+        .decode_execution()
+        .map_err(|_| invalid())?;
+    if pair_count == 0 {
+        if keys_tuple != ExecutionWord::empty_tuple() {
+            return Err(invalid());
+        }
+        return Ok((pair_count, keys_tuple));
+    }
+    let DecodedExecutionWord::Direct(reference) = keys_tuple.decode().map_err(|_| invalid())?
+    else {
+        return Err(invalid());
+    };
+    let (tuple_space, tuple_index, kind) = source
+        .direct_coordinate(
+            reference,
+            RelocationWordLocation::Direct {
+                space,
+                index: index + 2,
+            },
+        )
+        .map_err(|_| invalid())?;
+    if kind != DirectKind::Boxed {
+        return Err(invalid());
+    }
+    let tuple_header = match source
+        .word(tuple_space, tuple_index)
+        .map_err(|_| invalid())?
+        .decode_control()
+        .map_err(|_| invalid())?
+    {
+        ObjectStorageControl::Header(header) if header.kind() == ObjectKind::Tuple => header,
+        _ => return Err(invalid()),
+    };
+    if usize::try_from(tuple_header.payload_words()).map_err(|_| invalid())? != pair_count {
+        return Err(invalid());
+    }
+    let tuple_end = tuple_index
+        .checked_add(pair_count)
+        .and_then(|end| end.checked_add(1))
+        .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+    for field in tuple_index + 1..tuple_end {
+        if source.start(tuple_space, field).map_err(|_| invalid())? != DirectStartShape::Interior {
+            return Err(invalid());
+        }
+    }
+    Ok((pair_count, keys_tuple))
 }
 
 /// Encode one original or resident selection through the same traversal.

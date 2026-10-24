@@ -1,10 +1,13 @@
 //! Per-VM table authority over immutable resident-term Store versions.
 
-use std::collections::VecDeque;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use dreamvm_process::{
+    RuntimeLiteralPublisherGuard, RuntimeLiteralReleaseKind, RuntimeLiteralReleaseQueue,
+    RuntimeLiteralReleaseReservation,
+};
 use dreamvm_term::{
-    FragmentVmDomain, OwnedTerm, OwnedTermCohort, Pid, ResidentPersistentTermCohortMutationFailure,
+    FragmentVmDomain, OwnedTerm, OwnedTermCohort, ResidentPersistentTermCohortMutationFailure,
     ResidentPersistentTermEraseFailure, ResidentPersistentTermInfoCursor,
     ResidentPersistentTermLookupFailure, ResidentPersistentTermMutationFailure,
     ResidentPersistentTermRejection, ResidentPersistentTermRelease, ResidentPersistentTermSnapshot,
@@ -35,71 +38,81 @@ pub struct PersistentTermTable {
 
 struct PersistentTermState {
     version: ResidentPersistentTermStoreVersion,
-    releases: VecDeque<PendingLiteralRelease>,
+    publishers: Vec<RuntimeLiteralPublisherGuard>,
+    release_queue: Option<std::sync::Arc<RuntimeLiteralReleaseQueue>>,
     runtime_attached: bool,
 }
 
-struct PendingLiteralRelease {
-    source: ResidentPersistentTermRelease,
-    targets: Option<LiteralReleaseTargets>,
-}
-
-struct LiteralReleaseTargets {
-    pids: Vec<Pid>,
-    next: usize,
-}
-
-/// One step of the original retired-value fanout.
-#[doc(hidden)]
-pub enum PersistentTermReleaseFanout<R> {
-    /// No removed binding is waiting for release.
-    Empty,
-    /// One original target was attempted; its cursor advances only on commit.
-    Target(R),
-    /// Every original target has accepted its source or ceased to exist.
-    /// The caller retires this original source outside the table loan.
-    Complete(ResidentPersistentTermRelease),
-}
-
-impl From<ResidentPersistentTermRelease> for PendingLiteralRelease {
-    fn from(source: ResidentPersistentTermRelease) -> Self {
-        Self {
-            source,
-            targets: None,
-        }
-    }
-}
-
 impl PersistentTermState {
-    fn reserve_release(&mut self) -> bool {
+    fn reserve_release(&mut self) -> Result<Option<RuntimeLiteralReleaseReservation>, ()> {
         if !self.runtime_attached {
-            return true;
+            return Ok(None);
         }
         #[cfg(test)]
         if REFUSE_RELEASE_RESERVATION.with(|refuse| refuse.replace(false)) {
-            return false;
+            return Err(());
         }
-        self.releases.try_reserve(1).is_ok()
+        self.publishers.try_reserve(1).map_err(|_| ())?;
+        self.release_queue
+            .as_ref()
+            .expect("an attached table retains the shared release queue")
+            .reserve_slot()
+            .map(Some)
+            .map_err(|_| ())
     }
 
     fn publish(
         &mut self,
         replacement: ResidentPersistentTermStoreVersion,
         release: Option<ResidentPersistentTermRelease>,
+        candidate_area: Option<dreamvm_term::ResidentLiteralArea>,
+        reservation: Option<RuntimeLiteralReleaseReservation>,
     ) -> RetiredPublication {
         if let Some(release) = release.as_ref() {
             release.retire();
         }
         let previous = std::mem::replace(&mut self.version, replacement);
-        let release = release.and_then(|release| {
-            if self.runtime_attached && release.requires_literal_collection() {
-                self.releases.push_back(release.into());
-                None
-            } else {
-                Some(release)
+        let withdrawn_publisher = release.as_ref().and_then(|release| {
+            let area = release.area()?;
+            let index = self
+                .publishers
+                .iter()
+                .position(|publisher| publisher.area().same_source(area));
+            match index {
+                Some(index) => Some(self.publishers.swap_remove(index)),
+                None if self.runtime_attached => {
+                    panic!("every borrowable persistent binding retains its publisher")
+                }
+                None => None,
             }
         });
-        RetiredPublication { previous, release }
+        let candidate_publisher = match (candidate_area, reservation) {
+            (Some(area), Some(reservation)) => Some(reservation.publish(
+                area,
+                RuntimeLiteralReleaseKind::PersistentTerm,
+            )),
+            (Some(area), None) => {
+                area.close_admission();
+                None
+            }
+            (None, Some(reservation)) => {
+                drop(reservation);
+                None
+            }
+            (None, None) => None,
+        };
+        if let Some(publisher) = candidate_publisher {
+            self.publishers.push(publisher);
+            self.publishers
+                .last_mut()
+                .expect("the just-published source is retained")
+                .publish();
+        }
+        RetiredPublication {
+            previous,
+            release,
+            withdrawn_publisher,
+        }
     }
 }
 
@@ -108,15 +121,21 @@ impl PersistentTermState {
 struct RetiredPublication {
     previous: ResidentPersistentTermStoreVersion,
     release: Option<ResidentPersistentTermRelease>,
+    withdrawn_publisher: Option<RuntimeLiteralPublisherGuard>,
 }
 
 fn retire_publication(
     retired: Option<RetiredPublication>,
     unused: impl IntoIterator<Item = OwnedTerm>,
 ) -> std::thread::Result<()> {
-    let (previous, release) = retired.map_or((None, None), |retired| {
-        (Some(retired.previous), retired.release)
+    let (previous, release, publisher) = retired.map_or((None, None, None), |retired| {
+        (
+            Some(retired.previous),
+            retired.release,
+            retired.withdrawn_publisher,
+        )
     });
+    drop(publisher);
     let roots = release
         .into_iter()
         .flat_map(|source| {
@@ -162,23 +181,31 @@ impl PersistentTermTable {
     /// without an attached VM has no process fanout owner to retain them.
     #[must_use]
     pub fn new_in_domain(publication: FragmentVmDomain) -> Self {
-        Self::new(publication, false)
+        Self::new(publication, None)
     }
 
     /// Create the table attached to one actual scheduler environment.
     /// Its last scheduler owner must finish the retained release queue.
     #[must_use]
     #[doc(hidden)]
-    pub fn new_runtime_in_domain(publication: FragmentVmDomain) -> Self {
-        Self::new(publication, true)
+    pub fn new_runtime_in_domain(
+        publication: FragmentVmDomain,
+        release_queue: std::sync::Arc<RuntimeLiteralReleaseQueue>,
+    ) -> Self {
+        Self::new(publication, Some(release_queue))
     }
 
-    fn new(publication: FragmentVmDomain, runtime_attached: bool) -> Self {
+    fn new(
+        publication: FragmentVmDomain,
+        release_queue: Option<std::sync::Arc<RuntimeLiteralReleaseQueue>>,
+    ) -> Self {
         let vm = publication.vm_identity_domain();
+        let runtime_attached = release_queue.is_some();
         Self {
             current: RwLock::new(PersistentTermState {
                 version: ResidentPersistentTermStoreVersion::new(publication),
-                releases: VecDeque::new(),
+                publishers: Vec::new(),
+                release_queue,
                 runtime_attached,
             }),
             vm,
@@ -197,13 +224,44 @@ impl PersistentTermTable {
     /// Returns the first contained destructor incident after attempting every
     /// original key and value independently.
     #[doc(hidden)]
-    pub fn finish_runtime_releases(&self) -> std::thread::Result<()> {
-        let releases = {
+    pub fn close_runtime_publishers(&self) -> std::thread::Result<()> {
+        let publishers = {
             let mut current = self.write();
             current.runtime_attached = false;
-            std::mem::take(&mut current.releases)
+            std::mem::take(&mut current.publishers)
         };
-        retire_release_roots(releases.into_iter().map(|release| release.source))
+        let mut first = None;
+        for publisher in publishers {
+            if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(publisher)
+            })) {
+                if first.is_none() {
+                    first = Some(incident);
+                } else if let Err(nested) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
+                    std::mem::forget(nested);
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Finish shared retirement after code publishers, heaps, and ingress close.
+    #[doc(hidden)]
+    pub fn finish_runtime_releases(&self) -> std::thread::Result<()> {
+        self.close_runtime_publishers()?;
+        let queue = self.read().release_queue.clone();
+        if let Some(queue) = queue {
+            queue.finish_after_runtime_close()
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    fn test_release_queue(&self) -> Option<std::sync::Arc<RuntimeLiteralReleaseQueue>> {
+        self.read().release_queue.clone()
     }
 
     fn read(&self) -> RwLockReadGuard<'_, PersistentTermState> {
@@ -268,15 +326,21 @@ impl PersistentTermTable {
         value: OwnedTerm,
     ) -> Result<(), ResidentPersistentTermMutationFailure> {
         let mut current = self.write();
-        if !current.reserve_release() {
-            return Err(ResidentPersistentTermMutationFailure::allocation_refused(
-                key, value,
-            ));
-        }
+        let reservation = match current.reserve_release() {
+            Ok(reservation) => reservation,
+            Err(()) => {
+                return Err(ResidentPersistentTermMutationFailure::allocation_refused(
+                    key, value,
+                ));
+            }
+        };
         let mut mutation = current.version.put(key, value)?;
+        let candidate_area = mutation.candidate_literal_area().cloned();
         let unused = mutation.take_unused_inputs();
         let (replacement, release) = mutation.into_parts();
-        let retired = replacement.map(|replacement| current.publish(replacement, release));
+        let retired = replacement.map(|replacement| {
+            current.publish(replacement, release, candidate_area, reservation)
+        });
         drop(current);
         retire_publication(retired, unused)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
@@ -301,13 +365,21 @@ impl PersistentTermTable {
         cohort: OwnedTermCohort,
     ) -> Result<(), ResidentPersistentTermCohortMutationFailure> {
         let mut current = self.write();
-        if !current.reserve_release() {
-            return Err(ResidentPersistentTermCohortMutationFailure::allocation_refused(cohort));
-        }
+        let reservation = match current.reserve_release() {
+            Ok(reservation) => reservation,
+            Err(()) => {
+                return Err(ResidentPersistentTermCohortMutationFailure::allocation_refused(
+                    cohort,
+                ));
+            }
+        };
         let mut mutation = current.version.put_cohort(cohort)?;
+        let candidate_area = mutation.candidate_literal_area().cloned();
         let unused = mutation.take_unused_inputs();
         let (replacement, release) = mutation.into_parts();
-        let retired = replacement.map(|replacement| current.publish(replacement, release));
+        let retired = replacement.map(|replacement| {
+            current.publish(replacement, release, candidate_area, reservation)
+        });
         drop(current);
         retire_publication(retired, unused)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
@@ -340,11 +412,14 @@ impl PersistentTermTable {
         value: OwnedTerm,
     ) -> Result<bool, ResidentPersistentTermMutationFailure> {
         let mut current = self.write();
-        if !current.reserve_release() {
-            return Err(ResidentPersistentTermMutationFailure::allocation_refused(
-                key, value,
-            ));
-        }
+        let reservation = match current.reserve_release() {
+            Ok(reservation) => reservation,
+            Err(()) => {
+                return Err(ResidentPersistentTermMutationFailure::allocation_refused(
+                    key, value,
+                ));
+            }
+        };
         let mut mutation = current.version.put_if_changed(key, value)?;
         let changed = match mutation.outcome() {
             ResidentPutNewOutcome::Inserted => true,
@@ -353,9 +428,12 @@ impl PersistentTermTable {
                 unreachable!("put_if_changed replaces every different value")
             }
         };
+        let candidate_area = mutation.candidate_literal_area().cloned();
         let unused = mutation.take_unused_inputs();
         let (replacement, release) = mutation.into_parts();
-        let retired = replacement.map(|replacement| current.publish(replacement, release));
+        let retired = replacement.map(|replacement| {
+            current.publish(replacement, release, candidate_area, reservation)
+        });
         drop(current);
         retire_publication(retired, unused)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
@@ -379,11 +457,22 @@ impl PersistentTermTable {
         value: OwnedTerm,
     ) -> Result<ResidentPutNewOutcome, ResidentPersistentTermMutationFailure> {
         let mut current = self.write();
+        let reservation = match current.reserve_release() {
+            Ok(reservation) => reservation,
+            Err(()) => {
+                return Err(ResidentPersistentTermMutationFailure::allocation_refused(
+                    key, value,
+                ));
+            }
+        };
         let mut mutation = current.version.put_new(key, value)?;
         let outcome = mutation.outcome();
+        let candidate_area = mutation.candidate_literal_area().cloned();
         let unused = mutation.take_unused_inputs();
         let (replacement, release) = mutation.into_parts();
-        let retired = replacement.map(|replacement| current.publish(replacement, release));
+        let retired = replacement.map(|replacement| {
+            current.publish(replacement, release, candidate_area, reservation)
+        });
         drop(current);
         retire_publication(retired, unused)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
@@ -414,11 +503,22 @@ impl PersistentTermTable {
         cohort: OwnedTermCohort,
     ) -> Result<ResidentPutNewOutcome, ResidentPersistentTermCohortMutationFailure> {
         let mut current = self.write();
+        let reservation = match current.reserve_release() {
+            Ok(reservation) => reservation,
+            Err(()) => {
+                return Err(ResidentPersistentTermCohortMutationFailure::allocation_refused(
+                    cohort,
+                ));
+            }
+        };
         let mut mutation = current.version.put_new_cohort(cohort)?;
         let outcome = mutation.outcome();
+        let candidate_area = mutation.candidate_literal_area().cloned();
         let unused = mutation.take_unused_inputs();
         let (replacement, release) = mutation.into_parts();
-        let retired = replacement.map(|replacement| current.publish(replacement, release));
+        let retired = replacement.map(|replacement| {
+            current.publish(replacement, release, candidate_area, reservation)
+        });
         drop(current);
         retire_publication(retired, unused)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
@@ -433,98 +533,20 @@ impl PersistentTermTable {
     /// The current version remains unchanged.
     pub fn erase(&self, key: OwnedTerm) -> Result<bool, ResidentPersistentTermEraseFailure> {
         let mut current = self.write();
-        if !current.reserve_release() {
-            return Err(ResidentPersistentTermEraseFailure::allocation_refused(key));
-        }
+        let reservation = match current.reserve_release() {
+            Ok(reservation) => reservation,
+            Err(()) => return Err(ResidentPersistentTermEraseFailure::allocation_refused(key)),
+        };
         let mut erased = current.version.erase(key)?;
         let unused_key = erased.take_unused_key();
         let removed = erased.removed();
         let (replacement, release) = erased.into_parts();
-        let retired = current.publish(replacement, release);
+        drop(reservation);
+        let retired = current.publish(replacement, release, None, None);
         drop(current);
         retire_publication(Some(retired), unused_key)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(removed)
-    }
-
-    #[cfg(test)]
-    fn take_retired_value(&self) -> Option<ResidentPersistentTermRelease> {
-        self.write()
-            .releases
-            .pop_front()
-            .map(|release| release.source)
-    }
-
-    /// Lend one target of the oldest retired binding under its publication lock.
-    ///
-    /// The live-address snapshot is captured once, after retirement. The
-    /// publisher calls `commit` only after the original ingress accepts the
-    /// request, or after proving that exact target absent. Refusal leaves the
-    /// same target selected. The commit must run in the publication tail, so a
-    /// later wake or reconciliation incident cannot replay an accepted request.
-    /// Neither callback may reenter this table.
-    ///
-    /// # Errors
-    ///
-    /// Returns snapshot storage refusal without changing the cursor or source.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the publisher commits the same original target twice.
-    #[doc(hidden)]
-    pub fn with_next_retired_value_target<R>(
-        &self,
-        snapshot: impl FnOnce() -> Result<Vec<Pid>, std::collections::TryReserveError>,
-        publish: impl FnOnce(&Pid, ResidentPersistentTermRelease, &mut dyn FnMut()) -> R,
-    ) -> Result<PersistentTermReleaseFanout<R>, std::collections::TryReserveError> {
-        let mut current = self.write();
-        let Some(release) = current.releases.front_mut() else {
-            return Ok(PersistentTermReleaseFanout::Empty);
-        };
-        if release.targets.is_none() {
-            release.targets = Some(LiteralReleaseTargets {
-                pids: snapshot()?,
-                next: 0,
-            });
-        }
-        let targets = release.targets.as_mut().expect("the snapshot was admitted");
-        let Some(pid) = targets.pids.get(targets.next) else {
-            let release = current
-                .releases
-                .pop_front()
-                .expect("the source is retained");
-            return Ok(PersistentTermReleaseFanout::Complete(release.source));
-        };
-        let pid = pid.clone();
-        let source = release.source.clone();
-        let mut current = Some(current);
-        let mut committed = false;
-        let mut commit = || {
-            assert!(!committed, "one original release target commits once");
-            current
-                .as_mut()
-                .expect("the original publication loan is held")
-                .releases
-                .front_mut()
-                .expect("the original source remains first")
-                .targets
-                .as_mut()
-                .expect("the original target snapshot is retained")
-                .next += 1;
-            committed = true;
-            // Reconciliation and wakes follow the accepted ingress tail.
-            // Release this table loan before those external effects can run.
-            drop(current.take());
-        };
-        let result = publish(&pid, source, &mut commit);
-        Ok(PersistentTermReleaseFanout::Target(result))
-    }
-
-    /// Whether the original dispatcher still owes a captured target or source.
-    #[must_use]
-    #[doc(hidden)]
-    pub fn has_pending_retired_values(&self) -> bool {
-        !self.read().releases.is_empty()
     }
 
     /// Atomically replace the current table with one empty same-VM version.
@@ -535,27 +557,15 @@ impl PersistentTermTable {
     pub fn erase_all(&self) -> Result<(), ResidentPersistentTermRejection> {
         let mut current = self.write();
         let mut releases = current.version.prepare_all_releases()?;
-        if current.runtime_attached {
-            current.releases.try_reserve(releases.len()).map_err(|_| {
-                ResidentPersistentTermRejection::Allocation {
-                    stage: "persistent-term retired source queue",
-                }
-            })?;
-        }
         for release in &releases {
             release.retire();
         }
         let empty = current.version.empty_version();
         let previous = std::mem::replace(&mut current.version, empty);
-        if current.runtime_attached {
-            current.releases.extend(
-                releases
-                    .extract_if(.., |release| release.requires_literal_collection())
-                    .map(Into::into),
-            );
-        }
+        let publishers = std::mem::take(&mut current.publishers);
         drop(current);
         let incident = retire_release_roots(releases);
+        drop(publishers);
         drop(previous);
         incident.unwrap_or_else(|incident| std::panic::resume_unwind(incident));
         Ok(())
@@ -581,6 +591,17 @@ impl PersistentTermTable {
     }
 }
 
+impl Drop for PersistentTermTable {
+    fn drop(&mut self) {
+        let state = self
+            .current
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.runtime_attached = false;
+        drop(std::mem::take(&mut state.publishers));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use dreamvm_term::VmIdentityRuntimeOwner;
@@ -590,6 +611,16 @@ mod tests {
 
     fn small(value: i64) -> OwnedTerm {
         OwnedTerm::portable_small(value).unwrap()
+    }
+
+    fn runtime_table(
+        publication: FragmentVmDomain,
+    ) -> (PersistentTermTable, std::sync::Arc<RuntimeLiteralReleaseQueue>) {
+        let queue = RuntimeLiteralReleaseQueue::new();
+        (
+            PersistentTermTable::new_runtime_in_domain(publication, std::sync::Arc::clone(&queue)),
+            queue,
+        )
     }
 
     struct ReentrantResource {
@@ -633,9 +664,8 @@ mod tests {
         let vm = VmIdentityDomain::new();
         let runtime = VmIdentityRuntimeOwner::new(vm.clone());
         let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
-        let table = Arc::new(PersistentTermTable::new_runtime_in_domain(
-            lease.fragment_publication_domain(),
-        ));
+        let (table, queue) = runtime_table(lease.fragment_publication_domain());
+        let table = Arc::new(table);
         let drops = Arc::new(AtomicUsize::new(0));
         let unlocked = Arc::new(AtomicBool::new(true));
         let resource = |panic| {
@@ -707,12 +737,12 @@ mod tests {
         );
         assert_eq!(drops.load(Ordering::SeqCst), 5);
         assert!(unlocked.load(Ordering::SeqCst));
-        assert!(table.take_retired_value().is_none());
+        assert!(!queue.has_pending());
         assert_eq!(table.info().unwrap().0, 0);
     }
 
     #[test]
-    fn successful_publication_retires_original_sources_after_capacity_admission() {
+    fn successful_publication_reserves_shared_literal_retirement_before_visibility() {
         use dreamvm_term::external_manifest::ExternalManifestVmOwner;
         use dreamvm_term::{
             FragmentObjectShape, FragmentRootShape, FragmentVmOwner, ObjectKind, SegmentId,
@@ -752,16 +782,16 @@ mod tests {
                 .unwrap()
         };
 
-        let pids = [vm.mint_pid(17, 0).unwrap(), vm.mint_pid(18, 0).unwrap()];
-        let table = PersistentTermTable::new_runtime_in_domain(fragments.clone());
+        let (table, queue) = runtime_table(fragments.clone());
         table.put(small(1), tuple(7)).unwrap();
         let old = table.lookup(small(1)).unwrap().unwrap();
         let snapshot = table.snapshot_version();
         assert_eq!(old.persistent_value_is_published(), Some(true));
-        table.put(small(1), tuple(7)).unwrap();
+        table.put(small(1), tuple(8)).unwrap();
         table.put(small(2), tuple(9)).unwrap();
-        assert!(table.take_retired_value().is_none());
-        assert_eq!(old.persistent_value_is_published(), Some(true));
+        assert!(queue.has_pending());
+        assert_eq!(old.persistent_value_is_published(), Some(false));
+        assert!(old.has_same_retained_root(&snapshot.lookup(small(1)).unwrap().unwrap()));
 
         REFUSE_RELEASE_RESERVATION.with(|refuse| refuse.set(true));
         let refused = table.put(small(1), tuple(11)).unwrap_err();
@@ -769,89 +799,28 @@ mod tests {
         assert!(rejection.is_allocation());
         assert_eq!(key.as_portable_small(), Some(1));
         assert_eq!(value.persistent_value_is_published(), None);
-        assert!(table.take_retired_value().is_none());
-        assert_eq!(old.persistent_value_is_published(), Some(true));
-        assert!(old.has_same_retained_root(&table.lookup(small(1)).unwrap().unwrap()));
+        assert!(queue.has_pending());
+        let current = table.lookup(small(1)).unwrap().unwrap();
+        assert_eq!(current.persistent_value_is_published(), Some(true));
 
         table.put(key, value).unwrap();
-        let retired = table.take_retired_value().unwrap();
-        assert!(!retired.is_published());
-        assert_eq!(old.persistent_value_is_published(), Some(false));
-        assert!(old.has_same_retained_root(&retired.original_roots().1));
-        assert!(old.has_same_retained_root(&snapshot.lookup(small(1)).unwrap().unwrap()));
         let new = table.lookup(small(1)).unwrap().unwrap();
         assert_eq!(new.persistent_value_is_published(), Some(true));
-        assert!(!old.has_same_retained_root(&new));
-        assert!(table.take_retired_value().is_none());
+        assert_eq!(current.persistent_value_is_published(), Some(false));
+        assert!(queue.has_pending());
 
         let erased = table.lookup(small(2)).unwrap().unwrap();
         assert!(table.erase(small(2)).unwrap());
         assert_eq!(erased.persistent_value_is_published(), Some(false));
-        assert!(
-            erased.has_same_retained_root(&table.take_retired_value().unwrap().original_roots().1)
-        );
         assert!(!table.erase(small(2)).unwrap());
-        assert!(table.take_retired_value().is_none());
+        assert!(queue.has_pending());
 
         table.erase_all().unwrap();
         assert_eq!(new.persistent_value_is_published(), Some(false));
-        let snapshot_refusal = table.with_next_retired_value_target(
-            || {
-                let mut capacity = Vec::<Pid>::new();
-                capacity.try_reserve_exact(usize::MAX)?;
-                Ok(capacity)
-            },
-            |_, _, _| panic!("snapshot refusal keeps the source unpublished"),
-        );
-        assert!(snapshot_refusal.is_err());
-        let first = table.with_next_retired_value_target(
-            || Ok(pids.to_vec()),
-            |pid, source, _commit| {
-                assert_eq!(pid, &pids[0]);
-                assert!(new.has_same_retained_root(&source.original_roots().1));
-                // Carrier refusal keeps this exact target selected.
-            },
-        );
-        assert!(matches!(first, Ok(PersistentTermReleaseFanout::Target(()))));
-        let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = table.with_next_retired_value_target(
-                || panic!("the original snapshot survives retry"),
-                |pid, _source, commit| {
-                    assert_eq!(pid, &pids[0]);
-                    commit();
-                    assert!(
-                        table.current.try_read().is_ok(),
-                        "accepted wake effects no longer hold the table publication loan"
-                    );
-                    panic!("post-publication wake incident");
-                },
-            );
-        }));
-        assert!(incident.is_err());
-        let second = table.with_next_retired_value_target(
-            || panic!("no replacement snapshot after an accepted prefix"),
-            |pid, source, commit| {
-                assert_eq!(pid, &pids[1]);
-                assert!(new.has_same_retained_root(&source.original_roots().1));
-                commit();
-            },
-        );
-        assert!(matches!(
-            second,
-            Ok(PersistentTermReleaseFanout::Target(()))
-        ));
-        let complete = table
-            .with_next_retired_value_target(
-                || panic!("completion retains the original snapshot"),
-                |_, _, _| panic!("each target is selected once"),
-            )
-            .unwrap();
-        let PersistentTermReleaseFanout::Complete(source) = complete else {
-            panic!("the completed fanout returns its original source off-loan");
-        };
-        assert!(new.has_same_retained_root(&source.original_roots().1));
-        assert!(table.take_retired_value().is_none());
+        assert!(queue.has_pending());
         assert_eq!(table.info().unwrap().0, 0);
+        table.finish_runtime_releases().unwrap();
+        assert!(!queue.has_pending());
 
         // Standalone Rust storage has no dispatcher that can drain LC work.
         // Old snapshots still own their original source across replacements.
@@ -865,20 +834,18 @@ mod tests {
         assert!(standalone.erase(small(1)).unwrap());
         assert_eq!(retained.persistent_value_is_published(), Some(false));
         assert!(retained.has_same_retained_root(&snapshot.lookup(small(1)).unwrap().unwrap()));
-        assert!(standalone.take_retired_value().is_none());
 
         // The actual runtime stop boundary retires its remaining queue despite
         // arbitrary Rust readers, then retained table handles are standalone.
         table.put(small(1), tuple(53)).unwrap();
         let stopped = table.lookup(small(1)).unwrap().unwrap();
         assert!(table.erase(small(1)).unwrap());
-        assert_eq!(table.read().releases.len(), 1);
+        assert!(queue.has_pending());
         table.finish_runtime_releases().unwrap();
         assert_eq!(stopped.persistent_value_is_published(), Some(false));
-        assert!(table.take_retired_value().is_none());
+        assert!(!queue.has_pending());
         table.put(small(1), tuple(59)).unwrap();
         table.erase_all().unwrap();
-        assert!(table.take_retired_value().is_none());
         table.finish_runtime_releases().unwrap();
     }
 
@@ -938,7 +905,7 @@ mod tests {
                 .next()
                 .unwrap()
         };
-        let table = PersistentTermTable::new_runtime_in_domain(lease.fragment_publication_domain());
+        let (table, queue) = runtime_table(lease.fragment_publication_domain());
         table.put(small(1), copy_only()).unwrap();
         let retained = table.lookup(small(1)).unwrap().unwrap();
         table.put(small(1), copy_only()).unwrap();
@@ -946,9 +913,9 @@ mod tests {
         table.put(small(2), copy_only()).unwrap();
         assert!(table.erase(small(1)).unwrap());
         assert_eq!(retained.persistent_value_is_published(), Some(false));
-        assert!(table.take_retired_value().is_none());
+        assert!(!queue.has_pending());
         table.erase_all().unwrap();
-        assert!(table.take_retired_value().is_none());
+        assert!(!queue.has_pending());
         table.finish_runtime_releases().unwrap();
     }
 
@@ -989,7 +956,7 @@ mod tests {
                 .next()
                 .unwrap()
         };
-        let table = PersistentTermTable::new_runtime_in_domain(fragments.clone());
+        let (table, queue) = runtime_table(fragments.clone());
         table.put(small(1), legacy_empty()).unwrap();
         let retained = table.lookup(small(1)).unwrap().unwrap();
         table.put(small(1), legacy_empty()).unwrap();
@@ -1016,9 +983,9 @@ mod tests {
         table.put(small(2), legacy_empty()).unwrap();
         assert!(table.erase(small(1)).unwrap());
         assert_eq!(retained.persistent_value_is_published(), None);
-        assert!(table.take_retired_value().is_none());
+        assert!(!queue.has_pending());
         table.erase_all().unwrap();
-        assert!(table.take_retired_value().is_none());
+        assert!(!queue.has_pending());
         table.finish_runtime_releases().unwrap();
     }
 

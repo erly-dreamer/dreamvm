@@ -89,7 +89,7 @@ use super::BINARY_WINDOW_INLINE;
 mod lexical;
 mod shared_copy_size;
 pub(super) use shared_copy_size::{
-    module_literal_area_words, persistent_literal_area_words,
+    module_literal_area_words, module_literal_root_words, persistent_literal_area_words,
     persistent_literal_copy_shape_supported,
 };
 #[cfg(test)]
@@ -8815,6 +8815,16 @@ impl PersistentSemanticForest {
         let backing = edge
             .semantic_backing()
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+        // A resident FlatMap Fragment already carries its physical graph:
+        // the ordinary keys tuple is field zero and the values follow it.
+        // Preserve those edges directly instead of expanding semantic pairs
+        // into a detached row list.
+        if object.shape() == FragmentObjectShape::FlatMap {
+            return backing
+                .object_fields(object)
+                .map(|fields| fields.len())
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection);
+        }
         if matches!(
             object.shape(),
             FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
@@ -8869,6 +8879,14 @@ impl PersistentSemanticForest {
         let backing = edge
             .semantic_backing()
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+        if object.shape() == FragmentObjectShape::FlatMap {
+            let word = *backing
+                .object_fields(object)
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                .get(index)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            return self.literal_fragment_word_projection(SemanticFragmentOwnerLocus(owner), word);
+        }
         if matches!(
             object.shape(),
             FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
@@ -16495,9 +16513,11 @@ fn fragment_object_field_count(
             Ok(backing.native_record_projection(object)?.field_count())
         }
         FragmentObjectShape::HamtMap if owner.is_opaque_persistent_map(object)? => Ok(0),
-        FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {
-            Ok(backing.structural_map_projection(object)?.fields().len())
-        }
+        FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => backing
+            .structural_map_projection(object)?
+            .pair_count()
+            .checked_mul(2)
+            .ok_or(PersistentMapRejection::CounterOverflow),
         FragmentObjectShape::Float
         | FragmentObjectShape::BigInt
         | FragmentObjectShape::Ref

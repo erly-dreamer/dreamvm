@@ -1768,6 +1768,7 @@ impl ProcessImpl {
         start: dreamvm_error::YieldingBifStart,
     ) -> Result<usize, ResidentStatelessBifFailure> {
         self.validate_direct_process_bif_call(&call)?;
+        let saved_argument_register_count = call.argument_count;
         self.install_yielding_bif_from_x_prefix(start, call.argument_count)
             .map_err(|_| ResidentStatelessBifFailure::YieldingAdmission)?;
         self.yielding_bif_dst = call.destination;
@@ -1778,9 +1779,12 @@ impl ProcessImpl {
                 return Err(ResidentStatelessBifFailure::StaleRequest);
             }
             self.direct_tail_return_after_yielding = true;
+            self.record_saved_otp_argument_register_count(saved_argument_register_count);
             Ok(self.ip)
         } else {
-            self.advance_direct_process_bif_call(&call)
+            let next_ip = self.advance_direct_process_bif_call(&call)?;
+            self.record_saved_otp_argument_register_count(saved_argument_register_count);
+            Ok(next_ip)
         }
     }
 }

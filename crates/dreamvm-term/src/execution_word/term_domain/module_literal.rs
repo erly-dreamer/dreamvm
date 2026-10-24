@@ -2918,27 +2918,53 @@ where
                 }
                 _ => ModuleLiteralActivationRejection::MapSemantics,
             })?;
-        let area = if let Some(original_semantic_words) =
-            super::super::persistent_map_store::module_literal_area_words(&semantic)
+        let area_words = super::super::persistent_map_store::module_literal_area_words(&semantic)
+            .map_err(|rejection| match rejection {
+                PersistentMapRejection::Storage { .. }
+                | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
+                    ModuleLiteralActivationRejection::Allocation
+                }
+                _ => ModuleLiteralActivationRejection::MapSemantics,
+            })?;
+        let per_root_words = if area_words.is_some() {
+            let mut words = empty_exact_vec(roots.len())?;
+            for index in 0..roots.len() {
+                let root_words = super::super::persistent_map_store::module_literal_root_words(
+                    &semantic, index,
+                )
                 .map_err(|rejection| match rejection {
                     PersistentMapRejection::Storage { .. }
                     | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
                         ModuleLiteralActivationRejection::Allocation
                     }
                     _ => ModuleLiteralActivationRejection::MapSemantics,
-                })?
+                })?;
+                let Some(root_words) = root_words else {
+                    return Err(ModuleLiteralActivationRejection::MapSemantics);
+                };
+                words.push(root_words);
+            }
+            Some(words.into_boxed_slice())
+        } else {
+            None
+        };
+        let area = if let (Some(original_semantic_words), Some(per_root_words)) =
+            (area_words, per_root_words)
         {
             let mut area_roots = empty_exact_vec(roots.len())?;
             area_roots.extend(roots.iter().cloned());
             Some(
-                ResidentLiteralArea::from_roots(area_roots, original_semantic_words).map_err(
-                    |rejection| match rejection {
+                ResidentLiteralArea::from_roots(
+                    area_roots,
+                    original_semantic_words,
+                    per_root_words,
+                )
+                .map_err(|rejection| match rejection {
                         super::super::ResidentLiteralAreaBuildRejection::Allocation => {
                             ModuleLiteralActivationRejection::Allocation
                         }
                         _ => ModuleLiteralActivationRejection::MapSemantics,
-                    },
-                )?,
+                    })?,
             )
         } else {
             None

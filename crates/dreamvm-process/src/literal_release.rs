@@ -61,8 +61,14 @@ pub struct LiteralReleaseCompletionReceipt {
     completed: Option<Arc<AtomicBool>>,
 }
 
+impl std::fmt::Debug for LiteralReleaseCompletionReceipt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("LiteralReleaseCompletionReceipt(..)")
+    }
+}
+
 impl LiteralReleaseCompletionReceipt {
-    fn new(completed: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(completed: Arc<AtomicBool>) -> Self {
         Self {
             completed: Some(completed),
         }
@@ -194,6 +200,12 @@ impl RuntimeLiteralReleaseQueue {
     pub fn has_pending(&self) -> bool {
         let state = self.lock();
         state.reserved != 0 || !state.pending.is_empty()
+    }
+
+    /// Whether a retired source needs scheduler fanout or target completion.
+    #[must_use]
+    pub fn has_releases(&self) -> bool {
+        !self.lock().pending.is_empty()
     }
 
     /// Attempt one target in the oldest retired area's original snapshot.
@@ -361,7 +373,7 @@ impl RuntimeLiteralReleaseQueue {
 impl RuntimeLiteralReleaseReservation {
     /// Bind the reserved queue slot to this immutable area.
     pub fn publish(
-        mut self,
+        self,
         area: ResidentLiteralArea,
         kind: RuntimeLiteralReleaseKind,
     ) -> RuntimeLiteralPublisherGuard {
@@ -415,7 +427,9 @@ impl RuntimeLiteralPublisherGuard {
     /// Mark the reserved source borrowable at its actual publication point.
     pub fn publish(&mut self) {
         assert!(!self.published, "a literal publisher publishes once");
-        self.area().enable_admission();
+        self.area()
+            .enable_admission()
+            .expect("a reserved literal source is still prepared at publication");
         self.published = true;
     }
 

@@ -33,8 +33,8 @@ use super::fragment_lifecycle::{
     FragmentBinaryLeaseObservation, FragmentBuildRejection, JoinedFragmentBinaryProjection,
     JoinedFragmentBinarySemanticView, JoinedFragmentExternalIdentitySemantic,
     JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection,
-    JoinedFragmentMagicProjection, JoinedFragmentResourceIdentity, RootResolutionRejection,
-    ResidentLiteralArea, WeakSharedFragmentRoot,
+    JoinedFragmentMagicProjection, JoinedFragmentResourceIdentity, ResidentLiteralArea,
+    RootResolutionRejection, WeakSharedFragmentRoot,
 };
 use super::persistent_map_store::{PersistentMapStore, PersistentNestedStoreEdge};
 use super::structural_fragment::{FragmentBackingV1, ResolvedFragmentRoot};
@@ -279,7 +279,6 @@ enum PersistentRootRepr {
 pub(super) struct PersistentTermValueSource {
     pub(super) root: SharedFragmentRoot,
     pub(super) publication: Arc<PersistentTermValuePublication>,
-    pub(super) area: Option<ResidentLiteralArea>,
     // Eligible bindings own one complete original pair. The value root is
     // above; Drop custody keeps an independently backed key alive until the
     // last Source holder retires, even after the table Entry disappears.
@@ -291,6 +290,7 @@ pub(super) struct PersistentTermValueSource {
 pub(super) struct PersistentTermValuePublication {
     retired: std::sync::atomic::AtomicBool,
     literal_area_words: Option<core::num::NonZeroUsize>,
+    area: Option<ResidentLiteralArea>,
 }
 
 impl PersistentTermValuePublication {
@@ -299,7 +299,9 @@ impl PersistentTermValuePublication {
     }
 
     pub(super) fn can_borrow(&self) -> bool {
-        self.literal_area_words.is_some() && self.is_published()
+        self.literal_area_words.is_some()
+            && self.is_published()
+            && self.area.as_ref().is_some_and(ResidentLiteralArea::is_live)
     }
 
     pub(super) fn literal_area_words(&self) -> Option<usize> {
@@ -311,6 +313,9 @@ impl PersistentTermValuePublication {
     }
 
     pub(super) fn retire(&self) {
+        if let Some(area) = &self.area {
+            area.close_admission();
+        }
         let was_retired = self.retired.swap(true, std::sync::atomic::Ordering::AcqRel);
         assert!(!was_retired, "a persistent value binding retires once");
     }
@@ -321,10 +326,11 @@ impl PersistentTermValueSource {
         self.publication.is_published()
     }
 
+    pub(super) fn literal_area(&self) -> Option<&ResidentLiteralArea> {
+        self.publication.literal_area()
+    }
+
     pub(super) fn retire(&self) {
-        if let Some(area) = &self.area {
-            area.close_admission();
-        }
         self.publication.retire();
     }
 }
@@ -550,10 +556,10 @@ impl PersistentRoot {
             repr: PersistentRootRepr::PersistentTermValue(Arc::new(PersistentTermValueSource {
                 root,
                 _retained_key: literal_area_words.map(|_| key),
-                area,
                 publication: Arc::new(PersistentTermValuePublication {
                     retired: std::sync::atomic::AtomicBool::new(false),
                     literal_area_words,
+                    area,
                 }),
             })),
         }

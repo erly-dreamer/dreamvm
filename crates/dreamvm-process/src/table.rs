@@ -4504,25 +4504,44 @@ impl PreparedResidentDeliveryRoute {
         self.prepare_identity_unit(crate::Signal::InternalSystemTask { kind, reply })
     }
 
-    /// Prepare the original retired literal source for one exact target.
+    /// Prepare one retired literal source for this exact target generation.
     ///
     /// # Errors
     ///
-    /// Returns the same source when the unpublished signal storage is refused.
+    /// Returns the exact source, family, and receipt when signal storage is refused.
     #[doc(hidden)]
-    pub fn prepare_persistent_term_release_request(
+    pub fn prepare_literal_area_release_request(
         self,
-        source: dreamvm_term::ResidentPersistentTermRelease,
-    ) -> Result<PreparedResidentSignalDelivery, dreamvm_term::ResidentPersistentTermRelease> {
+        area: dreamvm_term::ResidentLiteralArea,
+        kind: crate::RuntimeLiteralReleaseKind,
+        completion: crate::LiteralReleaseCompletionReceipt,
+    ) -> Result<
+        PreparedResidentSignalDelivery,
+        (
+            dreamvm_term::ResidentLiteralArea,
+            crate::RuntimeLiteralReleaseKind,
+            crate::LiteralReleaseCompletionReceipt,
+        ),
+    > {
         match self.prepare_identity_recover(
-            crate::Signal::PersistentTermRelease { source },
+            crate::Signal::LiteralRelease {
+                area,
+                kind,
+                frontier: None,
+                completion,
+            },
             |signal| match signal {
-                crate::Signal::PersistentTermRelease { source } => source,
-                _ => unreachable!("literal release preparation retains its original source"),
+                crate::Signal::LiteralRelease {
+                    area,
+                    kind,
+                    frontier: _,
+                    completion,
+                } => (area, kind, completion),
+                _ => unreachable!("literal release preparation retains its exact carrier"),
             },
         ) {
             Ok(delivery) => Ok(delivery),
-            Err((_, source)) => Err(source),
+            Err((_, carrier)) => Err(carrier),
         }
     }
 
@@ -7325,17 +7344,11 @@ fn complete_internal_system_task_on_exit(
             commit_prepared_resident_signal_delivery(owner, request.reply).map(|_| ())
         }
         PendingInternalSystemTask::LiteralRelease(request) => {
-            let (key, value) = request.source.into_original_roots();
-            let mut first = None;
-            retain_first_selected_incident(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(key))),
-                &mut first,
-            );
-            retain_first_selected_incident(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))),
-                &mut first,
-            );
-            first.map_or(Ok(()), Err)
+            // The original queue still owns the source. Dropping this accepted
+            // carrier does not complete it; the release driver observes this
+            // exact directory cell become Dead only after CloseTransaction has
+            // destroyed the process heap.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(request)))
         }
     }
 }
@@ -7661,7 +7674,7 @@ impl ProcessState {
             return PreparedLiteralReleaseRoute::Dead;
         }
         let route = match self.pid_directory.resolve_route(target.pid()) {
-            Ok(route) if target.matches_route(&route) => route,
+            Ok(route) if target.matches_route(&route, target.pid()) => route,
             Ok(_) => {
                 return if target.is_dead() {
                     PreparedLiteralReleaseRoute::Dead

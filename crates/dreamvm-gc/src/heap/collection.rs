@@ -315,9 +315,26 @@ impl ProcessTermScope<'_> {
         policy: ProcessRegionMaxHeapPolicy,
     ) -> Result<Option<ProcessRegionMaxHeapAdmission>, dreamvm_term::ResidentPersistentTermRejection>
     {
-        let Some(area_words) = source.original_area_words()? else {
+        let Some(area) = source.area() else {
             return Ok(None);
         };
+        self.prepare_retired_literal_area_allocation(area, policy)
+            .map(Some)
+    }
+
+    /// Prepare the original literal area's prospective OLD block after Major.
+    ///
+    /// The complete published area selects semantic capacity, independent of
+    /// the subset still reachable in this process. Its physical source extent
+    /// remains a separate copy quantity.
+    #[doc(hidden)]
+    pub fn prepare_retired_literal_area_allocation(
+        &self,
+        area: &dreamvm_term::ResidentLiteralArea,
+        policy: ProcessRegionMaxHeapPolicy,
+    ) -> Result<ProcessRegionMaxHeapAdmission, dreamvm_term::ResidentPersistentTermRejection> {
+        let area_words = usize::try_from(area.original_semantic_words())
+            .map_err(|_| dreamvm_term::ResidentPersistentTermRejection::SystemLimit)?;
         let young = self.policy.max_heap_limits.young;
         let old = super::sizing::next_heap_size(area_words, 0);
         let binary = if policy.include_shared_binaries {
@@ -330,7 +347,7 @@ impl ProcessTermScope<'_> {
         let total = binary
             .and_then(|binary| young.checked_add(old)?.checked_add(binary))
             .ok_or(dreamvm_term::ResidentPersistentTermRejection::SystemLimit)?;
-        Ok(Some(ProcessRegionMaxHeapAdmission {
+        Ok(ProcessRegionMaxHeapAdmission {
             total_words: total,
             // erl_gc.c::erts_garbage_collect_literals passes the current young
             // block as an extra in its max event, although it allocates OLD.
@@ -338,7 +355,7 @@ impl ProcessTermScope<'_> {
             extra_old_words: old,
             limit: policy.limit.unwrap_or(usize::MAX),
             kill: policy.kill,
-        }))
+        })
     }
 
     /// Copy the retired source under the original complete root admission.
@@ -371,13 +388,12 @@ impl ProcessTermScope<'_> {
                 RegionSetCollectionRejection::EncodeFenced,
             ));
         }
-        self.copy_retired_persistent_literals_inner(
-            lease,
-            Some(capability),
-            source,
-            allocation,
-            build,
-        )
+        let Some(area) = source.area() else {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::LiteralSourceNotReady,
+            ));
+        };
+        self.copy_retired_literal_area_inner(lease, Some(capability), area, allocation, build)
     }
 
     /// Copy retired literals under the original complete native root owner.
@@ -408,14 +424,70 @@ impl ProcessTermScope<'_> {
                 RegionSetCollectionRejection::EncodeFenced,
             ));
         }
-        self.copy_retired_persistent_literals_inner(lease, None, source, allocation, build)
+        let Some(area) = source.area() else {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::LiteralSourceNotReady,
+            ));
+        };
+        self.copy_retired_literal_area_inner(lease, None, area, allocation, build)
     }
 
-    fn copy_retired_persistent_literals_inner<'roots, InventoryError>(
+    /// Copy one retired module or persistent literal area under complete roots.
+    #[doc(hidden)]
+    pub fn copy_retired_literal_area_lexical<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        area: &dreamvm_term::ResidentLiteralArea,
+        allocation: ProcessRegionMaxHeapAdmission,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
+    ) -> Result<
+        dreamvm_term::RegionSetLiteralReleaseCommit,
+        ProcessRegionCollectionFailure<InventoryError>,
+    > {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
+        self.copy_retired_literal_area_inner(lease, Some(capability), area, allocation, build)
+    }
+
+    /// Copy one retired module or persistent literal area under native roots.
+    #[doc(hidden)]
+    pub fn copy_retired_literal_area<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        area: &dreamvm_term::ResidentLiteralArea,
+        allocation: ProcessRegionMaxHeapAdmission,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
+    ) -> Result<
+        dreamvm_term::RegionSetLiteralReleaseCommit,
+        ProcessRegionCollectionFailure<InventoryError>,
+    > {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
+        self.copy_retired_literal_area_inner(lease, None, area, allocation, build)
+    }
+
+    fn copy_retired_literal_area_inner<'roots, InventoryError>(
         &mut self,
         lease: &SchedulerTermLease,
         capability: Option<&dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>>,
-        source: &dreamvm_term::ResidentPersistentTermRelease,
+        area: &dreamvm_term::ResidentLiteralArea,
         allocation: ProcessRegionMaxHeapAdmission,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
@@ -452,7 +524,7 @@ impl ProcessTermScope<'_> {
         self.with_parts(|heap| {
             let commit = heap
                 .region_set
-                .copy_retired_persistent_literals(lease, &mut words, source)
+                .copy_retired_literal_area(lease, &mut words, area)
                 .map_err(ProcessRegionCollectionFailure::Collection)?;
             heap.policy.old_limit = allocation.extra_old_words;
             heap.policy.max_heap_limits.old = allocation.extra_old_words;
@@ -461,6 +533,87 @@ impl ProcessTermScope<'_> {
             roots.publish_rewritten(heap.region_set, lease, &words);
             post.run(heap.region_set, lease, capability, &words);
             Ok(commit)
+        })
+    }
+
+    /// Remove unused bindings to one retired literal area after its semantic
+    /// GC check found no live references.
+    ///
+    /// This performs the separate physical residual scan over all published
+    /// roots and allocated fields. If no value refers to the area, it drops
+    /// origin metadata without collecting or changing heap words. A cold
+    /// binding by itself therefore does not select Major collection.
+    #[doc(hidden)]
+    pub fn retire_unreferenced_literal_area_bindings_lexical<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        area: &dreamvm_term::ResidentLiteralArea,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<(Rootset<'roots>, ProcessRegionPostCollection<'roots>), InventoryError>,
+    ) -> Result<bool, ProcessRegionCollectionFailure<InventoryError>> {
+        self.retire_unreferenced_literal_area_bindings_inner(
+            lease,
+            Some(capability),
+            area,
+            build,
+        )
+    }
+
+    /// Remove unused bindings to one retired literal area after its semantic
+    /// GC check found no live references, using the native process inventory.
+    #[doc(hidden)]
+    pub fn retire_unreferenced_literal_area_bindings<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        area: &dreamvm_term::ResidentLiteralArea,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<(Rootset<'roots>, ProcessRegionPostCollection<'roots>), InventoryError>,
+    ) -> Result<bool, ProcessRegionCollectionFailure<InventoryError>> {
+        self.retire_unreferenced_literal_area_bindings_inner(lease, None, area, build)
+    }
+
+    fn retire_unreferenced_literal_area_bindings_inner<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: Option<&dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>>,
+        area: &dreamvm_term::ResidentLiteralArea,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<(Rootset<'roots>, ProcessRegionPostCollection<'roots>), InventoryError>,
+    ) -> Result<bool, ProcessRegionCollectionFailure<InventoryError>> {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
+        let identity = self
+            .region
+            .owner()
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionCollectionFailure::TermDomain)?;
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
+        let (mut roots, post) =
+            build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
+        drop(admission);
+        let mut words = Vec::new();
+        words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::AllocationFailure,
+            )
+        })?;
+        words.extend(roots.iter().copied());
+        self.with_parts(|heap| {
+            let retired = heap
+                .region_set
+                .retire_unreferenced_literal_area_bindings(lease, &words, area)
+                .map_err(ProcessRegionCollectionFailure::Collection);
+            roots.publish_rewritten(heap.region_set, lease, &words);
+            post.run(heap.region_set, lease, capability, &words);
+            retired
         })
     }
 
@@ -620,14 +773,180 @@ impl ProcessTermScope<'_> {
                         Err(ProcessRegionCollectionFailure::LiteralMessageReferences {
                             rejection,
                             retirement_incident: commit.retirement_incident,
+                            message_progress: commit.message_progress,
+                        })
+                    }
+                },
+                Err(failure) => Err(ProcessRegionCollectionFailure::LiteralMessageCopy(
+                    dreamvm_term::RegionSetLiteralMessageCopyFailure {
+                        failure,
+                        message_progress: Box::new([]),
+                    },
+                )),
+            };
+            // The term owner may have committed earlier message edges before
+            // refusing a later one. Publish its exact complete words on BOTH
+            // terminals before returning the same accepted request for retry.
+            roots.publish_rewritten(heap.region_set, lease, &words);
+            post.run(heap.region_set, lease, capability, &words);
+            result
+        })
+    }
+
+    /// Copy literal edges in a frozen unread-message prefix.
+    ///
+    /// `already_scanned` identifies a scan-only first descriptor whose copy
+    /// refused earlier. The term owner rederives its current graft locations
+    /// after any heap movement, while the original semantic scan receipt stays
+    /// attached to the same lane-local message ordinal.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the existing complete root inventory carries stable inbox descriptors"
+    )]
+    pub fn copy_retired_literal_area_messages_lexical<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        area: &dreamvm_term::ResidentLiteralArea,
+        already_scanned: Option<dreamvm_term::RegionSetLiteralMessageProgress>,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Vec<dreamvm_term::RegionSetLiteralMessageRoots>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<
+        (dreamvm_term::RegionSetLiteralReleaseCommit, bool),
+        ProcessRegionCollectionFailure<InventoryError>,
+    > {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
+        self.copy_retired_literal_area_messages_inner(
+            lease,
+            Some(capability),
+            area,
+            already_scanned,
+            build,
+        )
+    }
+
+    /// Copy literal edges in a frozen unread-message prefix under native roots.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the existing complete root inventory carries stable inbox descriptors"
+    )]
+    pub fn copy_retired_literal_area_messages<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        area: &dreamvm_term::ResidentLiteralArea,
+        already_scanned: Option<dreamvm_term::RegionSetLiteralMessageProgress>,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Vec<dreamvm_term::RegionSetLiteralMessageRoots>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<
+        (dreamvm_term::RegionSetLiteralReleaseCommit, bool),
+        ProcessRegionCollectionFailure<InventoryError>,
+    > {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
+        self.copy_retired_literal_area_messages_inner(lease, None, area, already_scanned, build)
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "one implementation joins lexical and native owners to exact message work"
+    )]
+    fn copy_retired_literal_area_messages_inner<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: Option<&dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>>,
+        area: &dreamvm_term::ResidentLiteralArea,
+        already_scanned: Option<dreamvm_term::RegionSetLiteralMessageProgress>,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Vec<dreamvm_term::RegionSetLiteralMessageRoots>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<
+        (dreamvm_term::RegionSetLiteralReleaseCommit, bool),
+        ProcessRegionCollectionFailure<InventoryError>,
+    > {
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
+        let identity = self
+            .region
+            .owner()
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionCollectionFailure::TermDomain)?;
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
+        let (mut roots, post, messages) =
+            build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
+        drop(admission);
+        let mut words = Vec::new();
+        words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::AllocationFailure,
+            )
+        })?;
+        words.extend(roots.iter().copied());
+        self.with_parts(|heap| {
+            let mut binary_base = heap.policy.region_set_binary_vheap_base();
+            let copied = heap.region_set.copy_retired_literal_area_messages(
+                lease,
+                &mut words,
+                &messages,
+                already_scanned,
+                &mut binary_base,
+                area,
+            );
+            heap.policy.settle_region_set_binary_usage(
+                binary_base.young_binary_words,
+                binary_base.old_binary_words,
+            );
+            let result = match copied {
+                Ok(commit) => match heap
+                    .region_set
+                    .contains_retired_literal_area_references(lease, &words, area)
+                {
+                    Ok(resident) => Ok((commit, resident)),
+                    Err(rejection) => {
+                        Err(ProcessRegionCollectionFailure::LiteralMessageReferences {
+                            rejection,
+                            retirement_incident: commit.retirement_incident,
+                            message_progress: commit.message_progress,
                         })
                     }
                 },
                 Err(failure) => Err(ProcessRegionCollectionFailure::LiteralMessageCopy(failure)),
             };
-            // The term owner may have committed earlier message edges before
-            // refusing a later one. Publish its exact complete words on BOTH
-            // terminals before returning the same accepted request for retry.
             roots.publish_rewritten(heap.region_set, lease, &words);
             post.run(heap.region_set, lease, capability, &words);
             result
@@ -1517,13 +1836,15 @@ pub enum ProcessRegionCollectionFailure<InventoryError> {
     /// The RegionSet collector rejected before publication.
     Collection(RegionSetCollectionRejection),
     /// An unread message copy refused after publishing its safe prefix.
-    LiteralMessageCopy(dreamvm_term::RegionSetFragmentInstallFailure),
+    LiteralMessageCopy(dreamvm_term::RegionSetLiteralMessageCopyFailure),
     /// Message copying committed, but the remaining-reference query refused.
     LiteralMessageReferences {
         /// Exact source/root query rejection.
         rejection: RegionSetCollectionRejection,
         /// Contained retirement incident from the completed copy prefix.
         retirement_incident: bool,
+        /// Copy receipts remain available even when residual inspection refuses.
+        message_progress: Box<[dreamvm_term::RegionSetLiteralMessageProgress]>,
     },
 }
 

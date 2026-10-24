@@ -113,6 +113,7 @@ impl ResidentStatelessBifOwner {
             tail: _,
             owner,
             arguments: _,
+            saved_otp_argument_register_count_on_trap: _,
             literals_ready: _,
             opcode_paid: _,
             prebody_request,

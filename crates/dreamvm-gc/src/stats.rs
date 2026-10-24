@@ -102,26 +102,6 @@ impl GcStats {
     pub fn reduction_cost(&self) -> usize {
         gc_cost(self.total_kept(), 0)
     }
-
-    /// Reduction cost to charge the process for a hibernate full sweep.
-    ///
-    /// OTP's `erts_garbage_collect_hibernate` calls
-    /// `gc_cost(final_size, final_size)`, where `final_size` is the
-    /// compacted heap after the full sweep. The double-charge (both
-    /// arguments equal) reflects that hibernate compacts to an exact-size
-    /// heap: the live-word traversal AND the heap-copy step are both
-    /// proportional to `final_size`, so OTP counts both with
-    /// `final_size/10 + final_size/100`, or roughly `0.11 * final_size`.
-    ///
-    /// DREAM's analogue of `final_size` is [`total_kept`](Self::total_kept):
-    /// the terms that survived both generations after the full sweep. The
-    /// stack words OTP folds into `final_size` have no direct equivalent
-    /// here (DREAM's y-stack is register-file state, not heap-resident), so
-    /// `total_kept` is the closest approximation.
-    pub fn hibernate_reduction_cost(&self) -> usize {
-        let live = self.total_kept();
-        gc_cost(live, live)
-    }
 }
 
 #[cfg(test)]
@@ -149,6 +129,5 @@ mod tests {
         assert_eq!(stats.total_kept(), usize::MAX);
         assert_eq!(stats.total_dropped(), usize::MAX);
         assert_eq!(stats.reduction_cost(), i32::MAX as usize);
-        assert_eq!(stats.hibernate_reduction_cost(), i32::MAX as usize);
     }
 }

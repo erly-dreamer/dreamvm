@@ -261,30 +261,46 @@ fn owned_semantic_discovery_unions_separate_roots_in_one_backing() {
     let segment = SegmentId::new(1).unwrap();
     let structural = proof.structural_fragment_segment(
         segment,
-        WordCount::new(6).unwrap(),
+        WordCount::new(12).unwrap(),
         vec![
-            proof.fragment_header(ObjectKind::FlatMap, 2).unwrap(),
+            proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
             proof.fragment_small(1).unwrap(),
+            proof.fragment_header(ObjectKind::FlatMap, 3).unwrap(),
+            FragmentStorageWord::from_region_set_scalar(1),
+            proof.fragment_local(
+                FragmentReferenceKind::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            ),
             proof.fragment_small(10).unwrap(),
-            proof.fragment_header(ObjectKind::FlatMap, 2).unwrap(),
+            proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
             proof.fragment_small(2).unwrap(),
+            proof.fragment_header(ObjectKind::FlatMap, 3).unwrap(),
+            FragmentStorageWord::from_region_set_scalar(1),
+            proof.fragment_local(
+                FragmentReferenceKind::Boxed,
+                segment,
+                WordOffset::new(6).unwrap(),
+            ),
             proof.fragment_small(20).unwrap(),
         ],
         vec![
-            proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::FlatMap),
-            proof.fragment_object_start(WordOffset::new(3).unwrap(), FragmentObjectShape::FlatMap),
+            proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
+            proof.fragment_object_start(WordOffset::new(2).unwrap(), FragmentObjectShape::FlatMap),
+            proof.fragment_object_start(WordOffset::new(6).unwrap(), FragmentObjectShape::Tuple),
+            proof.fragment_object_start(WordOffset::new(8).unwrap(), FragmentObjectShape::FlatMap),
         ],
     );
     let roots = vec![
         proof.fragment_root_location(
             FragmentRootShape::Boxed,
             segment,
-            WordOffset::new(0).unwrap(),
+            WordOffset::new(2).unwrap(),
         ),
         proof.fragment_root_location(
             FragmentRootShape::Boxed,
             segment,
-            WordOffset::new(3).unwrap(),
+            WordOffset::new(8).unwrap(),
         ),
     ];
     let candidate = proof.fragment_storage_seal_candidate(vec![structural], roots);
@@ -1218,16 +1234,24 @@ fn owned_semantic_structural_map_sort_resumes_without_losing_source() {
     let proof = execution_word_proof();
     let (root, retired) = domains.root(
         vec![
-            proof.fragment_header(ObjectKind::FlatMap, 6).unwrap(),
-            proof.fragment_small(3).unwrap(),
+            proof.fragment_header(ObjectKind::FlatMap, 5).unwrap(),
+            FragmentStorageWord::from_region_set_scalar(3),
+            proof.fragment_local(
+                FragmentReferenceKind::Boxed,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(6).unwrap(),
+            ),
             proof.fragment_small(30).unwrap(),
-            proof.fragment_small(1).unwrap(),
             proof.fragment_small(10).unwrap(),
-            proof.fragment_small(2).unwrap(),
             proof.fragment_small(20).unwrap(),
+            proof.fragment_header(ObjectKind::Tuple, 3).unwrap(),
+            proof.fragment_small(3).unwrap(),
+            proof.fragment_small(1).unwrap(),
+            proof.fragment_small(2).unwrap(),
         ],
         vec![
             proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::FlatMap),
+            proof.fragment_object_start(WordOffset::new(6).unwrap(), FragmentObjectShape::Tuple),
         ],
         FragmentRootShape::Boxed,
     );
@@ -1350,13 +1374,12 @@ fn shared_persistent_value_source_refuses_independent_admission() {
     let PersistentMapPairRoot::Fragment(root) = root.into_map_pair_root() else {
         panic!("the tuple fixture retains its original Fragment");
     };
-    let value =
-        PersistentRoot::from_persistent_term_value(
-            root,
-            core::num::NonZeroUsize::new(6),
-            small(0),
-            None,
-        );
+    let value = PersistentRoot::from_persistent_term_value(
+        root,
+        core::num::NonZeroUsize::new(6),
+        small(0),
+        None,
+    );
     let retained = value.clone();
     assert!(value.same_storage(&retained));
     assert_eq!(value.fragment_backing_strong_count(), Some(1));
@@ -1482,26 +1505,34 @@ impl TestDomains {
                 proof.fragment_local(
                     FragmentReferenceKind::Boxed,
                     segment,
-                    WordOffset::new(67).unwrap(),
+                    WordOffset::new(69).unwrap(),
                 )
             } else {
                 proof.fragment_small(100 + key).unwrap()
             });
         }
         words.extend([
-            proof.fragment_header(ObjectKind::FlatMap, 2).unwrap(),
+            proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
             proof.fragment_small(91).unwrap(),
+            proof.fragment_header(ObjectKind::FlatMap, 3).unwrap(),
+            FragmentStorageWord::from_region_set_scalar(1),
             proof.fragment_local(
                 FragmentReferenceKind::Boxed,
                 segment,
-                WordOffset::new(70).unwrap(),
+                WordOffset::new(67).unwrap(),
+            ),
+            proof.fragment_local(
+                FragmentReferenceKind::Boxed,
+                segment,
+                WordOffset::new(73).unwrap(),
             ),
             proof.fragment_header(ObjectKind::Tuple, 0).unwrap(),
         ]);
         let starts = vec![
             proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::HamtMap),
-            proof.fragment_object_start(WordOffset::new(67).unwrap(), FragmentObjectShape::FlatMap),
-            proof.fragment_object_start(WordOffset::new(70).unwrap(), FragmentObjectShape::Tuple),
+            proof.fragment_object_start(WordOffset::new(67).unwrap(), FragmentObjectShape::Tuple),
+            proof.fragment_object_start(WordOffset::new(69).unwrap(), FragmentObjectShape::FlatMap),
+            proof.fragment_object_start(WordOffset::new(73).unwrap(), FragmentObjectShape::Tuple),
         ];
         let extent = WordCount::new(u64::try_from(words.len()).unwrap()).unwrap();
         let structural = proof.structural_fragment_segment(segment, extent, words, starts);
@@ -1514,7 +1545,7 @@ impl TestDomains {
             proof.fragment_root_location(
                 FragmentRootShape::Boxed,
                 segment,
-                WordOffset::new(67).unwrap(),
+                WordOffset::new(69).unwrap(),
             ),
             proof.fragment_root_location(
                 FragmentRootShape::Boxed,
@@ -1955,26 +1986,79 @@ impl TestDomains {
         pairs: &[(i64, i64)],
     ) -> (PersistentRoot, Weak<()>) {
         let proof = execution_word_proof();
-        let field_count = pairs.len().checked_mul(2).unwrap();
         let kind = match shape {
             FragmentObjectShape::FlatMap => ObjectKind::FlatMap,
             FragmentObjectShape::HamtMap => ObjectKind::HamtMap,
             _ => panic!("structural map fixture requires a map shape"),
         };
-        let mut words = vec![
-            proof
-                .fragment_header(kind, u64::try_from(field_count).unwrap())
-                .unwrap(),
-        ];
-        for (key, value) in pairs {
-            words.push(proof.fragment_small(*key).unwrap());
-            words.push(proof.fragment_small(*value).unwrap());
+        let mut starts = Vec::new();
+        let mut words = Vec::new();
+        if kind == ObjectKind::FlatMap {
+            let key_tuple_offset = pairs.len().checked_add(3).unwrap();
+            starts.push(
+                proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::FlatMap,
+                ),
+            );
+            words.extend([
+                proof
+                    .fragment_header(
+                        ObjectKind::FlatMap,
+                        u64::try_from(pairs.len().checked_add(2).unwrap()).unwrap(),
+                    )
+                    .unwrap(),
+                FragmentStorageWord::from_region_set_scalar(u64::try_from(pairs.len()).unwrap()),
+                if pairs.is_empty() {
+                    proof.fragment_empty_tuple()
+                } else {
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        SegmentId::new(1).unwrap(),
+                        WordOffset::new(u64::try_from(key_tuple_offset).unwrap()).unwrap(),
+                    )
+                },
+            ]);
+            words.extend(
+                pairs
+                    .iter()
+                    .map(|(_, value)| proof.fragment_small(*value).unwrap()),
+            );
+            if !pairs.is_empty() {
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(u64::try_from(key_tuple_offset).unwrap()).unwrap(),
+                    FragmentObjectShape::Tuple,
+                ));
+                words.push(
+                    proof
+                        .fragment_header(ObjectKind::Tuple, u64::try_from(pairs.len()).unwrap())
+                        .unwrap(),
+                );
+                words.extend(
+                    pairs
+                        .iter()
+                        .map(|(key, _)| proof.fragment_small(*key).unwrap()),
+                );
+            }
+        } else {
+            let field_count = pairs.len().checked_mul(2).unwrap();
+            words.push(
+                proof
+                    .fragment_header(kind, u64::try_from(field_count).unwrap())
+                    .unwrap(),
+            );
+            for (key, value) in pairs {
+                words.push(proof.fragment_small(*key).unwrap());
+                words.push(proof.fragment_small(*value).unwrap());
+            }
+            starts.push(
+                proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::HamtMap,
+                ),
+            );
         }
-        self.root(
-            words,
-            vec![proof.fragment_object_start(WordOffset::new(0).unwrap(), shape)],
-            FragmentRootShape::Boxed,
-        )
+        self.root(words, starts, FragmentRootShape::Boxed)
     }
 
     #[allow(
@@ -2097,16 +2181,6 @@ impl TestDomains {
     ) -> (PersistentRoot, Weak<()>) {
         let proof = execution_word_proof();
         let segment = SegmentId::new(1).unwrap();
-        let field_count = pairs.len().checked_mul(2).unwrap();
-        let mut map_words = vec![
-            proof
-                .fragment_header(ObjectKind::FlatMap, u64::try_from(field_count).unwrap())
-                .unwrap(),
-        ];
-        for (key, value) in pairs {
-            map_words.push(proof.fragment_small(*key).unwrap());
-            map_words.push(proof.fragment_small(*value).unwrap());
-        }
         let mut native_starts = Vec::new();
         let (mut words, map_offset, root_shape) = match container {
             FragmentObjectShape::Tuple => (
@@ -2160,6 +2234,33 @@ impl TestDomains {
             }
             _ => panic!("fixture container must be tuple, cons, or native record"),
         };
+        let key_tuple_offset = map_offset
+            .checked_add(pairs.len())
+            .and_then(|offset| offset.checked_add(3))
+            .unwrap();
+        let mut map_words = vec![
+            proof
+                .fragment_header(
+                    ObjectKind::FlatMap,
+                    u64::try_from(pairs.len().checked_add(2).unwrap()).unwrap(),
+                )
+                .unwrap(),
+            FragmentStorageWord::from_region_set_scalar(u64::try_from(pairs.len()).unwrap()),
+            if pairs.is_empty() {
+                proof.fragment_empty_tuple()
+            } else {
+                proof.fragment_local(
+                    FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(u64::try_from(key_tuple_offset).unwrap()).unwrap(),
+                )
+            },
+        ];
+        map_words.extend(
+            pairs
+                .iter()
+                .map(|(_, value)| proof.fragment_small(*value).unwrap()),
+        );
         words.extend(map_words);
         if native_starts.is_empty() {
             native_starts.push(proof.fragment_object_start(WordOffset::new(0).unwrap(), container));
@@ -2168,6 +2269,22 @@ impl TestDomains {
             WordOffset::new(map_offset).unwrap(),
             FragmentObjectShape::FlatMap,
         ));
+        if !pairs.is_empty() {
+            words.push(
+                proof
+                    .fragment_header(ObjectKind::Tuple, u64::try_from(pairs.len()).unwrap())
+                    .unwrap(),
+            );
+            words.extend(
+                pairs
+                    .iter()
+                    .map(|(key, _)| proof.fragment_small(*key).unwrap()),
+            );
+            native_starts.push(proof.fragment_object_start(
+                WordOffset::new(u64::try_from(key_tuple_offset).unwrap()).unwrap(),
+                FragmentObjectShape::Tuple,
+            ));
+        }
         self.root(words, native_starts, root_shape)
     }
 
@@ -2184,24 +2301,59 @@ impl TestDomains {
         };
         let proof = execution_word_proof();
         let segment = SegmentId::new(1).unwrap();
-        let mut words = Vec::with_capacity(depth * 3);
-        let mut starts = Vec::with_capacity(depth);
+        let words_per_map = if kind == ObjectKind::FlatMap { 6 } else { 3 };
+        let mut words = Vec::with_capacity(depth * words_per_map);
+        let mut starts =
+            Vec::with_capacity(depth * if kind == ObjectKind::FlatMap { 2 } else { 1 });
         for index in 0..depth {
-            let offset = index * 3;
-            starts.push(proof.fragment_object_start(
-                WordOffset::new(u64::try_from(offset).unwrap()).unwrap(),
-                shape,
-            ));
-            words.push(proof.fragment_header(kind, 2).unwrap());
-            words.push(proof.fragment_small(0).unwrap());
-            if index + 1 == depth {
-                words.push(proof.fragment_small(91).unwrap());
-            } else {
-                words.push(proof.fragment_local(
-                    FragmentReferenceKind::Boxed,
-                    segment,
-                    WordOffset::new(u64::try_from(offset + 3).unwrap()).unwrap(),
+            let offset = index * words_per_map;
+            if kind == ObjectKind::FlatMap {
+                let key_tuple_offset = offset + 4;
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(u64::try_from(offset).unwrap()).unwrap(),
+                    shape,
                 ));
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(u64::try_from(key_tuple_offset).unwrap()).unwrap(),
+                    FragmentObjectShape::Tuple,
+                ));
+                words.extend([
+                    proof.fragment_header(ObjectKind::FlatMap, 3).unwrap(),
+                    FragmentStorageWord::from_region_set_scalar(1),
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(u64::try_from(key_tuple_offset).unwrap()).unwrap(),
+                    ),
+                    if index + 1 == depth {
+                        proof.fragment_small(91).unwrap()
+                    } else {
+                        proof.fragment_local(
+                            FragmentReferenceKind::Boxed,
+                            segment,
+                            WordOffset::new(u64::try_from(offset + words_per_map).unwrap())
+                                .unwrap(),
+                        )
+                    },
+                    proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                    proof.fragment_small(0).unwrap(),
+                ]);
+            } else {
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(u64::try_from(offset).unwrap()).unwrap(),
+                    shape,
+                ));
+                words.push(proof.fragment_header(kind, 2).unwrap());
+                words.push(proof.fragment_small(0).unwrap());
+                if index + 1 == depth {
+                    words.push(proof.fragment_small(91).unwrap());
+                } else {
+                    words.push(proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(u64::try_from(offset + words_per_map).unwrap()).unwrap(),
+                    ));
+                }
             }
         }
         self.root(words, starts, FragmentRootShape::Boxed)
@@ -5535,6 +5687,63 @@ fn persistent_binding_forest_routes_raw_maps_without_replacing_original_heads() 
         drop(forest);
         assert!(probe.upgrade().is_none());
     }
+}
+
+#[test]
+fn module_literal_area_size_counts_all_roots_and_deduplicates_shared_objects() {
+    let domains = TestDomains::new();
+    let (shared, _shared_probe) = domains.tuple_of_smalls(&[7]);
+    let shared_forest =
+        PersistentSemanticForest::from_module_literal_roots(vec![shared.clone(), shared], &[])
+            .unwrap();
+    assert_eq!(module_literal_area_words(&shared_forest).unwrap(), Some(2));
+
+    let (left, _left_probe) = domains.tuple_of_smalls(&[7]);
+    let (right, _right_probe) = domains.tuple_of_smalls(&[8]);
+    let distinct_forest =
+        PersistentSemanticForest::from_module_literal_roots(vec![left, right], &[]).unwrap();
+    assert_eq!(
+        module_literal_area_words(&distinct_forest).unwrap(),
+        Some(4)
+    );
+}
+
+#[test]
+fn literal_area_size_admits_fun_record_and_map_cohorts() {
+    let domains = TestDomains::new();
+    let (map, _map_probe) =
+        domains.compound_with_flat_map(FragmentObjectShape::Tuple, &[(1, 10), (2, 20)]);
+    let (fun, _fun_probe) = domains.fun_of_smalls(
+        FunKind::External,
+        "literal_area_module",
+        "literal_area_function",
+        1,
+        u32::MAX,
+        0,
+        0,
+        0,
+        None,
+        false,
+        &[],
+    );
+    let (record, _record_probe) = domains.native_record_of_smalls(
+        "literal_area_module",
+        "literal_area_record",
+        true,
+        &[("map", 3)],
+    );
+    let module_forest =
+        PersistentSemanticForest::from_module_literal_roots(vec![map.clone(), fun, record], &[])
+            .unwrap();
+    assert!(module_literal_area_words(&module_forest).unwrap().is_some());
+
+    let persistent_forest =
+        PersistentSemanticForest::from_persistent_binding_roots(small(7), map).unwrap();
+    assert!(
+        persistent_literal_area_words(&persistent_forest)
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]

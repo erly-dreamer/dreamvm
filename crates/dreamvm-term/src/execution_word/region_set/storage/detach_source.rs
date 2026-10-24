@@ -306,25 +306,27 @@ impl RegionSetDetachSource<'_, '_> {
         };
         match selection {
             RegionSetDetachSelection::Store(identity) => {
-                let fields = forest
+                forest
                     .original_copy_store(identity)
-                    .map_err(|_| invalid())?
-                    .store()
-                    .len()
-                    .checked_mul(2)
-                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+                    .map_err(|_| invalid())?;
                 Ok(RegionSetDetachDescriptorPlan {
-                    shape: FragmentObjectShape::FlatMap,
-                    fragment_span: fields
-                        .checked_add(1)
-                        .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
-                    manifest: None,
-                    field_count: fields,
+                    shape: FragmentObjectShape::HamtMap,
+                    fragment_span: 3,
+                    manifest: Some(RegionSetDetachManifestMode::PersistentMap {
+                        manifest_id: next_detach_manifest_id(manifest_count)?,
+                    }),
+                    field_count: 0,
                 })
             }
             RegionSetDetachSelection::Fragment {
                 identity, object, ..
             } => {
+                if object.shape() == FragmentObjectShape::HamtMap {
+                    // The old Fragment HAMT form exposes a semantic row
+                    // projection, not the selected private node graph. Do
+                    // not flatten it into a replacement map while detaching.
+                    return Err(invalid());
+                }
                 let edge = forest
                     .original_copy_fragment(identity)
                     .map_err(|_| invalid())?;
@@ -332,25 +334,11 @@ impl RegionSetDetachSource<'_, '_> {
                 let fields = forest
                     .original_copy_fragment_field_count(identity, object)
                     .map_err(|_| invalid())?;
-                let map = matches!(
-                    object.shape(),
-                    FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
-                );
-                let shape = if map {
-                    FragmentObjectShape::FlatMap
-                } else {
-                    object.shape()
-                };
-                let span = if map {
-                    fields
-                        .checked_add(1)
-                        .ok_or(RegionSetFragmentDetachRejection::Capacity)?
-                } else {
-                    backing
-                        .detach_object_words(object)
-                        .map_err(|_| invalid())?
-                        .len()
-                };
+                let shape = object.shape();
+                let span = backing
+                    .detach_object_words(object)
+                    .map_err(|_| invalid())?
+                    .len();
                 let manifest = match shape {
                     FragmentObjectShape::Resource => {
                         edge.joined_resource_identity(object)
@@ -601,14 +589,54 @@ impl RegionSetDetachSource<'_, '_> {
                 0
             }
             FragmentObjectShape::FlatMap => {
+                let RegionSetDetachSelection::Fragment { object, .. } = node.selection else {
+                    return Err(invalid());
+                };
+                if object.shape() != FragmentObjectShape::FlatMap {
+                    // A semantic row view cannot be turned into the
+                    // canonical FlatMap node graph without constructing a new
+                    // keys tuple. Keep that conversion out of the copier.
+                    return Err(invalid());
+                }
+                let pair_count = node.field_count.checked_sub(1).ok_or_else(invalid)?;
+                let payload_words = node.field_count.checked_add(1).ok_or_else(invalid)?;
                 words.push(
                     FragmentStorageWord::from_region_set_header(
                         ObjectKind::FlatMap,
-                        node.field_count as u64,
+                        u64::try_from(payload_words)
+                            .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
                     )
                     .map_err(RegionSetFragmentDetachRejection::Word)?,
                 );
+                words.push(FragmentStorageWord::from_region_set_scalar(
+                    u64::try_from(pair_count)
+                        .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                ));
                 0
+            }
+            FragmentObjectShape::HamtMap => {
+                let (RegionSetDetachSelection::Store(identity), Some(manifest)) =
+                    (node.selection, node.manifest)
+                else {
+                    return Err(invalid());
+                };
+                let RegionSetDetachManifestMode::PersistentMap { manifest_id } = manifest else {
+                    return Err(invalid());
+                };
+                forest
+                    .original_copy_store(identity)
+                    .map_err(|_| invalid())?;
+                words.push(
+                    FragmentStorageWord::from_region_set_header(ObjectKind::HamtMap, 2)
+                        .map_err(RegionSetFragmentDetachRejection::Word)?,
+                );
+                words.push(FragmentStorageWord::from_region_set_scalar(
+                    crate::execution_word::structural_fragment::FRAGMENT_PERSISTENT_MAP_MARKER,
+                ));
+                words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
+                    manifest_id.get(),
+                )));
+                return Ok(());
             }
             FragmentObjectShape::Fun => {
                 let raw = raw.ok_or_else(invalid)?;
@@ -686,18 +714,35 @@ impl RegionSetDetachSource<'_, '_> {
         };
         let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
         let allocation = || RegionSetFragmentDetachRejection::AllocationFailure;
-        let (
-            Self::Original(forest),
-            RegionSetDetachSelection::Fragment {
-                identity, object, ..
-            },
-        ) = (self, node.selection)
-        else {
-            return if matches!(node.selection, RegionSetDetachSelection::Store(_)) {
-                Ok(None)
-            } else {
-                Err(invalid())
+        let Self::Original(forest) = self else {
+            return Err(invalid());
+        };
+        if let RegionSetDetachSelection::Store(identity) = node.selection {
+            let Some(RegionSetDetachManifestMode::PersistentMap { manifest_id }) = node.manifest
+            else {
+                return Err(invalid());
             };
+            let offset = node
+                .offset
+                .get()
+                .checked_add(2)
+                .and_then(|offset| WordOffset::new(offset).ok())
+                .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+            let store = forest
+                .original_copy_store(identity)
+                .map_err(|_| invalid())?
+                .clone_for_root()
+                .into_map_pair_store();
+            return Ok(Some((
+                manifest_id,
+                RegionSetDetachBinaryManifestEntry::persistent_map(store, segment, offset),
+            )));
+        }
+        let RegionSetDetachSelection::Fragment {
+            identity, object, ..
+        } = node.selection
+        else {
+            return Err(invalid());
         };
         let edge = forest
             .original_copy_fragment(identity)

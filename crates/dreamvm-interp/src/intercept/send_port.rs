@@ -498,7 +498,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
 
         let (ack, wait) = dreamvm_resources::inet_control::SelectedInetControlAck::channel();
         let final_trap = dreamvm_bif_inet::selected_inet_control_wait_trap(wait);
-        let trapped = match self.bif_trap_step(final_trap, is_tail) {
+        let trapped = match self.bif_trap_step(final_trap, is_tail, arity as usize) {
             Err(InterpError::Trapped { resume_ip, future }) => (resume_ip, future.0),
             other => return Some(other),
         };

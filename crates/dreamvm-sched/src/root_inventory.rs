@@ -15,8 +15,8 @@ use dreamvm_gc::Rootset;
 use dreamvm_gc::{ProcessRegionPostCollection, ProcessRegionRootAdmission};
 use dreamvm_interp::{
     HibernateContinuation, InterpreterExecutionRootCounts, InterpreterExecutionRootLifecycle,
-    InterpreterExecutionRootRole, InterpreterRootAuthorities,
-    Process as InterpreterProcess, PublicCallRootAuthority,
+    InterpreterExecutionRootRole, InterpreterRootAuthorities, Process as InterpreterProcess,
+    PublicCallRootAuthority,
 };
 
 use dreamvm_process::{
@@ -2405,6 +2405,29 @@ impl<'roots> HibernateRootInventory<'roots> {
     ) -> Result<RootInventory<'roots>, RootInventoryAdmissionError> {
         RootInventory::admit(self.scope, self.plan, admission)
     }
+}
+
+/// Preserve OTP's semantic final-size input for a hibernate collection.
+pub(crate) fn hibernate_collection_capacity(
+    interp: &crate::InterpreterProcess,
+    continuation: dreamvm_interp::HibernateContinuation,
+) -> dreamvm_gc::ProcessRegionCollectionCapacity {
+    let stopped_stack_words = match continuation {
+        dreamvm_interp::HibernateContinuation::ResumeCaller { .. } => interp.stack_words,
+        dreamvm_interp::HibernateContinuation::ResumeMfa { .. } => {
+            // OTP 29.0.5 hibernate/3 sets `stop = hend - CP_SIZE` before
+            // collection. The selected no-frame-pointer build has CP_SIZE=1;
+            // its S_RESERVED is already included by STACK_HEAP_RESERVED_WORDS.
+            1
+        }
+    };
+    let stack_and_guard_words =
+        stopped_stack_words.saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+    dreamvm_gc::ProcessRegionCollectionCapacity::new(
+        stack_and_guard_words,
+        stack_and_guard_words,
+        0,
+    )
 }
 
 /// Complete selected process inventory retained by one exact Rust host.
@@ -6044,6 +6067,67 @@ impl<'roots> RootInventory<'roots> {
             label_count, labels.len,
             "the original message traversal covers every verified live label"
         );
+    }
+
+    /// Convert the original message inventory into the still-live portion of
+    /// one release signal's frozen lane prefixes.
+    pub(crate) fn qualify_retired_literal_message_roots(
+        &self,
+        rows: &mut [(
+            dreamvm_term::RegionSetLiteralMessageLane,
+            dreamvm_term::RegionSetLiteralMessageOrdinal,
+            usize,
+            Option<usize>,
+            usize,
+        )],
+        frontier: [dreamvm_term::RegionSetLiteralMessageOrdinal; 3],
+        cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+    ) -> Result<Vec<dreamvm_term::RegionSetLiteralMessageRoots>, RootInventoryAdmissionError> {
+        rows.sort_unstable_by_key(|row| {
+            let lane = match row.0 {
+                dreamvm_term::RegionSetLiteralMessageLane::SameOwner => 0,
+                dreamvm_term::RegionSetLiteralMessageLane::Priority => 1,
+                dreamvm_term::RegionSetLiteralMessageLane::Ordinary => 2,
+            };
+            (lane, row.1)
+        });
+        let mut cohorts = Vec::new();
+        cohorts
+            .try_reserve_exact(rows.len())
+            .map_err(|_| RootInventoryAdmissionError::Allocation)?;
+        cohorts.extend(rows.iter().map(|row| (row.2, row.3)));
+        self.qualify_message_root_cohorts(&mut cohorts);
+
+        let selected_count = rows
+            .iter()
+            .filter(|row| {
+                let lane = match row.0 {
+                    dreamvm_term::RegionSetLiteralMessageLane::SameOwner => 0,
+                    dreamvm_term::RegionSetLiteralMessageLane::Priority => 1,
+                    dreamvm_term::RegionSetLiteralMessageLane::Ordinary => 2,
+                };
+                row.1 < frontier[lane] && cursors[lane].is_none_or(|cursor| row.1 > cursor)
+            })
+            .count();
+        let mut selected = Vec::new();
+        selected
+            .try_reserve_exact(selected_count)
+            .map_err(|_| RootInventoryAdmissionError::Allocation)?;
+        for (row, (payload, label)) in rows.iter().zip(cohorts) {
+            let lane_index = match row.0 {
+                dreamvm_term::RegionSetLiteralMessageLane::SameOwner => 0,
+                dreamvm_term::RegionSetLiteralMessageLane::Priority => 1,
+                dreamvm_term::RegionSetLiteralMessageLane::Ordinary => 2,
+            };
+            if row.1 < frontier[lane_index]
+                && cursors[lane_index].is_none_or(|cursor| row.1 > cursor)
+            {
+                selected.push(dreamvm_term::RegionSetLiteralMessageRoots::new(
+                    row.0, row.1, payload, label, row.4,
+                ));
+            }
+        }
+        Ok(selected)
     }
 
     /// Return the verified contiguous range containing every queued message

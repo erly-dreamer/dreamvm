@@ -2532,12 +2532,24 @@ impl<'build> TermBuilder<'build> {
                         .checked_add(1)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 }
-                TermBuildNode::FlatMap { .. } => {
-                    placements.push(TermBuildNodePlacement::Cold {
-                        ordinal: cold_descriptors,
+                TermBuildNode::FlatMap { pair_count, .. } => {
+                    placements.push(TermBuildNodePlacement::Direct {
+                        offset: direct_words,
+                        kind: DirectKind::Boxed,
                     });
-                    cold_descriptors = cold_descriptors
-                        .checked_add(1)
+                    let map_words = pair_count
+                        .checked_add(3)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let key_tuple_words = if *pair_count == 0 {
+                        0
+                    } else {
+                        pair_count
+                            .checked_add(1)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?
+                    };
+                    direct_words = direct_words
+                        .checked_add(map_words)
+                        .and_then(|words| words.checked_add(key_tuple_words))
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 }
                 TermBuildNode::NativeRecord { .. } | TermBuildNode::NativeRecordUpdate { .. } => {
@@ -2638,7 +2650,30 @@ impl<'build> TermBuilder<'build> {
                 | TermBuildNode::Fun { .. } => continue,
                 TermBuildNode::BigInt { .. } => continue,
                 TermBuildNode::Float { .. } => continue,
-                TermBuildNode::FlatMap { .. } => continue,
+                TermBuildNode::FlatMap { pair_count, .. } => {
+                    let map_words = pair_count
+                        .checked_add(3)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let key_tuple_words = if *pair_count == 0 {
+                        0
+                    } else {
+                        pair_count
+                            .checked_add(1)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?
+                    };
+                    starts.push(DirectStartShape::Boxed);
+                    starts.extend(core::iter::repeat_n(
+                        DirectStartShape::Interior,
+                        map_words - 1,
+                    ));
+                    if key_tuple_words != 0 {
+                        starts.push(DirectStartShape::Boxed);
+                        starts.extend(core::iter::repeat_n(
+                            DirectStartShape::Interior,
+                            key_tuple_words - 1,
+                        ));
+                    }
+                }
                 TermBuildNode::NativeRecord { .. } | TermBuildNode::NativeRecordUpdate { .. } => {
                     continue;
                 }
@@ -2836,7 +2871,11 @@ enum SelectedTermBuildSealPhase {
     Traverse,
     CheckMarks { next: usize },
     Place { next: usize },
-    Starts { node: usize, interior: usize },
+    Starts {
+        node: usize,
+        shape: usize,
+        interior: usize,
+    },
     Done,
 }
 
@@ -2988,12 +3027,14 @@ impl SelectedTermBuildSeal {
                         }
                         self.phase = SelectedTermBuildSealPhase::Starts {
                             node: 0,
+                            shape: 0,
                             interior: 0,
                         };
                     }
                 }
                 SelectedTermBuildSealPhase::Starts {
                     mut node,
+                    mut shape,
                     mut interior,
                 } => {
                     if interior != 0 {
@@ -3002,12 +3043,21 @@ impl SelectedTermBuildSeal {
                             .extend(core::iter::repeat_n(DirectStartShape::Interior, take));
                         interior -= take;
                         charged += take;
-                    } else if let Some(shape) = builder.nodes.get(node) {
-                        if let Some((first, words)) = shape.selected_seal_direct_shape()? {
+                    } else if let Some(selected) = builder.nodes.get(node) {
+                        let shapes = selected.selected_seal_direct_shapes()?;
+                        let (first, words) = shapes
+                            .get(shape)
+                            .copied()
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        if words != 0 {
                             self.starts.push(first);
                             interior = words - 1;
                         }
-                        node += 1;
+                        shape += 1;
+                        if shape == shapes.len() {
+                            node += 1;
+                            shape = 0;
+                        }
                         charged += 1;
                     } else {
                         if self.starts.len() != self.direct_words {
@@ -3016,7 +3066,11 @@ impl SelectedTermBuildSeal {
                         self.phase = SelectedTermBuildSealPhase::Done;
                         return Ok((true, charged.max(1)));
                     }
-                    self.phase = SelectedTermBuildSealPhase::Starts { node, interior };
+                    self.phase = SelectedTermBuildSealPhase::Starts {
+                        node,
+                        shape,
+                        interior,
+                    };
                 }
                 SelectedTermBuildSealPhase::Done => {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);

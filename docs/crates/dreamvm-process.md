@@ -457,11 +457,15 @@ Current safe heap observation sums published core/buffer/cold-vector extents
 and retained payload allocations; it is not coallocated-header geometry,
 allocator usable size or a VM-wide total.
 
-Retired supported literal bindings use accepted internal-task ownership and
-one original holder generation. RustHost/taskless release retains completed
-Major progress across copy refusal, publishes safe unread prefixes and blocks
-ordinary mutable scopes while required copying remains. Unsupported graph
-capabilities use owned imports instead of borrowed-release service. The
+Retired literal areas use one accepted internal-task owner and one captured
+target generation. The release signal snapshots the visible SameOwner,
+priority and ordinary message lane ends at publication; later arrivals do not
+extend that original unread prefix, and retries retain its lane cursors. The
+typed area release operation carries OTP signal work across BEAM, Taskless and
+RustHost homes; the operation source, rather than the current execution home,
+determines that work. Each target keeps its completed Major across copy
+refusal and blocks mutable scopes while required copying remains. Unsupported
+graph capabilities use owned imports instead of borrowed-release service. The
 [GC scope](dreamvm-gc.md#native-literal-release-and-unread-observations) owns
 binary-pressure and complete release qualification.
 

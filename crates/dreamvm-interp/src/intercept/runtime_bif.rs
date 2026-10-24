@@ -605,7 +605,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     purpose,
                     PurgePreparation::FailedOnLoad,
                 ) {
-                    Some(PurgeStart::Trapped(future)) => self.bif_trap_step(future, is_tail),
+                    Some(PurgeStart::Trapped(future)) => {
+                        self.bif_trap_step(future, is_tail, dest_arity as usize)
+                    }
                     Some(PurgeStart::NoOldGeneration) => {
                         self.finish_purge_answer(PurgeAnswer::Boolean(true), site)
                     }
@@ -762,6 +764,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 return Some(self.bif_trap_step(
                     service.submit(caller, CodeServiceOperation::FinishAfterOnLoad(module)),
                     is_tail,
+                    dest_arity as usize,
                 ));
             }
 
@@ -849,6 +852,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     },
                 ),
                 is_tail,
+                dest_arity as usize,
             ));
         }
 

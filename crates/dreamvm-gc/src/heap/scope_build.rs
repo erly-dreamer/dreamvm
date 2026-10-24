@@ -414,6 +414,7 @@ impl ProcessTermScope<'_> {
         Ok(Ok(ProcessRegionWritableAppendCommit {
             built_result: ProcessBuiltTerm {
                 fragment_words: 0,
+                fragment_span: None,
                 cohort_outputs: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
@@ -604,6 +605,7 @@ impl ProcessTermScope<'_> {
                 Ok(ProcessRegionRootlessPidBuildAttempt::Appended(
                     ProcessBuiltTerm {
                         fragment_words: 0,
+                        fragment_span: None,
                         cohort_outputs: None,
                         word: commit.exported_root,
                         _thread_bound: core::marker::PhantomData,
@@ -814,6 +816,7 @@ impl ProcessTermScope<'_> {
                 );
                 Ok(ProcessRegionConsBuildAttempt::Appended(ProcessBuiltTerm {
                     fragment_words: 0,
+                    fragment_span: None,
                     cohort_outputs: None,
                     word: commit.exported_root,
                     _thread_bound: core::marker::PhantomData,
@@ -913,6 +916,7 @@ impl ProcessTermScope<'_> {
         Ok((
             ProcessBuiltTerm {
                 fragment_words: 0,
+                fragment_span: None,
                 cohort_outputs: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
@@ -964,6 +968,7 @@ impl ProcessTermScope<'_> {
                     return Ok(ProcessRegionTermTailBuildAttempt::Appended(
                         ProcessBuiltTerm {
                             fragment_words: 0,
+                            fragment_span: None,
                             cohort_outputs: None,
                             word,
                             _thread_bound: core::marker::PhantomData,
@@ -1023,6 +1028,7 @@ impl ProcessTermScope<'_> {
                 Ok(ProcessRegionTermTailBuildAttempt::Appended(
                     ProcessBuiltTerm {
                         fragment_words: 0,
+                        fragment_span: None,
                         cohort_outputs: commit.cohort_outputs,
                         word: commit.exported_root,
                         _thread_bound: core::marker::PhantomData,
@@ -1389,6 +1395,7 @@ impl ProcessTermScope<'_> {
                 Ok(ProcessRegionRecordBuildAttempt::Appended(
                     ProcessBuiltTerm {
                         fragment_words: 0,
+                        fragment_span: None,
                         cohort_outputs: None,
                         word: commit.exported_root,
                         _thread_bound: core::marker::PhantomData,
@@ -2264,6 +2271,8 @@ pub struct ProcessBuiltTerm {
     pub(super) word: ExecutionWord,
     /// Words of a copied message that arrived as an attached fragment.
     pub(super) fragment_words: usize,
+    /// Source-qualified allocations retained by this attached fragment.
+    pub(super) fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
     pub(super) cohort_outputs: Option<Box<[ExecutionWord]>>,
     pub(super) _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -2309,6 +2318,9 @@ impl ProcessBuiltTerm {
     /// A single-result transaction returns its original unpublished result.
     #[doc(hidden)]
     pub fn into_cohort(mut self) -> Result<ProcessBuiltTermCohort, Self> {
+        if self.fragment_span.is_some() {
+            return Err(self);
+        }
         let Some(words) = self.cohort_outputs.take() else {
             return Err(self);
         };
@@ -2316,6 +2328,38 @@ impl ProcessBuiltTerm {
             words,
             _thread_bound: core::marker::PhantomData,
         })
+    }
+
+    /// Transfer the ordered output cohort and its attached source fragment.
+    ///
+    /// Keeping the two authorities together prevents a message installer from
+    /// publishing its roots while losing the exact allocation span needed by
+    /// literal release and GC incorporation.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the original unpublished cohort and span"
+    )]
+    pub fn into_cohort_and_fragment_span(
+        mut self,
+    ) -> Result<
+        (
+            ProcessBuiltTermCohort,
+            Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+        ),
+        Self,
+    > {
+        let Some(words) = self.cohort_outputs.take() else {
+            return Err(self);
+        };
+        let fragment_span = self.fragment_span.take();
+        Ok((
+            ProcessBuiltTermCohort {
+                words,
+                _thread_bound: core::marker::PhantomData,
+            },
+            fragment_span,
+        ))
     }
 
     /// Fill the exact private holder slot owned by a scheduler publication
@@ -2385,6 +2429,7 @@ impl Iterator for ProcessBuiltTermCohortIter {
     fn next(&mut self) -> Option<Self::Item> {
         self.words.next().map(|word| ProcessBuiltTerm {
             fragment_words: 0,
+            fragment_span: None,
             cohort_outputs: None,
             word,
             _thread_bound: core::marker::PhantomData,
@@ -2546,6 +2591,7 @@ impl ProcessRegionWritableAppendInstaller<'_, '_> {
         Ok(ProcessRegionWritableAppendCommit {
             built_result: ProcessBuiltTerm {
                 fragment_words: 0,
+                fragment_span: None,
                 cohort_outputs: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
@@ -2697,6 +2743,7 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
         Ok(ProcessRegionTermBuildCommit {
             built_result: ProcessBuiltTerm {
                 fragment_words: 0,
+                fragment_span: None,
                 cohort_outputs: commit.cohort_outputs,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
@@ -2804,6 +2851,7 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
         Ok(ProcessRegionModuleLiteralTermBuildCommit {
             built_result: ProcessBuiltTerm {
                 fragment_words: 0,
+                fragment_span: None,
                 cohort_outputs: None,
                 word: exported_root,
                 _thread_bound: core::marker::PhantomData,
@@ -2866,6 +2914,7 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
         Ok(ProcessRegionTermBuildCommit {
             built_result: ProcessBuiltTerm {
                 fragment_words: 0,
+                fragment_span: None,
                 cohort_outputs: None,
                 word: exported_root,
                 _thread_bound: core::marker::PhantomData,
@@ -2965,6 +3014,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             ProcessRegionTermBuildCommit {
                 built_result: ProcessBuiltTerm {
                     fragment_words: 0,
+                    fragment_span: None,
                     cohort_outputs: None,
                     word: exported_root,
                     _thread_bound: core::marker::PhantomData,
@@ -3114,6 +3164,7 @@ impl ProcessGraphCopyCommitLoan<'_> {
         );
         Ok(ProcessBuiltTerm {
             fragment_words: commit.fragment_words,
+            fragment_span: commit.fragment_span,
             word: commit.exported_root,
             cohort_outputs: commit.cohort_outputs,
             _thread_bound: core::marker::PhantomData,
@@ -3177,6 +3228,7 @@ impl ProcessTermScope<'_> {
                 Ok(Ok(Some(ProcessRegionTermTailBuildAttempt::Appended(
                     ProcessBuiltTerm {
                         fragment_words: 0,
+                        fragment_span: None,
                         cohort_outputs: commit.cohort_outputs,
                         word: commit.exported_root,
                         _thread_bound: core::marker::PhantomData,

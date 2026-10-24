@@ -5,9 +5,11 @@ use super::*;
 #[test]
 fn private_map_start_uses_the_reserved_metadata_bit() {
     for shape in [DirectStartShape::Boxed, DirectStartShape::Cons] {
-        let start = DirectStartMetadata::private_map_allocation(shape);
-        assert_eq!(start.bits() & 0b1000, 0b1000);
-        assert_eq!(DirectStartMetadata::from_bits(start.bits()), Ok(start));
+        for placement in [HeapObjectPlacement::Heap, HeapObjectPlacement::Fragment] {
+            let start = DirectStartMetadata::private_map_allocation(shape, placement);
+            assert_eq!(start.bits() & 0b1000, 0b1000);
+            assert_eq!(DirectStartMetadata::from_bits(start.bits()), Ok(start));
+        }
     }
     assert_eq!(
         DirectStartMetadata::from_bits(0b1100),
@@ -51,7 +53,10 @@ fn public_value_admission_rejects_a_private_map_allocation_start() {
         .young
         .set_start(
             0,
-            DirectStartMetadata::private_map_allocation(DirectStartShape::Boxed),
+            DirectStartMetadata::private_map_allocation(
+                DirectStartShape::Boxed,
+                HeapObjectPlacement::Heap,
+            ),
         )
         .unwrap();
 

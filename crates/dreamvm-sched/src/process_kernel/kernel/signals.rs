@@ -9,11 +9,16 @@ use crate::process_kernel::*;
 )]
 enum LiteralReleaseTargetAttempt {
     Accepted,
-    Source(dreamvm_term::ResidentPersistentTermRelease),
+    Retry(
+        (
+            dreamvm_term::ResidentLiteralArea,
+            dreamvm_process::RuntimeLiteralReleaseKind,
+            dreamvm_process::LiteralReleaseCompletionReceipt,
+        ),
+    ),
     Delivery(dreamvm_process::PreparedResidentSignalDelivery),
     Incident(crate::host_attachment::HostPanic),
 }
-
 impl ProcessKernel {
     pub(crate) fn resident_encode_fenced(&self, pid: &DreamPid) -> Option<bool> {
         self.residents
@@ -59,18 +64,25 @@ impl ProcessKernel {
                 let source = process.ready_persistent_literal_release().unwrap().clone();
                 let phase = process.persistent_literal_release_native_phase().unwrap();
                 if phase == Phase::Major {
+                    let Some(scan) = process.persistent_literal_release_scan_state() else {
+                        return (false, None, None, false, false);
+                    };
                     // Unread messages retain Message copy semantics. A refused
                     // later edge can still publish an earlier safe prefix, so
                     // keep this same Major front until the whole pass succeeds.
                     let mut count = 0usize;
-                    process.inbox.visit_message_root_cohorts(|_, _| count += 1);
+                    process
+                        .inbox
+                        .visit_message_root_cohorts(|_, _, _, _, _| count += 1);
                     let mut messages = Vec::new();
                     if messages.try_reserve_exact(count).is_err() {
                         return (false, None, None, false, false);
                     }
-                    process.inbox.visit_message_root_cohorts(|payload, label| {
-                        messages.push((payload, label));
-                    });
+                    process.inbox.visit_message_root_cohorts(
+                        |lane, ordinal, payload, label, fragment_words| {
+                            messages.push((lane, ordinal, payload, label, fragment_words));
+                        },
+                    );
                     let plan = RootCountPlan::taskless(process);
                     let authorities = TasklessResidentRootAuthorities {
                         state: state.gc_root_authorities(),
@@ -81,12 +93,17 @@ impl ProcessKernel {
                     );
                     let inventory = RunningRootInventory::new(scope, plan);
                     let mut zero_roots = None;
-                    let unread = heap.copy_retired_persistent_message_literals(
+                    let unread = heap.copy_retired_literal_area_messages(
                         term_lease,
                         &source,
+                        scan.partial,
                         |admission| {
                             let inventory = inventory.admit(admission)?;
-                            inventory.qualify_message_root_cohorts(&mut messages);
+                            let messages = inventory.qualify_retired_literal_message_roots(
+                                &mut messages,
+                                scan.frontier,
+                                scan.cursors,
+                            )?;
                             let (roots, zero, post) = inventory.into_process_region_collection_parts();
                             zero_roots = Some(zero);
                             Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
@@ -97,24 +114,40 @@ impl ProcessKernel {
                     drop(zero_roots);
                     match unread {
                         Ok((commit, false)) => {
+                            process.record_persistent_literal_release_message_progress(
+                                &commit.message_progress,
+                            );
                             return (
                                 true,
-                                Some(process.take_ready_persistent_literal_release().unwrap().source),
+                                Some(process.take_ready_persistent_literal_release().unwrap()),
                                 None,
                                 false,
                                 commit.retirement_incident,
                             );
                         }
                         Ok((commit, true)) => {
+                            process.record_persistent_literal_release_message_progress(
+                                &commit.message_progress,
+                            );
                             process.request_gc(dreamvm_process::GcRequest::Major);
                             return (false, None, None, true, commit.retirement_incident);
                         }
                         Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageCopy(failure)) => {
+                            process.record_persistent_literal_release_message_progress(
+                                &failure.message_progress,
+                            );
                             return (false, None, None, false, failure.retirement_incident);
                         }
                         Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageReferences {
-                            retirement_incident, ..
-                        }) => return (false, None, None, false, retirement_incident),
+                            retirement_incident,
+                            message_progress,
+                            ..
+                        }) => {
+                            process.record_persistent_literal_release_message_progress(
+                                &message_progress,
+                            );
+                            return (false, None, None, false, retirement_incident);
+                        }
                         Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
                             crate::root_inventory::RootInventoryAdmissionError::Allocation,
                         ) | dreamvm_gc::ProcessRegionCollectionFailure::Collection(
@@ -137,7 +170,7 @@ impl ProcessKernel {
                     check_minor_before_full: false,
                 };
                 let Ok(Some(allocation)) =
-                    heap.prepare_retired_persistent_literal_allocation(&source, policy)
+                    heap.prepare_retired_literal_area_allocation(&source, policy)
                 else {
                     return (false, None, None, false, false);
                 };
@@ -168,7 +201,7 @@ impl ProcessKernel {
                     RootScope::split_taskless(process, authorities, TasklessNativeOwnerAuthority { absence: absence.reborrow() });
                 let inventory = RunningRootInventory::new(scope, plan);
                 let mut zero_roots = None;
-                let copied = heap.copy_retired_persistent_literals(
+                let copied = heap.copy_retired_literal_area(
                     term_lease,
                     &source,
                     allocation,
@@ -181,18 +214,30 @@ impl ProcessKernel {
                 );
                 drop(zero_roots);
                 match copied {
-                    Ok(commit) => (
-                        true,
-                        Some(
-                            process
-                                .take_ready_persistent_literal_release()
-                                .unwrap()
-                                .source,
-                        ),
-                        report,
-                        false,
-                        commit.retirement_incident,
-                    ),
+                    Ok(commit) => {
+                        let semantic_words = usize::try_from(source.original_semantic_words())
+                            .expect("a resident literal area's semantic extent fits usize");
+                        let live_words = heap
+                            .collection_heap_words()
+                            .young_words
+                            .checked_add(semantic_words)
+                            .expect("literal release reduction extent fits usize");
+                        let reductions = u32::try_from(dreamvm_gc::gc_cost(live_words, 0))
+                            .expect("OTP literal copy reduction cost fits u32");
+                        process.reductions =
+                            process.reductions.saturating_add(u64::from(reductions));
+                        let mut request = process
+                            .take_ready_persistent_literal_release()
+                            .unwrap();
+                        request.set_release_gc_reductions(reductions);
+                        (
+                            true,
+                            Some(request),
+                            report,
+                            false,
+                            commit.retirement_incident,
+                        )
+                    }
                     Err(
                         dreamvm_gc::ProcessRegionCollectionFailure::Collection(
                             dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
@@ -209,9 +254,18 @@ impl ProcessKernel {
         lease
             .restore_origin()
             .expect("taskless literal release restores exact membership");
-        let (completed, source, report, major, incident) = attempted.map_err(|_| ())?;
-        if let Some(source) = source {
-            super::signals::retire_persistent_literal_release(source);
+        let (completed, request, report, major, incident) = attempted.map_err(|_| ())?;
+        if let Some(request) = request {
+            if let Some(reductions) = request.release_gc_reductions()
+                && let Some(metrics) = self
+                    .vm_registries
+                    .as_ref()
+                    .map(|registries| &registries.runtime_metrics)
+            {
+                metrics.add_reductions(u64::from(reductions));
+            }
+            request.completion.complete();
+            drop(request);
         }
         if incident {
             tracing::error!(target: "dreamvm_sched::rust_host", "literal copy committed after contained owner retirement panic");
@@ -428,7 +482,7 @@ impl ProcessKernel {
         let Some(mut lease) = self.residents.lease_pid(pid).map_err(|_| ())? else {
             return Ok(false);
         };
-        let source = lease.with_exact_resident(|mut resident, heap| {
+        let request = lease.with_exact_resident(|mut resident, heap| {
             let process = resident.process_mut();
             if !process.advance_persistent_literal_release_dependency(None) {
                 return Ok(None);
@@ -442,80 +496,109 @@ impl ProcessKernel {
             Ok(Some(
                 process
                     .take_ready_persistent_literal_release()
-                    .expect("the same original release remains ready")
-                    .source,
+                    .expect("the same original release remains ready"),
             ))
         });
         lease
             .restore_origin()
             .expect("literal absence restores its exact resident");
-        let source = match source {
-            Ok(source) => source,
+        let request = match request {
+            Ok(request) => request,
             Err(()) => return Err(()),
         };
-        let Some(source) = source else {
+        let Some(request) = request else {
             return Ok(false);
         };
-        retire_persistent_literal_release(source);
+        request.completion.complete();
+        drop(request);
         Ok(true)
     }
 
     /// Attempt one original captured target in this scheduler service pass.
     #[cfg(feature = "beam")]
     pub(crate) fn drive_persistent_literal_releases(&mut self) -> bool {
-        use dreamvm_persistent_term::PersistentTermReleaseFanout as Step;
-        let Some(table) = self.persistent_term_table.clone() else {
+        use dreamvm_process::{
+            PreparedLiteralReleaseRoute, RuntimeLiteralReleaseAttempt as Attempt,
+            RuntimeLiteralReleaseFanout as Step,
+        };
+        let Some(queue) = self.literal_release_queue.clone() else {
             return false;
         };
         let owner = std::cell::RefCell::new(self);
-        let step = table.with_next_retired_value_target(
-            || owner.borrow().state.try_live_pids(),
-            |pid, source, accepted| {
+        let step = queue.with_next_target(
+            || owner.borrow().state.try_snapshot_literal_release_targets(),
+            |captured, area, kind, completion, accepted| {
                 let mut owner = owner.borrow_mut();
-                let route = match owner.state.prepare_resident_delivery_route(pid) {
-                    Ok(Some(route)) => route,
-                    Ok(None) => {
-                        // Only canonical directory absence ends this target
-                        // without its original ingress publication.
-                        accepted();
-                        return LiteralReleaseTargetAttempt::Source(source);
+                let route = match owner.state.prepare_literal_release_route(captured) {
+                    PreparedLiteralReleaseRoute::Ready(route) => route,
+                    PreparedLiteralReleaseRoute::Dead => return Attempt::Dead,
+                    PreparedLiteralReleaseRoute::Retry => {
+                        return Attempt::Retry(LiteralReleaseTargetAttempt::Retry((
+                            area, kind, completion,
+                        )));
                     }
-                    Err(()) => return LiteralReleaseTargetAttempt::Source(source),
                 };
-                let delivery = match route.prepare_persistent_term_release_request(source) {
-                    Ok(delivery) => delivery,
-                    Err(source) => return LiteralReleaseTargetAttempt::Source(source),
-                };
-                match owner.with_resident_owner(|context| {
+                let delivery =
+                    match route.prepare_literal_area_release_request(area, kind, completion) {
+                        Ok(delivery) => delivery,
+                        Err(carrier) => {
+                            return Attempt::Retry(LiteralReleaseTargetAttempt::Retry(carrier));
+                        }
+                    };
+                let mut accepted_ingress = false;
+                let result = owner.with_resident_owner(|context| {
                     dreamvm_process::commit_prepared_resident_literal_release_with(
                         context,
                         delivery,
-                        |_| accepted(),
+                        |_| {
+                            accepted();
+                            accepted_ingress = true;
+                        },
                     )
-                }) {
-                    Ok(Ok(())) => LiteralReleaseTargetAttempt::Accepted,
-                    Ok(Err(delivery)) => LiteralReleaseTargetAttempt::Delivery(delivery),
-                    Err(incident) => LiteralReleaseTargetAttempt::Incident(incident),
+                });
+                match result {
+                    Ok(Ok(())) => Attempt::Accepted(LiteralReleaseTargetAttempt::Accepted),
+                    Ok(Err(delivery)) => {
+                        Attempt::Retry(LiteralReleaseTargetAttempt::Delivery(delivery))
+                    }
+                    Err(incident) if accepted_ingress => {
+                        Attempt::Accepted(LiteralReleaseTargetAttempt::Incident(incident))
+                    }
+                    Err(incident) => {
+                        Attempt::Retry(LiteralReleaseTargetAttempt::Incident(incident))
+                    }
                 }
             },
         );
         match step {
-            Err(_) | Ok(Step::Empty) | Ok(Step::Target(LiteralReleaseTargetAttempt::Accepted)) => {}
-            Ok(
-                Step::Complete(source) | Step::Target(LiteralReleaseTargetAttempt::Source(source)),
-            ) => {
-                retire_persistent_literal_release(source);
+            Err(_)
+            | Ok(Step::Empty)
+            | Ok(Step::Waiting)
+            | Ok(Step::DeadTarget)
+            | Ok(Step::Target(Attempt::Accepted(LiteralReleaseTargetAttempt::Accepted))) => {}
+            Ok(Step::Complete(area)) => {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(area)))
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
             }
-            Ok(Step::Target(LiteralReleaseTargetAttempt::Delivery(delivery))) => {
+            Ok(Step::Target(Attempt::Accepted(LiteralReleaseTargetAttempt::Incident(
+                incident,
+            ))))
+            | Ok(Step::Target(Attempt::Retry(LiteralReleaseTargetAttempt::Incident(incident)))) => {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            Ok(Step::Target(Attempt::Retry(LiteralReleaseTargetAttempt::Retry(carrier)))) => {
+                drop(carrier);
+            }
+            Ok(Step::Target(Attempt::Retry(LiteralReleaseTargetAttempt::Delivery(delivery)))) => {
                 if let Some(incident) = retire_selected_send_values(delivery) {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
             }
-            Ok(Step::Target(LiteralReleaseTargetAttempt::Incident(incident))) => {
-                crate::host_attachment::retire_panic_contained(incident);
-            }
         }
-        table.has_pending_retired_values()
+        queue.has_releases()
     }
 
     /// Withdraw the retained relationship at the current HostOp FIFO head.
@@ -4573,14 +4656,5 @@ impl ProcessKernel {
         self.commit_routed_resident_action(
             dreamvm_process::PreparedResidentPostleaseReconcile::release_suspend(route, suspender),
         )
-    }
-}
-
-#[cfg(feature = "beam")]
-pub(super) fn retire_persistent_literal_release(
-    source: dreamvm_term::ResidentPersistentTermRelease,
-) {
-    if let Err(incident) = crate::run_loop::retire_persistent_literal_source(source) {
-        crate::host_attachment::retire_panic_contained(incident);
     }
 }

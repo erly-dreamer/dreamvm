@@ -261,8 +261,16 @@ max(1, live_words / 10 + resize_words / 100)
 `GcStats::reduction_cost` applies it to the words retained by an ordinary
 collection. DREAM uses zero for `resize_words` because its collectors reclaim
 into another region instead of performing OTP's separate heap-resize copy.
-Hibernate collection uses `GcStats::hibernate_reduction_cost`, which passes the
-retained size as both arguments to match OTP's exact-size compaction shape.
+Hibernate uses the semantic post-collection heap census from
+`RegionSetGcCommit`, subtracts roots excluded from that collection, and adds
+the stopped stack and reserved words captured in
+`ProcessRegionCollectionCapacity`. It passes this final size as both arguments
+to match OTP's exact-size compaction shape. `GcStats` remains a physical
+diagnostic and is not a substitute for that debit. `hibernate/0` retains its
+current stopped stack; `hibernate/3` retains the one `CP_SIZE` sentinel word
+selected by OTP's `stop = hend - CP_SIZE` transition. These inputs follow the
+pinned OTP 29.0.5 `erl_gc.c::garbage_collect_hibernate`,
+`erl_vm.h::CP_SIZE`/`S_RESERVED`, and `bif.c::hibernate_3` paths.
 
 Collection during Service spends the original allowance. If that debit
 exhausts it, ordinary execution reaches its authored call or return checkpoint

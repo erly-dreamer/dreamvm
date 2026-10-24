@@ -4,8 +4,19 @@ use crate::process_kernel::*;
 
 #[cfg(feature = "beam")]
 enum ParkedLiteralCopyOutcome {
-    Copied { retirement_incident: bool },
+    Copied {
+        retirement_incident: bool,
+        release_reductions: u32,
+    },
     Refused,
+}
+
+#[cfg(feature = "beam")]
+enum ParkedHibernateOutcome {
+    Completed {
+        reductions: u32,
+        retirement_incident: bool,
+    },
 }
 
 impl ProcessKernel {
@@ -2717,14 +2728,20 @@ impl ProcessKernel {
                         return None;
                     }
                     if literal_release {
+                        if process.has_deferred_message_builders() {
+                            return None;
+                        }
+                        let scan = process.persistent_literal_release_scan_state()?;
                         let source = process.ready_persistent_literal_release()?.clone();
                         let mut messages = Vec::new();
                         let mut refused = false;
-                        process.inbox.visit_message_root_cohorts(|payload, label| {
-                            if refused { return; }
-                            if messages.try_reserve(1).is_err() { refused = true; return; }
-                            messages.push((payload, label));
-                        });
+                        process.inbox.visit_message_root_cohorts(
+                            |lane, ordinal, payload, label, fragment_words| {
+                                if refused { return; }
+                                if messages.try_reserve(1).is_err() { refused = true; return; }
+                                messages.push((lane, ordinal, payload, label, fragment_words));
+                            },
+                        );
                         if refused { return None; }
                         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                         let plan = RootCountPlan::running(process, &task.interp,
@@ -2738,31 +2755,55 @@ impl ProcessKernel {
                         let inventory = RunningRootInventory::new(roots, plan);
                         let mut zero = None;
                         let outcome = authority.consume(|capability| {
-                            heap.copy_retired_persistent_message_literals_lexical(
-                                state.term_domain_lease(), &capability, &source, |admission| {
+                            heap.copy_retired_literal_area_messages_lexical(
+                                state.term_domain_lease(), &capability, &source, scan.partial, |admission| {
                                     let inventory = inventory.admit(admission)?;
-                                    inventory.qualify_message_root_cohorts(&mut messages);
+                                    let messages = inventory.qualify_retired_literal_message_roots(
+                                        &mut messages,
+                                        scan.frontier,
+                                        scan.cursors,
+                                    )?;
                                     let (roots, zero_roots, post) = inventory.into_process_region_collection_parts();
                                     zero = Some(zero_roots);
                                     Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post, messages))
                                 })
                         });
                         drop(zero);
-                        let resident_references = match outcome {
-                            Ok((commit, references)) if !commit.retirement_incident => references,
-                            Ok(_) => { unread_incident = true; return None; }
-                            Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageCopy(failure))
-                                if failure.retirement_incident => { unread_incident = true; return None; }
+                        let (commit, resident_references) = match outcome {
+                            Ok(result) => result,
+                            Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageCopy(failure)) => {
+                                resident.process_mut().record_persistent_literal_release_message_progress(
+                                    &failure.message_progress,
+                                );
+                                if failure.retirement_incident { unread_incident = true; }
+                                return None;
+                            }
                             Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageReferences {
-                                retirement_incident: true, .. }) => { unread_incident = true; return None; }
+                                retirement_incident,
+                                message_progress,
+                                ..
+                            }) => {
+                                resident.process_mut().record_persistent_literal_release_message_progress(
+                                    &message_progress,
+                                );
+                                if retirement_incident { unread_incident = true; }
+                                return None;
+                            }
                             Err(_) => return None,
                         };
+                        resident.process_mut().record_persistent_literal_release_message_progress(
+                            &commit.message_progress,
+                        );
+                        if commit.retirement_incident {
+                            unread_incident = true;
+                            return None;
+                        }
                         if !resident_references {
                             let request = resident
                                 .process_mut()
                                 .take_ready_persistent_literal_release()
                                 .expect("the same original source remains ready");
-                            return Some(Some(request.source));
+                            return Some(Some(request));
                         }
                     }
                     let process = resident.process();
@@ -2811,15 +2852,15 @@ impl ProcessKernel {
                     };
                     let purpose = if literal_release {
                         Purpose::LiteralRelease {
-                            source: Some(
+                            request: Some(
                                 resident
                                     .process_mut()
                                     .take_ready_persistent_literal_release()
-                                    .expect("the original ready request moves after admission")
-                                    .source,
+                                    .expect("the original ready request moves after admission"),
                             ),
                             copied: false,
                             allocation: None,
+                            hibernate_reductions: None,
                         }
                     } else {
                         Purpose::Requests
@@ -2866,7 +2907,8 @@ impl ProcessKernel {
                 return Ok(None);
             }
             if let Some(Some(source)) = initialized {
-                super::signals::retire_persistent_literal_release(source);
+                source.completion.complete();
+                drop(source);
                 return Ok(Some((0, false, None)));
             }
         }
@@ -2896,7 +2938,7 @@ impl ProcessKernel {
                     }
                 })
                 .flatten();
-            if let Some((reductions, kill, retired)) = terminal {
+            if let Some((mut reductions, kill, retired)) = terminal {
                 if !kill && literal_release {
                     let copied = self.copy_parked_retired_persistent_literals(pid)?;
                     match copied {
@@ -2904,9 +2946,10 @@ impl ProcessKernel {
                         Some(ParkedLiteralCopyOutcome::Refused) => continue,
                         Some(ParkedLiteralCopyOutcome::Copied {
                             retirement_incident: true,
+                            release_reductions,
                         }) => {
                             return Ok(Some((
-                                reductions,
+                                reductions.saturating_add(release_reductions),
                                 false,
                                 Some(Box::new(
                                     "persistent literal copy retired a contained destructor panic",
@@ -2915,7 +2958,31 @@ impl ProcessKernel {
                         }
                         Some(ParkedLiteralCopyOutcome::Copied {
                             retirement_incident: false,
-                        }) => {}
+                            release_reductions,
+                        }) => {
+                            reductions = reductions.saturating_add(release_reductions);
+                        }
+                    }
+                    match self.finish_parked_literal_hibernate(pid)? {
+                        None => return Ok(None),
+                        Some(ParkedHibernateOutcome::Completed {
+                            reductions: hibernate_reductions,
+                            retirement_incident: true,
+                        }) => {
+                            return Ok(Some((
+                                reductions.saturating_add(hibernate_reductions),
+                                false,
+                                Some(Box::new(
+                                    "hibernate collection retired a contained destructor panic",
+                                )),
+                            )));
+                        }
+                        Some(ParkedHibernateOutcome::Completed {
+                            reductions: hibernate_reductions,
+                            retirement_incident: false,
+                        }) => {
+                            reductions = reductions.saturating_add(hibernate_reductions);
+                        }
                     }
                 }
                 let mut first = match self.complete_parked_selected_system_gc(pid)? {
@@ -2937,6 +3004,9 @@ impl ProcessKernel {
                     retain_first_panic(trace.retire(), &mut first);
                 }
                 if let Some(pending) = seat.as_mut().and_then(|seat| seat[0].as_mut()) {
+                    if let PendingGc::SystemTask(pending) = pending {
+                        pending.purpose.complete_literal_release();
+                    }
                     retain_first_panic(pending.retire_literal_source(), &mut first);
                 }
                 retain_first_panic(
@@ -3146,20 +3216,26 @@ impl ProcessKernel {
                     panic!("literal copy keeps the original system GC seat");
                 };
                 let Purpose::LiteralRelease {
-                    source,
+                    request,
                     copied,
                     allocation,
+                    ..
                 } = &mut pending.purpose
                 else {
                     panic!("only the original literal purpose selects this copy");
                 };
                 if *copied {
+                    let release_reductions = request
+                        .as_ref()
+                        .and_then(|request| request.release_gc_reductions())
+                        .expect("a completed literal copy retains its original debit");
                     task.pending_post_dispatch_gc = Some(seat);
                     return Some(ParkedLiteralCopyOutcome::Copied {
                         retirement_incident: false,
+                        release_reductions,
                     });
                 }
-                let source = source
+                let source = request
                     .as_ref()
                     .expect("an unfinished literal copy retains its source");
                 let admitted = match *allocation {
@@ -3174,7 +3250,7 @@ impl ProcessKernel {
                             check_minor_before_full: false,
                         };
                         let Ok(Some(admitted)) =
-                            heap.prepare_retired_persistent_literal_allocation(source, policy)
+                            heap.prepare_retired_literal_area_allocation(&source.source, policy)
                         else {
                             task.pending_post_dispatch_gc = Some(seat);
                             return None;
@@ -3243,10 +3319,10 @@ impl ProcessKernel {
                 let inventory = RunningRootInventory::new(roots, root_plan);
                 let mut zero = None;
                 let outcome = authority.consume(|capability| {
-                    heap.copy_retired_persistent_literals_lexical(
+                    heap.copy_retired_literal_area_lexical(
                         term_lease,
                         &capability,
-                        source,
+                        &source.source,
                         admitted,
                         |admission| {
                             let inventory = inventory.admit(admission)?;
@@ -3262,9 +3338,23 @@ impl ProcessKernel {
                 drop(zero);
                 let result = match outcome {
                     Ok(commit) => {
+                        let semantic_words = usize::try_from(source.source.original_semantic_words())
+                            .expect("a resident literal area's semantic extent fits usize");
+                        let live_words = heap
+                            .collection_heap_words()
+                            .young_words
+                            .checked_add(semantic_words)
+                            .expect("literal release reduction extent fits usize");
+                        let release_reductions = u32::try_from(dreamvm_gc::gc_cost(live_words, 0))
+                            .expect("OTP literal copy reduction cost fits u32");
+                        request
+                            .as_mut()
+                            .expect("a copied literal area retains its request")
+                            .set_release_gc_reductions(release_reductions);
                         *copied = true;
                         Some(ParkedLiteralCopyOutcome::Copied {
                             retirement_incident: commit.retirement_incident,
+                            release_reductions,
                         })
                     }
                     Err(dreamvm_gc::ProcessRegionCollectionFailure::Collection(
@@ -3284,6 +3374,212 @@ impl ProcessKernel {
             .restore_origin()
             .expect("literal copy restores original membership");
         Ok(copied)
+    }
+
+    #[cfg(feature = "beam")]
+    fn finish_parked_literal_hibernate(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<Option<ParkedHibernateOutcome>, TasklessGcBlock> {
+        use crate::run_loop::{PendingGc, PendingSystemTaskGcPurpose as Purpose};
+
+        let accounting = Arc::clone(&self.gc_accounting);
+        let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .expect("the original literal GC owner")
+        else {
+            return Ok(None);
+        };
+        lease
+            .prevalidate_gc_root_scope()
+            .map_err(|_| TasklessGcBlock::NotBeam)?;
+        let term_lease = state.term_domain_lease();
+        let attempted = lease
+            .with_active_beam(|scope| {
+                let (task, mut heap, store, mut resident) = scope.into_parts();
+                let mut seat = task
+                    .pending_post_dispatch_gc
+                    .take()
+                    .expect("the retained literal system task owns its GC seat");
+                let Some(PendingGc::SystemTask(pending)) = seat[0].as_mut() else {
+                    panic!("literal rehibernate keeps its original system GC purpose");
+                };
+                let Purpose::LiteralRelease {
+                    request,
+                    copied,
+                    hibernate_reductions,
+                    ..
+                } = &mut pending.purpose
+                else {
+                    panic!("only literal release restores its original sleep state");
+                };
+                assert!(
+                    *copied,
+                    "hibernate follows the committed literal relocation"
+                );
+                if let Some(reductions) = *hibernate_reductions {
+                    task.pending_post_dispatch_gc = Some(seat);
+                    return Some((
+                        None,
+                        ParkedHibernateOutcome::Completed {
+                            reductions,
+                            retirement_incident: false,
+                        },
+                    ));
+                }
+                assert!(
+                    request.is_some(),
+                    "the original completion receipt remains until rehibernate"
+                );
+
+                let saved_continuation = task
+                    .hibernated_continuation
+                    .filter(|_| task.interp.hibernate_park.is_some());
+                let pending_continuation = task
+                    .pending_hibernate_collection
+                    .filter(|_| task.interp.hibernate_park.is_some());
+                let continuation = saved_continuation.or(pending_continuation);
+                let process_status = resident.process().status.clone();
+                let woken_by_message = !resident.process().inbox.message_is_empty()
+                    || resident.process().has_staged_message_arrival();
+                let sleep_status = matches!(
+                    &process_status,
+                    ProcessStatus::Waiting | ProcessStatus::Runnable | ProcessStatus::Suspended
+                );
+                let original_sleep_survives = sleep_status
+                    && (saved_continuation.is_some()
+                        || (pending_continuation.is_some() && !woken_by_message));
+                if !original_sleep_survives {
+                    if pending_continuation.is_some() && woken_by_message {
+                        task.pending_hibernate_collection = None;
+                        // The first hibernate collection had not committed, so
+                        // this message cancels its pending sleep request.
+                        task.hibernated_continuation = None;
+                    }
+                    if woken_by_message
+                        && matches!(
+                            &process_status,
+                            ProcessStatus::Waiting | ProcessStatus::Runnable
+                        )
+                    {
+                        resident.process_mut().status = ProcessStatus::Runnable;
+                    }
+                    *hibernate_reductions = Some(0);
+                    task.pending_post_dispatch_gc = Some(seat);
+                    return Some((
+                        None,
+                        ParkedHibernateOutcome::Completed {
+                            reductions: 0,
+                            retirement_incident: false,
+                        },
+                    ));
+                }
+
+                let continuation = continuation.expect("the hibernated owner remains asleep");
+                task.interp.assert_hibernate_handoff(continuation);
+                if let Some(prepared) = task.pending_hibernate_collection {
+                    assert_eq!(prepared, continuation);
+                } else {
+                    task.interp.prepare_hibernate_collection(continuation);
+                    task.pending_hibernate_collection = Some(continuation);
+                }
+                let capacity = crate::root_inventory::hibernate_collection_capacity(
+                    &task.interp,
+                    continuation,
+                );
+                let plan = RootCountPlan::hibernate(
+                    resident.process(),
+                    &task.interp,
+                    continuation,
+                    task.parked_apply_task(),
+                );
+                let mut task_roots = task.split_gc_roots();
+                let root_scope = RootScope::split_hibernate(
+                    resident.process_mut(),
+                    &mut task_roots,
+                    TaskNativeOwnerAuthority {
+                        absence: absence.reborrow(),
+                    },
+                    continuation,
+                    BeamResidentRootAuthorities {
+                        state: state.gc_root_authorities(),
+                        store,
+                    },
+                );
+                let inventory = HibernateRootInventory::new(root_scope, plan);
+                let mut zero_roots = None;
+                let collected = heap.collect_with_region_root_inventory_and_max_heap_semantics(
+                    term_lease,
+                    dreamvm_term::RegionSetCollectionKind::Hibernate,
+                    dreamvm_gc::INITIAL_HEAP_SIZE,
+                    capacity,
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero, post) = inventory.into_process_region_collection_parts();
+                        zero_roots = Some(zero);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                            roots, post, None,
+                        ))
+                    },
+                );
+                drop(zero_roots);
+                let commit = match collected {
+                    Ok(commit) => commit,
+                    Err(
+                        dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                            dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                        )
+                        | dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                            crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                        ),
+                    ) => {
+                        task.pending_post_dispatch_gc = Some(seat);
+                        return None;
+                    }
+                    Err(failure) => {
+                        panic!("the exact hibernate inventory must collect: {failure:?}")
+                    }
+                };
+                task.pending_hibernate_collection = None;
+                task.hibernated_continuation = Some(continuation);
+                if process_status != ProcessStatus::Suspended {
+                    resident.process_mut().status = ProcessStatus::Waiting;
+                }
+                let semantic_cost = commit.hibernate_reduction_cost(capacity) as u64;
+                let scaled = semantic_cost.saturating_mul(
+                    dreamvm_interp::LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64,
+                ) / dreamvm_interp::LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
+                let reductions = u32::try_from(scaled).unwrap_or(u32::MAX);
+                *hibernate_reductions = Some(reductions);
+                let outcome = ParkedHibernateOutcome::Completed {
+                    reductions,
+                    retirement_incident: commit.retirement_incident,
+                };
+                let stats = commit.stats;
+                task.pending_post_dispatch_gc = Some(seat);
+                let woken_by_message = !resident.process().inbox.message_is_empty()
+                    || resident.process().has_staged_message_arrival();
+                if process_status != ProcessStatus::Suspended {
+                    resident.process_mut().status = if woken_by_message {
+                        ProcessStatus::Runnable
+                    } else {
+                        ProcessStatus::Waiting
+                    };
+                }
+                Some((Some(stats), outcome))
+            })
+            .map_err(|_| TasklessGcBlock::NotBeam)?;
+        lease
+            .restore_origin()
+            .expect("literal rehibernate restores original membership");
+        let Some((stats, outcome)) = attempted else {
+            return Ok(None);
+        };
+        if let Some(stats) = stats {
+            accounting.record(&stats);
+        }
+        Ok(Some(outcome))
     }
 
     /// Settle the exact root-free CPC dependency without folding a fatal exit.

@@ -1496,7 +1496,6 @@ impl FragmentCopyPlan {
                             | FragmentObjectShape::Pid
                             | FragmentObjectShape::Fun
                             | FragmentObjectShape::NativeRecord
-                            | FragmentObjectShape::FlatMap
                             | FragmentObjectShape::HamtMap
                             | FragmentObjectShape::Resource
                             | FragmentObjectShape::MagicRef
@@ -1599,7 +1598,9 @@ impl FragmentCopyPlan {
                 binary_inputs.push(None);
                 continue;
             }
-            if let Some(rows) = copied_maps.remove(&FragmentLocus::from(root)) {
+            if root.shape() == FragmentObjectShape::HamtMap
+                && let Some(rows) = copied_maps.remove(&FragmentLocus::from(root))
+            {
                 let slot = first_descriptor_slot
                     .checked_add(descriptor_inputs.len())
                     .ok_or(FragmentHeapCopyRejection::Capacity)?;
@@ -1660,6 +1661,43 @@ impl FragmentCopyPlan {
                         },
                     }
                 }
+                FragmentObjectShape::FlatMap => {
+                    let fields = source
+                        .storage()
+                        .object_fields(root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?;
+                    let pair_count = source
+                        .storage()
+                        .structural_map_projection(root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?
+                        .pair_count();
+                    if fields.len() != pair_count.saturating_add(1) {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
+                    let object_words = fields
+                        .len()
+                        .checked_add(2)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let index = first_direct_index
+                        .checked_add(direct_words)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    direct_words = direct_words
+                        .checked_add(object_words)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    if LiveB5Source::literal_origin_for_fragment(source, root).is_none() {
+                        imported_allocation_words = imported_allocation_words
+                            .checked_add(
+                                pair_count
+                                    .checked_add(3)
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                            )
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    }
+                    FragmentCopyPlacement::Direct {
+                        index,
+                        kind: DirectKind::Boxed,
+                    }
+                }
                 FragmentObjectShape::Float
                 | FragmentObjectShape::BigInt
                 | FragmentObjectShape::Ref
@@ -1667,7 +1705,6 @@ impl FragmentCopyPlan {
                 | FragmentObjectShape::Pid
                 | FragmentObjectShape::Fun
                 | FragmentObjectShape::NativeRecord
-                | FragmentObjectShape::FlatMap
                 | FragmentObjectShape::HamtMap
                 | FragmentObjectShape::Resource
                 | FragmentObjectShape::MagicRef => {
@@ -2657,10 +2694,8 @@ impl FragmentCopyPlan {
         if source_ordinal.is_some() {
             for &root in &discovery.discovered {
                 let locus = FragmentLocus::from(root);
-                if !matches!(
-                    root.shape(),
-                    FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
-                ) || discovery.copied_maps.contains_key(&locus)
+                if root.shape() != FragmentObjectShape::HamtMap
+                    || discovery.copied_maps.contains_key(&locus)
                     || discovery
                         .origin_results
                         .get(&locus)
@@ -5251,6 +5286,16 @@ impl RegionSetOwner {
             .ok_or(FragmentHeapCopyRejection::Capacity)?;
         work.try_reserve(roots)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        // Distinct source roots can retain the same immutable Fragment
+        // backing. Keep one destination representative for each original
+        // allocation locus across the complete import cohort.
+        let mut allocation_memo: PlanMap<
+            (crate::execution_word::UniqueFragmentIdentity, FragmentLocus),
+            (usize, ResolvedFragmentRoot),
+        > = plan_map(&allocator);
+        allocation_memo
+            .try_reserve(roots)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         for (source, discovery) in discoveries.iter().enumerate().rev() {
             for root in discovery.roots.iter().rev().copied() {
                 work.push(VisitFrame {
@@ -5265,12 +5310,25 @@ impl RegionSetOwner {
         let mut redirected_head_body = false;
         while let Some(frame) = work.pop() {
             let source = frame.source;
-            let origin = if frame.exit
-                || discoveries[source]
-                    .states
-                    .contains_key(&FragmentLocus::from(frame.root))
-            {
+            let locus = FragmentLocus::from(frame.root);
+            let allocation_key = (sources[source].fragment_identity(), locus);
+            let origin = if frame.exit || discoveries[source].states.contains_key(&locus) {
                 None
+            } else if let Some((prior, root)) = allocation_memo
+                .get(&allocation_key)
+                .filter(|(prior, root)| *prior != source || *root != frame.root)
+            {
+                Some(
+                    discoveries[*prior]
+                        .origin_results
+                        .get(&FragmentLocus::from(*root))
+                        .copied()
+                        .flatten()
+                        .unwrap_or(DiscoveredFragmentOrigin::Planned(PlannedFragmentOrigin {
+                            source: *prior,
+                            root: *root,
+                        })),
+                )
             } else {
                 FragmentCopyPlan::lookup_discovered_literal_origin(
                     &vm,
@@ -5280,11 +5338,7 @@ impl RegionSetOwner {
                     &discoveries,
                 )?
             };
-            let head_edge = if frame.exit
-                || discoveries[source]
-                    .states
-                    .contains_key(&FragmentLocus::from(frame.root))
-            {
+            let head_edge = if frame.exit || discoveries[source].states.contains_key(&locus) {
                 None
             } else {
                 sources[source]
@@ -5328,6 +5382,14 @@ impl RegionSetOwner {
                         root: frame.root,
                     },
                 )?;
+            }
+            if !frame.exit && !discoveries[source].states.contains_key(&locus) {
+                if !allocation_memo.contains_key(&allocation_key) {
+                    allocation_memo
+                        .try_reserve(1)
+                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    allocation_memo.insert(allocation_key, (source, frame.root));
+                }
             }
             let mut captured = None;
             let mut charge = None;

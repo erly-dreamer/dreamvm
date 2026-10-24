@@ -751,6 +751,13 @@ Nested boxes are accounted for at their own allocation sites.
 `GcAccounting` aggregates completed collections and reclaimed words for
 `erlang:statistics(garbage_collection)`.
 
+Hibernate reductions do not use `GcStats`' physical kept-word total. The
+`RegionSetGcCommit` projects the semantic post-collection heap, removes the
+selected excluded roots, and adds the stopped stack plus reserve from the
+original collection capacity before calling `gc_cost(final, final)`. The
+scheduler supplies the actual stopped stack for `hibernate/0`; `hibernate/3`
+uses OTP's retained `CP_SIZE` sentinel word after discarding the caller stack.
+
 ### Construction allocation accounting
 
 `ProcessHeap::committed_allocation_words(&self) -> u64` and `ProcessTermScope::committed_allocation_words(&self) -> u64`

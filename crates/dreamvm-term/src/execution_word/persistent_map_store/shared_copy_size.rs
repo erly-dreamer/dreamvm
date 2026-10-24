@@ -29,6 +29,8 @@ pub(in crate::execution_word) fn persistent_literal_copy_shape_supported(
             | FragmentObjectShape::Ref
             | FragmentObjectShape::Pid
             | FragmentObjectShape::Port
+            | FragmentObjectShape::Fun
+            | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::Binary
             | FragmentObjectShape::BitBinary
             | FragmentObjectShape::FlatMap
@@ -51,7 +53,7 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
     if forest.roots.len() != 2 {
         return Err(PersistentMapRejection::InvalidFragmentProjection);
     }
-    literal_area_words(forest, 3)
+    literal_area_words(forest, 3, 0, forest.roots.len())
 }
 
 /// Count the complete public root image of one module literal area.
@@ -63,21 +65,46 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
 pub(in crate::execution_word) fn module_literal_area_words(
     forest: &PersistentSemanticForest,
 ) -> Result<Option<u64>, PersistentMapRejection> {
-    literal_area_words(forest, 0)
+    literal_area_words(forest, 0, 0, forest.roots.len())
+}
+
+/// Count one original root independently, preserving source-qualified map
+/// lineage while matching the semantic size of a repeated literal occurrence.
+pub(in crate::execution_word) fn module_literal_root_words(
+    forest: &PersistentSemanticForest,
+    root_index: usize,
+) -> Result<Option<u64>, PersistentMapRejection> {
+    let end = root_index
+        .checked_add(1)
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    if end > forest.roots.len() {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    }
+    literal_area_words(forest, 0, root_index, end)
 }
 
 fn literal_area_words(
     forest: &PersistentSemanticForest,
     enclosing_words: u64,
+    root_start: usize,
+    root_end: usize,
 ) -> Result<Option<u64>, PersistentMapRejection> {
+    if root_start > root_end || root_end > forest.roots.len() {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    }
     let mut words = enclosing_words;
     let mut pending = Vec::new();
     pending
-        .try_reserve_exact(forest.roots.len())
+        .try_reserve_exact(root_end - root_start)
         .map_err(|_| PersistentMapRejection::Storage {
             stage: "persistent literal size roots",
         })?;
-    pending.extend(forest.roots.iter().rev().map(Work::Root));
+    pending.extend(
+        forest.roots[root_start..root_end]
+            .iter()
+            .rev()
+            .map(Work::Root),
+    );
     let mut visits = HashMap::new();
     let mut binary_carriers = HashSet::new();
     let mut visited_hamt_stores = HashSet::new();
@@ -202,14 +229,21 @@ fn literal_area_words(
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                 (
                     store.flat_copy_hamt_words(std::iter::empty())?,
-                    map.fields().len(),
+                    pair_count
+                        .checked_mul(2)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
                 )
             } else {
                 let own_words = (pair_count as u64)
                     .checked_mul(2)
                     .and_then(|words| words.checked_add(if pair_count == 0 { 3 } else { 4 }))
                     .ok_or(PersistentMapRejection::CounterOverflow)?;
-                (own_words, map.fields().len())
+                (
+                    own_words,
+                    pair_count
+                        .checked_mul(2)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                )
             }
         } else if resolved.shape() == FragmentObjectShape::HamtMap {
             let store = forest

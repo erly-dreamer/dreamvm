@@ -3901,6 +3901,12 @@ pub struct Task {
     /// Registers and stack remain in the ordinary complete root inventory.
     pub(crate) pending_hibernate_collection: Option<dreamvm_interp::HibernateContinuation>,
 
+    /// Original continuation retained while this task remains hibernated.
+    /// The interpreter's `hibernate_park` scalar is the liveness marker; this
+    /// copy supplies the exact live X prefix if a later literal release must
+    /// restore the sleeping heap geometry.
+    pub(crate) hibernated_continuation: Option<dreamvm_interp::HibernateContinuation>,
+
     /// Original typed operation destination, absent from ordinary processes.
     pub(crate) on_load_destination: Option<OnLoadCoordinatorDestination>,
 
@@ -4041,6 +4047,7 @@ impl Task {
             terminal_cleanup: None,
             pending_post_dispatch_gc: None,
             pending_hibernate_collection: None,
+            hibernated_continuation: None,
             on_load_destination: None,
 
             pending_resident_materialization: ResidentMaterializationSeat::default(),
@@ -4201,6 +4208,7 @@ impl Task {
             terminal_cleanup,
             pending_post_dispatch_gc,
             pending_hibernate_collection,
+            hibernated_continuation,
             on_load_destination,
 
             pending_resident_materialization,
@@ -4270,6 +4278,7 @@ impl Task {
         // The GC continuation retains only owned values and scalar phase metadata.
         let _: &Option<crate::run_loop::GcRetrySeat> = pending_post_dispatch_gc;
         let _: &Option<dreamvm_interp::HibernateContinuation> = pending_hibernate_collection;
+        let _: &Option<dreamvm_interp::HibernateContinuation> = hibernated_continuation;
         let _: &Option<OnLoadCoordinatorDestination> = on_load_destination;
 
         let _: &ResidentMaterializationSeat = pending_resident_materialization;
@@ -5812,6 +5821,7 @@ pub(crate) struct TaskOwnerMetadata {
     terminal_cleanup: bool,
     pending_post_dispatch_gc: Option<crate::run_loop::GcRetrySeatFlight>,
     pending_hibernate_collection: Option<dreamvm_interp::HibernateContinuation>,
+    hibernated_continuation: Option<dreamvm_interp::HibernateContinuation>,
     on_load_destination: Option<OnLoadCoordinatorDestination>,
     pending_resident_materialization: ResidentMaterializationSeatFlight,
     pending_selected_dist_spawn: Option<dreamvm_process::SelectedDistSpawnTicket>,
@@ -5944,6 +5954,7 @@ impl Task {
             terminal_cleanup,
             pending_post_dispatch_gc,
             pending_hibernate_collection,
+            hibernated_continuation,
             on_load_destination,
             pending_resident_materialization,
             pending_selected_dist_spawn,
@@ -5993,6 +6004,7 @@ impl Task {
             terminal_cleanup: terminal_cleanup.is_some(),
             pending_post_dispatch_gc,
             pending_hibernate_collection,
+            hibernated_continuation,
             on_load_destination,
             pending_resident_materialization,
             pending_selected_dist_spawn,
@@ -6041,6 +6053,7 @@ impl TaskOwnerMetadata {
             terminal_cleanup: cleanup_present,
             pending_post_dispatch_gc,
             pending_hibernate_collection,
+            hibernated_continuation,
             on_load_destination,
             pending_resident_materialization,
             pending_selected_dist_spawn,
@@ -6074,6 +6087,7 @@ impl TaskOwnerMetadata {
             terminal_cleanup,
             pending_post_dispatch_gc,
             pending_hibernate_collection,
+            hibernated_continuation,
             on_load_destination,
             pending_resident_materialization,
             pending_selected_dist_spawn,
@@ -6397,7 +6411,12 @@ impl Task {
         &self,
         process: &dreamvm_process::Process,
     ) -> TaskOwnerTransferRootPlan {
-        if let Some(continuation) = self.pending_hibernate_collection {
+        let hibernate = self.pending_hibernate_collection.or_else(|| {
+            self.interp
+                .hibernate_park
+                .and(self.hibernated_continuation)
+        });
+        if let Some(continuation) = hibernate {
             return TaskOwnerTransferRootPlan::Hibernate {
                 continuation,
                 plan: crate::root_inventory::RootCountPlan::hibernate(

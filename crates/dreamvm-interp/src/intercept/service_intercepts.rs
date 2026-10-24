@@ -346,6 +346,7 @@ pub(crate) fn do_hibernate3(
     args: &[ProcessWord],
 ) -> HibernateContinuation {
     process.assert_hibernate_entry_quiescent();
+    process.record_saved_otp_argument_register_count(args.len());
 
     // Discard the call stack, locals, and catch/try frames (the OTP
     // `c_p->stop = c_p->hend - CP_SIZE; c_p->catches = 0` stack discard). The
@@ -409,6 +410,7 @@ pub(crate) fn do_hibernate0(
     resume_ip: usize,
 ) -> HibernateContinuation {
     process.assert_hibernate_entry_quiescent();
+    process.record_saved_otp_argument_register_count(0);
     process.prepare_hibernate0_result(terms, ok);
     process.hibernate_park = Some(HibernateParkKind::Caller);
     let continuation = HibernateContinuation::ResumeCaller { resume_ip };

@@ -48,6 +48,8 @@ use crate::stats::GcStats;
 
 mod collection;
 mod fence;
+mod literal_area_scan;
+pub use literal_area_scan::literal_area_gc_need_check_reductions;
 pub use collection::{
     ProcessRegionCollectionAdmission, ProcessRegionCollectionAdmissionStage,
     ProcessRegionCollectionFailure, ProcessRegionCollectionOutcome, ProcessRegionCollectionRequest,
@@ -231,6 +233,35 @@ pub struct RegionSetGcCommit {
     pub heap_after: dreamvm_term::RegionSetHeapWordObservation,
     /// Original blocks and prospective block charged by on-heap max-heap checks.
     pub max_heap_words: usize,
+}
+
+impl RegionSetGcCommit {
+    /// Return OTP's semantic reduction cost for a hibernate collection.
+    ///
+    /// The committed heap census is semantic and can exclude roots selected
+    /// only by one collection range. OTP's hibernate path charges the live
+    /// heap plus its stopped stack and reserve twice, as
+    /// `gc_cost(final_size, final_size)`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hibernate_reduction_cost(&self, capacity: ProcessRegionCollectionCapacity) -> usize {
+        let heap_after = self
+            .heap_after
+            .young_words
+            .checked_add(self.heap_after.old_words)
+            .expect("semantic post-hibernate heap size fits usize");
+        let excluded_after = self
+            .excluded
+            .young_heap_words_after
+            .checked_add(self.excluded.old_heap_words_after)
+            .expect("excluded post-hibernate heap size fits usize");
+        let final_size = heap_after
+            .checked_sub(excluded_after)
+            .expect("excluded roots are a subset of the committed heap")
+            .checked_add(capacity.stack_and_guard_words())
+            .expect("semantic hibernate final size fits usize");
+        crate::gc_cost(final_size, final_size)
+    }
 }
 
 /// Owned scalar observation of one process heap.

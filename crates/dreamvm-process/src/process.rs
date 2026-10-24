@@ -1143,11 +1143,16 @@ impl PendingInternalSystemTask {
             Self::LiteralRelease(request) => {
                 let PendingPersistentLiteralRelease {
                     source,
+                    kind,
+                    completion,
                     dependency,
                     native_phase,
                     public_predecessors,
+                    ..
                 } = request;
-                let _: &dreamvm_term::ResidentPersistentTermRelease = source;
+                let _: &dreamvm_term::ResidentLiteralArea = source;
+                let _: &crate::RuntimeLiteralReleaseKind = kind;
+                let _: &crate::LiteralReleaseCompletionReceipt = completion;
                 let _: &PersistentLiteralReleaseDependency = dependency;
                 let _: &PersistentLiteralReleaseNativePhase = native_phase;
                 let _: &usize = public_predecessors;
@@ -1185,12 +1190,102 @@ pub enum PersistentLiteralReleaseNativePhase {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct PendingPersistentLiteralRelease {
-    /// Exact removed table entry, independent of physical source Arc lifetime.
-    pub source: dreamvm_term::ResidentPersistentTermRelease,
+    /// Exact immutable source retained until target copy or heap death.
+    pub source: dreamvm_term::ResidentLiteralArea,
+    /// Original source family, preserving persistent request dependencies.
+    pub kind: RuntimeLiteralReleaseKind,
+    /// Queue acknowledgement completed only after the target operation ends.
+    pub completion: LiteralReleaseCompletionReceipt,
     /// Captured once by the original execution owner before any marking.
     pub dependency: PersistentLiteralReleaseDependency,
     pub(crate) native_phase: PersistentLiteralReleaseNativePhase,
     pub(crate) public_predecessors: usize,
+    /// Frozen source-lane boundaries captured when this original signal is
+    /// admitted into the system-task FIFO.
+    pub(crate) unread_frontier: [dreamvm_term::RegionSetLiteralMessageOrdinal; 3],
+    /// Next source-lane ordinal whose literal edges remain to be copied.
+    pub(crate) unread_cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+    /// Number of original messages whose semantic scan has committed.
+    pub(crate) unread_scanned_messages: usize,
+    /// A scanned message whose literal copy refused before publication.
+    pub(crate) unread_partial: Option<dreamvm_term::RegionSetLiteralMessageProgress>,
+    /// Extra semantic release debit, settled after post-Major relocation.
+    pub(crate) release_gc_reductions: Option<u32>,
+    /// Whether the frozen unread prefix has captured this Inbox's lane ends.
+    pub(crate) unread_started: bool,
+}
+
+/// Stable unread-message progress for one original literal-release signal.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub struct PersistentLiteralReleaseScanState {
+    /// Frozen lane boundaries, in SameOwner/Priority/Ordinary order.
+    pub frontier: [dreamvm_term::RegionSetLiteralMessageOrdinal; 3],
+    /// Lane-local cursors already committed by the source owner.
+    pub cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+    /// A scan-only message whose copy must resume without rescanning.
+    pub partial: Option<dreamvm_term::RegionSetLiteralMessageProgress>,
+}
+
+impl PendingPersistentLiteralRelease {
+    /// Read the once-only semantic debit from the completed old-area copy.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn release_gc_reductions(&self) -> Option<u32> {
+        self.release_gc_reductions
+    }
+
+    /// Retain the semantic debit after the original copy commits.
+    #[doc(hidden)]
+    pub fn set_release_gc_reductions(&mut self, reductions: u32) {
+        assert!(
+            self.release_gc_reductions.replace(reductions).is_none(),
+            "one literal area copy records its semantic debit once"
+        );
+    }
+
+    /// Record semantic progress from one committed or refused message pass.
+    pub(crate) fn record_message_progress(
+        &mut self,
+        progress: &[dreamvm_term::RegionSetLiteralMessageProgress],
+    ) -> u64 {
+        let mut added_units = 0u64;
+        for item in progress {
+            let lane = match item.lane {
+                dreamvm_term::RegionSetLiteralMessageLane::SameOwner => 0,
+                dreamvm_term::RegionSetLiteralMessageLane::Priority => 1,
+                dreamvm_term::RegionSetLiteralMessageLane::Ordinary => 2,
+            };
+            let completed_before =
+                self.unread_cursors[lane].is_some_and(|cursor| item.lane_ordinal <= cursor);
+            let partial_before = self.unread_partial.is_some_and(|partial| {
+                partial.lane == item.lane && partial.lane_ordinal == item.lane_ordinal
+            });
+            if item.scan_committed && !completed_before && !partial_before {
+                let scanned_units = (item.scanned_fragment_words / 128) as u64;
+                added_units = added_units.saturating_add(scanned_units);
+                self.unread_scanned_messages = self.unread_scanned_messages.saturating_add(1);
+                if self.unread_scanned_messages % 25 == 0 {
+                    added_units = added_units.saturating_add(1);
+                }
+            }
+            if item.copy_committed && !completed_before {
+                if item.literal_semantic_words != 0 {
+                    added_units = added_units
+                        .saturating_add((item.scanned_fragment_words / 128) as u64)
+                        .saturating_add((item.literal_semantic_words / 16) as u64);
+                }
+                self.unread_cursors[lane] = Some(
+                    self.unread_cursors[lane]
+                        .map_or(item.lane_ordinal, |cursor| cursor.max(item.lane_ordinal)),
+                );
+                self.unread_partial = None;
+            } else if item.scan_committed && !completed_before {
+                self.unread_partial = Some(*item);
+            }
+        }
+        added_units
+    }
 }
 
 /// Preallocated code-check prefix and its original reply withdrawal storage.
@@ -4620,6 +4715,9 @@ pub struct ProcessRareState {
     /// Exact signal removed from its inbox box while a rootless marker keeps
     /// the original arrival position occupied.
     resident_signal_fold: Option<ResidentSignalFoldHolder>,
+    /// Committed raw units shared by one selected OTP signal-fold invocation.
+    /// Zero means no BEAM signal-count receipt is open.
+    signal_count_units: u64,
     /// Monotonic identity for one selected native mailbox await.
     selected_mailbox_await_generation: u64,
     /// Exact selected mailbox-await lifecycle, including its sole temporary
@@ -4903,6 +5001,7 @@ impl ProcessRareState {
             resident_signal_fold_generation,
 
             resident_signal_fold,
+            signal_count_units,
 
             selected_mailbox_await_generation,
 
@@ -4988,6 +5087,7 @@ impl ProcessRareState {
         let _: &u64 = resident_signal_fold_generation;
 
         let _: &Option<ResidentSignalFoldHolder> = resident_signal_fold;
+        let _: &u64 = signal_count_units;
 
         let _: &u64 = selected_mailbox_await_generation;
 
@@ -5102,6 +5202,7 @@ impl ProcessRareState {
             resident_signal_fold_generation: 0,
 
             resident_signal_fold: None,
+            signal_count_units: 0,
 
             selected_mailbox_await_generation: 0,
 
@@ -5982,6 +6083,15 @@ impl Process {
         self.arrival_owner
             .as_ref()
             .is_some_and(crate::ArrivalOwnerClaim::has_staged)
+    }
+
+    /// Observe whether an accepted message has not yet reached the Inbox.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_staged_message_arrival(&self) -> bool {
+        self.arrival_owner
+            .as_ref()
+            .is_some_and(|claim| claim.pending_message_len() != 0)
     }
 
     /// Hold the exact empty arrival-owner frontier through one owner-local
@@ -8896,6 +9006,26 @@ impl Process {
         }
     }
 
+    /// Add raw units committed by one OTP-backed selected signal invocation.
+    ///
+    /// A zero-cost DREAM control never materializes cold state. Retries retain
+    /// this aggregate until the scheduler reaches the original invocation's
+    /// drained, yielded, or terminal boundary.
+    #[doc(hidden)]
+    pub fn add_signal_count_units(&mut self, units: u64) {
+        if units != 0 {
+            let rare = self.rare_mut();
+            rare.signal_count_units = rare.signal_count_units.saturating_add(units);
+        }
+    }
+
+    /// Consume the committed raw units at one actual signal-fold boundary.
+    #[doc(hidden)]
+    pub fn take_signal_count_units(&mut self) -> u64 {
+        self.rare_opt_mut()
+            .map_or(0, |rare| std::mem::take(&mut rare.signal_count_units))
+    }
+
     #[doc(hidden)]
     pub fn prepare_selected_message_trace_roots(
         &mut self,
@@ -10953,11 +11083,20 @@ impl Process {
         else {
             return false;
         };
+        // This typed source is the runtime's OTP-backed literal-release
+        // operation in every process home. Its semantic signal work does not
+        // depend on whether the target currently has a BEAM Task.
+        let literal_release = matches!(&request, PendingInternalSystemTask::LiteralRelease(_));
         request.set_public_predecessors(
             self.rare_opt()
                 .map_or(0, |rare| rare.pending_system_code_checks.len()),
         );
         self.rare_mut().pending_internal_system_tasks.push(request);
+        if literal_release {
+            // handle_cla's entry and its enclosing incoming-signal arm each
+            // contribute one raw unit before the unread-message loop.
+            self.add_signal_count_units(2);
+        }
         true
     }
 
@@ -11534,6 +11673,10 @@ impl Process {
         if request.public_predecessors != 0 {
             return false;
         }
+        if request.kind == crate::RuntimeLiteralReleaseKind::Module {
+            request.dependency = PersistentLiteralReleaseDependency::Ready;
+            return true;
+        }
         request.dependency = match (request.dependency, current) {
             (PersistentLiteralReleaseDependency::Uncaptured, Some(generation)) => {
                 PersistentLiteralReleaseDependency::PersistentTerm(generation)
@@ -11579,9 +11722,7 @@ impl Process {
     /// Borrow the ready source without consuming its retry or FIFO position.
     #[must_use]
     #[doc(hidden)]
-    pub fn ready_persistent_literal_release(
-        &self,
-    ) -> Option<&dreamvm_term::ResidentPersistentTermRelease> {
+    pub fn ready_persistent_literal_release(&self) -> Option<&dreamvm_term::ResidentLiteralArea> {
         match self.rare_opt()?.pending_internal_system_tasks.first()? {
             PendingInternalSystemTask::LiteralRelease(request)
                 if request.public_predecessors == 0
@@ -11591,6 +11732,52 @@ impl Process {
             }
             _ => None,
         }
+    }
+
+    /// Frozen message-lane progress for the same original release signal.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn persistent_literal_release_scan_state(
+        &mut self,
+    ) -> Option<PersistentLiteralReleaseScanState> {
+        let Some(PendingInternalSystemTask::LiteralRelease(request)) =
+            self.rare_opt()?.pending_internal_system_tasks.first()
+        else {
+            return None;
+        };
+        let state = PersistentLiteralReleaseScanState {
+            frontier: request.unread_frontier,
+            cursors: request.unread_cursors,
+            partial: request.unread_partial,
+        };
+        if !request.unread_started {
+            let Some(PendingInternalSystemTask::LiteralRelease(request)) = self
+                .rare_opt_mut()
+                .and_then(|rare| rare.pending_internal_system_tasks.first_mut())
+            else {
+                unreachable!("the original release front remains installed")
+            };
+            request.unread_started = true;
+        }
+        Some(state)
+    }
+
+    /// Retain the exact semantic progress returned by an unread literal pass.
+    #[doc(hidden)]
+    pub fn record_persistent_literal_release_message_progress(
+        &mut self,
+        progress: &[dreamvm_term::RegionSetLiteralMessageProgress],
+    ) {
+        let Some(rare) = self.rare_opt_mut() else {
+            panic!("unread-copy progress belongs to the original release front");
+        };
+        let Some(PendingInternalSystemTask::LiteralRelease(request)) =
+            rare.pending_internal_system_tasks.first_mut()
+        else {
+            panic!("unread-copy progress belongs to the original release front");
+        };
+        let added = request.record_message_progress(progress);
+        rare.signal_count_units = rare.signal_count_units.saturating_add(added);
     }
 
     /// Native progress of the same ready request, without moving its source.
@@ -11635,10 +11822,14 @@ impl Process {
     #[must_use]
     #[doc(hidden)]
     pub fn persistent_literal_release_freezes_source(&self) -> bool {
-        matches!(
-            self.persistent_literal_release_native_phase(),
-            Some(PersistentLiteralReleaseNativePhase::Copy { .. })
-        )
+        self.rare_opt().is_some_and(|rare| {
+            matches!(
+                rare.pending_internal_system_tasks.first(),
+                Some(PendingInternalSystemTask::LiteralRelease(request))
+                    if request.unread_started
+                        || matches!(request.native_phase, PersistentLiteralReleaseNativePhase::Copy { .. })
+            )
+        })
     }
 
     /// Move the ready original source into its scheduler-owned collection seat.
@@ -12598,6 +12789,7 @@ struct ProcessRareOwnerFlight {
     selected_native_ref_cursor: Option<ResidentMailboxAwaitCursor>,
     resident_signal_fold_generation: u64,
     resident_signal_fold: Option<ResidentSignalFoldHolder>,
+    signal_count_units: u64,
     selected_mailbox_await_generation: u64,
     selected_mailbox_await: Option<SelectedMailboxAwaitState>,
     selected_receive_trace: Option<SelectedPendingReceiveTrace>,
@@ -12731,6 +12923,7 @@ impl ProcessRareStateBox {
             selected_native_ref_cursor,
             resident_signal_fold_generation,
             resident_signal_fold,
+            signal_count_units,
             selected_mailbox_await_generation,
             selected_mailbox_await,
             selected_receive_trace,
@@ -12813,6 +13006,7 @@ impl ProcessRareStateBox {
             selected_native_ref_cursor,
             resident_signal_fold_generation,
             resident_signal_fold,
+            signal_count_units,
             selected_mailbox_await_generation,
             selected_mailbox_await,
             selected_receive_trace,
@@ -12924,6 +13118,7 @@ impl ProcessRareOwnerFlight {
             selected_native_ref_cursor,
             resident_signal_fold_generation,
             resident_signal_fold,
+            signal_count_units,
             selected_mailbox_await_generation,
             selected_mailbox_await,
             selected_receive_trace,
@@ -13005,6 +13200,7 @@ impl ProcessRareOwnerFlight {
             selected_native_ref_cursor,
             resident_signal_fold_generation,
             resident_signal_fold,
+            signal_count_units,
             selected_mailbox_await_generation,
             selected_mailbox_await,
             selected_receive_trace,
@@ -14928,6 +15124,7 @@ mod migration_tests {
         let old = version.lookup(key()).unwrap().unwrap();
         let (_, source) = version.erase(key()).unwrap().into_parts();
         let source = source.unwrap();
+        let area = source.area().unwrap().clone();
         source.retire();
 
         let process = &mut admission.process;
@@ -14942,7 +15139,14 @@ mod migration_tests {
             module: module.clone(),
         };
         process.push_pending_system_code_check(public_request(41));
-        process.push_signal(Signal::PersistentTermRelease { source });
+        process.push_signal(Signal::LiteralRelease {
+            area: area.clone(),
+            kind: crate::RuntimeLiteralReleaseKind::PersistentTerm,
+            frontier: None,
+            completion: crate::LiteralReleaseCompletionReceipt::new(Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            )),
+        });
         process.try_reserve_selected_internal_system_task().unwrap();
         assert!(process.commit_next_selected_internal_system_task(false));
         assert!(!process.has_pending_signals());
@@ -14964,7 +15168,8 @@ mod migration_tests {
         assert!(process.advance_persistent_literal_release_dependency(Some(later)));
         assert!(!process.persistent_literal_release_waits_for(later));
         let release = process.take_ready_persistent_literal_release().unwrap();
-        assert!(old.has_same_retained_root(&release.source.original_roots().1));
+        assert!(release.source.same_source(&area));
+        assert_eq!(old.persistent_value_is_published(), Some(false));
         let after_release = process
             .prepare_selected_pending_system_code_checks()
             .unwrap();

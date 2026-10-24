@@ -1768,14 +1768,14 @@ impl Drop for Scheduler {
         // own execution graph has reached terminal. A close panic cannot
         // prevent typed route settlement below.
         if self.env.release_scheduler_owner() {
-            retain_first_panic(
-                self.env.persistent_term_table.finish_runtime_releases(),
-                &mut first_panic,
-            );
             let close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.env.begin_vm_shutdown();
             }));
             retain_first_panic(close, &mut first_panic);
+            retain_first_panic(
+                self.env.persistent_term_table.finish_runtime_releases(),
+                &mut first_panic,
+            );
         }
 
         for mut effect in effects {
@@ -2513,6 +2513,7 @@ impl Scheduler {
         );
 
         kernel.set_persistent_term_table(Arc::clone(&env.persistent_term_table));
+        kernel.set_literal_release_queue(Arc::clone(&env.literal_release_queue));
         kernel.set_code_server(Arc::clone(&env.code_server));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
 
@@ -2716,6 +2717,7 @@ impl Scheduler {
         );
 
         kernel.set_persistent_term_table(Arc::clone(&env.persistent_term_table));
+        kernel.set_literal_release_queue(Arc::clone(&env.literal_release_queue));
         kernel.set_code_server(Arc::clone(&env.code_server));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
         let mut io = SchedulerIo::new(

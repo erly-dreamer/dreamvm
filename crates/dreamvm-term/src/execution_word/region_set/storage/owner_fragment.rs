@@ -1598,6 +1598,12 @@ impl RegionSetOwner {
                                     ..
                                 }
                             ) | (
+                                FragmentObjectShape::FlatMap,
+                                FragmentCopyPlacement::Direct {
+                                    kind: DirectKind::Boxed,
+                                    ..
+                                }
+                            ) | (
                                 FragmentObjectShape::Cons,
                                 FragmentCopyPlacement::Direct {
                                     kind: DirectKind::Cons,
@@ -1625,6 +1631,12 @@ impl RegionSetOwner {
                             (object.root.shape(), object.placement),
                             (
                                 FragmentObjectShape::Tuple,
+                                FragmentCopyPlacement::Direct {
+                                    kind: DirectKind::Boxed,
+                                    ..
+                                }
+                            ) | (
+                                FragmentObjectShape::FlatMap,
                                 FragmentCopyPlacement::Direct {
                                     kind: DirectKind::Boxed,
                                     ..
@@ -1683,7 +1695,10 @@ impl RegionSetOwner {
                                 }
                             ) | (
                                 FragmentObjectShape::FlatMap,
-                                FragmentCopyPlacement::Cold { .. }
+                                FragmentCopyPlacement::Direct {
+                                    kind: DirectKind::Boxed,
+                                    ..
+                                }
                             ) | (
                                 FragmentObjectShape::Pid
                                     | FragmentObjectShape::Ref
@@ -1856,16 +1871,50 @@ impl RegionSetOwner {
                     .storage()
                     .object_fields(object.root)
                     .map_err(FragmentHeapCopyRejection::Projection)?;
+                let flat_map_pair_count = if object.root.shape() == FragmentObjectShape::FlatMap {
+                    let pair_count = fragment
+                        .storage()
+                        .structural_map_projection(object.root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?
+                        .pair_count();
+                    if fields.len() != pair_count.saturating_add(1) {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
+                    Some(pair_count)
+                } else {
+                    None
+                };
                 let start = match kind {
                     DirectKind::Boxed => {
-                        let arity = u64::try_from(fields.len())
+                        let (kind, payload_words) = if flat_map_pair_count.is_some() {
+                            (
+                                ObjectKind::FlatMap,
+                                fields
+                                    .len()
+                                    .checked_add(1)
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                            )
+                        } else if object.root.shape() == FragmentObjectShape::Tuple {
+                            (ObjectKind::Tuple, fields.len())
+                        } else {
+                            return Err(FragmentHeapCopyRejection::InvalidReference);
+                        };
+                        let payload_words = u64::try_from(payload_words)
                             .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
                         words.push(
-                            ObjectStorageWord::header(ObjectKind::Tuple, arity)
+                            ObjectStorageWord::header(kind, payload_words)
                                 .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
                         );
                         copy_faults
                             .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
+                        if let Some(pair_count) = flat_map_pair_count {
+                            let pair_count = u64::try_from(pair_count)
+                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                            words.push(ObjectStorageWord::from_raw(pair_count));
+                            copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
+                                words.len(),
+                            ))?;
+                        }
                         DirectStartShape::Boxed
                     }
                     DirectKind::Cons if fields.len() == 2 => DirectStartShape::Cons,
@@ -1882,6 +1931,7 @@ impl RegionSetOwner {
                 let width = fields
                     .len()
                     .checked_add(usize::from(kind == DirectKind::Boxed))
+                    .and_then(|width| width.checked_add(usize::from(flat_map_pair_count.is_some())))
                     .ok_or(FragmentHeapCopyRejection::Capacity)?;
                 let local_end = local_start
                     .checked_add(width)

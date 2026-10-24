@@ -61,7 +61,17 @@ pub use etf_read::{
 mod inline_exact;
 mod persistent_literal_copy;
 pub use inline_exact::{RegionSetInlineMapKey, RegionSetInlineMapQuery};
+mod map_allocation;
+pub(super) use map_allocation::{
+    DirectMapAllocationField, DirectMapAllocationKind, DirectMapAllocationView,
+};
 mod lexical_semantic;
+mod literal_area_scan;
+pub use literal_area_scan::{
+    RegionSetLiteralAreaFragmentScan, RegionSetLiteralAreaFragmentSpan,
+    RegionSetLiteralAreaGcNeed, RegionSetLiteralAreaGcNeedRootSource,
+    RegionSetLiteralAreaGcNeedRootSpan,
+};
 mod map_update;
 mod message_map_copy;
 mod owner_fragment;
@@ -189,9 +199,9 @@ use super::super::fragment_lifecycle::{
     OwnedTermImportBatchPreparationRejection, PreparedOwnedTerm, PreparedOwnedTermCohort,
     PreparedOwnedTermImportBatch, PreparedOwnedTermImportRole, PreparedOwnedTermStorage,
     PreparedSharedModuleLiteralImport, PreparedSharedOwnedTermImport,
-    RegionSetDetachBinaryManifestEntry, SealedUniqueFragment, SelectedUniqueFragmentRoot,
-    SelectedUniqueFragmentRootBatch, SharedFragmentRoot, SharedRootPublicationRejection,
-    UniqueFragmentTransferRejection,
+    RegionSetDetachBinaryManifestEntry, ResidentLiteralArea, SealedUniqueFragment,
+    SelectedUniqueFragmentRoot, SelectedUniqueFragmentRootBatch, SharedFragmentRoot,
+    SharedRootPublicationRejection, UniqueFragmentTransferRejection,
 };
 #[cfg(test)]
 use super::super::fragment_lifecycle::{
@@ -1734,7 +1744,7 @@ struct HamtDescriptorObservation {
     binary_lease_census_scratch: PersistentMapCensusScratchReport,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ResidentMapOriginOverlayObservation {
     overlay_arc_edges: usize,
     lineage_arc_edges: usize,
@@ -1864,6 +1874,7 @@ enum B5FamilyAdmission {
     Immediate,
     DirectCons,
     DirectTuple,
+    DirectFlatMap,
     DirectBinaryWindow,
     ResidentDescriptor(DescriptorRecordKind),
 }
@@ -1891,9 +1902,7 @@ const fn b5_family_admission(family: TermFamily) -> B5FamilyAdmission {
         }
         TermFamily::Pid => B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPid),
         TermFamily::Tuple => B5FamilyAdmission::DirectTuple,
-        TermFamily::FlatMap => {
-            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFlatMap)
-        }
+        TermFamily::FlatMap => B5FamilyAdmission::DirectFlatMap,
         TermFamily::HamtMap => B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::HamtMap),
         TermFamily::Binary | TermFamily::BitBinary => B5FamilyAdmission::DirectBinaryWindow,
         TermFamily::MatchContext => {
@@ -2339,6 +2348,110 @@ pub struct RegionSetCollectionMarkedFacts {
 pub struct RegionSetLiteralReleaseCommit {
     /// A payload destructor or retirement hook failed after publication.
     pub retirement_incident: bool,
+    /// Semantic message work completed or attempted by an unread-message pass.
+    pub message_progress: Box<[RegionSetLiteralMessageProgress]>,
+}
+
+/// Stable lane for one message in a frozen unread-literal pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RegionSetLiteralMessageLane {
+    /// A receiver-local staged arrival.
+    SameOwner,
+    /// An entry in the priority-message lane.
+    Priority,
+    /// An entry in the ordinary arrival lane.
+    Ordinary,
+}
+
+/// Stable identity for one message slot, including deferred message splits.
+///
+/// `sequence` is the original publication epoch. `part` selects one message
+/// produced by a deferred placeholder at that same FIFO position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[doc(hidden)]
+pub struct RegionSetLiteralMessageOrdinal {
+    sequence: u64,
+    part: u32,
+}
+
+impl RegionSetLiteralMessageOrdinal {
+    /// Retain one original publication and its deferred output part.
+    #[must_use]
+    pub const fn new(sequence: u64, part: u32) -> Self {
+        Self { sequence, part }
+    }
+
+    /// Original publication epoch.
+    #[must_use]
+    pub const fn sequence(self) -> u64 {
+        self.sequence
+    }
+
+    /// Position among outputs from that original placeholder.
+    #[must_use]
+    pub const fn part(self) -> u32 {
+        self.part
+    }
+}
+
+/// Stable identity and semantic scan input for one unread message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct RegionSetLiteralMessageRoots {
+    lane: RegionSetLiteralMessageLane,
+    lane_ordinal: RegionSetLiteralMessageOrdinal,
+    payload_root: usize,
+    label_root: Option<usize>,
+    scanned_fragment_words: usize,
+}
+
+impl RegionSetLiteralMessageRoots {
+    /// Bind one message to its frozen lane ordinal and complete root inventory.
+    #[must_use]
+    pub const fn new(
+        lane: RegionSetLiteralMessageLane,
+        lane_ordinal: RegionSetLiteralMessageOrdinal,
+        payload_root: usize,
+        label_root: Option<usize>,
+        scanned_fragment_words: usize,
+    ) -> Self {
+        Self {
+            lane,
+            lane_ordinal,
+            payload_root,
+            label_root,
+            scanned_fragment_words,
+        }
+    }
+}
+
+/// Semantic work for one original message, independent of physical copy size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct RegionSetLiteralMessageProgress {
+    /// Stable lane-local message identity.
+    pub lane: RegionSetLiteralMessageLane,
+    /// Original ordinal within the lane frozen for this pass.
+    pub lane_ordinal: RegionSetLiteralMessageOrdinal,
+    /// Semantic words in attached source fragments scanned by OTP's rule.
+    pub scanned_fragment_words: usize,
+    /// Occurrence-expanded semantic words copied from the literal area.
+    pub literal_semantic_words: usize,
+    /// The original message scan completed and its work can be retained.
+    pub scan_committed: bool,
+    /// All matching literal edges for this message were installed atomically.
+    pub copy_committed: bool,
+}
+
+/// Refusal after an unread message scan or copy attempt, preserving its work receipt.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct RegionSetLiteralMessageCopyFailure {
+    /// The prepublication or exact graph-copy refusal.
+    pub failure: RegionSetFragmentInstallFailure,
+    /// Original message progress completed or attempted before refusal.
+    pub message_progress: Box<[RegionSetLiteralMessageProgress]>,
 }
 
 /// Original contiguous free words at one on-heap incoming-message admission.
@@ -2597,6 +2710,13 @@ pub enum RegionSetCollectionRejection {
     /// Literal relocation needs a retired same-VM source and the original
     /// completed Major's stopped, fully mature young heap with no old space.
     LiteralSourceNotReady,
+    /// One required source span is missing from the complete root inventory.
+    LiteralRootSpanUnavailable {
+        /// Exact source phase whose span is unavailable.
+        span: RegionSetLiteralAreaGcNeedRootSpan,
+        /// Span ordinal within that phase.
+        ordinal: usize,
+    },
     /// Scratch or replacement allocation failed before publication.
     AllocationFailure,
     /// A uniquely owned published RegionSet violated its storage invariant.
@@ -4114,6 +4234,9 @@ pub struct RegionSetTermBuildCommit {
     /// The part of `allocation_words` that arrived as an attached message
     /// fragment rather than on the receiver heap (OTP's `mbuf_sz` share).
     pub fragment_words: usize,
+    /// Exact source allocations retained as this incoming message's attached
+    /// fragment. Present only when the commit selected Fragment placement.
+    pub fragment_span: Option<RegionSetLiteralAreaFragmentSpan>,
     /// Replacement young-generation binary payload words.
     pub replacement_young_binary_words: usize,
     /// Replacement old-generation binary payload words.
@@ -6888,7 +7011,7 @@ struct B5CollectionPlan {
 }
 
 struct LiteralReleaseSelection {
-    source: Arc<super::super::persistent_map::PersistentTermValueSource>,
+    area: ResidentLiteralArea,
     cold: Vec<u8>,
     binary_vheap: B5BinaryVHeapScan,
 }
@@ -6951,6 +7074,14 @@ struct DirectStartMetadata {
     private_map_allocation: bool,
 }
 
+#[derive(Clone, Copy)]
+struct DirectAllocationCoordinate {
+    space: DirectSpace,
+    index: usize,
+    kind: DirectKind,
+    metadata: DirectStartMetadata,
+}
+
 impl DirectStartMetadata {
     fn allocated(shape: DirectStartShape, placement: HeapObjectPlacement) -> Self {
         Self {
@@ -6972,11 +7103,10 @@ impl DirectStartMetadata {
         }
     }
 
-    #[cfg(test)]
-    fn private_map_allocation(shape: DirectStartShape) -> Self {
+    fn private_map_allocation(shape: DirectStartShape, placement: HeapObjectPlacement) -> Self {
         Self {
             shape,
-            placement: HeapObjectPlacement::Heap,
+            placement,
             private_map_allocation: true,
         }
     }
@@ -6999,8 +7129,7 @@ impl DirectStartMetadata {
             HeapObjectPlacement::Fragment
         };
         if private_map_allocation
-            && (!matches!(shape, DirectStartShape::Boxed | DirectStartShape::Cons)
-                || placement != HeapObjectPlacement::Heap)
+            && !matches!(shape, DirectStartShape::Boxed | DirectStartShape::Cons)
         {
             return Err(B5ProjectionRejection::InvalidCanonicalDescriptor);
         }
@@ -7843,7 +7972,7 @@ impl<'owner> LiveB5Source<'owner> {
             if collection.is_some_and(|plan| {
                 plan.literal_release
                     .as_ref()
-                    .is_some_and(|release| entry.origin.matches_persistent_source(&release.source))
+                    .is_some_and(|release| entry.origin.matches_literal_area(&release.area))
             }) {
                 continue;
             }
@@ -8120,6 +8249,18 @@ impl<'owner> LiveB5Source<'owner> {
         reference: DirectReference,
         location: RelocationWordLocation,
     ) -> Result<(DirectSpace, usize, DirectKind), B5RelocationRejection> {
+        let coordinate = self.direct_allocation_coordinate(reference, location)?;
+        if coordinate.metadata.private_map_allocation {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+        }
+        Ok((coordinate.space, coordinate.index, coordinate.kind))
+    }
+
+    fn direct_allocation_coordinate(
+        &self,
+        reference: DirectReference,
+        location: RelocationWordLocation,
+    ) -> Result<DirectAllocationCoordinate, B5RelocationRejection> {
         let address = usize::try_from(reference.address())
             .map_err(|_| B5RelocationRejection::DirectOutsideOwner { location })?;
         for space in [DirectSpace::Young, DirectSpace::Old] {
@@ -8135,9 +8276,6 @@ impl<'owner> LiveB5Source<'owner> {
                 DirectKind::Cons => DirectStartShape::Cons,
             };
             let metadata = self.start_metadata(space, index)?;
-            if metadata.private_map_allocation {
-                return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
-            }
             let observed = metadata.shape;
             if observed == DirectStartShape::Interior || observed == DirectStartShape::Vacant {
                 return Err(B5RelocationRejection::DirectNotExactStart { location });
@@ -8145,7 +8283,12 @@ impl<'owner> LiveB5Source<'owner> {
             if observed != expected {
                 return Err(B5RelocationRejection::DirectShapeMismatch { location });
             }
-            return Ok((space, index, reference.kind()));
+            return Ok(DirectAllocationCoordinate {
+                space,
+                index,
+                kind: reference.kind(),
+                metadata,
+            });
         }
         Err(B5RelocationRejection::DirectOutsideOwner { location })
     }
@@ -9600,6 +9743,7 @@ struct PreparedTermBuildTailStage {
     descriptor: CanonicalDescriptor,
     young_end: usize,
     cold_end: usize,
+    fragment_span: Option<RegionSetLiteralAreaFragmentSpan>,
     words: BuildVec<ObjectStorageWord>,
     records: BuildVec<(
         DescriptorRecordPlan,
@@ -9623,20 +9767,26 @@ struct QualifiedBinaryMatchSource<'loan, 'owner> {
 
 enum PreparedTermTailStarts<'plan> {
     Borrowed(&'plan [DirectStartShape]),
+    Metadata(&'plan [DirectStartMetadata]),
+    Owned(BuildVec<DirectStartMetadata>),
 }
 
 impl PreparedTermTailStarts<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Borrowed(starts) => starts.len(),
+            Self::Metadata(starts) => starts.len(),
+            Self::Owned(starts) => starts.len(),
         }
     }
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    fn at(&self, index: usize) -> DirectStartShape {
+    fn metadata_at(&self, index: usize, placement: HeapObjectPlacement) -> DirectStartMetadata {
         match self {
-            Self::Borrowed(starts) => starts[index],
+            Self::Borrowed(starts) => DirectStartMetadata::allocated(starts[index], placement),
+            Self::Metadata(starts) => starts[index],
+            Self::Owned(starts) => starts[index],
         }
     }
 }
@@ -10324,10 +10474,28 @@ impl RegionSetOwner {
         roots: &mut [ExecutionWord],
         release: &super::super::persistent_term_store::ResidentPersistentTermRelease,
     ) -> Result<RegionSetLiteralReleaseCommit, RegionSetCollectionRejection> {
-        self.copy_retired_persistent_literals_with_faults(
+        let Some(area) = release.area() else {
+            return Err(RegionSetCollectionRejection::LiteralSourceNotReady);
+        };
+        self.copy_retired_literal_area(lease, roots, area)
+    }
+
+    /// Relocate one retired immutable literal area into owned OLD storage.
+    ///
+    /// The source stays retained until the caller completes every target.
+    /// This operation follows the original complete Major and preserves the
+    /// area-relative sharing graph while rewriting only qualified roots.
+    #[doc(hidden)]
+    pub fn copy_retired_literal_area(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &mut [ExecutionWord],
+        area: &ResidentLiteralArea,
+    ) -> Result<RegionSetLiteralReleaseCommit, RegionSetCollectionRejection> {
+        self.copy_retired_literal_area_with_faults(
             lease,
             roots,
-            release,
+            area,
             &RelocationFaultSelector::default(),
         )
     }
@@ -10339,14 +10507,25 @@ impl RegionSetOwner {
         release: &super::super::persistent_term_store::ResidentPersistentTermRelease,
         faults: &RelocationFaultSelector,
     ) -> Result<RegionSetLiteralReleaseCommit, RegionSetCollectionRejection> {
+        let Some(area) = release.area() else {
+            return Err(RegionSetCollectionRejection::LiteralSourceNotReady);
+        };
+        self.copy_retired_literal_area_with_faults(lease, roots, area, faults)
+    }
+
+    fn copy_retired_literal_area_with_faults(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &mut [ExecutionWord],
+        area: &ResidentLiteralArea,
+        faults: &RelocationFaultSelector,
+    ) -> Result<RegionSetLiteralReleaseCommit, RegionSetCollectionRejection> {
         let identity = self
             .root_scan_identity(lease)
             .map_err(RegionSetCollectionRejection::TermDomain)?;
-        if release.is_published()
-            || !release
-                .source()
-                .root
-                .belongs_to_vm(&lease.vm_identity_domain())
+        if !area.is_retiring()
+            || area.outstanding_admissions() != 0
+            || !area.belongs_to_vm(&lease.vm_identity_domain())
         {
             return Err(RegionSetCollectionRejection::LiteralSourceNotReady);
         }
@@ -10357,6 +10536,7 @@ impl RegionSetOwner {
         if self.is_empty() == Ok(true) {
             return Ok(RegionSetLiteralReleaseCommit {
                 retirement_incident: false,
+                message_progress: Box::new([]),
             });
         }
         let source = LiveB5Source::open(self).map_err(map_production_collection_rejection)?;
@@ -10387,7 +10567,7 @@ impl RegionSetOwner {
                 source,
                 &mut trace,
                 0,
-                Some(release.source()),
+                Some(area),
                 faults,
             )
             .map_err(map_production_collection_rejection)?;
@@ -10396,6 +10576,7 @@ impl RegionSetOwner {
             roots.copy_from_slice(&success.roots);
             let result = Ok(RegionSetLiteralReleaseCommit {
                 retirement_incident: success.retirement_incident.is_some(),
+                message_progress: Box::new([]),
             });
             (success.owner, result)
         })
@@ -11872,6 +12053,7 @@ impl RegionSetOwner {
             constructed_words,
             allocation_words: constructed_words,
             fragment_words: 0,
+            fragment_span: None,
             replacement_young_binary_words: binary_vheap_base.young_binary_words,
             replacement_old_binary_words: binary_vheap_base.old_binary_words,
             retirement_incident: false,
@@ -12159,7 +12341,7 @@ impl RegionSetOwner {
                 core.young
                     .set_start(
                         descriptor.young_len + offset,
-                        DirectStartMetadata::allocated(starts.at(offset), placement),
+                        starts.metadata_at(offset, placement),
                     )
                     .expect("the prepared tail retains its admitted start range");
             }
@@ -12848,9 +13030,6 @@ impl RegionSetOwner {
                 TermBuildNode::Float { .. } => {
                     record_kinds.push(DescriptorRecordKind::ResidentFloat);
                 }
-                TermBuildNode::FlatMap { .. } => {
-                    record_kinds.push(DescriptorRecordKind::ResidentFlatMap);
-                }
                 TermBuildNode::NativeRecord { .. } | TermBuildNode::NativeRecordUpdate { .. } => {
                     record_kinds.push(DescriptorRecordKind::ResidentNativeRecord);
                 }
@@ -13322,7 +13501,11 @@ impl RegionSetOwner {
                     pair_count,
                     children,
                 } => {
-                    let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                    let TermBuildNodePlacement::Direct {
+                        offset,
+                        kind: DirectKind::Boxed,
+                    } = placement
+                    else {
                         return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
                     };
                     initialize_term_build_flat_map(
@@ -13335,7 +13518,7 @@ impl RegionSetOwner {
                         children,
                         source.descriptor.young_len,
                         source.descriptor.cold_len,
-                        ordinal,
+                        offset,
                         &faults,
                         &mut work,
                     )?;
@@ -15051,7 +15234,7 @@ fn initialize_relocated_direct_space(
                 };
                 let family = object_family(header.kind());
                 let binary_window = match b5_family_admission(family) {
-                    B5FamilyAdmission::DirectTuple => None,
+                    B5FamilyAdmission::DirectTuple | B5FamilyAdmission::DirectFlatMap => None,
                     B5FamilyAdmission::DirectBinaryWindow => {
                         Some(source.validate_binary_window(space, index, header)?)
                     }
@@ -15087,7 +15270,9 @@ fn initialize_relocated_direct_space(
                             observed: source.start(space, field_index)?,
                         });
                     }
-                    if binary_window.is_some() {
+                    if binary_window.is_some()
+                        || (family == TermFamily::FlatMap && field_index == index + 1)
+                    {
                         // Binary metadata and inline payload are typed raw
                         // fields. The lease edge was validated above and the
                         // stable slot bijection preserves its identity.
@@ -15310,7 +15495,7 @@ fn initialize_collected_direct_space(
                 };
                 let family = object_family(header.kind());
                 let binary = match b5_family_admission(family) {
-                    B5FamilyAdmission::DirectTuple => None,
+                    B5FamilyAdmission::DirectTuple | B5FamilyAdmission::DirectFlatMap => None,
                     B5FamilyAdmission::DirectBinaryWindow => {
                         Some(source.validate_binary_window(space, source_index, header)?)
                     }
@@ -15344,6 +15529,8 @@ fn initialize_collected_direct_space(
                             window,
                             collection,
                         )?
+                    } else if family == TermFamily::FlatMap && field_index == source_index + 1 {
+                        source.word(space, field_index)?
                     } else {
                         let location = RelocationWordLocation::Direct {
                             space,
@@ -17456,7 +17643,7 @@ fn initialize_term_build_flat_map(
     staged_children: &[usize],
     first_direct_index: usize,
     first_descriptor_index: usize,
-    descriptor_ordinal: usize,
+    map_offset: usize,
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<(), RegionSetTermBuildRejection> {
@@ -17466,43 +17653,128 @@ fn initialize_term_build_flat_map(
     if staged_children.len() != child_count {
         return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
     }
-    let (destination_index, one_based_slot) =
-        term_build_descriptor_slot(first_descriptor_index, descriptor_ordinal)?;
-    let mut children = Vec::new();
-    children
-        .try_reserve_exact(child_count)
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    if !has_exact_capacity(&children, child_count) {
-        return Err(RegionSetTermBuildRejection::Allocation);
+    let map_words = pair_count
+        .checked_add(3)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let key_tuple_words = if pair_count == 0 {
+        0
+    } else {
+        pair_count
+            .checked_add(1)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?
+    };
+    let map_index = first_direct_index
+        .checked_add(map_offset)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let key_tuple_index = map_index
+        .checked_add(map_words)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let map_payload = pair_count
+        .checked_add(2)
+        .and_then(|words| u64::try_from(words).ok())
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let tuple_arity =
+        u64::try_from(pair_count).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+    let keys_word = if pair_count == 0 {
+        ExecutionWord::empty_tuple()
+    } else {
+        let keys_pointer =
+            destination_direct_pointer(draft.core(), DirectSpace::Young, key_tuple_index).map_err(
+                |error| map_term_build_relocation_rejection(B5RelocationRejection::from(error)),
+            )?;
+        ExecutionWord::direct(keys_pointer, DirectKind::Boxed)
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+    };
+    write_relocated_direct_word(
+        draft,
+        DirectSpace::Young,
+        map_index,
+        ObjectStorageWord::header(ObjectKind::FlatMap, map_payload)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+        faults,
+    )
+    .map_err(map_term_build_relocation_rejection)?;
+    write_relocated_direct_word(
+        draft,
+        DirectSpace::Young,
+        map_index + 1,
+        ObjectStorageWord::from_raw(
+            u64::try_from(pair_count).map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+        ),
+        faults,
+    )
+    .map_err(map_term_build_relocation_rejection)?;
+    write_relocated_direct_word(
+        draft,
+        DirectSpace::Young,
+        map_index + 2,
+        ObjectStorageWord::execution(keys_word),
+        faults,
+    )
+    .map_err(map_term_build_relocation_rejection)?;
+    if pair_count != 0 {
+        write_relocated_direct_word(
+            draft,
+            DirectSpace::Young,
+            key_tuple_index,
+            ObjectStorageWord::header(ObjectKind::Tuple, tuple_arity)
+                .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+            faults,
+        )
+        .map_err(map_term_build_relocation_rejection)?;
     }
-    for (index, child) in staged_children.iter().copied().enumerate() {
-        children.push(resolve_term_build_value(
+    for pair in 0..pair_count {
+        let key = resolve_term_build_value(
             plan,
             existing_roots,
             imported_module_literals,
-            child,
+            staged_children[pair * 2],
             source,
             draft.core(),
             first_direct_index,
             first_descriptor_index,
-            RelocationWordLocation::DescriptorChild {
-                one_based_slot,
-                index,
+            RelocationWordLocation::Direct {
+                space: DirectSpace::Young,
+                index: key_tuple_index + 1 + pair,
             },
             work,
-        )?);
-    }
-    let children = finish_exact_box(children, child_count)
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    let record = ResidentDescriptorInput::FlatMap(
-        ResidentFlatMapDescriptor::new(
-            pair_count,
-            FlatMapPhysicalOrder::CanonicalAtBuild,
-            children,
+        )?;
+        let value = resolve_term_build_value(
+            plan,
+            existing_roots,
+            imported_module_literals,
+            staged_children[pair * 2 + 1],
+            source,
+            draft.core(),
+            first_direct_index,
+            first_descriptor_index,
+            RelocationWordLocation::Direct {
+                space: DirectSpace::Young,
+                index: map_index + 3 + pair,
+            },
+            work,
+        )?;
+        write_relocated_direct_word(
+            draft,
+            DirectSpace::Young,
+            key_tuple_index + 1 + pair,
+            ObjectStorageWord::execution(key),
+            faults,
         )
-        .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-    );
-    install_initial_term_build_descriptor(draft, destination_index, record, faults)
+        .map_err(map_term_build_relocation_rejection)?;
+        write_relocated_direct_word(
+            draft,
+            DirectSpace::Young,
+            map_index + 3 + pair,
+            ObjectStorageWord::execution(value),
+            faults,
+        )
+        .map_err(map_term_build_relocation_rejection)?;
+    }
+    if map_words.checked_add(key_tuple_words).is_none() {
+        return Err(RegionSetTermBuildRejection::Capacity);
+    }
+    Ok(())
 }
 
 fn initialized_draft_direct_coordinate(
@@ -17967,7 +18239,11 @@ fn initialize_term_build_nodes(
                 pair_count,
                 children,
             } => {
-                let TermBuildNodePlacement::Cold { ordinal } = placement else {
+                let TermBuildNodePlacement::Direct {
+                    offset,
+                    kind: DirectKind::Boxed,
+                } = placement
+                else {
                     return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
                 };
                 initialize_term_build_flat_map(
@@ -17980,7 +18256,7 @@ fn initialize_term_build_nodes(
                     children,
                     first_direct_index,
                     first_descriptor_index,
-                    ordinal,
+                    offset,
                     faults,
                     work,
                 )?;
@@ -19238,6 +19514,7 @@ struct RegionSetDetachDirectPlan {
     shape: FragmentObjectShape,
     source_span: usize,
     fragment_span: usize,
+    field_count: usize,
     binary_window: Option<ValidatedBinaryWindow>,
 }
 
@@ -19920,11 +20197,7 @@ fn trace_region_set_detach_source(
                     coordinate,
                     shape: direct.shape,
                     source_span: direct.source_span,
-                    field_count: match direct.shape {
-                        FragmentObjectShape::Cons => 2,
-                        FragmentObjectShape::Tuple => direct.source_span - 1,
-                        _ => 0,
-                    },
+                    field_count: direct.field_count,
                     fragment_span: direct.fragment_span,
                     offset,
                     binary,
@@ -19947,44 +20220,22 @@ fn trace_region_set_detach_source(
                     .checked_add(direct.fragment_span)
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
 
-                let child_range = match direct.shape {
-                    FragmentObjectShape::Cons => {
-                        Some(source_index..source_index + direct.source_span)
+                for child_index in (0..nodes[ordinal].field_count).rev() {
+                    let (child, child_location) = nodes[ordinal].field_word(source, child_index)?;
+                    if is_immediate_execution_word(child) {
+                        continue;
                     }
-                    FragmentObjectShape::Tuple => {
-                        Some(source_index + 1..source_index + direct.source_span)
-                    }
-                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => None,
-                    _ => unreachable!("the bounded inverse copier admits direct families only"),
-                };
-                if let Some(child_range) = child_range {
-                    for child_index in child_range.rev() {
-                        let child_location = RelocationWordLocation::Direct {
-                            space,
-                            index: child_index,
-                        };
-                        let child = source
-                            .word(space, child_index)
-                            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-                            .decode_execution()
-                            .map_err(|error| {
-                                RegionSetFragmentDetachRejection::Word(error.into())
-                            })?;
-                        if is_immediate_execution_word(child) {
-                            continue;
-                        }
-                        reserve_detach_vec(
-                            &mut work,
-                            1,
-                            faults,
-                            RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
-                        )?;
-                        work.push((
-                            RegionSetDetachSelection::Resident(child),
-                            child_location,
-                            Some(ordinal),
-                        ));
-                    }
+                    reserve_detach_vec(
+                        &mut work,
+                        1,
+                        faults,
+                        RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
+                    )?;
+                    work.push((
+                        RegionSetDetachSelection::Resident(child),
+                        child_location,
+                        Some(ordinal),
+                    ));
                 }
                 work_peak_len = work_peak_len.max(work.len());
             }
@@ -20307,6 +20558,40 @@ fn seal_region_set_detach_borrowed_source(
                         .map_err(RegionSetFragmentDetachRejection::Word)?,
                     );
                 }
+                for field in 0..node.field_count {
+                    let (stored, location) = node.field_word(source, field)?;
+                    words.push(encode_detached_execution_word_with_occurrence(
+                        source,
+                        &nodes,
+                        &index,
+                        segment,
+                        stored,
+                        location,
+                        literal_bindings
+                            .as_ref()
+                            .and_then(|bindings| bindings.child(node_ordinal, field)),
+                    )?);
+                }
+            }
+            FragmentObjectShape::FlatMap => {
+                let pair_count = node
+                    .field_count
+                    .checked_sub(1)
+                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                words.push(
+                    FragmentStorageWord::from_region_set_header(
+                        ObjectKind::FlatMap,
+                        u64::try_from(pair_count)
+                            .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?
+                            .checked_add(2)
+                            .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                    )
+                    .map_err(RegionSetFragmentDetachRejection::Word)?,
+                );
+                words.push(FragmentStorageWord::from_region_set_scalar(
+                    u64::try_from(pair_count)
+                        .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                ));
                 for field in 0..node.field_count {
                     let (stored, location) = node.field_word(source, field)?;
                     words.push(encode_detached_execution_word_with_occurrence(
@@ -21608,6 +21893,76 @@ fn extend_b5_reachability(
                                             index: field_index,
                                             observed,
                                         });
+                                    }
+                                    let field_location = RelocationWordLocation::Direct {
+                                        space,
+                                        index: field_index,
+                                    };
+                                    let child = source
+                                        .word(space, field_index)?
+                                        .decode_execution()
+                                        .map_err(|error| {
+                                            B5RelocationRejection::InvalidExecutionWord {
+                                                location: field_location,
+                                                error,
+                                            }
+                                        })?;
+                                    push_b5_trace_work(
+                                        pending,
+                                        traversal_bound,
+                                        (child, field_location),
+                                    )?;
+                                }
+                            }
+                            B5FamilyAdmission::DirectFlatMap => {
+                                let payload = usize::try_from(header.payload_words())
+                                    .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?;
+                                let pair_count = payload
+                                    .checked_sub(2)
+                                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                                let count_word = source.word(space, index + 1)?;
+                                if count_word.raw()
+                                    != u64::try_from(pair_count).map_err(|_| {
+                                        B5RelocationRejection::TraversalBoundExceeded
+                                    })?
+                                {
+                                    return Err(
+                                        B5RelocationRejection::CandidateReachabilityMismatch,
+                                    );
+                                }
+                                let end = usize::try_from(
+                                    header
+                                        .checked_end_word(
+                                            index as u64,
+                                            match space {
+                                                DirectSpace::Young => {
+                                                    source.descriptor.young_len as u64
+                                                }
+                                                DirectSpace::Old => {
+                                                    source.descriptor.old_len as u64
+                                                }
+                                            },
+                                        )
+                                        .map_err(|_| {
+                                            B5RelocationRejection::DirectObjectOutsideLiveExtent {
+                                                space,
+                                                index,
+                                            }
+                                        })?,
+                                )
+                                .map_err(|_| {
+                                    B5RelocationRejection::DirectObjectOutsideLiveExtent {
+                                        space,
+                                        index,
+                                    }
+                                })?;
+                                for field_index in (index + 2..end).rev() {
+                                    if source.start(space, field_index)?
+                                        != DirectStartShape::Interior
+                                    {
+                                        return Err(
+                                            B5RelocationRejection::CandidateReachabilityMismatch,
+                                        );
                                     }
                                     let field_location = RelocationWordLocation::Direct {
                                         space,

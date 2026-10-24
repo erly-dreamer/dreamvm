@@ -5001,6 +5001,13 @@ pub struct ProcessImpl {
     /// op since the last GC); in that case the root set falls back to all
     /// `X_REG_COUNT` slots -- conservative but safe.
     pub gc_live_hint: Option<u16>,
+
+    /// OTP's saved `p->arity` value at the last real interpreter context
+    /// switch. This is distinct from `gc_live_hint`: literal-GC checks scan
+    /// the saved argument-register prefix, whose producer is a call, receive,
+    /// trap, or hibernate boundary rather than the next opcode's live hint.
+    /// `None` means this execution has not published an exactly sourced value.
+    saved_otp_argument_register_count: Option<u16>,
 }
 
 /// Map a BIF's module name to the `format_module` OTP `save_stacktrace` stamps
@@ -6219,6 +6226,7 @@ impl ProcessImpl {
             trace_flags: _trace_flags,
             save_calls_depth: _save_calls_depth,
             gc_live_hint: _gc_live_hint,
+            saved_otp_argument_register_count: _saved_otp_argument_register_count,
         } = self;
         _gates.assert_detached_root_contracts();
         let _: &Option<dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement> =
@@ -6713,6 +6721,7 @@ impl ProcessImpl {
             trace_flags: 0,
             save_calls_depth: None,
             gc_live_hint: None,
+            saved_otp_argument_register_count: None,
         }
     }
 
@@ -6905,6 +6914,23 @@ impl ProcessImpl {
     #[inline]
     pub fn take_gc_live_hint(&mut self) -> Option<u16> {
         self.gc_live_hint.take()
+    }
+
+    /// Return the exact argument-register prefix saved by the last real
+    /// context-switch producer, when that boundary supplied one.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn saved_otp_argument_register_count(&self) -> Option<usize> {
+        self.saved_otp_argument_register_count.map(usize::from)
+    }
+
+    /// Record an OTP-equivalent context-switch prefix. An unrepresentable
+    /// source stays unavailable instead of being clamped into a false prefix.
+    #[inline]
+    pub(crate) fn record_saved_otp_argument_register_count(&mut self, count: usize) {
+        self.saved_otp_argument_register_count = u16::try_from(count)
+            .ok()
+            .filter(|count| usize::from(*count) <= X_REG_COUNT);
     }
 
     /// D1b auto-load decision: if a prior scheduler load attempt for `module`
@@ -10343,6 +10369,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     // the original debit once. A true quantum stop keeps the
                     // existing exhaustion debit, including any overshoot.
                     fcalls = fcalls_before_instruction;
+                } else {
+                    // OTP's generic `context_switch` records the MFA arity at
+                    // this actual reduction boundary. Service and pressure
+                    // stops preserve the prior saved value.
+                    self.record_saved_otp_mfa_context_switch(ip);
                 }
                 // Boundary: flush the loop-locals so the signal drain and the
                 // scheduler observe the live position/budget.
@@ -10841,6 +10872,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 // OTP beam_jit_wait_locked publishes arity zero: an accepted
                 // receive wait has no live X values. Retained holders and Y
                 // roots keep their own original inventory roles.
+                self.process.record_saved_otp_argument_register_count(0);
                 self.process.x_regs.fill(self.process.nil_word);
                 self.process.release_saved_call_refresh();
                 self.save_dispatch_module();
@@ -10852,6 +10884,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 timeout_ms,
             } => {
                 // The timeout operand is already classified into this scalar.
+                self.process.record_saved_otp_argument_register_count(0);
                 self.process.x_regs.fill(self.process.nil_word);
                 self.process.release_saved_call_refresh();
                 self.save_dispatch_module();
@@ -10862,6 +10895,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 })
             }
         }
+    }
+
+    /// Capture OTP's generic `context_switch` source while its actual active
+    /// module and saved instruction pointer are still owned by this
+    /// dispatcher. Call and special trap paths record their own operands.
+    fn record_saved_otp_mfa_context_switch(&mut self, ip: usize) {
+        let count = self
+            .cur_module
+            .function_at_ip(ip)
+            .map(|function| function.arity as usize);
+        self.process.saved_otp_argument_register_count =
+            count.and_then(|count| u16::try_from(count).ok());
     }
 
     fn finish_successful_instruction_postlude(
@@ -13496,6 +13541,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             && LatencyPolicy::ALLOW_PREEMPTION
             && LatencyPolicy::should_yield(self.process.fcalls)
         {
+            self.record_saved_otp_mfa_context_switch(self.process.ip);
             // OTP DISPATCH_RETURN saves X0 after restoring the caller's CP.
             *self.process.gates.debugger_x_context_mut() = Some(SavedDebuggerXContext {
                 owner: Arc::clone(&self.cur_module.owner().record),
@@ -15351,6 +15397,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         entry_ip: usize,
         native: Option<NativeLocalCallKind>,
     ) -> Result<DispatchStep, InterpError> {
+        self.process
+            .record_saved_otp_argument_register_count(argument_arity as usize);
         // The receipt still qualifies the original native action's pending
         // controls until this actual target commit consumes it.
         let stop_before_hooks = self.call_prebody_stop_due();
@@ -15422,6 +15470,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         native_entry: Option<usize>,
         has_trace_mark: bool,
     ) -> Result<NativeTermCallOnlyStep, InterpError> {
+        self.process
+            .record_saved_otp_argument_register_count(arity as usize);
         let local_bif = self.local_public_bif(arity, label, target_ip);
         if self.process.has_retained_native_callers()
             && (local_bif.is_some()
@@ -15613,7 +15663,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // intercepts BEFORE the synchronous `dispatch_code_bif` (whose
         // `spawn_intent`-proxy purge is the audit FALSE NEGATIVE this replaces).
         if let Some((is_hard, return_shape)) = purge_intercept
-            && let Some(res) = self.try_purge_orchestrate(is_hard, return_shape, site)
+            && let Some(res) = self.try_purge_orchestrate(is_hard, return_shape, arity, site)
         {
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(res);
@@ -16387,7 +16437,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     }
                     operation => service.submit(caller, operation),
                 };
-                return Some(self.bif_trap_step(future, is_tail));
+                return Some(self.bif_trap_step(future, is_tail, dest_arity as usize));
             }
         }
 
@@ -19493,20 +19543,32 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     self.process.install_resident_exception(exception);
                     Err(InterpError::ResidentExceptionReady)
                 }
-                ResidentStatelessBifTerminal::Trap(future) => match holder.site {
+                ResidentStatelessBifTerminal::Trap(future) => {
+                    let saved_argument_register_count = holder
+                        .saved_otp_argument_register_count_on_trap
+                        .unwrap_or(holder.arguments.len());
+                    match holder.site {
                     ResidentStatelessBifSite::CallExt
                     | ResidentStatelessBifSite::CallExtOnly
                     | ResidentStatelessBifSite::TailApply
                     | ResidentStatelessBifSite::NifStartBifIntercept => {
-                        self.bif_trap_step(future, holder.tail)
+                        self.bif_trap_step(
+                            future,
+                            holder.tail,
+                            saved_argument_register_count,
+                        )
                     }
                     ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => {
+                        self.process.record_saved_otp_argument_register_count(
+                            saved_argument_register_count,
+                        );
                         Err(InterpError::Trapped {
                             resume_ip: self.process.ip + 1,
                             future: DebugFuture(future),
                         })
                     }
-                },
+                    }
+                }
                 ResidentStatelessBifTerminal::Yielding(start) => {
                     let origin_bif = match holder.target {
                         ResidentBifTarget::Stateless(bif) => Some((bif, holder.site)),
@@ -19528,6 +19590,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             result.map_err(|_| ResidentStatelessBifFailure::YieldingAdmission)?
                         }
                         Err(incident) => std::panic::resume_unwind(incident),
+                    }
+                    if let Some(saved_argument_register_count) =
+                        holder.saved_otp_argument_register_count_on_trap
+                    {
+                        self.process.record_saved_otp_argument_register_count(
+                            saved_argument_register_count,
+                        );
                     }
                     self.process.yielding_bif_dst = holder.destination;
                     self.process.yielding_bif_fail = holder.fail;
@@ -19851,7 +19920,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         &mut self,
         future: dreamvm_process::TrapFuture,
         is_tail: bool,
+        saved_argument_register_count: usize,
     ) -> Result<DispatchStep, InterpError> {
+        self.process
+            .record_saved_otp_argument_register_count(saved_argument_register_count);
         if !is_tail {
             return Err(InterpError::Trapped {
                 resume_ip: self.process.ip + 1,
@@ -20780,6 +20852,28 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             operands,
             Some(&immediate),
         )?;
+        let selected_bif_arity = self
+            .bif_table
+            .entry_view(bif)
+            .map_or(operands.len(), |entry| entry.arity as usize);
+        let saved_argument_register_count = if gc_aware
+            && self.bif_table.entry_view(bif).is_some_and(|entry| {
+                entry.module == "erlang" && entry.function == "length" && entry.arity == 1
+            }) {
+            usize::try_from(live)
+                .ok()
+                .and_then(|live| live.checked_add(3))
+        } else {
+            Some(selected_bif_arity)
+        };
+        if let Some(holder) = self
+            .process
+            .gates
+            .resident_stateless_bif_mut()
+            .as_mut()
+        {
+            holder.saved_otp_argument_register_count_on_trap = saved_argument_register_count;
+        }
         self.finish_resident_stateless_bif_replay()
     }
 

@@ -20,6 +20,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::VmRegistries;
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
 use dreamvm_code_server::{ActivatedExecutionModule, CodePath, CodeServer};
+use dreamvm_process::RuntimeLiteralReleaseQueue;
 use dreamvm_config::BootMode;
 use dreamvm_ets::ResidentEtsRegistry;
 use dreamvm_nif::imports::NativeImportState;
@@ -787,6 +788,9 @@ pub struct Environment {
     /// `Environment` borrow.
     pub code_server: Arc<Mutex<CodeServer>>,
 
+    /// Shared module and persistent-term source retirement owner.
+    pub(crate) literal_release_queue: Arc<RuntimeLiteralReleaseQueue>,
+
     /// Immutable VM-private native-entry catalog.
     ///
     /// Construction activates the complete frozen BIF inventory before any
@@ -1120,6 +1124,20 @@ impl Environment {
             first_panic = native_close.err();
         }
 
+        let publisher_close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.persistent_term_table.close_runtime_publishers()
+        }));
+        match publisher_close {
+            Ok(Ok(())) => {}
+            Ok(Err(incident)) | Err(incident) => {
+                if first_panic.is_none() {
+                    first_panic = Some(incident);
+                } else {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+        }
+
         {
             let term_close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.term_domain_owner.begin_close();
@@ -1276,6 +1294,7 @@ impl Environment {
             }
             None => (None, None),
         };
+        let literal_release_queue = RuntimeLiteralReleaseQueue::new();
 
         let code_server = match native_code_service.as_mut() {
             Some(owner) => {
@@ -1292,7 +1311,9 @@ impl Environment {
         };
 
         let code_server =
-            code_server.with_callable_epoch(modules.code_load_epoch().shared_atomic());
+            code_server
+                .with_callable_epoch(modules.code_load_epoch().shared_atomic())
+                .with_literal_release_queue(Arc::clone(&literal_release_queue));
 
         #[cfg(feature = "test-observability")]
         let code_service_observation =
@@ -1314,6 +1335,7 @@ impl Environment {
             modules,
             code_load_epoch,
             code_server: Arc::new(Mutex::new(code_server)),
+            literal_release_queue: Arc::clone(&literal_release_queue),
             native_entries: OnceLock::new(),
             fiber_module: OnceLock::new(),
             on_load_coordinator_module: OnceLock::new(),
@@ -1328,6 +1350,7 @@ impl Environment {
             code_service_observation,
             persistent_term_table: Arc::new(PtTable::new_runtime_in_domain(
                 term_domain_owner.fragment_publication_domain(),
+                Arc::clone(&literal_release_queue),
             )),
             native_imports: Arc::new(NativeImportState::new(false)),
             vm_registries,

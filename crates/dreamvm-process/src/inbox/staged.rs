@@ -637,8 +637,11 @@ pub(super) enum StagedSignalKind {
         reply: crate::PreparedResidentSignalDelivery,
     },
 
-    PersistentTermRelease {
-        source: dreamvm_term::ResidentPersistentTermRelease,
+    LiteralRelease {
+        area: dreamvm_term::ResidentLiteralArea,
+        kind: crate::RuntimeLiteralReleaseKind,
+        frontier: Option<[dreamvm_term::RegionSetLiteralMessageOrdinal; 3]>,
+        completion: crate::LiteralReleaseCompletionReceipt,
     },
 
     IntrospectRequest {
@@ -761,8 +764,16 @@ impl StagedSignalKind {
                 let _: &SystemTaskKind = kind;
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
-            Self::PersistentTermRelease { source } => {
-                let _: &dreamvm_term::ResidentPersistentTermRelease = source;
+            Self::LiteralRelease {
+                area,
+                kind,
+                frontier,
+                completion,
+            } => {
+                let _: &dreamvm_term::ResidentLiteralArea = area;
+                let _: &crate::RuntimeLiteralReleaseKind = kind;
+                let _: &Option<[dreamvm_term::RegionSetLiteralMessageOrdinal; 3]> = frontier;
+                let _: &crate::LiteralReleaseCompletionReceipt = completion;
             }
 
             Self::IntrospectRequest {
@@ -891,8 +902,18 @@ impl StagedSignal {
             StagedSignalKind::InternalSystemTask { kind, reply } => {
                 ResidentStagedSignal::Identity(Signal::InternalSystemTask { kind, reply })
             }
-            StagedSignalKind::PersistentTermRelease { source } => {
-                ResidentStagedSignal::Identity(Signal::PersistentTermRelease { source })
+            StagedSignalKind::LiteralRelease {
+                area,
+                kind,
+                frontier,
+                completion,
+            } => {
+                ResidentStagedSignal::Identity(Signal::LiteralRelease {
+                    area,
+                    kind,
+                    frontier,
+                    completion,
+                })
             }
             StagedSignalKind::IntrospectRequest {
                 items,
@@ -1040,8 +1061,18 @@ impl StagedSignal {
             Signal::InternalSystemTask { kind, reply } => {
                 StagedSignalKind::InternalSystemTask { kind, reply }
             }
-            Signal::PersistentTermRelease { source } => {
-                StagedSignalKind::PersistentTermRelease { source }
+            Signal::LiteralRelease {
+                area,
+                kind,
+                frontier,
+                completion,
+            } => {
+                StagedSignalKind::LiteralRelease {
+                    area,
+                    kind,
+                    frontier,
+                    completion,
+                }
             }
             Signal::IntrospectRequest {
                 items,

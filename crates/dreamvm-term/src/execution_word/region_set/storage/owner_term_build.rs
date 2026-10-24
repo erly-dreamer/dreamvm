@@ -89,6 +89,7 @@ impl RegionSetOwner {
                 constructed_words: 0,
                 allocation_words: 0,
                 fragment_words: 0,
+                fragment_span: None,
                 replacement_young_binary_words,
                 replacement_old_binary_words,
                 retirement_incident: false,
@@ -166,6 +167,7 @@ impl RegionSetOwner {
             constructed_words: prepared.constructed_words,
             allocation_words: prepared.allocation_words,
             fragment_words: 0,
+            fragment_span: None,
             replacement_young_binary_words: prepared.replacement_young_binary_words,
             replacement_old_binary_words: prepared.replacement_old_binary_words,
             retirement_incident: retirement_incident.is_some(),
@@ -781,6 +783,7 @@ impl RegionSetOwner {
                             constructed_words,
                             allocation_words: constructed_words,
                             fragment_words: 0,
+                            fragment_span: None,
                             replacement_young_binary_words: success.replacement_young_binary_words,
                             replacement_old_binary_words: success.replacement_old_binary_words,
                             retirement_incident: success.retirement_incident.is_some(),
@@ -1026,6 +1029,7 @@ impl RegionSetOwner {
             descriptor,
             young_end,
             cold_end,
+            fragment_span,
             words,
             mut records,
             pending_magic,
@@ -1094,6 +1098,7 @@ impl RegionSetOwner {
             } else {
                 0
             },
+            fragment_span,
             replacement_young_binary_words,
             replacement_old_binary_words: binary_base.old_binary_words,
             retirement_incident: false,
@@ -1205,7 +1210,6 @@ impl RegionSetOwner {
                     Some(DescriptorRecordKind::ResidentMatchContext)
                 }
                 TermBuildNode::Fun { .. } => Some(DescriptorRecordKind::ResidentFun),
-                TermBuildNode::FlatMap { .. } => Some(DescriptorRecordKind::ResidentFlatMap),
                 TermBuildNode::NativeRecord { .. } => {
                     Some(DescriptorRecordKind::ResidentNativeRecord)
                 }
@@ -1217,6 +1221,7 @@ impl RegionSetOwner {
                 TermBuildNode::Float { .. } => Some(DescriptorRecordKind::ResidentFloat),
                 TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
+                | TermBuildNode::FlatMap { .. }
                 | TermBuildNode::BinaryView { .. }
                 | TermBuildNode::Binary {
                     payload: Some(TermBuildBinaryPayload::Inline(_)),
@@ -1584,58 +1589,109 @@ impl RegionSetOwner {
                     pair_count,
                     children: staged_children,
                 } => {
-                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
-                        if ordinal == records.len())
+                    let TermBuildNodePlacement::Direct {
+                        offset,
+                        kind: DirectKind::Boxed,
+                    } = *placement
+                    else
                     {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                    }
+                    };
                     let child_count = pair_count
                         .checked_mul(2)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    if staged_children.len() != child_count {
+                    if staged_children.len() != child_count || offset != words.len() {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
-                    let slot = descriptor
-                        .cold_len
-                        .checked_add(records.len())
-                        .and_then(|n| n.checked_add(1))
-                        .and_then(|n| u32::try_from(n).ok())
-                        .and_then(NonZeroU32::new)
+                    let map_words = pair_count
+                        .checked_add(3)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    let mut children = Vec::new();
-                    children
-                        .try_reserve_exact(child_count)
-                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    if !has_exact_capacity(&children, child_count) {
-                        return Err(RegionSetTermBuildRejection::Allocation);
-                    }
-                    for (index, value) in staged_children.iter().copied().enumerate() {
-                        children.push(resolve_term_build_value(
+                    let key_tuple_words = if *pair_count == 0 {
+                        0
+                    } else {
+                        pair_count
+                            .checked_add(1)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?
+                    };
+                    let key_tuple_index = descriptor
+                        .young_len
+                        .checked_add(offset)
+                        .and_then(|index| index.checked_add(map_words))
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let map_payload = pair_count
+                        .checked_add(2)
+                        .and_then(|words| u64::try_from(words).ok())
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let tuple_arity = u64::try_from(*pair_count)
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    let keys_word = if *pair_count == 0 {
+                        ExecutionWord::empty_tuple()
+                    } else {
+                        let keys_pointer = destination_direct_pointer(
+                            source.core,
+                            DirectSpace::Young,
+                            key_tuple_index,
+                        )
+                        .map_err(|rejection| {
+                            map_term_build_relocation_rejection(
+                                B5RelocationRejection::from(rejection),
+                            )
+                        })?;
+                        ExecutionWord::direct(keys_pointer, DirectKind::Boxed)
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                    };
+                    words.push(
+                        ObjectStorageWord::header(ObjectKind::FlatMap, map_payload)
+                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                    );
+                    words.push(ObjectStorageWord::from_raw(
+                        u64::try_from(*pair_count)
+                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                    ));
+                    words.push(ObjectStorageWord::execution(keys_word));
+                    for pair in 0..*pair_count {
+                        let value = resolve_term_build_value(
                             plan,
                             roots,
                             imported_roots,
-                            value,
+                            staged_children[pair * 2 + 1],
                             source,
                             source.core,
                             descriptor.young_len,
                             descriptor.cold_len,
-                            RelocationWordLocation::DescriptorChild {
-                                one_based_slot: slot,
-                                index,
+                            RelocationWordLocation::Direct {
+                                space: DirectSpace::Young,
+                                index: descriptor.young_len + offset + 3 + pair,
                             },
                             &mut work,
-                        )?);
+                        )?;
+                        words.push(ObjectStorageWord::execution(value));
                     }
-                    let children = finish_exact_box(children, child_count)
-                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    Some(ResidentDescriptorInput::FlatMap(
-                        ResidentFlatMapDescriptor::new(
-                            *pair_count,
-                            FlatMapPhysicalOrder::CanonicalAtBuild,
-                            children,
-                        )
-                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                    ))
+                    if key_tuple_words != 0 {
+                        words.push(
+                            ObjectStorageWord::header(ObjectKind::Tuple, tuple_arity)
+                                .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                        );
+                    }
+                    for pair in 0..*pair_count {
+                        let key = resolve_term_build_value(
+                            plan,
+                            roots,
+                            imported_roots,
+                            staged_children[pair * 2],
+                            source,
+                            source.core,
+                            descriptor.young_len,
+                            descriptor.cold_len,
+                            RelocationWordLocation::Direct {
+                                space: DirectSpace::Young,
+                                index: key_tuple_index + 1 + pair,
+                            },
+                            &mut work,
+                        )?;
+                        words.push(ObjectStorageWord::execution(key));
+                    }
+                    None
                 }
                 TermBuildNode::NativeRecord {
                     definition, fields, ..
@@ -1884,12 +1940,48 @@ impl RegionSetOwner {
             .young_binary_words
             .checked_add(plan.young_binary_words)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let placement = match plan.message_purpose {
+            TermBuildMessagePurpose::Ordinary => HeapObjectPlacement::Heap,
+            TermBuildMessagePurpose::Incoming(None) => HeapObjectPlacement::Fragment,
+            TermBuildMessagePurpose::Incoming(Some(allocation)) => {
+                allocation.placement(plan.direct_message_copy_words())
+            }
+        };
+        let fragment_span = if placement == HeapObjectPlacement::Fragment
+            && (young_end > source.descriptor.young_len || !records.is_empty())
+        {
+            let mut cold_loci = BuildVec::new_in(capture_allocator());
+            cold_loci
+                .try_reserve_exact(records.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            if !has_exact_build_capacity(&cold_loci, records.len()) {
+                return Err(RegionSetTermBuildRejection::Allocation);
+            }
+            cold_loci.extend(records.iter().map(|(record, _, slot)| {
+                (record.index, slot.generation)
+            }));
+            let cold_loci = finish_exact_build_box(cold_loci, records.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            Some(
+                RegionSetLiteralAreaFragmentSpan::from_committed_tail(
+                    source.marker().generation(),
+                    source.core.layout_generation,
+                    source.descriptor.young_len,
+                    young_end,
+                    cold_loci,
+                )
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
+            )
+        } else {
+            None
+        };
         Ok(Some(PreparedTermBuildTailStage {
-            placement: HeapObjectPlacement::Heap,
+            placement,
             publication: source.marker().pin_receipt(),
             descriptor,
             young_end,
             cold_end,
+            fragment_span,
             words,
             records,
             pending_magic,
@@ -2119,6 +2211,7 @@ impl RegionSetOwner {
             } else {
                 0
             },
+            fragment_span: None,
             replacement_young_binary_words: binary_base.young_binary_words,
             replacement_old_binary_words: binary_base.old_binary_words,
             retirement_incident: false,
@@ -2301,6 +2394,7 @@ impl RegionSetOwner {
                 constructed_words: 0,
                 allocation_words: plan.allocation_words,
                 fragment_words: 0,
+                fragment_span: None,
                 replacement_young_binary_words: binary_base.young_binary_words,
                 replacement_old_binary_words: binary_base.old_binary_words,
                 retirement_incident: false,
@@ -2878,6 +2972,7 @@ impl RegionSetOwner {
             constructed_words: count * 2,
             allocation_words: count * 2,
             fragment_words: 0,
+            fragment_span: None,
             replacement_young_binary_words: base.young_binary_words,
             replacement_old_binary_words: base.old_binary_words,
             retirement_incident: false,

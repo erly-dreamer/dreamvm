@@ -43,6 +43,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         &mut self,
         is_hard: bool,
         return_shape: dreamvm_process::PurgeReturnShape,
+        arity: u32,
         site: DispatchSite,
     ) -> Option<Result<DispatchStep, InterpError>> {
         let is_tail = site.is_tail();
@@ -124,7 +125,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             PurgeStart::ExistingPurge(_) => Some(
                 self.finish_purge_answer(PurgeAnswer::from_shape(return_shape, true, false), site),
             ),
-            PurgeStart::Trapped(future) => Some(self.bif_trap_step(future, is_tail)),
+            PurgeStart::Trapped(future) => {
+                Some(self.bif_trap_step(future, is_tail, arity as usize))
+            }
         }
     }
 

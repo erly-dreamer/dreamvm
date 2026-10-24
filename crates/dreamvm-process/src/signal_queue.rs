@@ -452,13 +452,20 @@ pub enum Signal {
         reply: crate::PreparedResidentSignalDelivery,
     },
 
-    /// Copy one actually retired persistent literal area under this target owner.
+    /// Copy one actually retired literal area under this target owner.
     ///
     /// This rootless internal task has no requester or process-term reply. Its
     /// exact source remains owned through service, retry, and target exit.
-    PersistentTermRelease {
-        /// Original removed table entry, already retired at publication.
-        source: dreamvm_term::ResidentPersistentTermRelease,
+    LiteralRelease {
+        /// Exact immutable source closed by its publication authority.
+        area: dreamvm_term::ResidentLiteralArea,
+        /// Original publication family, preserving persistent request ordering.
+        kind: crate::RuntimeLiteralReleaseKind,
+        /// Exact message prefixes that precede this signal in the receiver.
+        /// The Inbox fills this once at signal publication.
+        frontier: Option<[dreamvm_term::RegionSetLiteralMessageOrdinal; 3]>,
+        /// Move-only acknowledgement completed after copy or postheap close.
+        completion: crate::LiteralReleaseCompletionReceipt,
     },
 
     /// Ordered liveness request for selected `erlang:is_process_alive/1`.
@@ -779,8 +786,14 @@ impl Signal {
                 let _: &SystemTaskKind = kind;
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
-            Self::PersistentTermRelease { source } => {
-                let _: &dreamvm_term::ResidentPersistentTermRelease = source;
+            Self::LiteralRelease {
+                area,
+                kind,
+                completion,
+            } => {
+                let _: &dreamvm_term::ResidentLiteralArea = area;
+                let _: &crate::RuntimeLiteralReleaseKind = kind;
+                let _: &crate::LiteralReleaseCompletionReceipt = completion;
             }
             Self::SelectedTraceChange { request } => {
                 let _: &crate::SelectedTraceChangeRequest = request;
@@ -930,7 +943,7 @@ impl Signal {
             | Self::SetGroupLeader { .. }
             | Self::ImplicitReceiveMarker { .. }
             | Self::InternalSystemTask { .. }
-            | Self::PersistentTermRelease { .. }
+            | Self::LiteralRelease { .. }
             | Self::GroupLeaderRequest { .. }
             | Self::SelectedTraceChange { .. }
             | Self::ProcessBooleanQuery { .. }
@@ -1057,7 +1070,7 @@ impl Signal {
             | Self::SetGroupLeader { .. }
             | Self::ImplicitReceiveMarker { .. }
             | Self::InternalSystemTask { .. }
-            | Self::PersistentTermRelease { .. }
+            | Self::LiteralRelease { .. }
             | Self::GroupLeaderRequest { .. }
             | Self::SelectedTraceChange { .. }
             | Self::ProcessBooleanQuery { .. }

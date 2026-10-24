@@ -712,31 +712,89 @@ impl HamtFragmentDomain {
     ) -> (SealedUniqueFragment, Weak<()>) {
         let proof = execution_word_proof();
         let segment = SegmentId::new(1).unwrap();
-        let field_count = pairs.len().checked_mul(2).unwrap();
         let kind = match shape {
             FragmentObjectShape::FlatMap => ObjectKind::FlatMap,
             FragmentObjectShape::HamtMap => ObjectKind::HamtMap,
             _ => panic!("structural map fixture requires a map shape"),
         };
-        let mut words = vec![
-            proof
-                .fragment_header(kind, u64::try_from(field_count).unwrap())
-                .unwrap(),
-        ];
-        for (key, value) in pairs {
-            words.push(proof.fragment_small(*key).unwrap());
-            words.push(proof.fragment_small(*value).unwrap());
-        }
+        let mut starts = Vec::new();
+        let mut words = Vec::new();
+        let root_offset =
+            if kind == ObjectKind::FlatMap {
+                if !pairs.is_empty() {
+                    starts.push(proof.fragment_object_start(
+                        WordOffset::new(0).unwrap(),
+                        FragmentObjectShape::Tuple,
+                    ));
+                    words.push(
+                        proof
+                            .fragment_header(ObjectKind::Tuple, u64::try_from(pairs.len()).unwrap())
+                            .unwrap(),
+                    );
+                    words.extend(
+                        pairs
+                            .iter()
+                            .map(|(key, _)| proof.fragment_small(*key).unwrap()),
+                    );
+                }
+                let root_offset = words.len();
+                words.push(
+                    proof
+                        .fragment_header(
+                            ObjectKind::FlatMap,
+                            u64::try_from(pairs.len().checked_add(2).unwrap()).unwrap(),
+                        )
+                        .unwrap(),
+                );
+                words.push(FragmentStorageWord::from_region_set_scalar(
+                    u64::try_from(pairs.len()).unwrap(),
+                ));
+                words.push(if pairs.is_empty() {
+                    proof.fragment_empty_tuple()
+                } else {
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(0).unwrap(),
+                    )
+                });
+                words.extend(
+                    pairs
+                        .iter()
+                        .map(|(_, value)| proof.fragment_small(*value).unwrap()),
+                );
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(u64::try_from(root_offset).unwrap()).unwrap(),
+                    FragmentObjectShape::FlatMap,
+                ));
+                root_offset
+            } else {
+                let field_count = pairs.len().checked_mul(2).unwrap();
+                words.push(
+                    proof
+                        .fragment_header(kind, u64::try_from(field_count).unwrap())
+                        .unwrap(),
+                );
+                for (key, value) in pairs {
+                    words.push(proof.fragment_small(*key).unwrap());
+                    words.push(proof.fragment_small(*value).unwrap());
+                }
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::HamtMap,
+                ));
+                0
+            };
         let structural = proof.structural_fragment_segment(
             segment,
             WordCount::new(u64::try_from(words.len()).unwrap()).unwrap(),
             words,
-            vec![proof.fragment_object_start(WordOffset::new(0).unwrap(), shape)],
+            starts,
         );
         let root = proof.fragment_root_location(
             FragmentRootShape::Boxed,
             segment,
-            WordOffset::new(0).unwrap(),
+            WordOffset::new(u64::try_from(root_offset).unwrap()).unwrap(),
         );
         let mut candidate =
             proof.fragment_storage_seal_candidate(vec![structural], vec![root; root_count]);
@@ -917,29 +975,46 @@ impl HamtFragmentDomain {
     fn sealed_nested_flat_maps(&self) -> (SealedUniqueFragment, Weak<()>) {
         let proof = execution_word_proof();
         let segment = SegmentId::new(1).unwrap();
-        let inner = proof.fragment_local(
-            FragmentReferenceKind::Boxed,
-            segment,
-            WordOffset::new(3).unwrap(),
-        );
         let structural = proof.structural_fragment_segment(
             segment,
-            WordCount::new(6).unwrap(),
+            WordCount::new(12).unwrap(),
             vec![
-                proof.fragment_header(ObjectKind::FlatMap, 2).unwrap(),
-                inner,
-                proof.fragment_small(30).unwrap(),
-                proof.fragment_header(ObjectKind::FlatMap, 2).unwrap(),
+                proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
                 proof.fragment_small(1).unwrap(),
+                proof.fragment_header(ObjectKind::FlatMap, 3).unwrap(),
+                FragmentStorageWord::from_region_set_scalar(1),
+                proof.fragment_local(
+                    FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(0).unwrap(),
+                ),
                 proof.fragment_small(10).unwrap(),
+                proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                proof.fragment_local(
+                    FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(2).unwrap(),
+                ),
+                proof.fragment_header(ObjectKind::FlatMap, 3).unwrap(),
+                FragmentStorageWord::from_region_set_scalar(1),
+                proof.fragment_local(
+                    FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(6).unwrap(),
+                ),
+                proof.fragment_small(30).unwrap(),
             ],
             vec![
+                proof
+                    .fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
                 proof.fragment_object_start(
-                    WordOffset::new(0).unwrap(),
+                    WordOffset::new(2).unwrap(),
                     FragmentObjectShape::FlatMap,
                 ),
+                proof
+                    .fragment_object_start(WordOffset::new(6).unwrap(), FragmentObjectShape::Tuple),
                 proof.fragment_object_start(
-                    WordOffset::new(3).unwrap(),
+                    WordOffset::new(8).unwrap(),
                     FragmentObjectShape::FlatMap,
                 ),
             ],
@@ -947,7 +1022,7 @@ impl HamtFragmentDomain {
         let root = proof.fragment_root_location(
             FragmentRootShape::Boxed,
             segment,
-            WordOffset::new(0).unwrap(),
+            WordOffset::new(8).unwrap(),
         );
         let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
         let drop_probe = Arc::new(());
@@ -979,24 +1054,60 @@ impl HamtFragmentDomain {
         };
         let proof = execution_word_proof();
         let segment = SegmentId::new(1).unwrap();
-        let mut words = Vec::with_capacity(depth * 3);
+        let words_per_map = if kind == ObjectKind::FlatMap { 6 } else { 3 };
+        let mut words = Vec::with_capacity(depth * words_per_map);
         let mut starts = Vec::with_capacity(depth);
         for index in 0..depth {
-            let offset = index * 3;
-            starts.push(proof.fragment_object_start(
-                WordOffset::new(u64::try_from(offset).unwrap()).unwrap(),
-                shape,
-            ));
-            words.push(proof.fragment_header(kind, 2).unwrap());
-            words.push(proof.fragment_small(0).unwrap());
-            if index + 1 == depth {
-                words.push(proof.fragment_small(91).unwrap());
-            } else {
-                words.push(proof.fragment_local(
-                    FragmentReferenceKind::Boxed,
-                    segment,
-                    WordOffset::new(u64::try_from(offset + 3).unwrap()).unwrap(),
+            let offset = index * words_per_map;
+            if kind == ObjectKind::FlatMap {
+                let map_offset = offset + 2;
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(u64::try_from(offset).unwrap()).unwrap(),
+                    FragmentObjectShape::Tuple,
                 ));
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(u64::try_from(map_offset).unwrap()).unwrap(),
+                    shape,
+                ));
+                words.extend([
+                    proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                    proof.fragment_small(0).unwrap(),
+                    proof.fragment_header(ObjectKind::FlatMap, 3).unwrap(),
+                    FragmentStorageWord::from_region_set_scalar(1),
+                    proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(u64::try_from(offset).unwrap()).unwrap(),
+                    ),
+                ]);
+                if index + 1 == depth {
+                    words.push(proof.fragment_small(91).unwrap());
+                } else {
+                    words.push(
+                        proof.fragment_local(
+                            FragmentReferenceKind::Boxed,
+                            segment,
+                            WordOffset::new(u64::try_from(map_offset + words_per_map).unwrap())
+                                .unwrap(),
+                        ),
+                    );
+                }
+            } else {
+                starts.push(proof.fragment_object_start(
+                    WordOffset::new(u64::try_from(offset).unwrap()).unwrap(),
+                    shape,
+                ));
+                words.push(proof.fragment_header(kind, 2).unwrap());
+                words.push(proof.fragment_small(0).unwrap());
+                if index + 1 == depth {
+                    words.push(proof.fragment_small(91).unwrap());
+                } else {
+                    words.push(proof.fragment_local(
+                        FragmentReferenceKind::Boxed,
+                        segment,
+                        WordOffset::new(u64::try_from(offset + words_per_map).unwrap()).unwrap(),
+                    ));
+                }
             }
         }
         let structural = proof.structural_fragment_segment(
@@ -1008,7 +1119,7 @@ impl HamtFragmentDomain {
         let root = proof.fragment_root_location(
             FragmentRootShape::Boxed,
             segment,
-            WordOffset::new(0).unwrap(),
+            WordOffset::new(if kind == ObjectKind::FlatMap { 2 } else { 0 }).unwrap(),
         );
         let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
         let drop_probe = Arc::new(());
@@ -1233,37 +1344,41 @@ impl HamtFragmentDomain {
             .unwrap_or_else(|_| panic!("fixture MagicRef owner must capture"));
         let mut manifest = self.fragment_domain.begin_manifest().unwrap();
         let id = manifest
-            .acquire_magic(&source, segment, WordOffset::new(4).unwrap())
+            .acquire_magic(&source, segment, WordOffset::new(6).unwrap())
             .unwrap();
         drop(source);
         let magic = proof.fragment_local(
             FragmentReferenceKind::Boxed,
             segment,
-            WordOffset::new(3).unwrap(),
+            WordOffset::new(6).unwrap(),
         );
         let small = proof.fragment_small(1).unwrap();
-        let (key, value) = if magic_is_key {
-            (magic, small)
-        } else {
-            (small, magic)
-        };
         let structural = proof.structural_fragment_segment(
             segment,
-            WordCount::new(5).unwrap(),
+            WordCount::new(8).unwrap(),
             vec![
-                proof.fragment_header(ObjectKind::FlatMap, 2).unwrap(),
-                key,
-                value,
+                proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                if magic_is_key { magic } else { small },
+                proof.fragment_header(ObjectKind::FlatMap, 3).unwrap(),
+                FragmentStorageWord::from_region_set_scalar(1),
+                proof.fragment_local(
+                    FragmentReferenceKind::Boxed,
+                    segment,
+                    WordOffset::new(0).unwrap(),
+                ),
+                if magic_is_key { small } else { magic },
                 proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
                 proof.fragment_lease_id(id.get()).unwrap(),
             ],
             vec![
+                proof
+                    .fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
                 proof.fragment_object_start(
-                    WordOffset::new(0).unwrap(),
+                    WordOffset::new(2).unwrap(),
                     FragmentObjectShape::FlatMap,
                 ),
                 proof.fragment_object_start(
-                    WordOffset::new(3).unwrap(),
+                    WordOffset::new(6).unwrap(),
                     FragmentObjectShape::MagicRef,
                 ),
             ],
@@ -1271,7 +1386,7 @@ impl HamtFragmentDomain {
         let root = proof.fragment_root_location(
             FragmentRootShape::Boxed,
             segment,
-            WordOffset::new(0).unwrap(),
+            WordOffset::new(2).unwrap(),
         );
         let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
         let drop_probe = Arc::new(());

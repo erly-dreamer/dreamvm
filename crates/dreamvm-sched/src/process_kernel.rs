@@ -2853,6 +2853,8 @@ pub struct ProcessKernel {
     /// VM-wide selected persistent-term owner used by stopped settlements.
     #[cfg(feature = "beam")]
     persistent_term_table: Option<Arc<dreamvm_persistent_term::PersistentTermTable>>,
+    #[cfg(feature = "beam")]
+    literal_release_queue: Option<Arc<dreamvm_process::RuntimeLiteralReleaseQueue>>,
     /// VM-wide code server.
     #[cfg(feature = "beam")]
     code_server: Option<Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>>,
@@ -3225,6 +3227,8 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             persistent_term_table: None,
             #[cfg(feature = "beam")]
+            literal_release_queue: None,
+            #[cfg(feature = "beam")]
             code_server: None,
         }
     }
@@ -3330,6 +3334,14 @@ impl ProcessKernel {
         table: Arc<dreamvm_persistent_term::PersistentTermTable>,
     ) {
         self.persistent_term_table = Some(table);
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn set_literal_release_queue(
+        &mut self,
+        queue: Arc<dreamvm_process::RuntimeLiteralReleaseQueue>,
+    ) {
+        self.literal_release_queue = Some(queue);
     }
 
     /// Install the VM-wide code server.

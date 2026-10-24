@@ -367,6 +367,9 @@ impl DirectBuffer {
 /// with their existing construction, lookup and release consumers.
 pub(super) struct RegionSetCore {
     pub(super) marker: PublicationTargetMarker,
+    /// Changes only when existing allocation coordinates are relocated.
+    /// Fitting append publications preserve source-qualified fragment spans.
+    pub(super) layout_generation: u64,
     pub(super) descriptor: CanonicalDescriptor,
     pub(super) young: DirectBuffer,
     pub(super) old: DirectBuffer,
@@ -415,6 +418,7 @@ impl RegionSetCore {
         ControlBox::try_new_in(
             Self {
                 marker,
+                layout_generation: 0,
                 descriptor,
                 young,
                 old,

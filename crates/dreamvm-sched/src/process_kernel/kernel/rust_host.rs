@@ -3201,18 +3201,25 @@ impl ProcessKernel {
                 let source = process.ready_persistent_literal_release().unwrap().clone();
                 let phase = process.persistent_literal_release_native_phase().unwrap();
                 if phase == Phase::Major {
+                    let Some(scan) = process.persistent_literal_release_scan_state() else {
+                        return (false, None, None, false, false);
+                    };
                     // Unread messages retain Message copy semantics. A refused
                     // later edge can still publish an earlier safe prefix, so
                     // keep this same Major front until the whole pass succeeds.
                     let mut count = 0usize;
-                    process.inbox.visit_message_root_cohorts(|_, _| count += 1);
+                    process
+                        .inbox
+                        .visit_message_root_cohorts(|_, _, _, _, _| count += 1);
                     let mut messages = Vec::new();
                     if messages.try_reserve_exact(count).is_err() {
                         return (false, None, None, false, false);
                     }
-                    process.inbox.visit_message_root_cohorts(|payload, label| {
-                        messages.push((payload, label));
-                    });
+                    process.inbox.visit_message_root_cohorts(
+                        |lane, ordinal, payload, label, fragment_words| {
+                            messages.push((lane, ordinal, payload, label, fragment_words));
+                        },
+                    );
                     let plan = RootCountPlan::rust_host(process);
                     let authorities = RustHostResidentRootAuthorities {
                         state: state.gc_root_authorities(),
@@ -3223,12 +3230,17 @@ impl ProcessKernel {
                     );
                     let inventory = RustHostRootInventory::new(scope, plan);
                     let mut zero_roots = None;
-                    let unread = heap.copy_retired_persistent_message_literals(
+                    let unread = heap.copy_retired_literal_area_messages(
                         term_lease,
                         &source,
+                        scan.partial,
                         |admission| {
                             let inventory = inventory.admit(admission)?;
-                            inventory.qualify_message_root_cohorts(&mut messages);
+                            let messages = inventory.qualify_retired_literal_message_roots(
+                                &mut messages,
+                                scan.frontier,
+                                scan.cursors,
+                            )?;
                             let (roots, zero, post) = inventory.into_process_region_collection_parts();
                             zero_roots = Some(zero);
                             Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
@@ -3239,24 +3251,40 @@ impl ProcessKernel {
                     drop(zero_roots);
                     match unread {
                         Ok((commit, false)) => {
+                            process.record_persistent_literal_release_message_progress(
+                                &commit.message_progress,
+                            );
                             return (
                                 true,
-                                Some(process.take_ready_persistent_literal_release().unwrap().source),
+                                Some(process.take_ready_persistent_literal_release().unwrap()),
                                 None,
                                 false,
                                 commit.retirement_incident,
                             );
                         }
                         Ok((commit, true)) => {
+                            process.record_persistent_literal_release_message_progress(
+                                &commit.message_progress,
+                            );
                             process.request_gc(dreamvm_process::GcRequest::Major);
                             return (false, None, None, true, commit.retirement_incident);
                         }
                         Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageCopy(failure)) => {
+                            process.record_persistent_literal_release_message_progress(
+                                &failure.message_progress,
+                            );
                             return (false, None, None, false, failure.retirement_incident);
                         }
                         Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageReferences {
-                            retirement_incident, ..
-                        }) => return (false, None, None, false, retirement_incident),
+                            retirement_incident,
+                            message_progress,
+                            ..
+                        }) => {
+                            process.record_persistent_literal_release_message_progress(
+                                &message_progress,
+                            );
+                            return (false, None, None, false, retirement_incident);
+                        }
                         Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
                             crate::root_inventory::RootInventoryAdmissionError::Allocation,
                         ) | dreamvm_gc::ProcessRegionCollectionFailure::Collection(
@@ -3279,7 +3307,7 @@ impl ProcessKernel {
                     check_minor_before_full: false,
                 };
                 let Ok(Some(allocation)) =
-                    heap.prepare_retired_persistent_literal_allocation(&source, policy)
+                    heap.prepare_retired_literal_area_allocation(&source, policy)
                 else {
                     return (false, None, None, false, false);
                 };
@@ -3310,7 +3338,7 @@ impl ProcessKernel {
                     RootScope::split_rust_host(process, authorities, native_owner.reborrow());
                 let inventory = RustHostRootInventory::new(scope, plan);
                 let mut zero_roots = None;
-                let copied = heap.copy_retired_persistent_literals(
+                let copied = heap.copy_retired_literal_area(
                     term_lease,
                     &source,
                     allocation,
@@ -3323,18 +3351,30 @@ impl ProcessKernel {
                 );
                 drop(zero_roots);
                 match copied {
-                    Ok(commit) => (
-                        true,
-                        Some(
-                            process
-                                .take_ready_persistent_literal_release()
-                                .unwrap()
-                                .source,
-                        ),
-                        report,
-                        false,
-                        commit.retirement_incident,
-                    ),
+                    Ok(commit) => {
+                        let semantic_words = usize::try_from(source.original_semantic_words())
+                            .expect("a resident literal area's semantic extent fits usize");
+                        let live_words = heap
+                            .collection_heap_words()
+                            .young_words
+                            .checked_add(semantic_words)
+                            .expect("literal release reduction extent fits usize");
+                        let reductions = u32::try_from(dreamvm_gc::gc_cost(live_words, 0))
+                            .expect("OTP literal copy reduction cost fits u32");
+                        process.reductions =
+                            process.reductions.saturating_add(u64::from(reductions));
+                        let mut request = process
+                            .take_ready_persistent_literal_release()
+                            .unwrap();
+                        request.set_release_gc_reductions(reductions);
+                        (
+                            true,
+                            Some(request),
+                            report,
+                            false,
+                            commit.retirement_incident,
+                        )
+                    }
                     Err(
                         dreamvm_gc::ProcessRegionCollectionFailure::Collection(
                             dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
@@ -3351,9 +3391,18 @@ impl ProcessKernel {
         lease
             .restore_origin()
             .expect("native literal release restores exact membership");
-        let (completed, source, report, major, incident) = attempted.map_err(|_| ())?;
-        if let Some(source) = source {
-            super::signals::retire_persistent_literal_release(source);
+        let (completed, request, report, major, incident) = attempted.map_err(|_| ())?;
+        if let Some(request) = request {
+            if let Some(reductions) = request.release_gc_reductions()
+                && let Some(metrics) = self
+                    .vm_registries
+                    .as_ref()
+                    .map(|registries| &registries.runtime_metrics)
+            {
+                metrics.add_reductions(u64::from(reductions));
+            }
+            request.completion.complete();
+            drop(request);
         }
         if incident {
             tracing::error!(target: "dreamvm_sched::rust_host", "literal copy committed after contained owner retirement panic");

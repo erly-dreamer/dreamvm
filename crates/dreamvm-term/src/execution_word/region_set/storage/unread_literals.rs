@@ -17,6 +17,298 @@ struct MessageLiteralGraft {
 }
 
 impl RegionSetOwner {
+    /// Copy a frozen set of unread messages from one retired literal area.
+    ///
+    /// Every message is scanned and imported as one atomic owner transaction.
+    /// Successful messages publish a stable lane-local prefix; refusal keeps
+    /// that prefix and reports the current message's completed scan separately
+    /// from its uncommitted copy. Semantic sizes come from the immutable area,
+    /// never from destination physical extents.
+    #[doc(hidden)]
+    pub fn copy_retired_literal_area_messages(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &mut [ExecutionWord],
+        messages: &[RegionSetLiteralMessageRoots],
+        already_scanned: Option<RegionSetLiteralMessageProgress>,
+        vheap: &mut RegionSetFragmentInstallVHeapBase,
+        area: &ResidentLiteralArea,
+    ) -> Result<RegionSetLiteralReleaseCommit, RegionSetLiteralMessageCopyFailure> {
+        let mut message_progress = Vec::new();
+        if message_progress.try_reserve_exact(messages.len()).is_err()
+            || message_progress.capacity() != messages.len()
+        {
+            return Err(RegionSetLiteralMessageCopyFailure {
+                failure: RegionSetFragmentInstallFailure {
+                    rejection: RegionSetFragmentInstallRejection::AllocationFailure,
+                    retirement_incident: false,
+                },
+                message_progress: Box::new([]),
+            });
+        }
+        if let Some(progress) = already_scanned {
+            let Some(message) = messages.first() else {
+                return Err(RegionSetLiteralMessageCopyFailure {
+                    failure: RegionSetFragmentInstallFailure {
+                        rejection: RegionSetFragmentInstallRejection::InvalidSource,
+                        retirement_incident: false,
+                    },
+                    message_progress: Box::new([]),
+                });
+            };
+            if !progress.scan_committed
+                || progress.copy_committed
+                || progress.lane != message.lane
+                || progress.lane_ordinal != message.lane_ordinal
+                || progress.scanned_fragment_words != message.scanned_fragment_words
+            {
+                return Err(RegionSetLiteralMessageCopyFailure {
+                    failure: RegionSetFragmentInstallFailure {
+                        rejection: RegionSetFragmentInstallRejection::InvalidSource,
+                        retirement_incident: false,
+                    },
+                    message_progress: Box::new([]),
+                });
+            }
+        }
+        let identity = self.root_scan_identity(lease).map_err(|rejection| {
+            RegionSetLiteralMessageCopyFailure {
+                failure: RegionSetFragmentInstallFailure {
+                    rejection: map_fragment_install_rejection(
+                        FragmentHeapCopyRejection::TermDomain(rejection),
+                    ),
+                    retirement_incident: false,
+                },
+                message_progress: Box::new([]),
+            }
+        })?;
+        if !area.is_retiring()
+            || area.outstanding_admissions() != 0
+            || !area.belongs_to_vm(&lease.vm_identity_domain())
+        {
+            return Err(RegionSetLiteralMessageCopyFailure {
+                failure: RegionSetFragmentInstallFailure {
+                    rejection: RegionSetFragmentInstallRejection::SourceVmMismatch,
+                    retirement_incident: false,
+                },
+                message_progress: Box::new([]),
+            });
+        }
+        for (index, root) in roots.iter().copied().enumerate() {
+            if let Err(rejection) = self.shallow_validate_root_word(&identity, root) {
+                return Err(RegionSetLiteralMessageCopyFailure {
+                    failure: RegionSetFragmentInstallFailure {
+                        rejection: RegionSetFragmentInstallRejection::Root { index, rejection },
+                        retirement_incident: false,
+                    },
+                    message_progress: Box::new([]),
+                });
+            }
+        }
+
+        let mut retirement_incident = false;
+        for (message_index, message) in messages.iter().copied().enumerate() {
+            let (grafts, literal_semantic_words) =
+                match self.prepare_unread_literal_area_grafts(roots, message, area) {
+                    Ok(prepared) => prepared,
+                    Err(rejection) => {
+                        if message_index == 0 {
+                            if let Some(progress) = already_scanned {
+                                message_progress.push(progress);
+                            }
+                        }
+                        return Err(RegionSetLiteralMessageCopyFailure {
+                            failure: RegionSetFragmentInstallFailure {
+                                rejection: map_fragment_install_rejection(rejection),
+                                retirement_incident,
+                            },
+                            message_progress: message_progress.into_boxed_slice(),
+                        });
+                    }
+                };
+            let mut progress = if message_index == 0 {
+                if let Some(progress) = already_scanned {
+                    if progress.literal_semantic_words != literal_semantic_words {
+                        message_progress.push(progress);
+                        return Err(RegionSetLiteralMessageCopyFailure {
+                            failure: RegionSetFragmentInstallFailure {
+                                rejection: RegionSetFragmentInstallRejection::InvalidSource,
+                                retirement_incident,
+                            },
+                            message_progress: message_progress.into_boxed_slice(),
+                        });
+                    }
+                    progress
+                } else {
+                    RegionSetLiteralMessageProgress {
+                        lane: message.lane,
+                        lane_ordinal: message.lane_ordinal,
+                        scanned_fragment_words: message.scanned_fragment_words,
+                        literal_semantic_words,
+                        scan_committed: true,
+                        copy_committed: false,
+                    }
+                }
+            } else {
+                RegionSetLiteralMessageProgress {
+                    lane: message.lane,
+                    lane_ordinal: message.lane_ordinal,
+                    scanned_fragment_words: message.scanned_fragment_words,
+                    literal_semantic_words,
+                    scan_committed: true,
+                    copy_committed: false,
+                }
+            };
+            progress.copy_committed = grafts.is_empty();
+            if grafts.is_empty() {
+                message_progress.push(progress);
+                continue;
+            }
+
+            let mut existing = Vec::new();
+            if existing.try_reserve_exact(roots.len()).is_err()
+                || existing.capacity() != roots.len()
+            {
+                message_progress.push(progress);
+                return Err(RegionSetLiteralMessageCopyFailure {
+                    failure: RegionSetFragmentInstallFailure {
+                        rejection: RegionSetFragmentInstallRejection::AllocationFailure,
+                        retirement_incident,
+                    },
+                    message_progress: message_progress.into_boxed_slice(),
+                });
+            }
+            existing.extend_from_slice(roots);
+            let mut selected = Vec::new();
+            if selected.try_reserve_exact(grafts.len()).is_err()
+                || selected.capacity() != grafts.len()
+            {
+                message_progress.push(progress);
+                return Err(RegionSetLiteralMessageCopyFailure {
+                    failure: RegionSetFragmentInstallFailure {
+                        rejection: RegionSetFragmentInstallRejection::AllocationFailure,
+                        retirement_incident,
+                    },
+                    message_progress: message_progress.into_boxed_slice(),
+                });
+            }
+            for graft in &grafts {
+                let Some(root) = area.select_internal_root(graft.source_root) else {
+                    message_progress.push(progress);
+                    return Err(RegionSetLiteralMessageCopyFailure {
+                        failure: RegionSetFragmentInstallFailure {
+                            rejection: RegionSetFragmentInstallRejection::InvalidSource,
+                            retirement_incident,
+                        },
+                        message_progress: message_progress.into_boxed_slice(),
+                    });
+                };
+                selected.push(crate::OwnedTerm {
+                    storage:
+                        super::super::super::fragment_lifecycle::OwnedTermStorage::FragmentRoot(
+                            root,
+                        ),
+                });
+            }
+            let prepared = match crate::OwnedTerm::prepare_same_vm_process_import_batch(
+                selected,
+                |_| -> Result<AtomIndex, core::convert::Infallible> {
+                    unreachable!("a selected boxed root has no portable atom role")
+                },
+            ) {
+                Ok(prepared) => prepared.with_incoming_message_allocation(Some(
+                    RegionSetIncomingMessageAllocation::new(0),
+                )),
+                Err(_) => {
+                    message_progress.push(progress);
+                    return Err(RegionSetLiteralMessageCopyFailure {
+                        failure: RegionSetFragmentInstallFailure {
+                            rejection: RegionSetFragmentInstallRejection::InvalidSource,
+                            retirement_incident,
+                        },
+                        message_progress: message_progress.into_boxed_slice(),
+                    });
+                }
+            };
+            let prepared = if grafts.iter().any(|graft| {
+                matches!(
+                    graft.slot,
+                    MessageLiteralSlot::Descriptor { .. } | MessageLiteralSlot::Direct { .. }
+                )
+            }) {
+                prepared.with_post_import_heap_observation()
+            } else {
+                prepared
+            };
+            let commit = match self.install_prepared_same_vm_owned_term_import_batch(
+                lease,
+                existing.into_boxed_slice(),
+                prepared,
+                *vheap,
+            ) {
+                Ok(commit) => commit,
+                Err(mut failure) => {
+                    message_progress.push(progress);
+                    failure.retirement_incident |= retirement_incident;
+                    return Err(RegionSetLiteralMessageCopyFailure {
+                        failure,
+                        message_progress: message_progress.into_boxed_slice(),
+                    });
+                }
+            };
+            vheap.young_binary_words = commit.report.replacement_young_binary_words;
+            vheap.old_binary_words = commit.report.replacement_old_binary_words;
+            retirement_incident |= commit.retirement_incident;
+            if let Some(rewritten) = &commit.rewritten_existing_roots {
+                roots.copy_from_slice(rewritten);
+            }
+            let mut heap_observation_workspace = commit.heap_observation_workspace;
+            if commit.exported_roots.len() != grafts.len() {
+                message_progress.push(progress);
+                return Err(RegionSetLiteralMessageCopyFailure {
+                    failure: RegionSetFragmentInstallFailure {
+                        rejection: RegionSetFragmentInstallRejection::ExportedRootCountMismatch {
+                            expected: grafts.len(),
+                            observed: commit.exported_roots.len(),
+                        },
+                        retirement_incident,
+                    },
+                    message_progress: message_progress.into_boxed_slice(),
+                });
+            }
+            for (graft, copied) in grafts.iter().zip(commit.exported_roots.iter().copied()) {
+                match graft.slot {
+                    MessageLiteralSlot::Root(index) => roots[index] = copied,
+                    MessageLiteralSlot::Descriptor { index, child } => {
+                        self.graft_unread_descriptor_field(index, child, copied);
+                    }
+                    MessageLiteralSlot::Direct { space, index } => {
+                        self.graft_unread_literal_field(space, index, copied);
+                    }
+                }
+            }
+            if grafts.iter().any(|graft| {
+                matches!(
+                    graft.slot,
+                    MessageLiteralSlot::Descriptor { .. } | MessageLiteralSlot::Direct { .. }
+                )
+            }) {
+                self.refresh_heap_word_stock_with_workspace(
+                    heap_observation_workspace
+                        .as_mut()
+                        .expect("unread field grafts pre-admit their exact census workspace"),
+                );
+            }
+            progress.copy_committed = true;
+            message_progress.push(progress);
+        }
+
+        Ok(RegionSetLiteralReleaseCommit {
+            retirement_incident,
+            message_progress: message_progress.into_boxed_slice(),
+        })
+    }
+
     /// Inspect real resident references after the original unread edge copies.
     ///
     /// Complete root values and every allocated ordinary object's fields count,
@@ -32,22 +324,35 @@ impl RegionSetOwner {
         roots: &[ExecutionWord],
         release: &super::super::super::persistent_term_store::ResidentPersistentTermRelease,
     ) -> Result<bool, RegionSetCollectionRejection> {
+        let Some(area) = release.area() else {
+            return Ok(false);
+        };
+        self.contains_retired_literal_area_references(lease, roots, area)
+    }
+
+    /// Inspect real resident references to one exact retired literal area.
+    #[doc(hidden)]
+    pub fn contains_retired_literal_area_references(
+        &self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        area: &ResidentLiteralArea,
+    ) -> Result<bool, RegionSetCollectionRejection> {
         let identity = self
             .root_scan_identity(lease)
             .map_err(RegionSetCollectionRejection::TermDomain)?;
-        if release.is_published()
-            || !release
-                .source()
-                .root
-                .belongs_to_vm(&lease.vm_identity_domain())
+        if !area.is_retiring()
+            || area.outstanding_admissions() != 0
+            || !area.belongs_to_vm(&lease.vm_identity_domain())
         {
             return Err(RegionSetCollectionRejection::LiteralSourceNotReady);
         }
         let source = LiveB5Source::open(self).map_err(map_production_collection_rejection)?;
         let selected = |word| {
-            source.literal_origins.iter().any(|entry| {
-                entry.word == word && entry.origin.matches_persistent_source(release.source())
-            })
+            source
+                .literal_origins
+                .iter()
+                .any(|entry| entry.word == word && entry.origin.matches_literal_area(area))
         };
         for (index, root) in roots.iter().copied().enumerate() {
             self.shallow_validate_root_word(&identity, root)
@@ -88,6 +393,15 @@ impl RegionSetOwner {
                                     if header.kind() == ObjectKind::Tuple =>
                                 {
                                     Some(index + 1)
+                                }
+                                ObjectStorageControl::Header(header)
+                                    if header.kind() == ObjectKind::FlatMap =>
+                                {
+                                    super::detach::direct_flat_map_shape(&source, space, index)
+                                        .map_err(|_| {
+                                            RegionSetCollectionRejection::OwnerStorageInvariant
+                                        })?;
+                                    Some(index + 2)
                                 }
                                 _ => None,
                             }
@@ -135,6 +449,38 @@ impl RegionSetOwner {
         }
         Ok(false)
     }
+
+    /// Retire the target's source bindings after its actual values are gone.
+    ///
+    /// The scan includes roots, every initialized direct allocation, and
+    /// term-bearing cold fields. If none refer to this area, this operation
+    /// drops its remaining origin metadata without allocating or collecting.
+    /// The returned boolean is true only while an actual resident value still
+    /// refers to the area; area ownership held by origin metadata alone is
+    /// removed before returning false.
+    ///
+    /// # Errors
+    /// Returns source, root, storage, or allocation refusal without removing
+    /// any source binding.
+    #[doc(hidden)]
+    pub fn retire_unreferenced_literal_area_bindings(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        area: &ResidentLiteralArea,
+    ) -> Result<bool, RegionSetCollectionRejection> {
+        if self.contains_retired_literal_area_references(lease, roots, area)? {
+            return Ok(true);
+        }
+        let core = self
+            .core
+            .as_deref_mut()
+            .ok_or(RegionSetCollectionRejection::OwnerStorageInvariant)?;
+        core.literal_origins
+            .retain(|entry| !entry.origin.matches_literal_area(area));
+        Ok(false)
+    }
+
     /// Copy only this retired binding's edges in actual unread messages.
     ///
     /// Each index pair is one original payload and its optional live trace label.
@@ -326,6 +672,7 @@ impl RegionSetOwner {
         match result {
             Ok(Ok(())) => Ok(RegionSetLiteralReleaseCommit {
                 retirement_incident,
+                message_progress: Box::new([]),
             }),
             Ok(Err(mut failure)) => {
                 failure.retirement_incident |= retirement_incident;
@@ -336,6 +683,163 @@ impl RegionSetOwner {
                 retirement_incident,
             }),
         }
+    }
+
+    fn prepare_unread_literal_area_grafts(
+        &self,
+        roots: &[ExecutionWord],
+        message: RegionSetLiteralMessageRoots,
+        area: &ResidentLiteralArea,
+    ) -> Result<(Vec<MessageLiteralGraft>, usize), FragmentHeapCopyRejection> {
+        if message.payload_root >= roots.len()
+            || message
+                .label_root
+                .is_some_and(|label_root| label_root >= roots.len())
+        {
+            return Err(FragmentHeapCopyRejection::InvalidRoot);
+        }
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_fragment_relocation_rejection)?;
+        let mut grafts = Vec::new();
+        let mut literal_semantic_words = 0usize;
+        let mut pending = Vec::new();
+        pending
+            .try_reserve_exact(1 + usize::from(message.label_root.is_some()))
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        for index in core::iter::once(message.payload_root).chain(message.label_root) {
+            pending.push((roots[index], MessageLiteralSlot::Root(index)));
+        }
+        let mut visited = Vec::new();
+        let mut visited_cold = Vec::new();
+        while let Some((word, slot)) = pending.pop() {
+            if let Some(origin) = source
+                .literal_origins
+                .iter()
+                .find(|origin| origin.word == word && origin.origin.matches_literal_area(area))
+            {
+                let Some(root_index) = area.root_index(origin.source_root) else {
+                    return Err(FragmentHeapCopyRejection::InvalidRoot);
+                };
+                let Some(words) = area.root_semantic_words(root_index) else {
+                    return Err(FragmentHeapCopyRejection::InvalidRoot);
+                };
+                literal_semantic_words = literal_semantic_words
+                    .checked_add(
+                        usize::try_from(words).map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                    )
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                grafts
+                    .try_reserve(1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                grafts.push(MessageLiteralGraft {
+                    slot,
+                    source_root: origin.source_root,
+                });
+                continue;
+            }
+            let decoded = word
+                .decode()
+                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
+            if let DecodedExecutionWord::External(reference) = decoded {
+                source
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(map_fragment_relocation_rejection)?;
+                let index = (reference.owner_slot() - 1) as usize;
+                let (record, _, _) = source
+                    .record_pointer(index)
+                    .map_err(map_fragment_relocation_rejection)?;
+                if record.placement != HeapObjectPlacement::Fragment
+                    || visited_cold.contains(&index)
+                {
+                    continue;
+                }
+                visited_cold
+                    .try_reserve(1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                visited_cold.push(index);
+                Self::visit_unread_descriptor_fields(&source, index, |block, children| {
+                    if block != index {
+                        if visited_cold.contains(&block) {
+                            return Ok(());
+                        }
+                        visited_cold
+                            .try_reserve(1)
+                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                        visited_cold.push(block);
+                    }
+                    pending
+                        .try_reserve(children.len())
+                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    for (child, word) in children.iter().copied().enumerate() {
+                        pending.push((
+                            word,
+                            MessageLiteralSlot::Descriptor {
+                                index: block,
+                                child,
+                            },
+                        ));
+                    }
+                    Ok(())
+                })?;
+                continue;
+            }
+            let DecodedExecutionWord::Direct(reference) = decoded else {
+                continue;
+            };
+            let (space, index, kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(map_fragment_relocation_rejection)?;
+            if source
+                .start_metadata(space, index)
+                .map_err(map_fragment_relocation_rejection)?
+                .placement
+                != HeapObjectPlacement::Fragment
+                || visited.contains(&(space, index))
+            {
+                continue;
+            }
+            visited
+                .try_reserve(1)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            visited.push((space, index));
+            let first = match kind {
+                DirectKind::Cons => index,
+                DirectKind::Boxed => {
+                    let header = match source
+                        .word(space, index)
+                        .map_err(map_fragment_relocation_rejection)?
+                        .decode_control()
+                    {
+                        Ok(ObjectStorageControl::Header(header)) => header,
+                        _ => return Err(FragmentHeapCopyRejection::InvalidReference),
+                    };
+                    if header.kind() != ObjectKind::Tuple {
+                        continue;
+                    }
+                    index + 1
+                }
+            };
+            let end = direct_object_end(&source, space, index)
+                .map_err(map_fragment_relocation_rejection)?;
+            pending
+                .try_reserve(end - first)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            for child_index in first..end {
+                let child = source
+                    .word(space, child_index)
+                    .map_err(map_fragment_relocation_rejection)?
+                    .decode_execution()
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
+                pending.push((
+                    child,
+                    MessageLiteralSlot::Direct {
+                        space,
+                        index: child_index,
+                    },
+                ));
+            }
+        }
+        Ok((grafts, literal_semantic_words))
     }
 
     fn prepare_unread_literal_grafts(

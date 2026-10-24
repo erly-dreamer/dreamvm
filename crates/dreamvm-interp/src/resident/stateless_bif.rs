@@ -430,6 +430,9 @@ pub(crate) struct ResidentStatelessBifCohort {
     pub(crate) tail: bool,
     pub(crate) owner: ExecutionModuleDispatchBorrow,
     pub(crate) arguments: Box<[ProcessWord]>,
+    /// Exact OTP X-prefix published if this retained call traps. Inline
+    /// `gc_bif` sources may carry a live-plus-trap-register count.
+    pub(crate) saved_otp_argument_register_count_on_trap: Option<usize>,
     pub(crate) literals_ready: bool,
     /// The original opcode debit remains paid while this same source settles.
     pub(crate) opcode_paid: bool,

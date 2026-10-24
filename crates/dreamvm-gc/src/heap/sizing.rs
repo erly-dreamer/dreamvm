@@ -358,6 +358,13 @@ pub struct ProcessRegionCollectionCapacity {
 }
 
 impl ProcessRegionCollectionCapacity {
+    /// Semantic words occupied by the stopped stack and its reserved guard.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn stack_and_guard_words(self) -> usize {
+        self.stack_and_guard_words
+    }
+
     /// Retain the original combined reservation and the current stopped stack.
     ///
     /// If the current stack differs from the request's stack, preserve the

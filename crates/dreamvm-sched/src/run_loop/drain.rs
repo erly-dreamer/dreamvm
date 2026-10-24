@@ -2662,6 +2662,7 @@ impl Scheduler {
             if !self.kernel.resident_is_alive(pid)
                 || self.kernel.resident_has_pending_owner_exit(pid)
             {
+                self.settle_parked_signal_count_units(pid);
                 return ParkedFoldOutcome::Terminated;
             }
         }
@@ -2681,6 +2682,7 @@ impl Scheduler {
             if self.kernel.resident_has_pending_owner_exit(pid)
                 || !self.kernel.resident_is_alive(pid)
             {
+                self.settle_parked_signal_count_units(pid);
                 return ParkedFoldOutcome::Terminated;
             }
             // The signal fold may have admitted a query before this captured
@@ -2720,11 +2722,31 @@ impl Scheduler {
             {
                 return ParkedFoldOutcome::Yielded;
             }
+            self.settle_parked_signal_count_units(pid);
             ParkedFoldOutcome::Drained
         }
     }
 
     fn charge_parked_gc_reductions(&mut self, pid: &DreamPid, reductions: u32) {
+        self.charge_parked_system_reductions(pid, reductions);
+        self.kernel.with_beam_task_mut(pid, |task| {
+            if task.reduction_accounting.open {
+                task.charge_published_reductions(reductions);
+            }
+        });
+    }
+
+    /// Settle one combined OTP raw-count receipt at a fully drained signal
+    /// invocation. A refused Service leaves the raw suffix on ProcessRareState.
+    fn settle_parked_signal_count_units(&mut self, pid: &DreamPid) {
+        let raw_units = self
+            .kernel
+            .with_resident_mut(pid, |process| process.take_signal_count_units())
+            .unwrap_or(0);
+        if raw_units == 0 {
+            return;
+        }
+        let reductions = u32::try_from(raw_units / 4 + 1).unwrap_or(u32::MAX);
         self.charge_parked_system_reductions(pid, reductions);
         self.kernel.with_beam_task_mut(pid, |task| {
             if task.reduction_accounting.open {

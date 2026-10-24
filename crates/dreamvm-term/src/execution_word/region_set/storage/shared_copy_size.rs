@@ -218,6 +218,85 @@ fn traverse(
                                             work_stack.push(Work::Word(child));
                                         }
                                     }
+                                    B5FamilyAdmission::DirectFlatMap => {
+                                        let payload = usize::try_from(header.payload_words())
+                                            .map_err(|_| {
+                                                RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                            })?;
+                                        let pair_count = payload.checked_sub(2).ok_or(
+                                            RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                        )?;
+                                        if source
+                                            .word(space, index + 1)
+                                            .map_err(|_| {
+                                                RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                            })?
+                                            .raw()
+                                            != u64::try_from(pair_count).map_err(|_| {
+                                                RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                            })?
+                                        {
+                                            return Err(
+                                                RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                            );
+                                        }
+                                        let end = usize::try_from(
+                                            header
+                                                .checked_end_word(
+                                                    index as u64,
+                                                    match space {
+                                                        DirectSpace::Young => {
+                                                            source.descriptor.young_len as u64
+                                                        }
+                                                        DirectSpace::Old => {
+                                                            source.descriptor.old_len as u64
+                                                        }
+                                                    },
+                                                )
+                                                .map_err(|_| {
+                                                    RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                                })?,
+                                        )
+                                        .map_err(|_| {
+                                            RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                        })?;
+                                        if count_words {
+                                            let map_words = 3_u64
+                                                .checked_add(u64::try_from(pair_count).map_err(
+                                                    |_| {
+                                                        RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                                    },
+                                                )?)
+                                                .ok_or(
+                                                    RegionSetTermProjectionRejection::Allocation,
+                                                )?;
+                                            *total_words = total_words
+                                                .checked_add(map_words)
+                                                .ok_or(
+                                                    RegionSetTermProjectionRejection::Allocation,
+                                                )?;
+                                        }
+                                        for field_index in (index + 2..end).rev() {
+                                            if source.start(space, field_index).map_err(|_| {
+                                                RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                            })? != DirectStartShape::Interior
+                                            {
+                                                return Err(
+                                                    RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                                );
+                                            }
+                                            let child = source
+                                                .word(space, field_index)
+                                                .map_err(|_| {
+                                                    RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                                })?
+                                                .decode_execution()
+                                                .map_err(|_| {
+                                                    RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                                })?;
+                                            work_stack.push(Work::Word(child));
+                                        }
+                                    }
                                     B5FamilyAdmission::DirectBinaryWindow => {
                                         let window = source
                                             .validate_binary_window(space, index, header)

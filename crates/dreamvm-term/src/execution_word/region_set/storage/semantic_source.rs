@@ -391,7 +391,7 @@ impl<'source> LiveRegionSemanticSource<'source> {
                     DirectKind::Boxed => {
                         let header = Self::direct_header(&self.source, space, start)?;
                         match header.kind() {
-                            ObjectKind::Tuple => {
+                            ObjectKind::Tuple | ObjectKind::FlatMap => {
                                 Ok(SemanticValue::Object(LiveSemanticObject::Resident(
                                     LiveResidentSemanticObject::Direct { space, start },
                                 )))
@@ -635,13 +635,22 @@ impl<'source> LiveRegionSemanticSource<'source> {
                     DirectStartShape::Cons => Ok(SemanticObjectHeader::Cons),
                     DirectStartShape::Boxed => {
                         let header = Self::direct_header(&self.source, space, start)?;
-                        if header.kind() != ObjectKind::Tuple {
-                            return Err(PersistentMapRejection::InvalidFragmentProjection);
+                        match header.kind() {
+                            ObjectKind::Tuple => Ok(SemanticObjectHeader::Tuple {
+                                arity: usize::try_from(header.payload_words())
+                                    .map_err(|_| PersistentMapRejection::CounterOverflow)?,
+                            }),
+                            ObjectKind::FlatMap => {
+                                let pair_count = self.direct_flat_map_pair_count(space, start, header)?;
+                                Ok(SemanticObjectHeader::Map {
+                                    pair_count,
+                                    field_count: pair_count
+                                        .checked_mul(2)
+                                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                                })
+                            }
+                            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
                         }
-                        Ok(SemanticObjectHeader::Tuple {
-                            arity: usize::try_from(header.payload_words())
-                                .map_err(|_| PersistentMapRejection::CounterOverflow)?,
-                        })
                     }
                     DirectStartShape::Interior | DirectStartShape::Vacant => {
                         Err(PersistentMapRejection::InvalidFragmentProjection)
@@ -932,6 +941,16 @@ impl<'source> LiveRegionSemanticSource<'source> {
                     DirectStartShape::Cons => (start, 2),
                     DirectStartShape::Boxed => {
                         let header = Self::direct_header(&self.source, space, start)?;
+                        if header.kind() == ObjectKind::FlatMap {
+                            let pair_count = self.direct_flat_map_pair_count(space, start, header)?;
+                            return self.direct_flat_map_field_word(
+                                space,
+                                start,
+                                pair_count,
+                                index,
+                                loader_order,
+                            );
+                        }
                         if header.kind() != ObjectKind::Tuple {
                             return Err(PersistentMapRejection::InvalidFragmentProjection);
                         }
@@ -1004,6 +1023,73 @@ impl<'source> LiveRegionSemanticSource<'source> {
                 _ => Err(PersistentMapRejection::InvalidFragmentProjection),
             },
         }
+    }
+
+    fn direct_flat_map_pair_count(
+        &self,
+        space: DirectSpace,
+        start: usize,
+        header: crate::execution_word::ObjectHeader,
+    ) -> Result<usize, PersistentMapRejection> {
+        let payload = usize::try_from(header.payload_words())
+            .map_err(|_| PersistentMapRejection::CounterOverflow)?;
+        let pair_count = payload
+            .checked_sub(2)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let stored_count = self
+            .source
+            .word(space, start + 1)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+            .raw();
+        if u64::try_from(pair_count).ok() != Some(stored_count) {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        Ok(pair_count)
+    }
+
+    fn direct_flat_map_field_word(
+        &self,
+        space: DirectSpace,
+        start: usize,
+        pair_count: usize,
+        index: usize,
+        loader_order: bool,
+    ) -> Result<ExecutionWord, PersistentMapRejection> {
+        let field_count = pair_count
+            .checked_mul(2)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        if index >= field_count {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let (pair, is_value) = if loader_order {
+            if index < pair_count {
+                (index, false)
+            } else {
+                (index - pair_count, true)
+            }
+        } else if index < pair_count {
+            (index, false)
+        } else {
+            (index - pair_count, true)
+        };
+        if is_value {
+            return self
+                .source
+                .word(space, start + 3 + pair)
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                .decode_execution()
+                .map_err(|_| PersistentMapRejection::InvalidFragmentWord);
+        }
+        let keys = self
+            .source
+            .word(space, start + 2)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+            .decode_execution()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
+        let SemanticValue::Object(keys) = self.word_value(keys)? else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        self.resident_field_word(keys, pair)
     }
 
     fn object_loader_field_value(

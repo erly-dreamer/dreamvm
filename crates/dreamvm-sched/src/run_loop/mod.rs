@@ -748,9 +748,10 @@ pub(crate) struct PendingSystemTaskGc {
 pub(crate) enum PendingSystemTaskGcPurpose {
     Requests,
     LiteralRelease {
-        source: Option<dreamvm_term::ResidentPersistentTermRelease>,
+        request: Option<dreamvm_process::PendingPersistentLiteralRelease>,
         copied: bool,
         allocation: Option<dreamvm_gc::ProcessRegionMaxHeapAdmission>,
+        hibernate_reductions: Option<u32>,
     },
 }
 
@@ -772,11 +773,27 @@ pub(crate) enum PendingSelectedGcPhase {
 impl PendingSystemTaskGcPurpose {
     fn retire_literal_source(&mut self) -> std::thread::Result<()> {
         match self {
-            Self::LiteralRelease { source, .. } => source
+            Self::LiteralRelease { request, .. } => request
                 .take()
-                .map_or(Ok(()), retire_persistent_literal_source),
+                .map_or(Ok(()), retire_literal_release_request),
             Self::Requests => Ok(()),
         }
+    }
+
+    pub(crate) fn complete_literal_release(&mut self) {
+        let Self::LiteralRelease {
+            request: Some(request),
+            copied: true,
+            hibernate_reductions: Some(_),
+            ..
+        } = self
+        else {
+            return;
+        };
+        let request = request
+            .take()
+            .expect("a completed literal copy retains its original receipt");
+        request.completion.complete();
     }
 }
 
@@ -790,18 +807,10 @@ impl Drop for PendingSystemTaskGcPurpose {
     }
 }
 
-pub(crate) fn retire_persistent_literal_source(
-    source: dreamvm_term::ResidentPersistentTermRelease,
+pub(crate) fn retire_literal_release_request(
+    request: dreamvm_process::PendingPersistentLiteralRelease,
 ) -> std::thread::Result<()> {
-    let mut first = None;
-    let (key, value) = source.into_original_roots();
-    for root in [key, value] {
-        crate::process_kernel::retain_first_panic(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(root))),
-            &mut first,
-        );
-    }
-    first.map_or(Ok(()), Err)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(request)))
 }
 
 impl PendingGc {
@@ -3726,6 +3735,7 @@ impl BeamSlotDriver<'_> {
         // those signals while retaining the hibernate continuation.
         if !active.process().inbox.message_is_empty() {
             task.pending_hibernate_collection = None;
+            task.hibernated_continuation = None;
             active.process_mut().status = ProcessStatus::Runnable;
             return RunResult::Yielded(pid);
         }
@@ -3737,24 +3747,30 @@ impl BeamSlotDriver<'_> {
             task.parked_apply_task(),
         );
 
-        let stats = {
+        let capacity =
+            crate::root_inventory::hibernate_collection_capacity(&task.interp, continuation);
+        let (stats, hibernate_reductions) = {
             let commit = active
                 .with_hibernate_root_inventory(task, continuation, plan, |term_lease, inventory| {
                     let mut retained_zero_roots = None;
-                    let commit = heap_scope.collect_with_region_root_inventory(
-                        term_lease,
-                        dreamvm_term::RegionSetCollectionKind::Hibernate,
-                        |admission| {
-                            let inventory = inventory.admit(admission)?;
-                            let (roots, zero_roots, post_collection) =
-                                inventory.into_process_region_collection_parts();
-                            retained_zero_roots = Some(zero_roots);
-                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
-                                roots,
-                                post_collection,
-                            ))
-                        },
-                    );
+                    let commit = heap_scope
+                        .collect_with_region_root_inventory_and_max_heap_semantics(
+                            term_lease,
+                            dreamvm_term::RegionSetCollectionKind::Hibernate,
+                            dreamvm_gc::INITIAL_HEAP_SIZE,
+                            capacity,
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots, post_collection) =
+                                    inventory.into_process_region_collection_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                    roots,
+                                    post_collection,
+                                    None,
+                                ))
+                            },
+                        );
                     drop(retained_zero_roots);
                     commit
                 })
@@ -3777,10 +3793,10 @@ impl BeamSlotDriver<'_> {
             if commit.retirement_incident {
                 panic!("hibernate collection retired a contained destructor panic");
             }
-            commit.stats
+            task.hibernated_continuation = Some(continuation);
+            (commit.stats, commit.hibernate_reduction_cost(capacity))
         };
         self.env.vm_registries.gc_accounting.record(&stats);
-        let hibernate_reductions = stats.hibernate_reduction_cost();
         if hibernate_reductions > 0 {
             let scaled = (hibernate_reductions as u64)
                 .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64)
@@ -7400,6 +7416,9 @@ impl Scheduler {
                         }
                         if task.pending_native_execution.is_none() {
                             task.interp.reconcile_completed_native_pending_source();
+                        }
+                        if task.interp.hibernate_park.is_none() {
+                            task.hibernated_continuation = None;
                         }
                         if task.pending_hibernate_collection.is_some()
                             && ((active_kernel.has_required_inbox_prefix()

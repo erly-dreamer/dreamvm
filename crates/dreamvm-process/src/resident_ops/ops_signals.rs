@@ -146,7 +146,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
                 return Some(false);
             }
             assert!(
-                process.commit_next_selected_internal_system_task(encode_fenced),
+                process.commit_next_selected_internal_system_task(encode_fenced,),
                 "the boxed internal system task remains installed through reservation"
             );
             Some(true)

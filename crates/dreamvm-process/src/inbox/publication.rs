@@ -3995,6 +3995,7 @@ impl Inbox {
                         _ => {}
                     }
                 }
+                self.capture_literal_release_frontier(signal.as_mut());
                 self.entries.push_back(InboxEntry::Signal(signal));
                 if let Some(reference) = implicit_marker {
                     self.record_required_recv_marker(reference);

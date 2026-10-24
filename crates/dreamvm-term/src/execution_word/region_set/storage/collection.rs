@@ -915,9 +915,7 @@ impl RegionSetOwner {
         source: LiveB5Source<'_>,
         trace: &mut PreparedB5CollectionTrace,
         young_capacity_floor: usize,
-        released_source: Option<
-            &Arc<super::super::super::persistent_map::PersistentTermValueSource>,
-        >,
+        released_area: Option<&ResidentLiteralArea>,
         faults: &RelocationFaultSelector,
     ) -> Result<PreparedB5Collection, B5RelocationRejection> {
         let generation = trace.generation;
@@ -934,7 +932,7 @@ impl RegionSetOwner {
         }
         let reachability = &trace.reachability;
         let collection =
-            B5CollectionPlan::prepare(&source, reachability, mode, released_source, faults)?;
+            B5CollectionPlan::prepare(&source, reachability, mode, released_area, faults)?;
         let minor_roots = &trace.minor_roots;
         let excluded = trace.excluded;
         let traced_roots = if mode == B5CollectionMode::Minor {
@@ -1383,7 +1381,7 @@ impl RegionSetOwner {
                     };
                     let family = object_family(header.kind());
                     let binary = match b5_family_admission(family) {
-                        B5FamilyAdmission::DirectTuple => None,
+                        B5FamilyAdmission::DirectTuple | B5FamilyAdmission::DirectFlatMap => None,
                         B5FamilyAdmission::DirectBinaryWindow => {
                             Some(source.validate_binary_window(space, source_index, header)?)
                         }
@@ -1417,6 +1415,10 @@ impl RegionSetOwner {
                                 window,
                                 collection,
                             )?
+                        } else if family == TermFamily::FlatMap
+                            && field_index == source_index + 1
+                        {
+                            source.word(space, field_index)?
                         } else {
                             let location = RelocationWordLocation::Direct {
                                 space,
@@ -1892,7 +1894,7 @@ fn new_b5_reachability_trace(
 
 // Physical direct extents remain relocation quantities. Semantic heap words
 // follow OTP's HeapBits/SubBits layout and count an owned BinRef separately.
-fn direct_object_heap_words(
+pub(super) fn direct_object_heap_words(
     source: &LiveB5Source<'_>,
     space: DirectSpace,
     index: usize,
@@ -2201,13 +2203,11 @@ impl B5CollectionPlan {
         source: &LiveB5Source<'_>,
         reachability: &B5Reachability,
         mode: B5CollectionMode,
-        released_source: Option<
-            &Arc<super::super::super::persistent_map::PersistentTermValueSource>,
-        >,
+        released_area: Option<&ResidentLiteralArea>,
         faults: &RelocationFaultSelector,
     ) -> Result<Self, B5RelocationRejection> {
         faults.check(RelocationFaultPoint::BeforeCollectionPlan)?;
-        let release = released_source
+        let release = released_area
             .map(|released| LiteralReleaseSelection::prepare(source, reachability, released))
             .transpose()?;
         let old_destination =
@@ -2526,9 +2526,10 @@ impl LiteralReleaseSelection {
     fn prepare(
         source: &LiveB5Source<'_>,
         reachability: &B5Reachability,
-        released: &Arc<super::super::super::persistent_map::PersistentTermValueSource>,
+        released: &ResidentLiteralArea,
     ) -> Result<(Self, Vec<u8>, Vec<u8>), B5RelocationRejection> {
-        if released.is_published()
+        if !released.is_retiring()
+            || released.outstanding_admissions() != 0
             || source.descriptor.old_len != 0
             || source.descriptor.young_survivor_words != source.descriptor.young_len
         {
@@ -2550,7 +2551,7 @@ impl LiteralReleaseSelection {
         cold.resize(source.descriptor.cold_len, 0);
         let mut binary_vheap = reachability.binary_vheap;
         for entry in source.literal_origins {
-            if !entry.origin.matches_persistent_source(released) {
+            if !entry.origin.matches_literal_area(released) {
                 continue;
             }
             let location = RelocationWordLocation::Root(0);
@@ -2608,7 +2609,7 @@ impl LiteralReleaseSelection {
         }
         Ok((
             Self {
-                source: Arc::clone(released),
+                area: released.clone(),
                 cold,
                 binary_vheap,
             },

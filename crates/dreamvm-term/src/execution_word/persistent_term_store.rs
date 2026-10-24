@@ -240,7 +240,7 @@ impl ResidentPersistentTermRelease {
     /// ordinary owning-copy import path and needs no target literal collection.
     #[must_use]
     pub fn requires_literal_collection(&self) -> bool {
-        self.source.area.is_some()
+        self.source.publication.literal_area_words().is_some()
     }
 
     /// Borrow the exact immutable source area for this binding.
@@ -1247,12 +1247,18 @@ pub(super) fn prepare_persistent_binding_inputs(
         return Err(PersistentMapMutationError::from_inputs(cause, key, value));
     }
     let original_forest =
-        super::persistent_map_store::PersistentSemanticForest::from_persistent_binding_roots(
+        match super::persistent_map_store::PersistentSemanticForest::from_persistent_binding_roots(
             key.clone(),
             value.clone(),
-        )?;
+        ) {
+            Ok(forest) => forest,
+            Err(cause) => return Err(PersistentMapMutationError::from_inputs(cause, key, value)),
+        };
     let literal_area_words =
-        super::persistent_map_store::persistent_literal_area_words(&original_forest)?;
+        match super::persistent_map_store::persistent_literal_area_words(&original_forest) {
+            Ok(words) => words,
+            Err(cause) => return Err(PersistentMapMutationError::from_inputs(cause, key, value)),
+        };
     let prepare_area = literal_area_words.is_some() && value.as_inline().is_none();
     let copied = match super::region_set::copy_persistent_binding_original_roots(
         publication,
@@ -1302,15 +1308,30 @@ pub(super) fn prepare_persistent_binding_inputs(
                 .map_err(|_| PersistentMapRejection::Storage {
                     stage: "persistent literal source roots",
                 })?;
+            let mut root_semantic_words = Vec::new();
+            root_semantic_words.try_reserve_exact(2).map_err(|_| {
+                PersistentMapRejection::Storage {
+                    stage: "persistent literal root sizes",
+                }
+            })?;
             if let Some(key_root) = prepared_key.fragment_root() {
                 area_roots.push(key_root.clone());
+                root_semantic_words.push(
+                    super::persistent_map_store::module_literal_root_words(&original_forest, 0)?
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+                );
             }
             area_roots.push(root.clone());
+            root_semantic_words.push(
+                super::persistent_map_store::module_literal_root_words(&original_forest, 1)?
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+            );
             Some(
                 ResidentLiteralArea::from_roots(
                     area_roots,
                     u64::try_from(words.get())
                         .map_err(|_| PersistentMapRejection::CounterOverflow)?,
+                    root_semantic_words.into_boxed_slice(),
                 )
                 .map_err(persistent_literal_area_build_rejection)?,
             )
@@ -1811,12 +1832,33 @@ mod tests {
                 release.original_area_words(),
                 Ok(Some(if shared { 5 } else { 7 }))
             );
+            let area = release
+                .area()
+                .expect("a qualified binding has one source area");
+            assert_eq!(
+                area.original_semantic_words(),
+                u64::try_from(if shared { 5 } else { 7 }).unwrap()
+            );
+            assert!(area.original_physical_words() > 0);
+            assert_eq!(
+                area.try_admit().unwrap_err(),
+                super::super::fragment_lifecycle::ResidentLiteralAreaAdmissionRejection::NotPublished
+            );
+            area.enable_admission().unwrap();
+            let admission = area.try_admit().unwrap();
+            assert_eq!(area.outstanding_admissions(), 1);
+            drop(admission);
+            assert_eq!(area.outstanding_admissions(), 0);
             assert!(release.is_published());
             release.retire();
             assert_eq!(
                 release.original_area_words(),
                 Ok(Some(if shared { 5 } else { 7 }))
             );
+            assert!(matches!(
+                area.try_admit(),
+                Err(super::super::fragment_lifecycle::ResidentLiteralAreaAdmissionRejection::Retiring)
+            ));
         }
     }
 

@@ -8426,7 +8426,7 @@ fn etf_raw_ownerless_fragment_map_keeps_original_array_order() {
 }
 
 #[test]
-fn ordinary_raw_large_map_import_uses_copied_hamt_rows() {
+fn ordinary_flat_map_import_preserves_direct_node_format() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let pairs = (0..40_i64)
@@ -8435,9 +8435,29 @@ fn ordinary_raw_large_map_import_uses_copied_hamt_rows() {
         .collect::<Vec<_>>();
     let proof = execution_word_proof();
     let segment = SegmentId::new(1).unwrap();
-    let mut words = vec![proof.fragment_header(ObjectKind::FlatMap, 80).unwrap()];
+    let root_offset = pairs.len() + 1;
+    let mut words = vec![
+        proof
+            .fragment_header(ObjectKind::Tuple, u64::try_from(pairs.len()).unwrap())
+            .unwrap(),
+    ];
+    words.extend(
+        pairs
+            .iter()
+            .map(|(key, _)| proof.fragment_small(*key).unwrap()),
+    );
+    words.extend([
+        proof
+            .fragment_header(ObjectKind::FlatMap, u64::try_from(pairs.len() + 2).unwrap())
+            .unwrap(),
+        FragmentStorageWord::from_region_set_scalar(u64::try_from(pairs.len()).unwrap()),
+        proof.fragment_local(
+            FragmentReferenceKind::Boxed,
+            segment,
+            WordOffset::new(0).unwrap(),
+        ),
+    ]);
     for (key, value) in &pairs {
-        words.push(proof.fragment_small(*key).unwrap());
         words.push(if *key == 17 {
             proof.fragment_empty_tuple()
         } else {
@@ -8446,16 +8466,20 @@ fn ordinary_raw_large_map_import_uses_copied_hamt_rows() {
     }
     let structural = proof.structural_fragment_segment(
         segment,
-        WordCount::new(words.len() as u64).unwrap(),
+        WordCount::new(u64::try_from(words.len()).unwrap()).unwrap(),
         words,
         vec![
-            proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::FlatMap),
+            proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
+            proof.fragment_object_start(
+                WordOffset::new(u64::try_from(root_offset).unwrap()).unwrap(),
+                FragmentObjectShape::FlatMap,
+            ),
         ],
     );
     let root = proof.fragment_root_location(
         FragmentRootShape::Boxed,
         segment,
-        WordOffset::new(0).unwrap(),
+        WordOffset::new(u64::try_from(root_offset).unwrap()).unwrap(),
     );
     let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
     let drop_probe = Arc::new(());
@@ -8494,11 +8518,6 @@ fn ordinary_raw_large_map_import_uses_copied_hamt_rows() {
     assert!(probe.upgrade().is_none());
     assert_eq!(installed.exported_roots[0], installed.exported_roots[1]);
     let root = installed.exported_roots[0];
-    let descriptor = owner
-        .project_hamt_descriptor(root_descriptor_reference(&owner, root))
-        .unwrap();
-    assert!(descriptor.store.is_empty());
-    assert_eq!(descriptor.origins.map.len(), 40);
     owner
         .with_owner_term_ref(root, |term| {
             let mut saw_empty = false;
@@ -8663,20 +8682,32 @@ fn assert_raw_large_map_key_routes_include_actual_opaque_store_children(count: u
     let domain = Domain::new();
     let proof = execution_word_proof();
     let segment = SegmentId::new(1).unwrap();
-    let opaque_offset = WordOffset::new(1 + 2 * count).unwrap();
-    let opaque = proof.fragment_local(FragmentReferenceKind::Boxed, segment, opaque_offset);
-    let mut words = vec![
-        proof
-            .fragment_header(ObjectKind::FlatMap, 2 * count)
-            .unwrap(),
-        opaque,
-        proof.fragment_small(0).unwrap(),
-    ];
+    let pair_count = usize::try_from(count).unwrap();
+    let outer_root_offset = pair_count + 1;
+    let opaque_offset = outer_root_offset + pair_count + 3;
+    let opaque = proof.fragment_local(
+        FragmentReferenceKind::Boxed,
+        segment,
+        WordOffset::new(u64::try_from(opaque_offset).unwrap()).unwrap(),
+    );
+    let mut words = vec![proof.fragment_header(ObjectKind::Tuple, count).unwrap()];
+    words.push(opaque);
     for key in 1..count {
-        words.extend([
-            proof.fragment_small(key as i64).unwrap(),
-            proof.fragment_small(key as i64).unwrap(),
-        ]);
+        words.push(proof.fragment_small(key as i64).unwrap());
+    }
+    words.extend([
+        proof
+            .fragment_header(ObjectKind::FlatMap, count + 2)
+            .unwrap(),
+        FragmentStorageWord::from_region_set_scalar(count),
+        proof.fragment_local(
+            FragmentReferenceKind::Boxed,
+            segment,
+            WordOffset::new(0).unwrap(),
+        ),
+    ]);
+    for key in 0..count {
+        words.push(proof.fragment_small(key as i64).unwrap());
     }
     words.extend([
         proof.fragment_header(ObjectKind::HamtMap, 2).unwrap(),
@@ -8687,17 +8718,24 @@ fn assert_raw_large_map_key_routes_include_actual_opaque_store_children(count: u
     ]);
     let structural = proof.structural_fragment_segment(
         segment,
-        WordCount::new(4 + 2 * count).unwrap(),
+        WordCount::new(u64::try_from(words.len()).unwrap()).unwrap(),
         words,
         vec![
-            proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::FlatMap),
-            proof.fragment_object_start(opaque_offset, FragmentObjectShape::HamtMap),
+            proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
+            proof.fragment_object_start(
+                WordOffset::new(u64::try_from(outer_root_offset).unwrap()).unwrap(),
+                FragmentObjectShape::FlatMap,
+            ),
+            proof.fragment_object_start(
+                WordOffset::new(u64::try_from(opaque_offset).unwrap()).unwrap(),
+                FragmentObjectShape::HamtMap,
+            ),
         ],
     );
     let root = proof.fragment_root_location(
         FragmentRootShape::Boxed,
         segment,
-        WordOffset::new(0).unwrap(),
+        WordOffset::new(u64::try_from(outer_root_offset).unwrap()).unwrap(),
     );
     let (storage, _) = proof
         .fragment_storage_seal_candidate(vec![structural], vec![root])
@@ -8717,7 +8755,7 @@ fn assert_raw_large_map_key_routes_include_actual_opaque_store_children(count: u
     let manifest = vec![RegionSetDetachBinaryManifestEntry::persistent_map(
         store,
         segment,
-        WordOffset::new(3 + 2 * count).unwrap(),
+        WordOffset::new(u64::try_from(opaque_offset + 2).unwrap()).unwrap(),
     )]
     .into_boxed_slice();
     let original = domain
