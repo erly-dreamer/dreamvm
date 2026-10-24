@@ -26,6 +26,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Integrated CPU basket and matched progress, 2026-10-24](runtime-cost-refresh-2026-10-24.md)
+
 - [Selected runtime costs and pre-batch progress, 2026-10-23](runtime-cost-refresh-2026-10-23.md)
 
 - [Incremental map iterator selected, 2026-10-22](map-next-union-2026-10-22.md)

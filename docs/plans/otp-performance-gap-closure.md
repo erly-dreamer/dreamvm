@@ -23,14 +23,15 @@ calls, and the measured iterator and preparation improvements. Their current
 contracts live in the owning scopes and decisions. Do not reimplement them
 from the historical starting points in the S1 to S5 designs.
 
-The [October 23 selected refresh](../perf/runs/runtime-cost-refresh-2026-10-23.md)
-records an ETF improvement and a small gen_server regression against its
-pre-batch control; all five refreshed commands remain above the historical
-CPU reference. The [October 22 comparison](../perf/runs/runtime-basket-refresh-2026-10-22.md)
-remains the last complete CPU basket. Attribute the gen_server regression
-through its complete request/reply transaction. Use current measurements on
-the retained workloads to choose the next boundary. Earlier instruction
-projections are design hypotheses, not current costs or completion estimates.
+The [October 24 refresh](../perf/runs/runtime-cost-refresh-2026-10-24.md)
+measures the complete seventeen-command CPU basket. Every row remains above
+the historical reference, from mutual recursion at 1.09x to long append at
+13.13x. Against the previous measured product, long append improves while
+ring CPU is near flat. Repeated gen_server, short-append and ETF CPU increases
+need attribution; lower append/ETF instruction counts do not establish lower
+CPU cost. Use the named products and campaigns in that report rather than
+combining old ratios. Earlier instruction projections remain design hypotheses,
+not current costs or completion estimates.
 
 ## Implementation priorities
 
@@ -64,8 +65,8 @@ and narrow trace/alias regressions. A fetch change cannot expose a MONITOR not
 yet published. Native monitor acknowledgement has its own contract. Preserve
 both rather than applying one timing rule to every home.
 
-Refresh the retained CPU basket before selecting the next implementation
-boundary. Focused accounting,
+The retained CPU refresh is complete. Select the next implementation boundary
+from those measurements and current source. Focused accounting,
 monitor-publication, native handoff and reduction checks pass; final release
 checks in both repositories remain open. The current-owner allocation cache,
 retained logical allowance and pressure-replay contracts live in their owning
