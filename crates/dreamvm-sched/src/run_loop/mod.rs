@@ -7601,6 +7601,7 @@ impl Scheduler {
                                     continue;
                                 },
                                 PendingResidentMaterializationAttempt::MailboxAwaitStarted => {
+                                    selected_turn_completion.set(crate::BeamTurnCompletion::ScheduleOut);
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                                 PendingResidentMaterializationAttempt::BeamYield => {
@@ -15084,6 +15085,7 @@ mod suspended_signal_service_tests {
         on_beam_stack(|| {
             for (open, remaining) in [(true, 100), (true, 1), (false, 1)] {
                 let mut sched = new_scheduler();
+                sched.kernel.claim_resident_home().unwrap();
                 let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
                     "gc_stats_probe",
                 ))
@@ -15204,6 +15206,7 @@ mod suspended_signal_service_tests {
         on_beam_stack(|| {
             for (open, remaining) in [(true, 100), (true, 1), (false, 1)] {
                 let mut sched = new_scheduler();
+                sched.kernel.claim_resident_home().unwrap();
                 let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
                     "gc_stats_probe",
                 ))

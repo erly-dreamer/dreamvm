@@ -165,8 +165,11 @@ allowance before any guest opcode or resumed body; a retained post-dispatch
 collector first finishes its original result and collection. Same-pid callback application moves the
 allowance with the executing Task while its original caller parks closed.
 Complete Task movement and rollback retain that scalar accounting state.
-Physical schedule trace pairs and long-schedule timing keep their slice policy;
-an implementation-only departure grants no new logical allowance.
+A native mailbox await closes at its accepted-send completion. Its earlier
+prepublication preparation and refusal remain Service, even after arming the
+mailbox-wait metadata. Physical schedule trace pairs and long-schedule timing
+keep their slice policy; an implementation-only departure grants no new logical
+allowance.
 
 ## Arrivals, signals, and wake invariants
 

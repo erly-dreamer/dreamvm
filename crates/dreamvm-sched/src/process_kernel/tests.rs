@@ -11641,12 +11641,33 @@ fn resident_deadline_expiry_preserves_populated_native_timer_owners() {
                     .kernel
                     .with_resident(&fiber, |process| process.fiber_wake_timer().cloned())
                     .flatten();
-                if let (Some((generation, cleanup)), Some(wake)) = (admission, wake) {
+                let request_published = scheduler
+                    .kernel
+                    .with_beam_task(&caller, |task| {
+                        task.pending_resident_materialization.is_none()
+                    })
+                    .unwrap_or(false);
+                if let (Some((generation, cleanup)), Some(wake)) = (admission, wake)
+                    && request_published
+                {
                     break (generation, cleanup, wake);
                 }
                 assert!(Instant::now() < setup_end, "genuine await/fiber admission");
                 step(&mut scheduler);
             };
+            scheduler
+                .kernel
+                .with_beam_task(&caller, |task| {
+                    assert!(
+                        task.interp.fcalls > 0,
+                        "the committed mailbox wait retains unused reductions"
+                    );
+                    assert!(
+                        !task.reduction_accounting.open,
+                        "accepted request publication closes the actual mailbox wait's allowance"
+                    );
+                })
+                .unwrap();
             let await_ref = cleanup.timeout_ref.as_ref().unwrap();
             let receiver = spawn(&mut scheduler, &receive, "block", &[]);
             let receive_ref = loop {
