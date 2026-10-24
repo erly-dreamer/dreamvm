@@ -4,14 +4,69 @@ use std::task::{Context, Poll, Waker};
 
 #[test]
 fn select_cancellation_before_owner_service_preserves_the_intent_boundary() {
-    let mut test = test_context("async-cancel@host");
-    let mailbox = Arc::clone(&test.ctx.mailbox);
-    let mut receive = Box::pin(test.ctx.recv::<u64>());
-    let mut context = Context::from_waker(Waker::noop());
-    assert!(receive.as_mut().poll(&mut context).is_pending());
-    assert!(mailbox.state.lock().unwrap().request.is_some());
-    drop(receive);
-    assert!(mailbox.state.lock().unwrap().request.is_none());
+    #[cfg(feature = "beam")]
+    let scheduler_stack_size = dreamvm_sched::BEAM_INTERP_STACK_SIZE;
+    #[cfg(not(feature = "beam"))]
+    let scheduler_stack_size = dreamvm_sched::NATIVE_SCHEDULER_STACK_SIZE;
+    std::thread::Builder::new()
+        .stack_size(scheduler_stack_size)
+        .spawn(|| {
+            #[cfg(feature = "beam")]
+            let mut scheduler = dreamvm_sched::Scheduler::new(
+                dreamvm_atom_table::AtomTable::default(),
+                dreamvm_bif_erlang::BifTable::new(),
+            )
+            .expect("test scheduler");
+            #[cfg(not(feature = "beam"))]
+            let mut scheduler = dreamvm_sched::Scheduler::new();
+            let mailbox = Arc::new(NativeMailbox::default());
+            let pid = scheduler
+                .admit_root_rust_host(
+                    TaskBridge::new(Arc::clone(&mailbox)),
+                    dreamvm_sched::RootRustHostConfig::new(SpawnOpts::default(), "async-cancel"),
+                )
+                .expect("admit the real mailbox owner");
+            let effects = RuntimeHostEffects::resident(
+                dreamvm_node_substrate::ResidentHostEffects::try_bind_current(
+                    scheduler.host_op_sender(),
+                    pid,
+                )
+                .expect("bind the original resident generation"),
+            );
+            let mut context = Context::from_waker(Waker::noop());
+            let mut receive = Box::pin(mailbox.receive(&effects, None, false));
+            assert!(receive.as_mut().poll(&mut context).is_pending());
+            assert!(mailbox.state.lock().unwrap().request.is_some());
+            let generation = mailbox.state.lock().unwrap().generation;
+
+            drop(receive);
+            {
+                let state = mailbox.state.lock().unwrap();
+                assert!(state.request.is_some());
+                assert_eq!(state.generation, generation);
+            }
+
+            scheduler.run_one();
+            assert!(mailbox.state.lock().unwrap().request.is_none());
+
+            let mut replacement = Box::pin(mailbox.receive(&effects, None, false));
+            assert!(replacement.as_mut().poll(&mut context).is_pending());
+            assert!(mailbox.state.lock().unwrap().request.is_some());
+            let replacement_generation = mailbox.state.lock().unwrap().generation;
+            assert!(replacement_generation > generation);
+
+            drop(replacement);
+            {
+                let state = mailbox.state.lock().unwrap();
+                assert!(state.request.is_some());
+                assert_eq!(state.generation, replacement_generation);
+            }
+            scheduler.run_one();
+            assert!(mailbox.state.lock().unwrap().request.is_none());
+        })
+        .expect("spawn canonical scheduler stack")
+        .join()
+        .unwrap();
 }
 
 #[tokio::test]

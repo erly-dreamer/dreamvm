@@ -956,7 +956,7 @@ fn external_scope_native_only_retires_request_before_unavailable_registry_error(
             let result = context
                 .call(
                     dreamvm_messaging::Dest::global(atom("missing_native_registry"))
-                        .expect("encode registry name"),
+                        .unwrap_or_else(|_| panic!("encode registry name")),
                     source(),
                     Duration::from_secs(2),
                 )
