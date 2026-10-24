@@ -1872,22 +1872,33 @@ impl ProcessKernel {
                         remote.push(pause);
                     }
                 }
-                self.with_rescheduled_resident_mut(pid, |process| {
-                    let total = process.commit_selected_suspend_hold(hold);
-                    if total == 1
-                        && matches!(
-                            process.status,
-                            ProcessStatus::Created
-                                | ProcessStatus::Runnable
-                                | ProcessStatus::Running
-                                | ProcessStatus::Waiting
-                                | ProcessStatus::TrapWaiting
-                        )
-                    {
-                        process.status = ProcessStatus::Suspended;
-                    }
-                })
-                .expect("prepared original suspension recipient");
+                let first_hold = self
+                    .with_rescheduled_resident_mut(pid, |process| {
+                        let total = process.commit_selected_suspend_hold(hold);
+                        if total == 1
+                            && matches!(
+                                process.status,
+                                ProcessStatus::Created
+                                    | ProcessStatus::Runnable
+                                    | ProcessStatus::Running
+                                    | ProcessStatus::Waiting
+                                    | ProcessStatus::TrapWaiting
+                            )
+                        {
+                            process.status = ProcessStatus::Suspended;
+                        }
+                        total == 1
+                    })
+                    .expect("prepared original suspension recipient");
+                #[cfg(feature = "beam")]
+                if first_hold {
+                    // General Service owns the actual stop. Its preceding
+                    // execution slice has already published its reductions;
+                    // Resume must begin a fresh allowance rather than revive it.
+                    let _ = self.with_beam_task_mut(pid, |task| task.reduction_accounting.close());
+                }
+                #[cfg(not(feature = "beam"))]
+                let _ = first_hold;
                 let now = dreamvm_timer::now_ms();
                 for reference in local {
                     let timer = self

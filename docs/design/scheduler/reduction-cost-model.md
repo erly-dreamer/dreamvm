@@ -85,8 +85,8 @@ switch. Positive-budget collection, materialization and required signal Service
 retain the same allowance. Each scheduler return publishes only newly completed
 ordinary work, and running observations add only the suffix not yet published.
 Parked and foreign observations use the original Process tally. Explicit yield,
-budget exhaustion, actual receive or asynchronous trap wait and terminal
-completion close the turn; a retained collection completion cannot open one.
+budget exhaustion, actual receive or asynchronous trap wait, suspension and
+terminal completion close the turn; a retained collection completion cannot open one.
 
 `Task` keeps the accounting phase and published prefix, while `ProcessImpl`
 alone keeps `fcalls` and virtual adjustment. Same-pid callback entry moves these

@@ -28,7 +28,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let parsed = task
                 .interp
                 .parse_direct_process_info_request(heap_scope, &call, &request)?;
-            let current_slot_spent = task.reduction_accounting.current_spent(task.interp.current_slot_reductions());
+            let current_slot_spent = task
+                .reduction_accounting
+                .current_spent(task.interp.current_slot_reductions());
             let prepared = self.prepare_running_selected_introspect_plan(
                 process_bifs,
                 task,
@@ -2720,7 +2722,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_process::process_bif::SelectedStatisticsQuery as Query;
         let vm = self.vm_registries.ok_or(Failure::Dispatch)?;
         // Match the exact slot fold without publishing its reductions twice.
-        let in_flight = task.reduction_accounting.current_spent(task.interp.current_slot_reductions());
+        let in_flight = task
+            .reduction_accounting
+            .current_spent(task.interp.current_slot_reductions());
         let queued = if matches!(
             query,
             Query::RunQueue

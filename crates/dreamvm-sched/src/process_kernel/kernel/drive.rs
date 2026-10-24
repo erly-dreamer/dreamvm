@@ -100,7 +100,7 @@ impl ProcessKernel {
             .with_active_beam(|scope| {
                 let (task, _heap, _store, _resident) = scope.into_parts();
                 assert!(task.pending_native_execution.is_none());
-                let outcome = match outcome {
+                match outcome {
                     crate::SelectedNativeOutcome::Yield(continuation) => {
                         task.pending_native_execution = Some(continuation);
                         // The caller settles this yield through ordinary schedule-out.
@@ -133,8 +133,7 @@ impl ProcessKernel {
                     crate::SelectedNativeOutcome::ProtocolFailure { displaced } => {
                         NativeStepOutcome::ProtocolFailure { displaced }
                     }
-                };
-                outcome
+                }
             })
             .expect("native execution returns the original BEAM lease");
         lease.restore_origin()?;

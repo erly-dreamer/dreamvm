@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use dreamvm_code_server::ActivatedExecutionModule;
 
+use dreamvm_interp::ProcessImpl;
 use dreamvm_interp::{
     ListDeconstructionRequest, ModuleInfoMaterializationRequest, OperandMaterializationRequest,
     PutRecordMaterializationRequest, ResidentNifInitRequest, ResidentPersistentTermRequest,
@@ -20,7 +21,6 @@ use dreamvm_interp::{
     UpdateRecordMaterializationRequest, WritableConstructionSettlementRequest,
     WritableInitializationRequest,
 };
-use dreamvm_interp::ProcessImpl;
 use dreamvm_term::Pid;
 
 use dreamvm_term::{PreparedLexicalSemanticWorkspace, PreparedLexicalSemanticWorkspaceRejection};
@@ -1807,11 +1807,10 @@ impl PendingResidentSend {
         code_server: std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
         identity_domain: &dreamvm_term::VmIdentityDomain,
     ) -> Result<Self, ResidentNifInitRequest> {
-        let recipe =
-            match dreamvm_nif::EncodeSource::from_owned(source).seal_in(identity_domain) {
-                Ok(recipe) => recipe,
-                Err(_) => return Err(request),
-            };
+        let recipe = match dreamvm_nif::EncodeSource::from_owned(source).seal_in(identity_domain) {
+            Ok(recipe) => recipe,
+            Err(_) => return Err(request),
+        };
         Ok(Self::NativeUnprepared {
             target: PendingResidentSendTarget::Pid(target),
             source: PendingNativeResidentSendSource::Encode(recipe),
@@ -4419,8 +4418,8 @@ pub struct Task {
     /// Canonical pid used to correlate the task with its lifecycle record.
     pub(crate) pid: Pid,
 
-    /// Interpreter execution state: registers, call stack, IP, reduction
-    /// counter. Mutated exclusively by `Dispatcher::run()` during a slot.
+    /// Canonical interpreter registers, call stack, IP and logical allowance.
+    /// The selected scheduler and dispatcher mutate it under the same lease.
     pub interp: ProcessImpl,
 
     /// Original logical allowance retained across implementation-only Service.
@@ -4589,16 +4588,17 @@ impl Task {
     pub(crate) fn charge_published_reductions(&mut self, cost: u32) {
         let before = self.interp.current_slot_reductions();
         self.interp.charge_reductions(cost);
-        self.reduction_accounting.acknowledge_published_charge(
-            before,
-            self.interp.current_slot_reductions(),
-        );
+        self.reduction_accounting
+            .acknowledge_published_charge(before, self.interp.current_slot_reductions());
     }
 
     /// Move one process's allowance with its same-pid executing Task.
     pub(crate) fn swap_reduction_turn(&mut self, other: &mut Self) {
         self.interp.swap_slot_reductions(&mut other.interp);
-        std::mem::swap(&mut self.reduction_accounting, &mut other.reduction_accounting);
+        std::mem::swap(
+            &mut self.reduction_accounting,
+            &mut other.reduction_accounting,
+        );
     }
 
     /// Actual caller task retained by process-owned application.

@@ -252,6 +252,9 @@ impl SlotReductionAccounting {
             return false;
         }
         let spent = self.current_spent(reported);
+        if spent == 0 {
+            return true;
+        }
         if !charge_resident(spent) {
             return false;
         }
@@ -6732,7 +6735,7 @@ impl Scheduler {
                         long_schedule_timing_on.then(|| resuming_slot
                             .as_ref()
                             .expect("cleanup epilogue retains its slot")
-                            .4),
+                            .3),
                         pre_long_schedule_mfa,
                         mfa
                     );
@@ -7089,7 +7092,8 @@ impl Scheduler {
                         let resume_target = active_kernel
                             .process()
                             .pending_selected_introspect_requires_resume();
-                        let current_slot_spent = task.reduction_accounting
+                        let current_slot_spent = task
+                            .reduction_accounting
                             .current_spent(task.interp.current_slot_reductions());
                         match active_kernel.complete_running_selected_introspect(
                                 &slot.env.bifs.process_bif_table,
@@ -7190,15 +7194,15 @@ impl Scheduler {
                     // Service resumes the original logical allowance. A retained
                     // post-dispatch GC finishes that original outcome before any
                     // later executable entry can open another turn.
-                    let completing_gc = task.pending_post_dispatch_gc.as_ref()
+                    let completing_gc = task
+                        .pending_post_dispatch_gc
+                        .as_ref()
                         .and_then(|seat| seat[0].as_ref())
                         .and_then(PendingGc::post_dispatch)
                         .is_some();
                     if !task.reduction_accounting.open && !completing_gc {
-                        task.reduction_accounting.begin_turn(
-                            &mut task.interp,
-                            &slot.env.vm_registries.runtime_metrics,
-                        );
+                        task.reduction_accounting
+                            .begin_turn(&mut task.interp, &slot.env.vm_registries.runtime_metrics);
                     }
 
                     // Admission of the in edge gates the body, even when the tracer
@@ -10353,7 +10357,8 @@ impl Scheduler {
                                     .expect(
                                         "accepted introspection retains its pre-service holder",
                                     );
-                                let current_slot_spent = task.reduction_accounting
+                                let current_slot_spent = task
+                                    .reduction_accounting
                                     .current_spent(task.interp.current_slot_reductions());
                                 match active_kernel
                             .complete_running_selected_introspect(
@@ -10779,9 +10784,9 @@ impl Scheduler {
                     // process and statistics readouts. Its signed adjustment
                     // also retains completed ordinary overshoot when the virtual
                     // operation restores the normalized zero-budget floor.
-                    // Classify exhaustion while the logical turn is still
-                    // open. Folding consumes that receipt, but must not erase
-                    // the schedule-out obligation that publishes MONITOR.
+                    // Publish this slice before GC and retain the logical
+                    // allowance. Exhaustion still owns the eventual MONITOR
+                    // publication, including a retained collection retry.
                     finish_turn_classification!();
                     fold_slot_reductions!();
 
@@ -14407,6 +14412,15 @@ mod suspended_signal_service_tests {
             }))
         ));
 
+        assert!(
+            sched
+                .kernel
+                .with_beam_task(&target, |task| {
+                    task.reduction_accounting.open && task.interp.fcalls > 0
+                })
+                .unwrap(),
+            "the original receive prefix retains its Service allowance"
+        );
         for _ in 0..OBSERVATION_BUDGET {
             if sched.test_with_resident(&target, |process| {
                 process.status == ProcessStatus::Suspended
@@ -14424,6 +14438,13 @@ mod suspended_signal_service_tests {
             }
         }
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Suspended));
+        assert!(
+            sched
+                .kernel
+                .with_beam_task(&target, |task| { !task.reduction_accounting.open })
+                .unwrap(),
+            "the actual suspension closes the original logical allowance"
+        );
         assert_eq!(
             sched.test_with_resident(&target, |process| process.suspend_count()),
             Some(1)

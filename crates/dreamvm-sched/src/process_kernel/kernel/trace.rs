@@ -158,7 +158,9 @@ impl ProcessKernel {
                                                 )
                                             },
                                         );
-                                    task.charge_published_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+                                    task.charge_published_reductions(
+                                        u32::try_from(work).unwrap_or(u32::MAX),
+                                    );
                                     prepared
                                 })
                                 .map_err(|_| ()),
@@ -1380,11 +1382,10 @@ impl ProcessKernel {
             {
                 use crate::task::PendingResidentOrdinarySendTrace as Trace;
                 let before = task.interp.current_slot_reductions();
-                task.interp.charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
-                task.reduction_accounting.acknowledge_published_charge(
-                    before,
-                    task.interp.current_slot_reductions(),
-                );
+                task.interp
+                    .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+                task.reduction_accounting
+                    .acknowledge_published_charge(before, task.interp.current_slot_reductions());
                 let spent = u64::try_from(work).unwrap_or(u64::MAX);
                 let process = resident.process_mut();
                 process.reductions = process.reductions.saturating_add(spent);

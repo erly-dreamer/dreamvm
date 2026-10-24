@@ -155,7 +155,7 @@ materialization and signal Service returns. Its accounting phase records the
 ordinary prefix already published to Process and VM counters; running snapshots
 and subsequent folds include only the remaining suffix. `ProcessImpl` remains
 the sole owner of remaining reductions and virtual-work adjustment. True waits,
-explicit yields, exhaustion and terminal completion close that allowance.
+explicit yields, exhaustion, suspension and terminal completion close that allowance.
 Postlease trace producers acknowledge their already published work, and GC
 keeps its existing direct charge. Same-pid callback application moves the
 allowance with the executing Task while its original caller parks closed.

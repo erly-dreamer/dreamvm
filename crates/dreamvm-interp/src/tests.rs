@@ -5952,6 +5952,26 @@ fn bump_leave_reductions_clamps_budget_and_preserves_ordinary_work() {
 }
 
 #[test]
+fn same_pid_task_handoff_moves_the_original_ordinary_and_virtual_allowance() {
+    let mut caller = make_process();
+    caller.reset_slot_reductions();
+    caller.charge_reductions(37);
+    caller.bump_leave_reductions(23);
+    let mut child = make_process();
+    child.reset_slot_reductions();
+
+    caller.swap_slot_reductions(&mut child);
+    assert_eq!(child.fcalls, 23);
+    assert_eq!(child.current_slot_reductions(), 37);
+    assert_eq!(caller.current_slot_reductions(), 0);
+    child.charge_reductions(7);
+    child.swap_slot_reductions(&mut caller);
+    assert_eq!(caller.fcalls, 16);
+    assert_eq!(caller.current_slot_reductions(), 44);
+    assert_eq!(child.current_slot_reductions(), 0);
+}
+
+#[test]
 fn lexical_semantic_work_spends_only_physical_budget() {
     for before in [100, 1, 0, -23, i32::MIN + 2] {
         let mut process = make_process();
