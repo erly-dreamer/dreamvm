@@ -40,6 +40,11 @@ still need attribution. Lower instruction counts do not establish lower CPU
 cost. Earlier instruction projections remain design hypotheses, not current
 costs or completion estimates.
 
+The borrowed runtime identity-owner optimization was evaluated and removed.
+Its message-loop instruction savings came with a reproducible external-call
+CPU regression. Current-slot and selected-send consumers retain their original
+lifecycle-qualified projections.
+
 ## Implementation priorities
 
 Use current source and matched measurements to choose the highest-value
