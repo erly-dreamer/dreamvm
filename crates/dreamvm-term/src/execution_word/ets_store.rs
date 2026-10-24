@@ -318,8 +318,7 @@ impl ResidentEtsHashSlotCursor {
                 self.advance_key = true;
                 continue;
             };
-            let object = ets_root_into_owned(root.clone())
-                .map_err(|rejection| ResidentEtsHashSlotFailure { rejection, work })?;
+            let object = ets_root_into_owned(root.clone());
             self.object += 1;
             return Ok(ResidentEtsHashSlotStep::Object { object, work });
         }
@@ -360,7 +359,7 @@ impl ResidentEtsHashKeyCursor {
             .cursor
             .current()
             .ok_or(ResidentEtsSetStoreRejection::Invariant)?;
-        let key = ets_root_into_owned(entry.key().clone())?;
+        let key = ets_root_into_owned(entry.key().clone());
         Ok((
             key,
             ResidentEtsObjectCursor {
@@ -384,7 +383,7 @@ impl ResidentEtsHashKeyCursor {
         let Some(entry) = self.cursor.current() else {
             return Ok(None);
         };
-        let key = ets_root_into_owned(entry.key().clone())?;
+        let key = ets_root_into_owned(entry.key().clone());
         let live = !entry.value().objects().is_empty();
         self.advance = true;
         Ok(Some((key, live)))
@@ -519,8 +518,7 @@ impl ResidentEtsHashSnapshot {
                     None
                 };
                 if let Some(index) = index {
-                    let object = ets_root_into_owned(objects[index].clone())
-                        .map_err(|rejection| ResidentEtsHashSnapshotFailure { rejection, work })?;
+                    let object = ets_root_into_owned(objects[index].clone());
                     self.object_position = if self.reverse { index } else { index + 1 };
                     return Ok(ResidentEtsHashSnapshotStep::Object { object, work });
                 }
@@ -580,7 +578,7 @@ impl ResidentEtsObjectCursor {
         let Some(root) = self.objects.objects().get(self.next).cloned() else {
             return Ok(None);
         };
-        let object = ets_root_into_owned(root)?;
+        let object = ets_root_into_owned(root);
         self.next = self
             .next
             .checked_add(1)
@@ -957,7 +955,7 @@ impl ResidentEtsHashQueryRoute {
         candidate
             .map(|candidate| {
                 Ok(ResidentEtsHashCandidate {
-                    key: ets_root_into_owned(candidate.key().clone())?,
+                    key: ets_root_into_owned(candidate.key().clone()),
                     object_count: candidate.value().objects().len(),
                 })
             })
@@ -1408,17 +1406,17 @@ fn owned_into_ets_root(owned: OwnedTerm) -> PersistentRoot {
     }
 }
 
-fn ets_root_into_owned(root: PersistentRoot) -> Result<OwnedTerm, ResidentEtsSetStoreRejection> {
+fn ets_root_into_owned(root: PersistentRoot) -> OwnedTerm {
     match root.into_map_pair_root() {
-        PersistentMapPairRoot::Inline(immediate) => Ok(OwnedTerm {
+        PersistentMapPairRoot::Inline(immediate) => OwnedTerm {
             storage: OwnedTermStorage::Inline(immediate),
-        }),
-        PersistentMapPairRoot::Fragment(root) => Ok(OwnedTerm {
+        },
+        PersistentMapPairRoot::Fragment(root) => OwnedTerm {
             storage: OwnedTermStorage::FragmentRoot(root),
-        }),
-        PersistentMapPairRoot::NestedMap(edge) => Ok(OwnedTerm {
+        },
+        PersistentMapPairRoot::NestedMap(edge) => OwnedTerm {
             storage: OwnedTermStorage::PersistentMap(edge),
-        }),
+        },
     }
 }
 
@@ -1666,37 +1664,33 @@ mod tests {
     }
 
     #[test]
-    fn hash_snapshot_projection_refusal_preserves_the_object_and_attempted_work() {
+    fn hash_snapshot_retains_nested_store_objects_and_reports_work() {
         use super::super::persistent_map_store::{PersistentMapStore, PersistentNestedStoreEdge};
         let vm = VmIdentityDomain::new();
         let version = ResidentEtsHashStoreVersion::new(vm.clone());
-        let store = PersistentMapStore::from_hamt_pairs_last_wins(vm, Vec::new()).unwrap();
-        let invalid = PersistentRoot::from_nested_store_edge(
-            PersistentNestedStoreEdge::from_shared(Arc::new(store)),
-        );
+        let store =
+            Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(vm, Vec::new()).unwrap());
+        let edge = PersistentNestedStoreEdge::from_shared(Arc::clone(&store));
+        let nested = PersistentRoot::from_nested_store_edge(edge.clone_for_root());
         let mut cursor = version.begin_snapshot(false).unwrap();
-        // The sealed ETS boundary cannot publish a bare nested Store root.
-        // Exercise its existing typed projection refusal without a fake VM.
-        cursor.objects = Some(Arc::from([invalid]));
-        for _ in 0..2 {
-            let failure = match cursor.advance(1) {
-                Err(failure) => failure,
-                Ok(_) => panic!("an invalid private root must refuse projection"),
-            };
-            assert_eq!(
-                failure,
-                ResidentEtsHashSnapshotFailure {
-                    rejection: ResidentEtsSetStoreRejection::Invariant,
-                    work: 1
-                }
-            );
-            assert_eq!(cursor.object_position, 0);
-        }
-        cursor.objects = Some(Arc::from([owned_into_ets_root(small(71))]));
-        assert!(
-            matches!(cursor.advance(1).unwrap(), ResidentEtsHashSnapshotStep::Object { object, work: 1 } if object.as_portable_small() == Some(71))
-        );
+        cursor.objects = Some(Arc::from([nested]));
+        let object = match cursor.advance(1).unwrap() {
+            ResidentEtsHashSnapshotStep::Object { object, work: 1 } => object,
+            _ => panic!("the nested Store root is one object"),
+        };
+        let OwnedTermStorage::PersistentMap(projected) = object.storage else {
+            panic!("the exact nested Store owner remains opaque")
+        };
+        assert!(projected.same_store(&edge));
         assert_eq!(cursor.object_position, 1);
+        assert!(matches!(
+            cursor.advance(1).unwrap(),
+            ResidentEtsHashSnapshotStep::Pending { work: 1 }
+        ));
+        assert!(matches!(
+            cursor.advance(1).unwrap(),
+            ResidentEtsHashSnapshotStep::End { work: 1 }
+        ));
     }
 
     #[test]

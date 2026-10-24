@@ -12,6 +12,7 @@ use super::persistent_map::PersistentMapPairRoot;
 use super::persistent_map_store::{
     PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection, PersistentMapSnapshotImport,
     PersistentMapSnapshotRole, PersistentMapSnapshotSelection, PersistentMapStore,
+    PersistentNestedStoreEdge,
 };
 use super::structural_fragment::{FragmentBigIntSign, FragmentObjectShape, ResolvedFragmentRoot};
 use super::{DecodedFragmentStorageWord, FragmentStorageWord, OwnedTerm, PortableImmediate};
@@ -648,8 +649,7 @@ pub enum OwnedTermRoleSelectionRejection {
     Storage,
     /// A child ordinal did not match the source's semantic shape.
     InvalidPath,
-    /// The path entered a retained persistent-map backing other than the
-    /// source Fragment.
+    /// The path continued through a nested Store-backed HAMT map.
     CrossBacking,
     /// The retained immutable source failed its sealed projection contract.
     Projection,
@@ -888,6 +888,7 @@ enum SelectedOwnedTermRole {
     Root,
     Inline(PortableImmediate),
     Fragment(SharedFragmentRoot),
+    Store(PersistentNestedStoreEdge),
 }
 
 fn role_projection_rejection<VisitorError>(
@@ -902,6 +903,31 @@ fn role_projection_rejection<VisitorError>(
             OwnedTermRoleSelectionRejection::Projection
         }
         OwnedTermVisitFailure::Visitor(_) => OwnedTermRoleSelectionRejection::Projection,
+    }
+}
+
+fn terminal_owned_term_role(
+    node: PortableNode,
+) -> Result<SelectedOwnedTermRole, OwnedTermRoleSelectionRejection> {
+    match node {
+        PortableNode::Inline(value) => Ok(SelectedOwnedTermRole::Inline(value)),
+        PortableNode::Fragment { owner, resolved }
+            if resolved.shape() == FragmentObjectShape::HamtMap =>
+        {
+            let store = owner
+                .clone_persistent_map_for_portable(resolved)
+                .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?;
+            match store {
+                Some(store) => Ok(SelectedOwnedTermRole::Store(
+                    PersistentNestedStoreEdge::from_shared(store),
+                )),
+                None => Ok(SelectedOwnedTermRole::Fragment(owner)),
+            }
+        }
+        PortableNode::Fragment { owner, .. } => Ok(SelectedOwnedTermRole::Fragment(owner)),
+        PortableNode::Store(store) => Ok(SelectedOwnedTermRole::Store(
+            PersistentNestedStoreEdge::from_shared(store),
+        )),
     }
 }
 
@@ -1024,11 +1050,7 @@ fn select_owned_term_role(
         };
     }
 
-    match current {
-        PortableNode::Inline(value) => Ok(SelectedOwnedTermRole::Inline(value)),
-        PortableNode::Fragment { owner, .. } => Ok(SelectedOwnedTermRole::Fragment(owner)),
-        PortableNode::Store(_) => Err(OwnedTermRoleSelectionRejection::CrossBacking),
-    }
+    terminal_owned_term_role(current)
 }
 
 fn binary_bytes<VisitorError>(
@@ -2301,9 +2323,9 @@ impl OwnedTerm {
     ///
     /// Every path is resolved only along its selected semantic edges. A
     /// compound child retains the same Fragment backing, while an inline child
-    /// becomes a portable immediate. The exact source itself appears in the
-    /// result only for a root path. Persistent-map edges that would enter a
-    /// different backing reject before publication.
+    /// becomes a portable immediate. A terminal nested HAMT map retains its
+    /// exact Store owner. Paths that continue through that Store reject before
+    /// publication.
     ///
     /// # Errors
     ///
@@ -2383,6 +2405,9 @@ impl OwnedTerm {
                 },
                 SelectedOwnedTermRole::Fragment(owner) => OwnedTerm {
                     storage: OwnedTermStorage::FragmentRoot(owner),
+                },
+                SelectedOwnedTermRole::Store(edge) => OwnedTerm {
+                    storage: OwnedTermStorage::PersistentMap(edge),
                 },
             };
             roles.push(owned);
@@ -2770,6 +2795,44 @@ mod tests {
         assert!(matches!(failure, Err(OwnedTermVisitFailure::Visitor(19))));
     }
 
+    #[test]
+    fn terminal_hamt_role_keeps_its_store_and_rejects_descent() {
+        use super::super::persistent_map_store::{PersistentMapStore, PersistentNestedStoreEdge};
+        use crate::{VmIdentityDomain, VmIdentityRuntimeOwner};
+
+        let vm = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(vm.clone());
+        let (_term_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let store =
+            Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(vm, Vec::new()).unwrap());
+        let edge = PersistentNestedStoreEdge::from_shared(Arc::clone(&store));
+        let (fragment, _) =
+            super::super::region_set::seal_nested_store_owned_fragment(&lease, &edge).unwrap();
+        let source = fragment
+            .into_detached_root(0)
+            .unwrap()
+            .into_owned()
+            .unwrap();
+        let root = source.storage.fragment_root().unwrap().clone();
+        let resolved = root.resolve().unwrap();
+
+        let selected = terminal_owned_term_role(PortableNode::Fragment {
+            owner: root,
+            resolved,
+        })
+        .unwrap();
+        let SelectedOwnedTermRole::Store(selected) = selected else {
+            panic!("a qualified terminal HAMT map keeps its Store owner")
+        };
+        assert!(selected.same_store(&edge));
+
+        let path = OwnedTermRolePath::root().map_value(0).unwrap();
+        assert!(matches!(
+            select_owned_term_role(&source, &path),
+            Err(OwnedTermRoleSelectionRejection::CrossBacking)
+        ));
+    }
+
     #[derive(Default)]
     struct BoundedImmediateVisitor {
         values: Vec<i64>,
@@ -3144,14 +3207,19 @@ mod tests {
     }
 
     #[test]
-    fn memory_measurement_keeps_binary_work_without_magic_reference_export() {
+    fn visit_purposes_keep_binary_work_and_defer_typed_magic_publication() {
         use crate::external_manifest::ExternalManifestVmOwner;
         use crate::{
             FragmentReferenceKind, FragmentRootShape, FragmentVmOwner, ObjectKind, SegmentId,
             VmIdentityDomain, WordCount, WordOffset, execution_word_proof,
         };
         use std::num::NonZeroU32;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct SaveCounters {
+            saves: AtomicUsize,
+            fail_next_save: AtomicBool,
+        }
 
         struct Observe {
             chunks: usize,
@@ -3168,12 +3236,16 @@ mod tests {
         let vm = VmIdentityDomain::new();
         let (_manifest_owner, manifest_domain) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
         let (_fragment_owner, domain) = FragmentVmOwner::new(vm.clone(), manifest_domain).unwrap();
-        let saves = Arc::new(AtomicUsize::new(0));
-        let payload = MagicPayload::with_save_hook(saves.clone(), |payload, _| {
-            payload
-                .downcast_ref::<AtomicUsize>()
-                .unwrap()
-                .fetch_add(1, Ordering::SeqCst);
+        let counters = Arc::new(SaveCounters {
+            saves: AtomicUsize::new(0),
+            fail_next_save: AtomicBool::new(false),
+        });
+        let payload = MagicPayload::with_save_hook(Arc::clone(&counters), |payload, _| {
+            let counters = payload.downcast_ref::<SaveCounters>().unwrap();
+            if counters.fail_next_save.swap(false, Ordering::SeqCst) {
+                return Err(crate::MagicReferenceSaveError::IdentityCollision);
+            }
+            counters.saves.fetch_add(1, Ordering::SeqCst);
             Ok(())
         });
         let magic = domain
@@ -3293,13 +3365,20 @@ mod tests {
                     2
                 }
             );
-            assert_eq!(
-                saves.load(Ordering::SeqCst),
-                usize::from(matches!(
-                    purpose,
-                    OwnedTermVisitPurpose::Serialization | OwnedTermVisitPurpose::TypedDecode
-                ))
-            );
+            if purpose == OwnedTermVisitPurpose::TypedDecode {
+                let (typed_source, deferred) = cursor.into_source_and_deferred_magic();
+                assert_eq!(deferred.len(), 1);
+                for save in deferred {
+                    save.publish().unwrap();
+                }
+                drop(typed_source);
+            }
+            let expected_saves = match purpose {
+                OwnedTermVisitPurpose::Diagnostic | OwnedTermVisitPurpose::MemoryMeasurement => 0,
+                OwnedTermVisitPurpose::TypedDecode => 1,
+                OwnedTermVisitPurpose::Serialization => 2,
+            };
+            assert_eq!(counters.saves.load(Ordering::SeqCst), expected_saves);
             work.push(charged);
         }
         assert_eq!(
@@ -3307,6 +3386,29 @@ mod tests {
             "memory measurement retains serialization binary work"
         );
         assert_eq!(work[1] - work[0], 2);
+
+        let expected_source = source.clone();
+        let mut cursor = OwnedTermVisitCursor::new_for_typed_decode(source.clone());
+        let mut visitor = Observe { chunks: 0 };
+        loop {
+            match cursor.resume(&mut visitor, 1).unwrap() {
+                OwnedTermVisitCursorProgress::NeedCapacity { required, .. } => {
+                    cursor.reserve_work_capacity(required).unwrap();
+                }
+                OwnedTermVisitCursorProgress::Pending { .. } => {}
+                OwnedTermVisitCursorProgress::Ready { .. } => break,
+            }
+        }
+        let (typed_source, deferred) = cursor.into_source_and_deferred_magic();
+        assert_eq!(deferred.len(), 1);
+        assert!(typed_source.has_same_retained_root(&expected_source));
+        counters.fail_next_save.store(true, Ordering::SeqCst);
+        assert_eq!(
+            deferred.into_iter().next().unwrap().publish(),
+            Err(crate::MagicReferenceSaveError::IdentityCollision)
+        );
+        assert!(typed_source.has_same_retained_root(&expected_source));
+        assert_eq!(counters.saves.load(Ordering::SeqCst), 2);
 
         let store = super::super::persistent_term_store::ResidentPersistentTermStoreVersion::new(
             domain.clone(),
@@ -3316,6 +3418,7 @@ mod tests {
             .unwrap()
             .into_version()
             .unwrap();
+        let saves_before_info = counters.saves.load(Ordering::SeqCst);
         let mut info = version.begin_info();
         loop {
             match info.resume(1).unwrap() {
@@ -3333,8 +3436,8 @@ mod tests {
             }
         }
         assert_eq!(
-            saves.load(Ordering::SeqCst),
-            1,
+            counters.saves.load(Ordering::SeqCst),
+            saves_before_info,
             "info does not export a MagicRef"
         );
     }

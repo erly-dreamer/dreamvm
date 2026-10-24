@@ -224,6 +224,36 @@ impl GenServer for WrongReply {
     }
 }
 
+struct WrongMapReply;
+
+impl GenServer for WrongMapReply {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
+        let pairs = (0..64)
+            .map(|value| {
+                (
+                    EtfTerm::SmallInteger(value),
+                    EtfTerm::SmallInteger(value + 1),
+                )
+            })
+            .collect();
+        call.reply(EtfTerm::Map(pairs), state)
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
+    }
+}
+
 struct FailsInit;
 
 impl GenServer for FailsInit {
@@ -373,6 +403,39 @@ fn call_blocking_to_an_absent_name_returns_noproc_promptly() {
         started.elapsed() < std::time::Duration::from_secs(1),
         "noproc must not consume the five-second call deadline"
     );
+
+    drop(vm);
+    drop(rt);
+}
+
+#[test]
+fn call_decode_failure_retains_the_map_payload_without_its_envelope() {
+    use std::collections::HashMap;
+
+    let rt = runtime();
+    let mut sched = common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    spawn_gen_server::<WrongMapReply>(
+        &mut sched,
+        atom("wrong_map_reply"),
+        EtfTerm::Nil,
+        rt.handle(),
+    )
+    .expect("spawn wrong-map-reply server");
+    let vm = SchedulerRuntime::spawn(sched).expect("scheduler runtime starts");
+
+    let result: Result<i64, CallError> = vm.node().call_blocking(
+        atom("wrong_map_reply"),
+        SumReq { a: 1, b: 2 },
+        std::time::Duration::from_secs(5),
+    );
+    let Err(CallError::Decode { source, .. }) = result else {
+        panic!("a map reply must retain its typed mismatch source: {result:?}");
+    };
+    let payload = decode_owned::<HashMap<i64, i64>>(source)
+        .expect("the retained source is the reply map, not its alias envelope");
+    assert_eq!(payload.len(), 64);
+    assert_eq!(payload.get(&0), Some(&1));
+    assert_eq!(payload.get(&63), Some(&64));
 
     drop(vm);
     drop(rt);

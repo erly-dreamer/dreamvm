@@ -84,10 +84,13 @@ use dreamvm_sched::{
     ChildReceipt as PendingChildReceipt, ChildSpawnError, ProcessLinkWitness, SpawnChildRequest,
 };
 
-#[cfg(feature = "beam")]
-use dreamvm_term::OwnedTermRolePath;
-
-use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, next_ref_counter, ref_counter_words};
+use dreamvm_term::{
+    OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermRolePath,
+    OwnedTermRoleSelectionRejection, OwnedTermVisitControl, OwnedTermVisitCursor,
+    OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
+    OwnedTermVisitCursorRejection, Pid as DreamPid, Ref as DreamRef, next_ref_counter,
+    ref_counter_words,
+};
 
 use erly_supervisor_host_core::{ChildStatus, ChildType, Modules};
 #[cfg(test)]
@@ -4491,18 +4494,19 @@ pub enum CallError {
     /// The monitored server exited before replying. Carries the exact BEAM
     /// monitor reason (`noproc` for an absent local pid or name).
     ServerDown(OwnedTerm),
-    /// The reply did not decode into the requested reply type. The exact
-    /// owned source remains available for inspection or retry.
+    /// The selected reply payload did not decode into the requested type. Its
+    /// exact owned value remains available for inspection or another decoder.
     Decode {
-        /// Exact owned reply, available for inspection or retry.
+        /// Exact typed reply payload, available for inspection or retry.
         source: OwnedTerm,
         /// Typed shape or value-conversion error.
         error: ConvError,
     },
-    /// Source projection or bounded storage refused the reply. The exact
-    /// owned source remains available to the caller.
+    /// Source projection or bounded storage refused the reply. Before payload
+    /// selection this retains the complete envelope; afterward it retains the
+    /// selected payload.
     DecodeRejected {
-        /// Exact owned reply, retained after cursor refusal.
+        /// Exact source at the point of refusal.
         source: OwnedTerm,
         /// Projection or storage refusal from the checked source cursor.
         rejection: OwnedDecodeRejection,
@@ -4810,206 +4814,140 @@ fn build_selected_gen_call_envelope<T: Encode + Send + 'static>(
     Ok(OffVmCallSource::new(source))
 }
 
-enum SelectedCallReply<T> {
-    Reply(T),
-    Invalid,
+#[derive(Default)]
+struct CallReplyEnvelopeProbe {
+    observed_root: bool,
+    tuple_arity: Option<usize>,
 }
 
-enum SelectedCallReplyDecodeState<T: Decode> {
-    Start,
-    SkipCaller(dreamvm_nif::DecodeSkipState),
-    Reply(T::State),
-    End(Option<T>),
-    Terminal,
-}
+impl OwnedTermBoundedVisitor for CallReplyEnvelopeProbe {
+    type Error = std::convert::Infallible;
 
-impl<T: Decode> Decode for SelectedCallReply<T> {
-    type State = SelectedCallReplyDecodeState<T>;
-
-    fn begin_decode() -> Self::State {
-        SelectedCallReplyDecodeState::Start
+    fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
+        if !self.observed_root {
+            self.observed_root = true;
+            self.tuple_arity = match event {
+                OwnedTermBoundedVisitEvent::BeginTuple { arity } => Some(arity),
+                _ => None,
+            };
+        }
+        Ok(())
     }
 
-    fn resume_decode(
-        state: &mut Self::State,
-        cursor: &mut dreamvm_nif::DecodeCursor,
-        work_budget: usize,
-    ) -> DecodeProgress<Self> {
-        let mut charged = 0;
-        while charged < work_budget {
-            match state {
-                SelectedCallReplyDecodeState::Start => {
-                    match cursor.next(false) {
-                        dreamvm_nif::DecodeCursorProgress::Value { .. } => {}
-                        dreamvm_nif::DecodeCursorProgress::Pending { work_charged } => {
-                            return DecodeProgress::Pending {
-                                work_charged: charged + work_charged,
-                            };
-                        }
-                        dreamvm_nif::DecodeCursorProgress::NeedCapacity {
-                            work_charged,
-                            required,
-                        } => {
-                            return DecodeProgress::NeedCursorCapacity {
-                                work_charged: charged + work_charged,
-                                required,
-                            };
-                        }
-                        dreamvm_nif::DecodeCursorProgress::Failed {
-                            rejection,
-                            work_charged,
-                        } => {
-                            return DecodeProgress::Rejected {
-                                rejection,
-                                work_charged: charged + work_charged,
-                            };
-                        }
-                        dreamvm_nif::DecodeCursorProgress::Ready { work_charged } => {
-                            return DecodeProgress::Rejected {
-                                rejection: OwnedDecodeRejection::Projection,
-                                work_charged: charged + work_charged,
-                            };
-                        }
-                    }
-                    let valid = matches!(
-                        cursor.current().map(|value| value.event()),
-                        Some(dreamvm_nif::DecodeEvent::BeginTuple { arity: 2 })
-                    );
-                    cursor.consume();
-                    charged += 1;
-                    if !valid {
-                        *state = SelectedCallReplyDecodeState::Terminal;
-                        return DecodeProgress::Ready {
-                            value: SelectedCallReply::Invalid,
-                            work_charged: charged,
-                        };
-                    }
-                    *state = SelectedCallReplyDecodeState::SkipCaller(
-                        dreamvm_nif::DecodeSkipState::default(),
-                    );
-                }
-                SelectedCallReplyDecodeState::SkipCaller(skip) => {
-                    match cursor.skip_value(skip, work_budget - charged) {
-                        dreamvm_nif::DecodeCursorProgress::Ready { work_charged } => {
-                            charged += work_charged;
-                            *state = SelectedCallReplyDecodeState::Reply(T::begin_decode());
-                        }
-                        dreamvm_nif::DecodeCursorProgress::Pending { work_charged } => {
-                            return DecodeProgress::Pending {
-                                work_charged: charged + work_charged,
-                            };
-                        }
-                        dreamvm_nif::DecodeCursorProgress::NeedCapacity {
-                            work_charged,
-                            required,
-                        } => {
-                            return DecodeProgress::NeedCursorCapacity {
-                                work_charged: charged + work_charged,
-                                required,
-                            };
-                        }
-                        dreamvm_nif::DecodeCursorProgress::Failed {
-                            rejection,
-                            work_charged,
-                        } => {
-                            return DecodeProgress::Rejected {
-                                rejection,
-                                work_charged: charged + work_charged,
-                            };
-                        }
-                        dreamvm_nif::DecodeCursorProgress::Value { .. } => {
-                            unreachable!("skip consumes the caller field")
-                        }
-                    }
-                }
-                SelectedCallReplyDecodeState::Reply(reply) => {
-                    match T::resume_decode(reply, cursor, work_budget - charged)
-                        .into_ready_or::<Self>(charged)
-                    {
-                        Ok((value, work_charged)) => {
-                            charged = work_charged;
-                            *state = SelectedCallReplyDecodeState::End(Some(value));
-                        }
-                        Err(progress) => return progress,
-                    }
-                }
-                SelectedCallReplyDecodeState::End(value) => {
-                    match cursor.next(false) {
-                        dreamvm_nif::DecodeCursorProgress::Value { .. } => {}
-                        dreamvm_nif::DecodeCursorProgress::Pending { work_charged } => {
-                            return DecodeProgress::Pending {
-                                work_charged: charged + work_charged,
-                            };
-                        }
-                        dreamvm_nif::DecodeCursorProgress::NeedCapacity {
-                            work_charged,
-                            required,
-                        } => {
-                            return DecodeProgress::NeedCursorCapacity {
-                                work_charged: charged + work_charged,
-                                required,
-                            };
-                        }
-                        dreamvm_nif::DecodeCursorProgress::Failed {
-                            rejection,
-                            work_charged,
-                        } => {
-                            return DecodeProgress::Rejected {
-                                rejection,
-                                work_charged: charged + work_charged,
-                            };
-                        }
-                        dreamvm_nif::DecodeCursorProgress::Ready { work_charged } => {
-                            return DecodeProgress::Rejected {
-                                rejection: OwnedDecodeRejection::Projection,
-                                work_charged: charged + work_charged,
-                            };
-                        }
-                    }
-                    let ended = matches!(
-                        cursor.current().map(|value| value.event()),
-                        Some(dreamvm_nif::DecodeEvent::End)
-                    );
-                    cursor.consume();
-                    charged += 1;
-                    if ended {
-                        let value = value.take().expect("typed reply value");
-                        *state = SelectedCallReplyDecodeState::Terminal;
-                        return DecodeProgress::Ready {
-                            value: SelectedCallReply::Reply(value),
-                            work_charged: charged,
-                        };
-                    }
-                    return DecodeProgress::Failed {
-                        error: ConvError::wrong_type(
-                            "complete alias reply tuple",
-                            "incomplete tuple",
-                        ),
-                        work_charged: charged,
-                    };
-                }
-                SelectedCallReplyDecodeState::Terminal => {
-                    return DecodeProgress::Pending {
-                        work_charged: charged,
-                    };
+    fn visit_with_control(
+        &mut self,
+        event: OwnedTermBoundedVisitEvent,
+    ) -> Result<OwnedTermVisitControl, Self::Error> {
+        self.visit(event)?;
+        Ok(OwnedTermVisitControl::SkipCurrentSubtree)
+    }
+}
+
+fn call_reply_probe_rejection(
+    rejection: OwnedTermVisitCursorRejection<std::convert::Infallible>,
+) -> OwnedDecodeRejection {
+    match rejection {
+        OwnedTermVisitCursorRejection::EmptyWorkBudget => OwnedDecodeRejection::EmptyWorkBudget,
+        OwnedTermVisitCursorRejection::Visitor(never) => match never {},
+        OwnedTermVisitCursorRejection::Storage => OwnedDecodeRejection::Storage,
+        OwnedTermVisitCursorRejection::Projection => OwnedDecodeRejection::Projection,
+        OwnedTermVisitCursorRejection::Resource => OwnedDecodeRejection::Resource,
+        OwnedTermVisitCursorRejection::PrivateTerm => OwnedDecodeRejection::PrivateTerm,
+        OwnedTermVisitCursorRejection::MagicReferenceSave(_) => {
+            OwnedDecodeRejection::MagicReference
+        }
+        OwnedTermVisitCursorRejection::Terminal => OwnedDecodeRejection::Terminal,
+    }
+}
+
+fn call_reply_role_rejection(rejection: OwnedTermRoleSelectionRejection) -> OwnedDecodeRejection {
+    match rejection {
+        OwnedTermRoleSelectionRejection::Storage => OwnedDecodeRejection::Storage,
+        OwnedTermRoleSelectionRejection::Empty
+        | OwnedTermRoleSelectionRejection::InvalidPath
+        | OwnedTermRoleSelectionRejection::CrossBacking
+        | OwnedTermRoleSelectionRejection::Projection => OwnedDecodeRejection::Projection,
+    }
+}
+
+fn select_call_reply_payload(source: OwnedTerm) -> Result<OwnedTerm, CallError> {
+    let mut cursor = OwnedTermVisitCursor::new_for_diagnostic_observation(source);
+    let mut probe = CallReplyEnvelopeProbe::default();
+    loop {
+        match cursor.resume(&mut probe, 256) {
+            Ok(OwnedTermVisitCursorProgress::Pending { .. }) => {}
+            Ok(OwnedTermVisitCursorProgress::Ready { .. }) => break,
+            Ok(OwnedTermVisitCursorProgress::NeedCapacity { required, .. }) => {
+                if let Err(rejection) = cursor.reserve_work_capacity(required) {
+                    let source = cursor.into_source();
+                    return Err(CallError::DecodeRejected {
+                        source,
+                        rejection: match rejection {
+                            OwnedTermVisitCursorCapacityRejection::Storage => {
+                                OwnedDecodeRejection::Storage
+                            }
+                            OwnedTermVisitCursorCapacityRejection::CapacityShrink => {
+                                OwnedDecodeRejection::Projection
+                            }
+                            OwnedTermVisitCursorCapacityRejection::Terminal => {
+                                OwnedDecodeRejection::Terminal
+                            }
+                        },
+                    });
                 }
             }
-        }
-        DecodeProgress::Pending {
-            work_charged: charged,
+            Err(failure) => {
+                let source = cursor.into_source();
+                return Err(CallError::DecodeRejected {
+                    source,
+                    rejection: call_reply_probe_rejection(failure.rejection),
+                });
+            }
         }
     }
+    let source = cursor.into_source();
+
+    if probe.tuple_arity != Some(2) {
+        return Err(CallError::InvalidReply(source));
+    }
+
+    let reply_path = match OwnedTermRolePath::root().tuple_field(1) {
+        Ok(path) => path,
+        Err(_) => {
+            return Err(CallError::DecodeRejected {
+                source,
+                rejection: OwnedDecodeRejection::Storage,
+            });
+        }
+    };
+    let mut paths = Vec::new();
+    if paths.try_reserve_exact(1).is_err() || paths.capacity() != 1 {
+        return Err(CallError::DecodeRejected {
+            source,
+            rejection: OwnedDecodeRejection::Storage,
+        });
+    }
+    paths.push(reply_path);
+    let selection = match source.select_same_backing_roles(paths.into_boxed_slice()) {
+        Ok(selection) => selection,
+        Err(failure) => {
+            return Err(CallError::DecodeRejected {
+                source: failure.source,
+                rejection: call_reply_role_rejection(failure.rejection),
+            });
+        }
+    };
+    let mut roles = selection.into_roles().into_iter();
+    let payload = roles.next().expect("the reply payload role is selected");
+    assert!(roles.next().is_none(), "one reply payload role is selected");
+    Ok(payload)
 }
 
 fn decode_selected_call_reply<T: Decode>(source: OwnedTerm) -> Result<T, CallError> {
-    let (source, value) = decode_selected_call_value::<SelectedCallReply<T>>(source)?;
-    match value {
-        SelectedCallReply::Reply(value) => {
-            drop(source);
-            Ok(value)
-        }
-        SelectedCallReply::Invalid => Err(CallError::InvalidReply(source)),
-    }
+    let payload = select_call_reply_payload(source)?;
+    let (payload, value) = decode_selected_call_value::<T>(payload)?;
+    drop(payload);
+    Ok(value)
 }
 
 pub(crate) fn decode_process_call_reply<T: Decode>(source: OwnedTerm) -> Result<T, CallError> {
