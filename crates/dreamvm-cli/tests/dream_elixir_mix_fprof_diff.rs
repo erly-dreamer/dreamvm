@@ -149,7 +149,9 @@ fn dream_elixir_mix_fprof_matches_otp() {
     let actual = run_elixir_probe(dream);
     assert!(
         !actual.timed_out,
-        "dreamvm elixir timed out; stderr:\n{}",
+        "dreamvm elixir timed out after {:?}; stdout:\n{}\nstderr:\n{}",
+        actual.elapsed,
+        actual.stdout,
         actual.stderr
     );
     assert_eq!(
