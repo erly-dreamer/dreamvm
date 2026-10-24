@@ -1976,6 +1976,8 @@ enum WorkerBuild {
     },
     #[cfg(test)]
     Test(TestBuild),
+    #[cfg(all(test, feature = "repeated-pure-forwarding-jit"))]
+    PreviousStaticArtifact(crate::StaticModuleArtifact),
 }
 
 struct BuildCommand {
@@ -3338,6 +3340,17 @@ fn build_product(
         WorkerBuild::Test(build) => {
             let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
             build.run(_source, inner.product_accounting.clone())
+        }
+        #[cfg(all(test, feature = "repeated-pure-forwarding-jit"))]
+        WorkerBuild::PreviousStaticArtifact(artifact) => {
+            let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
+            if artifact.manifest().key().beam() != _source {
+                return Err(NativeTextTerminal::InvalidSourceIdentity);
+            }
+            let loaded = load_static_module_artifact_for_store(artifact, &inner.accounting)
+                .map_err(|_| NativeTextTerminal::BackendRejected)?;
+            drop(loaded);
+            Err(NativeTextTerminal::BackendRejected)
         }
     }
 }
@@ -10477,6 +10490,298 @@ mod tests {
                 "strict equality refusal preserves whole-call reductions"
             );
         }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "repeated-pure-forwarding-jit",
+        feature = "test-observability"
+    ))]
+    #[test]
+    fn real_append_dynamic_cost_stays_on_each_original_host_projection() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        use erly_etf::Term;
+
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let fingerprint = bifs.test_use_argument_dependent_append_cost();
+        assert_eq!(bifs.abi_fingerprint().unwrap(), fingerprint);
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("callext_bif_loop", &bifs);
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real append fixture source"),
+        };
+        let head = module
+            .functions
+            .iter()
+            .find(|head| {
+                head.arity == 2
+                    && module
+                        .atom_image
+                        .get(head.name)
+                        .is_some_and(|name| name.as_str() == "run_change")
+            })
+            .expect("real operand-changing append loop head");
+        let entry_ip = *module
+            .label_offsets
+            .get(&head.entry)
+            .expect("operand-changing loop entry");
+        let (start, end) = crate::compiler::function_instruction_range(&module, head);
+        let append_offset = (start..end)
+            .find(|offset| {
+                matches!(&module.instructions[*offset], dreamvm_ir::Instruction::CallExt { dest, .. }
+                    if module.atom_image.get(dest.module).unwrap().as_str() == "erlang"
+                        && module.atom_image.get(dest.function).unwrap().as_str() == "++"
+                        && dest.arity == 2)
+            })
+            .expect("canonical append CallExt source");
+
+        let (construction, provider) =
+            execution_word_invocation::build_selected_integer((*plan).clone());
+        let service = provider.upgrade().expect("selected integer service");
+        let waiter = pending(service.request_integer_head(
+            &module,
+            entry_ip,
+            head.arity,
+            &bifs,
+            declaration(plan.limits()),
+        ));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut native = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("dynamic-cost integer scheduler");
+        let activated = native
+            .activate_portable_module(Arc::clone(&module))
+            .expect("real operand-changing module");
+        let callable = native
+            .code_server()
+            .admit_current_module(&Atom::known("callext_bif_loop"))
+            .expect("current append generation");
+        assert!(service.integer_entry_ready(&callable, entry_ip, head.arity));
+
+        let singleton = Term::List {
+            elements: vec![Term::SmallInteger(0)],
+            tail: Box::new(Term::Nil),
+        };
+        let call_change = native
+            .atom_table()
+            .intern("call_change")
+            .expect("ordinary wrapper atom");
+        let native_entry = native
+            .prepare_selected_direct_entry(call_change, &[Term::Integer(3), singleton.clone()])
+            .expect("real three-call operand-changing invocation");
+        let native_pid = native
+            .try_spawn_activated_boot_driver(Arc::clone(&activated), native_entry)
+            .expect("native fixture process");
+        let native_reductions_before = native.vm_registries().runtime_metrics.reductions_total();
+        BifTable::test_take_argument_dependent_append_cost_evaluations();
+        execution_word_invocation::observation::begin_forward(source, append_offset);
+        let mut native_result = None;
+        for _ in 0..10000 {
+            match native.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value)
+                    if owner == native_pid =>
+                {
+                    native_result = Some(dreamvm_etf::owned_to_etf(value).expect("native result"));
+                    break;
+                }
+                RunResult::Exited(owner, reason, _) if owner == native_pid => {
+                    panic!("native dynamic-cost append exited abnormally: {reason:?}");
+                }
+                RunResult::Exception(owner, error) if owner == native_pid => {
+                    panic!("native dynamic-cost append raised: {error:?}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            native_result.expect("bounded native append completes"),
+            singleton
+        );
+        let native_reductions =
+            native.vm_registries().runtime_metrics.reductions_total() - native_reductions_before;
+        assert_eq!(
+            BifTable::test_take_argument_dependent_append_cost_evaluations(),
+            3,
+            "the argument-dependent callback runs for each original CallExt"
+        );
+        let forwarding = execution_word_invocation::observation::snapshot();
+        assert_eq!(forwarding.forward_projections, 3, "{forwarding:?}");
+        assert_eq!(forwarding.forward_source_debits, 3, "{forwarding:?}");
+        assert_eq!(forwarding.forward_bif_debits, 11, "{forwarding:?}");
+        assert_eq!(forwarding.forward_misses, 0, "{forwarding:?}");
+        assert_eq!(forwarding.forward_fallbacks, 0, "{forwarding:?}");
+
+        let mut interpreter_bifs = BifTable::new();
+        interpreter_bifs.extend_process_bif_resolver();
+        interpreter_bifs.test_use_argument_dependent_append_cost();
+        let interpreter_environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut interpreter = Scheduler::with_environment(
+            dreamvm_atom_table::AtomTable::default(),
+            interpreter_bifs,
+            interpreter_environment,
+        )
+        .expect("independent dynamic-cost interpreter");
+        let interpreter_module = interpreter
+            .activate_portable_module(module)
+            .expect("interpreter fixture module");
+        let interpreter_call_change = interpreter
+            .atom_table()
+            .intern("call_change")
+            .expect("interpreter wrapper atom");
+        let interpreter_entry = interpreter
+            .prepare_selected_direct_entry(
+                interpreter_call_change,
+                &[Term::Integer(3), singleton.clone()],
+            )
+            .expect("interpreter three-call operand-changing invocation");
+        let interpreter_pid = interpreter
+            .try_spawn_activated_boot_driver(interpreter_module, interpreter_entry)
+            .expect("interpreter fixture process");
+        let interpreter_reductions_before = interpreter
+            .vm_registries()
+            .runtime_metrics
+            .reductions_total();
+        BifTable::test_take_argument_dependent_append_cost_evaluations();
+        let mut interpreter_result = None;
+        for _ in 0..10000 {
+            match interpreter.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value)
+                    if owner == interpreter_pid =>
+                {
+                    interpreter_result =
+                        Some(dreamvm_etf::owned_to_etf(value).expect("interpreter result"));
+                    break;
+                }
+                RunResult::Exited(owner, reason, _) if owner == interpreter_pid => {
+                    panic!("interpreter dynamic-cost append exited abnormally: {reason:?}");
+                }
+                RunResult::Exception(owner, error) if owner == interpreter_pid => {
+                    panic!("interpreter dynamic-cost append raised: {error:?}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            interpreter_result.expect("bounded interpreter append completes"),
+            singleton
+        );
+        let interpreter_reductions = interpreter
+            .vm_registries()
+            .runtime_metrics
+            .reductions_total()
+            - interpreter_reductions_before;
+        assert_eq!(
+            BifTable::test_take_argument_dependent_append_cost_evaluations(),
+            3,
+            "the independent interpreter evaluates the same callback per call"
+        );
+        assert_eq!(native_reductions, interpreter_reductions);
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "repeated-pure-forwarding-jit"
+    ))]
+    #[test]
+    fn previous_integer_artifact_is_rejected_by_the_store_worker() {
+        use dreamvm_native_code::ArtifactManifestDecodeLimits;
+
+        // Emitted from the committed fixture with the previous feature-off
+        // provider, this pair exercises only the current worker refusal.
+        let object = include_bytes!("../tests/fixtures/integer-v4-code-prefix32.o").to_vec();
+        let manifest = dreamvm_native_code::ArtifactManifest::decode(
+            include_bytes!("../tests/fixtures/integer-v4-code-prefix32.manifest"),
+            ArtifactManifestDecodeLimits::default(),
+        )
+        .expect("the checked previous-layout manifest is canonical");
+        assert_eq!(manifest.key().dimensions().schemas.admission(), 4);
+        assert_eq!(manifest.abi().code_ctx().minimum_layout.size(), 32);
+        assert_eq!(manifest.abi().code_ctx().minimum_layout.align(), 8);
+        let source = manifest.key().beam();
+        let artifact_bytes = u64::try_from(object.len()).expect("object size fits u64");
+
+        let bifs = BifTable::new();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("callext_bif_loop", &bifs);
+        assert_eq!(
+            module.metadata.source_identity,
+            BeamSourceIdentity::RawBeam(source)
+        );
+        let head = module
+            .functions
+            .iter()
+            .find(|head| {
+                head.arity == 2
+                    && module
+                        .atom_image
+                        .get(head.name)
+                        .is_some_and(|name| name.as_str() == "run")
+            })
+            .expect("real fixture run/2 head");
+        let entry_ip = *module
+            .label_offsets
+            .get(&head.entry)
+            .expect("real fixture entry offset");
+
+        let mut harness = real_binding_harness(&plan);
+        let service = harness.provider.upgrade().expect("original paired owner");
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let callable = harness
+            .server
+            .admit_current_module(module.module_name())
+            .expect("published real fixture generation");
+        let waiter = pending(service.submit(
+            source,
+            declaration(plan.limits()),
+            WorkerBuild::PreviousStaticArtifact(crate::StaticModuleArtifact::from_test_parts(
+                object, manifest,
+            )),
+        ));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::BackendRejected);
+
+        let rejected = service.snapshot();
+        assert_eq!(rejected.owned_entries, 0);
+        assert_eq!(rejected.building_entries, 0);
+        assert_eq!(rejected.artifact_accounting.load_attempts, 1);
+        assert_eq!(rejected.artifact_accounting.build_failures, 1);
+        assert_eq!(rejected.artifact_accounting.successful_loads, 0);
+        assert_eq!(
+            rejected.artifact_accounting.object_bytes_received,
+            artifact_bytes
+        );
+        assert_eq!(
+            rejected.artifact_accounting.object_bytes_retired,
+            artifact_bytes
+        );
+        assert_eq!(rejected.artifact_accounting.maps_created, 0);
+        assert!(rejected.artifact_accounting.load_terminals_conserve());
+        assert!(rejected.artifact_accounting.object_terminals_conserve(0));
+        assert!(rejected.artifact_accounting.scratch_terminals_conserve(0));
+        assert!(rejected.artifact_accounting.map_terminals_conserve(0, 0));
+        assert!(!service.integer_entry_ready(&callable, entry_ip, head.arity));
+
+        drop(waiter);
+        drop(callable);
+        drop(harness.server);
+        service.close();
+        await_closed(&service);
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]

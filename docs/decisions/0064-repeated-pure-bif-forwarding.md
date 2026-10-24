@@ -67,6 +67,17 @@ source/refusal behavior, cannot safely retire before an observer or owner
 boundary, loses its artifact proof, costs more on the append comparison, or
 adds machinery whose measured gain does not justify its maintenance cost.
 
+The runtime controls also cover argument-dependent BIF costs and artifact
+replacement. A test-only cost callback on the canonical `++/2` row returns a
+different debit for nil and non-nil left operands. All three original
+`CallExt` sources must remain host projections, and the native result and
+whole-call reductions must match an independent interpreter using that same
+callback. A previous schema 4 artifact with a 32-byte code prefix is passed
+through the current physical loader and store worker. It must fail with the
+integer product commitment before creating a map, and it cannot publish a
+ready entry. The existing BIF ABI fingerprint contract remains unchanged;
+this control recomputes row facts after replacing the test cost model.
+
 ## Consequences
 
 If the candidate wins, remove the experiment feature and make the reviewed

@@ -220,8 +220,15 @@ unchanged. The candidate extends the code prefix from 32 to 40 bytes and has a
 distinct layout fingerprint; old-layout artifacts cannot bind to it. Completed
 code qualification checks actual guarded memory, atomic loads, single debit,
 current operands and successor flow. Source tests and compiler admission do
-not select this experiment or establish a performance gain. Matched release
-measurement and the ADR's promotion or deletion outcome remain required.
+not select this experiment or establish a performance gain. The focused
+append controls also require an argument-dependent `++/2` cost callback to
+remain on all three original host projections with the interpreter's exact
+result and reduction total. A feature-off schema 4 artifact with its 32-byte
+code prefix is injected through the physical loader and real store worker; the
+loader rejects its integer product commitment before mapping and the worker
+publishes no ready entry. These controls keep dynamic costs and previous
+layouts outside the generated continuation. Matched release measurement and
+the ADR's promotion or deletion outcome remain required.
 
 Physical publication checks join each store to its recorded emitted word;
 the interpreter requalifies resident words before publication. This spike's

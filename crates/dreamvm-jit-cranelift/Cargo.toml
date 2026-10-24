@@ -105,6 +105,7 @@ native-text-corpus = []
 # This is intentionally non-default and is enabled only by focused generated
 # executables which assert exact execution-tier selection.
 test-observability = [
+    "dreamvm-bif-erlang/test-observability",
     "dreamvm-interp/test-observability",
     "dreamvm-native-code/test-observability",
 ]

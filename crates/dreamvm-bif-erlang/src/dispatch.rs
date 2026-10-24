@@ -14,6 +14,13 @@
 
 use std::sync::{LazyLock, OnceLock};
 
+#[cfg(feature = "test-observability")]
+thread_local! {
+    static APPEND_TEST_COST_EVALUATIONS: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
+}
+
 use dreamvm_bif_traits::{
     BifArgs, BifCostModel, BifRegistration, BifSchedule, BifVisibility, EmbeddedBifCostOverlay,
     ExceptionSpec, NativeAuthoringSurface, NativeCall, NativeCallInstallRejection, NativeOutcome,
@@ -315,6 +322,17 @@ fn resolve_registration_cost(
         registration.cost_metadata,
     );
     (resolved.model, resolved.provenance)
+}
+
+#[cfg(feature = "test-observability")]
+fn argument_dependent_append_test_cost(args: BifArgs<'_>) -> u32 {
+    APPEND_TEST_COST_EVALUATIONS.with(|evaluations| {
+        evaluations.set(evaluations.get().saturating_add(1));
+    });
+    let left_is_nil = args
+        .with_term_ref(0, |left| left.is_nil())
+        .expect("canonical append receives its left argument");
+    if left_is_nil { 2 } else { 7 }
 }
 
 /// Original OTP dispatch behavior for call entry and saved-call activation.
@@ -1403,6 +1421,54 @@ impl BifTable {
         let argument = crate::stdlib::append_identity_argument(args)?;
         let cost = self.reduction_cost(bif, args).ok()?;
         Some((argument, cost))
+    }
+
+    /// Replace the canonical append row's cost callback for a focused runtime
+    /// control and rebuild its derived row facts and cached inventory identity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the canonical append row is missing or the table inventory is
+    /// not dense.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_use_argument_dependent_append_cost(&mut self) -> BifAbiFingerprint {
+        let bif = self
+            .lookup("erlang", "++", 2)
+            .expect("canonical append registration is present");
+        let index = bif.index() as usize;
+        assert!(
+            self.row_facts
+                .get(index)
+                .is_some_and(|facts| facts.argument_forwarding),
+            "test cost applies only to the canonical append provider"
+        );
+        let provenance = *self
+            .entry_cost_provenance
+            .get(index)
+            .expect("canonical append is an inventory row");
+        let facts = {
+            let entry = self
+                .entries
+                .get_mut(index)
+                .expect("canonical append is an inventory row");
+            entry.cost_model = BifCostModel::NativeCallback {
+                callback: argument_dependent_append_test_cost,
+                expression: "test-left-nil-cost",
+            };
+            BifRowFacts::new(entry, provenance)
+        };
+        self.row_facts[index] = facts;
+        self.invalidate_abi_fingerprint();
+        self.abi_fingerprint()
+            .expect("the canonical BIF table remains dense")
+    }
+
+    /// Take and clear the current thread's test append-cost callback count.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_take_argument_dependent_append_cost_evaluations() -> u64 {
+        APPEND_TEST_COST_EVALUATIONS.with(|evaluations| evaluations.replace(0))
     }
 
     /// Evaluate one selected stateless reduction cost against the exact
