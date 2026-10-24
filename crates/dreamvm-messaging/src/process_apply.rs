@@ -35,8 +35,8 @@ pub enum ProcessApplyArguments {
     /// owned-argument path. This is for resolver values already sealed as a
     /// scalar; unlike `Prepared`, the recipe is not an argument-list source.
     PreparedOne {
-        /// Inert custody of the exact owned roles and scalar recipe.
-        recipe: Box<dreamvm_nif::EncodeRecipeTransfer>,
+        /// Original scalar recipe in storage admitted before publication.
+        recipe: Box<[dreamvm_nif::EncodeRecipeTransfer; 1]>,
     },
 }
 

@@ -9614,6 +9614,7 @@ impl Scheduler {
                         .prepare_process_prepared_apply_interp(pid, arity, *recipe, bridge)
                 }
                 Arguments::PreparedOne { recipe } => {
+                    let [recipe] = *recipe;
                     let (owned, plan) = recipe.restore().into_parts();
                     let atom_table = self.kernel.state().arc_atom_table();
                     let built = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(

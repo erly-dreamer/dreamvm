@@ -42,19 +42,11 @@ impl<D, R> Drop for BorrowedCallSources<D, R> {
     }
 }
 
-pub(crate) enum ProcessRequestDestination {
-    Direct(dreamvm_node_substrate::SendDest),
-    Resolve {
-        module: Atom,
-        name: dreamvm_nif::EncodeRecipe,
-    },
-}
-
 pub(crate) enum ProcessRequestDestinationTransfer {
     Direct(dreamvm_node_substrate::SendDest),
     Resolve {
         module: Atom,
-        name: dreamvm_nif::EncodeRecipeTransfer,
+        name: Box<[dreamvm_nif::EncodeRecipeTransfer; 1]>,
     },
 }
 
@@ -64,7 +56,7 @@ pub(crate) fn prepare_native_process_request<D, R>(
     pid: &DreamPid,
     destination: D,
     request: R,
-) -> Result<PendingNativeProcessRequest, dreamvm_messaging::ProcessCallError>
+) -> Result<PreparedNativeProcessRequest, dreamvm_messaging::ProcessCallError>
 where
     D: IntoDest,
     R: Encode,
@@ -73,67 +65,90 @@ where
         retire_native_home_value((destination, request));
         return Err(dreamvm_messaging::ProcessCallError::Closed);
     };
-    let destination = match process_request_destination(destination.into_dest(), effects) {
-        Ok(destination) => destination,
+    let mut storage = Vec::new();
+    if storage.try_reserve_exact(1).is_err() || storage.capacity() != 1 {
+        let destination_retirement =
+            retire_process_request_input(&mailbox, effects, pid, destination);
+        let request_retirement = retire_process_request_input(&mailbox, effects, pid, request);
+        destination_retirement.and(request_retirement)?;
+        return Err(dreamvm_messaging::ProcessCallError::EncodingUnavailable);
+    }
+    let destination =
+        match process_request_destination(destination.into_dest(), &mailbox, effects, pid) {
+            Ok(destination) => destination,
+            Err(error) => {
+                let retirement = retire_process_request_input(&mailbox, effects, pid, request);
+                return Err(retirement.err().unwrap_or(error));
+            }
+        };
+    let reference = fresh_process_ref(effects.identity_domain());
+    let source = match prepare_process_request_source(effects, &mailbox, pid, &reference, request) {
+        Ok(source) => source,
         Err(error) => {
-            let retirement = retire_process_request_input(&mailbox, effects, pid, request);
+            let retirement = retire_process_request_input(&mailbox, effects, pid, destination);
             return Err(retirement.err().unwrap_or(error));
         }
     };
-    let reference = fresh_process_ref(effects.identity_domain());
-    let source = prepare_process_request_source(effects, &mailbox, pid, &reference, request)?;
-    Ok(PendingNativeProcessRequest::new(
+    storage.push(PendingNativeProcessRequest::new(
         mailbox,
         effects.clone(),
         pid.clone(),
-        destination.into_transfer(),
+        destination,
         reference,
         source,
-    ))
-}
-
-impl ProcessRequestDestination {
-    pub(crate) fn into_transfer(self) -> ProcessRequestDestinationTransfer {
-        match self {
-            Self::Direct(destination) => ProcessRequestDestinationTransfer::Direct(destination),
-            Self::Resolve { module, name } => ProcessRequestDestinationTransfer::Resolve {
-                module,
-                name: name.into_transfer(),
-            },
-        }
-    }
+    ));
+    let storage = storage
+        .into_boxed_slice()
+        .try_into()
+        .ok()
+        .expect("one preadmitted native request");
+    Ok(PreparedNativeProcessRequest(storage))
 }
 
 pub(crate) fn process_request_destination(
     destination: Dest,
+    mailbox: &NativeMailbox,
     effects: &RuntimeHostEffects,
-) -> Result<ProcessRequestDestination, dreamvm_messaging::ProcessCallError> {
+    pid: &DreamPid,
+) -> Result<ProcessRequestDestinationTransfer, dreamvm_messaging::ProcessCallError> {
+    use ProcessRequestDestinationTransfer::Direct;
     use dreamvm_messaging::ProcessCallError;
     use dreamvm_node_substrate::SendDest;
 
-    Ok(match destination {
+    let (module, name) = match destination {
         Dest::Pid(pid) if pid.local_parts(effects.identity_domain()).is_some() => {
-            ProcessRequestDestination::Direct(SendDest::LocalPid(pid))
+            return Ok(Direct(SendDest::LocalPid(pid)));
         }
-        Dest::Pid(pid) => ProcessRequestDestination::Direct(SendDest::RemotePid(pid)),
-        Dest::Name(name) => ProcessRequestDestination::Direct(SendDest::LocalName(name)),
+        Dest::Pid(pid) => return Ok(Direct(SendDest::RemotePid(pid))),
+        Dest::Name(name) => return Ok(Direct(SendDest::LocalName(name))),
         Dest::NameOnNode(name, node) if node == effects.live_node() => {
-            ProcessRequestDestination::Direct(SendDest::LocalName(name))
+            return Ok(Direct(SendDest::LocalName(name)));
         }
         Dest::NameOnNode(name, node) => {
-            ProcessRequestDestination::Direct(SendDest::RemoteName { node, name })
+            return Ok(Direct(SendDest::RemoteName { node, name }));
         }
-        Dest::Global(name) => ProcessRequestDestination::Resolve {
-            module: Atom::known("global"),
-            name,
-        },
-        Dest::Via(module, name) => ProcessRequestDestination::Resolve { module, name },
+        Dest::Global(name) => (Atom::known("global"), name),
+        Dest::Via(module, name) => (module, name),
         Dest::Alias(_) => {
             return Err(ProcessCallError::Unroutable(
                 dreamvm_messaging::UnroutableDest,
             ));
         }
-    })
+    };
+    // Keep the exact name recipe in the same fallibly admitted holder through
+    // resolver suspension and ordinary scalar argument installation.
+    let mut storage = Vec::new();
+    if storage.try_reserve_exact(1).is_err() || storage.capacity() != 1 {
+        retire_process_request_input(mailbox, effects, pid, name)?;
+        return Err(ProcessCallError::EncodingUnavailable);
+    }
+    storage.push(name.into_transfer());
+    let name = storage
+        .into_boxed_slice()
+        .try_into()
+        .ok()
+        .expect("one preadmitted request resolver name");
+    Ok(ProcessRequestDestinationTransfer::Resolve { module, name })
 }
 
 pub(crate) fn prepare_process_request_source<R: Encode>(
@@ -198,6 +213,31 @@ pub(crate) fn process_request_deadline(
     timeout: dreamvm_messaging::Timeout,
 ) -> Result<Option<std::time::Instant>, dreamvm_messaging::ProcessCallError> {
     timeout.deadline_from_now()
+}
+
+// Common successful preparation custody for process homes and service actions.
+// Refusals stay inline, while the original request state uses one admitted box.
+pub(crate) struct PreparedNativeProcessRequest(Box<[PendingNativeProcessRequest; 1]>);
+
+impl PreparedNativeProcessRequest {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        ProcessRequestDestinationTransfer,
+        DreamRef,
+        dreamvm_nif::EncodeRecipeTransfer,
+    ) {
+        let [pending] = *self.0;
+        pending.into_parts()
+    }
+
+    pub(crate) async fn await_reply(
+        self,
+        timeout: dreamvm_messaging::Timeout,
+    ) -> Result<OwnedTerm, dreamvm_messaging::ProcessCallError> {
+        let [pending] = *self.0;
+        pending.await_reply(timeout).await
+    }
 }
 
 pub(crate) struct PendingNativeProcessRequest {
@@ -300,9 +340,8 @@ impl PendingNativeProcessRequest {
                     module,
                     function: Atom::known("whereis_name"),
                 };
-                let arguments = dreamvm_node_substrate::ProcessApplyArguments::PreparedOne {
-                    recipe: Box::new(name),
-                };
+                let arguments =
+                    dreamvm_node_substrate::ProcessApplyArguments::PreparedOne { recipe: name };
                 let resolved = match mailbox.apply(&effects, &pid, target, arguments, true).await {
                     Ok(resolved) => resolved,
                     Err(error) => {
@@ -486,9 +525,12 @@ pub(crate) fn retire_process_apply_arguments(
             }
         }
         ProcessApplyArguments::Encoded { source, .. } => retire_native_home_value(source),
-        ProcessApplyArguments::Prepared { recipe, .. }
-        | ProcessApplyArguments::PreparedOne { recipe } => {
+        ProcessApplyArguments::Prepared { recipe, .. } => {
             drop(dreamvm_nif::imports::PreparedProcessImport::new(*recipe));
+        }
+        ProcessApplyArguments::PreparedOne { recipe } => {
+            let [recipe] = *recipe;
+            drop(dreamvm_nif::imports::PreparedProcessImport::new(recipe));
         }
     }
 }

@@ -980,7 +980,7 @@ pub struct CallApply<S> {
 pub struct CallRequest<S> {
     pub(crate) state: S,
     pub(crate) pending: Result<
-        crate::process_tier::PendingNativeProcessRequest,
+        crate::process_tier::PreparedNativeProcessRequest,
         dreamvm_messaging::ProcessCallError,
     >,
     pub(crate) timeout: dreamvm_messaging::Timeout,
@@ -1058,7 +1058,7 @@ pub struct ActionApply<S> {
 pub struct ActionRequest<S> {
     pub(crate) state: S,
     pub(crate) pending: Result<
-        crate::process_tier::PendingNativeProcessRequest,
+        crate::process_tier::PreparedNativeProcessRequest,
         dreamvm_messaging::ProcessCallError,
     >,
     pub(crate) timeout: dreamvm_messaging::Timeout,

@@ -557,6 +557,12 @@ its exact alias reply or matching monitor `DOWN`; timeout and abandonment
 retire already-published replies through the resident receive path before the
 context accepts another mailbox operation. Service actions retain state and
 the inbound reply capability until their request continuation returns.
+Successful caller preparation reserves one cold request holder before encoding
+or publication. Service actions retain that same holder; preparation errors
+remain inline and retire the original sources outside execution loans. Complex
+resolver names use a separately preadmitted scalar holder that moves intact
+through original-process apply without another allocation or encoding pass.
+Transient cancellation guards retain their existing inline source custody.
 
 Direct pid and local registered-name requests work in native-only runtimes.
 `global` and `via` resolve under the original pid, mailbox, and dictionary

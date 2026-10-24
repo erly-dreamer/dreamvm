@@ -152,6 +152,9 @@ no execution, scheduler, heap loan, acknowledgement or runtime handle.
 Native homes and cooperative fibers use this one vocabulary; node substrate
 reexports it and owns the upper completion transport. Runtime admission and
 callable dispatch remain interpreter and scheduler responsibilities.
+A prepared resolver scalar retains its exact recipe in a singleton holder
+admitted by caller preparation. The runtime moves that same holder into apply
+without allocating another transport or encoding the name again.
 
 ## Same-process request envelope
 

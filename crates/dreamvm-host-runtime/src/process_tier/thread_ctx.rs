@@ -763,7 +763,6 @@ impl ThreadCtx {
             request,
         )?;
         let (destination, reference, source) = pending.into_parts();
-        let mut source = Some(source);
         let destination = match destination {
             ProcessRequestDestinationTransfer::Direct(destination) => destination,
             ProcessRequestDestinationTransfer::Resolve { module, name } => {
@@ -771,9 +770,8 @@ impl ThreadCtx {
                     module,
                     function: Atom::known("whereis_name"),
                 };
-                let arguments = dreamvm_node_substrate::ProcessApplyArguments::PreparedOne {
-                    recipe: Box::new(name),
-                };
+                let arguments =
+                    dreamvm_node_substrate::ProcessApplyArguments::PreparedOne { recipe: name };
                 let resolved = match self.apply_arguments(target, arguments, true) {
                     Ok(resolved) => resolved,
                     Err(error) => {
@@ -781,7 +779,7 @@ impl ThreadCtx {
                             &self.mailbox,
                             &self.host_op_tx,
                             &self.pid,
-                            source.take().expect("the request source remains owned"),
+                            source,
                         )?;
                         return Err(process_request_resolve_error(error));
                     }
@@ -793,7 +791,7 @@ impl ThreadCtx {
                             &self.mailbox,
                             &self.host_op_tx,
                             &self.pid,
-                            source.take().expect("the request source remains owned"),
+                            source,
                         )?;
                         return Err(error);
                     }
@@ -811,12 +809,7 @@ impl ThreadCtx {
         let deadline = match process_request_deadline(timeout.into()) {
             Ok(deadline) => deadline,
             Err(error) => {
-                retire_process_request_source(
-                    &self.mailbox,
-                    &self.host_op_tx,
-                    &self.pid,
-                    source.take().expect("the request source remains owned"),
-                )?;
+                retire_process_request_source(&self.mailbox, &self.host_op_tx, &self.pid, source)?;
                 return Err(error);
             }
         };
@@ -825,7 +818,7 @@ impl ThreadCtx {
             &self.pid,
             reference,
             destination,
-            source.take().expect("one request source is published once"),
+            source,
             deadline,
         )?;
         crate::node::decode_native_process_request_reply(reply)

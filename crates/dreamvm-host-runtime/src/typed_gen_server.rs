@@ -711,7 +711,7 @@ pub struct TypedCallApply<R, S> {
 #[doc(hidden)]
 pub struct TypedCallRequest<R, S> {
     pending: Result<
-        crate::process_tier::PendingNativeProcessRequest,
+        crate::process_tier::PreparedNativeProcessRequest,
         dreamvm_messaging::ProcessCallError,
     >,
     timeout: dreamvm_messaging::Timeout,
@@ -1082,7 +1082,7 @@ pub struct TypedActionApply<S> {
 #[doc(hidden)]
 pub struct TypedActionRequest<S> {
     pending: Result<
-        crate::process_tier::PendingNativeProcessRequest,
+        crate::process_tier::PreparedNativeProcessRequest,
         dreamvm_messaging::ProcessCallError,
     >,
     timeout: dreamvm_messaging::Timeout,
@@ -1496,18 +1496,15 @@ pub trait HandleCall<R: Request>: Sized {
 pub struct SelectedTypedRequest<S> {
     state: S,
     pending: Result<
-        crate::process_tier::PendingNativeProcessRequest,
+        crate::process_tier::PreparedNativeProcessRequest,
         dreamvm_messaging::ProcessCallError,
     >,
     timeout: dreamvm_messaging::Timeout,
-    resume: Box<
-        dyn FnOnce(
-                S,
-                Result<OwnedTerm, dreamvm_messaging::ProcessCallError>,
-            ) -> TypedCallDispatch<S>
-            + Send,
-    >,
+    resume: Box<SelectedTypedRequestContinuation<S>>,
 }
+
+type SelectedTypedRequestContinuation<S> = dyn FnOnce(S, Result<OwnedTerm, dreamvm_messaging::ProcessCallError>) -> TypedCallDispatch<S>
+    + Send;
 
 #[doc(hidden)]
 #[allow(missing_docs)]
