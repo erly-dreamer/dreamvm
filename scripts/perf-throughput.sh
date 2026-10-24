@@ -295,13 +295,13 @@ erl_callext()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   io:format(\"result: ~p~ncompute_us: ~p~n\", [R, T2 - T1]),
   halt()."; }
 
-# BIF call_ext resolution loop: callext_bif_loop:run/2 -- a self-tail loop
-# whose body makes ONE call_ext erlang:++/2 (a BIF emitted as call_ext, not
-# gc_bif) per iteration. Unlike the `callext` row (which resolves to a USER
-# module and falls through the static BifTable), this row's MFA HITS the
-# static BifTable, so it is the end-to-end signal for the per-call BIF-
-# resolution cost the ExtFunc::bif_ref cache targets. Acc stays single-cell
-# (Acc ++ [] is identity), so the body is trivial.
+# BIF call_ext loop: callext_bif_loop:run/2 is a self-tail loop with one
+# erlang:++/2 CallExt per iteration. The default integer product projects the
+# canonical selected argument-forwarding provider for the single-cell Acc.
+# Each successful projection returns to the host invocation loop, which
+# verifies and charges the source before re-entering generated code. This row
+# measures that repeated boundary as well as the loop, not per-call BifTable
+# resolution or list copying.
 dream_callext_bif() { "$DREAM_BIN" run "$FIXTURES/callext_bif_loop.beam" \
                         'callext_bif_loop:run/2' "$CALLEXT_BIF_N" "[0]"; }
 erl_callext_bif()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "

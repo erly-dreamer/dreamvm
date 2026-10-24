@@ -1816,8 +1816,26 @@ fn execute(
                             .map(|remaining| (Ok(*result), reductions.saturating_sub(remaining))),
                         _ => None,
                     };
+                    #[cfg(test)]
+                    if result.is_none()
+                        && matches!(&call.operation, ProjectedCallOperation::Forward { .. })
+                    {
+                        observation::record_forward_miss(
+                            module.metadata.source_identity,
+                            call.source.offset.index(),
+                        );
+                    }
                     if let Some((value, cost)) = result {
                         let value = value?;
+                        #[cfg(test)]
+                        if matches!(&call.operation, ProjectedCallOperation::Forward { .. }) {
+                            observation::record_forward_projection(
+                                module.metadata.source_identity,
+                                call.source.offset.index(),
+                                entry_cost,
+                                cost,
+                            );
+                        }
                         x.fill(encode(NativeIntegerSlot::Nil)?);
                         x[0] = value;
                         metadata[0] = i64::from(reductions.saturating_sub(cost)) as u64;
@@ -1996,6 +2014,11 @@ fn execute(
     if status == 3
         && let Some(action) = packet.external_call(site.source())
     {
+        #[cfg(test)]
+        observation::record_forward_fallback(
+            module.metadata.source_identity,
+            site.source().offset.index(),
+        );
         loan.park_external_caller(action).map_err(|_| ())?;
         return Ok(NativeExit::External);
     }
@@ -2222,6 +2245,11 @@ pub(super) mod observation {
         pub opaque_aliases_valid: bool,
         pub opaque_root_relocated: bool,
         pub opaque_return_alias: Option<bool>,
+        pub forward_projections: u64,
+        pub forward_source_debits: i64,
+        pub forward_bif_debits: i64,
+        pub forward_misses: u64,
+        pub forward_fallbacks: u64,
         pub exits: [u64; 5],
     }
     #[derive(Clone, Copy)]
@@ -2229,12 +2257,13 @@ pub(super) mod observation {
         source: Option<RawBeamSha256>,
         capacity: usize,
         term_head: Option<(usize, u32)>,
+        forward_source_offset: Option<usize>,
         opaque_identity: Option<u64>,
         counts: Counts,
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,term_head:None,opaque_identity:None,counts:Counts{entered_child_stop:None,calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,opaque_alias_observations:0,opaque_aliases_valid:true,opaque_root_relocated:false,opaque_return_alias:None,exits:[0;5]}
+            source:None,capacity:256,term_head:None,forward_source_offset:None,opaque_identity:None,counts:Counts{entered_child_stop:None,calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,opaque_alias_observations:0,opaque_aliases_valid:true,opaque_root_relocated:false,opaque_return_alias:None,forward_projections:0,forward_source_debits:0,forward_bif_debits:0,forward_misses:0,forward_fallbacks:0,exits:[0;5],}
         }) };
     }
     pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
@@ -2242,6 +2271,7 @@ pub(super) mod observation {
             source: Some(source),
             capacity,
             term_head: None,
+            forward_source_offset: None,
             opaque_identity: None,
             counts: Counts {
                 entered_child_stop: None,
@@ -2257,9 +2287,20 @@ pub(super) mod observation {
                 opaque_aliases_valid: true,
                 opaque_root_relocated: false,
                 opaque_return_alias: None,
+                forward_projections: 0,
+                forward_source_debits: 0,
+                forward_bif_debits: 0,
+                forward_misses: 0,
+                forward_fallbacks: 0,
                 exits: [0; 5],
             },
         });
+    }
+    pub(in crate::native_code_service) fn begin_forward(source: RawBeamSha256, call_offset: usize) {
+        begin(source, 256);
+        let mut watch = WATCH.get();
+        watch.forward_source_offset = Some(call_offset);
+        WATCH.set(watch);
     }
     pub(super) fn record_opaque_alias(source: BeamSourceIdentity, evidence: Option<(bool, u64)>) {
         let mut watch = WATCH.get();
@@ -2326,6 +2367,40 @@ pub(super) mod observation {
             watch.counts.term_calls += 1;
             watch.counts.term_pending += u64::from(status == 1);
             watch.counts.term_returns += u64::from(status == 0);
+            WATCH.set(watch);
+        }
+    }
+    pub(super) fn record_forward_projection(
+        source: BeamSourceIdentity,
+        call_offset: usize,
+        source_debit: i32,
+        total_debit: i32,
+    ) {
+        let mut watch = WATCH.get();
+        if matches!(source, BeamSourceIdentity::RawBeam(source) if Some(source) == watch.source)
+            && watch.forward_source_offset == Some(call_offset)
+        {
+            watch.counts.forward_projections += 1;
+            watch.counts.forward_source_debits += i64::from(source_debit);
+            watch.counts.forward_bif_debits += i64::from(total_debit) - i64::from(source_debit);
+            WATCH.set(watch);
+        }
+    }
+    pub(super) fn record_forward_miss(source: BeamSourceIdentity, call_offset: usize) {
+        let mut watch = WATCH.get();
+        if matches!(source, BeamSourceIdentity::RawBeam(source) if Some(source) == watch.source)
+            && watch.forward_source_offset == Some(call_offset)
+        {
+            watch.counts.forward_misses += 1;
+            WATCH.set(watch);
+        }
+    }
+    pub(super) fn record_forward_fallback(source: BeamSourceIdentity, call_offset: usize) {
+        let mut watch = WATCH.get();
+        if matches!(source, BeamSourceIdentity::RawBeam(source) if Some(source) == watch.source)
+            && watch.forward_source_offset == Some(call_offset)
+        {
+            watch.counts.forward_fallbacks += 1;
             WATCH.set(watch);
         }
     }

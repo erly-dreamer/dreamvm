@@ -182,6 +182,16 @@ charges the invocation. Changed epochs, insufficient budget and argument
 rejection retain ordinary dispatch. No separate counter update kernel or
 retained resource provider is introduced. Rejected arguments can repeat pure
 validation when the ordinary path publishes their exception.
+
+The real `callext_bif_loop` fixture exercises this forwarding path through the
+ordinary default Scheduler, including cold nomination rather than a direct
+service request. Its singleton `[0] ++ []` case checks the exact CallExt
+source, generated exits, source debit and whole-call reduction total against
+an independent interpreter run. A multi-cell input checks that a declined
+projection keeps the original BIF fallback and reduction total. These controls
+qualify the current default consumer path; they do not measure per-call BIF
+lookup cost or establish broader performance recovery.
+
 Physical publication checks join each store to its recorded emitted word;
 the interpreter requalifies resident words before publication. This spike's
 focused yield, deoptimization and word/error checks do not establish complete

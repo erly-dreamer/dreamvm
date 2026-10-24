@@ -9330,6 +9330,318 @@ mod tests {
         panic!("real native fib did not finish within its bounded scheduler steps")
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit",
+        not(feature = "prepared-effect-loop-jit"),
+        not(feature = "scoped-term-control-jit")
+    ))]
+    #[test]
+    fn real_scheduler_default_integer_append_projects_and_falls_back() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        use erly_etf::Term;
+
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("callext_bif_loop", &bifs);
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real append fixture source"),
+        };
+        let head = module
+            .functions
+            .iter()
+            .find(|head| {
+                head.arity == 2
+                    && module
+                        .atom_image
+                        .get(head.name)
+                        .is_some_and(|name| name.as_str() == "run")
+            })
+            .expect("real exported append loop head");
+        let entry_ip = *module
+            .label_offsets
+            .get(&head.entry)
+            .expect("original append loop entry");
+        let arity = head.arity;
+        let append_offset = module
+            .instructions
+            .iter()
+            .position(|instruction| {
+                matches!(instruction, dreamvm_ir::Instruction::CallExt { dest, .. }
+                    if module.atom_image.get(dest.module).unwrap().as_str() == "erlang"
+                        && module.atom_image.get(dest.function).unwrap().as_str() == "++"
+                        && dest.arity == 2)
+            })
+            .expect("original append CallExt source");
+
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider.upgrade().expect("original integer service owner");
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("ordinary default integer product scheduler");
+        let interpreter_module = Arc::clone(&module);
+        let activated = scheduler
+            .activate_portable_module(Arc::clone(&module))
+            .expect("ordinary append module publication");
+        let run = scheduler.atom_table().intern("run").expect("run atom");
+        // This fixture wrapper reaches the ready loop head through an
+        // ordinary local call.
+        let call_run = scheduler
+            .atom_table()
+            .intern("call_run")
+            .expect("call_run atom");
+        let singleton = Term::List {
+            elements: vec![Term::SmallInteger(0)],
+            tail: Box::new(Term::Nil),
+        };
+        let initially_ready = {
+            let callable = scheduler
+                .code_server()
+                .admit_current_module(&Atom::known("callext_bif_loop"))
+                .expect("ordinary activated append generation");
+            service.integer_entry_ready(&callable, entry_ip, arity)
+        };
+        assert!(!initially_ready, "the fixture is not prebuilt by the test");
+
+        // Each ordinary direct entry is one real cold observation. Exercise
+        // the append edge while reaching the existing nomination threshold.
+        let mut ready = false;
+        for _ in 0..INTEGER_COLD_OBSERVATIONS {
+            let warmup = scheduler
+                .prepare_selected_direct_entry(run.clone(), &[Term::Integer(1), singleton.clone()])
+                .expect("ordinary warmup entry");
+            let warmup_pid = scheduler
+                .try_spawn_activated_boot_driver(Arc::clone(&activated), warmup)
+                .expect("ordinary warmup process");
+            execution_word_invocation::observation::begin_forward(source, append_offset);
+            let mut warmup_result = None;
+            for _ in 0..10000 {
+                match scheduler.run_one() {
+                    RunResult::Exited(owner, SchedulerExitReason::Normal, value)
+                        if owner == warmup_pid =>
+                    {
+                        warmup_result =
+                            Some(dreamvm_etf::owned_to_etf(value).expect("warmup result"));
+                        break;
+                    }
+                    RunResult::Exception(owner, error) if owner == warmup_pid => {
+                        panic!("real integer nomination warmup raised: {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                warmup_result.expect("ordinary warmup completes"),
+                singleton,
+                "the warmup preserves the input list"
+            );
+            ready = {
+                let callable = scheduler
+                    .code_server()
+                    .admit_current_module(&Atom::known("callext_bif_loop"))
+                    .expect("ordinary activated append generation");
+                service.integer_entry_ready(&callable, entry_ip, arity)
+            };
+            if ready {
+                break;
+            }
+        }
+
+        if !ready {
+            let build_pending = {
+                let state = lock(&service.inner.state);
+                state
+                    .find_integer_head(source, entry_ip, arity)
+                    .is_some_and(|slot| {
+                        matches!(&state.entry(slot).state, EntryState::Building { .. })
+                    })
+            };
+            ready = {
+                let callable = scheduler
+                    .code_server()
+                    .admit_current_module(&Atom::known("callext_bif_loop"))
+                    .expect("ordinary activated append generation");
+                service.integer_entry_ready(&callable, entry_ip, arity)
+            };
+            assert!(
+                ready || build_pending,
+                "ordinary Scheduler nomination admits the selected worker build"
+            );
+        }
+
+        // Only the queued worker's publication may consume this bounded wait.
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready {
+            ready = {
+                let callable = scheduler
+                    .code_server()
+                    .admit_current_module(&Atom::known("callext_bif_loop"))
+                    .expect("ordinary activated append generation");
+                service.integer_entry_ready(&callable, entry_ip, arity)
+            };
+            assert!(
+                ready || Instant::now() < ready_deadline,
+                "ordinary Scheduler nomination publishes the default integer head"
+            );
+            if !ready {
+                std::thread::yield_now();
+            }
+        }
+
+        let iterations = 4_i32;
+        let iteration_count = u64::try_from(iterations).expect("positive loop count");
+        let multiple = Term::List {
+            elements: vec![Term::SmallInteger(0), Term::SmallInteger(1)],
+            tail: Box::new(Term::Nil),
+        };
+        let (native_reductions, fallback_native_reductions) = {
+            let mut run_case = |iterations: i32, accumulator: &Term| {
+                let entry = scheduler
+                    .prepare_selected_direct_entry(
+                        call_run.clone(),
+                        &[Term::Integer(iterations), accumulator.clone()],
+                    )
+                    .expect("ordinary append loop entry");
+                let pid = scheduler
+                    .try_spawn_activated_boot_driver(Arc::clone(&activated), entry)
+                    .expect("ordinary append loop process");
+                let reductions_before =
+                    scheduler.vm_registries().runtime_metrics.reductions_total();
+                execution_word_invocation::observation::begin_forward(source, append_offset);
+                let mut result = None;
+                for _ in 0..10000 {
+                    match scheduler.run_one() {
+                        RunResult::Exited(owner, SchedulerExitReason::Normal, value)
+                            if owner == pid =>
+                        {
+                            result = Some(dreamvm_etf::owned_to_etf(value).expect("loop result"));
+                            break;
+                        }
+                        RunResult::Exited(owner, reason, _) if owner == pid => {
+                            panic!("real append loop exited abnormally: {reason:?}")
+                        }
+                        RunResult::Exception(owner, error) if owner == pid => {
+                            panic!("real append loop raised: {error:?}")
+                        }
+                        _ => {}
+                    }
+                }
+                (
+                    result.expect("bounded real append loop completes"),
+                    execution_word_invocation::observation::snapshot(),
+                    scheduler.vm_registries().runtime_metrics.reductions_total()
+                        - reductions_before,
+                )
+            };
+
+            let (actual, forwarded, native_reductions) = run_case(iterations, &singleton);
+            assert_eq!(actual, singleton, "append returns the original opaque list");
+            assert_eq!(
+                forwarded.forward_projections, iteration_count,
+                "{forwarded:?}"
+            );
+            assert_eq!(forwarded.forward_source_debits, i64::from(iterations));
+            assert_eq!(forwarded.forward_bif_debits, 0);
+            assert_eq!(forwarded.forward_misses, 0);
+            assert_eq!(forwarded.forward_fallbacks, 0);
+            assert_eq!(forwarded.exits[3], iteration_count, "{forwarded:?}");
+            assert_eq!(forwarded.exits[0], 1, "the generated loop returns once");
+            assert_eq!(forwarded.calls, iteration_count + 1, "{forwarded:?}");
+
+            let (actual, fallback, fallback_native_reductions) = run_case(1, &multiple);
+            assert_eq!(actual, multiple, "the original BIF path preserves the list");
+            assert_eq!(fallback.forward_projections, 0, "{fallback:?}");
+            assert_eq!(fallback.forward_misses, 1, "{fallback:?}");
+            assert_eq!(fallback.forward_fallbacks, 1, "{fallback:?}");
+            (native_reductions, fallback_native_reductions)
+        };
+
+        let mut interpreter_bifs = BifTable::new();
+        interpreter_bifs.extend_process_bif_resolver();
+        let interpreter_environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut interpreter = Scheduler::with_environment(
+            dreamvm_atom_table::AtomTable::default(),
+            interpreter_bifs,
+            interpreter_environment,
+        )
+        .expect("ordinary interpreter control scheduler");
+        let interpreter_activated = interpreter
+            .activate_portable_module(interpreter_module)
+            .expect("interpreter append module publication");
+        let interpreter_call_run = interpreter
+            .atom_table()
+            .intern("call_run")
+            .expect("interpreter call_run atom");
+        let mut run_interpreter_case = |iterations: i32, accumulator: &Term| {
+            let entry = interpreter
+                .prepare_selected_direct_entry(
+                    interpreter_call_run.clone(),
+                    &[Term::Integer(iterations), accumulator.clone()],
+                )
+                .expect("interpreter append loop entry");
+            let pid = interpreter
+                .try_spawn_activated_boot_driver(Arc::clone(&interpreter_activated), entry)
+                .expect("interpreter append loop process");
+            let reductions_before = interpreter
+                .vm_registries()
+                .runtime_metrics
+                .reductions_total();
+            let mut result = None;
+            for _ in 0..10000 {
+                match interpreter.run_one() {
+                    RunResult::Exited(owner, SchedulerExitReason::Normal, value)
+                        if owner == pid =>
+                    {
+                        result = Some(dreamvm_etf::owned_to_etf(value).expect("control result"));
+                        break;
+                    }
+                    RunResult::Exited(owner, reason, _) if owner == pid => {
+                        panic!("interpreter append loop exited abnormally: {reason:?}")
+                    }
+                    RunResult::Exception(owner, error) if owner == pid => {
+                        panic!("interpreter append loop raised: {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+            (
+                result.expect("bounded interpreter append loop completes"),
+                interpreter
+                    .vm_registries()
+                    .runtime_metrics
+                    .reductions_total()
+                    - reductions_before,
+            )
+        };
+        let (interpreter_actual, interpreter_reductions) =
+            run_interpreter_case(iterations, &singleton);
+        assert_eq!(interpreter_actual, singleton);
+        assert_eq!(
+            native_reductions, interpreter_reductions,
+            "forwarding preserves the whole-call reduction total"
+        );
+        let (interpreter_actual, interpreter_fallback_reductions) =
+            run_interpreter_case(1, &multiple);
+        assert_eq!(interpreter_actual, multiple);
+        assert_eq!(
+            fallback_native_reductions, interpreter_fallback_reductions,
+            "a declined projection preserves the ordinary fallback reduction total"
+        );
+    }
+
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
     #[test]
