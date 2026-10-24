@@ -178,7 +178,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .current_process()
             .expect("an active BEAM scope owns its current process")
             .pid;
-        prepare_selected_send_destination_in(self.context.state, sender, target, policy)
+        let runtime_owner = self.context.residents.identity_runtime_owner();
+        prepare_selected_send_destination_in(
+            self.context.state,
+            sender,
+            target,
+            policy,
+            runtime_owner,
+        )
     }
 
     /// Prepare the exact synthetic `erlang:send/2` badarg without publishing
@@ -490,7 +497,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Ok(snapshot) => snapshot,
             Err(failure) => return Err(RunningResidentSendSettlement::Fatal(failure)),
         };
-        if selected_send_noconnect_short_circuit(self.context.state, vm, &target, policy) {
+        if selected_send_noconnect_short_circuit(
+            self.context.state,
+            vm,
+            &target,
+            policy,
+            self.context.residents.identity_runtime_owner(),
+        ) {
             if let Err(failure) = task.interp.validate_selected_send_completion(&request) {
                 return Err(RunningResidentSendSettlement::Fatal(failure));
             }

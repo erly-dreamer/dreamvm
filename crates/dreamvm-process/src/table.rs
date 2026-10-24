@@ -2046,7 +2046,8 @@ impl PackedLocalPidKey {
 /// The packed map key alone is not authority: independently constructed VMs can
 /// mint the same visible `(id, serial)` pair. This token retains the validating
 /// domain so a key minted by one VM cannot address a colliding process in
-/// another VM. Construction remains behind [`ProcessTable::local_pid_key`].
+/// another VM. Construction requires a named validation method; runtime callers
+/// may also supply the exact active VM owner they already hold.
 ///
 /// Process-table storage still uses an eight-byte packed key; only callers that
 /// explicitly cache lookup authority retain this compact domain handle.
@@ -2062,6 +2063,21 @@ impl LocalPidKey {
     #[must_use]
     pub fn validated(domain: &VmIdentityDomain, pid: &Pid) -> Option<Self> {
         let (id, serial) = pid.local_parts(domain)?;
+        Some(Self {
+            domain: domain.clone(),
+            packed: PackedLocalPidKey::from_parts(id, serial),
+        })
+    }
+
+    /// Mint a compact key while borrowing the VM's original runtime owner.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn validated_in_runtime(
+        domain: &VmIdentityDomain,
+        pid: &Pid,
+        owner: &VmIdentityRuntimeOwner,
+    ) -> Option<Self> {
+        let (id, serial) = pid.local_parts_in_runtime(domain, owner)?;
         Some(Self {
             domain: domain.clone(),
             packed: PackedLocalPidKey::from_parts(id, serial),
@@ -7636,6 +7652,25 @@ impl ProcessState {
             })
     }
 
+    /// Resolve and prepare a resident destination while borrowing the original
+    /// runtime owner. Route freshness and ingress admission use the same path.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller maps route or reservation refusal to its selected lifecycle terminal"
+    )]
+    pub fn prepare_resident_delivery_route_in_runtime(
+        &self,
+        target: &Pid,
+        owner: &VmIdentityRuntimeOwner,
+    ) -> Result<Option<PreparedResidentDeliveryRoute>, ()> {
+        self.prepare_direct_pid_delivery_route_in_runtime(target, owner)
+            .map(|route| match route {
+                PreparedDirectPidDeliveryRoute::Foreign => None,
+                PreparedDirectPidDeliveryRoute::Local(route) => route,
+            })
+    }
+
     /// Classify and prepare a direct PID destination from one canonical route
     /// observation. Publication still revalidates the original ingress epoch.
     #[doc(hidden)]
@@ -7647,9 +7682,44 @@ impl ProcessState {
         &self,
         target: &Pid,
     ) -> Result<PreparedDirectPidDeliveryRoute, ()> {
-        let route = match self.pid_directory.resolve_route(target) {
+        self.prepare_direct_pid_delivery_route_from_resolution(
+            target,
+            self.pid_directory.resolve_route(target),
+            || self.pid_directory.live_set().contains(target),
+        )
+    }
+
+    /// Classify and prepare a PID route under the original runtime owner.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the caller retains its whole send transaction on admission refusal"
+    )]
+    pub fn prepare_direct_pid_delivery_route_in_runtime(
+        &self,
+        target: &Pid,
+        owner: &VmIdentityRuntimeOwner,
+    ) -> Result<PreparedDirectPidDeliveryRoute, ()> {
+        self.prepare_direct_pid_delivery_route_from_resolution(
+            target,
+            self.pid_directory.resolve_route_in_runtime(target, owner),
+            || {
+                self.pid_directory
+                    .live_set()
+                    .contains_in_runtime(target, owner)
+            },
+        )
+    }
+
+    fn prepare_direct_pid_delivery_route_from_resolution(
+        &self,
+        target: &Pid,
+        resolution: Result<ResolvedPidRoute, crate::PidMigrationError>,
+        live_when_routes_disabled: impl FnOnce() -> bool,
+    ) -> Result<PreparedDirectPidDeliveryRoute, ()> {
+        let route = match resolution {
             Err(crate::PidMigrationError::RoutesDisabled) => {
-                Ok(self.pid_directory.live_set().contains(target).then(|| {
+                Ok(live_when_routes_disabled().then(|| {
                     PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::OwnerLocal(
                         target.clone(),
                     ))
@@ -11927,6 +11997,20 @@ impl ProcessState {
                 .is_priority(alias)
     }
 
+    /// Whether `alias` is a live priority alias while borrowing the original
+    /// runtime owner for this VM.
+    #[doc(hidden)]
+    pub fn is_priority_alias_in_runtime(
+        &self,
+        alias: &DreamRef,
+        owner: &VmIdentityRuntimeOwner,
+    ) -> bool {
+        self.alias_table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_priority_in_runtime(alias, owner)
+    }
+
     /// Whether this local owner has a published priority process alias.
     /// The scalar observation releases the registry guard before returning.
     #[doc(hidden)]
@@ -11947,6 +12031,20 @@ impl ProcessState {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(alias)
+    }
+
+    /// Resolve a local process alias while borrowing the original runtime
+    /// owner. Registry membership is still checked under its usual read lock.
+    #[doc(hidden)]
+    pub fn resolve_alias_in_runtime(
+        &self,
+        alias: &DreamRef,
+        owner: &VmIdentityRuntimeOwner,
+    ) -> Option<Pid> {
+        self.alias_table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_in_runtime(alias, owner)
     }
 
     /// Resolve one selected inbound alias exit under one registry snapshot.
@@ -16770,6 +16868,23 @@ mod selected_tests {
             Arc::new(PendingWorkDefaultsStore::new()),
             crate::ProcessLimit::new(64).expect("the fixture process limit is valid"),
         )
+    }
+
+    #[test]
+    fn runtime_owner_pid_key_keeps_exact_internal_provenance() {
+        let domain = VmIdentityDomain::new();
+        let owner = VmIdentityRuntimeOwner::new(domain.clone());
+        let foreign = VmIdentityDomain::new();
+        let foreign_owner = VmIdentityRuntimeOwner::new(foreign.clone());
+        let pid = domain.mint_pid(11, 2).unwrap();
+        let external = Pid::external(pid.to_erly());
+
+        let key = LocalPidKey::validated_in_runtime(&domain, &pid, &owner)
+            .expect("the original owner qualifies its local pid");
+        assert_eq!(key.local_parts(&domain), Some((11, 2)));
+        assert!(LocalPidKey::validated_in_runtime(&domain, &pid, &foreign_owner).is_none());
+        assert!(LocalPidKey::validated_in_runtime(&foreign, &pid, &foreign_owner).is_none());
+        assert!(LocalPidKey::validated_in_runtime(&domain, &external, &owner).is_none());
     }
 
     /// Take one category of the claim, unwrapped from its stamps.

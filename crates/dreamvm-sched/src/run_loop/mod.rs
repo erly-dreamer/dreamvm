@@ -6666,9 +6666,10 @@ impl Scheduler {
                 // retain it across scheduler entry, accounting, and common result
                 // paths. The interpreter receives the same key below; no separate
                 // process borrow or lifecycle authority escapes dispatch.
-                let current_pid_key = dreamvm_process::LocalPidKey::validated(
+                let current_pid_key = dreamvm_process::LocalPidKey::validated_in_runtime(
                     active_kernel.identity_domain(),
                     &erl_pid,
+                    identity_runtime_owner,
                 )
                 .expect("a scheduler slot always runs a local process");
 
@@ -8262,11 +8263,12 @@ impl Scheduler {
                                             &mut heap_scope,
                                         );
                                         let resident_ops =
-                                            ResidentOps::bind_callbacks_with_current_heap(
+                                            ResidentOps::bind_callbacks_with_current_heap_in_runtime(
                                                 &mut resident_backend,
                                                 CurrentResident::new(&erl_pid, &current_pid_key),
                                                 &term_context,
                                                 slot_requests,
+                                                identity_runtime_owner,
                                             );
                                         let (port_table, pending_halt, quiet_io) =
                                             slot.io.split_native_quiet();

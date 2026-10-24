@@ -88,6 +88,15 @@ impl IdentityOrigin {
         )
     }
 
+    fn local_in_runtime(
+        &self,
+        domain: &VmIdentityDomain,
+        owner: &crate::VmIdentityRuntimeOwner,
+    ) -> bool {
+        owner.belongs_to_vm(domain)
+            && matches!(self, Self::Internal(origin) if origin.same_vm(domain))
+    }
+
     fn is_internal(&self) -> bool {
         matches!(self, Self::Internal(_))
     }
@@ -287,9 +296,9 @@ impl Pid {
         domain: &VmIdentityDomain,
         owner: &crate::VmIdentityRuntimeOwner,
     ) -> Option<(u32, u32)> {
-        (owner.belongs_to_vm(domain)
-            && matches!(&self.origin, IdentityOrigin::Internal(origin) if origin.same_vm(domain)))
-        .then_some((self.id, self.serial))
+        self.origin
+            .local_in_runtime(domain, owner)
+            .then_some((self.id, self.serial))
     }
 
     /// Whether this External pid retains `lease`.
@@ -629,6 +638,21 @@ impl Ref {
         self.origin.local(domain).then_some(self.ids())
     }
 
+    /// Project reference words while borrowing this VM's original runtime
+    /// owner. The owner excludes identity terminalization for this borrow;
+    /// alias membership and process liveness still require their usual checks.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn local_parts_in_runtime(
+        &self,
+        domain: &VmIdentityDomain,
+        owner: &crate::VmIdentityRuntimeOwner,
+    ) -> Option<&[u32]> {
+        self.origin
+            .local_in_runtime(domain, owner)
+            .then_some(self.ids())
+    }
+
     #[doc(hidden)]
     #[must_use]
     pub fn beam_heap_words(&self) -> u64 {
@@ -891,13 +915,49 @@ mod tests {
         let foreign = VmIdentityDomain::new();
         let foreign_owner = VmIdentityRuntimeOwner::new(foreign.clone());
         let pid = domain.mint_pid(7, 2).unwrap();
+        let external_pid = Pid::external(pid.to_erly());
         assert_eq!(pid.local_parts_in_runtime(&domain, &owner), Some((7, 2)));
         assert_eq!(pid.local_parts_in_runtime(&domain, &foreign_owner), None);
         assert_eq!(pid.local_parts_in_runtime(&foreign, &foreign_owner), None);
+        assert_eq!(external_pid.to_erly(), pid.to_erly());
+        assert_eq!(
+            external_pid.local_parts_in_runtime(&domain, &owner),
+            None,
+            "matching wire fields do not turn an external pid into local provenance"
+        );
         assert_eq!(pid.local_parts(&domain), Some((7, 2)));
         drop(owner);
         assert_eq!(pid.local_parts(&domain), None);
         assert_eq!(pid.local_parts_in_runtime(&domain, &foreign_owner), None);
+    }
+
+    #[test]
+    fn runtime_owner_reference_projection_requires_exact_internal_origin() {
+        let domain = VmIdentityDomain::new();
+        let owner = VmIdentityRuntimeOwner::new(domain.clone());
+        let foreign = VmIdentityDomain::new();
+        let foreign_owner = VmIdentityRuntimeOwner::new(foreign.clone());
+        let reference = domain.mint_ref([7, 2, 1]).unwrap();
+        let external = Ref::external(reference.to_erly());
+        let foreign_reference = foreign.mint_ref([7, 2, 1]).unwrap();
+
+        assert_eq!(
+            reference.local_parts_in_runtime(&domain, &owner),
+            Some(&[7, 2, 1][..])
+        );
+        assert_eq!(
+            reference.local_parts_in_runtime(&domain, &foreign_owner),
+            None
+        );
+        assert_eq!(
+            foreign_reference.local_parts_in_runtime(&domain, &owner),
+            None
+        );
+        assert_eq!(external.to_erly(), reference.to_erly());
+        assert_eq!(external.local_parts_in_runtime(&domain, &owner), None);
+
+        drop(owner);
+        assert_eq!(reference.local_parts(&domain), None);
     }
 
     fn identity_hash(term: &impl std::hash::Hash) -> u64 {

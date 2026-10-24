@@ -626,6 +626,7 @@ impl SlotRequestBinding<'_> {
 pub struct ResidentOps<'a, 'heap> {
     backend: &'a mut dyn ResidentBackend,
     current: Option<CurrentResident<'a>>,
+    runtime_owner: Option<&'a dreamvm_term::VmIdentityRuntimeOwner>,
 
     current_heap: Option<&'a ProcessTermContext<'heap>>,
     slot_requests: SlotRequestBinding<'a>,
@@ -658,14 +659,20 @@ enum NativeMailboxOutput<'scope> {
 }
 
 impl<'a, 'heap> ResidentOps<'a, 'heap> {
-    fn validate_current(backend: &dyn ResidentBackend, current: Option<CurrentResident<'_>>) {
+    fn validate_current(
+        backend: &dyn ResidentBackend,
+        current: Option<CurrentResident<'_>>,
+        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
+    ) {
         let Some(current) = current else {
             return;
         };
         let domain = backend.identity_domain();
-        let supplied_parts = current
-            .pid
-            .local_parts(domain)
+        let local_parts = |pid: &Pid| match runtime_owner {
+            Some(owner) => pid.local_parts_in_runtime(domain, owner),
+            None => pid.local_parts(domain),
+        };
+        let supplied_parts = local_parts(current.pid)
             .expect("a current resident pid must retain provenance for the exact resident VM");
         assert_eq!(
             current.key.local_parts(domain),
@@ -678,9 +685,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             visited = true;
             let seated =
                 seated.expect("a current resident key must resolve in the exact resident backend");
-            let seated_parts = seated
-                .pid
-                .local_parts(domain)
+            let seated_parts = local_parts(&seated.pid)
                 .expect("a seated process must retain exact VM-local pid provenance");
             assert_eq!(
                 supplied_parts, seated_parts,
@@ -695,10 +700,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         current: Option<CurrentResident<'_>>,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'scope>) -> R,
     ) -> R {
-        Self::validate_current(backend, current);
+        Self::validate_current(backend, current, None);
         let mut residents = ResidentOps {
             backend,
             current,
+            runtime_owner: None,
 
             current_heap: None,
             slot_requests: SlotRequestBinding::Owned(ResidentSlotRequests::new()),
@@ -713,10 +719,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         current_heap: &'ops ProcessTermContext<'heap>,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
     ) -> R {
-        Self::validate_current(backend, Some(current));
+        Self::validate_current(backend, Some(current), None);
         let mut residents = ResidentOps {
             backend,
             current: Some(current),
+            runtime_owner: None,
             current_heap: Some(current_heap),
             slot_requests: SlotRequestBinding::Owned(ResidentSlotRequests::new()),
             _thread_bound: PhantomData,
@@ -786,11 +793,15 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             return false;
         };
         let domain = self.backend.identity_domain();
-        let Some(candidate_parts) = pid.local_parts(domain) else {
+        let candidate_parts = match self.runtime_owner {
+            Some(owner) => pid.local_parts_in_runtime(domain, owner),
+            None => pid.local_parts(domain),
+        };
+        let Some(candidate_parts) = candidate_parts else {
             return false;
         };
         // Binding validates the immutable current pid and key together. The
-        // candidate still qualifies against the live VM lifecycle on each call.
+        // candidate still needs exact local provenance on every call.
         candidate_parts == (current.pid.id(), current.pid.serial())
     }
 
@@ -863,10 +874,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         'callbacks: 'a,
         C: 'a,
     {
-        Self::validate_current(&backend.inner, current);
+        Self::validate_current(&backend.inner, current, None);
         Self {
             backend: &mut backend.inner,
             current,
+            runtime_owner: None,
 
             current_heap: None,
             slot_requests: SlotRequestBinding::Owned(ResidentSlotRequests::new()),
@@ -892,10 +904,60 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         'callbacks: 'a,
         C: 'a,
     {
-        Self::validate_current(&backend.inner, Some(current));
+        Self::bind_callbacks_with_current_heap_and_runtime_owner(
+            backend,
+            current,
+            current_heap,
+            slot_requests,
+            None,
+        )
+    }
+
+    /// Bind callbacks while borrowing the current VM's original runtime owner.
+    ///
+    /// The owner avoids repeated lifecycle reads while the scheduler holds the
+    /// active VM owner. Resident route and process-liveness checks remain in
+    /// their existing authorities.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bind_callbacks_with_current_heap_in_runtime<'context, 'callbacks, C>(
+        backend: &'a mut ResidentCallbackBackend<'context, 'callbacks, C>,
+        current: CurrentResident<'a>,
+        current_heap: &'a ProcessTermContext<'heap>,
+        slot_requests: &'a ResidentSlotRequests,
+        runtime_owner: &'a dreamvm_term::VmIdentityRuntimeOwner,
+    ) -> Self
+    where
+        'context: 'a,
+        'callbacks: 'a,
+        C: 'a,
+    {
+        Self::bind_callbacks_with_current_heap_and_runtime_owner(
+            backend,
+            current,
+            current_heap,
+            slot_requests,
+            Some(runtime_owner),
+        )
+    }
+
+    fn bind_callbacks_with_current_heap_and_runtime_owner<'context, 'callbacks, C>(
+        backend: &'a mut ResidentCallbackBackend<'context, 'callbacks, C>,
+        current: CurrentResident<'a>,
+        current_heap: &'a ProcessTermContext<'heap>,
+        slot_requests: &'a ResidentSlotRequests,
+        runtime_owner: Option<&'a dreamvm_term::VmIdentityRuntimeOwner>,
+    ) -> Self
+    where
+        'context: 'a,
+        'callbacks: 'a,
+        C: 'a,
+    {
+        Self::validate_current(&backend.inner, Some(current), runtime_owner);
         Self {
             backend: &mut backend.inner,
             current: Some(current),
+            runtime_owner,
             current_heap: Some(current_heap),
             slot_requests: SlotRequestBinding::Borrowed(slot_requests),
             _thread_bound: PhantomData,
@@ -909,10 +971,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     #[doc(hidden)]
     #[must_use]
     pub fn bind(table: &'a mut ProcessTable, current: Option<CurrentResident<'a>>) -> Self {
-        Self::validate_current(table, current);
+        Self::validate_current(table, current, None);
         Self {
             backend: table,
             current,
+            runtime_owner: None,
 
             current_heap: None,
             slot_requests: SlotRequestBinding::Owned(ResidentSlotRequests::new()),

@@ -78,6 +78,12 @@ visits preserve the exact seat and restore scheduling membership from the
 status they leave behind. No borrowed resident or heap authority escapes a
 scoped visit.
 
+The production Store retains the original VM identity runtime owner and lends
+it to an active BEAM scope. Current PID keys and selected local PID or alias
+routes can use that borrow for exact-domain qualification. Directory liveness,
+route freshness, alias membership and ingress publication remain separately
+checked.
+
 Close is one composite transaction. It claims Closing, withdraws execution
 and the live directory claim, performs lifecycle fanout and cleanup, destroys
 owned fields under containment, establishes Exited, publishes Dead and releases

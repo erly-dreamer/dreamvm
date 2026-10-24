@@ -72,6 +72,12 @@ epoch does not substitute for original directory provenance. Corrupt route
 states fail closed; topology beyond scheduler index 65,535 rejects before
 route mutation.
 
+An active scheduler slot may borrow the original runtime owner to qualify local
+PID coordinates without repeating the VM identity lifecycle read. This proof
+does not bypass the live directory, generation, route epoch or ingress checks.
+Current-resident binding still compares the supplied PID and key with the exact
+seated process.
+
 Closing immediately removes live visibility and routing and seals ingress.
 One cleanup claimant retains the generation and process-limit charge until
 resident destruction completes. Dead cells may remain pinned without retaining

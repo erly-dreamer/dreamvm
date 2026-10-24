@@ -40,6 +40,13 @@ pub(crate) enum ResidentAccess<'store> {
 }
 
 impl ResidentAccess<'_> {
+    pub(crate) fn identity_runtime_owner(&self) -> Option<&dreamvm_term::VmIdentityRuntimeOwner> {
+        match self {
+            Self::Current(resident) => resident.identity_runtime_owner(),
+            Self::Unleased(_) => None,
+        }
+    }
+
     /// The exact current resident, when one is leased.
     #[cfg(feature = "beam")]
     pub(crate) fn current_process(&self) -> Option<&dreamvm_process::Process> {

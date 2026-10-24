@@ -778,6 +778,17 @@ impl ProcessPublication {
         let Some(key) = self.local_key(pid) else {
             return false;
         };
+        self.contains_key(key)
+    }
+
+    fn contains_in_runtime(&self, pid: &Pid, owner: &dreamvm_term::VmIdentityRuntimeOwner) -> bool {
+        let Some(key) = LocalLivePidKey::for_runtime(pid, &self.domain, owner) else {
+            return false;
+        };
+        self.contains_key(key)
+    }
+
+    fn contains_key(&self, key: LocalLivePidKey) -> bool {
         self.shards[shard_of_key(key)]
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2441,6 +2452,16 @@ impl LiveSet {
         self.publication.contains(pid)
     }
 
+    /// Check liveness while borrowing the VM's original runtime owner.
+    #[doc(hidden)]
+    pub fn contains_in_runtime(
+        &self,
+        pid: &Pid,
+        owner: &dreamvm_term::VmIdentityRuntimeOwner,
+    ) -> bool {
+        self.publication.contains_in_runtime(pid, owner)
+    }
+
     pub(crate) fn prepare_pending_spawn_activation(
         &self,
         claim: &GenerationCellClaim,
@@ -2989,6 +3010,35 @@ mod tests {
         assert!(!set.contains(&pid(&foreign_domain, 1, 0)));
         assert!(!set.contains(&Pid::external(live.to_erly())));
         assert!(set.contains(&live));
+    }
+
+    #[test]
+    fn runtime_owner_membership_keeps_liveness_and_provenance_checks() {
+        let domain = VmIdentityDomain::new();
+        let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let foreign_domain = VmIdentityDomain::new();
+        let foreign_owner = dreamvm_term::VmIdentityRuntimeOwner::new(foreign_domain.clone());
+        let set = LiveSet::new(domain.clone());
+        let live = pid(&domain, 8, 2);
+        publish(&set, live.clone());
+
+        assert!(set.publication.contains_in_runtime(&live, &runtime_owner));
+        assert!(!set.publication.contains_in_runtime(&live, &foreign_owner));
+        assert!(
+            !set.publication
+                .contains_in_runtime(&pid(&foreign_domain, 8, 2), &runtime_owner)
+        );
+        assert!(
+            !set.publication
+                .contains_in_runtime(&Pid::external(live.to_erly()), &runtime_owner)
+        );
+        assert!(
+            !set.publication
+                .contains_in_runtime(&pid(&domain, 9, 2), &runtime_owner)
+        );
+
+        assert!(set.remove(&live));
+        assert!(!set.publication.contains_in_runtime(&live, &runtime_owner));
     }
 
     #[test]
