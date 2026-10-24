@@ -99,8 +99,9 @@ ownership rules.
 Async operations clean up according to what they own. Cancelling a spawn reaps
 an unclaimed child. Cancelling `Node::call` or a process wait removes
 caller-side reply or monitor state without stopping the target. A dispatched
-`AsyncCtx::call`, apply, or generated process import owns its original caller; dropping that active future
-terminates the caller, while the target service keeps running. Cancelling a
+`AsyncCtx::call` retires its alias and monitor while keeping the caller and
+target service alive. A dispatched apply or generated process import keeps its
+existing process-terminal cancellation policy. Cancelling a
 send before VM ingress accepts it sends nothing; an accepted message cannot be
 recalled. Once
 `Vm::stop` is polled, shutdown continues even if its awaiting task is

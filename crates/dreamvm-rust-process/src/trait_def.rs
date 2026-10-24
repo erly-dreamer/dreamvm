@@ -45,6 +45,18 @@ pub enum ExitDisposition {
 /// provide async waits, timers, links, monitors, and typed messaging through a
 /// context object.
 pub trait RustProcess: Send + Sync + 'static {
+    /// Settle only an abandoned receive intent at the existing effect head.
+    ///
+    /// Demand-driven homes may acknowledge an idle cancellation tombstone
+    /// here. This hook must not select mail or invoke a message callback; the
+    /// retained send still owns the FIFO and its original trace preflight.
+    #[doc(hidden)]
+    fn service_cancelled_receive(
+        &mut self,
+        _residents: &mut dreamvm_process::ResidentOps<'_, '_>,
+        _pid: &dreamvm_term::Pid,
+    ) -> bool { false }
+
     /// Generation-local accounting for messages this implementation forwards
     /// to another execution home.
     ///

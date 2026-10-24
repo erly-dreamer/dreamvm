@@ -2167,6 +2167,7 @@ impl ProcessKernel {
                 op,
             } => {
                 self.release_runtime_host_gate_for_effect(&subject, generation);
+                let Some(op) = self.defer_resident_effect_until_idle(subject.clone(), generation, op) else { return };
                 let op = match op {
                     dreamvm_node_substrate::ResidentHostOp::Service => {
                         self.accept_native_service_wake(&subject, generation);
@@ -2506,6 +2507,7 @@ impl ProcessKernel {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&alias);
             }
+            HostOp::RequestInProcess { pid, request } => self.apply_process_request(pid, request),
             HostOp::ApplyInProcess { request, .. } => request
                 .ack
                 .complete(Err(dreamvm_node_substrate::ProcessApplyError::Unavailable)),

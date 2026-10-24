@@ -200,35 +200,47 @@ In the ordinary runtime, encoding failure is reported before the desire is
 published and returns the source value to the fiber boundary. Once published,
 the move-only recipe stays with the parked effect until the scheduler either
 commits the common send transaction or settles a typed failure.
-`call` uses the same distributed monitor, send, reply-correlation, and
-demonitor paths as BEAM code. A remote registered name stays a name target on
+`call` sends the ordinary `'$gen_call'` envelope with a monitor-alias reply
+tag. Its exact reply or `DOWN` selection and retirement are owned by the
+resident request transaction. A remote registered name stays a name target on
 `MONITOR_P`, `REG_SEND`, and `DEMONITOR_P`; DREAM does not invent a pid for it.
 `multi_call` returns one ordered outcome per input pid, including duplicates,
 and retains the exact server-down reason, timeout, unroutable destination, or
-reply-decoding error for each slot. A typed decode mismatch or projection
+reply-decoding error for each slot. A request encoder rejection is preserved in
+`ProcessCallError::EncodeRejected`; `EncodingUnavailable` identifies admission
+or outcome storage refusal. A typed decode mismatch or projection
 refusal keeps the exact reply in its error variant, so a caller can inspect or
 retry it without repeating the call. Decoding advances in bounded slices and
 parks the fiber between slices; refused typed output storage returns a
 source-preserving storage error. In the ordinary runtime, a request
-recipe rejection produces `CallError::EncodingUnavailable` for every slot
-before the multi-call desire becomes visible.
-A peer disconnect or remote process exit returns `CallError::ServerDown` with
+recipe rejection produces the same `ProcessCallError::EncodeRejected` for every
+slot before the multi-call desire becomes visible.
+A peer disconnect or remote process exit returns `ProcessCallError::ServerDown` with
 the BEAM reason as an `OwnedTerm`; a deadline returns `CallError::Timeout`. A native-only
-runtime returns `CallError::Unroutable` for remote destinations because it has
-no distribution driver.
+runtime returns `ProcessCallError::Unroutable` for remote destinations because
+it has no distribution driver. Each destination's self, route, or admission
+failure stays in that slot. Once a sibling is published, it remains owned
+through completion or cleanup; fan-out does not resend a committed prefix.
+
+A self-call returns `ProcessCallError::CallingSelf` before publication. A
+finite timeout cleans up the alias, monitor, and matching messages already in
+the resident inbox before the fiber can use its mailbox again. It does not
+cancel accepted server work. The shared request timeout begins after name
+resolution and covers admission, publication, and reply waiting.
 
 For `call`, `global` and `via` run `whereis_name/1` under the original fiber
 pid, mailbox and dictionary through the ordinary same-pid apply consumer.
 Only the name recipe is installed for resolution; the request recipe remains
 on the parked original coroutine. A pid result starts the existing monitored
-gen_call. Its reply timeout begins after resolution, including `infinity`.
+monitor-alias request. Its timeout begins after resolution, including
+`infinity`.
 Resolver exceptions retain their BEAM details in `CallError::Resolve`; a
 non-pid result remains the existing `noproc` failure. If decoding the result
 as a pid is refused by projection or storage, `CallError::DecodeRejected`
 keeps that exact result and cause instead of reporting `noproc`. Direct calls
 retain their native-only route and borrowed, thread-affine Encode inputs.
-Native-only registry resolution remains unroutable because it has no BEAM
-engine.
+Native-only process-call registry resolution returns
+`ProcessCallError::Unavailable` because it has no BEAM engine.
 
 `send` shares the original-process name resolver. Its sealed message stays
 on the coroutine until a pid result enters the existing committed send
@@ -240,8 +252,8 @@ closed resolution returns `ProcessGone`, and resource or encoding admission
 returns `EncodingUnavailable`. This copyable effect error intentionally
 summarizes other resolver failures instead of retaining exception sources.
 `Fiber::call` and `Fiber::multi_call` use their source-preserving result types
-for those failures. Native-only registry resolution remains unroutable, while
-direct sends retain their existing route. The superseded resolver child,
+for those failures. Native-only send registry resolution remains unroutable,
+while direct sends retain their existing route. The superseded resolver child,
 message payload and result-route authority are deleted.
 
 `eval` runs the MFA in a transient BEAM process and parks the fiber until it

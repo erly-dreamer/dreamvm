@@ -181,9 +181,9 @@ any term to any mailbox.
 
 ### A destination is reported as unroutable
 
-A native-only runtime has no BEAM resolver, so `global` and `via` destinations
-cannot be resolved. Plain pids, registered names, and `{Name, Node}` still
-work.
+A native-only runtime has no BEAM resolver for `global` or `via` destinations.
+Process-home requests return `ProcessCallError::Unavailable`; direct pids and
+registered names still work.
 
 ## Running a node
 

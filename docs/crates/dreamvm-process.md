@@ -313,9 +313,12 @@ turn. A signal removal or new preferred lane can invalidate a candidate while
 leaving its message unread. That refusal consumes no message or trace token.
 Tokenless fitted removal uses the ordinary exact proof; active tokens and
 armed timers retain the full owning path. Native reference scans do not alter
-BEAM save pointers. GenCall retains reply-versus-DOWN classification; its
-request-send admission and the older MultiCall reference path retain separate
-unfinished cuts.
+BEAM save pointers. A process-owned request uses strict monitor-alias reply or
+matching DOWN selection through the same resident mailbox owner. Timeout and
+abandonment freeze cleanup to the already-published inbox prefix so later
+direct replies and priority mail remain ordinary mailbox content. Inbound
+`GenCall` classification and explicit ordinary BEAM call behavior remain
+separate.
 
 `dreamvm_native:get_state/1,2` uses standard `sys` requests, returns `'$busy'`
 on timeout and `undefined` on target exit, and rejects self-call before effects.

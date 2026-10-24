@@ -1065,25 +1065,4 @@ impl ProcessKernel {
             Ok(())
         })
     }
-
-    #[cfg(not(feature = "beam"))]
-    pub(crate) fn finish_selected_native_call_admission_timeout(
-        &mut self,
-        caller: &DreamPid,
-        continuation: NativeCallAdmissionContinuation,
-        progressed: &mut bool,
-    ) -> Option<Option<Resume>> {
-        match continuation {
-            NativeCallAdmissionContinuation::Single => Some(Some(Resume::TimedOut)),
-            NativeCallAdmissionContinuation::Multi(mut scatter) => {
-                for (_, outcome) in &mut scatter.outcomes[scatter.next_index..] {
-                    *outcome = dreamvm_fiber::channel::MultiCallCompletion::Timeout;
-                }
-                scatter.next_index = scatter.outcomes.len();
-                *progressed = true;
-                self.restore_fiber_park(caller, NativeFiberPark::MultiCallGather(scatter));
-                None
-            }
-        }
-    }
 }

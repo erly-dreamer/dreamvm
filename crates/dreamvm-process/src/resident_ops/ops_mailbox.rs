@@ -556,8 +556,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             let Some(process) = process else {
                 return false;
             };
-            process.begin_native_request_cleanup();
-            true
+            process.begin_native_request_cleanup()
         })
     }
 

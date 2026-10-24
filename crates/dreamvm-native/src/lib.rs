@@ -334,11 +334,13 @@ pub mod messaging {
     //! receiving VM scope.
     //! [`Dest`] and [`IntoDest`] describe destinations inside a VM; off-VM
     //! [`Node`](crate::process::Node) operations use VM-scoped
-    //! [`NodeDest`](crate::process::NodeDest) values instead.
+    //! [`NodeDest`](crate::process::NodeDest) values instead. Process-home
+    //! requests return [`ProcessCallError`] and accept [`Timeout`].
     pub use dreamvm_messaging::traits::Request;
     pub use dreamvm_messaging::{
         Delivery, Dest, DownObject, IntoDest, KernelMask, NodeDownReason, NodeInfo, NodeType,
-        ReplyError, ReplyScopeError, ReplyTo, Sig, classify,
+        ProcessCallError, ReplyError, ReplyScopeError, ReplyTo, Sig, Timeout, UnroutableDest,
+        classify,
     };
     pub use dreamvm_nif_derive::NativeRequest as Request;
 }
@@ -718,6 +720,7 @@ pub mod process {
     pub use dreamvm_host_runtime::AtomTableError;
     pub use dreamvm_host_runtime::HibernateAfter;
     pub use dreamvm_host_runtime::ProcessApplyError;
+    pub use dreamvm_host_runtime::ProcessCallError;
     pub use dreamvm_host_runtime::SelectedNativeExitSource;
     pub use dreamvm_host_runtime::{
         AsyncCtx, AtomInternError, AutoShutdown, CallError, Child, ChildType, DetachedReplyError,

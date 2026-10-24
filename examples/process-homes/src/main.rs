@@ -5,7 +5,8 @@
 //! awaits the worker, and a linked fiber whose straight-line `recv` traps the
 //! worker's exit as a typed delivery. Sets `thread_ceiling(1)` to show
 //! immediate admission rejection (`SpawnError::ThreadPoolSaturated`) and
-//! exercises the native gen-call envelope from a fiber.
+//! exercises native monitor-alias requests from both a fiber and an async
+//! process.
 //!
 //! See `README.md` for the runnable story and
 //! `docs/reference/rust-sdk/lifecycle.md` for links, exit reasons, init
@@ -183,7 +184,6 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
         Err(SpawnError::ThreadPoolSaturated { ceiling: 1 })
     );
 
-    let async_node = node.clone();
     let async_result_board = result_board.clone();
     let coordinator = node.spawn_process_blocking(
         ProcessSpec::async_task(move |mut ctx| async move {
@@ -195,7 +195,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                     }) => {
                         // The async home can await another process without
                         // occupying a scheduler thread or an OS worker thread.
-                        let result = async_node
+                        let result = ctx
                             .call(
                                 atom("blocking_worker"),
                                 JobProtocol::Block(input),
@@ -204,7 +204,7 @@ fn run_job(input: u64) -> Result<RunReport, Box<dyn std::error::Error>> {
                             .await
                             .map_err(|error| {
                                 SelectedNativeExitSource::shutdown(format!(
-                                    "blocking worker failed: {error}"
+                                    "blocking worker request failed: {error}"
                                 ))
                             })?;
                         async_result_board

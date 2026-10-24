@@ -23,7 +23,9 @@ pub enum ProcessCallError {
     Unroutable(UnroutableDest),
     /// The runtime does not provide the BEAM resolver required by this name.
     Unavailable,
-    /// The request could not be encoded or admitted before publication.
+    /// The request's source encoder rejected its value before publication.
+    EncodeRejected(dreamvm_nif::EncodeRejection),
+    /// Request admission or outcome storage was unavailable before publication.
     EncodingUnavailable,
     /// The calling process or VM closed before the request completed.
     Closed,
@@ -45,8 +47,6 @@ pub enum ProcessCallError {
         /// Projection, resource, or storage refusal.
         rejection: dreamvm_nif::OwnedDecodeRejection,
     },
-    /// The received value did not have the expected request reply shape.
-    InvalidReply,
     /// The request's single monotonic deadline elapsed.
     Timeout,
 }
@@ -57,17 +57,20 @@ impl std::fmt::Display for ProcessCallError {
             Self::CallingSelf => formatter.write_str("a process cannot call itself"),
             Self::Unroutable(error) => error.fmt(formatter),
             Self::Unavailable => formatter.write_str("request resolver is unavailable"),
-            Self::EncodingUnavailable => {
-                formatter.write_str("request encoding or admission was unavailable")
+            Self::EncodeRejected(rejection) => {
+                write!(formatter, "request encoding was rejected: {rejection:?}")
             }
+            Self::EncodingUnavailable => formatter.write_str("request admission was unavailable"),
             Self::Closed => formatter.write_str("requesting process closed"),
             Self::ServerDown(reason) => write!(formatter, "request server exited: {reason:?}"),
             Self::Resolve(error) => write!(formatter, "request resolver failed: {error}"),
             Self::Decode { error, .. } => write!(formatter, "request reply decode failed: {error}"),
             Self::DecodeRejected { rejection, .. } => {
-                write!(formatter, "request reply decode was rejected: {rejection:?}")
+                write!(
+                    formatter,
+                    "request reply decode was rejected: {rejection:?}"
+                )
             }
-            Self::InvalidReply => formatter.write_str("request reply had an invalid shape"),
             Self::Timeout => formatter.write_str("request timed out"),
         }
     }

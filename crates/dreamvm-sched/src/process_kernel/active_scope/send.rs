@@ -430,9 +430,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             preparing @ PendingResidentSend::NativePreparing { .. } => Ok(preparing),
             prepared @ PendingResidentSend::SourcesPrepared { .. } => Ok(prepared),
             prepared @ PendingResidentSend::Prepared { .. } => Ok(prepared),
-            pending @ (PendingResidentSend::ClassicDatagram(_)
-            | PendingResidentSend::RetiringNoProcess { .. }
-            | PendingResidentSend::Retired(_)) => Ok(pending),
+            pending @ PendingResidentSend::ClassicDatagram(_) => Ok(pending),
         }
     }
 
@@ -2057,12 +2055,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         pending = match pending {
             crate::task::PendingResidentSend::ClassicDatagram(pending) => {
                 return self.settle_running_classic_datagram_send(task, heap_scope, pending);
-            }
-            crate::task::PendingResidentSend::Retired(outcome) => {
-                return RunningResidentSendSettlement::Installed(outcome);
-            }
-            pending @ crate::task::PendingResidentSend::RetiringNoProcess { .. } => {
-                return RunningResidentSendSettlement::Retry(pending);
             }
             pending => pending,
         };
@@ -4421,22 +4413,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         },
                     );
                 }
-                SelectedNativeFiberPrepublication::CompleteNoProcess => {
-                    let crate::task::PendingResidentSendCompletion::NativeFiber(completion) =
-                        completion
-                    else {
-                        unreachable!("only native call prepublication selects no process");
-                    };
-                    return RunningResidentSendSettlement::Retry(
-                        crate::task::PendingResidentSend::RetiringNoProcess {
-                            completion,
-                            admission: admission.take(),
-                            ordinary,
-                            seq_trace,
-                            payload,
-                        },
-                    );
-                }
                 SelectedNativeFiberPrepublication::Fatal(failure) => {
                     let failure =
                         self.abort_selected_send_completion(task, &mut completion, failure);
@@ -4721,6 +4697,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     crate::task::PendingResidentSendOutcome::RustHostComplete,
                 )
             }
+            crate::task::PendingResidentSendCompletion::NativeRequest { reference } => {
+                drop(postpublication_containment);
+                RunningResidentSendSettlement::Installed(
+                    crate::task::PendingResidentSendOutcome::NativeRequestComplete { reference },
+                )
+            }
             mut rustler @ crate::task::PendingResidentSendCompletion::RustlerNif { .. } => {
                 drop(postpublication_containment);
                 let completed = rustler.complete_rustler_nif();
@@ -4778,8 +4760,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &mut preflight.completion
             }
             crate::task::PendingResidentSend::ClassicDatagram(_)
-            | crate::task::PendingResidentSend::RetiringNoProcess { .. }
-            | crate::task::PendingResidentSend::Retired(_)
             | crate::task::PendingResidentSend::BeamUnprepared { .. }
             | crate::task::PendingResidentSend::BeamPreparing { .. }
             | crate::task::PendingResidentSend::RuntimeDebuggerUnprepared { .. }
@@ -4808,38 +4788,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         // leaves the entire send continuation untouched for the caller's
         // existing fatal materialization owner. Nothing has been withdrawn.
         let cleanup_refs = match &*completion {
-            crate::task::PendingResidentSendCompletion::NativeFiber(
-                crate::task::PendingNativeFiberSendContinuation::GenCall {
-                    wait:
-                        crate::task::PendingResidentFiberReceive::Waiting {
-                            refs,
-                            purpose:
-                                crate::task::PendingResidentFiberReceivePurpose::GenCall {
-                                    reply_ref,
-                                    ..
-                                },
-                            ..
-                        },
-                    ..
-                },
-            ) => {
-                if refs.as_slice() != std::slice::from_ref(reply_ref) {
-                    return dreamvm_interp::SelectedSendFailure::Publication;
-                }
-                Some(refs.as_slice())
-            }
-            crate::task::PendingResidentSendCompletion::NativeFiber(
-                crate::task::PendingNativeFiberSendContinuation::MultiCall { scatter, current },
-            ) => {
-                if scatter.reply_refs.get(current.outcome_index) != Some(&current.reply_ref)
-                    || !scatter.monitors.iter().all(|monitor| {
-                        scatter.reply_refs.get(monitor.outcome_index) == Some(&monitor.reply_ref)
-                    })
-                {
-                    return dreamvm_interp::SelectedSendFailure::Publication;
-                }
-                Some(scatter.reply_refs.as_slice())
-            }
             crate::task::PendingResidentSendCompletion::MailboxAwait(completion) => {
                 Some(std::slice::from_ref(&completion.monitor_ref))
             }
@@ -4861,50 +4809,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .abort_runtime_debugger_send(request)
                 .err()
                 .unwrap_or(failure),
-            crate::task::PendingResidentSendCompletion::NativeFiber(completion) => {
-                match completion {
-                    crate::task::PendingNativeFiberSendContinuation::GenCall { wait, .. } => {
-                        if let crate::task::PendingResidentFiberReceive::Waiting {
-                            purpose:
-                                crate::task::PendingResidentFiberReceivePurpose::GenCall {
-                                    reply_ref,
-                                    server,
-                                    monitor,
-                                    ..
-                                },
-                            ..
-                        } = wait
-                        {
-                            if let Some(timer) = self.process_mut().take_fiber_wake_timer() {
-                                self.context.cancel_receive_timer_ref(&timer);
-                            }
-                            if let Some(incident) = self
-                                .cleanup_selected_fiber_gen_call_monitor(reply_ref, server, monitor)
-                            {
-                                crate::host_attachment::retire_panic_contained(incident);
-                            }
-                        }
-                    }
-                    crate::task::PendingNativeFiberSendContinuation::MultiCall {
-                        current, ..
-                    } => {
-                        if let Some(incident) = self.cleanup_selected_fiber_gen_call_monitor(
-                            &current.reply_ref,
-                            &current.server,
-                            &mut current.monitor,
-                        ) {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                    }
-                    crate::task::PendingNativeFiberSendContinuation::EffectDone => {}
-                }
-                failure
-            }
+            crate::task::PendingResidentSendCompletion::NativeFiber(_) => failure,
             crate::task::PendingResidentSendCompletion::MailboxAwait(completion) => {
                 self.abort_selected_mailbox_await_send(interp, completion);
                 failure
             }
-            crate::task::PendingResidentSendCompletion::RustHost
+            crate::task::PendingResidentSendCompletion::NativeRequest { .. }
+            | crate::task::PendingResidentSendCompletion::RustHost
             | crate::task::PendingResidentSendCompletion::InetControl(_) => failure,
             crate::task::PendingResidentSendCompletion::RustlerNif { .. } => {
                 completion.reject_rustler_nif();

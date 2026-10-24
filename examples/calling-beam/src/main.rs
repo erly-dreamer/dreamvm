@@ -316,8 +316,15 @@ impl TypedGenServer for Counter {
 
 /// Registry resolution and the request run under the original Rust process.
 fn call_service_as_process(node: &Node) -> Result<(), Error> {
-    let service = node.spawn_service_blocking(ServiceSpec::typed(|| Counter))?;
-    let target = service.pid().clone();
+    let counter = node.spawn_service_blocking(ServiceSpec::typed(|| Counter))?;
+    let target = counter.pid().clone();
+    let retained = node.spawn_service_blocking(ServiceSpec::typed({
+        let counter = target.clone();
+        move || RetainingService {
+            counter: counter.clone(),
+        }
+    }))?;
+    let retained_pid = retained.pid().clone();
     let (done, completed) = mpsc::channel();
     let process =
         node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
@@ -325,13 +332,19 @@ fn call_service_as_process(node: &Node) -> Result<(), Error> {
                 .call(target, GetCount, scaled(CALL_TIMEOUT))
                 .await
                 .map_err(|error| SelectedNativeExitSource::shutdown(error.to_string()))?;
-            done.send((ctx.self_pid(), reply)).ok();
+            let delegated = ctx
+                .call(retained_pid, GetCount, scaled(CALL_TIMEOUT))
+                .await
+                .map_err(|error| SelectedNativeExitSource::shutdown(error.to_string()))?;
+            done.send((ctx.self_pid(), reply, delegated)).ok();
             Ok(())
         }))?;
-    let (caller, count) = completed.recv_timeout(scaled(REPLY_TIMEOUT))?;
+    let (caller, count, delegated) = completed.recv_timeout(scaled(REPLY_TIMEOUT))?;
     assert_eq!(&caller, process.pid());
     assert_eq!(count, 42);
+    assert_eq!(delegated, 42);
     println!("   process service call = {count}, same pid = true");
+    println!("   serialized service action request = {delegated}");
 
     // Keep a native resource and an opaque, Store-backed BEAM map in one
     // ordinary typed reply. The opaque field includes a large binary map and
@@ -342,7 +355,6 @@ fn call_service_as_process(node: &Node) -> Result<(), Error> {
         Vec::new(),
         scaled(CALL_TIMEOUT),
     )?;
-    let retained = node.spawn_service_blocking(ServiceSpec::typed(|| RetainingService))?;
     let RetainedReply { session, payload } =
         retained.call_blocking(RetainPayload { payload }, scaled(CALL_TIMEOUT))?;
     let session_id = session.with_value(|session| session.0)?;
@@ -380,12 +392,35 @@ fn call_service_as_process(node: &Node) -> Result<(), Error> {
     Ok(())
 }
 
-struct RetainingService;
+struct RetainingService {
+    counter: Pid,
+}
 
 impl TypedGenServer for RetainingService {
-    type Calls = RetainPayload;
+    type Calls = calls![GetCount, RetainPayload];
     type Cast = NoMessage;
     type Info = NoMessage;
+}
+
+impl HandleCall<GetCount> for RetainingService {
+    fn handle_call(
+        &mut self,
+        request: GetCount,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<u64, Self> {
+        let counter = self.counter.clone();
+        let original = context.self_pid().clone();
+        TypedCallReply::call(
+            context,
+            counter,
+            request,
+            scaled(CALL_TIMEOUT),
+            move |_, result, context| {
+                assert_eq!(context.self_pid(), &original);
+                TypedCallReply::Reply(result.expect("counter request succeeds"))
+            },
+        )
+    }
 }
 
 impl HandleCall<RetainPayload> for RetainingService {

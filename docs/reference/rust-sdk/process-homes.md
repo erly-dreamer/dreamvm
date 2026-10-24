@@ -109,16 +109,17 @@ error-handler rules; embedded runtimes require explicit code admission.
 Builtin funs need no loaded OTP wrapper. A native-only build reports
 `Unavailable` to the continuation.
 
-The action's `call` constructor runs ordinary `gen_server:call/3` under the
-service's pid and passes its typed reply or `CallError` to the same one-shot
-continuation. Registry resolution observes this service's dictionary. The
-reply timeout starts after resolution; an expired alias discards late replies
-without stopping the target. Raw actions and `ServiceInitContext::call` use
-the same process-owned request. These forms run OTP `gen_server:call/3`, so
-configure a BEAM runtime with its OTP modules even when the target is a Rust
-service. A native-only runtime returns
-`CallError::Apply(ProcessApplyError::Unavailable)`. External `Node::call` and
-direct `Fiber::call` also support native-only targets without that BEAM call.
+The action's `call` constructor uses the service's pid and mailbox for a
+monitored, alias-backed request, then passes its typed reply or
+`ProcessCallError` to the same one-shot continuation. Registry resolution
+observes this service's dictionary. The timeout starts after resolution and
+covers admission, send, and reply waiting. Timeout or cancellation retires the
+request while accepted target work continues. Raw actions and
+`ServiceInitContext::call` use the same process-owned request. Direct pid and
+registered-name requests work in native-only runtimes; `global` and `via`
+require BEAM execution. Use explicit `apply` when ordinary
+`gen_server:call/3` exception behavior is required. External `Node::call`
+remains its separate host-side API.
 
 Startup, cast, info and foreign-message callbacks return
 `TypedAction<Self>`. Its apply constructors use the same state and fresh-context
@@ -285,8 +286,8 @@ closes the process; `apply_caught` returns its class, reason and stacktrace.
 `apply_fun` and `apply_fun_caught` accept an owned BEAM fun and the same owned
 argument vector, with the same thread, mailbox and exception rules.
 `ThreadCtx::call` also accepts borrowed non-Send request and destination
-values. They encode and retire on the admitted thread before the ordinary
-process-owned service call runs. A service initializer can borrow local inputs
+values. They encode and retire on the admitted thread before the monitored
+process-owned request runs. A service initializer can borrow local inputs
 in `ServiceInitContext::call` too; it returns a Send future after sealing them,
 so factory-local Rc values need not remain live across its await.
 A lost apply completion closes the execution context immediately, so later
@@ -329,7 +330,10 @@ async process.
 `global` and `via` resolve with that same pid, dictionary and mailbox. The
 request may borrow local Rust values; it is sealed before parking. Use
 `Timeout::infinity()` for an unbounded reply wait. Direct destinations work in
-native-only VMs too. `fiber.send` resolves registry names under the same
+native-only VMs too. A self-call returns `ProcessCallError::CallingSelf` before
+publication. Timing out or dropping the admitted request cleans up its alias
+and monitor without terminating the fiber or undoing accepted server work.
+`fiber.send` resolves registry names under the same
 original process before publishing its sealed message. Successful return
 acknowledges publication, not recipient processing. Resolver exceptions or
 non-pid results return `UnroutableDestination`; a closed process returns

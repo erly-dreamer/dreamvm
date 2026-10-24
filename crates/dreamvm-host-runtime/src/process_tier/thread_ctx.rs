@@ -717,50 +717,99 @@ impl ThreadCtx {
         }
     }
 
-    /// Call a typed service request as this process on the original OS thread.
+    /// Send a typed service request as this process on its admitted OS thread.
     ///
-    /// This uses `gen_server:call/3` with a pid, registered atom or ordinary
-    /// BEAM registry tuple. Registry callbacks observe this pid and dictionary;
-    /// unrelated resident mail remains unread. The millisecond timeout bounds
-    /// ordinary BEAM reply waiting, while registry resolution follows its own
-    /// behavior. The admitted thread and permit remain owned through the call.
-    /// Destination and request may borrow local non-Send values. After the
-    /// original startup receipt is accepted, they encode and retire on this
-    /// thread before BEAM runs. An encoding or source-retirement panic closes
-    /// the original process with `system_limit`; capacity refusal stays typed.
+    /// The runtime sends the ordinary OTP `'$gen_call'` envelope. Global and
+    /// `via` names resolve under this pid before the request deadline begins.
+    /// Pid and registered-name destinations also work without BEAM execution.
+    /// The admitted thread and permit remain owned through cancellation cleanup.
+    /// Destination and request encoders may borrow local non-Send values.
+    /// Dropping an admitted request cancels its reply wait without terminating
+    /// this process or withdrawing accepted server work.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::CallError::Apply`] for admission errors and exact caught
-    /// exceptions, including timeout and calling self. Without BEAM execution,
-    /// reports `Unavailable`. The request determines the decoded reply type.
+    /// Returns [`dreamvm_messaging::ProcessCallError`] with the exact server
+    /// exit reason, timeout, resolver error, or source-preserving reply decode
+    /// failure.
     pub fn call<R, D>(
         &mut self,
         destination: D,
         request: R,
-        timeout: Duration,
-    ) -> Result<R::Reply, crate::CallError>
+        timeout: impl Into<dreamvm_messaging::Timeout>,
+    ) -> Result<R::Reply, dreamvm_messaging::ProcessCallError>
     where
         R: dreamvm_messaging::Request,
-        D: Encode,
+        D: IntoDest,
     {
         let sources = BorrowedCallSources {
             destination: Some(destination),
             request: Some(request),
         };
-        self.ensure_apply_ready().map_err(crate::CallError::Apply)?;
+        self.ensure_apply_ready()
+            .map_err(|_| dreamvm_messaging::ProcessCallError::Closed)?;
         let (destination, request) = sources.into_parts();
-        let arguments = prepare_process_call_arguments(
+        let pending = prepare_native_process_request(
+            Some(Arc::clone(&self.mailbox)),
             &self.host_op_tx,
-            &self.mailbox,
             &self.pid,
             destination,
             request,
-            timeout,
         )?;
-        self.apply_arguments(process_call_target(), arguments, true)
-            .map_err(crate::CallError::Apply)
-            .and_then(crate::node::decode_process_call_reply)
+        let (destination, reference, source) = pending.into_parts();
+        let mut source = Some(source);
+        let destination = match destination {
+            ProcessRequestDestination::Direct(destination) => destination,
+            ProcessRequestDestination::Resolve { module, name } => {
+                let target = dreamvm_messaging::ProcessApplyTarget::Mfa {
+                    module,
+                    function: Atom::known("whereis_name"),
+                };
+                let arguments = dreamvm_node_substrate::ProcessApplyArguments::Prepared {
+                    arity: 1,
+                    recipe: Box::new(name.into_transfer()),
+                };
+                let resolved = match self.apply_arguments(target, arguments, true) {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        retire_process_request_source(
+                            &self.mailbox,
+                            &self.host_op_tx,
+                            &self.pid,
+                            source.take().expect("the request source remains owned"),
+                        )?;
+                        return Err(process_request_resolve_error(error));
+                    }
+                };
+                let target = match crate::node::decode_process_request_pid(resolved) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        retire_process_request_source(
+                            &self.mailbox,
+                            &self.host_op_tx,
+                            &self.pid,
+                            source.take().expect("the request source remains owned"),
+                        )?;
+                        return Err(error);
+                    }
+                };
+                if target.local_parts(self.host_op_tx.identity_domain()).is_some() {
+                    SendDest::LocalPid(target)
+                } else {
+                    SendDest::RemotePid(target)
+                }
+            }
+        };
+        let deadline = process_request_deadline(timeout.into());
+        let reply = self.mailbox.process_request_blocking(
+            &self.host_op_tx,
+            &self.pid,
+            reference,
+            destination,
+            source.take().expect("one request source is published once"),
+            deadline,
+        )?;
+        crate::node::decode_native_process_request_reply(reply)
     }
 }
 

@@ -292,17 +292,25 @@ frame is accepted. If that peer's output queue is busy, the fiber remains
 parked until the queue resumes. This acknowledgment does not confirm that the
 remote application received or handled the message.
 
-`Fiber::call` monitors the target while it waits. It returns `ServerDown` when
-the target fails and `Timeout` when its timeout expires. Finite fiber waits
-accept `Duration` directly. Use `FiberTimeout::infinity()` only when an operation
-should wait indefinitely; this keeps ordinary call sites in standard Rust time
-units without making infinity look like a very large duration.
+`Fiber::call` uses the same monitor-alias request protocol as
+`AsyncCtx::call`, `ThreadCtx::call`, and process service actions. It reports an
+exact `ServerDown` reason, `Timeout`, or `CallingSelf` through
+`ProcessCallError` (also reexported as the fiber's `CallError`). A timeout
+retires the alias, monitor, and matching queued replies before the process can
+reuse its mailbox. Dropping an admitted async request has the same cleanup and
+does not cancel accepted server work. Finite waits accept `Duration`; use
+`Timeout::infinity()` for an unbounded request.
+
+An encoder rejection retains its canonical `EncodeRejection` in
+`ProcessCallError::EncodeRejected`. `EncodingUnavailable` is reserved for
+request admission or outcome storage that could not be reserved. A malformed
+correlated envelope stays unread and leaves its monitor active.
 
 `Fiber::multi_call` sends the same typed request to several pids under one
 shared deadline. It returns one `FiberMultiCallOutcome` per input pid, in input
 order. Repeated pids keep separate slots, and replies arriving out of order do
 not reorder the result. Each slot contains either the decoded reply or the same
-`FiberCallError` a single call would return: the exact server-down reason,
+`ProcessCallError` a single call would return: the exact server-down reason,
 timeout, unroutable destination, or decoding error. A decode mismatch or
 projection refusal carries the exact failed reply, so the caller can inspect
 it or retry with another type without sending another request.
@@ -408,12 +416,14 @@ constructs `SendDest`.
 
 ### `Dest` inside a process home
 
-Every process-home `send` and `Fiber::call` accept `IntoDest`. A `Pid`, `&Pid`,
-local registered-name `Atom`, or `(name, node)` works directly. Fiber sends and
-calls to `global` and `via` run the registry's `whereis_name/1` callback in a
-transient BEAM process, park cooperatively, and continue against its pid result.
-Those forms are unroutable in a native-only runtime, which has no BEAM engine.
-Concrete remote pids are supported.
+Process-home sends and calls accept `IntoDest`. A `Pid`, `&Pid`, local
+registered-name `Atom`, or `(name, node)` works directly. Calls to `global` and
+`via` run the registry's `whereis_name/1` callback under the original process,
+then start the request timeout and continue against the resolved destination.
+Fiber parks cooperatively; async and thread homes retain their own execution
+model. Direct local pid and name requests work in native-only runtimes, while
+registry resolution requires BEAM execution. Remote pid and node-qualified
+name requests require an installed distribution transport.
 
 ## Receive with a timeout or a reference set
 

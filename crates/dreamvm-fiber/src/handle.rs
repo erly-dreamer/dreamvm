@@ -60,9 +60,8 @@ use std::time::Duration;
 
 use crate::channel::{self, Desire, Resume, TimerDeadline};
 
-use crate::channel::MultiCallCompletion;
-
 pub use dreamvm_messaging::Timeout;
+pub use dreamvm_messaging::{ProcessCallError as CallError, UnroutableDest};
 
 /// Drop an owned value whose `Drop` may panic, on a coroutine stack that must
 /// not unwind through the scheduler. A panic is contained; if the panic
@@ -98,7 +97,7 @@ impl From<Cancelled> for ProcessEffectError {
 
 impl From<Cancelled> for CallError {
     fn from(Cancelled: Cancelled) -> Self {
-        Self::Resolve(dreamvm_messaging::ProcessApplyError::Closed)
+        Self::Closed
     }
 }
 
@@ -136,90 +135,6 @@ impl std::fmt::Display for RecvTimeout {
 
 impl std::error::Error for RecvTimeout {}
 
-/// A [`Fiber::call`] destination could not be routed by its scheduler-side
-/// effect surface.
-///
-/// Calls accept local and remote pids, locally registered names, and
-/// `{name, node}` destinations. A native-only runtime reports remote
-/// destinations as unroutable because it has no distribution driver. It also
-/// reports `global` and `via` as unroutable because their resolver contracts
-/// require a BEAM engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnroutableDest;
-
-impl std::fmt::Display for UnroutableDest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("destination is not routable from a fiber")
-    }
-}
-
-impl std::error::Error for UnroutableDest {}
-
-/// Why a [`Fiber::call`] did not return a reply.
-#[derive(Debug)]
-pub enum CallError {
-    /// The destination is not supported by the fiber call path.
-    Unroutable(UnroutableDest),
-    /// The selected request could not be sealed as a destination-owned recipe.
-    EncodingUnavailable,
-    /// The process-owned destination resolver raises or cannot be admitted.
-    Resolve(dreamvm_messaging::ProcessApplyError),
-    /// The server could not be monitored (`noproc` or `noconnection`), or it
-    /// exited mid-call carrying `reason` (the gen_call `DOWN`).
-    ServerDown(OwnedTerm),
-    /// The reply arrived but did not decode into `R::Reply`: a protocol
-    /// mismatch where the server answered a shape the caller does not expect.
-    /// `source` is the exact detached reply, so callers can inspect it or try
-    /// another decoder without repeating the request.
-    Decode {
-        /// Exact reply value whose typed conversion failed.
-        source: OwnedTerm,
-        /// Typed shape mismatch.
-        error: dreamvm_nif::ConvError,
-    },
-    /// The reply could not be projected or retained by the selected decoder.
-    /// `source` remains available for inspection or a later retry.
-    DecodeRejected {
-        /// Exact reply value whose typed conversion was rejected.
-        source: OwnedTerm,
-        /// Projection, resource, or storage rejection.
-        rejection: dreamvm_nif::OwnedDecodeRejection,
-    },
-    /// The reply did not have the protocol shape required by the operation.
-    InvalidReply,
-    /// The reply deadline elapsed with no reply and no `DOWN`.
-    Timeout,
-}
-
-impl std::fmt::Display for CallError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unroutable(error) => write!(f, "call destination is not routable: {error}"),
-
-            Self::Resolve(error) => write!(f, "call destination resolver failed: {error}"),
-            Self::EncodingUnavailable => f.write_str("call request encoding could not be prepared"),
-            Self::ServerDown(reason) => write!(f, "call server exited: {reason:?}"),
-            Self::Decode { error, .. } => write!(f, "call reply decode failed: {error}"),
-            Self::DecodeRejected { rejection, .. } => {
-                write!(f, "call reply decode was rejected: {rejection:?}")
-            }
-            Self::InvalidReply => f.write_str("call reply had an invalid protocol shape"),
-            Self::Timeout => f.write_str("call timed out"),
-        }
-    }
-}
-
-impl std::error::Error for CallError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Unroutable(error) => Some(error),
-            Self::Decode { error, .. } => Some(error),
-            Self::Resolve(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
 /// One server's result from [`Fiber::multi_call`].
 ///
 /// Multi-call returns one outcome per input pid in the same order, including
@@ -244,11 +159,11 @@ impl<T> MultiCallOutcome<T> {
     /// Borrows the [`CallError`] this outcome's originating
     /// [`Fiber::multi_call`] recorded for [`destination`](Self::destination):
     /// [`CallError::Unroutable`] for a destination the call path cannot
-    /// route, selected `CallError::EncodingUnavailable` when the request
-    /// recipe could not be prepared, [`CallError::ServerDown`] if the server was unreachable or
-    /// exited mid-call, [`CallError::Decode`] if the reply did not decode
-    /// into `T`, [`CallError::InvalidReply`] if it lacked the expected reply
-    /// shape, and [`CallError::Timeout`] if the deadline elapsed first.
+    /// route, [`CallError::EncodeRejected`] when its source encoder rejects
+    /// the request, [`CallError::EncodingUnavailable`] when admission storage
+    /// is unavailable, [`CallError::ServerDown`] if the server exited,
+    /// [`CallError::Decode`] if the reply did not decode into `T`, and
+    /// [`CallError::Timeout`] if the deadline elapsed first.
     pub fn result(&self) -> Result<&T, &CallError> {
         self.result.as_ref()
     }
@@ -845,6 +760,24 @@ impl<'y> Fiber<'y> {
         })
     }
 
+    fn prepare_process_request_recipe<T: Encode>(
+        &self,
+        value: T,
+    ) -> Result<EncodeRecipe, dreamvm_nif::EncodeRejection> {
+        match EncodeRecipe::try_from_owned_in(value, self.identity_domain()) {
+            Ok(recipe) => Ok(recipe),
+            Err(failure) => {
+                let dreamvm_nif::EncodeFailure {
+                    source,
+                    owned_roles,
+                    rejection,
+                } = failure;
+                retire_contained((source, owned_roles));
+                Err(rejection)
+            }
+        }
+    }
+
     fn yield_send(&mut self, desire: Desire) -> Result<(), ProcessEffectError> {
         match self.park(desire)? {
             Resume::EffectDone => Ok(()),
@@ -1136,8 +1069,10 @@ impl<'y> Fiber<'y> {
     ///
     /// # Errors
     ///
-    /// Returns an encoding refusal, unroutable destination, server-down reason,
-    /// timeout, resolver exception or admission refusal, or reply decoding error.
+    /// Returns the canonical [`dreamvm_nif::EncodeRejection`] when the request
+    /// encoder refuses its value, an unroutable destination, a server-down
+    /// reason, timeout, resolver error, admission refusal, or reply decoding
+    /// error.
     pub fn call<R: Request>(
         &mut self,
         dest: impl IntoDest,
@@ -1146,60 +1081,42 @@ impl<'y> Fiber<'y> {
     ) -> Result<R::Reply, CallError> {
         self.check_live()?;
         let req = self
-            .prepare_encode_recipe(req)
-            .map_err(|_| CallError::EncodingUnavailable)?;
+            .prepare_process_request_recipe(req)
+            .map_err(CallError::EncodeRejected)?;
         let timeout = timeout.into();
-        let reply = match dest.into_dest() {
-            Dest::Global(name) => self.resolved_gen_call_owned(
-                erly_symbols::Atom::known("global"),
-                name,
-                req,
-                timeout,
-            )?,
-            Dest::Via(module, name) => self.resolved_gen_call_owned(module, name, req, timeout)?,
-            server => self.gen_call_owned(server, req, timeout)?,
+        let server = match dest.into_dest() {
+            Dest::Global(name) => {
+                Dest::Pid(self.resolve_name_owned(erly_symbols::Atom::known("global"), name)?)
+            }
+            Dest::Via(module, name) => Dest::Pid(self.resolve_name_owned(module, name)?),
+            server => server,
         };
-        self.decode_owned::<R::Reply>(reply)
-    }
-
-    fn resolved_gen_call_owned(
-        &mut self,
-        module: erly_symbols::Atom,
-        name: EncodeRecipe,
-        req: EncodeRecipe,
-        timeout: Timeout,
-    ) -> Result<OwnedTerm, CallError> {
-        let target = self.resolve_name_owned(module, name)?;
-        self.gen_call_owned(Dest::Pid(target), req, timeout)
+        let result = match self.park(Desire::Request {
+            server,
+            req,
+            deadline: timeout.deadline_from_now(),
+        })? {
+            Resume::ProcessRequest(result) => result?,
+            other => unreachable!("selected process request resumed with {other:?}"),
+        };
+        self.decode_owned::<R::Reply>(result)
     }
 
     fn resolve_name_owned(&mut self, module: Atom, name: EncodeRecipe) -> Result<Pid, CallError> {
         let result = match self.park(Desire::ResolveName { module, name })? {
-            Resume::ApplyResult(result) => result.map_err(CallError::Resolve)?,
-            Resume::CallUnroutable => return Err(CallError::Unroutable(UnroutableDest)),
+            Resume::ApplyResult(Ok(result)) => result,
+            Resume::ApplyResult(Err(dreamvm_messaging::ProcessApplyError::Closed)) => {
+                return Err(CallError::Closed);
+            }
+            Resume::ApplyResult(Err(dreamvm_messaging::ProcessApplyError::Unavailable)) => {
+                return Err(CallError::Unavailable);
+            }
+            Resume::ApplyResult(Err(error)) => return Err(CallError::Resolve(error)),
+            Resume::CallUnroutable => return Err(CallError::Unavailable),
             other => unreachable!("selected resolver resumed with {other:?}"),
         };
         self.decode_owned::<Pid>(result)
             .map_err(resolve_name_decode_error)
-    }
-
-    fn gen_call_owned(
-        &mut self,
-        server: Dest,
-        req: EncodeRecipe,
-        timeout: Timeout,
-    ) -> Result<OwnedTerm, CallError> {
-        match self.park(Desire::GenCall {
-            server,
-            req,
-            deadline_ms: timeout.as_relative_ms(),
-        })? {
-            Resume::Message(reply) => Ok(reply),
-            Resume::CallFailed(reason) => Err(CallError::ServerDown(reason)),
-            Resume::CallUnroutable => Err(CallError::Unroutable(UnroutableDest)),
-            Resume::TimedOut => Err(CallError::Timeout),
-            other => unreachable!("selected call resumed with {other:?}"),
-        }
     }
 
     /// Scatter `req` to every server and gather all replies under one shared
@@ -1220,49 +1137,43 @@ impl<'y> Fiber<'y> {
         if self.check_live().is_err() {
             unwind_cancelled();
         }
-        let req = match self.prepare_encode_recipe(req) {
+        let req = match self.prepare_process_request_recipe(req) {
             Ok(req) => req,
-            Err(_) => {
+            Err(rejection) => {
                 return servers
                     .iter()
                     .cloned()
                     .map(|destination| MultiCallOutcome {
                         destination,
-                        result: Err(CallError::EncodingUnavailable),
+                        result: Err(CallError::EncodeRejected(rejection.clone())),
                     })
                     .collect();
             }
         };
-        match self.park_or_unwind(Desire::MultiCall {
-            servers: servers.iter().cloned().map(Dest::Pid).collect(),
+        match self.park_or_unwind(Desire::Requests {
+            servers: servers.to_vec(),
             req,
-            deadline_ms: timeout.into().as_relative_ms(),
+            deadline: timeout.into().deadline_from_now(),
         }) {
-            Resume::MultiCallDone { outcomes } => outcomes
+            Resume::ProcessRequests(outcomes) => outcomes
                 .into_iter()
-                .map(|(destination, completion)| {
-                    let result = match completion {
-                        MultiCallCompletion::Reply(reply) => self.decode_owned(reply),
-                        MultiCallCompletion::ServerDown(reason) => {
-                            Err(CallError::ServerDown(reason))
-                        }
-                        MultiCallCompletion::Timeout => Err(CallError::Timeout),
-                        MultiCallCompletion::Unroutable => {
-                            Err(CallError::Unroutable(UnroutableDest))
-                        }
-                        MultiCallCompletion::Pending => {
-                            unreachable!(
-                                "a selected multi_call resumes only after every slot settles"
-                            )
-                        }
-                    };
+                .map(|(destination, result)| {
+                    let result = result.and_then(|reply| self.decode_owned(reply));
                     MultiCallOutcome {
                         destination,
                         result,
                     }
                 })
                 .collect(),
-            other => unreachable!("selected multi_call resumed with {other:?}"),
+            Resume::ProcessRequestsUnavailable => servers
+                .iter()
+                .cloned()
+                .map(|destination| MultiCallOutcome {
+                    destination,
+                    result: Err(CallError::EncodingUnavailable),
+                })
+                .collect(),
+            other => unreachable!("selected process fan-out resumed with {other:?}"),
         }
     }
 
@@ -1576,12 +1487,19 @@ impl<'y> Fiber<'y> {
         self.check_live()?;
         self.arm_pg_mask();
         let request = self
-            .prepare_encode_recipe((
+            .prepare_process_request_recipe((
                 erly_symbols::Atom::known("subscribe"),
                 (erly_symbols::Atom::known("group"), group),
             ))
-            .map_err(|_| CallError::Unroutable(UnroutableDest))?;
-        let reply = self.gen_call_owned(Dest::Name(scope), request, timeout.into())?;
+            .map_err(CallError::EncodeRejected)?;
+        let reply = match self.park(Desire::Request {
+            server: Dest::Name(scope),
+            req: request,
+            deadline: timeout.into().deadline_from_now(),
+        })? {
+            Resume::ProcessRequest(result) => result?,
+            other => unreachable!("selected PG request resumed with {other:?}"),
+        };
         self.decode_owned(reply)
     }
 
@@ -1932,7 +1850,11 @@ mod selected_tests {
         let mut future = FiberFuture::from_body(build("selected-call-rejection"), move |fiber| {
             assert!(matches!(
                 fiber.call(target, RejectingRequest, Timeout::infinity()),
-                Err(CallError::EncodingUnavailable)
+                Err(CallError::EncodeRejected(
+                    dreamvm_nif::EncodeRejection::Plan(
+                        dreamvm_nif::__private::RegionSetTermBuildRejection::Capacity,
+                    ),
+                ))
             ));
             selected_normal_completion()
         })
@@ -2111,7 +2033,7 @@ mod selected_tests {
     }
 
     #[test]
-    fn selected_pg_monitor_arms_before_publishing_the_gen_call_recipe() {
+    fn selected_pg_monitor_arms_before_publishing_the_process_request() {
         let domain = VmIdentityDomain::new();
         let scope = erly_symbols::Atom::known("pg");
         let expected_scope = scope.clone();
@@ -2119,7 +2041,7 @@ mod selected_tests {
         let mut future = FiberFuture::from_body(build("selected-pg-monitor"), move |fiber| {
             assert!(matches!(
                 fiber.pg_monitor(scope, group, Timeout::infinity()),
-                Err(CallError::Unroutable(_))
+                Err(CallError::Unavailable)
             ));
             selected_normal_completion()
         })
@@ -2132,23 +2054,26 @@ mod selected_tests {
 
         let (poll, desire) = poll_once(&mut future, Resume::EffectDone);
         assert!(matches!(poll, Poll::Pending));
-        let Some(Desire::GenCall {
+        let Some(Desire::Request {
             server,
             req,
-            deadline_ms,
+            deadline,
         }) = desire
         else {
-            panic!("PG setup must publish exactly one selected gen_call recipe")
+            panic!("PG setup must publish exactly one selected process request")
         };
         assert!(matches!(server, Dest::Name(name) if name == expected_scope));
-        assert_eq!(deadline_ms, None);
+        assert_eq!(deadline, None);
         let (roles, _plan) = req.into_parts();
         assert!(
             roles.is_empty(),
             "the atom-only PG request must not retain an owned role"
         );
 
-        let (poll, desire) = poll_once(&mut future, Resume::CallUnroutable);
+        let (poll, desire) = poll_once(
+            &mut future,
+            Resume::ProcessRequest(Err(CallError::Unavailable)),
+        );
         assert!(matches!(poll, Poll::Ready(TrapCompletion::Resume(_))));
         assert!(desire.is_none());
     }

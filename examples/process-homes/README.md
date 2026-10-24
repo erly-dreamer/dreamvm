@@ -23,8 +23,10 @@ homes:
 All three decode the same typed job protocol. They use DREAM pids, mailboxes,
 links, and isolated failures without linking the BEAM execution engine. The
 example also sets the thread-process ceiling to one and proves that a second
-thread process is rejected immediately. A short fiber-to-async call exercises
-the standard local gen-call envelope on the native-only runtime.
+thread process is rejected immediately. A fiber calls an async process, then
+that async process calls the blocking worker through its own `AsyncCtx`. Both
+same-pid requests use the native monitor-alias protocol on this native-only
+runtime.
 
 The manifest makes the boundary explicit:
 

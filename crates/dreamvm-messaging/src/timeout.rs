@@ -35,6 +35,14 @@ impl Timeout {
             u64::try_from(millis).unwrap_or(u64::MAX)
         })
     }
+
+    /// Create the one monotonic deadline used by a same-process request.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn deadline_from_now(self) -> Option<std::time::Instant> {
+        self.0
+            .and_then(|duration| std::time::Instant::now().checked_add(duration))
+    }
 }
 
 impl From<Duration> for Timeout {

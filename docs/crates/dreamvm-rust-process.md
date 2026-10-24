@@ -72,6 +72,12 @@ a deadline changes. One outstanding prompt retains its original receipt until
 owner entry, so cancellation and rearming cannot flood the trusted effect lane.
 Explicit standalone `RustProcessHost::drive` calls retain their manual contract.
 
+The hidden `service_cancelled_receive` hook is narrower: a retained effect
+head may use it to settle an already-cancelled receive or an idle request
+tombstone before retrying that exact effect. It cannot select mail or invoke
+`handle_message_owned`. The scheduler keeps ordinary host callbacks blocked
+until the original receive or request owner acknowledges idle.
+
 Channel-backed implementations publish a generation-local pending-message
 tracker when they are spawned. Each forwarded envelope retains that count
 until the receiving body takes it or teardown drops it. This keeps queue limits

@@ -23,34 +23,15 @@ use dreamvm_term::OwnedTerm;
 use dreamvm_term::{Pid, Ref};
 use erly_symbols::{Atom, NodeName};
 
-/// One scheduler-side result from a fiber multi-call.
-///
-/// This is the internal hand-off between the scheduler and [`Fiber`](crate::Fiber).
-/// Application code receives [`MultiCallOutcome`](crate::MultiCallOutcome)
-/// instead.
-#[doc(hidden)]
-#[derive(Debug)]
-#[expect(
-    clippy::manual_non_exhaustive,
-    reason = "Pending is the actual pre-reserved scheduler result slot, replaced once when a call settles"
-)]
-pub enum MultiCallCompletion {
-    /// Scheduler-private placeholder for one pre-reserved result slot.
-    #[doc(hidden)]
-    Pending,
-    /// The server returned this detached reply value.
-    Reply(OwnedTerm),
-    /// The server could not be monitored or exited with this exact reason.
-    ServerDown(OwnedTerm),
-    /// The shared deadline elapsed before this server answered.
-    Timeout,
-    /// The runtime cannot route this destination.
-    Unroutable,
-}
-
 /// The result the scheduler provides when resuming a parked fiber operation.
 #[derive(Debug)]
 pub enum Resume {
+    /// One owner-managed same-process request completed after cleanup.
+    ProcessRequest(Result<OwnedTerm, dreamvm_messaging::ProcessCallError>),
+    /// Input-ordered fan-out results after all admitted siblings retired.
+    ProcessRequests(Vec<(Pid, Result<OwnedTerm, dreamvm_messaging::ProcessCallError>)>),
+    /// Fan-out storage was refused before any destination was published.
+    ProcessRequestsUnavailable,
     /// First poll: no verb is parked; the body (or its next segment) just runs.
     Start,
     /// The exact child startup transaction committed Ready and released this
@@ -109,23 +90,10 @@ pub enum Resume {
     /// A `self_pid` query resolved: the fiber's own pid, which the poller knows
     /// (it polls by pid). Cached on the `Fiber` after the first query.
     SelfPid(Pid),
-    /// A `call` failed before a reply arrived: the server was not monitorable
-    /// (`noproc`) or died mid-call (a `DOWN` reason). The verb maps this to
-    /// `CallError`.
-    CallFailed(OwnedTerm),
     /// The runtime does not provide the routing mechanism required by the call
     /// destination (for example, a remote name in a native-only process kernel).
     CallUnroutable,
-    /// A `multi_call` scatter/gather finished with one result per input server,
-    /// in input order.
-    MultiCallDone {
-        /// The server and its complete scheduler-side result. Duplicate input
-        /// pids retain distinct entries.
-        outcomes: Vec<(Pid, MultiCallCompletion)>,
-    },
 }
-
-impl Resume {}
 
 /// When an armed timer should fire.
 ///
@@ -155,6 +123,24 @@ pub enum TimerDeadline {
 ///   boundary unwraps its `{ok, Msg}` result.
 #[derive(Debug)]
 pub enum Desire {
+    /// Admit one cancellable service request under this original process.
+    Request {
+        /// Resolved destination; registry execution precedes this operation.
+        server: dreamvm_messaging::Dest,
+        /// Original request encoded once on the coroutine's own stack.
+        req: EncodeRecipe,
+        /// One post-resolution deadline covering admission, send and reply.
+        deadline: Option<std::time::Instant>,
+    },
+    /// Scatter one encoded request with independent correlation per input.
+    Requests {
+        /// Servers in caller order, including duplicates.
+        servers: Vec<Pid>,
+        /// One original encoded request shared by the admitted sends.
+        req: EncodeRecipe,
+        /// One deadline for the complete fan-out.
+        deadline: Option<std::time::Instant>,
+    },
     /// Park the scheduler-owned fiber behind its exact child startup terminal.
     ///
     /// Unlike a timer or mailbox wait, this cold construction-only park is
@@ -191,7 +177,7 @@ pub enum Desire {
     /// `{Ref, join|leave, Group, Pids}` deltas classify as
     /// `Delivery::PgJoin`/`PgLeave`. Resolves to
     /// [`Resume::EffectDone`]; the `{subscribe, ..}` gen_call rides a separate
-    /// [`GenCall`](Self::GenCall) after it (so deltas from subscription onward
+    /// [`Request`](Self::Request) after it (so deltas from subscription onward
     /// are already recognised).
     ArmPgMask,
     /// Subscribe this process to node-up and node-down deliveries and return
@@ -298,22 +284,6 @@ pub enum Desire {
         /// `true` cancels; `false` only reads.
         cancel: bool,
     },
-    /// `call`: the gen_call client wire-out + reply await, resolved
-    /// scheduler-side. The poller mints a monitor ref, monitors `server`, sends
-    /// the `{'$gen_call', {self, Mref}, req}` envelope with OTP's plain-ref From,
-    /// and parks the fiber
-    /// on the reply/`DOWN` ref. Resolves to [`Resume::Message`] (the bare
-    /// reply), [`Resume::CallFailed`] (the server died / is not monitorable), or
-    /// [`Resume::TimedOut`].
-    GenCall {
-        /// Canonical selected server destination.
-        server: dreamvm_messaging::Dest,
-
-        /// Destination-owned request recipe.
-        req: EncodeRecipe,
-        /// Relative reply timeout in monotonic ms, or `None` for `infinity`.
-        deadline_ms: Option<u64>,
-    },
     /// Resolve `module:whereis_name(name)` as the original process. Return its
     /// caught apply result so the coroutine can continue its send or call.
     /// The payload and any timeout remain on the original parked stack.
@@ -322,18 +292,6 @@ pub enum Desire {
         module: Atom,
         /// Destination-owned name recipe passed to `whereis_name/1`.
         name: EncodeRecipe,
-    },
-    /// `multi_call`: scatter the same `req` to every server (each its own
-    /// gen_call wire-out) and gather all replies scheduler-side under one shared
-    /// `deadline_ms`. Resolves to [`Resume::MultiCallDone`]. The gather rides the
-    /// same selective mailbox machinery as `GenCall`, over the whole ref set.
-    MultiCall {
-        /// Canonical selected server destinations.
-        servers: Vec<dreamvm_messaging::Dest>,
-        /// Destination-owned request recipe shared by the scheduler transaction.
-        req: EncodeRecipe,
-        /// Shared relative deadline in monotonic ms, or `None` for `infinity`.
-        deadline_ms: Option<u64>,
     },
 }
 

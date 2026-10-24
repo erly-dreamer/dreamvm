@@ -4,7 +4,6 @@
 #[cfg(feature = "beam")]
 #[derive(Default)]
 pub(crate) struct SelectedSendSideConsumers {
-    pub(crate) retirement: bool,
     pub(crate) channel_reply: bool,
     pub(crate) port_trace: bool,
     pub(crate) custom_trace: bool,
@@ -68,7 +67,9 @@ mod mailbox_await;
 mod mailbox_publication;
 mod native_fiber;
 mod process_request;
+pub(crate) use process_request::FiberRequestGroup;
 pub(crate) use process_request::ResidentRequest;
+pub(crate) use process_request::ResidentRequestBox;
 #[cfg(feature = "beam")]
 mod nif_env;
 mod off_vm;
@@ -158,23 +159,20 @@ pub(crate) use native_fiber::NativeFiber;
 pub(crate) use native_fiber::NativeFiberEntry;
 #[cfg(any(test, not(feature = "beam")))]
 pub(crate) use native_fiber::NativeFiberPark;
+#[cfg(feature = "beam")]
+pub(crate) use native_fiber::finish_selected_native_fiber_send;
 pub(crate) use native_fiber::{
     DetachedTerminalAttachment, NativeFiberRegistry, PreparedResidentAttachment,
     drop_native_fiber_result,
 };
 #[cfg(not(feature = "beam"))]
 pub(crate) use native_fiber::{
-    NativeCallAdmissionContinuation, NativeFiberExitResumeDestination,
-    build_native_selected_process_exit_reason,
+    NativeFiberExitResumeDestination, build_native_selected_process_exit_reason,
 };
 #[cfg(test)]
 pub(crate) use native_fiber::{
     NativeFiberTerminalDropObservation, force_pending_native_activation_mismatch,
     take_pending_native_activation_mismatch,
-};
-#[cfg(feature = "beam")]
-pub(crate) use native_fiber::{
-    finish_selected_native_fiber_no_process, finish_selected_native_fiber_send,
 };
 #[cfg(feature = "beam")]
 pub(crate) use nif_env::{
@@ -299,7 +297,6 @@ pub(crate) use settlement::{
     RunningMapUpdateSettlement, RunningOrdinarySendTraceAdvance,
     RunningResidentExceptionFromSequenceSettlement, RunningResidentExceptionMaterialization,
     RunningResidentFiberEvalSettlement, RunningResidentFiberExitSettlement,
-    RunningResidentFiberGenCallSettlement, RunningResidentFiberMultiCallSettlement,
     RunningResidentFiberRelationshipSettlement, RunningResidentFiberResolverSettlement,
     RunningResidentFiberTimerSettlement, RunningResidentInetControlSettlement,
     RunningResidentMailboxAwaitStartSettlement, RunningResidentNifInitSettlement,
@@ -3665,74 +3662,6 @@ impl ProcessKernel {
     pub(crate) fn local_node(&self) -> erly_symbols::Atom {
         self.state().local_node()
     }
-
-    #[cfg(not(feature = "beam"))]
-    fn finish_selected_native_call_no_process(
-        &mut self,
-        caller: &DreamPid,
-        continuation: NativeCallAdmissionContinuation,
-        progressed: &mut bool,
-    ) -> Option<Option<Resume>> {
-        let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc"));
-        match continuation {
-            NativeCallAdmissionContinuation::Single => Some(Some(Resume::CallFailed(reason))),
-            NativeCallAdmissionContinuation::Multi(mut scatter) => {
-                scatter.outcomes[scatter.next_index].1 =
-                    dreamvm_fiber::channel::MultiCallCompletion::ServerDown(reason);
-                scatter.next_index += 1;
-                *progressed = true;
-                self.restore_fiber_park(caller, NativeFiberPark::MultiCallPrepare(scatter));
-                None
-            }
-        }
-    }
-}
-
-#[cfg(not(feature = "beam"))]
-fn selected_native_gen_call_outcome(
-    message: OwnedTerm,
-    kind: dreamvm_process::ResidentFiberReceiveMatchKind,
-) -> Result<Resume, OwnedTerm> {
-    use dreamvm_process::ResidentFiberReceiveMatchKind;
-
-    let field = match kind {
-        ResidentFiberReceiveMatchKind::Reply => 1,
-        ResidentFiberReceiveMatchKind::Down => 4,
-        ResidentFiberReceiveMatchKind::Other => return Ok(Resume::Message(message)),
-    };
-    let path = match dreamvm_term::OwnedTermRolePath::root().tuple_field(field) {
-        Ok(path) => path,
-        Err(_) => return Err(message),
-    };
-    let mut paths = Vec::new();
-    if paths.try_reserve_exact(1).is_err() {
-        return Err(message);
-    }
-    paths.push(path);
-    let selected = match message.select_same_backing_roles(paths.into_boxed_slice()) {
-        Ok(selected) => selected,
-        Err(failure)
-            if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
-        {
-            return Err(failure.source);
-        }
-        Err(failure) => {
-            panic!(
-                "a classified native gen-call payload retains its selected role: {:?}",
-                failure.rejection
-            );
-        }
-    };
-    let mut roles = selected.into_roles();
-    let value = roles
-        .pop()
-        .expect("one native gen-call result selects exactly one owned role");
-    debug_assert!(roles.is_empty());
-    Ok(match kind {
-        ResidentFiberReceiveMatchKind::Reply => Resume::Message(value),
-        ResidentFiberReceiveMatchKind::Down => Resume::CallFailed(value),
-        ResidentFiberReceiveMatchKind::Other => unreachable!(),
-    })
 }
 
 impl Default for ProcessKernel {

@@ -862,6 +862,15 @@ impl ProcessKernel {
             }
             return;
         }
+        if purpose == RustHostEffectPurpose::Live && !self.service_rust_host_cancellation(&from) {
+            let op = match generation {
+                Some(generation) => HostOp::Resident { subject: from, generation,
+                    op: dreamvm_node_substrate::ResidentHostOp::SendSource { dest, source } },
+                None => HostOp::OffVmSendSource { from, dest, source },
+            };
+            self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship::from_operation(Some(op)));
+            return;
+        }
         let dest = match dest {
             SendDest::LocalName(name) => {
                 let Some(RegName::Pid(target)) =
@@ -1338,6 +1347,10 @@ impl ProcessKernel {
     ) -> RustHostResidentSendPreflightOutcome {
         use crate::task::{PendingResidentSendCompletion, PendingResidentSendPreflight};
         use dreamvm_interp::SelectedSendFailure as Failure;
+
+        if !self.service_rust_host_cancellation(pid) {
+            return RustHostResidentSendPreflightOutcome::Retry(target);
+        }
 
         let Some(vm) = self.vm_registries.as_deref() else {
             return RustHostResidentSendPreflightOutcome::Fatal {
@@ -2711,6 +2724,10 @@ impl ProcessKernel {
         // later host-service pass; a fatal source has already been retired and
         // must select owner exit before the attachment can dispatch user code.
         let mut progressed = false;
+        #[cfg(feature = "beam")]
+        if let Some((pid, _, _)) = self.selected_rust_host_send_identity() {
+            progressed |= self.service_process_request(&pid);
+        }
         if let Some((pid, directory, key)) = self.selected_rust_host_exit_identity() {
             match self.drive_rust_host_selected_exit(&pid, directory, key) {
                 RustHostSelectedExitDrive::Installed | RustHostSelectedExitDrive::Retry => {
@@ -2763,7 +2780,11 @@ impl ProcessKernel {
                     }
                     progressed = true;
                 }
-                RustHostSelectedSendDrive::Installed | RustHostSelectedSendDrive::Retry => {
+                RustHostSelectedSendDrive::Installed => {
+                    self.finish_process_request_send(&pid);
+                    progressed = true;
+                }
+                RustHostSelectedSendDrive::Retry => {
                     progressed = true;
                 }
                 RustHostSelectedSendDrive::Fatal {
@@ -2787,6 +2808,21 @@ impl ProcessKernel {
         pid: &DreamPid,
         observe: impl FnMut(&'static str, u32, Duration),
     ) -> (bool, Vec<(DreamPid, ExitReason)>, bool) {
+        self.drive_rust_host_with_mode(pid, observe, false)
+    }
+
+    pub(crate) fn service_rust_host_cancellation(&mut self, pid: &DreamPid) -> bool {
+        let (_, _, retry) = self.drive_rust_host_with_mode(pid, |_, _, _| {}, true);
+        !retry && !self.host_attachments.receive_trace_pending(pid)
+            && !self.host_attachments.request_blocks_effect(pid)
+    }
+
+    fn drive_rust_host_with_mode(
+        &mut self,
+        pid: &DreamPid,
+        observe: impl FnMut(&'static str, u32, Duration),
+        cancellation_only: bool,
+    ) -> (bool, Vec<(DreamPid, ExitReason)>, bool) {
         use crate::host_attachment::{
             PendingSelectedNativeReceiveSettlement, SelectedHostDriveExit,
             SelectedHostServiceOutcome, SelectedHostServiceWork,
@@ -2795,7 +2831,8 @@ impl ProcessKernel {
         if let Some(generation) = self.state.pid_directory_handle().directory_generation(pid) {
             self.release_runtime_host_gate_for_effect(pid, generation);
         }
-        let mut progressed = false;
+        let mut progressed = self.service_process_request(pid);
+        let mut cancelled_progress = false;
         let (host_progressed, selected_exits, mut retry) = {
             let Self {
                 state,
@@ -2810,8 +2847,9 @@ impl ProcessKernel {
                 .expect("Rust hosts run only on their resident Store home");
             #[cfg(feature = "beam")]
             let vm_registries = vm_registries.as_deref();
-            host_attachments.drive_selected_pid_with(
+            host_attachments.drive_selected_pid_with_mode(
                 pid,
+                cancellation_only,
                 |pid, work| match work {
                     SelectedHostServiceWork::Drive(host) => {
                         // Selected owner-exit custody outranks user callbacks even
@@ -2821,6 +2859,27 @@ impl ProcessKernel {
                             .expect("an installed host retains qualified terminal authority")
                         {
                             return SelectedHostServiceOutcome::Drive(None);
+                        }
+                        if cancellation_only {
+                            // Cancellation mutates only rootless Process
+                            // preparation. No heap lease survives into endpoint
+                            // retirement or waker/destructor execution.
+                            let mut context = ResidentCallbackContext {
+                                state: &mut *state,
+                                residents: ResidentAccess::Unleased(&mut *residents),
+                                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                                pending_selected_timer_delivery: None,
+                            };
+                            let stop = ResidentOps::with_callbacks(&mut context, &ResidentCallbackContext::CALLBACKS, None, |residents| {
+                                match host.service_cancelled_receive(residents) {
+                                    Ok(progressed) => {
+                                        cancelled_progress |= progressed;
+                                        dreamvm_rust_process::SelectedRustProcessDriveStop::MailboxEmpty
+                                    }
+                                    Err(failure) => dreamvm_rust_process::SelectedRustProcessDriveStop::Fatal(failure),
+                                }
+                            });
+                            return SelectedHostServiceOutcome::Drive(Some(dreamvm_rust_process::DriveOutcome { messages: 0, receive_trace: None, stop }));
                         }
                         let Some(mut lease) = residents
                             .lease_pid(pid)
@@ -2952,6 +3011,9 @@ impl ProcessKernel {
             )
         };
         progressed |= host_progressed;
+        progressed |= cancelled_progress;
+        retry |= self.host_attachments.request_needs_service(pid)
+            && (!cancellation_only || self.host_attachments.request_blocks_effect(pid));
         #[cfg(feature = "beam")]
         if self
             .with_resident(pid, |process| {

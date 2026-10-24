@@ -600,23 +600,6 @@ pub(crate) enum RunningResidentFiberTimerSettlement {
     Fatal,
 }
 
-/// One prepublication selected fiber gen-call preparation pass.
-#[cfg(feature = "beam")]
-// The installed monitor/deadline and original send source transfer together
-// without a further allocation after those effects become visible.
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum RunningResidentFiberGenCallSettlement {
-    /// The monitor and deadline are installed and the exact common send owns
-    /// the continuation.
-    Send(crate::task::PendingResidentSend),
-    /// No semantic mutation occurred and the exact source must retry.
-    Retry(crate::task::PendingResidentFiberGenCall),
-    /// The destination was not monitorable before any send became visible.
-    Failed(dreamvm_process::FiberDeliver),
-    /// Source preparation or containment failed before a send became visible.
-    Fatal,
-}
-
 #[cfg(feature = "beam")]
 // Preserve admitted send and await-source owners across phase transitions.
 #[allow(clippy::large_enum_variant)]
@@ -627,21 +610,9 @@ pub(crate) enum RunningResidentMailboxAwaitStartSettlement {
 }
 
 #[cfg(feature = "beam")]
-// Scatter continuation and common send holders remain direct move-only
-// transfers, without allocation after a prior recipient has been contacted.
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum RunningResidentFiberMultiCallSettlement {
-    Send(crate::task::PendingResidentSend),
-    Retry(crate::task::PendingResidentFiberMultiCall),
-    Ready(crate::task::PendingNativeFiberSendSuccess),
-    Fatal,
-}
-
-#[cfg(feature = "beam")]
 pub(crate) enum SelectedNativeFiberPrepublication {
     Continue,
     Retry,
-    CompleteNoProcess,
     Fatal(dreamvm_interp::SelectedSendFailure),
 }
 

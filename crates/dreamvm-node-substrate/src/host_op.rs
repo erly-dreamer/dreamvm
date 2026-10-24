@@ -701,7 +701,9 @@ impl SelectedHostSendSource {
     /// Retain the original caller-sealed recipe until owner send preflight.
     #[doc(hidden)]
     pub fn from_recipe_transfer(source: dreamvm_nif::EncodeRecipeTransfer) -> Self {
-        Self { source: SelectedHostSendSourceKind::Recipe(Some(source)) }
+        Self {
+            source: SelectedHostSendSourceKind::Recipe(Some(source)),
+        }
     }
     /// Compile one structurally validated ETF value into a bounded semantic
     /// source before it becomes visible to the scheduler.
@@ -772,8 +774,16 @@ impl SelectedHostSendSource {
     ) -> SelectedHostSendPreparation {
         match &mut self.source {
             SelectedHostSendSourceKind::Recipe(source) => {
-                let (owned, plan) = source.take().expect("one original recipe is prepared once").restore().into_parts();
-                SelectedHostSendPreparation::Ready { owned, plan, retirement_incident: false }
+                let (owned, plan) = source
+                    .take()
+                    .expect("one original recipe is prepared once")
+                    .restore()
+                    .into_parts();
+                SelectedHostSendPreparation::Ready {
+                    owned,
+                    plan,
+                    retirement_incident: false,
+                }
             }
             SelectedHostSendSourceKind::Etf(recipe) => match recipe.prepare_plan() {
                 Ok(plan) => SelectedHostSendPreparation::Ready {

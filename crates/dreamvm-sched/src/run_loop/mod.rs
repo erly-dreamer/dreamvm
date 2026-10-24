@@ -358,6 +358,7 @@ enum PendingResidentMaterializationAttempt {
     BeamYield,
     RustlerNifComplete,
     NativeFiber(crate::task::PendingNativeFiberSendSuccess),
+    NativeRequestComplete(dreamvm_term::Ref),
     FiberEval(crate::task::PreparedResidentFiberEval),
     FiberResolver(crate::task::PreparedResidentFiberResolver),
     FiberDeliver(dreamvm_process::FiberDeliver),
@@ -2806,6 +2807,9 @@ fn settle_running_pending_send<'scope>(
             crate::task::PendingResidentSendOutcome::NativeFiber(outcome),
         ) => PendingResidentMaterializationAttempt::NativeFiber(outcome),
         crate::process_kernel::RunningResidentSendSettlement::Installed(
+            crate::task::PendingResidentSendOutcome::NativeRequestComplete { reference },
+        ) => PendingResidentMaterializationAttempt::NativeRequestComplete(reference),
+        crate::process_kernel::RunningResidentSendSettlement::Installed(
             crate::task::PendingResidentSendOutcome::RustHostComplete,
         ) => unreachable!("a running Task terminal cannot complete a RustHost send"),
         crate::process_kernel::RunningResidentSendSettlement::Installed(
@@ -3415,55 +3419,6 @@ fn settle_running_non_send_materialization<'scope>(
                     )
                 }
                 crate::process_kernel::RunningResidentFiberTimerSettlement::Fatal => {
-                    PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(
-                        dreamvm_interp::SelectedSendFailure::Detach,
-                    ))
-                }
-            }
-        }
-        PendingResidentMaterialization::FiberGenCall(pending) => {
-            match active_kernel.prepare_running_selected_fiber_gen_call(task, heap_scope, pending) {
-                crate::process_kernel::RunningResidentFiberGenCallSettlement::Send(pending) => {
-                    PendingResidentMaterializationAttempt::Retry(
-                        PendingResidentMaterialization::Send(pending),
-                    )
-                }
-                crate::process_kernel::RunningResidentFiberGenCallSettlement::Retry(pending) => {
-                    PendingResidentMaterializationAttempt::Retry(
-                        PendingResidentMaterialization::FiberGenCall(pending),
-                    )
-                }
-                crate::process_kernel::RunningResidentFiberGenCallSettlement::Failed(deliver) => {
-                    PendingResidentMaterializationAttempt::FiberDeliver(deliver)
-                }
-                crate::process_kernel::RunningResidentFiberGenCallSettlement::Fatal => {
-                    PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(
-                        dreamvm_interp::SelectedSendFailure::Detach,
-                    ))
-                }
-            }
-        }
-        PendingResidentMaterialization::FiberMultiCall(pending) => {
-            match active_kernel.prepare_running_selected_fiber_multi_call(
-                task,
-                heap_scope,
-                pending,
-                dreamvm_timer::now_ms(),
-            ) {
-                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Send(pending) => {
-                    PendingResidentMaterializationAttempt::Retry(
-                        PendingResidentMaterialization::Send(pending),
-                    )
-                }
-                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Retry(pending) => {
-                    PendingResidentMaterializationAttempt::Retry(
-                        PendingResidentMaterialization::FiberMultiCall(pending),
-                    )
-                }
-                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Ready(outcome) => {
-                    PendingResidentMaterializationAttempt::NativeFiber(outcome)
-                }
-                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Fatal => {
                     PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(
                         dreamvm_interp::SelectedSendFailure::Detach,
                     ))
@@ -5786,23 +5741,6 @@ impl Scheduler {
                 return;
             }
         };
-        if consumers.retirement {
-            match self.kernel.retire_selected_send_no_process(pid) {
-                Ok(true) => {
-                    self.nominate_selected_resident_service(pid, 0);
-                    return;
-                }
-                Ok(false) => {}
-                Err(incident) => {
-                    self.terminate_process_immediately_with_incident(
-                        pid,
-                        ExitReason::SystemLimit,
-                        incident,
-                    );
-                    return;
-                }
-            }
-        }
         if consumers.channel_reply {
             match self.kernel.drive_selected_send_channel_reply(pid) {
                 Ok(true) => {
@@ -7642,6 +7580,20 @@ impl Scheduler {
                                         resume_start.map(|_| operand_materialization_elapsed),
                                     );
                                 }
+                                PendingResidentMaterializationAttempt::NativeRequestComplete(reference) => {
+                                    task.pending_process_requests.as_mut().expect("published request retains its Fiber group")[0].sent(&reference);
+                                    active_kernel.process_mut().set_fiber_park(dreamvm_process::FiberPark::RequestPending);
+                                    active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
+                                    active_kernel.process_mut().trap_wants_mailbox = true;
+                                    active_kernel.with_resident_ops(&mut heap_scope, |residents| { residents.publish_pending_trap(&erl_pid); });
+                                    selected_native_fiber_wait = true;
+                                    break (
+                                        Err(InterpError::Yielded { resume_ip: task.interp.ip }),
+                                        slot.take_default_message_wakes(), slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        resume_start.map(|_| operand_materialization_elapsed),
+                                    );
+                                }
                                 PendingResidentMaterializationAttempt::NativeFiber(outcome) => {
                                     match outcome {
                                 crate::task::PendingNativeFiberSendSuccess::DistPending { receipt } => {
@@ -7663,27 +7615,7 @@ impl Scheduler {
                                             deliver,
                                         ));
                                 }
-                                crate::task::PendingNativeFiberSendSuccess::ContinueMultiCall(
-                                    pending,
-                                ) => {
-                                    assert!(
-                                        task.pending_resident_materialization
-                                            .replace(PendingResidentMaterialization::FiberMultiCall(
-                                                pending,
-                                            ))
-                                            .is_none(),
-                                        "one native fiber retains one multi-call scatter"
-                                    );
-                                    continue;
-                                }
-                                crate::task::PendingNativeFiberSendSuccess::Wait { wait, park } => {
-                                    assert!(
-                                        task.pending_fiber_receive.replace(wait).is_none(),
-                                        "one native fiber owns one selected receive wait"
-                                    );
-                                    active_kernel.process_mut().trap_wants_mailbox = true;
-                                    active_kernel.process_mut().set_fiber_park(park);
-                                }
+
                             }
                                     active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
                                     active_kernel.with_resident_ops(&mut heap_scope, |residents| {
@@ -9611,7 +9543,8 @@ impl Scheduler {
                                 "a BEAM send request cannot settle a mailbox-await start"
                             ),
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
-                                crate::task::PendingResidentSendOutcome::NativeFiber(_),
+                                crate::task::PendingResidentSendOutcome::NativeRequestComplete { .. }
+                                | crate::task::PendingResidentSendOutcome::NativeFiber(_),
                             ) => unreachable!("a BEAM send request cannot settle a native fiber"),
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::RustHostComplete,
@@ -9698,7 +9631,8 @@ impl Scheduler {
                                 "a runtime debugger send cannot settle a mailbox-await start"
                             ),
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
-                                crate::task::PendingResidentSendOutcome::NativeFiber(_),
+                                crate::task::PendingResidentSendOutcome::NativeRequestComplete { .. }
+                                | crate::task::PendingResidentSendOutcome::NativeFiber(_),
                             ) => unreachable!(
                                 "a runtime debugger send cannot settle a native fiber"
                             ),

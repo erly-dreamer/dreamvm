@@ -229,40 +229,26 @@ into `defer` behind the reader's back. Share the original invocation/effect
 owners with native closure reentry where their contracts match, without a
 universal callback scheduler or new mailbox.
 
-Service requests also need a clearer cross-home contract. Current
-[`AsyncCtx::call` and `ThreadCtx::call`](../../crates/dreamvm-host-runtime/src/process_tier.rs)
-apply `gen_server:call/3`, require BEAM execution, and expose timeout/server
-failures as caught exceptions under `CallError::Apply`. The existing native-only
-[tests](../../crates/dreamvm-host-runtime/tests/process_owned_call_native_only.rs)
-intentionally qualify `Unavailable`. In contrast,
-[`Fiber::call`](../../crates/dreamvm-fiber/src/handle.rs) and `Node::call` use
-monitored request owners and work without BEAM. This is an implementation
-choice, not a limit of same-pid native messaging.
+The process-owned request contract is shared across
+[`AsyncCtx::call` and `ThreadCtx::call`](../../crates/dreamvm-host-runtime/src/process_tier.rs),
+[`Fiber::call`](../../crates/dreamvm-fiber/src/handle.rs), and serialized
+service actions. Direct local pid and registered-name requests work without
+BEAM. Each request uses the resident monitor-alias owner, one deadline that
+starts after `global` or `via` resolution, and finite cleanup before the home
+reuses its mailbox. Timeout or dropping an admitted wait preserves the caller
+and accepted target work. Calling the resolved caller's own pid returns
+`CallingSelf` before publication.
 
-Prefer a coherent typed request contract for direct pid/local-name destinations
-through the existing monitored request/alias owner in each home, preserving
-ordinary `Timeout` and exact `ServerDown` outcomes. Keep `global`/`via`
-resolution under the original process and preserve their registry semantics.
-Retain an explicit ordinary OTP `gen_server:call` import when that exact
-exception/timeout behavior is required. A cutover needs complete request,
-monitor, reply, cancellation, and resource ownership; adding another helper pid
-or unread queue would defeat the reason to use a process context.
+Explicit ordinary `gen_server:call/3` application remains a separate apply
+operation for code that needs BEAM exception and process-terminal cancellation
+semantics. Dropping an active `global` or `via` resolver retains that existing
+apply policy; the process request timeout begins only after resolution. External
+`Node::call` keeps its own overall deadline and channel adapter.
 
-The proposed direct request rejects the resolved caller's own pid with a typed
-`CallingSelf` outcome before delivery, leaving its context usable. While waiting
-only for the monitored reply, timeout or future drop deactivates the reply alias
-and monitor; it does not kill the caller or cancel accepted server work. A
-serialized service continues its state update and effects after a client
-timeout unless the service itself stops. BEAM `global`/`via` resolution is a
-different phase: dropping an active arbitrary registry application retains the
-existing process-terminal apply policy. Context and Fiber reply timeouts start
-after resolution; Node's external call has an overall deadline. Preserve and
-document these phase distinctions rather than promising one timeout window or
-cancellation policy for all destinations. These are deliberate changes to the
-apply-backed request path, not claims about the current implementation.
-The [current process-call tests](../../crates/dreamvm-host-runtime/tests/process_owned_call.rs)
-already prove self-call context survival and late-reply suppression; retain
-those outcomes when changing their error mapping.
+The [process-call tests](../../crates/dreamvm-host-runtime/tests/process_owned_call.rs)
+cover self-call context survival, late-reply cleanup, source-preserving
+failures, and caller reuse after cancellation. Native-only tests cover both
+direct requests and unavailable BEAM registry resolution.
 
 ### Native functions and real module presence
 

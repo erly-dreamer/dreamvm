@@ -3059,12 +3059,6 @@ impl ProcessKernel {
         self.residents
             .with_beam_task(pid, |task| {
                 match task.pending_resident_materialization.as_ref() {
-                    Some(Purpose::Send(Send::RetiringNoProcess { .. })) => {
-                        SelectedSendSideConsumers {
-                            retirement: true,
-                            ..Default::default()
-                        }
-                    }
                     Some(Purpose::Send(Send::Prepared {
                         ordinary, payload, ..
                     })) => {
@@ -3096,124 +3090,6 @@ impl ProcessKernel {
             })
             .map(|nomination| nomination.unwrap_or_default())
             .map_err(|error| Box::new(error) as crate::host_attachment::HostPanic)
-    }
-
-    #[cfg(feature = "beam")]
-    pub(crate) fn retire_selected_send_no_process(
-        &mut self,
-        pid: &DreamPid,
-    ) -> std::thread::Result<bool> {
-        self.residents.claim_current_thread().map_err(|_| {
-            Box::new("send retirement home qualification failed")
-                as crate::host_attachment::HostPanic
-        })?;
-        let Some(mut lease) = self.residents.lease_pid(pid).map_err(|_| {
-            Box::new("send retirement membership failed") as crate::host_attachment::HostPanic
-        })?
-        else {
-            return Ok(false);
-        };
-        let pending = lease
-            .with_active_beam(|scope| {
-                let (task, _heap, _roots, _resident) = scope.into_parts();
-                if matches!(
-                    task.pending_resident_materialization.as_ref(),
-                    Some(crate::task::PendingResidentMaterialization::Send(
-                        crate::task::PendingResidentSend::RetiringNoProcess { .. }
-                    ))
-                ) {
-                    task.pending_resident_materialization.take()
-                } else {
-                    None
-                }
-            })
-            .ok()
-            .flatten();
-        let restored = lease.restore_origin();
-        if restored.is_err() {
-            let mut first = Some(Box::new("send retirement origin restoration failed")
-                as crate::host_attachment::HostPanic);
-            if let Some(crate::task::PendingResidentMaterialization::Send(pending)) = pending
-                && let Some(incident) = pending.retire_with_incident()
-            {
-                retain_first_panic(Err(incident), &mut first);
-            }
-            return Err(first.expect("the origin failure is retained"));
-        }
-        let Some(crate::task::PendingResidentMaterialization::Send(
-            crate::task::PendingResidentSend::RetiringNoProcess {
-                completion,
-                admission,
-                ordinary,
-                seq_trace,
-                payload,
-            },
-        )) = pending
-        else {
-            return Ok(false);
-        };
-        let mut incident = crate::task::PendingResidentSend::Prepared {
-            admission,
-            completion: crate::task::PendingResidentSendCompletion::RustHost,
-            ordinary,
-            seq_trace,
-            payload,
-        }
-        .retire_with_incident();
-        let outcome = match finish_selected_native_fiber_no_process(completion) {
-            Ok(outcome) => Some(crate::task::PendingResidentSendOutcome::NativeFiber(
-                outcome,
-            )),
-            Err(later) => {
-                if incident.is_none() {
-                    incident = Some(later);
-                } else {
-                    crate::host_attachment::retire_panic_contained(later);
-                }
-                None
-            }
-        };
-        if let Some(incident) = incident {
-            return Err(incident);
-        }
-        let mut outcome = outcome;
-        let leased = self.residents.lease_pid(pid);
-        let mut first = None;
-        match leased {
-            Ok(Some(mut lease)) => {
-                let _ = lease.with_active_beam(|scope| {
-                    let (task, _heap, _roots, _resident) = scope.into_parts();
-                    assert!(
-                        task.pending_resident_materialization.is_none(),
-                        "the same send retirement owns its completed outcome"
-                    );
-                    task.pending_resident_materialization.set(Some(
-                        crate::task::PendingResidentMaterialization::Send(
-                            crate::task::PendingResidentSend::Retired(
-                                outcome.take().expect("one retired send outcome"),
-                            ),
-                        ),
-                    ));
-                });
-                if lease.restore_origin().is_err() {
-                    first = Some(Box::new("retired send outcome origin restoration failed")
-                        as crate::host_attachment::HostPanic);
-                }
-            }
-            Ok(None) => {}
-            Err(_) => {
-                first = Some(Box::new("retired send outcome membership failed")
-                    as crate::host_attachment::HostPanic)
-            }
-        }
-        retain_first_panic(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(outcome))),
-            &mut first,
-        );
-        if let Some(incident) = first {
-            return Err(incident);
-        }
-        Ok(true)
     }
 
     #[cfg(feature = "beam")]

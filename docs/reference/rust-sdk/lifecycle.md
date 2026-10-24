@@ -23,7 +23,7 @@ selection and supervision setup, see [Where Rust code runs](process-homes.md).
 | Typed BEAM import | Declared Rust return type | `ImportError` |
 | `Node::call` | `Request::Reply` | `CallError` |
 | `Node::multi_call` | Ordered `MultiCallOutcome` values | One `CallError` per failed destination |
-| `Fiber::multi_call` | Ordered `FiberMultiCallOutcome` values | One `FiberCallError` per input pid |
+| `Fiber::multi_call` | Ordered `FiberMultiCallOutcome` values | One `ProcessCallError` per input pid |
 | `ProcessHandle::wait`, `wait_timeout`, `wait_blocking`, or `wait_timeout_blocking` | BEAM monitor reason | `WaitError` if the VM closes, a deadline elapses, or the completion route is invalid |
 | `ProcessSpec` body | `Ok(())` exits `normal` | `Err(SelectedNativeExitSource)` exits the process |
 | `Node::spawn_supervisor` | Settled initial tree | `SpecError::StartFailed` with a typed cause |
@@ -161,15 +161,15 @@ ingress and reply collection, so it cannot create a second timeout window.
 Inside a scheduler-owned process, `Fiber::multi_call` provides the same
 ordered, one-outcome-per-input contract for pids. Its
 `FiberMultiCallOutcome` keeps repeated pids distinct and retains the exact
-`FiberCallError` for each slot. A remote connection failure in a BEAM runtime
+`ProcessCallError` for each slot. A remote connection failure in a BEAM runtime
 is `ServerDown(noconnection)`; the same remote pid is `Unroutable` in a
 native-only runtime because no distribution driver is present.
 
 Server exit is a process-lifecycle outcome, not a `BeamException`: exceptions
 describe BEAM code that raised inside an eval or import. `Node::call` and
 `Fiber::call` both report a local target exit through their `ServerDown`
-variants. Their error types differ because `Node::call` owns an off-VM typed
-reply boundary, while a fiber is itself a VM process.
+variants. `Node::call` owns an off-VM typed reply boundary and its own
+`CallError`; process-home calls share `ProcessCallError`.
 
 Sending does not provide evidence that the destination is alive. A send to a
 dead pid succeeds and the message is dropped, as on the BEAM. Use a monitor or
@@ -498,18 +498,32 @@ Request/reply operations clean up the work governed by their explicit timeout:
 - Fiber call deadlines remove their pending reply and monitor state. A timeout
   does not kill the target.
 
-Process-owned calls have a different cancellation owner from `Node::call`.
-`AsyncCtx::call` and `ServiceInitContext::call` run `gen_server:call/3` as the
-original process. Their reply timeout starts after registry resolution and
-returns a caught BEAM exception through `CallError::Apply`; it does not stop
-the server. Dropping the dispatched call future terminates the caller.
-Generated `#[import(process)]` and apply calls have no per-call deadline;
-dropping an active async call likewise terminates its original process.
-Dropping an unpolled generated import only releases its prepared arguments.
-`ServiceInitContext::call` seals borrowed inputs before returning its future;
-dropping that unpolled future releases the prepared arguments without dispatch.
-An encoding or source-retirement panic selects the original `system_limit`
-during preparation, independently of whether the returned future is polled.
+`AsyncCtx::call`, `ThreadCtx::call`, `Fiber::call`, process service call
+actions, and `ServiceInitContext::call` use one monitored, alias-backed
+request protocol under the original process. A timeout starts after
+`global`/`via` resolution and covers admission, send, and reply waiting. A
+timeout or dropped admitted async request retires the alias and monitor and
+consumes matching queued replies before later mailbox operations proceed. It
+does not terminate the caller or undo accepted server work; a final queued
+reply may still win the timeout race. `Fiber::call` and blocking
+`ThreadCtx::call` retain their coroutine and OS-thread execution models.
+
+Self-call returns `ProcessCallError::CallingSelf` before publishing a request.
+Server exits retain the exact monitor reason in `ProcessCallError::ServerDown`.
+Reply decode errors retain the exact source and conversion cause. Direct pid
+and local registered-name requests work without BEAM execution. `global` and
+`via` resolution require BEAM execution and keep the existing process-terminal
+cancellation policy while their resolver is running. Use explicit `apply` or
+`apply_caught` when ordinary `gen_server:call/3` exception and cancellation
+semantics are required.
+
+An unpolled async request publishes nothing; its already-sealed inputs are
+retired when the future is dropped. Dropping a generated process import before
+it is polled likewise releases its prepared arguments. Apply and
+`#[import(process)]` have no per-call deadline; dropping an active async apply
+or process import terminates its original caller. An encoding or source
+retirement panic selects the original `system_limit` during preparation,
+independently of whether the returned future is polled.
 
 Service action continuations retain the original state and reply capability.
 A client timeout expires that client's reply alias while the service action

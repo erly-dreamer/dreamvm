@@ -74,38 +74,66 @@ impl<D: Encode, R: Encode> Encode for ProcessCallArguments<D, R> {
     }
 }
 
-struct ProcessRequestEnvelope<'a, R> {
-    caller: &'a DreamPid,
-    reference: &'a DreamRef,
-    request: &'a R,
-}
-
-impl<R: Encode> Encode for ProcessRequestEnvelope<'_, R> {
-    fn owned_role_count(&self) -> usize {
-        self.request.owned_role_count()
-    }
-
-    fn encode<'build>(
-        &self,
-        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
-    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
-        let gen_call = context.atom(Atom::known("$gen_call"))?;
-        let caller = context.pid(self.caller.clone())?;
-        let alias = context.atom(Atom::known("alias"))?;
-        let reference = context.reference(self.reference.clone())?;
-        let tag = context.cons(alias, reference)?;
-        let from = context.tuple(&[caller, tag])?;
-        let request = self.request.encode(context)?;
-        context.tuple(&[gen_call, from, request])
-    }
-}
-
 pub(crate) enum ProcessRequestDestination {
     Direct(dreamvm_node_substrate::SendDest),
     Resolve {
         module: Atom,
         name: dreamvm_nif::EncodeRecipe,
     },
+}
+
+pub(crate) enum ProcessRequestDestinationTransfer {
+    Direct(dreamvm_node_substrate::SendDest),
+    Resolve {
+        module: Atom,
+        name: dreamvm_nif::EncodeRecipeTransfer,
+    },
+}
+
+pub(crate) fn prepare_native_process_request<D, R>(
+    mailbox: Option<Arc<NativeMailbox>>,
+    effects: &RuntimeHostEffects,
+    pid: &DreamPid,
+    destination: D,
+    request: R,
+) -> Result<PendingNativeProcessRequest, dreamvm_messaging::ProcessCallError>
+where
+    D: IntoDest,
+    R: Encode,
+{
+    let Some(mailbox) = mailbox else {
+        retire_native_home_value((destination, request));
+        return Err(dreamvm_messaging::ProcessCallError::Closed);
+    };
+    let destination = match process_request_destination(destination.into_dest(), effects) {
+        Ok(destination) => destination,
+        Err(error) => {
+            let retirement = retire_process_request_input(&mailbox, effects, pid, request);
+            return Err(retirement.err().unwrap_or(error));
+        }
+    };
+    let reference = fresh_process_ref(effects.identity_domain());
+    let source = prepare_process_request_source(effects, &mailbox, pid, &reference, request)?;
+    Ok(PendingNativeProcessRequest::new(
+        mailbox,
+        effects.clone(),
+        pid.clone(),
+        destination.into_transfer(),
+        reference,
+        source,
+    ))
+}
+
+impl ProcessRequestDestination {
+    pub(crate) fn into_transfer(self) -> ProcessRequestDestinationTransfer {
+        match self {
+            Self::Direct(destination) => ProcessRequestDestinationTransfer::Direct(destination),
+            Self::Resolve { module, name } => ProcessRequestDestinationTransfer::Resolve {
+                module,
+                name: name.into_transfer(),
+            },
+        }
+    }
 }
 
 pub(crate) fn process_request_destination(
@@ -154,15 +182,9 @@ pub(crate) fn prepare_process_request_source<R: Encode>(
         return Err(ProcessCallError::Closed);
     }
 
-    let envelope = ProcessRequestEnvelope {
-        caller: pid,
-        reference,
-        request: &request,
-    };
-    let encoded = dreamvm_nif::EncodeRecipe::try_from_borrowed_in(
-        &envelope,
-        effects.identity_domain(),
-    );
+    let envelope = dreamvm_messaging::ProcessRequestEnvelope::new(pid, reference, &request);
+    let encoded =
+        dreamvm_nif::EncodeRecipe::try_from_borrowed_in(&envelope, effects.identity_domain());
     let retirement = std::panic::catch_unwind(AssertUnwindSafe(|| drop(request)));
     if let Err(incident) = retirement {
         if let Ok(recipe) = encoded {
@@ -180,8 +202,8 @@ pub(crate) fn prepare_process_request_source<R: Encode>(
             if let Some(incident) = incident {
                 close_after_request_source_panic(mailbox, effects, pid, incident);
                 Err(ProcessCallError::Closed)
-            } else if rejection.is_some() {
-                Err(ProcessCallError::EncodingUnavailable)
+            } else if let Some(rejection) = rejection {
+                Err(ProcessCallError::EncodeRejected(rejection))
             } else {
                 unreachable!("a failed request encode retains a rejection or panic")
             }
@@ -196,10 +218,9 @@ fn close_after_request_source_panic(
     incident: Box<dyn std::any::Any + Send>,
 ) {
     mailbox.close();
-    if let Err(source) = effects.send_selected_native_exit_source(
-        pid.clone(),
-        SelectedNativeExitSource::system_limit(),
-    ) {
+    if let Err(source) = effects
+        .send_selected_native_exit_source(pid.clone(), SelectedNativeExitSource::system_limit())
+    {
         crate::retire_selected_native_exit_source(source);
     }
     retire_native_home_value(incident);
@@ -208,9 +229,195 @@ fn close_after_request_source_panic(
 pub(crate) fn process_request_deadline(
     timeout: dreamvm_messaging::Timeout,
 ) -> Option<std::time::Instant> {
-    timeout
-        .duration()
-        .and_then(|duration| std::time::Instant::now().checked_add(duration))
+    timeout.deadline_from_now()
+}
+
+pub(crate) struct PendingNativeProcessRequest {
+    mailbox: Arc<NativeMailbox>,
+    effects: RuntimeHostEffects,
+    pid: DreamPid,
+    destination: Option<ProcessRequestDestinationTransfer>,
+    reference: Option<DreamRef>,
+    source: Option<dreamvm_nif::EncodeRecipeTransfer>,
+}
+
+impl PendingNativeProcessRequest {
+    pub(crate) fn new(
+        mailbox: Arc<NativeMailbox>,
+        effects: RuntimeHostEffects,
+        pid: DreamPid,
+        destination: ProcessRequestDestinationTransfer,
+        reference: DreamRef,
+        source: dreamvm_nif::EncodeRecipeTransfer,
+    ) -> Self {
+        Self {
+            mailbox,
+            effects,
+            pid,
+            destination: Some(destination),
+            reference: Some(reference),
+            source: Some(source),
+        }
+    }
+
+    pub(crate) fn holding_source(
+        mailbox: Arc<NativeMailbox>,
+        effects: RuntimeHostEffects,
+        pid: DreamPid,
+        reference: DreamRef,
+        source: dreamvm_nif::EncodeRecipeTransfer,
+    ) -> Self {
+        Self {
+            mailbox,
+            effects,
+            pid,
+            destination: None,
+            reference: Some(reference),
+            source: Some(source),
+        }
+    }
+
+    pub(crate) fn into_parts(
+        mut self,
+    ) -> (
+        ProcessRequestDestinationTransfer,
+        DreamRef,
+        dreamvm_nif::EncodeRecipeTransfer,
+    ) {
+        (
+            self.destination
+                .take()
+                .expect("one pending process request destination"),
+            self.reference
+                .take()
+                .expect("one pending process request reference"),
+            self.source
+                .take()
+                .expect("one pending process request source"),
+        )
+    }
+
+    pub(crate) fn into_source_parts(mut self) -> (DreamRef, dreamvm_nif::EncodeRecipeTransfer) {
+        (
+            self.reference
+                .take()
+                .expect("one pending process request reference"),
+            self.source
+                .take()
+                .expect("one pending process request source"),
+        )
+    }
+
+    pub(crate) async fn await_reply(
+        self,
+        timeout: dreamvm_messaging::Timeout,
+    ) -> Result<OwnedTerm, dreamvm_messaging::ProcessCallError> {
+        let mailbox = Arc::clone(&self.mailbox);
+        let effects = self.effects.clone();
+        let pid = self.pid.clone();
+        let (destination, reference, source) = self.into_parts();
+        let (destination, reference, source) = match destination {
+            ProcessRequestDestinationTransfer::Direct(destination) => {
+                (destination, reference, source)
+            }
+            ProcessRequestDestinationTransfer::Resolve { module, name } => {
+                let pending = Self::holding_source(
+                    Arc::clone(&mailbox),
+                    effects.clone(),
+                    pid.clone(),
+                    reference,
+                    source,
+                );
+                let target = dreamvm_messaging::ProcessApplyTarget::Mfa {
+                    module,
+                    function: Atom::known("whereis_name"),
+                };
+                let arguments = dreamvm_node_substrate::ProcessApplyArguments::Prepared {
+                    arity: 1,
+                    recipe: Box::new(name),
+                };
+                let resolved = match mailbox.apply(&effects, &pid, target, arguments, true).await {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        drop(pending);
+                        return Err(process_request_resolve_error(error));
+                    }
+                };
+                let target = match crate::node::decode_process_request_pid(resolved) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        drop(pending);
+                        return Err(error);
+                    }
+                };
+                let (reference, source) = pending.into_source_parts();
+                let destination = if target.local_parts(effects.identity_domain()).is_some() {
+                    dreamvm_node_substrate::SendDest::LocalPid(target)
+                } else {
+                    dreamvm_node_substrate::SendDest::RemotePid(target)
+                };
+                (destination, reference, source)
+            }
+        };
+        let deadline = process_request_deadline(timeout);
+        let reply = mailbox
+            .process_request(&effects, &pid, reference, destination, source, deadline)
+            .await?;
+        Ok(reply)
+    }
+}
+
+impl Drop for PendingNativeProcessRequest {
+    fn drop(&mut self) {
+        let owners = (
+            self.destination.take(),
+            self.reference.take(),
+            self.source.take(),
+        );
+        let _ = retire_process_request_input(&self.mailbox, &self.effects, &self.pid, owners);
+    }
+}
+
+pub(crate) fn process_request_resolve_error(
+    error: dreamvm_messaging::ProcessApplyError,
+) -> dreamvm_messaging::ProcessCallError {
+    match error {
+        dreamvm_messaging::ProcessApplyError::Closed => dreamvm_messaging::ProcessCallError::Closed,
+        dreamvm_messaging::ProcessApplyError::Unavailable => {
+            dreamvm_messaging::ProcessCallError::Unavailable
+        }
+        error => dreamvm_messaging::ProcessCallError::Resolve(error),
+    }
+}
+
+pub(crate) fn retire_process_request_source(
+    mailbox: &NativeMailbox,
+    effects: &RuntimeHostEffects,
+    pid: &DreamPid,
+    source: dreamvm_nif::EncodeRecipeTransfer,
+) -> Result<(), dreamvm_messaging::ProcessCallError> {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| drop(source))) {
+        Ok(()) => Ok(()),
+        Err(incident) => {
+            close_after_request_source_panic(mailbox, effects, pid, incident);
+            Err(dreamvm_messaging::ProcessCallError::Closed)
+        }
+    }
+}
+
+pub(crate) fn retire_process_request_input<T>(
+    mailbox: &NativeMailbox,
+    effects: &RuntimeHostEffects,
+    pid: &DreamPid,
+    input: T,
+) -> Result<(), dreamvm_messaging::ProcessCallError> {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| drop(input))) {
+        Ok(()) => Ok(()),
+        Err(incident) => {
+            close_after_request_source_panic(mailbox, effects, pid, incident);
+            Err(dreamvm_messaging::ProcessCallError::Closed)
+        }
+    }
 }
 
 impl<D: Encode, R: Encode> dreamvm_nif::imports::ProcessImportArguments

@@ -1079,6 +1079,7 @@ impl HandleCall<ServiceApplyRequest> for TypedApplyService {
         }
         if mode == 3 {
             return TypedCallReply::call(
+                ctx,
                 self.target.clone(),
                 CallerIdentity,
                 CALL_TIMEOUT,
@@ -1139,6 +1140,7 @@ impl GenServer for RawApplyService {
         if mode == 3 {
             return CallReply::call(
                 state,
+                ctx,
                 atom("boundary_caller_identity"),
                 CallerIdentity,
                 CALL_TIMEOUT,

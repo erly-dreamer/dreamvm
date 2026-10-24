@@ -905,7 +905,7 @@ fn impossible_fiber_stack_size_preserves_the_allocation_error() {
 
 #[cfg(not(feature = "beam"))]
 #[test]
-fn external_scope_native_only_retires_each_unavailable_call_source() {
+fn external_scope_native_only_retires_request_before_unavailable_registry_error() {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -919,10 +919,10 @@ fn external_scope_native_only_retires_each_unavailable_call_source() {
     impl Encode for Source<'_> {
         fn encode<'build>(
             &self,
-            _: &mut dreamvm_nif::EncodeContext<'build, '_>,
+            context: &mut dreamvm_nif::EncodeContext<'build, '_>,
         ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
         {
-            panic!("native-only unavailable calls never encode");
+            self.borrowed.encode(context)
         }
     }
     impl Request for Source<'_> {
@@ -954,21 +954,22 @@ fn external_scope_native_only_retires_each_unavailable_call_source() {
         };
         let outcome = executor.block_on(vm.node().with_process(async |context| {
             let result = context
-                .call(source(), source(), Duration::from_secs(2))
+                .call(
+                    dreamvm_messaging::Dest::global(atom("missing_native_registry"))
+                        .expect("encode registry name"),
+                    source(),
+                    Duration::from_secs(2),
+                )
                 .await;
             if panic_drop {
                 assert!(matches!(
                     result,
-                    Err(dreamvm_host_runtime::CallError::Apply(
-                        dreamvm_messaging::ProcessApplyError::Closed
-                    ))
+                    Err(dreamvm_messaging::ProcessCallError::Closed)
                 ));
             } else {
                 assert!(matches!(
                     result,
-                    Err(dreamvm_host_runtime::CallError::Apply(
-                        dreamvm_messaging::ProcessApplyError::Unavailable
-                    ))
+                    Err(dreamvm_messaging::ProcessCallError::Unavailable)
                 ));
                 let pid = context.self_pid();
                 context.send(pid, 42_i64).unwrap();
@@ -986,6 +987,6 @@ fn external_scope_native_only_retires_each_unavailable_call_source() {
         } else {
             outcome.unwrap();
         }
-        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 }

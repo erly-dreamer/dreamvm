@@ -337,9 +337,21 @@ impl NativeMailbox {
         source: dreamvm_nif::EncodeRecipeTransfer,
         deadline: Option<std::time::Instant>,
     ) -> Result<OwnedTerm, dreamvm_messaging::ProcessCallError> {
+        let pending = PendingNativeProcessRequest::new(
+            Arc::clone(self),
+            effects.clone(),
+            pid.clone(),
+            ProcessRequestDestinationTransfer::Direct(destination),
+            reference,
+            source,
+        );
         self.wait_owner_idle(effects)
             .await
             .map_err(|_| dreamvm_messaging::ProcessCallError::Closed)?;
+        let (destination, reference, source) = pending.into_parts();
+        let ProcessRequestDestinationTransfer::Direct(destination) = destination else {
+            unreachable!("the mailbox request has one already-resolved destination")
+        };
         let (mut guard, receive) = self.begin_process_request(
             effects,
             pid,
@@ -381,8 +393,20 @@ impl NativeMailbox {
         source: dreamvm_nif::EncodeRecipeTransfer,
         deadline: Option<std::time::Instant>,
     ) -> Result<OwnedTerm, dreamvm_messaging::ProcessCallError> {
+        let pending = PendingNativeProcessRequest::new(
+            Arc::clone(self),
+            effects.clone(),
+            pid.clone(),
+            ProcessRequestDestinationTransfer::Direct(destination),
+            reference,
+            source,
+        );
         self.wait_owner_idle_blocking(effects)
             .map_err(|_| dreamvm_messaging::ProcessCallError::Closed)?;
+        let (destination, reference, source) = pending.into_parts();
+        let ProcessRequestDestinationTransfer::Direct(destination) = destination else {
+            unreachable!("the mailbox request has one already-resolved destination")
+        };
         let (mut guard, receive) = self.begin_process_request(
             effects,
             pid,
@@ -935,6 +959,79 @@ impl TaskBridge {
 }
 
 impl RustProcess for TaskBridge {
+    fn service_cancelled_receive(
+        &mut self,
+        residents: &mut dreamvm_process::ResidentOps<'_, '_>,
+        pid: &DreamPid,
+    ) -> bool {
+        let generation = {
+            let state = self
+                .mailbox
+                .state
+                .lock()
+                .expect("native receive endpoint poisoned");
+            let Some(request) = state.request.as_ref() else {
+                return false;
+            };
+            let cancelled_receive = request.process_control.is_none() && request.cancelled;
+            let retired_process_request = request
+                .process_control
+                .as_ref()
+                .is_some_and(|control| control.is_idle());
+            if !cancelled_receive && !retired_process_request {
+                return false;
+            }
+            request.generation
+        };
+
+        if self.preparing == Some(generation)
+            || self.selected.is_some_and(|(selected, _)| selected == generation)
+        {
+            residents.cancel_native_mailbox_receive(pid);
+            self.preparing = None;
+            self.selected = None;
+        }
+
+        let (request, idle_waker, pending_ready, owner_prompt) = {
+            let mut state = self
+                .mailbox
+                .state
+                .lock()
+                .expect("native receive endpoint poisoned");
+            let still_retired = state.request.as_ref().is_some_and(|request| {
+                request.generation == generation
+                    && (request.process_control.is_none() && request.cancelled
+                        || request
+                            .process_control
+                            .as_ref()
+                            .is_some_and(|control| control.is_idle()))
+            });
+            if still_retired {
+                (
+                    state.request.take(),
+                    state.idle_waker.take(),
+                    state.pending_ready.take(),
+                    state.owner_prompt.take(),
+                )
+            } else {
+                (None, None, None, None)
+            }
+        };
+        let serviced = request.is_some();
+
+        if let Some(prompt) = owner_prompt {
+            prompt.ack.complete(Ok(ProcessEffectOutcome::Done));
+        }
+        retire_native_home_value(request);
+        if let Some(waker) = idle_waker {
+            wake_without_unwind(waker);
+        }
+        if let Some(ack) = pending_ready {
+            ack.fire(InitAck::Ready);
+        }
+        serviced
+    }
+
     fn take_message_owned(
         &mut self,
         residents: &mut dreamvm_process::ResidentOps<'_, '_>,

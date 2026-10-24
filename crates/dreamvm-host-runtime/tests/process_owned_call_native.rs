@@ -2,10 +2,10 @@
 #![cfg(not(feature = "beam"))]
 
 use dreamvm_host_runtime::{
-    CallError, HandleCall, NoMessage, ProcessSpec, ServiceContext, ServiceSpec, TypedCallReply,
-    TypedGenServer, Vm, VmConfig,
+    HandleCall, NoMessage, ProcessSpec, ServiceContext, ServiceSpec, TypedCallReply, TypedGenServer,
+    Vm, VmConfig,
 };
-use dreamvm_messaging::{Delivery, Request};
+use dreamvm_messaging::{Delivery, Dest, ProcessCallError, Request};
 use dreamvm_nif::{Decode, Encode};
 use std::{
     rc::Rc,
@@ -25,9 +25,9 @@ struct Borrowed<'a> {
 impl Encode for Borrowed<'_> {
     fn encode<'build>(
         &self,
-        _: &mut dreamvm_nif::EncodeContext<'build, '_>,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
-        panic!("native-only call admission must not encode its source")
+        self.values.encode(context)
     }
 }
 impl Request for Borrowed<'_> {
@@ -57,19 +57,14 @@ impl HandleCall<Value> for NativeState {
         TypedCallReply::Reply(42)
     }
 }
-fn unavailable(result: Result<u64, CallError>) {
+fn unavailable(result: Result<u64, ProcessCallError>) {
     assert!(
-        matches!(
-            result,
-            Err(CallError::Apply(
-                dreamvm_host_runtime::ProcessApplyError::Unavailable
-            ))
-        ),
+        matches!(result, Err(ProcessCallError::Unavailable)),
         "exact native-only admission: {result:?}"
     );
 }
 #[test]
-fn native_thread_and_init_calls_retire_borrowed_sources_without_encoding() {
+fn native_thread_and_init_calls_retire_borrowed_sources_after_unavailable_resolution() {
     let vm = Vm::start_blocking(VmConfig::new()).unwrap();
     let drops = Arc::new(AtomicUsize::new(0));
     let (done, completed) = std::sync::mpsc::channel();
@@ -81,7 +76,7 @@ fn native_thread_and_init_calls_retire_borrowed_sources_without_encoding() {
                 let thread = std::thread::current().id();
                 let values = vec![20, 22];
                 unavailable(context.call(
-                    context.self_pid(),
+                    Dest::global(atom("missing_native_registry")).unwrap(),
                     Borrowed {
                         values: &values,
                         local: Rc::new(()),
@@ -105,7 +100,7 @@ fn native_thread_and_init_calls_retire_borrowed_sources_without_encoding() {
             move |context| {
                 let values = vec![20, 22];
                 let call = context.call(
-                    context.self_pid().clone(),
+                    Dest::global(atom("missing_native_registry")).unwrap(),
                     Borrowed {
                         values: &values,
                         local: Rc::new(()),

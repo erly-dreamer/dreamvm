@@ -545,25 +545,34 @@ result can select a different failure or publish Ready. Cancellation contains
 completed factory-state and panic-payload retirement independently of the
 original selected cause.
 
-Process-owned typed `call` uses the same apply packet and owner restoration.
-The upper argument source encodes one proper `[Destination, Request, Timeout]`
-list under the receiving VM identity domain; it is not an independently
-imported cohort. Ordinary `gen_server:call/3` owns via lookup, monitoring,
-alias replies and reply timeout. Async and Thread share their existing startup
-acceptance fence; init-context calls intentionally precede Ready. Service
-call actions retain state and reply capability through the existing action
-loop. Direct associated reply decoding shares Node's bounded decoder while
-Node alone validates its external reply envelope.
+Process-owned typed `call` prepares one ordinary `'$gen_call'` envelope and
+publishes it through the resident monitor-alias request owner. Async, Thread,
+Fiber, initialization, and serialized typed/raw service actions share that
+protocol while retaining their own execution homes. The request selects only
+its exact alias reply or matching monitor `DOWN`; timeout and abandonment
+retire already-published replies through the resident receive path before the
+context accepts another mailbox operation. Service actions retain state and
+the inbound reply capability until their request continuation returns.
+
+Direct pid and local registered-name requests work in native-only runtimes.
+`global` and `via` resolve under the original pid, mailbox, and dictionary
+through the existing process-apply consumer; the request deadline starts after
+that resolver completes. Dropping an admitted request preserves the caller and
+does not cancel accepted target work. Dropping an active resolver retains the
+existing process-terminal apply policy. Ordinary `gen_server:call/3` remains an
+explicit apply operation with its own exception behavior. External
+`Node::call` remains a separate host-side API and keeps its overall deadline.
 
 Real public controls retain the original caller PID, dictionary across moving
 GC, via resolver mailbox effects, original Thread execution, expired alias
-late-reply refusal, caught self-call, caller abandonment, and typed/raw/init
+late-reply refusal, typed self-call refusal, caller abandonment, and typed/raw/init
 state and reply custody. A formed request source destructor panic exercises
 the original orderly terminal fence before seating: dropping its completion
 sender early changes `system_limit` to fallback `shutdown`. The corrected
 route preserves exact termination, suppresses the call continuation and target
 callback, and independently retires source and service state. Native-only
-calls refuse with `Unavailable` and keep the process context live.
+direct calls use the same resident request path; only BEAM name resolution
+returns `Unavailable` when no interpreter is installed.
 
 Raw and typed gen-server callbacks receive a borrowed effect context after the
 service pid is live, including during orderly termination. It exposes that pid,

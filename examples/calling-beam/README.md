@@ -7,7 +7,7 @@ It walks through four things in order:
 2. calling a module of your own through a typed import, so the call site has an
    ordinary Rust signature;
 3. making that same call from each of the three Rust process homes, then
-   using `AsyncCtx::call` for a typed service request under the original pid;
+   using `AsyncCtx::call` and a serialized typed service action for requests;
 4. seeing what each kind of failure looks like as a typed Rust value.
 
 The `Enum.join/2` call combines a Rust list and a string separator using
@@ -20,11 +20,14 @@ Rust function while Async and Thread callers keep their original pid, mailbox
 and dictionary. Most real applications do both; it and
 [embedded Elixir](../embedded-elixir/) show the round trip.
 
-The process-owned service call runs ordinary OTP `gen_server:call/3` using
-this example's OTP code path. Its timeout bounds reply waiting after registry
-resolution. Late replies to an expired alias are discarded, and the target
-service keeps running. Dropping a dispatched call future terminates its
-caller. Thread bodies use the same context method without `.await`.
+The process-owned service call uses the caller's pid and mailbox with a
+monitor-alias request. The existing retained service also handles a request by
+suspending its callback, calling the counter under its own pid, and resuming
+with the result. Both operations use the same request contract. Their timeouts
+start after registry resolution and cover admission, send, and reply waiting.
+Timeout or dropping an admitted wait cleans up the request while keeping the
+caller alive; the target service continues accepted work. Thread bodies use
+the same context method without `.await`.
 
 The same example returns an open BEAM value beside a Rust `Resource` in a
 typed service reply. The value is a large map with binary payloads and an
@@ -62,6 +65,7 @@ Expected output:
    scheduler fiber  = Total { cents: 850 }
    Node::eval_mfa   = Total { cents: 850 }
    process service call = 42, same pid = true
+   serialized service action request = 42
    nested retained reply = session 7, opaque map size 41, retained fun = true
 4. what failure looks like
    raised     -> ImportError::Raised(error)
@@ -109,8 +113,9 @@ Two details are worth pausing on:
   `dreamvm build`; the call sites do not change.
 - Plain typed imports and eval run in a temporary BEAM process. Their raises
   arrive as Rust errors and their deadlines cancel that helper. The
-  `AsyncCtx::call` service request uses its original Rust process instead;
-  dropping that dispatched future terminates its caller.
+  `AsyncCtx::call` service request uses its original Rust process and a
+  cancellable alias-backed request. Use explicit `ctx.apply` when ordinary
+  `gen_server:call/3` exception behavior is required.
 
 Section 2 compiles its Elixir module at runtime with `Code.compile_string/1`
 only so this example stays self-contained. A real application ships

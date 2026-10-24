@@ -349,10 +349,11 @@ stopping the target.
 
 Call `Vm::stop` for bounded graceful shutdown. Dropping `Vm` performs
 immediate teardown instead. Dropping a host-side `Node::call` future removes
-its reply wait without stopping the target. Dropping a dispatched
-`AsyncCtx::call`, apply, or generated process-import future terminates its
-original caller. Use caught BEAM calls when the caller should handle an
-exception and continue.
+its reply wait without stopping the target. Dropping an admitted
+`AsyncCtx::call` retires its alias and monitor while keeping its caller and the
+target alive. Dropping a dispatched apply or generated process-import future
+keeps the existing process-terminal cancellation policy. Use caught BEAM
+calls when the caller should handle an exception and continue.
 
 DREAM catches unwinding panics at supported native boundaries and converts
 them into a BEAM exception or process exit. The final binary must use

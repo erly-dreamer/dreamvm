@@ -127,7 +127,7 @@ pub use reply::{
     SelectedNodeReplyPanic, SelectedNodeReplyPreparation, SelectedNodeReplySourceFailure,
     SelectedNodeSource, SelectedReplyFailure,
 };
-pub use request::Request;
+pub use request::{ProcessRequestEnvelope, Request};
 
 #[cfg(test)]
 mod timeout_tests {

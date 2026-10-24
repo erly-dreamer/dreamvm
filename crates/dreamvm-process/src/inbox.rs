@@ -4264,3 +4264,120 @@ mod self_signal_drain_tests;
 
 #[cfg(test)]
 mod receive_fetch_tests;
+
+#[cfg(test)]
+mod request_cleanup_tests {
+    use super::*;
+
+    fn publish(inbox: &mut Inbox, value: i64, priority: bool) {
+        let word = dreamvm_term::execution_word_proof().small(value).unwrap();
+        let reservation = inbox
+            .reserve_message_insertion(InboxMessageTokenPurpose::Preserve, priority, 1)
+            .unwrap();
+        inbox.publish_reserved_messages(reservation, Box::new([word]));
+    }
+
+    #[test]
+    fn cleanup_does_not_follow_later_ordinary_or_priority_arrivals() {
+        let mut inbox = Inbox::new();
+        publish(&mut inbox, 1, false);
+        assert!(inbox.begin_native_request_cleanup());
+        publish(&mut inbox, 2, false);
+        publish(&mut inbox, 3, true);
+        assert!(
+            !inbox.begin_native_request_cleanup(),
+            "retry retains the first cutoff"
+        );
+        let mut cursor = inbox.resident_mailbox_await_cursor().unwrap();
+        let first = inbox
+            .next_native_request_cleanup_candidate(&mut cursor)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.lane, ResidentReceiveLane::Ordinary);
+        assert_eq!(first.index, 0);
+        inbox
+            .advance_resident_mailbox_await_candidate(&mut cursor, &first)
+            .unwrap();
+        assert!(
+            inbox
+                .next_native_request_cleanup_candidate(&mut cursor)
+                .unwrap()
+                .is_none()
+        );
+        inbox.finish_native_request_cleanup();
+        assert_eq!(
+            inbox.message_len(),
+            3,
+            "scanning never removes unrelated mail"
+        );
+    }
+
+    #[test]
+    fn cleanup_cutoff_follows_removal_and_preserves_the_later_tail() {
+        let mut inbox = Inbox::new();
+        publish(&mut inbox, 1, false);
+        publish(&mut inbox, 2, false);
+        inbox.begin_native_request_cleanup();
+        publish(&mut inbox, 3, false);
+        let mut cursor = inbox.resident_mailbox_await_cursor().unwrap();
+        inbox.remove_entry(0);
+        let remaining = inbox
+            .next_native_request_cleanup_candidate(&mut cursor)
+            .unwrap()
+            .unwrap();
+        assert_eq!(remaining.index, 0);
+        inbox.remove_entry(0);
+        assert!(
+            inbox
+                .next_native_request_cleanup_candidate(&mut cursor)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(inbox.message_len(), 1);
+    }
+
+    #[test]
+    fn cleanup_waits_for_an_accepted_deferred_slot_but_not_a_new_one() {
+        let mut inbox = Inbox::new();
+        inbox.push_signal(Signal::DeferredMessage {
+            id: 1,
+            publication: None,
+        });
+        inbox.begin_native_request_cleanup();
+        publish(&mut inbox, 2, false);
+        assert!(inbox.native_request_cleanup_has_deferred());
+        let mut cursor = inbox.resident_mailbox_await_cursor().unwrap();
+        assert!(
+            inbox
+                .next_native_request_cleanup_candidate(&mut cursor)
+                .unwrap()
+                .is_none()
+        );
+        let (index, id) = inbox.take_next_deferred_message_signal().unwrap();
+        assert_eq!(id, 1);
+        inbox.restore_signal_in_place(
+            index,
+            Signal::DeferredMessage {
+                id,
+                publication: None,
+            },
+        );
+        assert!(
+            inbox.native_request_cleanup_has_deferred(),
+            "retry preserves the same accepted slot"
+        );
+        let (index, _) = inbox.take_next_deferred_message_signal().unwrap();
+        inbox.discard_signal_slot(index);
+        inbox.push_signal(Signal::DeferredMessage {
+            id: 3,
+            publication: None,
+        });
+        assert!(!inbox.native_request_cleanup_has_deferred());
+        assert!(
+            inbox
+                .next_native_request_cleanup_candidate(&mut cursor)
+                .unwrap()
+                .is_none()
+        );
+    }
+}

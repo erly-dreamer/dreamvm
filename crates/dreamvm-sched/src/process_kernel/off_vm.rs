@@ -815,13 +815,12 @@ impl ProcessKernel {
                         generation,
                         dest,
                         purpose,
-                    } => self.settle_selected_native_host_send(
-                        pending.from,
-                        generation,
-                        dest,
-                        message,
-                        purpose,
-                    ),
+                    } => {
+                        let caller = pending.from.clone();
+                        let progressed = self.settle_selected_native_host_send(pending.from, generation, dest, message, purpose);
+                        if self.pending_selected_off_vm_send.is_none() { self.finish_process_request_send(&caller); }
+                        progressed
+                    },
                     PendingSelectedHostPublicationPurpose::Exit {
                         to,
                         generation,

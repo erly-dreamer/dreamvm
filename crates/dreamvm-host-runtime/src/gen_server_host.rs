@@ -2707,6 +2707,24 @@ async fn settle_facade_action<G: RawGenServer>(
                 let mut context = raw::Context::new(&reply_router);
                 action = (apply.resume)(apply.state, result, &mut context);
             }
+            raw::Action::Request(request) => {
+                let result = match request.pending {
+                    Ok(pending) => pending.await_reply(request.timeout).await,
+                    Err(error) => Err(error),
+                };
+                if matches!(result, Err(dreamvm_messaging::ProcessCallError::Closed))
+                    || !reply_router.native_home_is_live()
+                {
+                    crate::process_tier::retire_native_home_value(result);
+                    crate::process_tier::retire_native_home_value(request.resume);
+                    return ContinueControl::Continue(FacadeState {
+                        inner: request.state,
+                        reply_router,
+                    });
+                }
+                let mut context = raw::Context::new(&reply_router);
+                action = (request.resume)(request.state, result, &mut context);
+            }
             raw::Action::ContinueWith { state, cont } => {
                 let mut context = raw::Context::new(&reply_router);
                 action = G::handle_continue(state, cont, &mut context);
@@ -2780,6 +2798,25 @@ async fn apply_selected_facade_call_reply<G: RawGenServer>(
                 reply_router,
             });
         }
+        if let raw::CallReply::Request(request) = reply {
+            let result = match request.pending {
+                Ok(pending) => pending.await_reply(request.timeout).await,
+                Err(error) => Err(error),
+            };
+            if matches!(result, Err(dreamvm_messaging::ProcessCallError::Closed))
+                || !reply_router.native_home_is_live()
+            {
+                crate::process_tier::retire_native_home_value(result);
+                crate::process_tier::retire_native_home_value(request.resume);
+                return Served::Continue(FacadeState {
+                    inner: request.state,
+                    reply_router,
+                });
+            }
+            let mut context = raw::Context::new(&reply_router);
+            reply = (request.resume)(request.state, result, &mut context);
+            continue;
+        }
         if let raw::CallReply::Apply(apply) = reply {
             let result = reply_router
                 .apply(apply.target, apply.arguments, apply.caught)
@@ -2803,6 +2840,9 @@ async fn apply_selected_facade_call_reply<G: RawGenServer>(
         return match reply {
             raw::CallReply::Apply(_) => {
                 unreachable!("apply action is settled before reply disposition")
+            }
+            raw::CallReply::Request(_) => {
+                unreachable!("request action is settled before reply disposition")
             }
 
             raw::CallReply::Reply(reply) => {

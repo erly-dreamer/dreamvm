@@ -4956,6 +4956,86 @@ pub(crate) fn decode_process_call_reply<T: Decode>(source: OwnedTerm) -> Result<
     Ok(value)
 }
 
+pub(crate) fn decode_process_request_pid(
+    source: OwnedTerm,
+) -> Result<DreamPid, dreamvm_messaging::ProcessCallError> {
+    if source
+        .as_portable_atom()
+        .is_some_and(|atom| atom.as_str() == "undefined")
+    {
+        crate::process_tier::retire_native_home_value(source);
+        return Err(dreamvm_messaging::ProcessCallError::ServerDown(
+            OwnedTerm::portable_atom(Atom::known("noproc")),
+        ));
+    }
+    match decode_native_process_request_value(source) {
+        Ok((source, pid)) => {
+            crate::process_tier::retire_native_home_value(source);
+            Ok(pid)
+        }
+        Err(dreamvm_messaging::ProcessCallError::Decode { source, .. }) => {
+            crate::process_tier::retire_native_home_value(source);
+            Err(dreamvm_messaging::ProcessCallError::ServerDown(
+                OwnedTerm::portable_atom(Atom::known("noproc")),
+            ))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn decode_native_process_request_reply<T: Decode>(
+    source: OwnedTerm,
+) -> Result<T, dreamvm_messaging::ProcessCallError> {
+    decode_native_process_request_value(source).map(|(source, value)| {
+        crate::process_tier::retire_native_home_value(source);
+        value
+    })
+}
+
+fn decode_native_process_request_value<T: Decode>(
+    source: OwnedTerm,
+) -> Result<(OwnedTerm, T), dreamvm_messaging::ProcessCallError> {
+    use dreamvm_messaging::ProcessCallError;
+
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        match session.resume(256) {
+            OwnedDecodeProgress::Pending {
+                session: pending, ..
+            } => session = pending,
+            OwnedDecodeProgress::NeedCapacity {
+                session: pending,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => {
+                session = pending.reserve_cursor_capacity(required).map_err(|failure| {
+                    ProcessCallError::DecodeRejected {
+                        source: failure.session.into_source(),
+                        rejection: OwnedDecodeRejection::Storage,
+                    }
+                })?;
+            }
+            OwnedDecodeProgress::NeedCapacity {
+                session: pending, ..
+            } => {
+                return Err(ProcessCallError::DecodeRejected {
+                    source: pending.into_source(),
+                    rejection: OwnedDecodeRejection::Storage,
+                });
+            }
+            OwnedDecodeProgress::Ready { source, value, .. } => return Ok((source, value)),
+            OwnedDecodeProgress::Failed {
+                source,
+                rejection: OwnedDecodeRejection::Typed(error),
+                ..
+            } => return Err(ProcessCallError::Decode { source, error }),
+            OwnedDecodeProgress::Failed {
+                source, rejection, ..
+            } => return Err(ProcessCallError::DecodeRejected { source, rejection }),
+        }
+    }
+}
+
 fn decode_selected_call_value<T: Decode>(source: OwnedTerm) -> Result<(OwnedTerm, T), CallError> {
     let mut session = OwnedDecodeSession::<T>::new(source);
     loop {

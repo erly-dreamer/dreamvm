@@ -607,21 +607,12 @@ pub enum FiberPark {
     /// destination-scoped continuation owns the refs, watermark, deadline,
     /// and timer ref.
     RecvRefs,
-    /// `call`: the gen_call reply await. Like
-    /// [`RecvRefs`](Self::RecvRefs) it watches `reply_ref` from wire-out,
-    /// but the poll wrap interprets the matched term as a gen_call
-    /// reply vs a monitor `DOWN` rather than delivering it bare: `reply_ref`
-    /// (the correlation ref, both the reply tag AND the `DOWN` ref in OTP's
-    /// local-infinity form) is how it tells the `{Ref, Reply}` reply from the
-    /// `{'DOWN', Ref, ..}` failure.
-    GenCall {
-        /// The gen_call correlation ref: the reply tag and the monitor `DOWN`
-        /// ref (equal in the local-infinity plain-ref From).
-        reply_ref: DreamRef,
-        /// The monitored server, retained without resolving a remote
-        /// registered name to a fabricated pid so cleanup uses the same target
-        /// as monitor setup.
-        server: FiberCallTarget,
+    /// The kernel owns a complete alias request or input-ordered fan-out.
+    RequestPending,
+    /// Request storage was refused before any destination was published.
+    RequestUnavailable {
+        /// Resume the fan-out adapter rather than the single-request adapter.
+        multiple: bool,
     },
     /// Name preparation or same-pid destination resolution parks this fiber.
     ResolverPending,
@@ -761,10 +752,9 @@ impl FiberPark {
             Self::RecvAny { deadline_ms } => {
                 let _: &Option<u64> = deadline_ms;
             }
-            Self::RecvRefs => {}
-            Self::GenCall { reply_ref, server } => {
-                let _: &DreamRef = reply_ref;
-                let _: &FiberCallTarget = server;
+            Self::RecvRefs | Self::RequestPending => {}
+            Self::RequestUnavailable { multiple } => {
+                let _: &bool = multiple;
             }
             Self::ResolverPending => {}
             Self::EvalPending {
@@ -7436,9 +7426,13 @@ impl Process {
 
     /// Start finite cleanup for one abandoned or completed alias-backed request.
     /// Call once when entering the cleanup phase; bounded retries retain this cursor.
-    pub(crate) fn begin_native_request_cleanup(&mut self) {
-        self.clear_selected_native_ref_scan();
-        self.inbox.begin_native_request_cleanup();
+    #[doc(hidden)]
+    pub fn begin_native_request_cleanup(&mut self) -> bool {
+        let begun = self.inbox.begin_native_request_cleanup();
+        if begun {
+            self.clear_selected_native_ref_scan();
+        }
+        begun
     }
 
     /// Select one ordinary candidate from the frozen request cleanup prefix.
@@ -7473,12 +7467,14 @@ impl Process {
     }
 
     /// Whether an accepted deferred publication remains in the frozen prefix.
-    pub(crate) fn native_request_cleanup_has_deferred(&self) -> bool {
+    #[doc(hidden)]
+    pub fn native_request_cleanup_has_deferred(&self) -> bool {
         self.inbox.native_request_cleanup_has_deferred()
     }
 
     /// Finish request cleanup and retire its independent scan cursor.
-    pub(crate) fn finish_native_request_cleanup(&mut self) {
+    #[doc(hidden)]
+    pub fn finish_native_request_cleanup(&mut self) {
         self.inbox.finish_native_request_cleanup();
         self.clear_selected_native_ref_scan();
     }

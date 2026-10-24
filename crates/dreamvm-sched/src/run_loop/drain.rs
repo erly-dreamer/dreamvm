@@ -8647,6 +8647,12 @@ impl Scheduler {
                 generation,
                 op,
             } => {
+                let Some(op) =
+                    self.kernel
+                        .defer_resident_effect_until_idle(subject.clone(), generation, op)
+                else {
+                    return;
+                };
                 let op = match op {
                     dreamvm_node_substrate::ResidentHostOp::Service => {
                         self.kernel.accept_native_service_wake(&subject, generation);
@@ -9093,6 +9099,9 @@ impl Scheduler {
             // op): evaluate `catch module:function(args)` and hand the outcome
             // back through a native one-shot channel. See `apply_host_apply_mfa_native`.
             HostOp::ApplyInProcess { pid, request } => self.apply_in_process(pid, request),
+            HostOp::RequestInProcess { pid, request } => {
+                self.kernel.apply_process_request(pid, request)
+            }
             HostOp::CancelProcessApply { pid, generation } => {
                 self.kernel.cancel_rust_apply(&pid, generation)
             }
@@ -16262,9 +16271,7 @@ impl Scheduler {
             .with_resident(pid, |process| {
                 matches!(
                     process.fiber_park(),
-                    Some(
-                        FiberPark::RecvAny { .. } | FiberPark::RecvRefs | FiberPark::GenCall { .. }
-                    )
+                    Some(FiberPark::RecvAny { .. } | FiberPark::RecvRefs)
                 )
             })
             .unwrap_or(false)
@@ -16287,9 +16294,7 @@ impl Scheduler {
                     .flatten();
                 if !matches!(
                     parked,
-                    Some(
-                        FiberPark::RecvAny { .. } | FiberPark::RecvRefs | FiberPark::GenCall { .. }
-                    )
+                    Some(FiberPark::RecvAny { .. } | FiberPark::RecvRefs)
                 ) {
                     if let Err(incident) =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resume)))
@@ -16411,6 +16416,29 @@ impl Scheduler {
         };
         let now = dreamvm_timer::now_ms();
         match park {
+            FiberPark::RequestUnavailable { multiple } => Some(if multiple {
+                Resume::ProcessRequestsUnavailable
+            } else {
+                Resume::ProcessRequest(Err(
+                    dreamvm_messaging::ProcessCallError::EncodingUnavailable,
+                ))
+            }),
+            FiberPark::RequestPending => {
+                if let Some(resume) = self.kernel.drive_fiber_requests(pid) {
+                    return Some(resume);
+                }
+                self.kernel.with_resident_mut(pid, |process| {
+                    process.set_fiber_park(FiberPark::RequestPending);
+                    process.trap_wants_mailbox = true;
+                });
+                if self.kernel.fiber_requests_need_service(pid) {
+                    assert!(
+                        self.kernel.publish_pending_trap(pid),
+                        "request retries retain the original Fiber trap"
+                    );
+                }
+                None
+            }
             FiberPark::DistSendPending { receipt } => {
                 self.kernel.with_resident_mut(pid, |process| {
                     process.set_fiber_park(FiberPark::DistSendPending { receipt });
@@ -16443,12 +16471,6 @@ impl Scheduler {
             FiberPark::RecvRefs => {
                 self.kernel.with_resident_mut(pid, |process| {
                     process.set_fiber_park(FiberPark::RecvRefs);
-                })?;
-                None
-            }
-            FiberPark::GenCall { reply_ref, server } => {
-                self.kernel.with_resident_mut(pid, |process| {
-                    process.set_fiber_park(FiberPark::GenCall { reply_ref, server });
                 })?;
                 None
             }
@@ -16927,17 +16949,60 @@ impl Scheduler {
                     proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::TimerAccess(remaining)));
                 });
             }
-            Desire::GenCall {
+            Desire::Request {
                 server,
                 req,
-                deadline_ms,
+                deadline,
             } => {
-                self.apply_selected_fiber_gen_call(pid, server, req, deadline_ms);
-                // Both accepted calls and typed destination refusals settle
-                // through the retained Task before the body may resume.
-                return false;
+                let mut destinations = Vec::new();
+                if destinations.try_reserve_exact(1).is_err() {
+                    self.kernel.with_resident_mut(pid, |process| {
+                        process.set_fiber_park(FiberPark::RequestUnavailable { multiple: false })
+                    });
+                    return true;
+                }
+                destinations.push(server);
+                let installed = self
+                    .kernel
+                    .start_fiber_requests(pid, destinations, req, deadline, false)
+                    .is_ok();
+                self.kernel.with_resident_mut(pid, |process| {
+                    process.set_fiber_park(if installed {
+                        FiberPark::RequestPending
+                    } else {
+                        FiberPark::RequestUnavailable { multiple: false }
+                    });
+                    process.trap_wants_mailbox = installed;
+                });
+                return true;
             }
-
+            Desire::Requests {
+                servers,
+                req,
+                deadline,
+            } => {
+                let mut destinations = Vec::new();
+                if destinations.try_reserve_exact(servers.len()).is_err() {
+                    self.kernel.with_resident_mut(pid, |process| {
+                        process.set_fiber_park(FiberPark::RequestUnavailable { multiple: true })
+                    });
+                    return true;
+                }
+                destinations.extend(servers.into_iter().map(dreamvm_messaging::Dest::Pid));
+                let installed = self
+                    .kernel
+                    .start_fiber_requests(pid, destinations, req, deadline, true)
+                    .is_ok();
+                self.kernel.with_resident_mut(pid, |process| {
+                    process.set_fiber_park(if installed {
+                        FiberPark::RequestPending
+                    } else {
+                        FiberPark::RequestUnavailable { multiple: true }
+                    });
+                    process.trap_wants_mailbox = installed;
+                });
+                return true;
+            }
             Desire::ResolveName { module, name } => {
                 let pending = crate::task::PendingResidentFiberResolver::new(module, name);
                 let installed = self.kernel.with_beam_task_mut(pid, |task| {
@@ -16957,15 +17022,6 @@ impl Scheduler {
                     process.set_fiber_park(FiberPark::ResolverPending);
                     process.status = ProcessStatus::Runnable;
                 });
-                return false;
-            }
-
-            Desire::MultiCall {
-                servers,
-                req,
-                deadline_ms,
-            } => {
-                self.apply_selected_fiber_multi_call(pid, servers, req, deadline_ms);
                 return false;
             }
         }
@@ -17093,131 +17149,6 @@ impl Scheduler {
         false
     }
 
-    /// Admit one selected gen-call without exposing a mailbox or term
-    /// authority outside the active BEAM-fiber transaction.
-    fn apply_selected_fiber_gen_call(
-        &mut self,
-        pid: &DreamPid,
-        server: dreamvm_messaging::Dest,
-        req: dreamvm_nif::EncodeRecipe,
-        deadline_ms: Option<u64>,
-    ) {
-        use crate::task::{
-            PendingResidentFiberGenCall, PendingResidentFiberGenCallTarget,
-            PendingResidentMaterialization,
-        };
-
-        let target = match server {
-            dreamvm_messaging::Dest::Pid(target) => {
-                if target
-                    .local_parts(self.kernel.state().identity_domain())
-                    .is_none()
-                    || self.kernel.resident_is_alive(&target)
-                    || self.kernel.resident_is_alive_observed(&target)
-                {
-                    PendingResidentFiberGenCallTarget::Pid(target)
-                } else {
-                    PendingResidentFiberGenCallTarget::Missing
-                }
-            }
-            dreamvm_messaging::Dest::Name(name) => {
-                match self
-                    .kernel
-                    .services
-                    .whereis_name(&AtomIndex::pack(name, 0, 0))
-                {
-                    Some(RegName::Pid(target)) if self.kernel.resident_is_alive(&target) => {
-                        PendingResidentFiberGenCallTarget::Pid(target)
-                    }
-                    Some(RegName::Pid(target))
-                        if self.kernel.resident_is_alive_observed(&target) =>
-                    {
-                        PendingResidentFiberGenCallTarget::Pid(target)
-                    }
-                    _ => PendingResidentFiberGenCallTarget::Missing,
-                }
-            }
-            dreamvm_messaging::Dest::NameOnNode(name, node)
-                if self.kernel.services.is_local_node(node.as_atom()) =>
-            {
-                match self
-                    .kernel
-                    .services
-                    .whereis_name(&AtomIndex::pack(name, 0, 0))
-                {
-                    Some(RegName::Pid(target)) if self.kernel.resident_is_alive(&target) => {
-                        PendingResidentFiberGenCallTarget::Pid(target)
-                    }
-                    Some(RegName::Pid(target))
-                        if self.kernel.resident_is_alive_observed(&target) =>
-                    {
-                        PendingResidentFiberGenCallTarget::Pid(target)
-                    }
-                    _ => PendingResidentFiberGenCallTarget::Missing,
-                }
-            }
-            dreamvm_messaging::Dest::NameOnNode(name, node) => {
-                PendingResidentFiberGenCallTarget::RemoteName { name, node }
-            }
-            dreamvm_messaging::Dest::Alias(_)
-            | dreamvm_messaging::Dest::Global(_)
-            | dreamvm_messaging::Dest::Via(_, _) => PendingResidentFiberGenCallTarget::Unsupported,
-        };
-        let reply_ref = self.kernel.state().mint_ref();
-        let deadline_abs = super::absolute_deadline(dreamvm_timer::now_ms(), deadline_ms);
-        if let Some(delay_ms) = deadline_ms {
-            self.schedule_timer_wake(delay_ms);
-        }
-        let pending = PendingResidentFiberGenCall::new(target, req, reply_ref, deadline_abs);
-        let installed = self.kernel.with_beam_task_mut(pid, |task| {
-            assert!(
-                task.pending_resident_materialization.is_none(),
-                "one parked fiber retains at most one gen-call transaction"
-            );
-            task.pending_resident_materialization
-                .set(Some(PendingResidentMaterialization::FiberGenCall(pending)));
-        });
-        if installed.is_none() {
-            return;
-        }
-        self.kernel.with_rescheduled_resident_mut(pid, |process| {
-            process.status = ProcessStatus::Runnable;
-        });
-    }
-
-    /// Admit one selected multi-call transaction. Its task-owned scatter and
-    /// receive continuation retain the request, monitor set, and result slots
-    /// under one shared deadline.
-    fn apply_selected_fiber_multi_call(
-        &mut self,
-        pid: &DreamPid,
-        servers: Vec<dreamvm_messaging::Dest>,
-        req: dreamvm_nif::EncodeRecipe,
-        deadline_ms: Option<u64>,
-    ) {
-        let deadline_abs = super::absolute_deadline(dreamvm_timer::now_ms(), deadline_ms);
-        let pending = crate::task::PendingResidentFiberMultiCall::new(servers, req, deadline_abs);
-        let installed = self.kernel.with_beam_task_mut(pid, |task| {
-            assert!(
-                task.pending_resident_materialization.is_none(),
-                "one parked fiber retains at most one multi-call transaction"
-            );
-            task.pending_resident_materialization.set(Some(
-                crate::task::PendingResidentMaterialization::FiberMultiCall(pending),
-            ));
-        });
-        if installed.is_none() {
-            return;
-        }
-        self.kernel.with_rescheduled_resident_mut(pid, |process| {
-            process.status = ProcessStatus::Runnable;
-        });
-    }
-
-    /// Publish the terminal for a trap whose future and recipe are consumed.
-    ///
-    /// A vanished resident is already terminal. A still-live resident must
-    /// settle; restoring TrapWaiting would strand it without the future that
     /// justified that state, so rejection is an invariant failure.
     fn finish_consumed_trap_terminal(&mut self, pid: &DreamPid, terminal: ResumeContextTerminal) {
         if self.kernel.finish_parked_trap_resume(pid, terminal) {

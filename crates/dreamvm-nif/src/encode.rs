@@ -999,7 +999,7 @@ impl EncodeRecipe {
 }
 
 /// Why a selected recipe could not be sealed.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum EncodeRejection {
     /// Exact host-only role storage could not be reserved.
     Storage,

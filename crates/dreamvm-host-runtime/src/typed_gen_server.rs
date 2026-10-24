@@ -249,65 +249,60 @@ impl ServiceInitContext {
             )
             .await
     }
-    /// Send a typed service request under this initializer's reserved pid.
+    /// Send a typed request under this initializer's reserved pid.
     ///
-    /// This uses ordinary `gen_server:call/3`; registry callbacks observe the
-    /// original dictionary and unrelated mail remains unread. The millisecond
-    /// timeout bounds BEAM reply waiting. Returning state remains the sole
-    /// initialization acknowledgement. Dropping an active call cancels init.
+    /// The request uses the ordinary OTP `'$gen_call'` envelope. Global and
+    /// `via` names resolve under the initializing pid before the request
+    /// deadline begins. Pid and registered-name requests also work without
+    /// BEAM execution. Returning state remains the initialization
+    /// acknowledgement. Dropping an admitted request cancels its reply wait;
+    /// the service becomes ready only after request cleanup retires.
     ///
     /// Destination and request may borrow non-Send local state. Both encode
-    /// and retire synchronously before this method returns its Send future;
-    /// only the prepared arguments and exclusive context borrow remain.
-    /// Dropping that future before polling releases its arguments without
-    /// dispatch. An encoding or source-retirement panic selects the original
-    /// `system_limit` even if the future is never polled.
+    /// synchronously before this method returns its Send future.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::CallError::Apply`] for admission errors and caught BEAM
-    /// exceptions, or a codec error when the request's reply cannot be decoded.
-    /// Without BEAM execution, returns `Unavailable`.
+    /// Returns [`dreamvm_messaging::ProcessCallError`] with the exact server
+    /// exit reason, timeout, resolver error, or source-preserving reply decode
+    /// failure.
     pub fn call<'ctx, R, D>(
         &'ctx mut self,
         destination: D,
         request: R,
-        timeout: Duration,
+        timeout: impl Into<dreamvm_messaging::Timeout>,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<R::Reply, crate::CallError>> + Send + 'ctx>,
+        Box<
+            dyn std::future::Future<
+                    Output = Result<R::Reply, dreamvm_messaging::ProcessCallError>,
+                > + Send
+                + 'ctx,
+        >,
     >
     where
         R: Request,
-        D: Encode,
+        D: IntoDest,
         R::Reply: 'ctx,
     {
-        let pending = crate::process_tier::prepare_process_call_arguments(
+        let timeout = timeout.into();
+        let pending = crate::process_tier::prepare_native_process_request(
+            Some(Arc::clone(&self.mailbox)),
             &self.router.host_op_tx,
-            &self.mailbox,
             self.router.pid(),
             destination,
             request,
-            timeout,
-        )
-        .map(|arguments| {
-            crate::process_tier::PendingProcessApply::new(
-                crate::process_tier::process_call_target(),
-                arguments,
-            )
-        });
+        );
         Box::pin(async move {
-            let (target, arguments) = pending?.into_parts();
+            let pending = pending?;
             self.mailbox
-                .apply(
-                    &self.router.host_op_tx,
-                    self.router.pid(),
-                    target,
-                    arguments,
-                    true,
-                )
-                .await
-                .map_err(crate::CallError::Apply)
-                .and_then(crate::node::decode_process_call_reply)
+                .ensure_live()
+                .map_err(|_| dreamvm_messaging::ProcessCallError::Closed)?;
+            self.mailbox.ready(&self.router.host_op_tx, &self.ack);
+            if !self.ack.wait_startup_ready().await {
+                return Err(dreamvm_messaging::ProcessCallError::Closed);
+            }
+            let reply = pending.await_reply(timeout).await?;
+            crate::node::decode_native_process_request_reply(reply)
         })
     }
 }
@@ -340,7 +335,7 @@ impl ServiceInitContext {
 /// ```
 pub struct ServiceContext<'a> {
     host_op_tx: &'a RuntimeHostEffects,
-    mailbox: Option<&'a crate::process_tier::NativeMailbox>,
+    mailbox: Option<Arc<crate::process_tier::NativeMailbox>>,
     resource_owner: &'a dreamvm_resources::ResourceOwner,
     service_pid: &'a dreamvm_term::Pid,
     terminal_effects: Option<&'a dreamvm_node_substrate::ResidentHostEffects>,
@@ -359,7 +354,7 @@ impl<'a> ServiceContext<'a> {
     fn new(router: &'a TypedReplyRouter) -> Self {
         Self {
             host_op_tx: &router.host_op_tx,
-            mailbox: router.native_mailbox.as_deref(),
+            mailbox: router.native_mailbox.clone(),
             resource_owner: router.resource_owner(),
             terminal_effects: None,
             service_pid: router
@@ -630,6 +625,9 @@ pub enum TypedCallReply<R, S> {
     /// same state. Construct with [`Self::apply`] or [`Self::apply_caught`].
     /// Other service callbacks wait; this differs from [`Self::defer`].
     Apply(TypedCallApply<R, S>),
+    /// Suspend this callback while a typed same-pid request completes.
+    #[doc(hidden)]
+    Request(TypedCallRequest<R, S>),
     /// Reply now and continue serving messages.
     Reply(R),
     /// Reply now, continue, and arm a receive-timeout (OTP
@@ -714,6 +712,21 @@ pub struct TypedCallApply<R, S> {
     resume: Box<TypedCallContinuation<R, S>>,
 }
 
+/// Prepared same-pid request retained by one serialized typed callback.
+#[doc(hidden)]
+pub struct TypedCallRequest<R, S> {
+    pending: Result<crate::process_tier::PendingNativeProcessRequest, dreamvm_messaging::ProcessCallError>,
+    timeout: dreamvm_messaging::Timeout,
+    resume: Box<TypedCallRequestContinuation<R, S>>,
+}
+
+type TypedCallRequestContinuation<R, S> = dyn FnOnce(
+        &mut S,
+        Result<OwnedTerm, dreamvm_messaging::ProcessCallError>,
+        &mut ServiceContext<'_>,
+    ) -> TypedCallReply<R, S>
+    + Send;
+
 type TypedCallContinuation<R, S> = dyn FnOnce(
         &mut S,
         dreamvm_messaging::ProcessApplyResult,
@@ -758,43 +771,49 @@ impl<R: 'static, S: 'static> TypedCallReply<R, S> {
         )
     }
 
-    /// Call a typed service request while preserving this service's state.
+    /// Send a typed request from this service process and resume its serialized
+    /// callback with the reply or the exact request error.
     ///
-    /// Ordinary `gen_server:call/3` owns registry lookup, alias replies and
-    /// timeout behavior under this pid and dictionary. Other callbacks wait
-    /// until this one-shot continuation returns its next action. The timeout
-    /// bounds BEAM reply waiting; registry lookup follows its own behavior.
-    ///
-    /// The continuation receives the decoded associated reply or
-    /// [`crate::CallError::Apply`] with the exact caught BEAM exception.
-    /// Original process termination suppresses the continuation. Without
-    /// BEAM execution, it receives `Unavailable`.
+    /// The request uses the ordinary OTP `'$gen_call'` envelope and one
+    /// cancellable monitor-alias transaction. Global and `via` names resolve
+    /// under this pid before the timeout begins. Other callbacks wait until
+    /// this one-shot continuation returns its next action. Dropping the
+    /// service retires the wait through the original process owner.
     pub fn call<Q, D>(
+        context: &mut ServiceContext<'_>,
         destination: D,
         request: Q,
-        timeout: Duration,
-        resume: impl FnOnce(&mut S, Result<Q::Reply, crate::CallError>, &mut ServiceContext<'_>) -> Self
-        + Send
-        + 'static,
+        timeout: impl Into<dreamvm_messaging::Timeout>,
+        resume: impl FnOnce(
+                &mut S,
+                Result<Q::Reply, dreamvm_messaging::ProcessCallError>,
+                &mut ServiceContext<'_>,
+            ) -> Self
+            + Send
+            + 'static,
     ) -> Self
     where
-        Q: Request + Send + 'static,
-        D: Encode + Send + 'static,
+        Q: Request,
+        D: IntoDest,
     {
-        Self::apply_arguments(
-            crate::process_tier::process_call_target(),
-            crate::process_tier::process_call_arguments(destination, request, timeout),
-            true,
-            move |state, result, context| {
+        let pending = crate::process_tier::prepare_native_process_request(
+            context.mailbox.clone(),
+            context.host_op_tx,
+            context.service_pid,
+            destination,
+            request,
+        );
+        Self::Request(TypedCallRequest {
+            pending,
+            timeout: timeout.into(),
+            resume: Box::new(move |state, result, context| {
                 resume(
                     state,
-                    result
-                        .map_err(crate::CallError::Apply)
-                        .and_then(crate::node::decode_process_call_reply),
+                    result.and_then(crate::node::decode_native_process_request_reply::<Q::Reply>),
                     context,
                 )
-            },
-        )
+            }),
+        })
     }
 
     /// Call an exported BEAM function as this service, then resume its
@@ -996,6 +1015,9 @@ pub enum TypedAction<S> {
     /// Suspend this callback for same-pid BEAM work, then resume its state.
     /// Construct with [`Self::apply`] or its caught and owned-fun forms.
     Apply(TypedActionApply<S>),
+    /// Suspend this callback while a typed same-pid request completes.
+    #[doc(hidden)]
+    Request(TypedActionRequest<S>),
     /// Keep serving messages.
     Continue,
     /// Keep serving messages and arm a receive timeout.
@@ -1057,6 +1079,22 @@ pub struct TypedActionApply<S> {
     resume: Box<TypedActionContinuation<S>>,
 }
 
+/// Prepared same-pid request retained by one serialized typed callback.
+/// Construct through [`TypedAction::call`].
+#[doc(hidden)]
+pub struct TypedActionRequest<S> {
+    pending: Result<crate::process_tier::PendingNativeProcessRequest, dreamvm_messaging::ProcessCallError>,
+    timeout: dreamvm_messaging::Timeout,
+    resume: Box<TypedActionRequestContinuation<S>>,
+}
+
+type TypedActionRequestContinuation<S> = dyn FnOnce(
+        &mut S,
+        Result<OwnedTerm, dreamvm_messaging::ProcessCallError>,
+        &mut ServiceContext<'_>,
+    ) -> TypedAction<S>
+    + Send;
+
 type TypedActionContinuation<S> = dyn FnOnce(&mut S, dreamvm_messaging::ProcessApplyResult, &mut ServiceContext<'_>) -> TypedAction<S>
     + Send;
 
@@ -1099,41 +1137,46 @@ impl<S: 'static> TypedAction<S> {
 
     /// Call a typed service request while preserving this service's state.
     ///
-    /// Ordinary `gen_server:call/3` owns registry lookup, alias replies and
-    /// timeout behavior under this pid and dictionary. Other callbacks wait
-    /// until this one-shot continuation returns its next action. The timeout
-    /// bounds BEAM reply waiting; registry lookup follows its own behavior.
-    ///
-    /// The continuation receives the decoded associated reply or
-    /// [`crate::CallError::Apply`] with the exact caught BEAM exception.
-    /// Original process termination suppresses the continuation. Without
-    /// BEAM execution, it receives `Unavailable`.
+    /// The monitored request uses this service's pid and mailbox. Global and
+    /// `via` destinations resolve under this pid before the timeout begins.
+    /// Other callbacks wait until this one-shot continuation returns the next
+    /// action. Timeout or request cancellation leaves accepted target work
+    /// running. Direct local destinations work without BEAM execution.
     pub fn call<Q, D>(
+        context: &mut ServiceContext<'_>,
         destination: D,
         request: Q,
-        timeout: Duration,
-        resume: impl FnOnce(&mut S, Result<Q::Reply, crate::CallError>, &mut ServiceContext<'_>) -> Self
-        + Send
-        + 'static,
+        timeout: impl Into<dreamvm_messaging::Timeout>,
+        resume: impl FnOnce(
+                &mut S,
+                Result<Q::Reply, dreamvm_messaging::ProcessCallError>,
+                &mut ServiceContext<'_>,
+            ) -> Self
+            + Send
+            + 'static,
     ) -> Self
     where
-        Q: Request + Send + 'static,
-        D: Encode + Send + 'static,
+        Q: Request,
+        D: IntoDest,
     {
-        Self::apply_arguments(
-            crate::process_tier::process_call_target(),
-            crate::process_tier::process_call_arguments(destination, request, timeout),
-            true,
-            move |state, result, context| {
+        let pending = crate::process_tier::prepare_native_process_request(
+            context.mailbox.clone(),
+            context.host_op_tx,
+            context.service_pid,
+            destination,
+            request,
+        );
+        Self::Request(TypedActionRequest {
+            pending,
+            timeout: timeout.into(),
+            resume: Box::new(move |state, result, context| {
                 resume(
                     state,
-                    result
-                        .map_err(crate::CallError::Apply)
-                        .and_then(crate::node::decode_process_call_reply),
+                    result.and_then(crate::node::decode_native_process_request_reply::<Q::Reply>),
                     context,
                 )
-            },
-        )
+            }),
+        })
     }
 
     /// Call an exported BEAM function as this service, then resume its
@@ -1473,6 +1516,16 @@ pub enum TypedCallDispatch<S> {
         arguments: dreamvm_node_substrate::ProcessApplyArguments,
         caught: bool,
         resume: Box<dyn FnOnce(S, dreamvm_messaging::ProcessApplyResult) -> Self + Send>,
+    },
+
+    Request {
+        state: S,
+        pending: Result<crate::process_tier::PendingNativeProcessRequest, dreamvm_messaging::ProcessCallError>,
+        timeout: dreamvm_messaging::Timeout,
+        resume: Box<dyn FnOnce(
+            S,
+            Result<OwnedTerm, dreamvm_messaging::ProcessCallError>,
+        ) -> Self + Send>,
     },
 
     Unmatched {
@@ -2233,6 +2286,10 @@ fn retire_call_reply<R, S>(reply: TypedCallReply<R, S>) {
             retire_process_apply_arguments(apply.arguments);
             retire(apply.resume);
         }
+        TypedCallReply::Request(request) => {
+            retire(request.pending);
+            retire(request.resume);
+        }
         TypedCallReply::Reply(reply)
         | TypedCallReply::ReplyHibernate(reply)
         | TypedCallReply::ReplyTimeout { reply, .. } => retire(reply),
@@ -2276,6 +2333,16 @@ fn retire_call_dispatch<S>(dispatch: TypedCallDispatch<S>) -> S {
             retire(resume);
             state
         }
+        TypedCallDispatch::Request {
+            state,
+            pending,
+            resume,
+            ..
+        } => {
+            retire(pending);
+            retire(resume);
+            state
+        }
         TypedCallDispatch::Unmatched {
             state,
             reply,
@@ -2310,6 +2377,10 @@ fn retire_action<S>(action: TypedAction<S>) {
             retire_process_apply_arguments(apply.arguments);
             retire(apply.resume);
         }
+        TypedAction::Request(request) => {
+            retire(request.pending);
+            retire(request.resume);
+        }
         TypedAction::Stop { reason } => retire(reason),
         TypedAction::Continue | TypedAction::ContinueTimeout { .. } | TypedAction::Hibernate => {}
     }
@@ -2341,6 +2412,18 @@ fn dispatch_call_reply<R: Encode + Send + 'static, S: Send + 'static>(
                 let next = {
                     let mut context = ServiceContext::new(&reply_context.router);
                     (apply.resume)(&mut state, result, &mut context)
+                };
+                dispatch_call_reply(next, state, reply_context)
+            }),
+        },
+        TypedCallReply::Request(request) => TypedCallDispatch::Request {
+            state,
+            pending: request.pending,
+            timeout: request.timeout,
+            resume: Box::new(move |mut state, result| {
+                let next = {
+                    let mut context = ServiceContext::new(&reply_context.router);
+                    (request.resume)(&mut state, result, &mut context)
                 };
                 dispatch_call_reply(next, state, reply_context)
             }),
@@ -2722,9 +2805,41 @@ async fn apply_call_dispatch<T: TypedGenServer>(
             dispatch = resume(state, result);
             continue;
         }
+        if let TypedCallDispatch::Request {
+            state,
+            pending,
+            timeout,
+            resume,
+        } = dispatch
+        {
+            let result = match pending {
+                Ok(pending) => pending.await_reply(timeout).await,
+                Err(error) => Err(error),
+            };
+            if matches!(result, Err(dreamvm_messaging::ProcessCallError::Closed))
+                || reply_router
+                    .native_mailbox
+                    .as_ref()
+                    .unwrap()
+                    .ensure_live()
+                    .is_err()
+            {
+                crate::process_tier::retire_native_home_value(result);
+                crate::process_tier::retire_native_home_value(resume);
+                return Served::Continue(TypedState {
+                    service: state,
+                    reply_router,
+                });
+            }
+            dispatch = resume(state, result);
+            continue;
+        }
         return match dispatch {
             TypedCallDispatch::Apply { .. } => {
                 unreachable!("apply action is settled before reply disposition")
+            }
+            TypedCallDispatch::Request { .. } => {
+                unreachable!("request action is settled before reply disposition")
             }
 
             TypedCallDispatch::Continue {
@@ -2851,41 +2966,66 @@ async fn apply_action<T: TypedGenServer>(
                 reply_router,
             });
         }
-        let TypedAction::Apply(apply) = action else {
-            break;
-        };
-        let result = reply_router
-            .native_mailbox
-            .as_ref()
-            .expect("service driver binds its resident endpoint before callbacks")
-            .apply(
-                &reply_router.host_op_tx,
-                pid,
-                apply.target,
-                apply.arguments,
-                apply.caught,
-            )
-            .await;
-        if matches!(result, Err(dreamvm_messaging::ProcessApplyError::Closed))
-            || reply_router
-                .native_mailbox
-                .as_ref()
-                .unwrap()
-                .ensure_live()
-                .is_err()
-        {
-            crate::process_tier::retire_native_home_value(result);
-            crate::process_tier::retire_native_home_value(apply.resume);
-            return Served::Continue(TypedState {
-                service,
-                reply_router,
-            });
+        match action {
+            TypedAction::Apply(apply) => {
+                let result = reply_router
+                    .native_mailbox
+                    .as_ref()
+                    .expect("service driver binds its resident endpoint before callbacks")
+                    .apply(
+                        &reply_router.host_op_tx,
+                        pid,
+                        apply.target,
+                        apply.arguments,
+                        apply.caught,
+                    )
+                    .await;
+                if matches!(result, Err(dreamvm_messaging::ProcessApplyError::Closed))
+                    || reply_router
+                        .native_mailbox
+                        .as_ref()
+                        .unwrap()
+                        .ensure_live()
+                        .is_err()
+                {
+                    crate::process_tier::retire_native_home_value(result);
+                    crate::process_tier::retire_native_home_value(apply.resume);
+                    return Served::Continue(TypedState {
+                        service,
+                        reply_router,
+                    });
+                }
+                let mut context = ServiceContext::new(&reply_router);
+                action = (apply.resume)(&mut service, result, &mut context);
+            }
+            TypedAction::Request(request) => {
+                let result = match request.pending {
+                    Ok(pending) => pending.await_reply(request.timeout).await,
+                    Err(error) => Err(error),
+                };
+                if matches!(result, Err(dreamvm_messaging::ProcessCallError::Closed))
+                    || reply_router
+                        .native_mailbox
+                        .as_ref()
+                        .unwrap()
+                        .ensure_live()
+                        .is_err()
+                {
+                    crate::process_tier::retire_native_home_value(result);
+                    crate::process_tier::retire_native_home_value(request.resume);
+                    return Served::Continue(TypedState {
+                        service,
+                        reply_router,
+                    });
+                }
+                let mut context = ServiceContext::new(&reply_router);
+                action = (request.resume)(&mut service, result, &mut context);
+            }
+            _ => break,
         }
-        let mut context = ServiceContext::new(&reply_router);
-        action = (apply.resume)(&mut service, result, &mut context);
     }
     match action {
-        TypedAction::Apply(_) => {
+        TypedAction::Apply(_) | TypedAction::Request(_) => {
             unreachable!("suspended actions settle before their final disposition")
         }
         TypedAction::Continue => Served::Continue(TypedState {
@@ -2965,7 +3105,7 @@ impl dreamvm_nif::imports::PrepareProcessImportHost for ServiceContext<'_> {
     ) -> Result<dreamvm_nif::EncodeRecipeTransfer, dreamvm_nif::ImportError> {
         crate::process_tier::prepare_original_process_arguments(
             self.host_op_tx,
-            self.mailbox,
+            self.mailbox.as_deref(),
             self.service_pid,
             arguments,
         )

@@ -408,6 +408,9 @@ impl RuntimeHostEffects {
             HostOp::ApplyInProcess { pid, request } if &pid == resident => {
                 ResidentHostOp::ApplyInProcess { request }
             }
+            HostOp::RequestInProcess { pid, request } if &pid == resident => {
+                ResidentHostOp::RequestInProcess { request }
+            }
             HostOp::CancelProcessApply { pid, generation } if &pid == resident => {
                 ResidentHostOp::CancelProcessApply { generation }
             }
@@ -812,7 +815,8 @@ pub use dreamvm_sched::{ClockCapabilityError, TestClock};
 pub use typed_gen_server::spawn_typed_gen_server;
 pub use typed_gen_server::{
     CallCons, CallSet, HandleCall, NoMessage, ServiceContext, ServiceInitContext, TypedAction,
-    TypedActionApply, TypedCallApply, TypedCallDispatch, TypedCallReply, TypedDeferredReply,
+    TypedActionApply, TypedCallApply, TypedCallDispatch, TypedCallReply, TypedCallRequest,
+    TypedDeferredReply,
     TypedGenServer, TypedHibernate, TypedReplyContext,
 };
 
@@ -871,6 +875,7 @@ pub use node::{
 };
 // Async and bounded-thread process homes.
 pub use dreamvm_messaging::ProcessApplyError;
+pub use dreamvm_messaging::ProcessCallError;
 pub use process_tier::{
     AsyncCtx, DEFAULT_THREAD_CEILING, ProcessScopeError, ProcessSpec, RecvTimeout, ThreadCtx,
     ThreadTierPool, TryRecvError,

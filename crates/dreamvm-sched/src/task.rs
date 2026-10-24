@@ -142,8 +142,6 @@ pub(crate) enum PendingResidentMaterialization {
     FiberResolver(PendingResidentFiberResolver),
     FiberExit(PendingResidentFiberExit),
     FiberTimerArm(PendingResidentFiberTimerArm),
-    FiberGenCall(PendingResidentFiberGenCall),
-    FiberMultiCall(PendingResidentFiberMultiCall),
     MailboxAwaitStart(PendingResidentMailboxAwaitSeed),
     CallbackResume(dreamvm_error::TrapFuture),
     Send(PendingResidentSend),
@@ -157,8 +155,7 @@ impl PendingResidentMaterialization {
         match self {
             Self::CallTrace(_) | Self::ExceptionFrom(_) => true,
             Self::Send(pending) => match pending {
-                PendingResidentSend::Prepared { ordinary, .. }
-                | PendingResidentSend::RetiringNoProcess { ordinary, .. } => ordinary
+                PendingResidentSend::Prepared { ordinary, .. } => ordinary
                     .iter()
                     .any(|event| !matches!(event, PendingResidentOrdinarySendTrace::Dropped)),
                 PendingResidentSend::BeamPreparing { ordinary, .. }
@@ -204,13 +201,12 @@ impl PendingResidentMaterialization {
                         _ => false,
                     })
             }
-            Self::Send(
-                PendingResidentSend::Prepared { ordinary, .. }
-                | PendingResidentSend::RetiringNoProcess { ordinary, .. },
-            ) => ordinary.iter_mut().any(|event| match event {
+            Self::Send(PendingResidentSend::Prepared { ordinary, .. }) => {
+                ordinary.iter_mut().any(|event| match event {
                 PendingResidentOrdinarySendTrace::RoutedPort(routed) => routed.accepted_pending(),
                 _ => false,
-            }),
+                })
+            }
             _ => false,
         }
     }
@@ -276,12 +272,6 @@ pub(crate) enum PendingNativeBuildPurpose {
         kind: dreamvm_timer::DeliveryKind,
         final_payload: bool,
     },
-    GenCall {
-        target: PendingResidentFiberGenCallTarget,
-        reply_ref: dreamvm_term::Ref,
-        deadline_abs: Option<u64>,
-    },
-    MultiCall(PendingResidentFiberMultiCallScatter),
     Send {
         destination: PendingResidentSendDestination,
         trace_target: dreamvm_process::ResidentSendTraceTarget,
@@ -441,16 +431,6 @@ impl PendingNativeBuildRetirement {
             } => retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                 || drop((destination, deadline, timer_ref, kind, final_payload)),
             ))),
-            PendingNativeBuildPurpose::GenCall {
-                target,
-                reply_ref,
-                deadline_abs,
-            } => retain(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop((target, reply_ref, deadline_abs)),
-            ))),
-            PendingNativeBuildPurpose::MultiCall(scatter) => retain(std::panic::catch_unwind(
-                std::panic::AssertUnwindSafe(|| drop(scatter)),
-            )),
         }
         first.map_or(Ok(()), Err)
     }
@@ -769,43 +749,6 @@ pub(crate) enum PendingResidentFiberReceive {
 /// Scalar receive semantics retained beside one selected fiber wait.
 pub(crate) enum PendingResidentFiberReceivePurpose {
     Message,
-    GenCall {
-        reply_ref: dreamvm_term::Ref,
-        server: dreamvm_process::FiberCallTarget,
-        monitor: PendingResidentFiberMonitorAdmission,
-        reply_path: Box<[dreamvm_term::OwnedTermRolePath]>,
-        down_path: Box<[dreamvm_term::OwnedTermRolePath]>,
-    },
-    GenCallReady {
-        reply_ref: dreamvm_term::Ref,
-        server: dreamvm_process::FiberCallTarget,
-        monitor: PendingResidentFiberMonitorAdmission,
-    },
-    MultiCall {
-        monitors: PendingResidentFiberMultiCallMonitors,
-        outcomes: PendingResidentFiberMultiCallOutcomes,
-    },
-    MultiCallReady {
-        monitors: PendingResidentFiberMultiCallMonitors,
-        outcomes: PendingResidentFiberMultiCallOutcomes,
-        watched_index: usize,
-    },
-}
-
-/// Preallocated target-half authority for one selected fiber monitor.
-// Keep the move-only transaction inline: advancing a prepared effect or
-// retaining its refusal must not add a new allocation.
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum PendingResidentFiberMonitorAdmission {
-    Resident,
-    Routed {
-        monitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
-        demonitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
-    },
-    Distributed {
-        monitor: Option<dreamvm_process::PreparedSelectedDistMonitorAdmission>,
-        demonitor: Option<dreamvm_process::PreparedSelectedDistDemonitorAdmission>,
-    },
 }
 
 /// Exact issuing call retained until mailbox send prepublication.
@@ -934,264 +877,6 @@ pub(crate) struct PendingResidentMailboxAwaitStart {
     pub(crate) generation: Option<core::num::NonZeroU64>,
 }
 
-/// One preallocated monitor and reply projection in a selected multi-call wait.
-pub(crate) struct PendingResidentFiberMultiCallMonitor {
-    pub(crate) outcome_index: usize,
-    pub(crate) reply_ref: dreamvm_term::Ref,
-    pub(crate) server: dreamvm_process::FiberCallTarget,
-    pub(crate) monitor: PendingResidentFiberMonitorAdmission,
-    pub(crate) reply_path: Box<[dreamvm_term::OwnedTermRolePath]>,
-    pub(crate) down_path: Box<[dreamvm_term::OwnedTermRolePath]>,
-}
-
-/// Contained monitor admissions retained across one selected gather.
-pub(crate) struct PendingResidentFiberMultiCallMonitors(
-    Option<Vec<PendingResidentFiberMultiCallMonitor>>,
-);
-
-impl PendingResidentFiberMultiCallMonitors {
-    pub(crate) fn new(monitors: Vec<PendingResidentFiberMultiCallMonitor>) -> Self {
-        Self(Some(monitors))
-    }
-}
-
-impl std::ops::Deref for PendingResidentFiberMultiCallMonitors {
-    type Target = Vec<PendingResidentFiberMultiCallMonitor>;
-
-    fn deref(&self) -> &Self::Target {
-        self.0
-            .as_ref()
-            .expect("a selected multi-call monitor holder remains installed")
-    }
-}
-
-impl std::ops::DerefMut for PendingResidentFiberMultiCallMonitors {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0
-            .as_mut()
-            .expect("a selected multi-call monitor holder remains installed")
-    }
-}
-
-impl Drop for PendingResidentFiberMultiCallMonitors {
-    fn drop(&mut self) {
-        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(self.0.take());
-        })) {
-            crate::host_attachment::retire_panic_contained(incident);
-        }
-    }
-}
-
-/// Contained, pre-reserved result slots retained across one selected gather.
-pub(crate) struct PendingResidentFiberMultiCallOutcomes(
-    Option<
-        Vec<(
-            dreamvm_term::Pid,
-            dreamvm_fiber::channel::MultiCallCompletion,
-        )>,
-    >,
-);
-
-impl PendingResidentFiberMultiCallOutcomes {
-    pub(crate) fn new(
-        outcomes: Vec<(
-            dreamvm_term::Pid,
-            dreamvm_fiber::channel::MultiCallCompletion,
-        )>,
-    ) -> Self {
-        Self(Some(outcomes))
-    }
-
-    pub(crate) fn into_inner(
-        mut self,
-    ) -> Vec<(
-        dreamvm_term::Pid,
-        dreamvm_fiber::channel::MultiCallCompletion,
-    )> {
-        self.0
-            .take()
-            .expect("a selected multi-call retains its exact result slots")
-    }
-}
-
-impl std::ops::Deref for PendingResidentFiberMultiCallOutcomes {
-    type Target = Vec<(
-        dreamvm_term::Pid,
-        dreamvm_fiber::channel::MultiCallCompletion,
-    )>;
-
-    fn deref(&self) -> &Self::Target {
-        self.0
-            .as_ref()
-            .expect("a selected multi-call result holder remains installed")
-    }
-}
-
-impl std::ops::DerefMut for PendingResidentFiberMultiCallOutcomes {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0
-            .as_mut()
-            .expect("a selected multi-call result holder remains installed")
-    }
-}
-
-impl Drop for PendingResidentFiberMultiCallOutcomes {
-    fn drop(&mut self) {
-        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(self.0.take());
-        })) {
-            crate::host_attachment::retire_panic_contained(incident);
-        }
-    }
-}
-
-impl PendingResidentFiberMultiCallMonitor {
-    // Return the monitor and demonitor role paths as one matched pair.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn try_paths() -> Result<
-        (
-            Box<[dreamvm_term::OwnedTermRolePath]>,
-            Box<[dreamvm_term::OwnedTermRolePath]>,
-        ),
-        (),
-    > {
-        fn one(
-            path: dreamvm_term::OwnedTermRolePath,
-        ) -> Result<Box<[dreamvm_term::OwnedTermRolePath]>, ()> {
-            let mut paths = Vec::new();
-            paths.try_reserve_exact(1).map_err(|_| ())?;
-            if paths.capacity() != 1 {
-                return Err(());
-            }
-            paths.push(path);
-            Ok(paths.into_boxed_slice())
-        }
-
-        Ok((
-            one(dreamvm_term::OwnedTermRolePath::root()
-                .tuple_field(1)
-                .map_err(|_| ())?)?,
-            one(dreamvm_term::OwnedTermRolePath::root()
-                .tuple_field(4)
-                .map_err(|_| ())?)?,
-        ))
-    }
-}
-
-/// Move-only selected multi-call scatter retained across per-target sends.
-pub(crate) enum PendingResidentFiberMultiCall {
-    Unprepared(PendingResidentFiberMultiCallUnprepared),
-    Scatter(PendingResidentFiberMultiCallScatter),
-}
-
-/// Contained application ingress before the scatter workspace is admitted.
-pub(crate) struct PendingResidentFiberMultiCallUnprepared {
-    servers: Option<Vec<dreamvm_messaging::Dest>>,
-    request: Option<PendingNativeResidentSendSource>,
-    deadline_abs: Option<u64>,
-}
-
-impl PendingResidentFiberMultiCallUnprepared {
-    pub(crate) fn new(
-        servers: Vec<dreamvm_messaging::Dest>,
-        request: PendingNativeResidentSendSource,
-        deadline_abs: Option<u64>,
-    ) -> Self {
-        Self {
-            servers: Some(servers),
-            request: Some(request),
-            deadline_abs,
-        }
-    }
-
-    pub(crate) fn into_parts(
-        mut self,
-    ) -> (
-        Vec<dreamvm_messaging::Dest>,
-        PendingNativeResidentSendSource,
-        Option<u64>,
-    ) {
-        (
-            self.servers
-                .take()
-                .expect("an unprepared multi-call retains its exact destinations"),
-            self.request
-                .take()
-                .expect("an unprepared multi-call retains its exact request"),
-            self.deadline_abs,
-        )
-    }
-}
-
-impl Drop for PendingResidentFiberMultiCallUnprepared {
-    fn drop(&mut self) {
-        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(self.request.take());
-            drop(self.servers.take());
-        })) {
-            crate::host_attachment::retire_panic_contained(incident);
-        }
-    }
-}
-
-/// Allocation-complete scatter workspace shared by every target send.
-pub(crate) struct PendingResidentFiberMultiCallScatter {
-    pub(crate) request: PendingResidentFiberMultiCallRequest,
-    pub(crate) reply_refs: Vec<dreamvm_term::Ref>,
-    pub(crate) refs: Vec<dreamvm_term::Ref>,
-    pub(crate) monitors: PendingResidentFiberMultiCallMonitors,
-    pub(crate) outcomes: PendingResidentFiberMultiCallOutcomes,
-    pub(crate) next_index: usize,
-    pub(crate) deadline_abs: Option<u64>,
-    pub(crate) timer_armed: bool,
-}
-
-/// Contained canonical request source shared by every scatter target.
-pub(crate) struct PendingResidentFiberMultiCallRequest(Option<PendingNativeResidentSendSource>);
-
-impl PendingResidentFiberMultiCallRequest {
-    pub(crate) fn new(request: PendingNativeResidentSendSource) -> Self {
-        Self(Some(request))
-    }
-
-    pub(crate) fn take(&mut self) -> Option<PendingNativeResidentSendSource> {
-        self.0.take()
-    }
-
-    pub(crate) fn restore(&mut self, request: PendingNativeResidentSendSource) {
-        assert!(self.0.replace(request).is_none());
-    }
-
-    pub(crate) fn as_ref(&self) -> Option<&PendingNativeResidentSendSource> {
-        self.0.as_ref()
-    }
-}
-
-impl Drop for PendingResidentFiberMultiCallRequest {
-    fn drop(&mut self) {
-        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(self.0.take());
-        })) {
-            crate::host_attachment::retire_panic_contained(incident);
-        }
-    }
-}
-
-impl PendingResidentFiberMultiCall {
-    pub(crate) fn new(
-        servers: Vec<dreamvm_messaging::Dest>,
-        request: dreamvm_nif::EncodeRecipe,
-        deadline_abs: Option<u64>,
-    ) -> Self {
-        Self::Unprepared(PendingResidentFiberMultiCallUnprepared::new(
-            servers,
-            PendingNativeResidentSendSource::Encode(request),
-            deadline_abs,
-        ))
-    }
-}
-
 impl PendingResidentFiberReceive {
     pub(crate) fn waiting_message(refs: Vec<dreamvm_term::Ref>, deadline_abs: Option<u64>) -> Self {
         Self::Waiting {
@@ -1211,53 +896,6 @@ impl PendingResidentFiberReceive {
         }
     }
 
-    pub(crate) fn try_waiting_gen_call(
-        reply_ref: dreamvm_term::Ref,
-        server: dreamvm_process::FiberCallTarget,
-        deadline_abs: Option<u64>,
-        monitor: PendingResidentFiberMonitorAdmission,
-    ) -> Result<Self, ()> {
-        fn one_path(
-            path: dreamvm_term::OwnedTermRolePath,
-        ) -> Result<Box<[dreamvm_term::OwnedTermRolePath]>, ()> {
-            let mut paths = Vec::new();
-            paths.try_reserve_exact(1).map_err(|_| ())?;
-            if paths.capacity() != 1 {
-                return Err(());
-            }
-            paths.push(path);
-            Ok(paths.into_boxed_slice())
-        }
-
-        let mut refs = Vec::new();
-        refs.try_reserve_exact(1).map_err(|_| ())?;
-        if refs.capacity() != 1 {
-            return Err(());
-        }
-        refs.push(reply_ref.clone());
-        let reply_path = one_path(
-            dreamvm_term::OwnedTermRolePath::root()
-                .tuple_field(1)
-                .map_err(|_| ())?,
-        )?;
-        let down_path = one_path(
-            dreamvm_term::OwnedTermRolePath::root()
-                .tuple_field(4)
-                .map_err(|_| ())?,
-        )?;
-        Ok(Self::Waiting {
-            refs,
-            select_any: false,
-            deadline_abs,
-            purpose: PendingResidentFiberReceivePurpose::GenCall {
-                reply_ref,
-                server,
-                monitor,
-                reply_path,
-                down_path,
-            },
-        })
-    }
 }
 
 /// Contained immutable application message held behind receive publication.
@@ -1305,102 +943,6 @@ impl Drop for PendingFiberReceiveResume {
         if let Err(incident) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.0.take())))
         {
-            crate::host_attachment::retire_panic_contained(incident);
-        }
-    }
-}
-
-/// A selected fiber gen-call target before any monitor or timer is visible.
-pub(crate) enum PendingResidentFiberGenCallTarget {
-    Pid(Pid),
-    Missing,
-    Unsupported,
-    RemoteName {
-        name: erly_symbols::Atom,
-        node: erly_symbols::NodeName,
-    },
-}
-
-/// Source progression for one selected fiber gen-call envelope.
-pub(crate) enum PendingResidentFiberGenCallSource {
-    Request(PendingNativeResidentSendSource),
-    Envelope(dreamvm_nif::EncodeRecipe),
-}
-
-/// Move-only pre-send gen-call transaction.
-///
-/// Request construction and envelope sealing may retry before the monitor,
-/// deadline, or common send becomes visible. The holder contains every owned
-/// source and retires it under containment if process exit destroys the Task.
-pub(crate) struct PendingResidentFiberGenCall {
-    target: Option<PendingResidentFiberGenCallTarget>,
-    source: Option<PendingResidentFiberGenCallSource>,
-    reply_ref: Option<dreamvm_term::Ref>,
-    deadline_abs: Option<u64>,
-}
-
-impl PendingResidentFiberGenCall {
-    pub(crate) fn new(
-        target: PendingResidentFiberGenCallTarget,
-        request: dreamvm_nif::EncodeRecipe,
-        reply_ref: dreamvm_term::Ref,
-        deadline_abs: Option<u64>,
-    ) -> Self {
-        Self {
-            target: Some(target),
-            source: Some(PendingResidentFiberGenCallSource::Request(
-                PendingNativeResidentSendSource::Encode(request),
-            )),
-            reply_ref: Some(reply_ref),
-            deadline_abs,
-        }
-    }
-
-    pub(crate) fn from_parts(
-        target: PendingResidentFiberGenCallTarget,
-        source: PendingResidentFiberGenCallSource,
-        reply_ref: dreamvm_term::Ref,
-        deadline_abs: Option<u64>,
-    ) -> Self {
-        Self {
-            target: Some(target),
-            source: Some(source),
-            reply_ref: Some(reply_ref),
-            deadline_abs,
-        }
-    }
-
-    pub(crate) fn into_parts(
-        mut self,
-    ) -> (
-        PendingResidentFiberGenCallTarget,
-        PendingResidentFiberGenCallSource,
-        dreamvm_term::Ref,
-        Option<u64>,
-    ) {
-        let source = self
-            .source
-            .take()
-            .expect("a pending fiber gen-call retains its exact source");
-        let target = self
-            .target
-            .take()
-            .expect("a pending fiber gen-call retains its exact target");
-        let reply_ref = self
-            .reply_ref
-            .take()
-            .expect("a pending fiber gen-call retains its exact reference");
-        (target, source, reply_ref, self.deadline_abs)
-    }
-}
-
-impl Drop for PendingResidentFiberGenCall {
-    fn drop(&mut self) {
-        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(self.source.take());
-            drop(self.target.take());
-            drop(self.reply_ref.take());
-        })) {
             crate::host_attachment::retire_panic_contained(incident);
         }
     }
@@ -2338,6 +1880,7 @@ pub(crate) enum PendingResidentSendCompletion {
     Beam(SelectedSendRequest),
     RuntimeDebugger(RuntimeDebuggerSendRequest),
     NativeFiber(PendingNativeFiberSendContinuation),
+    NativeRequest { reference: dreamvm_term::Ref },
     RustHost,
     RustlerNif {
         reply: PendingRustlerNifReply,
@@ -2438,6 +1981,7 @@ pub(crate) enum PendingResidentSendOutcome {
     BeamYield,
     RuntimeDebuggerContinue,
     NativeFiber(PendingNativeFiberSendSuccess),
+    NativeRequestComplete { reference: dreamvm_term::Ref },
     RustHostComplete,
     RustlerNifComplete,
     NifInitContinue(ResidentNifInitRequest),
@@ -4481,6 +4025,14 @@ pub struct Task {
     /// One selected BEAM-fiber mailbox wait or postcommit resume payload.
     pub(crate) pending_fiber_receive: Option<PendingResidentFiberReceive>,
 
+    /// Detached Fiber request group retained by the existing Task owner.
+    ///
+    /// The one-element box keeps ordinary Tasks to a nullable pointer and is
+    /// allocated only when a Fiber request or fan-out is active.
+    #[cfg(feature = "beam")]
+    pub(crate) pending_process_requests:
+        Option<Box<[crate::process_kernel::FiberRequestGroup; 1]>>,
+
     /// Destination-owned sequential receive event for one selected native
     /// mailbox terminal. The process holder owns the matched message root and
     /// frozen return request; this rootless recipe survives only destination
@@ -4542,6 +4094,36 @@ impl Task {
                 .is_some()
     }
 
+    /// Install a detached Fiber request group in fallible active-only storage.
+    ///
+    /// A request group is driven by the Fiber's existing trap and owner
+    /// Service, so its presence alone does not make this Task runnable.
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "allocation refusal must return the already-prepared request group"
+    )]
+    pub(crate) fn try_install_fiber_request_group(
+        &mut self,
+        group: crate::process_kernel::FiberRequestGroup,
+    ) -> Result<(), crate::process_kernel::FiberRequestGroup> {
+        assert!(
+            self.pending_process_requests.is_none(),
+            "one Fiber request group owns the Task slot"
+        );
+        let mut storage = Vec::new();
+        if storage.try_reserve_exact(1).is_err() || storage.capacity() != 1 {
+            return Err(group);
+        }
+        storage.push(group);
+        let boxed = match storage.into_boxed_slice().try_into() {
+            Ok(boxed) => boxed,
+            Err(_) => unreachable!("one request group fills its exact storage"),
+        };
+        self.pending_process_requests = Some(boxed);
+        Ok(())
+    }
+
     /// Create a new task.
     ///
     /// The caller must set `interp.ip` to the entry offset before admitting the
@@ -4573,6 +4155,9 @@ impl Task {
             pending_fiber_relationship: None,
 
             pending_fiber_receive: None,
+
+            #[cfg(feature = "beam")]
+            pending_process_requests: None,
 
             pending_mailbox_await_trace: None,
 
@@ -4731,6 +4316,9 @@ impl Task {
 
             pending_fiber_receive,
 
+            #[cfg(feature = "beam")]
+            pending_process_requests,
+
             pending_mailbox_await_trace,
 
             lexical_semantic_workspace,
@@ -4741,6 +4329,9 @@ impl Task {
         let _: &Option<Box<dyn crate::SelectedNativeContinuation>> = pending_native_execution;
         let _: &Vec<crate::selected_native_execution::NativeExternalCallerControl> =
             parked_native_callers;
+        #[cfg(feature = "beam")]
+        let _: &Option<Box<[crate::process_kernel::FiberRequestGroup; 1]>> =
+            pending_process_requests;
         let parked_home = process_apply_parent.as_mut().map(|parent| {
             let ProcessApplyParent {
                 home,
@@ -5716,8 +5307,6 @@ pub(crate) enum PendingResidentMaterializationFlight {
     FiberResolver(PendingResidentFiberResolverFlight),
     FiberExit(PendingResidentFiberExitFlight),
     FiberTimerArm(PendingResidentFiberTimerArmFlight),
-    FiberGenCall(PendingResidentFiberGenCallFlight),
-    FiberMultiCall(PendingResidentFiberMultiCallFlight),
     MailboxAwaitStart(PendingResidentMailboxAwaitSeedFlight),
     CallbackResume(dreamvm_error::TrapFuture),
     Send(PendingResidentSendFlight),
@@ -5846,12 +5435,6 @@ impl PendingResidentMaterialization {
             Self::FiberTimerArm(value) => {
                 PendingResidentMaterializationFlight::FiberTimerArm(value.into_owner_transfer())
             }
-            Self::FiberGenCall(value) => {
-                PendingResidentMaterializationFlight::FiberGenCall(value.into_owner_transfer())
-            }
-            Self::FiberMultiCall(value) => PendingResidentMaterializationFlight::FiberMultiCall(
-                value.into_owner_transfer(destination_forward.take(), &mut destination_inverse),
-            ),
             Self::MailboxAwaitStart(value) => {
                 PendingResidentMaterializationFlight::MailboxAwaitStart(value.into_owner_transfer())
             }
@@ -5981,12 +5564,6 @@ impl PendingResidentMaterializationFlight {
             Self::FiberTimerArm(value) => {
                 PendingResidentMaterialization::FiberTimerArm(value.restore())
             }
-            Self::FiberGenCall(value) => {
-                PendingResidentMaterialization::FiberGenCall(value.restore())
-            }
-            Self::FiberMultiCall(value) => PendingResidentMaterialization::FiberMultiCall(
-                value.restore(destination_inverse.take()),
-            ),
             Self::MailboxAwaitStart(value) => {
                 PendingResidentMaterialization::MailboxAwaitStart(value.restore())
             }
@@ -6425,6 +6002,8 @@ pub(crate) struct TaskOwnerMetadata {
     pending_selected_dist_spawn: Option<dreamvm_process::SelectedDistSpawnTicket>,
     pending_fiber_relationship: Option<PendingResidentFiberRelationship>,
     pending_fiber_receive: Option<PendingResidentFiberReceiveFlight>,
+    #[cfg(feature = "beam")]
+    pending_process_requests: Option<Box<[crate::process_kernel::FiberRequestGroup; 1]>>,
     pending_mailbox_await_trace: Option<PendingResidentReceiveTrace>,
     pending_native_execution: Option<Box<dyn crate::SelectedNativeContinuation>>,
     parked_native_callers: Vec<crate::selected_native_execution::NativeExternalCallerControl>,
@@ -6555,6 +6134,8 @@ impl Task {
             pending_selected_dist_spawn,
             pending_fiber_relationship,
             pending_fiber_receive,
+            #[cfg(feature = "beam")]
+            pending_process_requests,
             pending_mailbox_await_trace,
             pending_native_execution,
             parked_native_callers,
@@ -6602,6 +6183,8 @@ impl Task {
             pending_selected_dist_spawn,
             pending_fiber_relationship,
             pending_fiber_receive,
+            #[cfg(feature = "beam")]
+            pending_process_requests,
             pending_mailbox_await_trace,
             pending_native_execution,
             parked_native_callers,
@@ -6648,6 +6231,8 @@ impl TaskOwnerMetadata {
             pending_selected_dist_spawn,
             pending_fiber_relationship,
             pending_fiber_receive,
+            #[cfg(feature = "beam")]
+            pending_process_requests,
             pending_mailbox_await_trace,
             pending_native_execution,
             parked_native_callers,
@@ -6679,6 +6264,8 @@ impl TaskOwnerMetadata {
             pending_selected_dist_spawn,
             pending_fiber_relationship,
             pending_fiber_receive,
+            #[cfg(feature = "beam")]
+            pending_process_requests,
             pending_mailbox_await_trace,
             pending_native_execution,
             parked_native_callers,
@@ -7308,6 +6895,7 @@ pub(crate) enum PendingResidentSendCompletionFlight {
     Beam(SelectedSendRequest),
     RuntimeDebugger(RuntimeDebuggerSendRequest),
     NativeFiber(PendingNativeFiberSendContinuationFlight),
+    NativeRequest { reference: dreamvm_term::Ref },
     RustHost,
     RustlerNif {
         reply: PendingRustlerNifReply,
@@ -7346,6 +6934,13 @@ impl PendingResidentSendCompletion {
                     PendingResidentSendCompletionFlight::NativeFiber(
                         value.into_owner_transfer(receive),
                     ),
+                    inverse,
+                )
+            }
+            Self::NativeRequest { reference } => {
+                let inverse = None;
+                (
+                    PendingResidentSendCompletionFlight::NativeRequest { reference },
                     inverse,
                 )
             }
@@ -7411,6 +7006,10 @@ impl PendingResidentSendCompletionFlight {
             Self::NativeFiber(value) => {
                 assert!(inverse.is_none());
                 PendingResidentSendCompletion::NativeFiber(value.restore(receive))
+            }
+            Self::NativeRequest { reference } => {
+                assert!(inverse.is_none());
+                PendingResidentSendCompletion::NativeRequest { reference }
             }
             Self::RustHost => {
                 assert!(inverse.is_none());
@@ -7961,79 +7560,6 @@ impl PendingResidentFiberExitFlight {
     }
 }
 #[cfg(feature = "beam")]
-pub(crate) enum PendingResidentFiberGenCallSourceFlight {
-    Request(PendingNativeResidentSendSourceFlight),
-    Envelope(dreamvm_nif::EncodeRecipeTransfer),
-}
-#[cfg(feature = "beam")]
-impl PendingResidentFiberGenCallSource {
-    fn into_owner_transfer(self) -> PendingResidentFiberGenCallSourceFlight {
-        match self {
-            Self::Request(value) => {
-                let value = value.into_owner_transfer();
-                PendingResidentFiberGenCallSourceFlight::Request(value)
-            }
-            Self::Envelope(value) => {
-                PendingResidentFiberGenCallSourceFlight::Envelope(value.into_transfer())
-            }
-        }
-    }
-}
-#[cfg(feature = "beam")]
-impl PendingResidentFiberGenCallSourceFlight {
-    fn restore(self) -> PendingResidentFiberGenCallSource {
-        match self {
-            Self::Request(value) => {
-                let value = value.restore();
-                PendingResidentFiberGenCallSource::Request(value)
-            }
-            Self::Envelope(value) => PendingResidentFiberGenCallSource::Envelope(value.restore()),
-        }
-    }
-}
-#[cfg(feature = "beam")]
-pub(crate) enum PendingResidentFiberMultiCallFlight {
-    Unprepared(PendingResidentFiberMultiCallUnpreparedFlight),
-    Scatter(PendingResidentFiberMultiCallScatterFlight),
-}
-#[cfg(feature = "beam")]
-impl PendingResidentFiberMultiCall {
-    fn into_owner_transfer(
-        self,
-        destination_forward: Option<dreamvm_messaging::DestCohortForward>,
-        destination_inverse: &mut Option<dreamvm_messaging::DestCohortInverse>,
-    ) -> PendingResidentFiberMultiCallFlight {
-        match self {
-            Self::Unprepared(value) => {
-                let value = value.into_owner_transfer(destination_forward, destination_inverse);
-                PendingResidentFiberMultiCallFlight::Unprepared(value)
-            }
-            Self::Scatter(value) => {
-                let value = value.into_owner_transfer();
-                PendingResidentFiberMultiCallFlight::Scatter(value)
-            }
-        }
-    }
-}
-#[cfg(feature = "beam")]
-impl PendingResidentFiberMultiCallFlight {
-    fn restore(
-        self,
-        destination_inverse: Option<dreamvm_messaging::DestCohortInverse>,
-    ) -> PendingResidentFiberMultiCall {
-        match self {
-            Self::Unprepared(value) => {
-                let value = value.restore(destination_inverse);
-                PendingResidentFiberMultiCall::Unprepared(value)
-            }
-            Self::Scatter(value) => {
-                let value = value.restore();
-                PendingResidentFiberMultiCall::Scatter(value)
-            }
-        }
-    }
-}
-#[cfg(feature = "beam")]
 #[allow(
     clippy::large_enum_variant,
     reason = "native build purposes preserve original completion custody without allocation"
@@ -8060,12 +7586,6 @@ pub(crate) enum PendingNativeBuildPurposeFlight {
         kind: dreamvm_timer::DeliveryKind,
         final_payload: bool,
     },
-    GenCall {
-        target: PendingResidentFiberGenCallTarget,
-        reply_ref: dreamvm_term::Ref,
-        deadline_abs: Option<u64>,
-    },
-    MultiCall(PendingResidentFiberMultiCallScatterFlight),
     Send {
         destination: PendingResidentSendDestination,
         trace_target: dreamvm_process::ResidentSendTraceTarget,
@@ -8149,26 +7669,6 @@ impl PendingNativeBuildPurpose {
                     },
                     inverse,
                 )
-            }
-            Self::GenCall {
-                target,
-                reply_ref,
-                deadline_abs,
-            } => {
-                let inverse = None;
-                (
-                    PendingNativeBuildPurposeFlight::GenCall {
-                        target,
-                        reply_ref,
-                        deadline_abs,
-                    },
-                    inverse,
-                )
-            }
-            Self::MultiCall(value) => {
-                let value = value.into_owner_transfer();
-                let inverse = None;
-                (PendingNativeBuildPurposeFlight::MultiCall(value), inverse)
             }
             Self::Send {
                 destination,
@@ -8257,23 +7757,6 @@ impl PendingNativeBuildPurposeFlight {
                     kind,
                     final_payload,
                 }
-            }
-            Self::GenCall {
-                target,
-                reply_ref,
-                deadline_abs,
-            } => {
-                assert!(inverse.is_none());
-                PendingNativeBuildPurpose::GenCall {
-                    target,
-                    reply_ref,
-                    deadline_abs,
-                }
-            }
-            Self::MultiCall(value) => {
-                let value = value.restore();
-                assert!(inverse.is_none());
-                PendingNativeBuildPurpose::MultiCall(value)
             }
             Self::Send {
                 destination,
@@ -8415,161 +7898,6 @@ impl PendingResidentFiberResolverFlight {
     }
 }
 #[cfg(feature = "beam")]
-pub(crate) struct PendingResidentFiberGenCallFlight {
-    target: Option<PendingResidentFiberGenCallTarget>,
-    source: Option<PendingResidentFiberGenCallSourceFlight>,
-    reply_ref: Option<dreamvm_term::Ref>,
-    deadline_abs: Option<u64>,
-}
-#[cfg(feature = "beam")]
-impl PendingResidentFiberGenCall {
-    fn into_owner_transfer(mut self) -> PendingResidentFiberGenCallFlight {
-        let target = self.target.take();
-        let source = self.source.take();
-        let reply_ref = self.reply_ref.take();
-        let deadline_abs = self.deadline_abs.take();
-        let source = source.map(PendingResidentFiberGenCallSource::into_owner_transfer);
-        PendingResidentFiberGenCallFlight {
-            target,
-            source,
-            reply_ref,
-            deadline_abs,
-        }
-    }
-}
-#[cfg(feature = "beam")]
-impl PendingResidentFiberGenCallFlight {
-    fn restore(mut self) -> PendingResidentFiberGenCall {
-        let target = self.target.take();
-        let source = self.source.take();
-        let reply_ref = self.reply_ref.take();
-        let deadline_abs = self.deadline_abs.take();
-        let source = source.map(PendingResidentFiberGenCallSourceFlight::restore);
-        PendingResidentFiberGenCall {
-            target,
-            source,
-            reply_ref,
-            deadline_abs,
-        }
-    }
-}
-#[cfg(feature = "beam")]
-pub(crate) struct PendingResidentFiberMultiCallUnpreparedFlight {
-    servers: Option<dreamvm_messaging::DestCohortTransfer>,
-    request: Option<PendingNativeResidentSendSourceFlight>,
-    deadline_abs: Option<u64>,
-}
-#[cfg(feature = "beam")]
-impl PendingResidentFiberMultiCallUnprepared {
-    fn into_owner_transfer(
-        mut self,
-        forward: Option<dreamvm_messaging::DestCohortForward>,
-        inverse: &mut Option<dreamvm_messaging::DestCohortInverse>,
-    ) -> PendingResidentFiberMultiCallUnpreparedFlight {
-        let servers = match (self.servers.take(), forward) {
-            (Some(servers), Some(forward)) => {
-                let (flight, original_inverse) = forward.withdraw(servers);
-                *inverse = Some(original_inverse);
-                Some(flight)
-            }
-            (None, None) => None,
-            _ => panic!("original multicall destination forward shape"),
-        };
-        let request = self.request.take();
-        let deadline_abs = self.deadline_abs.take();
-        let request = request.map(PendingNativeResidentSendSource::into_owner_transfer);
-        PendingResidentFiberMultiCallUnpreparedFlight {
-            servers,
-            request,
-            deadline_abs,
-        }
-    }
-}
-#[cfg(feature = "beam")]
-impl PendingResidentFiberMultiCallUnpreparedFlight {
-    fn restore(
-        mut self,
-        inverse: Option<dreamvm_messaging::DestCohortInverse>,
-    ) -> PendingResidentFiberMultiCallUnprepared {
-        let servers = match (self.servers.take(), inverse) {
-            (Some(flight), Some(inverse)) => Some(flight.restore(inverse)),
-            (None, None) => None,
-            _ => panic!("original multicall destination inverse shape"),
-        };
-        let request = self.request.take();
-        let deadline_abs = self.deadline_abs.take();
-        let request = request.map(PendingNativeResidentSendSourceFlight::restore);
-        PendingResidentFiberMultiCallUnprepared {
-            servers,
-            request,
-            deadline_abs,
-        }
-    }
-}
-#[cfg(feature = "beam")]
-pub(crate) struct PendingResidentFiberMultiCallScatterFlight {
-    request: PendingResidentFiberMultiCallRequestFlight,
-    reply_refs: Vec<dreamvm_term::Ref>,
-    refs: Vec<dreamvm_term::Ref>,
-    monitors: PendingResidentFiberMultiCallMonitors,
-    outcomes: PendingResidentFiberMultiCallOutcomes,
-    next_index: usize,
-    deadline_abs: Option<u64>,
-    timer_armed: bool,
-}
-#[cfg(feature = "beam")]
-impl PendingResidentFiberMultiCallScatter {
-    fn into_owner_transfer(self) -> PendingResidentFiberMultiCallScatterFlight {
-        let Self {
-            request,
-            reply_refs,
-            refs,
-            monitors,
-            outcomes,
-            next_index,
-            deadline_abs,
-            timer_armed,
-        } = self;
-        let request = request.into_owner_transfer();
-        PendingResidentFiberMultiCallScatterFlight {
-            request,
-            reply_refs,
-            refs,
-            monitors,
-            outcomes,
-            next_index,
-            deadline_abs,
-            timer_armed,
-        }
-    }
-}
-#[cfg(feature = "beam")]
-impl PendingResidentFiberMultiCallScatterFlight {
-    fn restore(self) -> PendingResidentFiberMultiCallScatter {
-        let Self {
-            request,
-            reply_refs,
-            refs,
-            monitors,
-            outcomes,
-            next_index,
-            deadline_abs,
-            timer_armed,
-        } = self;
-        let request = request.restore();
-        PendingResidentFiberMultiCallScatter {
-            request,
-            reply_refs,
-            refs,
-            monitors,
-            outcomes,
-            next_index,
-            deadline_abs,
-            timer_armed,
-        }
-    }
-}
-#[cfg(feature = "beam")]
 pub(crate) struct PendingNativeBuildRetirementFlight {
     source: Option<PendingNativeResidentSendSourceFlight>,
     purpose: PendingNativeBuildPurposeFlight,
@@ -8618,31 +7946,6 @@ impl PendingNativeBuildRetirementFlight {
     }
 }
 #[cfg(feature = "beam")]
-pub(crate) struct PendingResidentFiberMultiCallRequestFlight(
-    Option<PendingNativeResidentSendSourceFlight>,
-);
-#[cfg(feature = "beam")]
-impl PendingResidentFiberMultiCallRequest {
-    fn into_owner_transfer(mut self) -> PendingResidentFiberMultiCallRequestFlight {
-        PendingResidentFiberMultiCallRequestFlight(
-            self.0
-                .take()
-                .map(PendingNativeResidentSendSource::into_owner_transfer),
-        )
-    }
-}
-#[cfg(feature = "beam")]
-impl PendingResidentFiberMultiCallRequestFlight {
-    fn restore(mut self) -> PendingResidentFiberMultiCallRequest {
-        PendingResidentFiberMultiCallRequest(
-            self.0
-                .take()
-                .map(PendingNativeResidentSendSourceFlight::restore),
-        )
-    }
-}
-
-#[cfg(feature = "beam")]
 impl Drop for PendingResidentFiberEvalFlight {
     fn drop(&mut self) {
         if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -8660,42 +7963,6 @@ impl Drop for PendingResidentFiberResolverFlight {
     fn drop(&mut self) {
         if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(self.name.take());
-        })) {
-            crate::host_attachment::retire_panic_contained(incident);
-        }
-    }
-}
-
-#[cfg(feature = "beam")]
-impl Drop for PendingResidentFiberGenCallFlight {
-    fn drop(&mut self) {
-        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(self.source.take());
-            drop(self.target.take());
-            drop(self.reply_ref.take());
-        })) {
-            crate::host_attachment::retire_panic_contained(incident);
-        }
-    }
-}
-
-#[cfg(feature = "beam")]
-impl Drop for PendingResidentFiberMultiCallUnpreparedFlight {
-    fn drop(&mut self) {
-        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(self.request.take());
-            drop(self.servers.take());
-        })) {
-            crate::host_attachment::retire_panic_contained(incident);
-        }
-    }
-}
-
-#[cfg(feature = "beam")]
-impl Drop for PendingResidentFiberMultiCallRequestFlight {
-    fn drop(&mut self) {
-        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(self.0.take());
         })) {
             crate::host_attachment::retire_panic_contained(incident);
         }
@@ -9177,6 +8444,7 @@ pub(crate) enum PendingResidentSendOutcomeFlight {
     BeamYield,
     RuntimeDebuggerContinue,
     NativeFiber(PendingNativeFiberSendSuccessFlight),
+    NativeRequestComplete { reference: dreamvm_term::Ref },
     RustHostComplete,
     RustlerNifComplete,
     NifInitContinue(ResidentNifInitRequest),
@@ -9199,6 +8467,9 @@ impl PendingResidentSendOutcome {
             Self::NativeFiber(outcome) => PendingResidentSendOutcomeFlight::NativeFiber(
                 outcome.into_owner_transfer(destination_forward, destination_inverse, receive),
             ),
+            Self::NativeRequestComplete { reference } => {
+                PendingResidentSendOutcomeFlight::NativeRequestComplete { reference }
+            }
             Self::RustHostComplete => PendingResidentSendOutcomeFlight::RustHostComplete,
             Self::RustlerNifComplete => PendingResidentSendOutcomeFlight::RustlerNifComplete,
             Self::NifInitContinue(request) => {
@@ -9224,6 +8495,9 @@ impl PendingResidentSendOutcomeFlight {
             Self::NativeFiber(outcome) => PendingResidentSendOutcome::NativeFiber(
                 outcome.restore(destination_inverse, receive),
             ),
+            Self::NativeRequestComplete { reference } => {
+                PendingResidentSendOutcome::NativeRequestComplete { reference }
+            }
             Self::RustHostComplete => PendingResidentSendOutcome::RustHostComplete,
             Self::RustlerNifComplete => PendingResidentSendOutcome::RustlerNifComplete,
             Self::NifInitContinue(request) => PendingResidentSendOutcome::NifInitContinue(request),

@@ -40,7 +40,8 @@ on the caller's executor; only an owned inert recipe crosses into the VM, where
 ordinary heap limits and argument checks still apply.
 
 Normal return closes the process before returning the body result. A caught
-BEAM exception stays available through `apply_caught` or the typed call error.
+BEAM exception stays available through `apply_caught`; a typed process request
+preserves its own resolver, server, timeout, and reply-decoding errors.
 An uncaught exception or VM stop returns `ProcessScopeError::Closed`. A Rust
 panic returns `Panicked` and exits that process with `rust_panic`. Dropping the
 scope future kills its original process and retires pending work. Unread mail
@@ -180,36 +181,46 @@ let count = ctx.call(service_pid, GetCount, Duration::from_secs(1)).await?;
 ```
 
 Destinations are encoded as ordinary BEAM values: a pid, a registered-name
-atom, or a `{via, Module, Name}` tuple. DREAM runs `gen_server:call/3` under the
-original caller. A `via` resolver therefore reads that caller's dictionary
-and can send to its mailbox. Unrelated queued messages remain unread.
-Configure an ordinary OTP code path or bundle that includes `gen_server` and
-its helpers.
+atom, `{Name, Node}`, `global`, or `{via, Module, Name}`. The process-home
+request uses the caller's pid and mailbox with one monitor-alias request
+transaction. `global` and `via` resolution run under that original process, so
+a resolver sees its dictionary and can send to its mailbox. Direct local pid
+and name requests also work in a native-only runtime. Registry destinations
+require BEAM execution.
 
-`Fiber::call` uses the original process for `global` and `via` resolution too,
-then sends its monitored request directly. It accepts borrowed request values
-and `Timeout::infinity()`; direct calls also work in a native-only VM. Registry
-exceptions return `FiberCallError::Resolve`. `Fiber::send` uses the same
+`Fiber::call` and `Fiber::multi_call` use the same process-owned request
+protocol. They accept borrowed request values and `Timeout::infinity()`;
+direct calls also work in a native-only VM. Resolver failures retain their
+source on `ProcessCallError::Resolve`. `Fiber::send` uses the same
 original-process resolver and accepts borrowed message inputs. It returns
 after message publication, without waiting for recipient processing.
 Resolver exceptions and absent targets return `UnroutableDestination`.
-That copyable send error summarizes other resolver failures; `Fiber::call` and
-`Fiber::multi_call` preserve their resolver error sources when those details
-matter.
+That copyable send error summarizes other resolver failures; request calls
+preserve their resolver error sources.
 
-The [calling-beam example](../../examples/calling-beam/) includes the complete
-`GetCount` request and service.
+The [calling-beam example](../../examples/calling-beam/) keeps a direct async
+request beside the same request forwarded by a serialized typed service action.
+Its output test checks both paths.
 
-The timeout bounds the BEAM reply wait after registry resolution. It does not
-bound arbitrary registry code. Expired reply aliases reject late replies;
-the target service keeps running. Calling yourself follows BEAM's
-`calling_self` exception. Caught BEAM failures return `CallError::Apply` with
-their exact class, reason and stacktrace; reply conversion failures retain the
-exact reply source on `CallError::Decode` or `CallError::DecodeRejected`, so
-you can inspect it or try another decoder without repeating the request.
-Dropping a dispatched call future terminates the caller,
-just as dropping a dispatched apply does. A runtime without BEAM execution
-returns `CallError::Apply(ProcessApplyError::Unavailable)`.
+The request timeout starts after registry resolution and covers resident
+admission, send, and reply waiting. It does not bound arbitrary registry code.
+Timeout or dropping an admitted request retires its alias, monitor, and queued
+matching reply before the caller can use the mailbox again. It leaves the
+caller alive and does not undo accepted server work; a late reply is dropped.
+Calling yourself returns `ProcessCallError::CallingSelf` before publication,
+leaving the context usable. A matching reply that fails typed decoding retains
+the exact source and conversion cause on `ProcessCallError::Decode` or
+`ProcessCallError::DecodeRejected`.
+Source encoder failures preserve their `EncodeRejection` in
+`ProcessCallError::EncodeRejected`; `EncodingUnavailable` identifies request
+admission or result storage refusal.
+
+These process-home requests are not ordinary `gen_server:call/3`: self-call
+and caller-cancellation behavior are intentionally different. Use
+`ctx.apply("gen_server", "call", ...)` or `ctx.apply_caught(...)` when the
+ordinary OTP call's exception and process-terminal cancellation semantics are
+required. Dropping an active `apply` or a `global`/`via` resolver still follows
+the existing process-terminal apply policy.
 
 The [calling-beam example](../../examples/calling-beam/) also returns a
 `Resource` and an opaque `OwnedTerm` from one typed service call. The retained
@@ -217,11 +228,12 @@ map contains large binaries and an anonymous fun. The example passes the same
 map back to `maps:size/1`, extracts its fun, and invokes it through
 `erlang:apply/2` without decoding the map's children into Rust types.
 
-Service callbacks use `TypedCallReply::call` or `TypedAction::call` with a
-state-aware one-shot continuation. Raw `CallReply::call` and `Action::call`
-consume and return their state. These forms preserve callback serialization
-and the original reply capability. `ServiceInitContext::call` performs the
-same operation before initialization returns its state.
+Service callbacks use `TypedCallReply::call(&mut context, destination,
+request, timeout, resume)` or the matching raw `CallReply::call` constructor.
+The serialized one-shot continuation retains the service state and original
+reply capability while its process sends the monitored request. It resumes
+with the typed reply or exact `ProcessCallError`. `ServiceInitContext::call`
+uses the same request protocol before initialization returns its state.
 
 ## Call BEAM while keeping service state exclusive
 

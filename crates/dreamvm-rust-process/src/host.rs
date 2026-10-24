@@ -145,6 +145,9 @@ pub enum SelectedRustProcessDriveStop {
 /// mailbox. Driving this trait hands that envelope to the concrete host, which
 /// may then forward it to its Tokio task.
 pub trait DriveRustProcess: Send {
+    /// Service only receive cancellation while an older send blocks callbacks.
+    #[doc(hidden)]
+    fn service_cancelled_receive(&mut self, _residents: &mut ResidentOps<'_, '_>) -> Result<bool, RustHostFatalExit> { Ok(false) }
     /// The VM-owned PID of the supervised process.
     fn pid(&self) -> &DreamPid;
 
@@ -203,6 +206,16 @@ pub struct DriveOutcome {
 }
 
 impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
+    fn service_cancelled_receive(&mut self, residents: &mut ResidentOps<'_, '_>) -> Result<bool, RustHostFatalExit> {
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.resource.with_value_mut(|implementation: &mut T| implementation.service_cancelled_receive(residents, &self.pid))
+        }));
+        match outcome {
+            Ok(Ok(progressed)) => Ok(progressed),
+            Ok(Err(_)) => Err(RustHostFatalExit::Closed),
+            Err(incident) => Err(self.exit_on_panic_selected(&*incident)),
+        }
+    }
     fn pid(&self) -> &DreamPid {
         RustProcessHost::pid(self)
     }

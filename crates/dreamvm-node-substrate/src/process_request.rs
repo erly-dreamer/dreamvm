@@ -94,7 +94,11 @@ impl ProcessRequestControl {
             slot.take()
         };
         if let Some(waker) = wake {
-            waker.wake();
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()))
+            {
+                retire(incident);
+            }
         }
     }
 }

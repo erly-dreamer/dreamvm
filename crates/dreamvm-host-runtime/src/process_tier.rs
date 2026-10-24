@@ -70,10 +70,13 @@ use call_arguments::{
     BorrowedCallSources, TASK_BRIDGE_DELIVERY_WORK_BUDGET, retire_selected_task_bridge_payload,
 };
 pub(crate) use call_arguments::{
-    PendingProcessApply, decode_service_init_delivery, prepare_original_process_arguments,
-    prepare_process_call_arguments, process_call_arguments, process_call_target,
-    process_import_arguments, process_import_target, retire_native_home_value,
-    retire_process_apply_arguments,
+    PendingNativeProcessRequest, PendingProcessApply, decode_service_init_delivery,
+    prepare_original_process_arguments,
+    prepare_native_process_request, prepare_process_call_arguments, process_call_arguments, process_call_target,
+    prepare_process_request_source, process_import_arguments, process_import_target,
+    process_request_deadline, process_request_destination, process_request_resolve_error,
+    ProcessRequestDestination, ProcessRequestDestinationTransfer, retire_native_home_value,
+    retire_process_apply_arguments, retire_process_request_input, retire_process_request_source,
 };
 mod home_effects;
 pub use home_effects::ProcessScopeError;

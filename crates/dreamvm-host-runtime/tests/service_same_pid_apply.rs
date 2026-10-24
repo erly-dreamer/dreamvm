@@ -7,8 +7,8 @@ use std::{sync::Arc, time::Duration};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{
-    HandleCall, NoMessage, SchedulerRuntime, ServiceContext, ServiceSpec, TypedCallReply,
-    TypedGenServer,
+    HandleCall, NoMessage, SchedulerRuntime, ServiceContext, ServiceSpec, TypedAction,
+    TypedCallReply, TypedGenServer,
 };
 use dreamvm_messaging::Request;
 use dreamvm_nif::{
@@ -84,6 +84,67 @@ impl Request for ApplySelf {
 struct Calls;
 impl Request for Calls {
     type Reply = u64;
+}
+
+#[derive(Decode, Encode, Request)]
+#[term(tuple)]
+#[reply(u64)]
+struct EchoRequest(u64);
+
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct StartTypedRequest;
+
+#[derive(Decode, Encode, Request)]
+#[term(tuple)]
+#[reply(u64)]
+struct ReadRawRequest;
+
+struct EchoService;
+impl TypedGenServer for EchoService {
+    type Calls = EchoRequest;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+impl HandleCall<EchoRequest> for EchoService {
+    fn handle_call(
+        &mut self,
+        request: EchoRequest,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<u64, Self> {
+        TypedCallReply::Reply(request.0 + 1)
+    }
+}
+
+struct TypedRequestAction {
+    result: u64,
+}
+impl TypedGenServer for TypedRequestAction {
+    type Calls = Calls;
+    type Cast = NoMessage;
+    type Info = StartTypedRequest;
+
+    fn handle_info(
+        &mut self,
+        _: StartTypedRequest,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedAction<Self> {
+        TypedAction::call(
+            context,
+            atom("resident_action_echo"),
+            EchoRequest(40),
+            TIMEOUT,
+            |state, result, _| {
+                state.result = result.expect("typed action request succeeds");
+                TypedAction::Continue
+            },
+        )
+    }
+}
+impl HandleCall<Calls> for TypedRequestAction {
+    fn handle_call(&mut self, _: Calls, _: &mut ServiceContext<'_>) -> TypedCallReply<u64, Self> {
+        TypedCallReply::Reply(self.result)
+    }
 }
 
 #[derive(Decode, Encode)]
@@ -359,6 +420,79 @@ fn raw_call_retains_its_reply_capability_across_same_pid_apply() {
         assert_eq!(returned, *service.pid());
         assert_eq!(service.call_blocking(Calls, TIMEOUT).unwrap(), calls);
     }
+}
+
+struct RawRequestAction;
+impl dreamvm_host_runtime::raw_gen_server::GenServer for RawRequestAction {
+    type State = u64;
+
+    fn init(_: Term) -> Result<Self::State, Term> {
+        Ok(0)
+    }
+
+    fn handle_call(
+        state: Self::State,
+        call: dreamvm_host_runtime::raw_gen_server::Call,
+        _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+    ) -> dreamvm_host_runtime::raw_gen_server::CallReply<Self::State> {
+        call.reply(Term::SmallInteger(state as i32), state)
+    }
+
+    fn handle_cast(
+        state: Self::State,
+        _: Term,
+        _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+    ) -> dreamvm_host_runtime::raw_gen_server::Action<Self::State> {
+        dreamvm_host_runtime::raw_gen_server::Action::Continue { state }
+    }
+
+    fn handle_info(
+        state: Self::State,
+        message: Term,
+        context: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+    ) -> dreamvm_host_runtime::raw_gen_server::Action<Self::State> {
+        if message == Term::Atom(atom("start_request")) {
+            dreamvm_host_runtime::raw_gen_server::Action::call(
+                state,
+                context,
+                atom("resident_action_echo"),
+                EchoRequest(51),
+                TIMEOUT,
+                |_, result, _| {
+                    dreamvm_host_runtime::raw_gen_server::Action::Continue {
+                        state: result.expect("raw action request succeeds"),
+                    }
+                },
+            )
+        } else {
+            dreamvm_host_runtime::raw_gen_server::Action::Continue { state }
+        }
+    }
+}
+
+#[test]
+fn typed_and_raw_service_actions_resume_after_same_pid_requests() {
+    let runtime = runtime();
+    runtime
+        .node()
+        .spawn_service_blocking(
+            ServiceSpec::typed(|| EchoService).registered(atom("resident_action_echo")),
+        )
+        .unwrap();
+
+    let typed = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(|| TypedRequestAction { result: 0 }))
+        .unwrap();
+    typed.send_blocking(StartTypedRequest).unwrap();
+    assert_eq!(typed.call_blocking(Calls, TIMEOUT).unwrap(), 41);
+
+    let raw = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::gen_server::<RawRequestAction>(Term::Nil))
+        .unwrap();
+    raw.send_blocking(atom("start_request")).unwrap();
+    assert_eq!(raw.call_blocking(ReadRawRequest, TIMEOUT).unwrap(), 52);
 }
 
 #[test]

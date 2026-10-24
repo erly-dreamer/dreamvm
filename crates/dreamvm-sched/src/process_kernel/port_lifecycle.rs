@@ -1130,6 +1130,13 @@ impl Drop for PendingSelectedHostRelationship {
         }
         let Some(op) = self.0.take() else { return };
         match op {
+            HostOp::Resident { op, .. } => op.reject_process_gone(),
+            HostOp::OffVmSendSource { source, .. } => {
+                if let Some(incident) = source.retire_with_incident() { crate::host_attachment::retire_panic_contained(incident); }
+            }
+            HostOp::RequestInProcess { request, .. } => {
+                request.reject(dreamvm_messaging::ProcessCallError::Closed)
+            }
             HostOp::Monitor { ack: Some(ack), .. }
             | HostOp::Demonitor { ack: Some(ack), .. }
             | HostOp::Link { ack: Some(ack), .. }

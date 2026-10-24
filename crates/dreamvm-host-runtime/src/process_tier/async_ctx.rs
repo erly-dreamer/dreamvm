@@ -210,57 +210,23 @@ impl AsyncCtx {
         R: dreamvm_messaging::Request,
         D: IntoDest,
     {
-        let sources = BorrowedCallSources {
-            destination: Some(destination),
-            request: Some(request),
-        };
+        let timeout = timeout.into();
+        let prepared = prepare_native_process_request(
+            Some(Arc::clone(&self.mailbox)),
+            &self.host_op_tx,
+            &self.pid,
+            destination,
+            request,
+        );
         async move {
+            let pending = prepared?;
             self.ensure_live()
                 .map_err(|_| dreamvm_messaging::ProcessCallError::Closed)?;
             self.mailbox.ready(&self.host_op_tx, &self.ack);
             if !self.ack.wait_startup_ready().await {
                 return Err(dreamvm_messaging::ProcessCallError::Closed);
             }
-            let (destination, request) = sources.into_parts();
-            let destination = process_request_destination(destination.into_dest(), &self.host_op_tx)?;
-            let reference = fresh_process_ref(self.host_op_tx.identity_domain());
-            let source = prepare_process_request_source(
-                &self.host_op_tx,
-                &self.mailbox,
-                &self.pid,
-                &reference,
-                request,
-            )?;
-            let destination = match destination {
-                ProcessRequestDestination::Direct(destination) => destination,
-                ProcessRequestDestination::Resolve { module, name } => {
-                    let target = dreamvm_messaging::ProcessApplyTarget::Mfa {
-                        module: module.clone(),
-                        function: Atom::known("whereis_name"),
-                    };
-                    let arguments = dreamvm_node_substrate::ProcessApplyArguments::Prepared {
-                        arity: 1,
-                        recipe: Box::new(name.into_transfer()),
-                    };
-                    let resolved = self
-                        .apply_arguments(target, arguments, true)
-                        .await
-                        .map_err(|error| process_request_resolve_error(error, module.clone()))?;
-                    crate::node::decode_process_request_pid(resolved)?
-                }
-            };
-            let deadline = process_request_deadline(timeout.into());
-            let reply = self
-                .mailbox
-                .process_request(
-                    &self.host_op_tx,
-                    &self.pid,
-                    reference,
-                    destination,
-                    source,
-                    deadline,
-                )
-                .await?;
+            let reply = pending.await_reply(timeout).await?;
             crate::node::decode_native_process_request_reply(reply)
         }
     }

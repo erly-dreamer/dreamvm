@@ -23,6 +23,9 @@ the scheduler; destination construction and publication happen there.
   tuple. `ReplyScope` binds process-home capabilities to one VM identity.
 - `Request` associates an encoded request with its encoded and decoded reply
   type. The crate re-exports `#[derive(Request)]`.
+- `Timeout` and `ProcessCallError` describe the deadline and outcome of one
+  awaited same-process request. The hidden `ProcessRequestEnvelope` keeps the
+  OTP alias-tag encoding identical across host and Fiber adapters.
 - `Dest` names pids, local or node-qualified names, process aliases,
   `global`, and `via` destinations. Complex names hold move-only
   `EncodeRecipe` values until the runtime resolves them.
@@ -149,6 +152,22 @@ no execution, scheduler, heap loan, acknowledgement or runtime handle.
 Native homes and cooperative fibers use this one vocabulary; node substrate
 reexports it and owns the upper completion transport. Runtime admission and
 callable dispatch remain interpreter and scheduler responsibilities.
+
+## Same-process request envelope
+
+`ProcessRequestEnvelope` encodes `{'$gen_call', {Caller, [alias | Ref]}, Req}`
+from borrowed identity and request values. It is a narrow adapter seam: callers
+use `AsyncCtx::call`, `ThreadCtx::call`, `Fiber::call`, or service action
+constructors instead. Its `Encode` implementation forwards the request's
+owned-role count and encoder, so a Fiber request already held as an
+`OwnedTerm` keeps its native resource roles when the envelope is built.
+
+`ProcessCallError` is the shared result vocabulary for native process homes.
+It distinguishes self-call, unroutable destinations, unavailable resolvers,
+source-encoding rejection, admission-storage refusal, timeout, and exact server
+`DOWN` reasons. Decode failures retain the exact reply source and conversion
+cause. Malformed correlated envelopes remain unread while the monitor stays
+active. Explicit `apply` keeps its separate result and cancellation semantics.
 
 ## Dependencies and verification
 
