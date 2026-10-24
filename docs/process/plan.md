@@ -54,13 +54,17 @@ Async, Thread, service actions and initialization can call a typed service and
 resolve its registry name under the original pid and dictionary. Existing
 resident monitor-alias ownership handles admission, reply matching, monitor
 down, timeout, cancellation and finite mailbox cleanup; no helper pid or
-second unread queue serves these operations. Dropping an admitted request
-retires only its reply wait, leaving the caller usable while accepted server
-work continues. Resolver application still runs under the original process;
-its cancellation remains process-terminal. Fiber calls use the same request
-transaction after resolution, preserving borrowed inputs and infinite reply
-waits. Fiber sends share that name resolver before their committed
-message-publication transaction.
+second unread queue serves these operations. A timeout retires the reply wait
+before mailbox reuse. Dropping an admitted AsyncCtx or initialization request
+future also retires the wait while leaving that caller usable. Accepted server
+work may continue. Thread and Fiber calls are synchronous; a caller's process
+teardown remains terminal. Serialized service actions keep their request through
+the continuation, timeout, or service teardown. Resolver application still
+runs under the original process; dropping an active async resolver retains its
+process-terminal apply policy. Fiber calls use the same request transaction after
+resolution, preserving borrowed inputs and infinite reply waits. Fiber sends
+share that name resolver before their committed message-publication
+transaction.
 
 Process-aware callbacks select an owned same-pid MFA call or an owned local or
 external fun call through the existing handoff. The restored caller supplies

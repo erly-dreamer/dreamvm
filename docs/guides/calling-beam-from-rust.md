@@ -206,9 +206,13 @@ Its output test checks both paths.
 
 The request timeout starts after registry resolution and covers resident
 admission, send, and reply waiting. It does not bound arbitrary registry code.
-Timeout or dropping an admitted request retires its alias, monitor, and queued
-matching reply before the caller can use the mailbox again. It leaves the
-caller alive and does not undo accepted server work; a late reply is dropped.
+A timeout retires its alias, monitor, and queued matching reply before the
+caller can reuse the mailbox; accepted server work continues and a late reply
+is dropped. Dropping an admitted AsyncCtx or initialization request future
+performs the same caller-preserving cleanup. ThreadCtx and Fiber calls are
+synchronous, with no separately droppable wait. Serialized service call
+actions retain their request through the continuation, timeout, or service
+teardown.
 Calling yourself returns `ProcessCallError::CallingSelf` before publication,
 leaving the context usable. A matching reply that fails typed decoding retains
 the exact source and conversion cause on `ProcessCallError::Decode` or
@@ -221,8 +225,8 @@ These process-home requests are not ordinary `gen_server:call/3`: self-call
 and caller-cancellation behavior are intentionally different. Use
 `ctx.apply("gen_server", "call", ...)` or `ctx.apply_caught(...)` when the
 ordinary OTP call's exception and process-terminal cancellation semantics are
-required. Dropping an active `apply` or a `global`/`via` resolver still follows
-the existing process-terminal apply policy.
+required. Dropping an active `apply` future or async `global`/`via` resolver
+still follows the existing process-terminal apply policy.
 
 The [calling-beam example](../../examples/calling-beam/) also returns a
 `Resource` and an opaque `OwnedTerm` from one typed service call. The retained
@@ -397,10 +401,12 @@ The async wrapper accepts an exclusive Async or service initialization context.
 A Thread body calls `last_quote_blocking(&mut context)`; a Fiber calls
 `last_quote_fiber(fiber)`. BEAM code uses that process's PID, mailbox and
 dictionary, and the return term decodes as `Quote`.
-There is no timeout parameter or isolated helper. Dropping an active call
-cancels the original process. Arguments encode and their Rust owners retire
-before suspension, and before the returned Async future is polled. Borrowed
-non-Send inputs therefore do not have to survive a suspension.
+There is no timeout parameter or isolated helper. Dropping an in-flight Async
+import future cancels the original process. Thread and Fiber wrappers are
+synchronous; terminating their process remains terminal.
+Arguments encode and their Rust owners retire before suspension, and before the
+returned Async future is polled. Borrowed non-Send inputs therefore do not have
+to survive a suspension.
 
 The [embedded-rules example](../../examples/embedded-rules) uses this form for
 its Async and Thread quote callers and borrowed service initialization.

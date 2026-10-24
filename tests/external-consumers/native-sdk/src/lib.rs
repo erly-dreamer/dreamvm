@@ -782,7 +782,7 @@ impl Request for BorrowedServiceRequest<'_> {
 pub fn call_from_thread_with_borrowed_input(
     context: &mut ThreadCtx,
     target: Pid,
-) -> Result<(Pid, u64), sdk::process::CallError> {
+) -> Result<(Pid, u64), sdk::process::ProcessCallError> {
     let values = vec![20, 22];
     context.call(
         target,
@@ -800,7 +800,9 @@ pub fn call_from_init_with_borrowed_input<'ctx>(
     target: Pid,
 ) -> std::pin::Pin<
     Box<
-        dyn std::future::Future<Output = Result<(Pid, u64), sdk::process::CallError>> + Send + 'ctx,
+        dyn std::future::Future<Output = Result<(Pid, u64), sdk::process::ProcessCallError>>
+            + Send
+            + 'ctx,
     >,
 > {
     let values = vec![20, 22];

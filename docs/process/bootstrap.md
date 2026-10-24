@@ -33,11 +33,13 @@ BEAM calls from call, cast, info and continuation callbacks. Async service
 factories borrow an exclusive initialization context before returning state.
 Async, Thread, service actions and initialization support typed caller-owned
 `gen_server` requests and registry resolution under the original pid and
-dictionary. A request uses the resident monitor-alias transaction: timeout or
-future drop retires the reply wait while the caller stays usable and accepted
-server work may continue. Same-pid `apply` retains its separate
-process-terminal cancellation behavior. Public behavior lives in the
-[process-home reference](../reference/rust-sdk/process-homes.md).
+dictionary. A timeout retires the reply wait before mailbox reuse. Dropping an
+admitted AsyncCtx or initialization request future performs the same cleanup
+while leaving that caller usable; accepted server work may continue. Thread
+and Fiber calls are synchronous, and serialized service actions remain owned
+through their continuation or service teardown. Dropping an active same-pid
+`apply` future retains its separate process-terminal cancellation behavior.
+See the [process-home reference](../reference/rust-sdk/process-homes.md).
 
 Fiber typed calls also resolve `global` and `via` under the original process,
 then use the same resident monitor-alias request transaction. Borrowed inputs

@@ -1,7 +1,7 @@
 # First-class Rust/BEAM interoperability
 
 Status: retained-source typed decoding and nested owned-value composition are
-implemented in the current candidate; typed call cohorts and the other API
+implemented in the current candidate; typed argument cohorts and the other API
 sketches remain proposed. This page distinguishes current behavior from future
 capability. It informs the functionality side of
 [runtime delivery](runtime-architecture-ceiling-removal.md); it neither
@@ -29,7 +29,7 @@ original owner, and a returned Rust value grants no ambient heap authority.
 | Priority | Useful result | Smallest coherent change | Larger change justified only by a consumer |
 | --- | --- | --- | --- |
 | First | Typed dynamic calls and protocol envelopes retain values, native handles, and actionable failures | One bounded pull decoder handles nested resources, opaque terms, Store edges, and source-preserving failures | Typed argument cohorts remain an API refinement, not a second decoder or owner |
-| Next | Service logic can express sequential work under its original pid and state | Keep existing actions and deferred replies; add a lending serialized async adapter where it removes real nesting | Complete the same service-request contract across homes using existing monitored request owners |
+| Next | Service logic can express sequential work under its original pid and state | Keep existing actions and deferred replies | Add a lending serialized async adapter only if a real consumer needs to remove nested continuation logic |
 | Alongside captured funs | Ordinary Rust functions are easy to expose and discover from BEAM | Optional typed `#[bif]` adapter and an opt-in real module companion | Native callable/provider integration with the existing generation owner |
 | Consumer-driven | Embedding, selection, and child completion need less lifecycle glue | Checked retained-operation idioms, explicit birth monitor receipt, optional body-and-stop helper | Broader build-plan extraction only when CLI and Rust embedding share a real producer |
 
@@ -235,15 +235,19 @@ The process-owned request contract is shared across
 service actions. Direct local pid and registered-name requests work without
 BEAM. Each request uses the resident monitor-alias owner, one deadline that
 starts after `global` or `via` resolution, and finite cleanup before the home
-reuses its mailbox. Timeout or dropping an admitted wait preserves the caller
-and accepted target work. Calling the resolved caller's own pid returns
-`CallingSelf` before publication.
+reuses its mailbox. A timeout retires the matching reply and monitor before
+mailbox reuse. Dropping an admitted async request future performs the same
+caller-preserving cleanup; accepted target work may continue. Thread and Fiber
+calls are synchronous, so they have no independently droppable wait. A
+serialized service action retains its request through the continuation,
+timeout, or service teardown. Caller teardown remains terminal. Calling the
+resolved caller's own pid returns `CallingSelf` before publication.
 
 Explicit ordinary `gen_server:call/3` application remains a separate apply
 operation for code that needs BEAM exception and process-terminal cancellation
-semantics. Dropping an active `global` or `via` resolver retains that existing
-apply policy; the process request timeout begins only after resolution. External
-`Node::call` keeps its own overall deadline and channel adapter.
+semantics. Dropping an active async `global` or `via` resolver retains that
+existing apply policy; the process request timeout begins only after resolution.
+External `Node::call` keeps its own overall deadline and channel adapter.
 
 The [process-call tests](../../crates/dreamvm-host-runtime/tests/process_owned_call.rs)
 cover self-call context survival, late-reply cleanup, source-preserving
@@ -322,9 +326,8 @@ pending.await
 The context remains exclusively borrowed until the operation settles. A future
 guard with `wait(&mut self)` can package this idiom if a real consumer needs
 it; guard drop must keep the existing process-terminal policy. Abandoning an
-arbitrary in-process BEAM call and continuing Rust requires a new unwind
-contract. Alias-only abandonment of an independently addressed service request
-is a narrower possible contract at its actual pending-reply boundary.
+in-flight same-pid BEAM apply while keeping its original process alive requires
+a new unwind contract.
 
 [`ProcessHandle::wait`](../../crates/dreamvm-host-runtime/src/node.rs) installs
 a new monitor; it can see `noproc` after a fast child has retired. A proposed

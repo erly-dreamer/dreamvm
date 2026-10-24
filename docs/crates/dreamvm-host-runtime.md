@@ -553,10 +553,13 @@ Process-owned typed `call` prepares one ordinary `'$gen_call'` envelope and
 publishes it through the resident monitor-alias request owner. Async, Thread,
 Fiber, initialization, and serialized typed/raw service actions share that
 protocol while retaining their own execution homes. The request selects only
-its exact alias reply or matching monitor `DOWN`; timeout and abandonment
-retire already-published replies through the resident receive path before the
-context accepts another mailbox operation. Service actions retain state and
-the inbound reply capability until their request continuation returns.
+its exact alias reply or matching monitor `DOWN`; timeout cleanup retires
+already-published replies through the resident receive path before the context
+accepts another mailbox operation. Dropping an admitted AsyncCtx or
+initialization request future performs the same caller-preserving cleanup.
+Thread and Fiber calls are synchronous. Service actions retain state and the
+inbound reply capability until their request continuation returns or the
+service terminates.
 Successful caller preparation reserves one cold request holder before encoding
 or publication. Service actions retain that same holder; preparation errors
 remain inline and retire the original sources outside execution loans. Complex
@@ -567,11 +570,10 @@ Transient cancellation guards retain their existing inline source custody.
 Direct pid and local registered-name requests work in native-only runtimes.
 `global` and `via` resolve under the original pid, mailbox, and dictionary
 through the existing process-apply consumer; the request deadline starts after
-that resolver completes. Dropping an admitted request preserves the caller and
-does not cancel accepted target work. Dropping an active resolver retains the
-existing process-terminal apply policy. Ordinary `gen_server:call/3` remains an
-explicit apply operation with its own exception behavior. External
-`Node::call` remains a separate host-side API and keeps its overall deadline.
+that resolver completes. Dropping an active async resolver retains the existing
+process-terminal apply policy. Ordinary `gen_server:call/3` remains an explicit
+apply operation with its own exception behavior. External `Node::call` remains
+a separate host-side API and keeps its overall deadline.
 
 Real public controls retain the original caller PID, dictionary across moving
 GC, via resolver mailbox effects, original Thread execution, expired alias
