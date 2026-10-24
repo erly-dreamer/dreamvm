@@ -3491,6 +3491,21 @@ impl PreparedResidentSignalDelivery {
         }
     }
 
+    /// Admit fresh owner-local message claim storage before publishing an
+    /// effect. Routed deliveries and other batch kinds keep their existing
+    /// admission path.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_owner_local_message_storage(&mut self) -> Result<(), ()> {
+        if !matches!(&self.route, PreparedResidentDeliveryTarget::OwnerLocal(_)) {
+            return Ok(());
+        }
+        let PreparedResidentDeliveryBatch::Message(message) = &mut self.batch else {
+            return Ok(());
+        };
+        message.prepare_owner_local_storage()
+    }
+
     /// Admit owner-local action and storage before a source-free native effect.
     /// A vanished recipient returns `None` without publication. Routed targets
     /// retain their existing allocation-complete preparation unchanged.
@@ -3503,7 +3518,7 @@ impl PreparedResidentSignalDelivery {
         reason = "the native producer maps pre-effect storage refusal to its original terminal"
     )]
     pub fn prepare_source_free_message_commit<O: ResidentOwner>(
-        self,
+        mut self,
         owner: &mut O,
     ) -> Result<Option<PreparedResidentDeliveryCommit<O::PreparedOwnerLocalArrival>>, ()> {
         assert!(
@@ -3511,7 +3526,16 @@ impl PreparedResidentSignalDelivery {
             "source-free preadmission owns one message"
         );
         let local = if let PreparedResidentDeliveryTarget::OwnerLocal(target) = &self.route {
-            let storage = crate::PreparedOwnerLocalArrivalStorage::try_new().map_err(|_| ())?;
+            let storage = match &mut self.batch {
+                PreparedResidentDeliveryBatch::Message(message) => {
+                    message.take_owner_local_storage()
+                }
+                _ => unreachable!("source-free preadmission owns one message"),
+            };
+            let storage = match storage {
+                Some(storage) => storage,
+                None => crate::PreparedOwnerLocalArrivalStorage::try_new().map_err(|_| ())?,
+            };
             let Some(prepared) = owner.prepare_owner_local_arrival(target)? else {
                 return Ok(None);
             };
@@ -8368,6 +8392,7 @@ fn commit_prepared_resident_signal_delivery_after_source(
         PreparedResidentDeliveryTarget::Routed(route) => route,
         PreparedResidentDeliveryTarget::OwnerLocal(target) => {
             let prepared_storage = match &mut batch {
+                PreparedResidentDeliveryBatch::Message(batch) => batch.take_owner_local_storage(),
                 PreparedResidentDeliveryBatch::SystemTaskReply(batch) => {
                     batch.take_owner_local_storage()
                 }
@@ -8461,7 +8486,7 @@ pub fn commit_prepared_resident_message_delivery_with(
     publish: impl FnOnce() -> bool,
 ) -> std::thread::Result<Result<bool, PreparedResidentSignalDelivery>> {
     let PreparedResidentSignalDelivery { route, batch } = delivery;
-    let PreparedResidentDeliveryBatch::Message(message) = batch else {
+    let PreparedResidentDeliveryBatch::Message(mut message) = batch else {
         panic!("message source coupling requires one prepared user message");
     };
     let rejected = |route, message| PreparedResidentSignalDelivery {
@@ -8470,15 +8495,6 @@ pub fn commit_prepared_resident_message_delivery_with(
     };
     let route = match route {
         PreparedResidentDeliveryTarget::OwnerLocal(target) => {
-            let mut storage = match crate::PreparedOwnerLocalArrivalStorage::try_new() {
-                Ok(storage) => Some(storage),
-                Err(_) => {
-                    return Ok(Err(rejected(
-                        PreparedResidentDeliveryTarget::OwnerLocal(target),
-                        message,
-                    )));
-                }
-            };
             let prepared = match owner.prepare_owner_local_arrival(&target) {
                 Ok(Some(prepared)) => prepared,
                 _ => {
@@ -8488,6 +8504,18 @@ pub fn commit_prepared_resident_message_delivery_with(
                     )));
                 }
             };
+            let mut storage = match message.take_owner_local_storage() {
+                Some(storage) => Some(storage),
+                None => match crate::PreparedOwnerLocalArrivalStorage::try_new() {
+                    Ok(storage) => Some(storage),
+                    Err(_) => {
+                        return Ok(Err(rejected(
+                            PreparedResidentDeliveryTarget::OwnerLocal(target),
+                            message,
+                        )));
+                    }
+                },
+            };
             let batch = PreparedResidentDeliveryBatch::Message(message).into_owner_local();
             return match owner.commit_prepared_owner_local_arrival_with(
                 prepared,
@@ -8496,10 +8524,14 @@ pub fn commit_prepared_resident_message_delivery_with(
                 publish,
             ) {
                 Ok(crate::OwnerLocalArrivalCommit::Accepted) => Ok(Ok(true)),
-                Ok(crate::OwnerLocalArrivalCommit::Rejected(batch)) => Ok(Err(rejected(
-                    PreparedResidentDeliveryTarget::OwnerLocal(target),
-                    batch.into_single_message(),
-                ))),
+                Ok(crate::OwnerLocalArrivalCommit::Rejected(batch)) => {
+                    let mut message = batch.into_single_message();
+                    message.restore_owner_local_storage(storage.take());
+                    Ok(Err(rejected(
+                        PreparedResidentDeliveryTarget::OwnerLocal(target),
+                        message,
+                    )))
+                }
                 Err(incident) => Err(incident),
             };
         }
@@ -17115,6 +17147,9 @@ mod selected_tests {
         delivery
             .prepend_process_monitor(reference.clone(), observer.clone(), None)
             .unwrap();
+        delivery
+            .prepend_process_monitor(reference.clone(), observer.clone(), None)
+            .expect("reusing the exact pending monitor keeps its original prefix");
         let mut delivery =
             commit_prepared_resident_message_delivery_with(&mut table, delivery, || false)
                 .unwrap()

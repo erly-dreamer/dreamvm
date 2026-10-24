@@ -191,7 +191,9 @@ require BEAM execution.
 `Fiber::call` and `Fiber::multi_call` use the same process-owned request
 protocol. They accept borrowed request values and `Timeout::infinity()`;
 direct calls also work in a native-only VM. Resolver failures retain their
-source on `ProcessCallError::Resolve`. `Fiber::send` uses the same
+exception source on `ProcessCallError::Resolve`. A resolver result of
+`undefined` reports `ServerDown(noproc)`; another non-pid result is retained
+as `ProcessCallError::InvalidResolverResult(source)`. `Fiber::send` uses the same
 original-process resolver and accepts borrowed message inputs. It returns
 after message publication, without waiting for recipient processing.
 Resolver exceptions and absent targets return `UnroutableDestination`.

@@ -286,24 +286,13 @@ pub(crate) fn prepare_selected_send_destination_in(
         },
         PendingResidentSendTarget::LocalRegistered { target: None, .. }
         | PendingResidentSendTarget::MissingRegistered { .. } => Destination::Dead,
-        PendingResidentSendTarget::RemoteRegistered {
-            name,
-            node,
-            reply_ref,
-        } => {
+        PendingResidentSendTarget::RemoteRegistered { name, node } => {
             let wire_target = DistSendTarget::RegName {
                 name: name.clone(),
                 node: node.clone(),
                 priority: policy.priority,
             };
-            let admission = match reply_ref {
-                Some(reply_ref) => state.prepare_owned_dist_gen_call_send(
-                    wire_target,
-                    sender.clone(),
-                    reply_ref.clone(),
-                ),
-                None => state.prepare_owned_dist_send(wire_target, sender.clone()),
-            };
+            let admission = state.prepare_owned_dist_send(wire_target, sender.clone());
             match admission {
                 Ok(admission) => Destination::Remote { admission },
                 Err(()) => return Err(target),

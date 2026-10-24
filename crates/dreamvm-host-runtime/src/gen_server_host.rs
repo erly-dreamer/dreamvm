@@ -1392,6 +1392,8 @@ where
         crate::supervise::spawn_supervised(&runtime, "gen_server", exit_route, async move {
             let init = init(&runtime_authority, Arc::clone(&inbound.mailbox));
             let result = await_async_owned_init(inbound.cancel_rx.clone(), init).await;
+            let effects = crate::RuntimeHostEffects::resident(wiring.effects.clone());
+            let _ = inbound.mailbox.wait_owner_idle(&effects).await;
             inbound.join_closed_terminal().await;
             if let Some(reason) = inbound.take_exit() {
                 // The scheduler already selected the exact startup reason and
@@ -1783,6 +1785,8 @@ where
         crate::supervise::spawn_supervised(&runtime, "gen_server", exit_route, async move {
             let init = init(&runtime_authority, Arc::clone(&inbound.mailbox));
             let result = await_async_owned_init(inbound.cancel_rx.clone(), init).await;
+            let effects = crate::RuntimeHostEffects::resident(wiring.effects.clone());
+            let _ = inbound.mailbox.wait_owner_idle(&effects).await;
             inbound.join_closed_terminal().await;
             if let Some(reason) = inbound.take_exit() {
                 // The scheduler already selected the exact startup reason and

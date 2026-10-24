@@ -28,7 +28,7 @@ pub struct ProcessRequestControl {
 }
 
 impl ProcessRequestControl {
-    /// Bind cancellation to one nonrepeating context intent generation.
+    /// Bind cancellation to the original context intent generation.
     #[doc(hidden)]
     pub fn new(generation: u64) -> Arc<Self> {
         Arc::new(Self {
@@ -67,6 +67,7 @@ impl ProcessRequestControl {
     /// Await actual retirement without blocking an Async execution thread.
     #[doc(hidden)]
     pub fn poll_idle(&self, context: &mut Context<'_>) -> Poll<()> {
+        let candidate = context.waker().clone();
         let retired = {
             let mut slot = self.idle_waker.lock().expect("request idle waker poisoned");
             if self.is_idle() {
@@ -78,7 +79,7 @@ impl ProcessRequestControl {
             {
                 return Poll::Pending;
             }
-            slot.replace(context.waker().clone())
+            slot.replace(candidate)
         };
         // Waker implementations can own arbitrary user destructors.
         drop(retired);
@@ -120,8 +121,12 @@ impl ProcessRequestAck {
     /// retired here without another receive or sequential-trace event.
     #[doc(hidden)]
     pub fn complete(self, result: Result<OwnedTerm, ProcessCallError>) {
-        if let Err(result) = self.0.send(result) {
-            retire(result);
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Err(result) = self.0.send(result) {
+                retire(result);
+            }
+        })) {
+            retire(incident);
         }
     }
 }

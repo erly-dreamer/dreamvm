@@ -301,6 +301,7 @@ fn prepared_send_trace_cursor_survives_later_port_retry_and_owner_transfer() {
                 Some(vm),
                 sender,
                 pending,
+                None,
             )
         })
     }
@@ -1213,55 +1214,24 @@ fn decided_spawn_quota_refusal_survives_storage_retry_and_quota_release() {
 #[cfg(feature = "beam")]
 #[test]
 fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() {
-    fn assert_multicall(
-        task: &mut crate::Task,
+    fn assert_request_group(
+        task: &crate::Task,
         retained_kind: u8,
-        original_pointer: Option<(usize, usize)>,
+        original_pointer: Option<usize>,
     ) {
-        use crate::task::{
-            PendingNativeFiberSendSuccess, PendingResidentFiberMultiCall,
-            PendingResidentMaterialization, PendingResidentSend, PendingResidentSendOutcome,
-        };
         if retained_kind == 0 {
             return;
         }
-        let pending = task
-            .pending_resident_materialization
-            .take()
-            .expect("same original retained phase");
-        let unprepared = match (retained_kind, pending) {
-            (
-                1,
-                PendingResidentMaterialization::FiberMultiCall(
-                    PendingResidentFiberMultiCall::Unprepared(value),
-                ),
-            ) => value,
-            (
-                2,
-                PendingResidentMaterialization::Send(PendingResidentSend::Retired(
-                    PendingResidentSendOutcome::NativeFiber(
-                        PendingNativeFiberSendSuccess::ContinueMultiCall(
-                            PendingResidentFiberMultiCall::Unprepared(value),
-                        ),
-                    ),
-                )),
-            ) => value,
-            _ => panic!("original direct or committed-send multicall phase"),
-        };
-        let (servers, request, deadline) = unprepared.into_parts();
-        assert_eq!(deadline, Some(4242));
-        assert_eq!(servers.len(), 2);
-        assert!(matches!(&servers[0], dreamvm_messaging::Dest::Global(_)));
-        assert!(
-            matches!(&servers[1], dreamvm_messaging::Dest::Via(module, _) if module == &erly_symbols::Atom::known("flight_registry"))
-        );
-        assert!(matches!(
-            request,
-            crate::selected_timer_arm::PendingNativeResidentSendSource::Build { .. }
-        ));
-        if let Some((original_pointer, original_capacity)) = original_pointer {
-            assert_eq!(servers.as_ptr() as usize, original_pointer);
-            assert_eq!(servers.capacity(), original_capacity);
+        let group = task
+            .pending_process_requests
+            .as_ref()
+            .expect("the original request source remains in its home");
+        if let Some(original_pointer) = original_pointer {
+            assert_eq!(
+                group.as_ptr() as usize,
+                original_pointer,
+                "owner transfer moves the original lazy holder without rebuilding its source"
+            );
         }
     }
     for (target_accepts, refuse_heap, retained_kind) in [
@@ -1270,8 +1240,7 @@ fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() 
         (true, true, 0),
         (false, false, 1),
         (true, false, 1),
-        (false, false, 2),
-        (true, false, 2),
+        (true, true, 1),
     ] {
         let mut bifs = dreamvm_bif_erlang::BifTable::new();
         bifs.extend_process_bif_resolver();
@@ -1308,6 +1277,22 @@ fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() 
             .prepare_pending_pid(&pid, crate::resident_store::PendingResidentKind::OwnerExit)
             .unwrap();
         let original_address = retry.address();
+        if retained_kind != 0 {
+            let request = dreamvm_nif::EncodeRecipe::try_from_owned(31_i64)
+                .unwrap_or_else(|_| panic!("the original request recipe"));
+            kernel
+                .start_fiber_requests(
+                    &pid,
+                    vec![
+                        dreamvm_messaging::Dest::Pid(pid.clone()),
+                        dreamvm_messaging::Dest::Pid(pid.clone()),
+                    ],
+                    request,
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+                    true,
+                )
+                .unwrap();
+        }
         let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
         let (original_ip, original_servers) = lease
             .with_active_beam(|scope| {
@@ -1347,50 +1332,11 @@ fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() 
 
                     (ip, None)
                 } else {
-                    use crate::task::{
-                        PendingNativeFiberSendSuccess, PendingResidentFiberMultiCall,
-                        PendingResidentFiberMultiCallUnprepared, PendingResidentMaterialization,
-                        PendingResidentSend, PendingResidentSendOutcome,
-                    };
-                    let mut servers = Vec::with_capacity(7);
-                    servers.push(
-                        dreamvm_messaging::Dest::global(17_i64)
-                            .unwrap_or_else(|_| panic!("integer global recipe")),
-                    );
-                    servers.push(
-                        dreamvm_messaging::Dest::via(
-                            erly_symbols::Atom::known("flight_registry"),
-                            23_i64,
-                        )
-                        .unwrap_or_else(|_| panic!("integer via recipe")),
-                    );
-                    let pointer = (servers.as_ptr() as usize, servers.capacity());
-                    let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
-                        let value = builder.small(31)?;
-                        builder.select_result(value)
-                    })
-                    .unwrap();
-                    let pending = PendingResidentFiberMultiCall::Unprepared(
-                        PendingResidentFiberMultiCallUnprepared::new(
-                            servers,
-                            crate::selected_timer_arm::PendingNativeResidentSendSource::Build {
-                                owned: Vec::new(),
-                                plan,
-                            },
-                            Some(4242),
-                        ),
-                    );
-                    let pending = if retained_kind == 1 {
-                        PendingResidentMaterialization::FiberMultiCall(pending)
-                    } else {
-                        PendingResidentMaterialization::Send(PendingResidentSend::Retired(
-                            PendingResidentSendOutcome::NativeFiber(
-                                PendingNativeFiberSendSuccess::ContinueMultiCall(pending),
-                            ),
-                        ))
-                    };
-                    task.pending_resident_materialization.set(Some(pending));
-                    (ip, Some(pointer))
+                    let group = task
+                        .pending_process_requests
+                        .as_ref()
+                        .expect("the complete source was admitted before transfer");
+                    (ip, Some(group.as_ptr() as usize))
                 }
             })
             .unwrap();
@@ -1507,7 +1453,7 @@ fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() 
                     } else {
                         assert!(tickets.is_empty());
                     }
-                    assert_multicall(task, retained_kind, None);
+                    assert_request_group(task, retained_kind, original_servers);
                 })
                 .unwrap();
             lease.finish_parked();
@@ -1557,7 +1503,7 @@ fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() 
                         } else {
                             assert!(tickets.is_empty());
                         }
-                        assert_multicall(task, retained_kind, original_servers);
+                        assert_request_group(task, retained_kind, original_servers);
                     })
                     .unwrap();
                 lease.finish_parked();
@@ -4060,6 +4006,7 @@ fn a_stale_fiber_attachment_key_cannot_detach_a_reinstalled_fiber() {
             future: stub_fiber("second"),
             resume: Resume::Start,
             park: NativeFiberPark::Ready,
+            requests: None,
             terminal_drop_probe: None,
         },
     );
@@ -4488,6 +4435,7 @@ fn stub_native_fiber(label: &str) -> NativeFiber {
         .expect("the fixture allocates a fiber stack"),
         resume: Resume::Start,
         park: NativeFiberPark::Ready,
+        requests: None,
         terminal_drop_probe: None,
     }
 }
@@ -5323,6 +5271,7 @@ fn faulting_native_fiber(
         .expect("the fixture allocates a fiber stack"),
         resume: Resume::Start,
         park: NativeFiberPark::Ready,
+        requests: None,
         terminal_drop_probe: None,
     };
     fiber.install_terminal_drop_probe(exited, observed, panic);
@@ -11056,11 +11005,29 @@ fn local_name_on_node_call_resolves_in_the_native_process_kernel() {
     );
     let request = dreamvm_nif::EncodeRecipe::try_from_owned(1_i64)
         .unwrap_or_else(|_| panic!("the call request encodes its scalar"));
-    let park = kernel.start_fiber_gen_call(&caller, destination, request, None);
+    kernel
+        .start_fiber_requests(&caller, vec![destination], request, None, false)
+        .unwrap();
+    assert!(!matches!(
+        kernel.drive_fiber_requests(&caller),
+        FiberRequestDrive::Ready(_)
+    ));
+    assert!(kernel.drain_host_ops());
     assert!(
-        matches!(park, NativeFiberPark::GenCallAdmission(ref pending) if
-            pending.server() == &resident
-        )
+        matches!(
+            kernel.pending_selected_off_vm_send.as_ref().map(|pending| &pending.purpose),
+            Some(PendingSelectedHostPublicationPurpose::NativeSend { dest: SendDest::LocalPid(target), .. }) if target == &resident
+        ),
+        "the admitted monitor freezes the actual local-name send target"
+    );
+    assert!(
+        kernel
+            .with_resident(&caller, |process| process.rare_opt().is_some_and(|rare| {
+                rare.monitors_out
+                    .values()
+                    .any(|target| target.process_pid() == Some(&resident))
+            }))
+            .unwrap()
     );
 }
 
@@ -11078,14 +11045,21 @@ fn remote_name_on_node_is_unroutable_in_the_native_process_kernel() {
     );
     let request = dreamvm_nif::EncodeRecipe::try_from_owned(1_i64)
         .unwrap_or_else(|_| panic!("the call request encodes its scalar"));
-    assert!(matches!(
-        kernel.start_fiber_gen_call(&caller, destination, request, None),
-        NativeFiberPark::Ready
+    kernel
+        .start_fiber_requests(&caller, vec![destination], request, None, false)
+        .unwrap();
+    assert!(!matches!(
+        kernel.drive_fiber_requests(&caller),
+        FiberRequestDrive::Ready(_)
     ));
+    assert!(kernel.drain_host_ops());
     assert!(matches!(
-        kernel.fibers.get_mut(&caller).unwrap().resume,
-        Resume::CallUnroutable
+        kernel.drive_fiber_requests(&caller),
+        FiberRequestDrive::Ready(Resume::ProcessRequest(Err(
+            dreamvm_messaging::ProcessCallError::Unroutable(_)
+        )))
     ));
+    assert!(kernel.resident_is_alive(&caller));
 }
 
 #[cfg(not(feature = "beam"))]

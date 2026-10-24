@@ -2575,10 +2575,16 @@ impl ResidentCallbackContext<'_, '_> {
                 }
                 Ok(Ok(accepted))
             }
-            Err(mut delivery) => {
-                delivery.remove_process_monitor_prefix();
-                Ok(Err(delivery))
+            // The exact invisible prefix keeps its admitted cohort through
+            // refusal. Preparation is idempotent for this same identity, so a
+            // retry after trace publication needs no replacement allocation.
+            Err(delivery) if !self.monitor_target_is_live(delivery.destination_pid()) => {
+                // A target that closed after the prefix committed cannot
+                // reopen this admission. Retire the original completed source
+                // through the same terminal used by an ordinary dead send.
+                dreamvm_process::commit_prepared_resident_signal_delivery(self, delivery).map(Ok)
             }
+            Err(delivery) => Ok(Err(delivery)),
         }
     }
 

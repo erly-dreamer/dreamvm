@@ -67,6 +67,7 @@ mod mailbox_await;
 mod mailbox_publication;
 mod native_fiber;
 mod process_request;
+pub(crate) use process_request::FiberRequestDrive;
 pub(crate) use process_request::FiberRequestGroup;
 pub(crate) use process_request::ResidentRequest;
 pub(crate) use process_request::ResidentRequestBox;
@@ -159,8 +160,6 @@ pub(crate) use native_fiber::NativeFiber;
 pub(crate) use native_fiber::NativeFiberEntry;
 #[cfg(any(test, not(feature = "beam")))]
 pub(crate) use native_fiber::NativeFiberPark;
-#[cfg(feature = "beam")]
-pub(crate) use native_fiber::finish_selected_native_fiber_send;
 pub(crate) use native_fiber::{
     DetachedTerminalAttachment, NativeFiberRegistry, PreparedResidentAttachment,
     drop_native_fiber_result,

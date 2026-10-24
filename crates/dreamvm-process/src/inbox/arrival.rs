@@ -1015,6 +1015,9 @@ pub struct PreparedResidentSignalBatch {
 pub struct PreparedResidentMessageBatch {
     entry: Option<StagedEntry>,
     batch: PreparedOwnedBatch<StagedEntry>,
+    // Native request messages admit a fresh owner-local claim before
+    // publishing their trace prefix. Other messages keep the existing path.
+    owner_local_storage: Option<PreparedOwnerLocalArrivalStorage>,
 }
 
 /// Heap-independent reason retained while one selected port-exit publication
@@ -1126,6 +1129,7 @@ impl PreparedOwnerLocalArrivalBatch {
         PreparedResidentMessageBatch {
             entry: Some(entry),
             batch: self.batch,
+            owner_local_storage: None,
         }
     }
 
@@ -1176,7 +1180,74 @@ fn assert_monitor_prefix(prefix: StagedEntry) {
     });
 }
 
+fn prepend_monitor_signal(
+    batch: &mut PreparedOwnedBatch<StagedEntry>,
+    signal: Signal,
+) -> Result<(), std::collections::TryReserveError> {
+    let Signal::Monitor {
+        ref_id,
+        by,
+        registered_name,
+    } = &signal
+    else {
+        unreachable!("only an exact process monitor is a pending monitor prefix");
+    };
+    if !batch.is_empty() {
+        let same_monitor = batch.len() == 1
+            && batch.iter_mut().next().is_some_and(|entry| {
+                let StagedEntry::Signal(signal) = entry else {
+                    return false;
+                };
+                matches!(
+                    &signal.0,
+                    StagedSignalKind::Monitor {
+                        ref_id: existing_ref,
+                        by: existing_observer,
+                        registered_name: existing_name,
+                    } if existing_ref == ref_id
+                        && existing_observer == by
+                        && existing_name == registered_name
+                )
+            });
+        assert!(
+            same_monitor,
+            "an existing pending monitor prefix must match its exact identity"
+        );
+        return Ok(());
+    }
+    prepend_monitor_entry(
+        batch,
+        StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(signal))),
+    )
+}
+
 impl PreparedResidentMessageBatch {
+    /// Admit owner-local arrival claim storage before publishing an effect.
+    /// Repeated admission keeps the original reservation.
+    pub(crate) fn prepare_owner_local_storage(&mut self) -> Result<(), ()> {
+        if self.owner_local_storage.is_some() {
+            return Ok(());
+        }
+        self.owner_local_storage =
+            Some(PreparedOwnerLocalArrivalStorage::try_new().map_err(|_| ())?);
+        Ok(())
+    }
+
+    pub(crate) fn take_owner_local_storage(&mut self) -> Option<PreparedOwnerLocalArrivalStorage> {
+        self.owner_local_storage.take()
+    }
+
+    pub(crate) fn restore_owner_local_storage(
+        &mut self,
+        storage: Option<PreparedOwnerLocalArrivalStorage>,
+    ) {
+        assert!(
+            self.owner_local_storage.is_none(),
+            "a recovered message cannot replace its admitted storage"
+        );
+        self.owner_local_storage = storage;
+    }
+
     pub(crate) fn prepend_monitor_down(
         &mut self,
         entry: StagedEntry,
@@ -1188,10 +1259,7 @@ impl PreparedResidentMessageBatch {
         &mut self,
         signal: Signal,
     ) -> Result<(), std::collections::TryReserveError> {
-        prepend_monitor_entry(
-            &mut self.batch,
-            StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(signal))),
-        )
+        prepend_monitor_signal(&mut self.batch, signal)
     }
 
     pub(crate) fn monitor_prefix_len(&self) -> usize {
@@ -1219,6 +1287,7 @@ impl PreparedResidentMessageBatch {
         Ok(Self {
             entry: Some(StagedEntry::ResidentMessage(message)),
             batch,
+            owner_local_storage: None,
         })
     }
 
@@ -1623,10 +1692,7 @@ impl PreparedResidentSignalBatch {
         &mut self,
         signal: Signal,
     ) -> Result<(), std::collections::TryReserveError> {
-        prepend_monitor_entry(
-            &mut self.batch,
-            StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(signal))),
-        )
+        prepend_monitor_signal(&mut self.batch, signal)
     }
 
     pub(crate) fn monitor_prefix_len(&self) -> usize {
@@ -2002,6 +2068,7 @@ impl PreparedResidentEntryCommit<'_> {
         PreparedResidentMessageBatch {
             entry: Some(entry),
             batch,
+            owner_local_storage: None,
         }
     }
 
@@ -3517,6 +3584,7 @@ impl Inbox {
                     from,
                 })),
                 batch,
+                owner_local_storage: None,
             },
         ))
     }
@@ -3746,6 +3814,65 @@ mod monitor_cohort_tests {
             state.assert_invariants();
         }
         drop(wake);
+    }
+
+    #[test]
+    fn owner_local_message_storage_survives_source_refusal_without_reallocation() {
+        let mut table =
+            crate::ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let reservation = table
+            .reserve_direct_process(crate::SpawnOpts::default())
+            .expect("one owner-local receiver seat");
+        let receiver = reservation.pid().clone();
+        reservation.publish(&mut table);
+
+        let message = ResidentStagedMessage::try_from_selected_system_payload(
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("request")),
+            dreamvm_resources::SelectedMessageFrom::Process(receiver.clone()),
+        )
+        .expect("one owned request message");
+        let route = table
+            .state_mut()
+            .prepare_resident_delivery_route(&receiver)
+            .expect("the owner-local route prepares")
+            .expect("the receiver remains live");
+        let mut delivery = route
+            .prepare_user_message(message)
+            .expect("the message prepares on its original route");
+        FAIL_NEXT_ARRIVAL_OWNER_CLAIM_RESERVATION.with(|failure| failure.set(true));
+        let admission = delivery.prepare_owner_local_message_storage();
+        let admission_attempted =
+            !FAIL_NEXT_ARRIVAL_OWNER_CLAIM_RESERVATION.with(std::cell::Cell::get);
+        FAIL_NEXT_ARRIVAL_OWNER_CLAIM_RESERVATION.with(|failure| failure.set(false));
+        assert!(admission_attempted, "the route is owner-local");
+        assert!(
+            admission.is_err(),
+            "storage refusal leaves the message intact"
+        );
+        delivery
+            .prepare_owner_local_message_storage()
+            .expect("the request admits its owner-local claim before publication");
+
+        FAIL_NEXT_ARRIVAL_OWNER_CLAIM_RESERVATION.with(|failure| failure.set(true));
+        let refused =
+            crate::commit_prepared_resident_message_delivery_with(&mut table, delivery, || false);
+        let reused_before_refusal =
+            FAIL_NEXT_ARRIVAL_OWNER_CLAIM_RESERVATION.with(std::cell::Cell::get);
+        FAIL_NEXT_ARRIVAL_OWNER_CLAIM_RESERVATION.with(|failure| failure.set(false));
+        assert!(reused_before_refusal);
+        let delivery = match refused {
+            Ok(Err(delivery)) => delivery,
+            _ => panic!("the source refusal returns the exact uncommitted message"),
+        };
+
+        FAIL_NEXT_ARRIVAL_OWNER_CLAIM_RESERVATION.with(|failure| failure.set(true));
+        let accepted =
+            crate::commit_prepared_resident_message_delivery_with(&mut table, delivery, || true);
+        let reused_after_refusal =
+            FAIL_NEXT_ARRIVAL_OWNER_CLAIM_RESERVATION.with(std::cell::Cell::get);
+        FAIL_NEXT_ARRIVAL_OWNER_CLAIM_RESERVATION.with(|failure| failure.set(false));
+        assert!(reused_after_refusal);
+        assert!(matches!(accepted, Ok(Ok(true))));
     }
 
     #[test]

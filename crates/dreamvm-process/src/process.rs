@@ -670,12 +670,6 @@ pub enum FiberDeliver {
     EvalUnavailable,
     /// A `self_pid` query resolved to this pid (`Resume::SelfPid`).
     SelfPid(Pid),
-    /// A `call`'s server was not a monitorable local process
-    /// (`Resume::CallFailed(noproc)`).
-    CallNoProc,
-    /// A `call` names a remote destination but this runtime cannot route it
-    /// (`Resume::CallUnroutable`).
-    CallUnroutable,
 }
 
 impl FiberDeliver {
@@ -692,9 +686,7 @@ impl FiberDeliver {
             | Self::EffectNoProcess
             | Self::EffectRemoteUnsupported
             | Self::EvalTimedOut
-            | Self::EvalUnavailable
-            | Self::CallNoProc
-            | Self::CallUnroutable => {}
+            | Self::EvalUnavailable => {}
             Self::Demonitored(active) => {
                 let _: &bool = active;
             }

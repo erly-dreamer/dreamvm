@@ -198,8 +198,8 @@ impl AsyncCtx {
     /// # Errors
     ///
     /// Returns [`dreamvm_messaging::ProcessCallError`] with an exact server
-    /// exit reason, timeout, resolver error, or source-preserving reply decode
-    /// failure.
+    /// exit reason, timeout, unrepresentable finite timeout, resolver error,
+    /// or source-preserving reply decode failure.
     pub fn call<R, D>(
         &mut self,
         destination: D,

@@ -323,6 +323,7 @@ pub(crate) enum RustHostResidentSendPreflightOutcome {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum RustHostResidentSendSettlement {
     Installed,
+    Cancelled(crate::task::PendingResidentSend),
     Retry(crate::task::PendingResidentSend),
     FatalRetiring {
         retirement_incident: bool,

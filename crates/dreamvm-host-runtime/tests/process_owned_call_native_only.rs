@@ -72,24 +72,27 @@ fn native_only_direct_pid_requests_work_for_async_and_thread_homes() {
     let runtime = SchedulerRuntime::spawn(dreamvm_sched::Scheduler::new()).unwrap();
     let target = runtime
         .node()
-        .spawn_service_blocking(dreamvm_host_runtime::ServiceSpec::typed(|| {
-            struct Replies;
-            impl dreamvm_host_runtime::TypedGenServer for Replies {
-                type Calls = Query;
-                type Cast = dreamvm_host_runtime::NoMessage;
-                type Info = dreamvm_host_runtime::NoMessage;
-            }
-            impl dreamvm_host_runtime::HandleCall<Query> for Replies {
-                fn handle_call(
-                    &mut self,
-                    _: Query,
-                    _: &mut dreamvm_host_runtime::ServiceContext<'_>,
-                ) -> dreamvm_host_runtime::TypedCallReply<u64, Self> {
-                    dreamvm_host_runtime::TypedCallReply::Reply(44)
+        .spawn_service_blocking(
+            dreamvm_host_runtime::ServiceSpec::typed(|| {
+                struct Replies;
+                impl dreamvm_host_runtime::TypedGenServer for Replies {
+                    type Calls = Query;
+                    type Cast = dreamvm_host_runtime::NoMessage;
+                    type Info = dreamvm_host_runtime::NoMessage;
                 }
-            }
-            Replies
-        }).registered(atom("native_only_request_target")))
+                impl dreamvm_host_runtime::HandleCall<Query> for Replies {
+                    fn handle_call(
+                        &mut self,
+                        _: Query,
+                        _: &mut dreamvm_host_runtime::ServiceContext<'_>,
+                    ) -> dreamvm_host_runtime::TypedCallReply<u64, Self> {
+                        dreamvm_host_runtime::TypedCallReply::Reply(44)
+                    }
+                }
+                Replies
+            })
+            .registered(atom("native_only_request_target")),
+        )
         .unwrap();
     let target_pid = target.pid().clone();
     let (async_done, async_completed) = std::sync::mpsc::channel();
@@ -106,7 +109,10 @@ fn native_only_direct_pid_requests_work_for_async_and_thread_homes() {
             );
             let pid = context.self_pid();
             context.send(pid.clone(), 51_u64).unwrap();
-            assert!(matches!(context.recv::<u64>().await, Some(Delivery::Info(51))));
+            assert!(matches!(
+                context.recv::<u64>().await,
+                Some(Delivery::Info(51))
+            ));
             async_done.send(pid).unwrap();
             Ok(())
         }))
@@ -141,4 +147,51 @@ fn native_only_direct_pid_requests_work_for_async_and_thread_homes() {
         thread_completed.recv_timeout(TIMEOUT).unwrap(),
         *thread_process.pid()
     );
+}
+
+struct NoReplyService;
+impl dreamvm_host_runtime::TypedGenServer for NoReplyService {
+    type Calls = Query;
+    type Cast = dreamvm_host_runtime::NoMessage;
+    type Info = dreamvm_host_runtime::NoMessage;
+}
+impl dreamvm_host_runtime::HandleCall<Query> for NoReplyService {
+    fn handle_call(
+        &mut self,
+        _: Query,
+        _: &mut dreamvm_host_runtime::ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedCallReply<u64, Self> {
+        dreamvm_host_runtime::TypedCallReply::defer(std::future::pending::<u64>())
+    }
+}
+
+#[test]
+fn native_only_fiber_call_and_multicall_timeouts_preserve_the_caller() {
+    let runtime = SchedulerRuntime::spawn(dreamvm_sched::Scheduler::new()).unwrap();
+    let target = runtime
+        .node()
+        .spawn_service_blocking(dreamvm_host_runtime::ServiceSpec::typed(|| NoReplyService))
+        .unwrap();
+    let target_pid = target.pid().clone();
+    let process = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            assert!(matches!(
+                fiber.call(target_pid.clone(), Query, Duration::from_millis(50)),
+                Err(ProcessCallError::Timeout)
+            ));
+            let destinations = [target_pid.clone(), target_pid.clone()];
+            let outcomes = fiber.multi_call(&destinations, Query, Duration::from_millis(50));
+            assert_eq!(outcomes.len(), 2);
+            assert!(outcomes.iter().all(|outcome| {
+                outcome.destination() == &target_pid
+                    && matches!(outcome.result(), Err(ProcessCallError::Timeout))
+            }));
+            let self_pid = fiber.self_pid();
+            fiber.send(self_pid, 91_u64).unwrap();
+            assert!(matches!(fiber.recv::<u64>(), Delivery::Info(91)));
+            Ok(())
+        }))
+        .unwrap();
+    process.wait_blocking().unwrap();
 }

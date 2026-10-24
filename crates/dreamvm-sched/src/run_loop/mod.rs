@@ -5730,6 +5730,9 @@ impl Scheduler {
 
     /// Prepare or advance one exact send route with every resident lease restored.
     fn drive_selected_send_trace_callback(&mut self, pid: &DreamPid) {
+        if self.kernel.cancel_unpublished_fiber_request_send(pid) {
+            return;
+        }
         let consumers = match self.kernel.selected_send_side_consumers(pid) {
             Ok(consumers) => consumers,
             Err(incident) => {
@@ -5807,6 +5810,7 @@ impl Scheduler {
             }
         };
         let outcome = if callback {
+            self.kernel.record_process_request_send_publication(pid);
             let mut environment = crate::SchedulerResourceCallbackEnv::new(&mut self.kernel);
             event.advance(&context, &mut environment, 256)
         } else {

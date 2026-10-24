@@ -567,36 +567,11 @@ impl<'scope> ProcessTermContext<'scope> {
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
     ) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
-        self.take_native_mailbox_matching_owned_with_mode(process, lease, refs, false)
-    }
-
-    /// Select only OTP gen-call reply and DOWN shapes for watched refs.
-    /// Other tuples carrying a watched ref remain in mailbox order.
-    #[doc(hidden)]
-    pub fn take_native_gen_call_matching_owned_with_kind(
-        &self,
-        process: &mut Process,
-        lease: &SchedulerTermLease,
-        refs: &[DreamRef],
-    ) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
-        self.take_native_mailbox_matching_owned_with_mode(process, lease, refs, true)
-    }
-
-    fn take_native_mailbox_matching_owned_with_mode(
-        &self,
-        process: &mut Process,
-        lease: &SchedulerTermLease,
-        refs: &[DreamRef],
-        strict_gen_call: bool,
-    ) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
         take_native_mailbox_message_owned_from(
             process,
             self,
             lease,
-            NativeMailboxTakeMode::Refs {
-                refs,
-                strict_gen_call,
-            },
+            NativeMailboxTakeMode::Refs { refs },
         )
         .map(|matched| {
             matched.map(|taken| {

@@ -9098,7 +9098,14 @@ impl Scheduler {
             // Native-callback-into-BEAM (dist coordinator / TLS hook / socket
             // op): evaluate `catch module:function(args)` and hand the outcome
             // back through a native one-shot channel. See `apply_host_apply_mfa_native`.
-            HostOp::ApplyInProcess { pid, request } => self.apply_in_process(pid, request),
+            HostOp::ApplyInProcess { pid, request } => {
+                if let Some(request) = self
+                    .kernel
+                    .defer_process_apply_until_idle(pid.clone(), request)
+                {
+                    self.apply_in_process(pid, request);
+                }
+            }
             HostOp::RequestInProcess { pid, request } => {
                 self.kernel.apply_process_request(pid, request)
             }
@@ -16424,14 +16431,16 @@ impl Scheduler {
                 ))
             }),
             FiberPark::RequestPending => {
-                if let Some(resume) = self.kernel.drive_fiber_requests(pid) {
-                    return Some(resume);
-                }
+                let retry = match self.kernel.drive_fiber_requests(pid) {
+                    crate::process_kernel::FiberRequestDrive::Ready(resume) => return Some(resume),
+                    crate::process_kernel::FiberRequestDrive::Retry => true,
+                    crate::process_kernel::FiberRequestDrive::Waiting => false,
+                };
                 self.kernel.with_resident_mut(pid, |process| {
                     process.set_fiber_park(FiberPark::RequestPending);
                     process.trap_wants_mailbox = true;
                 });
-                if self.kernel.fiber_requests_need_service(pid) {
+                if retry {
                     assert!(
                         self.kernel.publish_pending_trap(pid),
                         "request retries retain the original Fiber trap"
@@ -16533,11 +16542,6 @@ impl Scheduler {
                 FiberDeliver::EvalTimedOut => Resume::EvalTimedOut,
                 FiberDeliver::EvalUnavailable => Resume::EvalUnavailable,
                 FiberDeliver::SelfPid(pid) => Resume::SelfPid(pid),
-
-                FiberDeliver::CallNoProc => Resume::CallFailed(
-                    dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")),
-                ),
-                FiberDeliver::CallUnroutable => Resume::CallUnroutable,
             }),
         }
     }

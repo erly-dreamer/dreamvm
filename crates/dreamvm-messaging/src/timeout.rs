@@ -6,7 +6,9 @@ use std::time::Duration;
 ///
 /// Pass a [`Duration`] for a finite deadline. Use [`Timeout::infinity`] to
 /// wait without a deadline. Nonzero fractional milliseconds round up when a
-/// scheduler converts the timeout, so the wait does not end early.
+/// scheduler converts the timeout, so the wait does not end early. A finite
+/// duration outside the monotonic clock range returns
+/// [`crate::ProcessCallError::DeadlineOutOfRange`] from request operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeout(Option<Duration>);
 
@@ -39,14 +41,33 @@ impl Timeout {
     /// Create the one monotonic deadline used by a same-process request.
     #[doc(hidden)]
     #[must_use]
-    pub fn deadline_from_now(self) -> Option<std::time::Instant> {
-        self.0
-            .and_then(|duration| std::time::Instant::now().checked_add(duration))
+    pub fn deadline_from_now(self) -> Result<Option<std::time::Instant>, crate::ProcessCallError> {
+        match self.0 {
+            Some(duration) => std::time::Instant::now()
+                .checked_add(duration)
+                .map(Some)
+                .ok_or(crate::ProcessCallError::DeadlineOutOfRange),
+            None => Ok(None),
+        }
     }
 }
 
 impl From<Duration> for Timeout {
     fn from(duration: Duration) -> Self {
         Self(Some(duration))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finite_deadline_overflow_is_distinct_from_infinity() {
+        assert!(matches!(
+            Timeout::from(Duration::MAX).deadline_from_now(),
+            Err(crate::ProcessCallError::DeadlineOutOfRange)
+        ));
+        assert!(matches!(Timeout::infinity().deadline_from_now(), Ok(None)));
     }
 }

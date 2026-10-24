@@ -275,7 +275,7 @@ impl ProcessKernel {
         let Some(mut ordinary) = ordinary else {
             return Ok(false);
         };
-        let result = self.advance_selected_send_port_trace_prefix(table, &mut ordinary);
+        let result = self.advance_selected_send_port_trace_prefix(pid, table, &mut ordinary);
         let restored = self
             .with_beam_task_mut(pid, |task| {
                 let Some(Purpose::Send(Send::Prepared {
@@ -305,6 +305,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn advance_selected_send_port_trace_prefix(
         &mut self,
+        sender: &DreamPid,
         table: &mut dreamvm_port::PortTable,
         ordinary: &mut [crate::task::PendingResidentOrdinarySendTrace],
     ) -> std::thread::Result<bool> {
@@ -335,19 +336,25 @@ impl ProcessKernel {
             let entry = std::mem::replace(&mut ordinary[index], Trace::Dropped);
             match entry {
                 Trace::Ready(delivery) => {
+                    self.record_process_request_send_publication(sender);
                     self.with_resident_owner(|owner| {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
                     })?;
                     progressed = true;
                 }
                 Trace::RoutedPort(mut routed) => {
-                    if !routed.advance(table) {
+                    let completed = routed.advance(table);
+                    if routed.frame.is_none() {
+                        self.record_process_request_send_publication(sender);
+                    }
+                    if !completed {
                         ordinary[index] = Trace::RoutedPort(routed);
                         return Ok(progressed);
                     }
                     progressed = true;
                 }
                 Trace::PortBatch { mut batch, event } => {
+                    self.record_process_request_send_publication(sender);
                     let outcome = batch
                         .commit_next_contained(table)
                         .expect("one original admitted trace frame");

@@ -35,6 +35,7 @@ enum RequestMonitor {
 enum RequestPhase {
     Admission,
     Sending,
+    Publishing,
     Waiting,
     Cleanup,
 }
@@ -58,6 +59,19 @@ pub(crate) struct ResidentRequest {
 }
 
 pub(crate) type ResidentRequestBox = Box<[ResidentRequest; 1]>;
+
+enum RequestStep {
+    Waiting,
+    Advanced,
+    Retry,
+    Complete,
+}
+
+pub(crate) enum FiberRequestDrive {
+    Ready(dreamvm_fiber::channel::Resume),
+    Waiting,
+    Retry,
+}
 
 enum FiberRequestSource {
     Recipe(dreamvm_nif::EncodeRecipeTransfer),
@@ -91,6 +105,26 @@ pub(crate) struct FiberRequestGroup {
 }
 
 impl FiberRequestGroup {
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+        self.deadline
+    }
+    pub(crate) fn may_publish_send(&self, reference: &DreamRef) -> bool {
+        self.members
+            .iter()
+            .flatten()
+            .find(|member| &member.reference == reference)
+            .expect("one source-bound request")
+            .may_publish_send()
+    }
+    pub(crate) fn begin_send_publication(&mut self, reference: &DreamRef) -> bool {
+        self.members
+            .iter_mut()
+            .flatten()
+            .find(|member| &member.reference == reference)
+            .expect("the exact send retains its original request")
+            .begin_send_publication()
+    }
     pub(crate) fn sent(&mut self, reference: &DreamRef) {
         let member = self
             .members
@@ -98,7 +132,10 @@ impl FiberRequestGroup {
             .flatten()
             .find(|member| &member.reference == reference)
             .expect("the exact published request retains its send terminal");
-        assert!(member.phase == RequestPhase::Sending);
+        assert!(matches!(
+            member.phase,
+            RequestPhase::Sending | RequestPhase::Publishing
+        ));
         member.phase = RequestPhase::Waiting;
     }
 
@@ -158,8 +195,22 @@ impl Drop for FiberRequestGroup {
 }
 
 impl ResidentRequest {
+    fn may_publish_send(&self) -> bool {
+        self.phase == RequestPhase::Publishing || (!self.control.is_cancelled() && !self.expired())
+    }
+    pub(crate) fn begin_send_publication(&mut self) -> bool {
+        if self.phase == RequestPhase::Publishing {
+            return true;
+        }
+        assert!(self.phase == RequestPhase::Sending);
+        if self.control.is_cancelled() || self.expired() {
+            return false;
+        }
+        self.phase = RequestPhase::Publishing;
+        true
+    }
     pub(crate) fn blocks_later_effect(&self) -> bool {
-        self.phase != RequestPhase::Sending
+        !matches!(self.phase, RequestPhase::Sending | RequestPhase::Publishing)
     }
     pub(crate) fn needs_service(&self) -> bool {
         self.phase != RequestPhase::Waiting
@@ -314,15 +365,6 @@ impl ProcessKernel {
             }
             retire_request_source(group);
         }
-    }
-
-    pub(crate) fn fiber_requests_need_service(&mut self, caller: &DreamPid) -> bool {
-        let Some(group) = self.take_fiber_requests(caller) else {
-            return false;
-        };
-        let needed = group[0].needs_service();
-        self.restore_fiber_requests(caller, group);
-        needed
     }
 
     fn nominate_fiber_request_work(&mut self, caller: &DreamPid) {
@@ -492,12 +534,12 @@ impl ProcessKernel {
 
     /// Advance one grouped scan. The same member step handles matched source,
     /// seq_trace, monitor retirement and the finite final prefix for all homes.
-    pub(crate) fn drive_fiber_requests(
-        &mut self,
-        caller: &DreamPid,
-    ) -> Option<dreamvm_fiber::channel::Resume> {
-        let mut storage = self.take_fiber_requests(caller)?;
+    pub(crate) fn drive_fiber_requests(&mut self, caller: &DreamPid) -> FiberRequestDrive {
+        let Some(mut storage) = self.take_fiber_requests(caller) else {
+            return FiberRequestDrive::Waiting;
+        };
         let group = &mut storage[0];
+        let mut retry = false;
         for _ in 0..REQUEST_SERVICE_WORK {
             for index in 0..group.responses.len() {
                 let Some(response) = &mut group.responses[index] else {
@@ -521,10 +563,11 @@ impl ProcessKernel {
                 #[cfg(feature = "beam")]
                 self.clear_fiber_wake(caller);
                 let [group] = *storage;
-                return Some(group.into_resume());
+                return FiberRequestDrive::Ready(group.into_resume());
             }
             if !group.submitted {
                 if !self.prepare_fiber_request_submissions(caller, group) {
+                    retry = true;
                     break;
                 }
                 if !group.submitted {
@@ -551,8 +594,10 @@ impl ProcessKernel {
                         member.phase == RequestPhase::Cleanup
                             || member.receive_trace.is_some()
                             || member.matched.is_some()
-                            || (member.phase == RequestPhase::Waiting
-                                && (member.control.is_cancelled() || member.expired()))
+                            || (matches!(
+                                member.phase,
+                                RequestPhase::Waiting | RequestPhase::Sending
+                            ) && (member.control.is_cancelled() || member.expired()))
                     })
                 });
             }
@@ -560,17 +605,20 @@ impl ProcessKernel {
                 let member = group.members[index]
                     .as_mut()
                     .expect("focused admitted request");
-                let (progressed, complete) = self.step_process_request(caller, member, false);
-                if complete {
-                    group.members[index]
-                        .take()
-                        .expect("one completed member")
-                        .complete();
-                    group.focus = None;
-                    continue;
-                }
-                if !progressed {
-                    break;
+                match self.step_process_request(caller, member, false) {
+                    RequestStep::Complete => {
+                        group.members[index]
+                            .take()
+                            .expect("one completed member")
+                            .complete();
+                        group.focus = None;
+                    }
+                    RequestStep::Advanced => {}
+                    RequestStep::Waiting => break,
+                    RequestStep::Retry => {
+                        retry = true;
+                        break;
+                    }
                 }
                 continue;
             }
@@ -579,9 +627,12 @@ impl ProcessKernel {
             // before beginning the first grouped receive.
             if group.responses.iter().enumerate().any(|(index, response)| {
                 response.is_some()
-                    && group.members[index]
-                        .as_ref()
-                        .is_none_or(|member| member.phase == RequestPhase::Sending)
+                    && group.members[index].as_ref().is_none_or(|member| {
+                        matches!(
+                            member.phase,
+                            RequestPhase::Sending | RequestPhase::Publishing
+                        )
+                    })
             }) {
                 break;
             }
@@ -617,11 +668,26 @@ impl ProcessKernel {
                     member.matched = Some((message, kind));
                     group.focus = Some(index);
                 }
-                Ok(None) | Err(_) => break,
+                Ok(None) => break,
+                Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Term(error)) => {
+                    panic!("an admitted request retains its valid mailbox term: {error:?}")
+                }
+                Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Projection(error)) => {
+                    panic!("an admitted request retains its valid mailbox projection: {error:?}")
+                }
+                Err(_) => {
+                    retry = true;
+                    break;
+                }
             }
         }
+        retry |= group.needs_service();
         self.restore_fiber_requests(caller, storage);
-        None
+        if retry {
+            FiberRequestDrive::Retry
+        } else {
+            FiberRequestDrive::Waiting
+        }
     }
 
     fn prepare_fiber_request_submissions(
@@ -640,6 +706,7 @@ impl ProcessKernel {
                 }
             }
             retire_request_source(group.source.take());
+            retire_request_source(std::mem::take(&mut group.responses));
             retire_request_source(std::mem::take(&mut group.submissions));
             return true;
         }
@@ -740,6 +807,7 @@ impl ProcessKernel {
         rejection: Option<dreamvm_nif::EncodeRejection>,
     ) {
         retire_request_source(group.source.take());
+        retire_request_source(std::mem::take(&mut group.responses));
         retire_request_source(std::mem::take(&mut group.submissions));
         for (index, (_, outcome)) in group.outcomes.iter_mut().enumerate() {
             if !group.finished[index] {
@@ -800,9 +868,29 @@ impl ProcessKernel {
         );
         None
     }
+    pub(crate) fn defer_process_apply_until_idle(
+        &mut self,
+        caller: DreamPid,
+        request: dreamvm_node_substrate::ProcessApplyRequest,
+    ) -> Option<dreamvm_node_substrate::ProcessApplyRequest> {
+        if self.service_rust_host_cancellation(&caller) {
+            return Some(request);
+        }
+        assert!(self.pending_selected_host_relationship.is_none());
+        self.pending_selected_host_relationship = Some(
+            PendingSelectedHostRelationship::from_operation(Some(HostOp::ApplyInProcess {
+                pid: caller,
+                request,
+            })),
+        );
+        None
+    }
     pub(crate) fn finish_process_request_send(&mut self, caller: &DreamPid) {
         if let Some(mut request) = self.host_attachments.take_request(caller) {
-            if request[0].phase == RequestPhase::Sending {
+            if matches!(
+                request[0].phase,
+                RequestPhase::Sending | RequestPhase::Publishing
+            ) {
                 request[0].phase = RequestPhase::Waiting;
             }
             if let Err(request) = self.host_attachments.restore_request(caller, request) {
@@ -818,16 +906,166 @@ impl ProcessKernel {
         }
         #[cfg(not(feature = "beam"))]
         if let Some(mut group) = self.take_fiber_requests(caller) {
-            if let Some(member) = group[0]
-                .members
-                .iter_mut()
-                .flatten()
-                .find(|member| member.phase == RequestPhase::Sending)
-            {
+            if let Some(member) = group[0].members.iter_mut().flatten().find(|member| {
+                matches!(
+                    member.phase,
+                    RequestPhase::Sending | RequestPhase::Publishing
+                )
+            }) {
                 member.phase = RequestPhase::Waiting;
             }
             self.restore_fiber_requests(caller, group);
         }
+    }
+
+    pub(crate) fn begin_process_request_send_publication(&mut self, caller: &DreamPid) -> bool {
+        if let Some(mut storage) = self.host_attachments.take_request(caller) {
+            let accepted = storage[0].begin_send_publication();
+            if let Err(storage) = self.host_attachments.restore_request(caller, storage) {
+                drop(storage);
+            }
+            return accepted;
+        }
+        if let Some(mut group) = self.take_fiber_requests(caller) {
+            let accepted = group[0]
+                .members
+                .iter_mut()
+                .flatten()
+                .find(|member| {
+                    matches!(
+                        member.phase,
+                        RequestPhase::Sending | RequestPhase::Publishing
+                    )
+                })
+                .is_none_or(ResidentRequest::begin_send_publication);
+            self.restore_fiber_requests(caller, group);
+            return accepted;
+        }
+        true
+    }
+
+    pub(crate) fn process_request_send_may_publish(&mut self, caller: &DreamPid) -> bool {
+        if let Some(storage) = self.host_attachments.take_request(caller) {
+            let active = storage[0].may_publish_send();
+            if let Err(storage) = self.host_attachments.restore_request(caller, storage) {
+                drop(storage);
+            }
+            return active;
+        }
+        true
+    }
+
+    pub(crate) fn record_process_request_send_publication(&mut self, caller: &DreamPid) {
+        if let Some(mut storage) = self.host_attachments.take_request(caller) {
+            assert!(matches!(
+                storage[0].phase,
+                RequestPhase::Sending | RequestPhase::Publishing
+            ));
+            storage[0].phase = RequestPhase::Publishing;
+            if let Err(storage) = self.host_attachments.restore_request(caller, storage) {
+                drop(storage);
+            }
+        } else if let Some(mut group) = self.take_fiber_requests(caller) {
+            if let Some(member) = group[0].members.iter_mut().flatten().find(|member| {
+                matches!(
+                    member.phase,
+                    RequestPhase::Sending | RequestPhase::Publishing
+                )
+            }) {
+                member.phase = RequestPhase::Publishing;
+            }
+            self.restore_fiber_requests(caller, group);
+        }
+    }
+
+    fn withdraw_process_request_send(&mut self, caller: &DreamPid, reference: &DreamRef) -> bool {
+        #[cfg(feature = "beam")]
+        {
+            if self
+                .host_attachments
+                .selected_send_identity()
+                .is_some_and(|(pid, _, _)| &pid == caller)
+            {
+                let (_, _, _, pending) = self
+                    .host_attachments
+                    .take_selected_send()
+                    .expect("same exact send head");
+                if let Some(detach) = pending.detach_request() {
+                    self.with_resident_mut(caller, |process| {
+                        process.cancel_resident_send_source_detach(detach)
+                    });
+                }
+                if let Some(incident) = pending.retire_with_incident() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return true;
+            }
+            let pending = self.with_beam_task_mut(caller, |task| {
+                use crate::task::{PendingResidentMaterialization as Materialization, PendingResidentSend as Send, PendingResidentSendCompletion as Completion};
+                let matches = match task.pending_resident_materialization.as_ref() {
+                    Some(Materialization::Send(Send::NativeUnprepared { completion, .. }
+                        | Send::NativePreparing { completion, .. } | Send::Prepared { completion, .. })) =>
+                            matches!(completion, Completion::NativeRequest { reference: actual } if actual == reference),
+                    Some(Materialization::Send(Send::SourcesPrepared { preflight, .. })) =>
+                            matches!(&preflight.completion, Completion::NativeRequest { reference: actual } if actual == reference),
+                    _ => false,
+                };
+                if matches { task.pending_resident_materialization.take() } else { None }
+            }).flatten();
+            if let Some(crate::task::PendingResidentMaterialization::Send(pending)) = pending {
+                if let Some(incident) = pending.retire_with_incident() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return true;
+            }
+            false
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = reference;
+            if self
+                .pending_selected_off_vm_send
+                .as_ref()
+                .is_some_and(|pending| {
+                    &pending.from == caller
+                        && matches!(
+                            pending.purpose,
+                            PendingSelectedHostPublicationPurpose::NativeSend { .. }
+                        )
+                })
+            {
+                let pending = self
+                    .pending_selected_off_vm_send
+                    .take()
+                    .expect("one original FIFO source");
+                retire_request_source(pending);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn cancel_unpublished_fiber_request_send(&mut self, caller: &DreamPid) -> bool {
+        let Some(mut group) = self.take_fiber_requests(caller) else {
+            return false;
+        };
+        let mut cancelled = false;
+        if let Some(member) = group[0].members.iter_mut().flatten().find(|member| {
+            member.phase == RequestPhase::Sending
+                && (member.control.is_cancelled() || member.expired())
+        }) {
+            if self.withdraw_process_request_send(caller, &member.reference) {
+                member.phase = RequestPhase::Waiting;
+                cancelled = true;
+            }
+        }
+        self.restore_fiber_requests(caller, group);
+        if cancelled {
+            self.nominate_fiber_request_work(caller);
+        }
+        cancelled
     }
 
     pub(crate) fn apply_process_request(&mut self, caller: DreamPid, request: ProcessRequest) {
@@ -845,62 +1083,58 @@ impl ProcessKernel {
         }
     }
     /// Bounded request-only progress, also usable at a retained send head.
-    /// It never invokes the host's ordinary message callback.
-    pub(crate) fn service_process_request(&mut self, caller: &DreamPid) -> bool {
+    /// The second result preserves an explicit capacity/detach retry even if
+    /// the Process has not yet installed a detach holder.
+    pub(crate) fn service_process_request(&mut self, caller: &DreamPid) -> (bool, bool) {
         let mut progressed = false;
         for _ in 0..REQUEST_SERVICE_WORK {
-            if !self.drive_process_request(caller) {
-                break;
+            let Some(mut storage) = self.host_attachments.take_request(caller) else {
+                return (progressed, false);
+            };
+            let step = self.step_process_request(caller, &mut storage[0], true);
+            if matches!(step, RequestStep::Complete) {
+                let [request] = *storage;
+                request.complete();
+                if let Some(directory) = self
+                    .state
+                    .pid_directory_handle()
+                    .directory_generation(caller)
+                {
+                    self.accept_native_service_wake(caller, directory);
+                }
+            } else if let Err(request) = self.host_attachments.restore_request(caller, storage) {
+                drop(request);
             }
-            progressed = true;
-        }
-        progressed
-    }
-    /// One bounded owner pass. The ordinary callback remains blocked until
-    /// this original request has retired its monitor and finite reply prefix.
-    pub(crate) fn drive_process_request(&mut self, caller: &DreamPid) -> bool {
-        let Some(mut storage) = self.host_attachments.take_request(caller) else {
-            return false;
-        };
-        let (progressed, complete) = self.step_process_request(caller, &mut storage[0], true);
-        if complete {
-            let [request] = *storage;
-            request.complete();
-            if let Some(directory) = self
-                .state
-                .pid_directory_handle()
-                .directory_generation(caller)
-            {
-                self.accept_native_service_wake(caller, directory);
+            match step {
+                RequestStep::Advanced | RequestStep::Complete => progressed = true,
+                RequestStep::Waiting => return (progressed, false),
+                RequestStep::Retry => return (progressed, true),
             }
-        } else if let Err(request) = self.host_attachments.restore_request(caller, storage) {
-            drop(request);
         }
-        progressed
+        (progressed, self.host_attachments.request_pending(caller))
     }
 
-    /// Single and fan-out adapters use this same transaction step. A fan-out
-    /// supplies its matched member from one grouped ref scan rather than
-    /// borrowing the Process detach slot independently for each member.
+    /// A fan-out supplies matches from its one grouped ref scan. All homes
+    /// retain this same matched source, trace, deadline and cleanup transition.
     fn step_process_request(
         &mut self,
         caller: &DreamPid,
         request: &mut ResidentRequest,
         scan_waiting: bool,
-    ) -> (bool, bool) {
+    ) -> RequestStep {
         assert_eq!(
             request.generation,
             request.control.generation(),
             "one exact request owns its cancellation receipt"
         );
-        let mut complete = false;
-        let progressed = if !self.resident_is_alive(caller) {
-            complete = true;
-            true
-        } else if !self.settle_request_receive_trace(caller, request) {
-            true
-        } else if let Some((message, kind)) = request.matched.take() {
-            match request_message_outcome(message, kind) {
+        if !self.resident_is_alive(caller) {
+            return RequestStep::Complete;
+        }
+        if !self.settle_request_receive_trace(caller, request) {
+            return RequestStep::Retry;
+        }
+        if let Some((message, kind)) = request.matched.take() {
+            return match request_message_outcome(message, kind) {
                 Ok(outcome) => {
                     if request.outcome.is_none()
                         || matches!(request.outcome, Some(Err(ProcessCallError::Timeout)))
@@ -912,67 +1146,82 @@ impl ProcessKernel {
                     if request.phase != RequestPhase::Cleanup {
                         self.retire_request_monitor(caller, request);
                     }
+                    RequestStep::Advanced
                 }
-                Err(message) => request.matched = Some((message, kind)),
+                Err(message) => {
+                    request.matched = Some((message, kind));
+                    RequestStep::Retry
+                }
+            };
+        }
+        match request.phase {
+            RequestPhase::Admission => {
+                unreachable!("unpublished request remains at its HostOp head")
             }
-            true
-        } else {
-            match request.phase {
-                RequestPhase::Admission => {
-                    unreachable!("unpublished request remains at its HostOp head")
+            RequestPhase::Sending if request.control.is_cancelled() || request.expired() => {
+                if self.withdraw_process_request_send(caller, &request.reference) {
+                    request.phase = RequestPhase::Waiting;
+                    RequestStep::Advanced
+                } else {
+                    RequestStep::Waiting
                 }
-                RequestPhase::Sending => {
-                    // A source can be temporarily withdrawn from its FIFO
-                    // seat during preparation. Only the send's explicit
-                    // Installed terminal advances this protocol phase.
-                    false
-                }
-                RequestPhase::Waiting if request.control.is_cancelled() || request.expired() => {
-                    self.with_resident_mut(caller, |process| {
-                        if let Some(detach) = process.resident_native_mailbox_detach_request() {
-                            process.cancel_resident_native_mailbox_detach(detach);
-                        }
-                    });
-                    request.outcome = Some(Err(if request.control.is_cancelled() {
-                        ProcessCallError::Closed
-                    } else {
-                        ProcessCallError::Timeout
-                    }));
-                    self.retire_request_monitor(caller, request);
-                    true
-                }
-                RequestPhase::Waiting if !scan_waiting => false,
-                RequestPhase::Waiting | RequestPhase::Cleanup => {
-                    match self.take_process_request_message(caller, request) {
-                        Ok(Some((message, _, kind, token))) => {
-                            if let Some(token) = token {
-                                request.receive_trace = Some(crate::host_attachment::PendingSelectedNativeReceiveSettlement::Native(
-                                    dreamvm_rust_process::SelectedNativeReceiveTrace { message: message.clone(), token }));
-                            }
-                            request.matched = Some((message, kind));
-                            true
-                        }
-                        Ok(None) if request.phase == RequestPhase::Cleanup => {
-                            if !self
-                                .with_resident(caller, |process| {
-                                    process.native_request_cleanup_has_deferred()
-                                })
-                                .unwrap_or(false)
-                            {
-                                self.with_resident_mut(caller, |process| {
-                                    process.finish_native_request_cleanup()
-                                });
-                                complete = true;
-                            }
-                            true
-                        }
-                        Ok(None) => false,
-                        Err(_) => true,
+            }
+            // A source can be temporarily withdrawn during preparation. Only
+            // its explicit send terminal advances this phase after publication.
+            RequestPhase::Sending | RequestPhase::Publishing => RequestStep::Waiting,
+            RequestPhase::Waiting if request.control.is_cancelled() || request.expired() => {
+                self.with_resident_mut(caller, |process| {
+                    if let Some(detach) = process.resident_native_mailbox_detach_request() {
+                        process.cancel_resident_native_mailbox_detach(detach);
                     }
+                });
+                request.outcome = Some(Err(if request.control.is_cancelled() {
+                    ProcessCallError::Closed
+                } else {
+                    ProcessCallError::Timeout
+                }));
+                self.retire_request_monitor(caller, request);
+                RequestStep::Advanced
+            }
+            RequestPhase::Waiting if !scan_waiting => RequestStep::Waiting,
+            RequestPhase::Waiting | RequestPhase::Cleanup => {
+                match self.take_process_request_message(caller, request) {
+                    Ok(Some((message, _, kind, token))) => {
+                        if let Some(token) = token {
+                            request.receive_trace = Some(crate::host_attachment::PendingSelectedNativeReceiveSettlement::Native(
+                            dreamvm_rust_process::SelectedNativeReceiveTrace { message: message.clone(), token }));
+                        }
+                        request.matched = Some((message, kind));
+                        RequestStep::Advanced
+                    }
+                    Ok(None) if request.phase == RequestPhase::Cleanup => {
+                        if self
+                            .with_resident(caller, |process| {
+                                process.native_request_cleanup_has_deferred()
+                            })
+                            .unwrap_or(false)
+                        {
+                            RequestStep::Retry
+                        } else {
+                            self.with_resident_mut(caller, |process| {
+                                process.finish_native_request_cleanup()
+                            });
+                            RequestStep::Complete
+                        }
+                    }
+                    Ok(None) => RequestStep::Waiting,
+                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Term(error)) => {
+                        panic!("an admitted request retains its valid mailbox term: {error:?}")
+                    }
+                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Projection(error)) => {
+                        panic!(
+                            "an admitted request retains its valid mailbox projection: {error:?}"
+                        )
+                    }
+                    Err(_) => RequestStep::Retry,
                 }
             }
-        };
-        (progressed, complete)
+        }
     }
 
     fn take_process_request_message(
@@ -1174,6 +1423,21 @@ impl ProcessKernel {
             Ok(monitor) => monitor,
             Err(()) => return Some(request),
         };
+        if request.control.is_cancelled()
+            || request
+                .deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            drop(alias);
+            retire_request_source(monitor);
+            let error = if request.control.is_cancelled() {
+                ProcessCallError::Closed
+            } else {
+                ProcessCallError::Timeout
+            };
+            request.reject(error);
+            return None;
+        }
         let established =
             self.commit_request_monitor(&caller, &request.reference, &target, &mut monitor);
         let mut pending = ResidentRequest::new(request);
@@ -1257,7 +1521,6 @@ impl ProcessKernel {
                             PendingResidentSendTarget::RemoteRegistered {
                                 name: AtomIndex::pack(name, 0, 0),
                                 node: AtomIndex::pack(node.as_atom().clone(), 0, 0),
-                                reply_ref: None,
                             }
                         }
                         _ => unreachable!(
@@ -1336,7 +1599,10 @@ impl ProcessKernel {
             {
                 local_pid(pid.clone(), None)
             }
-            SendDest::LocalName(name) => {
+            SendDest::LocalName(name) | SendDest::RemoteName { name, node: _ }
+                if matches!(destination, SendDest::LocalName(_))
+                    || matches!(destination, SendDest::RemoteName { node, .. } if self.state.is_local_node(node.as_atom())) =>
+            {
                 let name = AtomIndex::pack(name.clone(), 0, 0);
                 match self.state.whereis_name(&name) {
                     Some(RegName::Pid(pid)) => local_pid(pid, Some(name)),

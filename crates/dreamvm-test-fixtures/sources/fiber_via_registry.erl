@@ -15,6 +15,8 @@ whereis_name({Pid, {resolver_probe, Key}}) when is_pid(Pid) ->
     Pid;
 whereis_name(undefined_name) ->
     undefined;
+whereis_name(invalid_pid_result) ->
+    not_a_pid;
 whereis_name(block_with_witness) ->
     self() ! resolver_started,
     receive

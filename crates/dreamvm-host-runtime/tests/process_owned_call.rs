@@ -201,6 +201,32 @@ fn async_call_preserves_original_identity_dictionary_registry_mail_and_gc() {
         assert_eq!(value, (1..=256).collect::<Vec<_>>());
         let retained = context.apply(atom("convergence_apply_pdict"), atom("read"), vec![OwnedTerm::portable_atom(atom("caller_state"))]).await.unwrap();
         assert_eq!(decode_owned::<Vec<u64>>(retained), (1..=256).collect::<Vec<_>>());
+        let invalid_result = dreamvm_messaging::Dest::via(
+            atom("fiber_via_registry"),
+            atom("invalid_pid_result"),
+        )
+        .unwrap_or_else(|_| panic!("seal non-pid resolver result"));
+        let error = context
+            .call(invalid_result, Inspect { values: vec![1] }, TIMEOUT)
+            .await
+            .unwrap_err();
+        let dreamvm_messaging::ProcessCallError::InvalidResolverResult(source) = error else {
+            panic!("resolver's non-pid result must remain inspectable: {error:?}");
+        };
+        assert_eq!(decode_owned::<Atom>(source), atom("not_a_pid"));
+        let undefined = dreamvm_messaging::Dest::via(
+            atom("fiber_via_registry"),
+            atom("undefined_name"),
+        )
+        .unwrap_or_else(|_| panic!("seal absent registry name"));
+        let error = context
+            .call(undefined, Inspect { values: vec![1] }, TIMEOUT)
+            .await
+            .unwrap_err();
+        let dreamvm_messaging::ProcessCallError::ServerDown(reason) = error else {
+            panic!("undefined resolver result must remain noproc: {error:?}");
+        };
+        assert_eq!(decode_owned::<Atom>(reason), atom("noproc"));
         done.send(original).unwrap();
         Ok(())
     })).unwrap();
@@ -332,6 +358,254 @@ fn call_timeout_retires_late_reply_and_self_call_preserves_context() {
         }))
         .unwrap();
     assert_eq!(completed.recv_timeout(TIMEOUT).unwrap(), *process.pid());
+}
+
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct HoldReply;
+impl Request for HoldReply {
+    type Reply = u64;
+}
+
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct CheckReady;
+impl Request for CheckReady {
+    type Reply = u64;
+}
+
+struct HeldReplyTarget {
+    admitted: Option<std::sync::mpsc::Sender<()>>,
+    release: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+impl dreamvm_host_runtime::TypedGenServer for HeldReplyTarget {
+    type Calls = dreamvm_host_runtime::calls![HoldReply, CheckReady];
+    type Cast = dreamvm_host_runtime::NoMessage;
+    type Info = dreamvm_host_runtime::NoMessage;
+}
+impl dreamvm_host_runtime::HandleCall<HoldReply> for HeldReplyTarget {
+    fn handle_call(
+        &mut self,
+        _: HoldReply,
+        _: &mut dreamvm_host_runtime::ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedCallReply<u64, Self> {
+        self.admitted
+            .take()
+            .expect("one held request")
+            .send(())
+            .expect("the request test observes server admission");
+        let release = self.release.take().expect("one held reply");
+        dreamvm_host_runtime::TypedCallReply::defer(async move {
+            release
+                .await
+                .expect("the test releases the accepted request");
+            99
+        })
+    }
+}
+impl dreamvm_host_runtime::HandleCall<CheckReady> for HeldReplyTarget {
+    fn handle_call(
+        &mut self,
+        _: CheckReady,
+        _: &mut dreamvm_host_runtime::ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedCallReply<u64, Self> {
+        dreamvm_host_runtime::TypedCallReply::Reply(7)
+    }
+}
+
+#[test]
+fn dropping_admitted_async_request_cleans_late_reply_before_reusing_home() {
+    let runtime = runtime();
+    let (admitted, admitted_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    let target = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(move || HeldReplyTarget {
+            admitted: Some(admitted),
+            release: Some(release_rx),
+        }))
+        .unwrap();
+    let target_pid = target.pid().clone();
+    let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
+    let (continue_home, continue_home_rx) = tokio::sync::oneshot::channel();
+    let (abandoned, abandoned_rx) = std::sync::mpsc::channel();
+    let (done, completed) = std::sync::mpsc::channel();
+    let process = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let original = context.self_pid();
+            let mut pending = Box::pin(context.call(target_pid.clone(), HoldReply, TIMEOUT));
+            tokio::select! {
+                result = &mut pending => panic!("held request completed before cancellation: {result:?}"),
+                _ = cancel_rx => {}
+            }
+            drop(pending);
+            abandoned.send(original.clone()).unwrap();
+            continue_home_rx
+                .await
+                .expect("the test releases the caller after the late reply");
+
+            context.send(original.clone(), 61_u64).unwrap();
+            assert!(matches!(context.recv::<u64>().await, Some(Delivery::Info(61))));
+            context
+                .apply(
+                    atom("convergence_apply_pdict"),
+                    atom("write"),
+                    vec![
+                        OwnedTerm::portable_atom(atom("caller_state")),
+                        OwnedTerm::portable_small(73).unwrap(),
+                    ],
+                )
+                .await
+                .unwrap();
+            let value = context
+                .apply(
+                    atom("convergence_apply_pdict"),
+                    atom("read"),
+                    vec![OwnedTerm::portable_atom(atom("caller_state"))],
+                )
+                .await
+                .unwrap();
+            assert_eq!(decode_owned::<u64>(value), 73);
+            assert_eq!(context.call(target_pid, CheckReady, TIMEOUT).await.unwrap(), 7);
+            done.send(original).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+
+    admitted_rx
+        .recv_timeout(TIMEOUT)
+        .expect("server admitted the request");
+    cancel.send(()).unwrap();
+    assert_eq!(abandoned_rx.recv_timeout(TIMEOUT).unwrap(), *process.pid());
+    release.send(()).unwrap();
+    assert_eq!(target.call_blocking(CheckReady, TIMEOUT).unwrap(), 7);
+    continue_home.send(()).unwrap();
+    assert_eq!(completed.recv_timeout(TIMEOUT).unwrap(), *process.pid());
+    assert_eq!(done.try_recv().unwrap(), *process.pid());
+}
+
+#[test]
+fn timed_out_admitted_thread_request_cleans_late_reply_before_reusing_home() {
+    let runtime = runtime();
+    let (admitted, admitted_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    let target = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(move || HeldReplyTarget {
+            admitted: Some(admitted),
+            release: Some(release_rx),
+        }))
+        .unwrap();
+    let target_pid = target.pid().clone();
+    let (continue_home, continue_home_rx) = std::sync::mpsc::channel();
+    let (timed_out, timed_out_rx) = std::sync::mpsc::channel();
+    let (done, completed) = std::sync::mpsc::channel();
+    let process = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::thread(move |mut context| {
+            let original = context.self_pid();
+            let original_thread = std::thread::current().id();
+            let error = context
+                .call(target_pid.clone(), HoldReply, Duration::from_millis(500))
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                dreamvm_messaging::ProcessCallError::Timeout
+            ));
+            timed_out.send(original.clone()).unwrap();
+            continue_home_rx
+                .recv()
+                .expect("the test releases the caller after the late reply");
+
+            context.send(original.clone(), 62_u64).unwrap();
+            assert!(matches!(context.recv::<u64>(), Some(Delivery::Info(62))));
+            context
+                .apply(
+                    atom("convergence_apply_pdict"),
+                    atom("write"),
+                    vec![
+                        OwnedTerm::portable_atom(atom("caller_state")),
+                        OwnedTerm::portable_small(74).unwrap(),
+                    ],
+                )
+                .unwrap();
+            let value = context
+                .apply(
+                    atom("convergence_apply_pdict"),
+                    atom("read"),
+                    vec![OwnedTerm::portable_atom(atom("caller_state"))],
+                )
+                .unwrap();
+            assert_eq!(decode_owned::<u64>(value), 74);
+            assert_eq!(context.call(target_pid, CheckReady, TIMEOUT).unwrap(), 7);
+            assert_eq!(std::thread::current().id(), original_thread);
+            done.send(original).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+
+    admitted_rx
+        .recv_timeout(TIMEOUT)
+        .expect("server admitted the request");
+    assert_eq!(timed_out_rx.recv_timeout(TIMEOUT).unwrap(), *process.pid());
+    release.send(()).unwrap();
+    assert_eq!(target.call_blocking(CheckReady, TIMEOUT).unwrap(), 7);
+    continue_home.send(()).unwrap();
+    assert_eq!(completed.recv_timeout(TIMEOUT).unwrap(), *process.pid());
+    assert_eq!(done.try_recv().unwrap(), *process.pid());
+}
+
+#[test]
+fn fiber_single_and_fanout_self_calls_leave_no_correlated_mail() {
+    let runtime = runtime();
+    let target = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::gen_server::<Echo>(Term::Nil))
+        .unwrap();
+    let target_pid = target.pid().clone();
+    let (done, completed) = std::sync::mpsc::channel();
+    let process = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::fiber(move |mut fiber| {
+            let original = fiber.self_pid();
+            let error = fiber
+                .call(original.clone(), Inspect { values: vec![1] }, TIMEOUT)
+                .unwrap_err();
+            assert!(matches!(error, dreamvm_fiber::CallError::CallingSelf));
+
+            let outcomes = fiber.multi_call(
+                &[original.clone(), target_pid.clone()],
+                Inspect {
+                    values: vec![40, 2],
+                },
+                TIMEOUT,
+            );
+            assert_eq!(outcomes.len(), 2);
+            assert_eq!(outcomes[0].destination(), &original);
+            assert!(matches!(
+                outcomes[0].result(),
+                Err(dreamvm_fiber::CallError::CallingSelf)
+            ));
+            assert_eq!(outcomes[1].destination(), &target_pid);
+            assert!(matches!(
+                outcomes[1].result(),
+                Ok((caller, value)) if caller == &original && *value == 42
+            ));
+
+            fiber
+                .send(original.clone(), atom("after_self_call"))
+                .unwrap();
+            assert!(matches!(
+                fiber.recv::<Atom>(),
+                Delivery::Info(value) if value == atom("after_self_call")
+            ));
+            done.send(original).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    assert_eq!(completed.recv_timeout(TIMEOUT).unwrap(), *process.pid());
+    assert_eq!(done.try_recv().unwrap(), *process.pid());
 }
 
 #[derive(Decode, Encode)]
@@ -817,6 +1091,15 @@ fn fiber_call_resolves_under_original_identity_with_borrowed_request_and_infinit
         assert_eq!(class, atom("error"));
         assert_eq!(decode_owned::<Atom>(reason), atom("function_clause"));
         assert_eq!(std::thread::current().id(), thread);
+        let invalid_result = Dest::via(atom("fiber_via_registry"), atom("invalid_pid_result"))
+            .unwrap_or_else(|_| panic!("seal non-pid resolver result"));
+        let error = fiber
+            .call(invalid_result, Inspect { values: vec![1] }, TIMEOUT)
+            .unwrap_err();
+        let dreamvm_fiber::CallError::InvalidResolverResult(source) = error else {
+            panic!("resolver's non-pid result must remain inspectable: {error:?}");
+        };
+        assert_eq!(decode_owned::<Atom>(source), atom("not_a_pid"));
         let missing = Dest::via(atom("fiber_via_registry"), atom("undefined_name"))
             .unwrap_or_else(|_| panic!("seal absent resolver input"));
         let error = fiber.call(missing, Inspect { values: vec![1] }, TIMEOUT).unwrap_err();

@@ -33,6 +33,8 @@ pub enum ProcessCallError {
     ServerDown(OwnedTerm),
     /// The original-process destination resolver failed.
     Resolve(crate::ProcessApplyError),
+    /// The resolver returned a non-pid value; this owns that exact result.
+    InvalidResolverResult(OwnedTerm),
     /// The reply arrived but did not decode into the request's reply type.
     Decode {
         /// Exact reply value retained for inspection or another decoder.
@@ -49,6 +51,8 @@ pub enum ProcessCallError {
     },
     /// The request's single monotonic deadline elapsed.
     Timeout,
+    /// A finite timeout could not be represented by the monotonic clock.
+    DeadlineOutOfRange,
 }
 
 impl std::fmt::Display for ProcessCallError {
@@ -64,6 +68,12 @@ impl std::fmt::Display for ProcessCallError {
             Self::Closed => formatter.write_str("requesting process closed"),
             Self::ServerDown(reason) => write!(formatter, "request server exited: {reason:?}"),
             Self::Resolve(error) => write!(formatter, "request resolver failed: {error}"),
+            Self::InvalidResolverResult(source) => {
+                write!(
+                    formatter,
+                    "request resolver returned a non-pid value: {source:?}"
+                )
+            }
             Self::Decode { error, .. } => write!(formatter, "request reply decode failed: {error}"),
             Self::DecodeRejected { rejection, .. } => {
                 write!(
@@ -72,6 +82,9 @@ impl std::fmt::Display for ProcessCallError {
                 )
             }
             Self::Timeout => formatter.write_str("request timed out"),
+            Self::DeadlineOutOfRange => {
+                formatter.write_str("finite request timeout exceeds the monotonic clock range")
+            }
         }
     }
 }

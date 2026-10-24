@@ -3017,6 +3017,7 @@ impl Inbox {
             priority_receive_private_end,
             receive_inner_end,
             priority_receive_inner_end,
+            native_request_cleanup_end,
             message_counts,
             deferred_message_count,
             signal_count,
@@ -3036,6 +3037,7 @@ impl Inbox {
         let _: &mut usize = priority_receive_private_end;
         let _: &mut usize = receive_inner_end;
         let _: &mut usize = priority_receive_inner_end;
+        let _: &mut Option<usize> = native_request_cleanup_end;
         let _: &mut InboxMessageCounts = message_counts;
         let _: &mut usize = deferred_message_count;
         let _: &mut usize = signal_count;

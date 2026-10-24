@@ -352,16 +352,11 @@ impl NativeMailbox {
         let ProcessRequestDestinationTransfer::Direct(destination) = destination else {
             unreachable!("the mailbox request has one already-resolved destination")
         };
-        let (mut guard, receive) = self.begin_process_request(
-            effects,
-            pid,
-            reference,
-            destination,
-            source,
-            deadline,
-        )?;
+        let (mut guard, receive) =
+            self.begin_process_request(effects, pid, reference, destination, source, deadline)?;
         let mut receive = Box::pin(receive);
-        let mut timer = deadline.map(|deadline| Box::pin(tokio::time::sleep_until(deadline.into())));
+        let mut timer =
+            deadline.map(|deadline| Box::pin(tokio::time::sleep_until(deadline.into())));
         let result = std::future::poll_fn(|context| {
             if let Some(sleep) = timer.as_mut()
                 && sleep.as_mut().poll(context).is_ready()
@@ -407,16 +402,11 @@ impl NativeMailbox {
         let ProcessRequestDestinationTransfer::Direct(destination) = destination else {
             unreachable!("the mailbox request has one already-resolved destination")
         };
-        let (mut guard, receive) = self.begin_process_request(
-            effects,
-            pid,
-            reference,
-            destination,
-            source,
-            deadline,
-        )?;
+        let (mut guard, receive) =
+            self.begin_process_request(effects, pid, reference, destination, source, deadline)?;
         let mut receive = Box::pin(receive);
-        let waker = std::task::Waker::from(Arc::new(crate::node::ThreadWake(std::thread::current())));
+        let waker =
+            std::task::Waker::from(Arc::new(crate::node::ThreadWake(std::thread::current())));
         let mut context = std::task::Context::from_waker(&waker);
         let mut prompted = false;
         let result = loop {
@@ -668,7 +658,7 @@ impl NativeMailbox {
         poll
     }
 
-    pub(super) async fn wait_owner_idle(
+    pub(crate) async fn wait_owner_idle(
         &self,
         effects: &RuntimeHostEffects,
     ) -> Result<(), RecvTimeout> {
@@ -985,7 +975,9 @@ impl RustProcess for TaskBridge {
         };
 
         if self.preparing == Some(generation)
-            || self.selected.is_some_and(|(selected, _)| selected == generation)
+            || self
+                .selected
+                .is_some_and(|(selected, _)| selected == generation)
         {
             residents.cancel_native_mailbox_receive(pid);
             self.preparing = None;

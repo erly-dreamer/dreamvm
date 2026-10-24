@@ -935,18 +935,6 @@ fn take_refs_step(
     })
 }
 
-fn take_gen_call_refs_step(
-    process: &mut Process,
-    heap: &mut ProcessHeap,
-    lease: &SchedulerTermLease,
-    refs: &[DreamRef],
-) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
-    heap.with_term_scope(|mut scope| {
-        ProcessTermContext::new(&mut scope)
-            .take_native_gen_call_matching_owned_with_kind(process, lease, refs)
-    })
-}
-
 fn take_request_refs_step(
     process: &mut Process,
     heap: &mut ProcessHeap,
@@ -1978,62 +1966,6 @@ fn selected_native_ref_scan_leaves_unrelated_messages_in_order() {
     let remaining = take(&mut process, &mut heap, &table)
         .expect("the unrelated message remains valid")
         .expect("the unrelated message remains first");
-    assert!(remaining.1.is_none());
-    assert_eq!(process.inbox.resident_root_counts(), (0, 0));
-}
-
-#[test]
-fn selected_native_gen_call_scan_keeps_other_ref_tuple_in_order() {
-    let (mut process, mut heap, table) = fixture_process();
-    let watched = table
-        .identity_domain()
-        .mint_ref([92, 0, 0])
-        .expect("fixture watched ref");
-    let other =
-        install_non_gen_call_ref_tuple(&mut heap, table.term_domain_lease(), watched.clone());
-    publish_message(
-        &mut process,
-        other,
-        None,
-        InboxMessageTokenPurpose::Preserve,
-        false,
-    );
-    let reply = install_fiber_reply_with_process_roots(
-        &mut process,
-        &mut heap,
-        table.term_domain_lease(),
-        watched.clone(),
-    );
-    publish_message(
-        &mut process,
-        reply,
-        None,
-        InboxMessageTokenPurpose::Preserve,
-        false,
-    );
-    let mut selected = None;
-    for _ in 0..128 {
-        match take_gen_call_refs_step(
-            &mut process,
-            &mut heap,
-            table.term_domain_lease(),
-            std::slice::from_ref(&watched),
-        ) {
-            Err(ResidentNativeMailboxTakeFailure::Pending { .. }) => {}
-            Ok(Some(value)) => {
-                selected = Some(value);
-                break;
-            }
-            other => panic!("the gen-call reply must commit: {other:?}"),
-        }
-    }
-    let selected = selected.expect("the bounded gen-call detach reaches Ready");
-    assert_eq!(selected.1, 0);
-    assert_eq!(selected.2, ResidentFiberReceiveMatchKind::Reply);
-    assert_eq!(process.inbox.resident_root_counts(), (1, 0));
-    let remaining = take(&mut process, &mut heap, &table)
-        .expect("the other tuple remains valid")
-        .expect("the other tuple remains first");
     assert!(remaining.1.is_none());
     assert_eq!(process.inbox.resident_root_counts(), (0, 0));
 }

@@ -4973,12 +4973,9 @@ pub(crate) fn decode_process_request_pid(
             crate::process_tier::retire_native_home_value(source);
             Ok(pid)
         }
-        Err(dreamvm_messaging::ProcessCallError::Decode { source, .. }) => {
-            crate::process_tier::retire_native_home_value(source);
-            Err(dreamvm_messaging::ProcessCallError::ServerDown(
-                OwnedTerm::portable_atom(Atom::known("noproc")),
-            ))
-        }
+        Err(dreamvm_messaging::ProcessCallError::Decode { source, .. }) => Err(
+            dreamvm_messaging::ProcessCallError::InvalidResolverResult(source),
+        ),
         Err(error) => Err(error),
     }
 }
@@ -5008,12 +5005,12 @@ fn decode_native_process_request_value<T: Decode>(
                 request: OwnedDecodeCapacityRequest::CursorWork(required),
                 ..
             } => {
-                session = pending.reserve_cursor_capacity(required).map_err(|failure| {
-                    ProcessCallError::DecodeRejected {
+                session = pending
+                    .reserve_cursor_capacity(required)
+                    .map_err(|failure| ProcessCallError::DecodeRejected {
                         source: failure.session.into_source(),
                         rejection: OwnedDecodeRejection::Storage,
-                    }
-                })?;
+                    })?;
             }
             OwnedDecodeProgress::NeedCapacity {
                 session: pending, ..

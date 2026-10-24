@@ -2193,12 +2193,21 @@ impl HostAttachmentStore {
         &mut self,
         pid: &Pid,
         cancellation_only: bool,
-        service: impl for<'host> FnMut(&Pid, SelectedHostServiceWork<'host>) -> SelectedHostServiceOutcome,
+        service: impl for<'host> FnMut(
+            &Pid,
+            SelectedHostServiceWork<'host>,
+        ) -> SelectedHostServiceOutcome,
         observe: impl FnMut(&'static str, u32, Duration),
     ) -> (bool, Vec<(Pid, SelectedHostDriveExit)>, bool) {
-        let send_head = if cancellation_only { None } else { self.selected_send_key() };
+        let send_head = if cancellation_only {
+            None
+        } else {
+            self.selected_send_key()
+        };
         Self::drive_selected_entries_with(
-            self.entry_for_pid_mut(pid).into_iter(),
+            self.entry_for_pid_mut(pid)
+                .into_iter()
+                .filter(|entry| cancellation_only || entry.pending_request.is_none()),
             send_head,
             service,
             observe,

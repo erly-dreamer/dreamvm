@@ -1107,6 +1107,13 @@ impl ProcessKernel {
             .pending_service_earliest_deadline()
             .map(|deadline| max_wait_ms.min(deadline.saturating_sub(dreamvm_timer::now_ms())))
             .unwrap_or(max_wait_ms);
+        let wait = Duration::from_millis(max_wait_ms);
+        #[cfg(not(feature = "beam"))]
+        let wait = self
+            .fibers
+            .next_request_deadline()
+            .map(|deadline| wait.min(deadline.saturating_duration_since(Instant::now())))
+            .unwrap_or(wait);
         if self.external_ingress_active.load(Ordering::Relaxed)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
             && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
@@ -1116,12 +1123,12 @@ impl ProcessKernel {
                 handle.block_on(async move {
                     tokio::select! {
                         () = ingress.notified() => {}
-                        () = tokio::time::sleep(Duration::from_millis(max_wait_ms)) => {}
+                        () = tokio::time::sleep(wait) => {}
                     }
                 });
             });
         } else {
-            std::thread::sleep(Duration::from_millis(max_wait_ms));
+            std::thread::sleep(wait);
         }
     }
 

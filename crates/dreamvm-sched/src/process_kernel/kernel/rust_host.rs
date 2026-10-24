@@ -6,6 +6,13 @@ use crate::process_kernel::*;
 // BEAM continuation/native redzone contract; physical safety belongs to B5.
 const RUST_HOST_GC_RESERVED_WORDS: usize = 1;
 
+#[cfg(feature = "beam")]
+enum RustHostSendTraceAdvance {
+    Pending,
+    ChannelCommitted,
+    Cancelled,
+}
+
 impl ProcessKernel {
     /// Split one exact Rust-host resident from its opaque execution owner.
     ///
@@ -864,11 +871,15 @@ impl ProcessKernel {
         }
         if purpose == RustHostEffectPurpose::Live && !self.service_rust_host_cancellation(&from) {
             let op = match generation {
-                Some(generation) => HostOp::Resident { subject: from, generation,
-                    op: dreamvm_node_substrate::ResidentHostOp::SendSource { dest, source } },
+                Some(generation) => HostOp::Resident {
+                    subject: from,
+                    generation,
+                    op: dreamvm_node_substrate::ResidentHostOp::SendSource { dest, source },
+                },
                 None => HostOp::OffVmSendSource { from, dest, source },
             };
-            self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship::from_operation(Some(op)));
+            self.pending_selected_host_relationship =
+                Some(PendingSelectedHostRelationship::from_operation(Some(op)));
             return;
         }
         let dest = match dest {
@@ -1084,7 +1095,7 @@ impl ProcessKernel {
         }
         let payload =
             dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
-        let delivery = if let Some(alias) = alias {
+        let mut delivery = if let Some(alias) = alias {
             let recipe = payload.into_alias_signal_with_storage(
                 alias,
                 dreamvm_resources::SelectedMessageFrom::Process(from.clone()),
@@ -1118,6 +1129,19 @@ impl ProcessKernel {
                 }
             }
         };
+        if delivery.prepare_owner_local_message_storage().is_err() {
+            if let Some(incident) = retire_selected_send_values(delivery) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            self.retry_selected_native_host_send(from, generation, dest, message, purpose);
+            return true;
+        }
+        if !self.begin_process_request_send_publication(&from) {
+            if let Some(incident) = retire_selected_send_values((delivery, message)) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return true;
+        }
         let publication = self.with_resident_owner(|owner| {
             dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
         });
@@ -1965,30 +1989,55 @@ impl ProcessKernel {
                                 );
                             }
                         }
+                        let mut request = self.host_attachments.take_request(&pid);
                         let mut context = ResidentCallbackContext {
                             state: &mut self.state,
                             residents: ResidentAccess::Unleased(&mut self.residents),
                             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
                             pending_selected_timer_delivery: None,
                         };
-                        ActiveBeamKernelResidentScope::<'_>::settle_rust_host_selected_send_in(
-                            &mut context,
-                            port_table.as_deref_mut(),
-                            self.vm_registries.as_deref(),
-                            &pid,
-                            pending,
-                        )
+                        let settlement =
+                            ActiveBeamKernelResidentScope::<'_>::settle_rust_host_selected_send_in(
+                                &mut context,
+                                port_table.as_deref_mut(),
+                                self.vm_registries.as_deref(),
+                                &pid,
+                                pending,
+                                request.as_mut().map(|request| &mut request[0]),
+                            );
+                        if let Some(request) = request
+                            && let Err(request) =
+                                self.host_attachments.restore_request(&pid, request)
+                        {
+                            drop(request);
+                        }
+                        settlement
                     }
                 };
                 match settlement {
                     RustHostResidentSendSettlement::Installed => {
                         return RustHostSelectedSendDrive::Installed;
                     }
+                    RustHostResidentSendSettlement::Cancelled(pending) => {
+                        if let Some(incident) = pending.retire_with_incident() {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        return RustHostSelectedSendDrive::Installed;
+                    }
                     RustHostResidentSendSettlement::Retry(mut pending) => {
-                        let channel_committed = match self
-                            .advance_rust_host_send_trace_event(port_table, &mut pending)
-                        {
-                            Ok(committed) => committed,
+                        let channel_committed = match self.advance_rust_host_send_trace_event(
+                            &pid,
+                            port_table,
+                            &mut pending,
+                        ) {
+                            Ok(RustHostSendTraceAdvance::Pending) => false,
+                            Ok(RustHostSendTraceAdvance::ChannelCommitted) => true,
+                            Ok(RustHostSendTraceAdvance::Cancelled) => {
+                                if let Some(incident) = pending.retire_with_incident() {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                }
+                                return RustHostSelectedSendDrive::Installed;
+                            }
                             Err(incident) => {
                                 return Self::fatal_rust_host_selected_send(
                                     PendingSelectedRustHostSend::from_state_for(
@@ -2062,24 +2111,29 @@ impl ProcessKernel {
     }
 
     /// The host FIFO holder is withdrawn here, with no resident or registry loan.
-    /// True reports only a committed channel reply awaiting its final cleanup.
+    /// Preserve whether the original source advanced, published its channel
+    /// reply, or was cancelled before any send prefix became observable.
     #[cfg(feature = "beam")]
     fn advance_rust_host_send_trace_event(
         &mut self,
+        sender: &DreamPid,
         port_table: Option<&mut dreamvm_port::PortTable>,
         pending: &mut crate::task::PendingResidentSend,
-    ) -> Result<bool, Option<crate::host_attachment::HostPanic>> {
+    ) -> Result<RustHostSendTraceAdvance, Option<crate::host_attachment::HostPanic>> {
         use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
         use crate::task::PendingResidentOrdinarySendTrace as Trace;
+        if !self.process_request_send_may_publish(sender) {
+            return Ok(RustHostSendTraceAdvance::Cancelled);
+        }
         match self.commit_selected_channel_reply_after_loan(pending) {
-            Ok(true) => return Ok(true),
+            Ok(true) => return Ok(RustHostSendTraceAdvance::ChannelCommitted),
             // Cleanup capacity refusal precedes all channel publication effects.
-            Err(None) => return Ok(false),
+            Err(None) => return Ok(RustHostSendTraceAdvance::Pending),
             Err(incident @ Some(_)) => return Err(incident),
             Ok(false) => {}
         }
         let crate::task::PendingResidentSend::Prepared { ordinary, .. } = pending else {
-            return Ok(false);
+            return Ok(RustHostSendTraceAdvance::Pending);
         };
         if ordinary.iter().any(|entry| {
             matches!(
@@ -2091,10 +2145,10 @@ impl ProcessKernel {
                 return Err(None);
             };
             if self
-                .advance_selected_send_port_trace_prefix(table, ordinary)
+                .advance_selected_send_port_trace_prefix(sender, table, ordinary)
                 .map_err(Some)?
             {
-                return Ok(false);
+                return Ok(RustHostSendTraceAdvance::Pending);
             }
         }
         let Some(index) = ordinary.iter().position(|entry| {
@@ -2103,7 +2157,7 @@ impl ProcessKernel {
                 Trace::CustomRecipe { .. } | Trace::ModuleEvent(_) | Trace::CallbackReady(_)
             )
         }) else {
-            return Ok(false);
+            return Ok(RustHostSendTraceAdvance::Pending);
         };
         let callback = matches!(ordinary[index], Trace::CallbackReady(_));
         let Some((context, scheduler_id)) = self.selected_tracer_runtime() else {
@@ -2113,6 +2167,7 @@ impl ProcessKernel {
             .take_custom_trace_event_at(index, scheduler_id)
             .expect("the exact host custom route is qualified before extraction");
         let outcome = if callback {
+            self.record_process_request_send_publication(sender);
             let mut environment = crate::SchedulerResourceCallbackEnv::new(self);
             event.advance(&context, &mut environment, 256)
         } else {
@@ -2133,7 +2188,7 @@ impl ProcessKernel {
             if failed || incident.is_some() {
                 Err(incident)
             } else {
-                Ok(false)
+                Ok(RustHostSendTraceAdvance::Pending)
             }
         } else {
             let event = if callback {
@@ -2144,7 +2199,7 @@ impl ProcessKernel {
                 Trace::ModuleEvent(event)
             };
             pending.restore_custom_trace_event(index, event);
-            Ok(false)
+            Ok(RustHostSendTraceAdvance::Pending)
         }
     }
 
@@ -2320,7 +2375,6 @@ impl ProcessKernel {
             SendDest::RemoteName { node, name } => PendingResidentSendTarget::RemoteRegistered {
                 name: AtomIndex::pack(name, 0, 0),
                 node: AtomIndex::pack(node.as_atom().clone(), 0, 0),
-                reply_ref: None,
             },
             SendDest::AliasRef { alias_ref } | SendDest::LocalAliasRef { alias_ref } => {
                 PendingResidentSendTarget::Alias(alias_ref)
@@ -2726,7 +2780,7 @@ impl ProcessKernel {
         let mut progressed = false;
         #[cfg(feature = "beam")]
         if let Some((pid, _, _)) = self.selected_rust_host_send_identity() {
-            progressed |= self.service_process_request(&pid);
+            progressed |= self.service_process_request(&pid).0;
         }
         if let Some((pid, directory, key)) = self.selected_rust_host_exit_identity() {
             match self.drive_rust_host_selected_exit(&pid, directory, key) {
@@ -2813,7 +2867,8 @@ impl ProcessKernel {
 
     pub(crate) fn service_rust_host_cancellation(&mut self, pid: &DreamPid) -> bool {
         let (_, _, retry) = self.drive_rust_host_with_mode(pid, |_, _, _| {}, true);
-        !retry && !self.host_attachments.receive_trace_pending(pid)
+        !retry
+            && !self.host_attachments.receive_trace_pending(pid)
             && !self.host_attachments.request_blocks_effect(pid)
     }
 
@@ -2831,7 +2886,7 @@ impl ProcessKernel {
         if let Some(generation) = self.state.pid_directory_handle().directory_generation(pid) {
             self.release_runtime_host_gate_for_effect(pid, generation);
         }
-        let mut progressed = self.service_process_request(pid);
+        let (mut progressed, request_retry) = self.service_process_request(pid);
         let mut cancelled_progress = false;
         let (host_progressed, selected_exits, mut retry) = {
             let Self {
@@ -3012,7 +3067,7 @@ impl ProcessKernel {
         };
         progressed |= host_progressed;
         progressed |= cancelled_progress;
-        retry |= self.host_attachments.request_needs_service(pid)
+        retry |= (request_retry || self.host_attachments.request_needs_service(pid))
             && (!cancellation_only || self.host_attachments.request_blocks_effect(pid));
         #[cfg(feature = "beam")]
         if self

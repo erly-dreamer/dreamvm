@@ -340,7 +340,9 @@ non-pid results return `UnroutableDestination`; a closed process returns
 `ProcessGone`, and encoding or resource admission returns
 `EncodingUnavailable`. `ProcessEffectError` is copyable and intentionally
 summarizes other resolver failures as `UnroutableDestination`; use `Fiber::call`
-or `Fiber::multi_call` when the resolver's exact exception source matters.
+or `Fiber::multi_call` when the resolver's exact exception or returned value
+matters. For calls, `undefined` means `ServerDown(noproc)` and another
+non-pid result is returned as `ProcessCallError::InvalidResolverResult`.
 Direct sends also work in native-only VMs.
 
 Use `fiber.apply(module, function, owned_arguments)` to enter an exported

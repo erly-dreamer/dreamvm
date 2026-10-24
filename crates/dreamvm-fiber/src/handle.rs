@@ -163,6 +163,8 @@ impl<T> MultiCallOutcome<T> {
     /// the request, [`CallError::EncodingUnavailable`] when admission storage
     /// is unavailable, [`CallError::ServerDown`] if the server exited,
     /// [`CallError::Decode`] if the reply did not decode into `T`, and
+    /// [`CallError::InvalidResolverResult`] if a `global` or `via` resolver
+    /// returned a non-pid value other than `undefined`, and
     /// [`CallError::Timeout`] if the deadline elapsed first.
     pub fn result(&self) -> Result<&T, &CallError> {
         self.result.as_ref()
@@ -1071,8 +1073,8 @@ impl<'y> Fiber<'y> {
     ///
     /// Returns the canonical [`dreamvm_nif::EncodeRejection`] when the request
     /// encoder refuses its value, an unroutable destination, a server-down
-    /// reason, timeout, resolver error, admission refusal, or reply decoding
-    /// error.
+    /// reason, timeout, unrepresentable finite timeout, resolver error,
+    /// admission refusal, or reply decoding error.
     pub fn call<R: Request>(
         &mut self,
         dest: impl IntoDest,
@@ -1091,10 +1093,17 @@ impl<'y> Fiber<'y> {
             Dest::Via(module, name) => Dest::Pid(self.resolve_name_owned(module, name)?),
             server => server,
         };
+        let deadline = match timeout.deadline_from_now() {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                retire_contained(req);
+                return Err(error);
+            }
+        };
         let result = match self.park(Desire::Request {
             server,
             req,
-            deadline: timeout.deadline_from_now(),
+            deadline,
         })? {
             Resume::ProcessRequest(result) => result?,
             other => unreachable!("selected process request resumed with {other:?}"),
@@ -1150,10 +1159,25 @@ impl<'y> Fiber<'y> {
                     .collect();
             }
         };
+        let deadline = match timeout.into().deadline_from_now() {
+            Ok(deadline) => deadline,
+            Err(CallError::DeadlineOutOfRange) => {
+                retire_contained(req);
+                return servers
+                    .iter()
+                    .cloned()
+                    .map(|destination| MultiCallOutcome {
+                        destination,
+                        result: Err(CallError::DeadlineOutOfRange),
+                    })
+                    .collect();
+            }
+            Err(error) => unreachable!("deadline creation only rejects clock range: {error}"),
+        };
         match self.park_or_unwind(Desire::Requests {
             servers: servers.to_vec(),
             req,
-            deadline: timeout.into().deadline_from_now(),
+            deadline,
         }) {
             Resume::ProcessRequests(outcomes) => outcomes
                 .into_iter()
@@ -1492,10 +1516,17 @@ impl<'y> Fiber<'y> {
                 (erly_symbols::Atom::known("group"), group),
             ))
             .map_err(CallError::EncodeRejected)?;
+        let deadline = match timeout.into().deadline_from_now() {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                retire_contained(request);
+                return Err(error);
+            }
+        };
         let reply = match self.park(Desire::Request {
             server: Dest::Name(scope),
             req: request,
-            deadline: timeout.into().deadline_from_now(),
+            deadline,
         })? {
             Resume::ProcessRequest(result) => result?,
             other => unreachable!("selected PG request resumed with {other:?}"),
@@ -1515,10 +1546,15 @@ impl<'y> Fiber<'y> {
 
 fn resolve_name_decode_error(error: CallError) -> CallError {
     match error {
-        CallError::Decode { source, .. } => {
+        CallError::Decode { source, .. }
+            if source
+                .as_portable_atom()
+                .is_some_and(|atom| atom.as_str() == "undefined") =>
+        {
             retire_contained(source);
             CallError::ServerDown(OwnedTerm::portable_atom(Atom::known("noproc")))
         }
+        CallError::Decode { source, .. } => CallError::InvalidResolverResult(source),
         error => error,
     }
 }
@@ -1720,14 +1756,30 @@ mod selected_tests {
     }
 
     #[test]
-    fn resolver_typed_pid_mismatch_keeps_noproc_semantics() {
+    fn resolver_typed_pid_mismatch_retains_returned_source() {
         let source = OwnedTerm::portable_atom(Atom::known("not_a_pid"));
         let error = resolve_name_decode_error(CallError::Decode {
             source,
             error: dreamvm_nif::ConvError::wrong_type("pid", "atom"),
         });
+        let CallError::InvalidResolverResult(source) = error else {
+            panic!("typed non-pid registry result must retain its source")
+        };
+        assert_eq!(
+            source.as_portable_atom().map(Atom::as_str),
+            Some("not_a_pid")
+        );
+    }
+
+    #[test]
+    fn resolver_undefined_keeps_noproc_semantics() {
+        let source = OwnedTerm::portable_atom(Atom::known("undefined"));
+        let error = resolve_name_decode_error(CallError::Decode {
+            source,
+            error: dreamvm_nif::ConvError::wrong_type("pid", "atom"),
+        });
         let CallError::ServerDown(reason) = error else {
-            panic!("typed non-pid registry result must remain noproc")
+            panic!("undefined registry target must remain noproc")
         };
         assert_eq!(reason.as_portable_atom().map(Atom::as_str), Some("noproc"));
     }

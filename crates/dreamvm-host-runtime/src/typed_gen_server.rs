@@ -265,7 +265,7 @@ impl ServiceInitContext {
     ///
     /// Returns [`dreamvm_messaging::ProcessCallError`] with the exact server
     /// exit reason, timeout, resolver error, or source-preserving reply decode
-    /// failure.
+    /// failure. Non-pid registry results retain their exact returned term.
     pub fn call<'ctx, R, D>(
         &'ctx mut self,
         destination: D,
@@ -273,9 +273,8 @@ impl ServiceInitContext {
         timeout: impl Into<dreamvm_messaging::Timeout>,
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<
-                    Output = Result<R::Reply, dreamvm_messaging::ProcessCallError>,
-                > + Send
+            dyn std::future::Future<Output = Result<R::Reply, dreamvm_messaging::ProcessCallError>>
+                + Send
                 + 'ctx,
         >,
     >
@@ -297,10 +296,6 @@ impl ServiceInitContext {
             self.mailbox
                 .ensure_live()
                 .map_err(|_| dreamvm_messaging::ProcessCallError::Closed)?;
-            self.mailbox.ready(&self.router.host_op_tx, &self.ack);
-            if !self.ack.wait_startup_ready().await {
-                return Err(dreamvm_messaging::ProcessCallError::Closed);
-            }
             let reply = pending.await_reply(timeout).await?;
             crate::node::decode_native_process_request_reply(reply)
         })
@@ -715,7 +710,10 @@ pub struct TypedCallApply<R, S> {
 /// Prepared same-pid request retained by one serialized typed callback.
 #[doc(hidden)]
 pub struct TypedCallRequest<R, S> {
-    pending: Result<crate::process_tier::PendingNativeProcessRequest, dreamvm_messaging::ProcessCallError>,
+    pending: Result<
+        crate::process_tier::PendingNativeProcessRequest,
+        dreamvm_messaging::ProcessCallError,
+    >,
     timeout: dreamvm_messaging::Timeout,
     resume: Box<TypedCallRequestContinuation<R, S>>,
 }
@@ -785,12 +783,12 @@ impl<R: 'static, S: 'static> TypedCallReply<R, S> {
         request: Q,
         timeout: impl Into<dreamvm_messaging::Timeout>,
         resume: impl FnOnce(
-                &mut S,
-                Result<Q::Reply, dreamvm_messaging::ProcessCallError>,
-                &mut ServiceContext<'_>,
-            ) -> Self
-            + Send
-            + 'static,
+            &mut S,
+            Result<Q::Reply, dreamvm_messaging::ProcessCallError>,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
     ) -> Self
     where
         Q: Request,
@@ -1083,7 +1081,10 @@ pub struct TypedActionApply<S> {
 /// Construct through [`TypedAction::call`].
 #[doc(hidden)]
 pub struct TypedActionRequest<S> {
-    pending: Result<crate::process_tier::PendingNativeProcessRequest, dreamvm_messaging::ProcessCallError>,
+    pending: Result<
+        crate::process_tier::PendingNativeProcessRequest,
+        dreamvm_messaging::ProcessCallError,
+    >,
     timeout: dreamvm_messaging::Timeout,
     resume: Box<TypedActionRequestContinuation<S>>,
 }
@@ -1148,12 +1149,12 @@ impl<S: 'static> TypedAction<S> {
         request: Q,
         timeout: impl Into<dreamvm_messaging::Timeout>,
         resume: impl FnOnce(
-                &mut S,
-                Result<Q::Reply, dreamvm_messaging::ProcessCallError>,
-                &mut ServiceContext<'_>,
-            ) -> Self
-            + Send
-            + 'static,
+            &mut S,
+            Result<Q::Reply, dreamvm_messaging::ProcessCallError>,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
     ) -> Self
     where
         Q: Request,
@@ -1520,12 +1521,14 @@ pub enum TypedCallDispatch<S> {
 
     Request {
         state: S,
-        pending: Result<crate::process_tier::PendingNativeProcessRequest, dreamvm_messaging::ProcessCallError>,
+        pending: Result<
+            crate::process_tier::PendingNativeProcessRequest,
+            dreamvm_messaging::ProcessCallError,
+        >,
         timeout: dreamvm_messaging::Timeout,
-        resume: Box<dyn FnOnce(
-            S,
-            Result<OwnedTerm, dreamvm_messaging::ProcessCallError>,
-        ) -> Self + Send>,
+        resume: Box<
+            dyn FnOnce(S, Result<OwnedTerm, dreamvm_messaging::ProcessCallError>) -> Self + Send,
+        >,
     },
 
     Unmatched {

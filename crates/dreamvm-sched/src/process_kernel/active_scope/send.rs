@@ -2794,6 +2794,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         vm_registries: Option<&dreamvm_bif_erlang::VmRegistries>,
         sender: &DreamPid,
         pending: crate::task::PendingResidentSend,
+        mut request: Option<&mut crate::process_kernel::ResidentRequest>,
     ) -> RustHostResidentSendSettlement {
         use crate::task::{
             PendingResidentOrdinarySendTrace, PendingResidentSend, PendingResidentSendCompletion,
@@ -2987,6 +2988,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
         };
 
+        if request.is_some()
+            && let PendingResidentSendPayload::Ready(delivery) = &mut payload
+            && delivery.prepare_owner_local_message_storage().is_err()
+        {
+            return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                admission,
+                completion,
+                ordinary,
+                seq_trace,
+                payload,
+            });
+        }
         if ordinary.iter().any(|event| {
             matches!(
                 event,
@@ -3055,6 +3068,42 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         | PendingResidentOrdinarySendTrace::ModuleEvent(_)
                 )
             });
+            let stop = ordinary
+                .iter()
+                .position(|entry| {
+                    matches!(
+                        entry,
+                        PendingResidentOrdinarySendTrace::RoutedPort(_)
+                            | PendingResidentOrdinarySendTrace::PreparedModuleEvent(_)
+                            | PendingResidentOrdinarySendTrace::CallbackReady(_)
+                    )
+                })
+                .unwrap_or(ordinary.len());
+            let commits_prefix = arguments_ready
+                && ordinary[..stop]
+                    .iter()
+                    .any(|entry| matches!(entry, PendingResidentOrdinarySendTrace::Ready(_)))
+                && !ordinary.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        PendingResidentOrdinarySendTrace::RoutedPort(_)
+                            | PendingResidentOrdinarySendTrace::PortBatch { .. }
+                            | PendingResidentOrdinarySendTrace::PortBatched(_)
+                    )
+                });
+            if commits_prefix
+                && request
+                    .as_deref_mut()
+                    .is_some_and(|request| !request.begin_send_publication())
+            {
+                return RustHostResidentSendSettlement::Cancelled(PendingResidentSend::Prepared {
+                    admission,
+                    completion,
+                    ordinary,
+                    seq_trace,
+                    payload,
+                });
+            }
             if arguments_ready
                 && !ordinary.iter().any(|entry| {
                     matches!(
@@ -3103,6 +3152,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     reservation,
                     payload: source,
                 },
+            });
+        }
+        if request
+            .as_deref_mut()
+            .is_some_and(|request| !request.begin_send_publication())
+        {
+            return RustHostResidentSendSettlement::Cancelled(PendingResidentSend::Prepared {
+                admission,
+                completion,
+                ordinary,
+                seq_trace,
+                payload,
             });
         }
         if let Err(incident) =
@@ -4182,6 +4243,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    fn begin_request_send_publication(
+        task: &mut crate::Task,
+        completion: &crate::task::PendingResidentSendCompletion,
+    ) -> bool {
+        match completion {
+            crate::task::PendingResidentSendCompletion::NativeRequest { reference } => task
+                .pending_process_requests
+                .as_mut()
+                .expect("the original request group precedes its send")[0]
+                .begin_send_publication(reference),
+            _ => true,
+        }
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "publication consumes its exact completion, trace owners and payload in one terminal"
@@ -4195,10 +4270,33 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         mut completion: crate::task::PendingResidentSendCompletion,
         mut ordinary: crate::task::PreparedResidentSendTraces,
         seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
-        payload: crate::task::PendingResidentSendPayload,
+        mut payload: crate::task::PendingResidentSendPayload,
     ) -> RunningResidentSendSettlement {
         use crate::task::PendingResidentSendPayload;
         use dreamvm_interp::SelectedSendFailure as Failure;
+
+        if matches!(
+            &completion,
+            crate::task::PendingResidentSendCompletion::NativeRequest { .. }
+        ) && let PendingResidentSendPayload::Ready(delivery) = &mut payload
+        {
+            if delivery.prepare_owner_local_message_storage().is_err()
+                || self
+                    .context
+                    .prepare_message_pending_monitor(delivery)
+                    .is_err()
+            {
+                return RunningResidentSendSettlement::Retry(
+                    crate::task::PendingResidentSend::Prepared {
+                        admission,
+                        completion,
+                        ordinary,
+                        seq_trace,
+                        payload,
+                    },
+                );
+            }
+        }
 
         match self.vm_registries {
             Some(_) => (),
@@ -4432,6 +4530,29 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         }
         if needs_callback_loan {
+            if ordinary
+                .iter()
+                .take_while(|entry| {
+                    !matches!(
+                        entry,
+                        Trace::RoutedPort(_)
+                            | Trace::PreparedModuleEvent(_)
+                            | Trace::CallbackReady(_)
+                    )
+                })
+                .any(|entry| matches!(entry, Trace::Ready(_)))
+                && !Self::begin_request_send_publication(task, &completion)
+            {
+                return RunningResidentSendSettlement::Retry(
+                    crate::task::PendingResidentSend::Prepared {
+                        admission,
+                        completion,
+                        ordinary,
+                        seq_trace,
+                        payload,
+                    },
+                );
+            }
             if let Err(incident) =
                 Self::commit_selected_send_prefix_before_callback(&mut self.context, &mut ordinary)
             {
@@ -4511,6 +4632,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
+        if !Self::begin_request_send_publication(task, &completion) {
+            drop(postpublication_containment);
+            return RunningResidentSendSettlement::Retry(
+                crate::task::PendingResidentSend::Prepared {
+                    admission: None,
+                    completion,
+                    ordinary,
+                    seq_trace,
+                    payload,
+                },
+            );
+        }
         if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace) {
             crate::host_attachment::retire_panic_contained(incident);
             let failure =
@@ -4665,7 +4798,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
                 )
             }
-            crate::task::PendingResidentSendCompletion::NativeFiber(completion) => {
+            crate::task::PendingResidentSendCompletion::NativeFiber(_) => {
                 drop(postpublication_containment);
                 if let Some(receipt) = remote_fiber_receipt {
                     return RunningResidentSendSettlement::Installed(
@@ -4674,15 +4807,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         ),
                     );
                 }
-                match finish_selected_native_fiber_send(completion) {
-                    Ok(outcome) => RunningResidentSendSettlement::Installed(
-                        crate::task::PendingResidentSendOutcome::NativeFiber(outcome),
+                RunningResidentSendSettlement::Installed(
+                    crate::task::PendingResidentSendOutcome::NativeFiber(
+                        crate::task::PendingNativeFiberSendSuccess::EffectDone,
                     ),
-                    Err(incident) => {
-                        crate::host_attachment::retire_panic_contained(incident);
-                        RunningResidentSendSettlement::Fatal(Failure::Publication)
-                    }
-                }
+                )
             }
             crate::task::PendingResidentSendCompletion::MailboxAwait(completion) => {
                 drop(postpublication_containment);

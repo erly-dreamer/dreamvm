@@ -730,8 +730,8 @@ impl ThreadCtx {
     /// # Errors
     ///
     /// Returns [`dreamvm_messaging::ProcessCallError`] with the exact server
-    /// exit reason, timeout, resolver error, or source-preserving reply decode
-    /// failure.
+    /// exit reason, timeout, unrepresentable finite timeout, resolver error,
+    /// or source-preserving reply decode failure.
     pub fn call<R, D>(
         &mut self,
         destination: D,
@@ -793,14 +793,28 @@ impl ThreadCtx {
                         return Err(error);
                     }
                 };
-                if target.local_parts(self.host_op_tx.identity_domain()).is_some() {
+                if target
+                    .local_parts(self.host_op_tx.identity_domain())
+                    .is_some()
+                {
                     SendDest::LocalPid(target)
                 } else {
                     SendDest::RemotePid(target)
                 }
             }
         };
-        let deadline = process_request_deadline(timeout.into());
+        let deadline = match process_request_deadline(timeout.into()) {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                retire_process_request_source(
+                    &self.mailbox,
+                    &self.host_op_tx,
+                    &self.pid,
+                    source.take().expect("the request source remains owned"),
+                )?;
+                return Err(error);
+            }
+        };
         let reply = self.mailbox.process_request_blocking(
             &self.host_op_tx,
             &self.pid,

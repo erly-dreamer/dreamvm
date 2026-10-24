@@ -1452,7 +1452,8 @@ impl ProcessTermContext<'_> {
                     ResidentFiberReceiveSelection::Any => {
                         Some((0, ResidentFiberReceiveMatchKind::Other))
                     }
-                    ResidentFiberReceiveSelection::Refs(_) => {
+                    ResidentFiberReceiveSelection::Refs(_)
+                    | ResidentFiberReceiveSelection::AliasRequests(_) => {
                         let mut matched = None;
                         self.with_term_ref(payload, &mut |message| {
                             matched = Some(resident_fiber_receive_match(message, selection));
@@ -1461,6 +1462,12 @@ impl ProcessTermContext<'_> {
                         matched
                             .expect("one successful fiber candidate lend invokes its reader")
                             .map_err(ResidentFiberReceivePreparationFailure::Projection)?
+                            .filter(|(_, kind)| {
+                                !matches!(
+                                    selection,
+                                    ResidentFiberReceiveSelection::AliasRequests(_)
+                                ) || *kind != ResidentFiberReceiveMatchKind::Other
+                            })
                     }
                 };
                 let Some((watched_index, kind)) = matched else {
@@ -2424,9 +2431,7 @@ impl ResidentNativeMailboxTermScope<'_, '_> {
                     lease,
                     std::slice::from_ref(reference),
                 )
-                .map(|matched| {
-                    matched.map(|(message, _, _, token)| (message, token))
-                });
+                .map(|matched| matched.map(|(message, _, _, token)| (message, token)));
         }
         let taken = if let Some(reference) = self.request_ref.as_ref() {
             take_native_mailbox_message_owned_from(
@@ -2468,10 +2473,7 @@ pub(super) enum NativeMailboxTakeMode<'refs> {
     Metadata,
     AliasRequest(&'refs [DreamRef]),
     AliasRequestCleanup(&'refs [DreamRef]),
-    Refs {
-        refs: &'refs [DreamRef],
-        strict_gen_call: bool,
-    },
+    Refs { refs: &'refs [DreamRef] },
 }
 
 #[allow(
@@ -2588,14 +2590,12 @@ pub(super) fn take_native_mailbox_message_owned_from(
                 | NativeMailboxTakeMode::AliasRequestCleanup(..)
                 | NativeMailboxTakeMode::Refs { .. }
                 | NativeMailboxTakeMode::System) => {
-                    let candidate = if matches!(
-                        selection,
-                        NativeMailboxTakeMode::AliasRequestCleanup(..)
-                    ) {
-                        process.next_native_request_cleanup_candidate()?
-                    } else {
-                        process.next_selected_native_ref_candidate()?
-                    };
+                    let candidate =
+                        if matches!(selection, NativeMailboxTakeMode::AliasRequestCleanup(..)) {
+                            process.next_native_request_cleanup_candidate()?
+                        } else {
+                            process.next_selected_native_ref_candidate()?
+                        };
                     let Some(candidate) = candidate else {
                         return Ok(None);
                     };
@@ -2649,10 +2649,7 @@ pub(super) fn take_native_mailbox_message_owned_from(
                                 };
                                 if matches!(
                                     selection,
-                                    NativeMailboxTakeMode::Refs {
-                                        strict_gen_call: true,
-                                        ..
-                                    } | NativeMailboxTakeMode::AliasRequest(..)
+                                    NativeMailboxTakeMode::AliasRequest(..)
                                         | NativeMailboxTakeMode::AliasRequestCleanup(..)
                                 ) && kind == ResidentFiberReceiveMatchKind::Other
                                 {

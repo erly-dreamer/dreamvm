@@ -2,17 +2,6 @@
 
 use crate::process_kernel::*;
 
-#[cfg(feature = "beam")]
-pub(crate) fn finish_selected_native_fiber_send(
-    completion: crate::task::PendingNativeFiberSendContinuation,
-) -> Result<crate::task::PendingNativeFiberSendSuccess, crate::host_attachment::HostPanic> {
-    match completion {
-        crate::task::PendingNativeFiberSendContinuation::EffectDone => {
-            Ok(crate::task::PendingNativeFiberSendSuccess::EffectDone)
-        }
-    }
-}
-
 pub(crate) struct NativeFiber {
     pub(crate) requests: Option<Box<[crate::process_kernel::FiberRequestGroup; 1]>>,
     pub(crate) future: FiberFuture,
@@ -542,6 +531,20 @@ impl NativeFiberRegistry {
 
     pub(crate) fn keys(&self) -> impl Iterator<Item = &DreamPid> {
         self.entries.values().map(|entry| &entry.pid)
+    }
+
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn next_request_deadline(&self) -> Option<std::time::Instant> {
+        self.entries
+            .values()
+            .filter_map(|entry| {
+                entry
+                    .fiber
+                    .requests
+                    .as_ref()
+                    .and_then(|group| group[0].deadline())
+            })
+            .min()
     }
 
     pub(crate) fn contains(&self, pid: &DreamPid) -> bool {
@@ -2307,18 +2310,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    /// Prepare one selected fiber gen-call through the common send.
-    ///
-    /// Request construction, reply-shape storage, monitor maps, and the
-    /// deadline are admitted before the monitor becomes visible. The common
-    /// send then retains the exact wait continuation through destination,
-    /// trace, and payload retries, and installs it only after payload commit.
+    /// Preserve the original wait owner's admission before a send publishes.
     pub(crate) fn commit_selected_native_fiber_send_prepublication(
         &mut self,
         task: &mut crate::Task,
         completion: &mut crate::task::PendingResidentSendCompletion,
     ) -> SelectedNativeFiberPrepublication {
         match completion {
+            crate::task::PendingResidentSendCompletion::NativeRequest { reference } => {
+                if task
+                    .pending_process_requests
+                    .as_ref()
+                    .expect("one published Fiber request group")[0]
+                    .may_publish_send(reference)
+                {
+                    SelectedNativeFiberPrepublication::Continue
+                } else {
+                    SelectedNativeFiberPrepublication::Retry
+                }
+            }
             crate::task::PendingResidentSendCompletion::MailboxAwait(completion) => {
                 self.commit_selected_mailbox_await_prepublication(task, completion)
             }
@@ -2383,14 +2393,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     ) -> SelectedFiberReceiveDrive {
         use crate::task::{
             PendingFiberReceiveMessage, PendingFiberReceiveResume, PendingResidentFiberReceive,
-            PendingResidentFiberReceivePurpose, PendingResidentReceiveTrace,
+            PendingResidentReceiveTrace,
         };
         use dreamvm_process::ResidentFiberReceivePreparation as Preparation;
 
         let Some(pending) = task.pending_fiber_receive.take() else {
             return SelectedFiberReceiveDrive::Absent;
         };
-        let (refs, select_any, deadline_abs, removal, message, trace, watched_index, kind, purpose) =
+        let (refs, select_any, deadline_abs, removal, message, trace, watched_index, kind) =
             match pending {
                 PendingResidentFiberReceive::Ready { resume } => {
                     self.complete_receive_removal_service();
@@ -2400,7 +2410,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     refs,
                     select_any,
                     deadline_abs,
-                    purpose,
                 } => {
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                     let root_plan = RootCountPlan::running(
@@ -2441,7 +2450,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     refs,
                                     select_any,
                                     deadline_abs,
-                                    purpose,
                                 });
                             return SelectedFiberReceiveDrive::Retry { attempt: 1 };
                         }
@@ -2479,7 +2487,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     refs,
                                     select_any,
                                     deadline_abs,
-                                    purpose,
                                 });
                             self.complete_receive_removal_service();
                             return SelectedFiberReceiveDrive::Parked;
@@ -2490,7 +2497,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     refs,
                                     select_any,
                                     deadline_abs,
-                                    purpose,
                                 });
                             return SelectedFiberReceiveDrive::Retry { attempt: 0 };
                         }
@@ -2525,7 +2531,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 trace,
                                 watched_index,
                                 kind,
-                                purpose,
                             )
                         }
                     }
@@ -2539,7 +2544,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     trace,
                     watched_index,
                     kind,
-                    purpose,
                 } => (
                     refs,
                     select_any,
@@ -2549,7 +2553,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     trace,
                     watched_index,
                     kind,
-                    purpose,
                 ),
             };
 
@@ -2574,7 +2577,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     )),
                                     watched_index,
                                     kind,
-                                    purpose,
                                 });
                             return SelectedFiberReceiveDrive::Retry { attempt: 1 };
                         }
@@ -2600,7 +2602,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         trace: Some(PendingResidentReceiveTrace::new(tracer, recipe)),
                         watched_index,
                         kind,
-                        purpose,
                     });
                     return SelectedFiberReceiveDrive::Retry { attempt: 1 };
                 }
@@ -3563,7 +3564,6 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         refs: &[DreamRef],
-        strict_gen_call: bool,
     ) -> Result<
         Option<(
             OwnedTerm,
@@ -3586,19 +3586,11 @@ impl ProcessKernel {
         assert_eq!(lease.execution_kind(), ResidentExecutionKind::Fiber);
         let taken = lease.with_exact_resident(|mut resident, mut heap_scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
-            if strict_gen_call {
-                terms.take_native_gen_call_matching_owned_with_kind(
-                    resident.process_mut(),
-                    term_lease,
-                    refs,
-                )
-            } else {
-                terms.take_native_mailbox_matching_owned_with_kind(
-                    resident.process_mut(),
-                    term_lease,
-                    refs,
-                )
-            }
+            terms.take_native_mailbox_matching_owned_with_kind(
+                resident.process_mut(),
+                term_lease,
+                refs,
+            )
         });
         lease.finish_parked();
         taken.map(|message| {
@@ -3956,10 +3948,11 @@ impl ProcessKernel {
         let now = dreamvm_timer::now_ms();
         match park {
             NativeFiberPark::Requests => {
-                if let Some(resume) = self.drive_fiber_requests(pid) {
-                    return Some(Some(resume));
+                match self.drive_fiber_requests(pid) {
+                    FiberRequestDrive::Ready(resume) => return Some(Some(resume)),
+                    FiberRequestDrive::Retry => *progressed = true,
+                    FiberRequestDrive::Waiting => {}
                 }
-                *progressed |= self.fiber_requests_need_service(pid);
                 self.restore_fiber_park(pid, NativeFiberPark::Requests);
                 None
             }
@@ -4011,7 +4004,7 @@ impl ProcessKernel {
             }
 
             NativeFiberPark::RecvRefs { refs, deadline } => {
-                let taken = self.take_selected_native_fiber_ref_message(pid, &refs, false);
+                let taken = self.take_selected_native_fiber_ref_message(pid, &refs);
                 match taken {
                     Ok(Some((message, _watched_index, _kind))) => {
                         Some(Some(Resume::Message(message)))

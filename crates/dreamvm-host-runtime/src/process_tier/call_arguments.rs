@@ -228,7 +228,7 @@ fn close_after_request_source_panic(
 
 pub(crate) fn process_request_deadline(
     timeout: dreamvm_messaging::Timeout,
-) -> Option<std::time::Instant> {
+) -> Result<Option<std::time::Instant>, dreamvm_messaging::ProcessCallError> {
     timeout.deadline_from_now()
 }
 
@@ -359,7 +359,13 @@ impl PendingNativeProcessRequest {
                 (destination, reference, source)
             }
         };
-        let deadline = process_request_deadline(timeout);
+        let deadline = match process_request_deadline(timeout) {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                retire_process_request_source(&mailbox, &effects, &pid, source)?;
+                return Err(error);
+            }
+        };
         let reply = mailbox
             .process_request(&effects, &pid, reference, destination, source, deadline)
             .await?;
