@@ -1044,7 +1044,7 @@ fn verify_body_memory(
                 }
                 let allowed = if same(function, base, child.target) {
                     [
-                        offset_of!(MachineChildTarget<'static>, entry),
+                        offset_of!(MachineChildTarget<'static>, body),
                         offset_of!(MachineChildTarget<'static>, code),
                         offset_of!(MachineChildTarget<'static>, view),
                         offset_of!(MachineChildTarget<'static>, epoch),
@@ -1058,6 +1058,7 @@ fn verify_body_memory(
                     [
                         offset_of!(FramePrefix, x),
                         offset_of!(FramePrefix, y),
+                        offset_of!(FramePrefix, parents),
                         offset_of!(FramePrefix, metadata),
                         offset_of!(FramePrefix, parent_capacity),
                     ]
@@ -1624,20 +1625,20 @@ fn verify_call(
         return None;
     };
     let signature = &function.dfg.signatures[sig_ref];
-    if signature.params != [AbiParam::new(I64); 3]
+    if signature.params != [AbiParam::new(I64); 13]
         || signature.returns != [AbiParam::new(I32)]
         || signature.call_conv != CallConv::SystemV
     {
         return None;
     }
     let args = function.dfg.inst_args(call);
-    if args.len() != 4 || !same(function, args[1], params[10]) {
+    if args.len() != 14 || !same(function, args[11], params[10]) {
         return None;
     }
     let target = loaded(
         function,
         args[0],
-        offset_of!(MachineChildTarget<'static>, entry),
+        offset_of!(MachineChildTarget<'static>, body),
     )?;
     if !same(
         function,
@@ -1650,14 +1651,14 @@ fn verify_call(
         function,
         loaded(
             function,
-            args[2],
+            args[12],
             offset_of!(MachineChildTarget<'static>, code),
         )?,
         target,
     ) {
         return None;
     }
-    let child = args[3];
+    let child = args[13];
     if !same(
         function,
         loaded(function, child, offset_of!(FramePrefix, child))?,
@@ -1732,6 +1733,7 @@ fn verify_call(
     };
     let x = child_field(offset_of!(FramePrefix, x))?;
     let y = child_field(offset_of!(FramePrefix, y))?;
+    let parents = child_field(offset_of!(FramePrefix, parents))?;
     let metadata = child_field(offset_of!(FramePrefix, metadata))?;
     let capacity = child_field(offset_of!(FramePrefix, parent_capacity))?;
     let paid = last_store(function, call, metadata, 0)?.1;
@@ -1760,6 +1762,28 @@ fn verify_call(
         }
     })?;
     if !same(function, debit_args[0], original_remaining) {
+        return None;
+    }
+    // The private target receives the exact values the public adapter would
+    // read after header admission. This check binds all thirteen arguments,
+    // including context pointers and the already charged budget.
+    for (actual, expected) in [
+        (args[1], x),
+        (args[2], y),
+        (args[3], parents),
+        (args[4], capacity),
+        (args[5], metadata),
+        (args[6], paid),
+        (args[7], epoch),
+        (args[8], params[7]),
+        (args[11], params[10]),
+        (args[13], child),
+    ] {
+        if !same(function, actual, expected) {
+            return None;
+        }
+    }
+    if constant(function, args[9]) != Some(0) || constant(function, args[10]) != Some(0) {
         return None;
     }
     let guard = |condition, left, right, immediate| {
@@ -1797,7 +1821,7 @@ fn verify_call(
         return None;
     }
     for value in [
-        target, child, receipt, args[0], args[2], view, debit, x, y, metadata,
+        target, child, receipt, args[0], args[12], view, debit, x, y, metadata,
     ] {
         if !guard(IntCC::NotEqual, value, None, Some(0)) {
             return None;
@@ -1863,7 +1887,7 @@ fn verify_call(
     for index in 0..function.dfg.num_insts() {
         let inst = Inst::from_u32(u32::try_from(index).ok()?);
         if let InstructionData::Load { arg, .. } = function.dfg.insts[inst] {
-            for optional in [target, child, receipt, args[2], x, y, metadata] {
+            for optional in [target, child, receipt, args[12], x, y, metadata] {
                 if same(function, arg, optional)
                     && !has_guard(
                         function,
@@ -1889,7 +1913,7 @@ fn verify_call(
         .flat_map(|inst| function.dfg.inst_results(inst).iter().copied())
         .find(|value| {
             loaded(function, *value, offset_of!(CodePrefix, target))
-                .is_some_and(|base| same(function, base, args[2]))
+                .is_some_and(|base| same(function, base, args[12]))
         })?;
     if !guard(IntCC::Equal, nested, None, Some(0)) {
         return None;
@@ -2026,13 +2050,13 @@ fn verify_call(
         escaped,
         ChildMemory {
             target,
-            code: args[2],
+            code: args[12],
             frame: child,
             receipt,
             x,
             metadata,
             writes,
-            guarded: vec![target, child, receipt, args[2], x, y, metadata],
+            guarded: vec![target, child, receipt, args[12], x, y, metadata],
             fallback: fallback.block,
             call,
             debit: debit_inst,
@@ -3988,6 +4012,21 @@ mod tests {
                 verify_body(&draft, identity).is_none(),
                 "mutation {mutation}"
             );
+        }
+    }
+
+    #[test]
+    fn every_private_child_body_argument_is_authenticated() {
+        for index in 1..14 {
+            let (mut draft, identity) = draft("jit_callext_a", "run");
+            let function = &mut draft.context.func;
+            let call = machine_call(function);
+            let wrong = FuncCursor::new(function)
+                .at_inst(call)
+                .ins()
+                .iconst(I64, i64::MIN);
+            function.dfg.inst_args_mut(call)[index] = wrong;
+            assert!(verify_body(&draft, identity).is_none(), "argument {index}");
         }
     }
 

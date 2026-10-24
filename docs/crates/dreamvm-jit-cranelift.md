@@ -38,6 +38,15 @@ Binary, forwarded-BIF and fixed-counter projections remain real operations.
 They share the selected integer product and original owners, not an ABI
 selector or a second execution authority.
 
+An admitted machine child borrows the sealed private integer body from its
+exact bound artifact. The binder checks the canonical context headers once
+within the original reader loan; the generated caller passes the body its
+already prepared bank and scalar inputs directly. Its source, successor,
+epoch, budget, bank separation, receipt and escape checks still run at every
+call. Ordinary top-level invocation retains the public three-context entry
+and its malformed-context refusal. The integer lowering schema and provider
+layout fingerprint distinguish the private call contract from older text.
+
 All generated Small result guards use the term owner's canonical signed
 i60 bounds. Overflow beyond that range returns to the original bytecode
 before publishing a noncanonical immediate, including values that fit the
@@ -672,8 +681,10 @@ and have no parked parents. Malformed publication and changed refusal are
 protocol failures, never bytecode replay. Separate non-Direct modes retain
 their existing run-capsule consumer and canonical published roots.
 
-The only generated call uses the exact sealed role-seven entry and the actual
-adapter prefix types. Its synchronous pointer loans end before publication.
+Top-level invocation uses the exact sealed role-seven entry and the actual
+adapter prefix types. An admitted generated child call uses the matching
+sealed role-eight body within its child binding and reader loan. Both
+synchronous pointer loans end before publication.
 The current bank admits at most 256 parent records, bounded by the packet's
 hard maximum; capacity exhaustion deopts before pushing another parent. This
 is conservative admission, not a measured memory or performance claim. The

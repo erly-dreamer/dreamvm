@@ -93,7 +93,7 @@ pub(crate) struct FramePrefix {
 
 #[repr(C)]
 pub(crate) struct MachineChildTarget<'borrow> {
-    pub(crate) entry: *const u8,
+    pub(crate) body: *const u8,
     pub(crate) code: *const CodePrefix,
     pub(crate) view: usize,
     pub(crate) epoch: u64,
@@ -116,8 +116,9 @@ struct MachineChildInputs<'borrow> {
     receipt: &'borrow mut MachineChildReceipt,
 }
 impl<'borrow> MachineChildTarget<'borrow> {
+    #[cfg(feature = "execution-word-jit")]
     pub(crate) fn new(
-        entry: &'borrow [u8],
+        body: crate::safe_artifact_loader::QualifiedIntegerBody<'borrow>,
         code: &'borrow CodePrefix,
         view: usize,
         epoch: u64,
@@ -125,20 +126,14 @@ impl<'borrow> MachineChildTarget<'borrow> {
         successor: u64,
         debit: u32,
     ) -> Option<Self> {
-        if entry.is_empty()
-            || view == 0
-            || source == 0
-            || successor == 0
-            || debit == 0
-            || !code.target.is_null()
-        {
+        if view == 0 || source == 0 || successor == 0 || debit == 0 || !code.target.is_null() {
             return None;
         }
         if !code.forwarding_target.is_null() {
             return None;
         }
         Some(Self {
-            entry: entry.as_ptr(),
+            body: body.as_ptr(),
             code,
             view,
             epoch,
@@ -372,7 +367,7 @@ pub(crate) fn integer_provider_requirements() -> dreamvm_native_code::ArtifactAb
 pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fingerprint {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
-    digest.update(b"DREAM.execution-word-integer.provider-layout.forwarding-v1\0");
+    digest.update(b"DREAM.execution-word-integer.provider-layout.direct-child-body-v1\0");
     digest.update(b"canonical-arguments.scalar-bank-deopt.v1\0");
     digest.update(ABI_MAGIC);
     for requirement in [
@@ -407,7 +402,8 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
     ] {
         digest.update((value as u64).to_le_bytes());
     }
-    // Explicit SystemV convention, entry/body I64 args, I32 return and exact exits.
+    // Explicit SystemV convention, public entry and private child-body calls,
+    // I64 arguments, I32 return and exact exits.
     for value in [
         1u64,
         3,
@@ -427,7 +423,7 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
         offset_of!(CodePrefix, forwarding_target),
         offset_of!(FramePrefix, child),
         offset_of!(FramePrefix, receipt),
-        offset_of!(MachineChildTarget<'static>, entry),
+        offset_of!(MachineChildTarget<'static>, body),
         offset_of!(MachineChildTarget<'static>, code),
         offset_of!(MachineChildTarget<'static>, view),
         offset_of!(MachineChildTarget<'static>, epoch),
@@ -562,6 +558,17 @@ impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
     }
     pub(crate) fn child_contexts(&mut self) -> (&CodePrefix, &mut FramePrefix) {
         (&self.code, &mut self.frame)
+    }
+    /// The private body borrows only prefixes made by this adapter. Its
+    /// completed-CLIF proof forbids writes to these headers during a call.
+    pub(crate) fn private_body_geometry(&self) -> bool {
+        let requirements = integer_provider_requirements();
+        self.runtime
+            .header
+            .check(requirements.runtime_ctx())
+            .is_ok()
+            && self.code.header.check(requirements.code_ctx()).is_ok()
+            && self.frame.header.check(requirements.native_frame()).is_ok()
     }
     pub(crate) fn with_machine_child(
         mut self,

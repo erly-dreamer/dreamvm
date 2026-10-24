@@ -120,10 +120,10 @@ pub(super) fn emit(
         .atomic_load(I64, MemFlagsData::new(), inputs.interrupt);
     let current = builder.ins().icmp(IntCC::Equal, current, epoch);
     guard(builder, current, fallback, variables);
-    let entry = load(
+    let body = load(
         builder,
         target,
-        offset_of!(MachineChildTarget<'static>, entry),
+        offset_of!(MachineChildTarget<'static>, body),
     );
     let code = load(
         builder,
@@ -135,7 +135,7 @@ pub(super) fn emit(
         target,
         offset_of!(MachineChildTarget<'static>, view),
     );
-    present(builder, entry, fallback, variables);
+    present(builder, body, fallback, variables);
     present(builder, code, fallback, variables);
     present(builder, view, fallback, variables);
     let nested = load(builder, code, offset_of!(CodePrefix, target));
@@ -165,6 +165,7 @@ pub(super) fn emit(
     guard(builder, bounded, fallback, variables);
     let child_x = load(builder, child, offset_of!(FramePrefix, x));
     let child_y = load(builder, child, offset_of!(FramePrefix, y));
+    let child_parents = load(builder, child, offset_of!(FramePrefix, parents));
     let child_metadata = load(builder, child, offset_of!(FramePrefix, metadata));
     present(builder, child_x, fallback, variables);
     present(builder, child_y, fallback, variables);
@@ -238,7 +239,7 @@ pub(super) fn emit(
         view,
     );
     let mut signature = cranelift_codegen::ir::Signature::new(CallConv::SystemV);
-    signature.params.extend([AbiParam::new(I64); 3]);
+    signature.params.extend([AbiParam::new(I64); 13]);
     signature.returns.push(AbiParam::new(I32));
     let signature = builder.import_signature(signature);
     let entered = builder.ins().iconst(I64, 1);
@@ -248,10 +249,24 @@ pub(super) fn emit(
         offset_of!(MachineChildReceipt, entered),
         entered,
     );
-    let call =
-        builder
-            .ins()
-            .call_indirect(signature, entry, &[inputs.runtime_context, code, child]);
+    // The binder qualifies these immutable prefixes once. Feed the same body
+    // inputs the public adapter would load, using the values already in hand.
+    let arguments = [
+        child_x,
+        child_y,
+        child_parents,
+        child_capacity,
+        child_metadata,
+        remaining,
+        epoch,
+        inputs.interrupt,
+        zero,
+        zero,
+        inputs.runtime_context,
+        code,
+        child,
+    ];
+    let call = builder.ins().call_indirect(signature, body, &arguments);
     let status = builder.inst_results(call)[0];
     let scalar_status = builder.ins().uextend(I64, status);
     store(

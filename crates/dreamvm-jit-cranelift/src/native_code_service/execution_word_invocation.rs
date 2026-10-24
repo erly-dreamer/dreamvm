@@ -1698,14 +1698,14 @@ fn execute(
                     let head = module.function_at_ip(request.entry_ip()).ok_or(())?;
                     let identity = dreamvm_native_code::NativeFunctionIdentity::new(
                         head.entry.0,
-                        dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry,
+                        dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerBody,
                     );
-                    let entry = binding
+                    let body = binding
                         .binding
                         .artifact
                         .as_ref()
                         .and_then(|artifact| artifact.text.as_ref())
-                        .and_then(|text| text.integer_entry_bytes(identity))
+                        .and_then(|text| text.integer_body(identity))
                         .ok_or(())?;
                     scratch.metadata = [0, observed_epoch, 0, 0];
                     let inputs = IntegerEntryInputs::new(
@@ -1722,7 +1722,7 @@ fn execute(
                     )
                     .ok_or(())?;
                     Some((
-                        entry,
+                        body,
                         Arc::as_ptr(&binding.binding) as usize,
                         &mut **receipt,
                         inputs,
@@ -1731,26 +1731,26 @@ fn execute(
                 (None, None) => None,
                 _ => return Err(()),
             };
-            let (child_entry, child_view, child_receipt, mut child_inputs) =
+            let (child_body, child_view, child_receipt, mut child_inputs) =
                 match child_configuration.take() {
-                    Some((entry, view, receipt, inputs)) => {
-                        (Some(entry), view, Some(receipt), Some(inputs))
+                    Some((body, view, receipt, inputs)) => {
+                        (Some(body), view, Some(receipt), Some(inputs))
                     }
                     None => (None, 0, None, None),
                 };
             let mut child_contexts = match child_inputs.as_mut() {
                 Some(inputs) => {
-                    if !inputs.refresh() {
+                    if !inputs.refresh() || !inputs.private_body_geometry() {
                         return Err(());
                     }
                     Some(inputs.child_contexts())
                 }
                 None => None,
             };
-            let target = match (machine_site, child_entry, child_contexts.as_ref()) {
-                (Some(site), Some(entry), Some((code, _))) => Some(
+            let target = match (machine_site, child_body, child_contexts.as_ref()) {
+                (Some(site), Some(body), Some((code, _))) => Some(
                     crate::execution_word_lowering::entry_adapter::MachineChildTarget::new(
-                        entry,
+                        body,
                         code,
                         child_view,
                         site.observed_epoch(),
@@ -1778,6 +1778,9 @@ fn execute(
                 forwarding_target.as_ref(),
             )
             .ok_or(())?;
+            if target.is_some() && !inputs.private_body_geometry() {
+                return Err(());
+            }
             let entry_receipt = child_receipt.as_deref_mut();
             if let (Some(target), Some((_, frame)), Some(receipt)) =
                 (target.as_ref(), child_contexts.as_mut(), entry_receipt)

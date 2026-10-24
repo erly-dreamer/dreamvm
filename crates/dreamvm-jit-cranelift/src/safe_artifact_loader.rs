@@ -1094,6 +1094,16 @@ pub(super) struct TextArtifact {
 }
 
 #[cfg(feature = "execution-word-jit")]
+pub(crate) struct QualifiedIntegerBody<'text>(&'text [u8]);
+
+#[cfg(feature = "execution-word-jit")]
+impl QualifiedIntegerBody<'_> {
+    pub(crate) fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr()
+    }
+}
+
+#[cfg(feature = "execution-word-jit")]
 impl TextArtifact {
     // Borrow the exact sealed selected entry extent. This is private backend
     // text, not an invocation grant; the caller still needs its binding/loan.
@@ -1101,9 +1111,33 @@ impl TextArtifact {
         &self,
         identity: dreamvm_native_code::NativeFunctionIdentity,
     ) -> Option<&[u8]> {
+        self.integer_definition_bytes(
+            identity,
+            dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry,
+        )
+    }
+
+    // Only the sealed artifact can lend its internal body. A raw text slice
+    // cannot construct the target of a generated private call.
+    pub(super) fn integer_body(
+        &self,
+        identity: dreamvm_native_code::NativeFunctionIdentity,
+    ) -> Option<QualifiedIntegerBody<'_>> {
+        let bytes = self.integer_definition_bytes(
+            identity,
+            dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerBody,
+        )?;
+        Some(QualifiedIntegerBody(bytes))
+    }
+
+    fn integer_definition_bytes(
+        &self,
+        identity: dreamvm_native_code::NativeFunctionIdentity,
+        role: dreamvm_native_code::NativeFunctionRole,
+    ) -> Option<&[u8]> {
         if self.descriptor.product()
             != crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT
-            || identity.role() != dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry
+            || identity.role() != role
         {
             return None;
         }
@@ -1119,6 +1153,11 @@ impl TextArtifact {
             .definitions()
             .iter()
             .find(|definition| definition.identity() == identity)?;
+        if definition.entry_ordinal().is_some()
+            != (role == dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry)
+        {
+            return None;
+        }
         let start = usize::try_from(definition.text_offset()).ok()?;
         let length = usize::try_from(definition.code_size()).ok()?;
         if length == 0 {

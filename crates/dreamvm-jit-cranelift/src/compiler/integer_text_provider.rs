@@ -92,10 +92,10 @@ impl PreparedIntegerTextArtifactBuild {
         let mut dimensions = current_static_artifact_dimensions(runtime);
         dimensions.product =
             crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT;
-        // Lowering schema 7 binds the selected integer body and its
-        // independently verified canonical input and parent-flow contract.
+        // Lowering schema 8 binds the direct private child-body call and its
+        // independently verified canonical argument and parent-flow contract.
         dimensions.schemas =
-            ArtifactSchemaVersions::new(ARTIFACT_MANIFEST_ENCODING_VERSION, 7, 1, 1, 5, 2, 2, 2);
+            ArtifactSchemaVersions::new(ARTIFACT_MANIFEST_ENCODING_VERSION, 8, 1, 1, 5, 2, 2, 2);
         let key = PersistentArtifactKey::try_new_execution_word_integer(
             module.metadata.source_identity,
             dimensions,
