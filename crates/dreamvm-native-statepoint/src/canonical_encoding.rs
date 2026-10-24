@@ -1,5 +1,5 @@
 //! Canonical byte encoding of complete semantic IR, shared by the integer
-//! packet, term-control, and prepared-effect fingerprints.
+//! packet and term-control fingerprints.
 
 use crate::integer_recursion_before_instruction::IntegerRecursionBeforeInstructionRejection;
 use dreamvm_ir::{CompilerExecutionIr, InstructionSource, Register};

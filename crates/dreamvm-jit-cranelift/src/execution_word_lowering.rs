@@ -18,10 +18,6 @@ use dreamvm_ir::{
 
 pub(crate) mod entry_adapter;
 mod integer_body;
-#[cfg(feature = "prepared-effect-loop-jit")]
-pub(crate) mod prepared_effect_loop;
-#[cfg(feature = "prepared-effect-loop-jit")]
-pub(crate) mod prepared_effect_loop_body;
 pub(crate) mod term_control;
 pub(crate) mod term_entry_adapter;
 pub(crate) use integer_body::{IntegerBodyDraft, lower_integer_body, validate_integer_instruction};

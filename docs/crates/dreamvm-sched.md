@@ -398,8 +398,8 @@ uses the existing bank/root loan and escape transaction; unsupported admission
 retains canonical dispatch. Details live in the
 [native execution contract](../design/native/native-execution-contract.md).
 
-Dispatcher-backed term and prepared-effect entries share the Task's lexical
-workspace attachment before borrowing the original process-BIF context.
+Dispatcher-backed term-control entries use the Task's lexical workspace
+attachment before borrowing the original process-BIF context.
 Workspace admission remains fallible; refusal keeps ordinary bytecode in charge.
 
 `BootExecutor` runs real boot directives through the embedded interpreter.

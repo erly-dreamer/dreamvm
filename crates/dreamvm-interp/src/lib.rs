@@ -380,14 +380,6 @@ pub use selected_native_entry::{
     NativeReadyExternalCall, NativeTermControlInvocationEscape, NativeTermControlInvocationScope,
     NativeTermControlLoan, NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
 };
-#[cfg(feature = "prepared-effect-loop-jit")]
-#[doc(hidden)]
-pub use selected_native_entry::{
-    NativePreparedCallExtOutcome, NativePreparedCountersAddScope,
-    NativePreparedEffectLoopCalloutKind, NativePreparedEffectLoopCalloutOutcome,
-    NativePreparedEffectLoopEntryReceipt, NativePreparedEffectLoopLoan,
-    NativePreparedEffectLoopSourceReceipt, with_native_prepared_counters_add_scope,
-};
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub use selected_native_entry::{
@@ -6516,25 +6508,6 @@ impl ProcessImpl {
         Ok(())
     }
 
-    /// Copy one resident root directly between canonical process registers.
-    ///
-    /// The word is borrowed only inside the Process owner and never enters an
-    /// adapter receipt or an invocation-side root bank.
-    #[cfg(feature = "prepared-effect-loop-jit")]
-    fn copy_resident_register_word(
-        &mut self,
-        source: Register,
-        destination: Register,
-    ) -> Result<(), InterpError> {
-        if source == destination {
-            return Ok(());
-        }
-        let destination = self.reserve_operand_destination(destination)?;
-        let word = self.resident_process_word(source)?;
-        *self.prepared_operand_destination_slot(destination) = word;
-        Ok(())
-    }
-
     fn code_load_epoch(&self) -> &Arc<CodeLoadEpoch> {
         self.code_load_epoch
             .as_ref()
@@ -10692,11 +10665,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         return self.finalize_step(DispatchStep::Yield { resume_ip: ip });
                     }
                     self.process.fcalls = fcalls_before_instruction;
-                    let inline = self.try_inline_stateless_bif_request(
-                        &mut request,
-                        !semantic_continuation,
-                        None,
-                    );
+                    let inline =
+                        self.try_inline_stateless_bif_request(&mut request, !semantic_continuation);
                     match inline {
                         Ok(InlineStatelessBifSettlement::Direct) => {
                             let opcode_debit = cost as i32;
@@ -17823,7 +17793,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 process_bif: process_bif_hint,
             },
             None,
-            None,
         )
     }
 
@@ -17838,7 +17807,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn dispatch_resolved_mfa_after_preflight(
         &mut self,
         module: &Atom,
@@ -17847,7 +17815,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         site: DispatchSite,
         hints: MfaDispatchHints,
         original_lender: Option<&ExecutionModuleDispatchBorrow>,
-        prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
     ) -> MfaDispatchOutcome {
         let module_name = module.as_str();
         let func_name = function.as_str();
@@ -18162,7 +18129,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 site,
                 is_tail,
                 original_lender,
-                prepared_scope,
             ));
         }
 
@@ -18277,7 +18243,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 site,
                 is_tail,
                 original_lender,
-                prepared_scope,
             ));
         }
 
@@ -19204,7 +19169,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         &mut self,
         request: &mut ResidentStatelessBifRequest,
         allow_inline: bool,
-        prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
     ) -> Result<InlineStatelessBifSettlement, InterpError> {
         if allow_inline
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
@@ -19220,7 +19184,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     context,
                     self.bif_table,
                     ctx.atom_table,
-                    prepared_scope,
                 )
                 .map_err(InterpError::StatelessBifDispatchFailed)?;
             #[cfg(test)]
@@ -19628,11 +19591,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
 
     // Run the original fixed-result body without creating a rooted holder.
     // The result slot and canonical atom are admitted before any atomic effect.
-    fn try_inline_fixed_counter_add(
-        &mut self,
-        bif: BifRef,
-        prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
-    ) -> Result<bool, InterpError> {
+    fn try_inline_fixed_counter_add(&mut self, bif: BifRef) -> Result<bool, InterpError> {
         let destination = self.process.reserve_operand_destination(Register::X(0))?;
         let Some(ctx) = self.proc_ctx.as_deref() else {
             return Ok(false);
@@ -19678,7 +19637,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 &backend,
                 self.bif_table,
                 Some(atom.clone()),
-                prepared_scope,
+                None,
                 None,
             )
         })?;
@@ -19722,7 +19681,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         site: DispatchSite,
         is_tail: bool,
         original_lender: Option<&ExecutionModuleDispatchBorrow>,
-        prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
     ) -> Result<DispatchStep, InterpError> {
         debug_assert_eq!(dest_arity, arity);
         trace_dispatch(
@@ -19755,7 +19713,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             && !semantic.workspace.has_instruction_barrier()
                     })
             })
-            && self.try_inline_fixed_counter_add(bif_ref, prepared_scope)?
+            && self.try_inline_fixed_counter_add(bif_ref)?
         {
             return self.advance_after_intercept(false);
         }
@@ -19937,16 +19895,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         dest: &ExtFunc,
         module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        self.op_call_ext_with_prepared_scope(arity, dest, module, None)
-    }
-
-    fn op_call_ext_with_prepared_scope(
-        &mut self,
-        arity: &u32,
-        dest: &ExtFunc,
-        module: &ExecutionModuleDispatchBorrow,
-        prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
-    ) -> Result<DispatchStep, InterpError> {
         if self.retained_external_caller_requires_materialization() {
             return Err(self.request_retained_external_materialization(true));
         }
@@ -19999,7 +19947,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 process_bif: dest.process_bif_index(),
             },
             None,
-            prepared_scope,
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => {
@@ -20393,7 +20340,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 process_bif: dest.process_bif_index(),
             },
             Some(module),
-            None,
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => {

@@ -192,8 +192,6 @@ enum SafeArtifactLoadError {
     IntegerProductCommitment,
     #[error("selected term artifact ABI or layout differs from this physical provider")]
     TermProductCommitment,
-    #[error("prepared-effect artifact provider is not connected yet")]
-    PreparedEffectLoopUnavailable,
     #[error("artifact target is not the exact baseline x86_64 Linux target")]
     UnsupportedTarget,
     #[error("artifact object cannot be parsed: {0}")]
@@ -1093,11 +1091,6 @@ pub(super) struct TextArtifact {
         dreamvm_native_code::Fingerprint,
         dreamvm_native_code::Fingerprint,
     )>,
-    #[cfg(feature = "prepared-effect-loop-jit")]
-    prepared_effect_loop_commitment: Option<(
-        dreamvm_native_code::Fingerprint,
-        dreamvm_native_code::Fingerprint,
-    )>,
 }
 
 #[cfg(feature = "execution-word-jit")]
@@ -1118,51 +1111,6 @@ impl TextArtifact {
             .machine_child_commitment
             .as_ref()
             .is_none_or(|(key, _)| *key != text_artifact_digest(self))
-        {
-            return None;
-        }
-        let definition = self
-            .descriptor
-            .definitions()
-            .iter()
-            .find(|definition| definition.identity() == identity)?;
-        let start = usize::try_from(definition.text_offset()).ok()?;
-        let length = usize::try_from(definition.code_size()).ok()?;
-        if length == 0 {
-            return None;
-        }
-        self.text.bytes().get(start..start.checked_add(length)?)
-    }
-}
-
-#[cfg(feature = "prepared-effect-loop-jit")]
-impl TextArtifact {
-    pub(super) fn qualified_prepared_effect_loop_entry(
-        &self,
-        packet: &dreamvm_native_statepoint::PreparedEffectLoopPlan,
-    ) -> Option<&[u8]> {
-        let (plan, layout) = self.prepared_effect_loop_commitment?;
-        if plan != dreamvm_native_code::Fingerprint::new(*packet.fingerprint())
-            || layout
-                != crate::execution_word_lowering::prepared_effect_loop::
-                    prepared_effect_loop_layout_fingerprint()
-        {
-            return None;
-        }
-        self.prepared_effect_loop_entry_bytes(dreamvm_native_code::NativeFunctionIdentity::new(
-            packet.execution().source.entry.0,
-            dreamvm_native_code::NativeFunctionRole::PreparedBifEffectLoopEntry,
-        ))
-    }
-
-    pub(super) fn prepared_effect_loop_entry_bytes(
-        &self,
-        identity: dreamvm_native_code::NativeFunctionIdentity,
-    ) -> Option<&[u8]> {
-        if self.descriptor.product()
-            != dreamvm_native_code::NativeExecutionProduct::PreparedBifEffectLoopAbi21
-            || identity.role()
-                != dreamvm_native_code::NativeFunctionRole::PreparedBifEffectLoopEntry
         {
             return None;
         }
@@ -4153,27 +4101,10 @@ fn seal_artifact_draft_with_join_mutation(
     } else {
         None
     };
-    #[cfg(feature = "prepared-effect-loop-jit")]
-    let prepared_effect_loop_commitment = if descriptor.product()
-        == dreamvm_native_code::NativeExecutionProduct::PreparedBifEffectLoopAbi21
-    {
-        let key = dreamvm_native_code::PersistentArtifactKey::decode_canonical(
-            descriptor.canonical_key(),
-        )
-        .map_err(|_| SafeArtifactLoadError::PreparedEffectLoopUnavailable)?;
-        Some(
-            key.prepared_bif_effect_loop_fingerprints()
-                .map_err(|_| SafeArtifactLoadError::PreparedEffectLoopUnavailable)?,
-        )
-    } else {
-        None
-    };
     let artifact = Arc::new(TextArtifact {
         machine_child_commitment: None,
         #[cfg(feature = "scoped-term-control-jit")]
         term_commitment,
-        #[cfg(feature = "prepared-effect-loop-jit")]
-        prepared_effect_loop_commitment,
         descriptor,
         text,
         material,
@@ -4475,25 +4406,6 @@ fn load_parts_with_hooks(
             {
                 return Err(SafeArtifactLoadError::TermProductCommitment);
             }
-        }
-        #[cfg(feature = "prepared-effect-loop-jit")]
-        NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
-            use crate::execution_word_lowering::prepared_effect_loop::{
-                prepared_effect_loop_layout_fingerprint, prepared_effect_loop_provider_requirements,
-            };
-            let (_, layout) = manifest
-                .key()
-                .prepared_bif_effect_loop_fingerprints()
-                .map_err(|_| SafeArtifactLoadError::PreparedEffectLoopUnavailable)?;
-            if layout != prepared_effect_loop_layout_fingerprint()
-                || manifest.abi() != prepared_effect_loop_provider_requirements()
-            {
-                return Err(SafeArtifactLoadError::PreparedEffectLoopUnavailable);
-            }
-        }
-        #[cfg(not(feature = "prepared-effect-loop-jit"))]
-        NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
-            return Err(SafeArtifactLoadError::PreparedEffectLoopUnavailable);
         }
     }
     if manifest.key().dimensions().target != TargetSpec::baseline_x86_64_linux() {

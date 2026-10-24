@@ -88,8 +88,6 @@ user-io-latin1-consumer-bench = ["beam"]
 mailbox-await-bench = ["beam"]
 # Owning-crate fixed-work consumer for prepared ordinary-send trace retries.
 prepared-send-trace-cursor-bench = ["beam"]
-# Private original-dispatcher consumer for prepared effect loop callouts.
-prepared-effect-loop-jit = ["beam", "dreamvm-interp/prepared-effect-loop-jit"]
 # Test-only race-window fault injection (HOP 8). Forwards to the resources module
 # plus the process-crate stage hook so the retained stage, status, wake, and
 # ingest delay seams exist. OFF by default. The shipped scheduler hot path is

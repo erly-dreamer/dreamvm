@@ -1042,10 +1042,6 @@ fn independently_enumerated_identity_dimensions(
         );
 
         let recipe_members = match &definition.recipe {
-            #[cfg(feature = "prepared-effect-loop-jit")]
-            ArtifactEmissionRecipe::PreparedEffectLoopEntry { .. }
-            | ArtifactEmissionRecipe::PreparedEffectLoopBody { .. }
-            | ArtifactEmissionRecipe::PreparedEffectLoopCallout { .. } => None,
             ArtifactEmissionRecipe::IntegerBody { members, .. }
             | ArtifactEmissionRecipe::RecursionBody { members, .. }
             | ArtifactEmissionRecipe::FusedCall { members, .. }
@@ -3124,12 +3120,6 @@ fn complete_product_emission_consumes_every_canonical_recipe_shape() {
                 ArtifactEmissionRecipe::TermEntry { .. } => "term-entry",
                 ArtifactEmissionRecipe::TermBody { .. } => "term-body",
                 ArtifactEmissionRecipe::TermThunk { .. } => "term-thunk",
-                #[cfg(feature = "prepared-effect-loop-jit")]
-                ArtifactEmissionRecipe::PreparedEffectLoopEntry { .. } => "effect-loop-entry",
-                #[cfg(feature = "prepared-effect-loop-jit")]
-                ArtifactEmissionRecipe::PreparedEffectLoopBody { .. } => "effect-loop-body",
-                #[cfg(feature = "prepared-effect-loop-jit")]
-                ArtifactEmissionRecipe::PreparedEffectLoopCallout { .. } => "effect-loop-callout",
                 ArtifactEmissionRecipe::IntegerBody { .. } => "integer-body",
                 ArtifactEmissionRecipe::IntegerEntryWrapper { .. } => "integer-wrapper",
             });

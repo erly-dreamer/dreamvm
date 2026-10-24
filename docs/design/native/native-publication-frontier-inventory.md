@@ -9,10 +9,11 @@ deletion obligations; current activation is described by the
 The owning-term LegacyOwningAbi12 and per-hook publication authority are
 removed. The VM-local service, exact generation owner, artifact binding, and
 bounded integer invocation implement the selected ABI 2.1 capability under
-the existing execution-word default. Retired integer discriminator 2 rejects;
-other historical product encodings remain unchanged. Scoped
-term-control and prepared-effect experiments qualify only their actual surface;
-general same-pid statepoints and reentry, broad native lifecycle, S4 and
+the existing execution-word default. Retired integer discriminator 2 and
+rejected prepared-effect discriminator 8 are unknown; role codes 21 through
+23 are unknown as well. Scoped term-control qualifies only its actual surface;
+the ADR 0057 prepared-effect candidate was rejected and deleted. General
+same-pid statepoints and reentry, broad native lifecycle, S4 and
 original-basket recovery remain open. Final default product qualification is
 separate from frozen prototype measurements.
 

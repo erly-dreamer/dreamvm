@@ -107,10 +107,12 @@ comparison and reusable readers also remove repeated work at an actual
 consumer. These are stronger design signals than a new isolated capability
 which preserves the same expensive transaction around every operation.
 
-Specialized prepared effects can be valid loop hoisting. They do not solve
-general term-bearing calls, compiler construction, mailbox transitions, or
-arbitrary reentry. Avoid benchmark-MFA shortcuts, persistent proof caches,
-parallel result authorities, and a new prepared type for every symptom.
+Specialized prepared effects can be valid loop hoisting, but the concrete
+source-derived `counters:add/3` loop evaluated under ADR 0057 was substantially
+slower and has been deleted. Prepared effects do not solve general term-bearing
+calls, compiler construction, mailbox transitions, or arbitrary reentry. Avoid
+benchmark-MFA shortcuts, persistent proof caches, parallel result authorities,
+and a new prepared type for every symptom.
 
 ## Distinguish necessary handoffs from ordinary work
 

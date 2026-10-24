@@ -3,9 +3,9 @@
 Status: Proposed
 Date: 2026-10-18
 
-Supersedes: ADR 0053 (execution-word integer native product), ADR 0054
-(scoped term-control native product) and ADR 0057 (prepared BIF effects in
-native loops). ADRs 0055 and 0056 remain rejection records.
+Supersedes: ADR 0053 (execution-word integer native product) and ADR 0054
+(scoped term-control native product). ADRs 0055, 0056, and 0057 remain
+rejection records.
 
 Amends: ADR 0050 (link cells as binding consumers, borrowed in-slot bindings,
 slot-barrier retirement, lease borrowing). Clarifies: ADR 0048 (a native stack
@@ -38,8 +38,9 @@ The native boundary was 55 percent of the basket's mean instruction gap in the
   generated code at all.
 
 ADRs 0054 to 0057 tried shape-specific products. 0055 regressed its row, 0056
-was rejected under a since-removed threshold, and 0057 stays default-off. Each
-kept the expensive boundary for every shape it did not name.
+was rejected under a since-removed threshold, and 0057 was rejected and its
+product deleted. Each kept the expensive boundary for every shape it did not
+name.
 
 The current integer product now runs Direct entry in the dispatcher's slot,
 refills a quiet budget in that slot, and retains one typed bank across real
@@ -360,10 +361,10 @@ re-measured against the design's projections.
 - host-loop emulation;
 - the per-call entry-cost derivation;
 - the per-call cold-entry and trace-lock probes;
-- `ExecutionWordIntegerMachineChildAbi21`, `ScopedTermControlAbi30`,
-  `PreparedBifEffectLoopAbi21` and `LegacyOwningAbi12`;
-- the `scoped-term-control-jit`, `prepared-effect-loop-jit`,
-  `nested-native-callers-consumer` and `unsafe-jit` features;
+- `ExecutionWordIntegerMachineChildAbi21`, `ScopedTermControlAbi30`, and
+  `LegacyOwningAbi12`;
+- the `scoped-term-control-jit`, `nested-native-callers-consumer`, and
+  `unsafe-jit` features;
 - helper catalog v1.
 
 The design's section 7 lists files and sizes.

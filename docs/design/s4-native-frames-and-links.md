@@ -70,7 +70,8 @@ existing `execution-word-jit` default. One qualified already-loaded user-module
 CallExt source can call one closed integer child without the host dispatch
 loop. Retired integer ABI 2.0 and its temporary selector are removed. The
 completed-CLIF and sealed-object proofs remain required. Scoped term-control
-ABI 3.0 and prepared-effect products keep their independent contracts.
+ABI 3.0 keeps its separate contract. The prepared-effect product in ADR 0057
+was rejected and deleted.
 
 The capability accepts a measured cross-module gain alongside control costs
 and uncertainty. Its source selection does not qualify the final ordinary
@@ -198,9 +199,8 @@ no consumer in the integer product).
 small arithmetic and comparisons, `select_val` on smalls, local `call` and
 `call_only` of arity 1 or 2 inside one recursion SCC, and one-word Y frames.
 Everything else is refused: funs, `apply`, receive, send, non-SCC local calls,
-compound values in registers that the code inspects, and every BIF loop
-except the default-off ADR 0057 product. The basket rows that matter need only
-three widenings (section 2.6).
+compound values in registers that the code inspects, and every BIF loop. The
+basket rows that matter need only three widenings (section 2.6).
 
 ### 1.5 What the deleted products already proved
 
@@ -892,7 +892,7 @@ after, and Y words already live in the segment.
 | 1 | `REVALIDATE` (epoch moved: admission and observed epoch) | no | Interrupt exit on an unrelated load |
 | 2 | `LINK_MISS(site)` | no | host `calls.iter().find` and projections |
 | 3 | `GROW_STACK(words)` | no | none (segment growth, `max_heap_size`) |
-| 4 | `BIF(site or target, args)` stateless and env BIFs, guard and body forms | no | host loop BIF projections, ADR 0057 prepared effect |
+| 4 | `BIF(site or target, args)` stateless and env BIFs, guard and body forms | no | host loop BIF projections; the ADR 0057 callout was rejected and deleted |
 | 5 | `GC_BIF(site, args, live)` | yes | interpreter `gc_bif` |
 | 6 | `TEST_HEAP(need, live)` | yes | S2 `test_heap` reservation from native code |
 | 7 | `PUT_LIST(h, t)`, `PUT_TUPLE(site)` | no | S2 `try_append_cons`, `try_append_tuple` |
@@ -1101,9 +1101,9 @@ Interop checks for the stage are those listed in the
 [ADR 0062](../decisions/0062-native-stack-links-and-helpers.md), Proposed:
 
 - supersedes ADR 0053 (the integer product, its "no external imports or helper
-  relocations" rule, and its lease consumption per native entry), ADR 0054
-  (scoped term control, ABI 3.0) and ADR 0057 (prepared BIF effect loops,
-  ABI 2.1);
+  relocations" rule, and its lease consumption per native entry) and ADR 0054
+  (scoped term control, ABI 3.0);
+- records ADR 0057 as an already rejected and deleted candidate;
 - keeps ADRs 0055 and 0056 as rejected records: they are the evidence that a
   shape-specific product keeps the expensive boundary everywhere else;
 - amends ADR 0050: link cells are binding consumers; in-slot activations
@@ -1132,8 +1132,7 @@ boundaries change.
 | Host emulation | `ScalarCalls`, `prepare_scalar_calls`, `scalar_leaf`, Forward and FixedCounter projections (`execution_word_invocation.rs:465-622`, `:966-1058`); the host use of `try_binary_operation` |
 | Per-call facts | `external_call_entry_cost` per call (`selected_native_entry.rs:3434-3491`), native `site_facts` packing (`activated_module.rs:98`, `:305-320`) |
 | ADR 0054 product | feature `scoped-term-control-jit`; `term_invocation.rs` (346), `term_control.rs` lowering (1,095), `term_entry_adapter.rs` (344), the term text provider, interp `selected_native_term_control.rs` (2,284), statepoint `term_control.rs` (704), `run_dispatcher_with_native_term_entry`'s term arm |
-| ADR 0057 product | feature `prepared-effect-loop-jit`; `prepared_effect_loop.rs` (433), `prepared_effect_loop_body.rs` (1,326), invocation `prepared_effect_loop.rs` (628), `prepared_effect_loop_text_provider.rs` (446), its law tests, interp `selected_native_entry.rs` gated section (about 1,470), statepoint `prepared_effect_loop.rs` (1,519), the sched arm |
-| Residual features and products | `nested-native-callers-consumer` and its bin; `unsafe-jit` legacy inspection forwarding through sched, facade and CLI; `LegacyOwningAbi12`, `ScopedTermControlAbi30`, `PreparedBifEffectLoopAbi21`, `ExecutionWordIntegerMachineChildAbi21`; helper catalog v1 (`helper.rs`, replaced by v2) |
+| Residual features and products | `nested-native-callers-consumer` and its bin; `unsafe-jit` legacy inspection forwarding through sched, facade and CLI; `LegacyOwningAbi12`, `ScopedTermControlAbi30`, `ExecutionWordIntegerMachineChildAbi21`; helper catalog v1 (`helper.rs`, replaced by v2) |
 | Per-call probing | the native-service cold-entry probe under the VM-wide mutex for sites that have a native state (`native_code_service.rs:2646`); the trace `RwLock` read per nomination |
 
 ## 8. Test plan

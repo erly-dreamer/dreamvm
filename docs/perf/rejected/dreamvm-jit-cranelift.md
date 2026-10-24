@@ -1,5 +1,41 @@
 # dreamvm-jit-cranelift rejected performance changes
 
+## Prepared BIF effects in source-derived native loops
+
+- **Idea:** Replace repeated host setup around `counters:add/3` with a
+  source-derived native counter loop and an invocation-scoped BIF effect.
+- **Verdict:** Slower. Delete the direct default-off feature and the complete
+  product, provider, artifact, and invocation boundary. Product discriminant 8
+  and role codes 21 through 23 now decode as unknown. The ordinary fixed-counter
+  projection and its shared BIF primitive remain.
+- **Evidence:** On 2026-10-24, the real `subsys_counters:run(4, 3000000)` CLI
+  workload returned `{4,3000000,12000000}` in every observation. Seven A/A
+  and seven interleaved A/B repetitions measured median child CPU increasing
+  from 1.076426 s to 10.882076 s (+910.95%). User instructions increased
+  750.59% (about 8.506x). A/A CPU drift was -0.827%. The candidate enabled
+  only the JIT crate's direct `prepared-effect-loop-jit` feature over the
+  ordinary release baseline. Toolchain and paired measurement controls are in
+  the [2026-10-24 runtime cost campaign](../runs/runtime-cost-refresh-2026-10-24.md).
+  This is one direct CLI counter row; S4 and append were not measured, and no
+  original-basket recovery claim follows from it.
+- **Replay:** Rebuild the ordinary release binary and the candidate with only
+  the JIT crate's direct `prepared-effect-loop-jit` feature from their source
+  states. Use the same fixture, expected stdout, and selected core:
+
+  ```console
+  python3 scripts/perf-fixed-compare.py --baseline <ordinary-binary> \
+    --candidate <candidate-binary> --cpu <selected-core> --reps 7 \
+    --task-cpu wait4-total --output <outside-repo-result.json> \
+    --expected-stdout <expected-output> -- run subsys_counters.beam \
+    subsys_counters:run/2 4 3000000 --pa <fixture-dir>
+  ```
+- **Source:** [ADR 0057](../../decisions/0057-prepared-bif-effects-in-native-loops.md)
+  records the rejected design and its limits. The candidate implementation
+  was deleted; use source history only if reconstructing the measured peer.
+- **Reopen when:** A materially different mechanism has its own decision,
+  semantic qualification, and matched complete-consumer comparison against the
+  then-current ordinary product.
+
 ## Short scalar leaves through the current ready-callee boundary
 
 - **Idea:** Enable short scalar-leaf nomination and readiness while disabling

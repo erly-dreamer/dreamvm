@@ -2002,7 +2002,6 @@ impl ProcessImpl {
         context: &dreamvm_process::ProcessTermContext<'_>,
         table: &dreamvm_bif_erlang::BifTable,
         atom_table: &dreamvm_atom_table::AtomTable,
-        prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
     ) -> Result<
         Option<(
             PreparedResidentStatelessBifTarget,
@@ -2097,7 +2096,7 @@ impl ProcessImpl {
                             &term_backend,
                             table,
                             prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
-                            prepared_scope,
+                            None,
                             None,
                         )
                     })

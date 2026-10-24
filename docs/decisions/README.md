@@ -64,7 +64,7 @@ keeps the current direction clear while preserving useful prior reasoning.
 - [0054: Select the scoped term-control native product](0054-scoped-term-control-native-product.md) (accepted contract; selects distinct ABI 3.0, source plan, original helper lender and closed entry/body/thunk graph; invocation and performance acceptance remain pending)
 - [0055: Select mixed scalar and canonical CallExt regions](0055-mixed-scalar-canonical-callext-regions.md) (rejected: slower on the complete counter row; implementation deleted)
 - [0056: Execute complete borrowed native loop regions](0056-complete-borrowed-native-loops.md) (rejected under a since-removed 20 percent rule; open for re-evaluation)
-- [0057: Use prepared BIF effects in source-derived native loops](0057-prepared-bif-effects-in-native-loops.md) (accepted bounded default-off evaluation; implementation and promotion pending)
+- [0057: Use prepared BIF effects in source-derived native loops](0057-prepared-bif-effects-in-native-loops.md) (rejected as slower; candidate implementation deleted)
 
 - [0058: Deliver Rust interop and performance together](0058-deliver-interop-and-performance-together.md) (accepted planning direction; gives both equal shipping priority, establishes an early interpreted same-pid consumer, reopens measured physical choices, and retains current ownership and safety evidence without selecting a new layout)
 - [0060: Qualify process storage per segment and per mint](0060-slot-scoped-storage-access.md) (accepted; one storage segment per exclusive scope, holder words qualified once when they enter it, fitting cons and tuple construction without root admission, one per-instruction obligations word; amends ADR 0041's projection sentence)

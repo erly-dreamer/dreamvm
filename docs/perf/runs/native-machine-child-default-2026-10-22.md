@@ -10,7 +10,12 @@ broad native lifecycle acceptance or original-basket recovery.
 
 The selected product admits one qualified already-loaded user-module CallExt
 source calling one closed integer child under the original binding, root and
-runtime owners. Completed-CLIF and sealed-object proof remain mandatory. Retired integer ABI 2.0 discriminant 2 is rejected; selected ABI 2.1 uses 10. Scoped term-control ABI 3.0 and prepared-effect products remain separate. Cold/refused admission, multiple-source callers, nested external children and
+runtime owners. Completed-CLIF and sealed-object proof remain mandatory.
+Retired integer ABI 2.0 discriminant 2 is rejected; selected ABI 2.1 uses 10.
+Scoped term-control ABI 3.0 remains a separate product. At this report date,
+the prepared-effect candidate was a separate experiment; ADR 0057 later
+rejected and deleted it. Cold/refused admission, multiple-source callers,
+nested external children and
 binary/BIF operations retain genuine host consumers. Broader ADR 0062 remains
 open. The integrating root owns this bounded acceptance decision.
 

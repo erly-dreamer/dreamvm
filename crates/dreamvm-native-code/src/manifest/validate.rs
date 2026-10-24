@@ -174,28 +174,9 @@ impl ArtifactManifest {
                     | NativeFunctionRole::ExecutionWordIntegerBody
             )
         };
-        let prepared_effect_role = |role| {
-            matches!(
-                role,
-                NativeFunctionRole::PreparedBifEffectLoopEntry
-                    | NativeFunctionRole::PreparedBifEffectLoopBody
-                    | NativeFunctionRole::PreparedBifEffectCallout
-            )
-        };
         match self.key.dimensions().product {
             NativeExecutionProduct::ScopedTermControlAbi30 => {}
             NativeExecutionProduct::LegacyOwningAbi12 => {
-                if self.definitions.iter().any(|definition| {
-                    selected_product_role(definition.identity.role())
-                        || prepared_effect_role(definition.identity.role())
-                }) {
-                    return Err(ArtifactManifestError::IntegerProductGraph);
-                }
-            }
-            NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
-                self.validate_integer_graph(AbiLayout::new(32, 8), AbiLayout::new(112, 8))?;
-            }
-            NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
                 if self
                     .definitions
                     .iter()
@@ -203,6 +184,9 @@ impl ArtifactManifest {
                 {
                     return Err(ArtifactManifestError::IntegerProductGraph);
                 }
+            }
+            NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
+                self.validate_integer_graph(AbiLayout::new(32, 8), AbiLayout::new(112, 8))?;
             }
         }
         Ok(())
@@ -213,16 +197,6 @@ impl ArtifactManifest {
         code_layout: AbiLayout,
         frame_layout: AbiLayout,
     ) -> Result<(), ArtifactManifestError> {
-        if self.definitions.iter().any(|definition| {
-            matches!(
-                definition.identity.role(),
-                NativeFunctionRole::PreparedBifEffectLoopEntry
-                    | NativeFunctionRole::PreparedBifEffectLoopBody
-                    | NativeFunctionRole::PreparedBifEffectCallout
-            )
-        }) {
-            return Err(ArtifactManifestError::IntegerProductGraph);
-        }
         if self.definitions.len() != 2 || self.relocations.len() != 1 {
             return Err(ArtifactManifestError::IntegerProductGraph);
         }
@@ -280,24 +254,12 @@ impl ArtifactManifest {
     }
 
     fn validate_scoped_product_graph(&self) -> Result<(), ArtifactManifestError> {
-        let prepared_effect_product = matches!(
-            self.key.dimensions().product,
-            crate::NativeExecutionProduct::PreparedBifEffectLoopAbi21
-        );
         let scoped_role = |role| {
             matches!(
                 role,
                 NativeFunctionRole::ScopedTermControlEntry
                     | NativeFunctionRole::ScopedTermControlBody
                     | NativeFunctionRole::ScopedTermControlOperationThunk
-            )
-        };
-        let prepared_effect_role = |role| {
-            matches!(
-                role,
-                NativeFunctionRole::PreparedBifEffectLoopEntry
-                    | NativeFunctionRole::PreparedBifEffectLoopBody
-                    | NativeFunctionRole::PreparedBifEffectCallout
             )
         };
         let (entry_role, body_role, thunk_role, graph_error, fixed_layouts) =
@@ -318,26 +280,10 @@ impl ArtifactManifest {
                         ]),
                     )
                 }
-                crate::NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
-                    self.key
-                        .prepared_bif_effect_loop_fingerprints()
-                        .map_err(|_| ArtifactManifestError::PreparedEffectLoopProductGraph)?;
-                    (
-                        NativeFunctionRole::PreparedBifEffectLoopEntry,
-                        NativeFunctionRole::PreparedBifEffectLoopBody,
-                        NativeFunctionRole::PreparedBifEffectCallout,
-                        ArtifactManifestError::PreparedEffectLoopProductGraph,
-                        Some([
-                            AbiLayout::new(48, 8),
-                            AbiLayout::new(24, 4),
-                            AbiLayout::new(128, 8),
-                        ]),
-                    )
-                }
                 crate::NativeExecutionProduct::ExecutionWordIntegerMachineChildAbi21 => {
                     for definition in &self.definitions {
                         let role = definition.identity.role();
-                        if scoped_role(role) || prepared_effect_role(role) {
+                        if scoped_role(role) {
                             return Err(ArtifactManifestError::ScopedTermProductGraph);
                         }
                     }
@@ -346,7 +292,7 @@ impl ArtifactManifest {
                 crate::NativeExecutionProduct::LegacyOwningAbi12 => {
                     for definition in &self.definitions {
                         let role = definition.identity.role();
-                        if scoped_role(role) || prepared_effect_role(role) {
+                        if scoped_role(role) {
                             return Err(ArtifactManifestError::ScopedTermProductGraph);
                         }
                     }
@@ -403,13 +349,7 @@ impl ArtifactManifest {
                 return Err(graph_error.clone());
             }
         }
-        if entry_calls != 1
-            || if prepared_effect_product {
-                body_calls != 1
-            } else {
-                body_calls == 0
-            }
-        {
+        if entry_calls != 1 || body_calls == 0 {
             return Err(graph_error);
         }
         if let Some(expected_layouts) = fixed_layouts {

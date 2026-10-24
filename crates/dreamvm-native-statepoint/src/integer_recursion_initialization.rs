@@ -199,25 +199,6 @@ pub(crate) fn prove_term_control_initialization_with_facts<'a>(
     Ok(BorrowedIntegerRecursionInitialization { execution, states })
 }
 
-pub(crate) fn prove_integer_recursion_initialization_with_facts<'a>(
-    module: &DreamModule,
-    function: &FunctionIr,
-    facts: &FunctionFacts,
-    execution: &'a CompilerExecutionIr,
-) -> Result<BorrowedIntegerRecursionInitialization<'a>, IntegerRecursionInitializationRejection> {
-    let canonical = module
-        .functions
-        .iter()
-        .find(|candidate| {
-            candidate.entry == function.entry
-                && candidate.name == function.name
-                && candidate.arity == function.arity
-        })
-        .ok_or(IntegerRecursionInitializationRejection::Semantic)?;
-    let states = prove_initialization_dataflow(module, canonical, facts, false)?;
-    Ok(BorrowedIntegerRecursionInitialization { execution, states })
-}
-
 fn prove_initialization(
     module: &DreamModule,
     function: &FunctionIr,

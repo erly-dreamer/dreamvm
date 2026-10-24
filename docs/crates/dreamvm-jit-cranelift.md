@@ -1,10 +1,11 @@
 # dreamvm-jit-cranelift
 
 `dreamvm-jit-cranelift` lowers supported `dreamvm-ir::DreamModule` regions
-to closed native objects with Cranelift. Admission, artifact inspection and the selected prepared producer remain
-available. The selected private bridge supplies actual binding and invocation
-consumers under the original resident execution loan. BEAM semantics and reduction costs remain canonical
-interpreter definitions. Unsupported regions produce typed admission errors.
+to closed native objects with Cranelift. Admission and artifact inspection
+remain available. The selected private bridges supply actual binding and
+invocation consumers under the original resident execution loan. BEAM
+semantics and reduction costs remain canonical interpreter definitions.
+Unsupported regions produce typed admission errors.
 
 Applications normally reach the JIT through `dreamvm` or the `dreamvm-native`
 runtime facade. The crate's direct API is for runtime composition, diagnostics,
@@ -18,8 +19,9 @@ user-module CallExt child. Retired ABI 2.0 artifacts are rejected; its emission,
 layout and invocation alternatives and temporary experiment selector are
 removed. Interpreter-only builds retain `--no-default-features`. Completed-CLIF
 qualification and the sealed finished-object proof remain mandatory before
-integer text can execute. Scoped term-control ABI 3.0 and prepared-effect
-products retain their genuine consumers and independent contracts.
+integer text can execute. Scoped term-control ABI 3.0 retains its separate
+contract. The ADR 0057 prepared-effect candidate was rejected and deleted; its
+product and role identities are unrecognized.
 
 This selects bounded capability with an explicit gain/cost tradeoff. Frozen
 prototype measurements do not qualify the final ordinary default composition;
@@ -40,7 +42,7 @@ All generated Small result guards use the term owner's canonical signed
 i60 bounds. Overflow beyond that range returns to the original bytecode
 before publishing a noncanonical immediate, including values that fit the
 selected word's spare payload bits. The existing artifact admission schema
-changes with this policy for static, integer and prepared-effect providers.
+changes with this policy for static and integer providers.
 Exact schema validation rejects artifacts compiled with the former wider
 range; native context layouts and their ABI versions are unchanged. Scoped
 term-control text delegates original operations to the runtime helper without
@@ -462,10 +464,9 @@ emission and projection, static keys, and opt-in `NativeDiagnosticBatch`.
 Runtime composition uses the native code-service factories. The default
 `execution-word-jit` feature selects bounded ABI 2.1 execution;
 `--no-default-features` keeps interpreter execution. The default-off
-`scoped-term-control-jit` and `prepared-effect-loop-jit` features retain their
-independent consumers. `unsafe-jit` remains inspection forwarding and supplies
-no generated execution entry. No feature permits raw owner reconstruction or
-parallel BEAM semantics.
+`scoped-term-control-jit` retains its independent default-off consumer.
+`unsafe-jit` remains inspection forwarding and supplies no generated execution
+entry. No feature permits raw owner reconstruction or parallel BEAM semantics.
 
 Bounded integer execution is partial region coverage. Broader generated
 execution, native lifecycle, general same-pid reconstruction and original

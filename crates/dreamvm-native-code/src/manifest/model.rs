@@ -606,8 +606,6 @@ pub enum ArtifactManifestError {
     UnsupportedProduct(crate::NativeExecutionProduct),
     /// The selected integer product lacks its exact entry/body/relocation graph.
     IntegerProductGraph,
-    /// The prepared-effect loop lacks its exact entry/body/callout graph.
-    PreparedEffectLoopProductGraph,
     /// The scoped term product lacks its exact entry/body/thunk graph.
     ScopedTermProductGraph,
     /// The fixed manifest prefix did not match.

@@ -13,7 +13,7 @@
 //! - `lowering`: `lower_body`, `emit_instrs`, and native-target planning.
 //! - `patterns`, `recursion`, `lattice`, `fixnum`, `helper_call`: shapes and
 //!   emitters the lowerer draws on.
-//! - the integer, term, and prepared-effect-loop text providers.
+//! - the integer and term text providers.
 
 #![allow(clippy::result_large_err)]
 // Several internal helpers (emit_move, materialize_two, materialize_one)
@@ -152,6 +152,4 @@ mod tests;
 
 pub(crate) mod integer_machine_child_proof;
 pub(crate) mod integer_text_provider;
-#[cfg(feature = "prepared-effect-loop-jit")]
-pub(crate) mod prepared_effect_loop_text_provider;
 pub(crate) mod term_text_provider;

@@ -174,8 +174,8 @@ implemented generation-seal prerequisite without creating a service request.
 - `LegacyOwningAbi12` is recognizable historical metadata. Native ABI major 2 and
   `ExecutionWordV1` are reservations without an exact minor, provider-layout,
   statepoint, serialized, or executable tuple.
-- Product discriminators 4 through 7 remain unrecognized. Manifest role
-  codes 12 through 20 remain unknown.
+- Product discriminators 4 through 8 remain unrecognized. Manifest role
+  codes 12 through 23 remain unknown.
 - Artifact-key-v2 carries the exact product once. Manifest-v1 embeds the
   complete key and remains the sole owner of one `ArtifactAbiRequirements`
   record; the key does not duplicate runtime/code/frame prefix requirements.

@@ -37,20 +37,6 @@ pub(super) enum ArtifactCallConvention {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 pub(super) enum ArtifactEmissionRecipe {
-    #[cfg(feature = "prepared-effect-loop-jit")]
-    PreparedEffectLoopEntry {
-        entry_label: u32,
-        body: NativeFunctionIdentity,
-    },
-    #[cfg(feature = "prepared-effect-loop-jit")]
-    PreparedEffectLoopBody {
-        entry_label: u32,
-        callout: NativeFunctionIdentity,
-    },
-    #[cfg(feature = "prepared-effect-loop-jit")]
-    PreparedEffectLoopCallout {
-        entry_label: u32,
-    },
     TermEntry {
         entry_label: u32,
         body: NativeFunctionIdentity,
@@ -521,10 +507,6 @@ impl ArtifactEmissionRecipe {
             Self::RecursionBody {
                 calling_convention, ..
             } => *calling_convention,
-            #[cfg(feature = "prepared-effect-loop-jit")]
-            Self::PreparedEffectLoopEntry { .. }
-            | Self::PreparedEffectLoopBody { .. }
-            | Self::PreparedEffectLoopCallout { .. } => ArtifactCallConvention::Standard,
             Self::TermEntry { .. }
             | Self::TermBody { .. }
             | Self::TermThunk { .. }
@@ -812,10 +794,6 @@ impl PreparedTextArtifactBuildDeclarations {
 
 fn prepared_recipe_members(recipe: &ArtifactEmissionRecipe) -> Option<&Vec<u32>> {
     match recipe {
-        #[cfg(feature = "prepared-effect-loop-jit")]
-        ArtifactEmissionRecipe::PreparedEffectLoopEntry { .. }
-        | ArtifactEmissionRecipe::PreparedEffectLoopBody { .. }
-        | ArtifactEmissionRecipe::PreparedEffectLoopCallout { .. } => None,
         ArtifactEmissionRecipe::IntegerBody { members, .. }
         | ArtifactEmissionRecipe::RecursionBody { members, .. }
         | ArtifactEmissionRecipe::FusedCall { members, .. }
@@ -1017,23 +995,6 @@ impl ArtifactModuleBindingArena {
                     signature
                         .params
                         .extend((0..scalars).map(|_| AbiParam::new(I32)));
-                    signature.returns.push(AbiParam::new(I32));
-                    signature
-                }
-                #[cfg(feature = "prepared-effect-loop-jit")]
-                ArtifactEmissionRecipe::PreparedEffectLoopEntry { .. }
-                | ArtifactEmissionRecipe::PreparedEffectLoopBody { .. } => {
-                    let mut signature = module_backend.make_signature();
-                    signature.call_conv = CallConv::SystemV;
-                    signature.params.extend([AbiParam::new(I64); 3]);
-                    signature.returns.push(AbiParam::new(I32));
-                    signature
-                }
-                #[cfg(feature = "prepared-effect-loop-jit")]
-                ArtifactEmissionRecipe::PreparedEffectLoopCallout { .. } => {
-                    let mut signature = module_backend.make_signature();
-                    signature.call_conv = CallConv::SystemV;
-                    signature.params.extend([AbiParam::new(I64); 2]);
                     signature.returns.push(AbiParam::new(I32));
                     signature
                 }

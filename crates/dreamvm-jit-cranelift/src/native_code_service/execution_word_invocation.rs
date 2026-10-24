@@ -15,9 +15,6 @@ use dreamvm_sched::{
 };
 use dreamvm_term::{DecodedExecutionWord, ExecutionWord, execution_word_proof};
 
-#[cfg(feature = "prepared-effect-loop-jit")]
-mod prepared_effect_loop;
-
 #[cfg(feature = "nested-native-callers-consumer")]
 mod nested_native_callers_consumer;
 #[cfg(feature = "nested-native-callers-consumer")]
@@ -104,48 +101,6 @@ impl NativeLocalCallEntryProbe for Executor {
         self.service.upgrade().is_some_and(|service| {
             service.ready_integer_entry_without_nomination(callable, entry_ip, arity)
         })
-    }
-
-    #[cfg(feature = "prepared-effect-loop-jit")]
-    fn should_nominate_prepared_effect_loop(
-        &self,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        entry_ip: usize,
-        arity: u32,
-        bifs: &BifTable,
-    ) -> bool {
-        let Some(service) = self.service.upgrade() else {
-            return false;
-        };
-        if service.selected_prepared_effect_loop_entry_ready(callable, entry_ip, arity) {
-            return true;
-        }
-
-        let product = dreamvm_native_code::NativeExecutionProduct::PreparedBifEffectLoopAbi21;
-        if service.observe_cold_product_entry(callable, entry_ip, arity, product) {
-            let declaration = service
-                .inner
-                .plan
-                .limits()
-                .artifact()
-                .prebuild_declaration();
-            let request = service.request_prepared_effect_loop_head(
-                callable.module().module(),
-                entry_ip,
-                arity,
-                bifs,
-                declaration,
-            );
-            let ready = matches!(&request, NativeTextRequest::Owned)
-                && service.prepared_effect_loop_entry_ready(callable, entry_ip, arity);
-            let pending = matches!(&request, NativeTextRequest::Pending(_));
-            service.observe_cold_product_result(callable, entry_ip, arity, &request, product);
-            drop(request);
-            if ready || pending {
-                return ready;
-            }
-        }
-        false
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
@@ -299,45 +254,6 @@ fn bind_requested_entry(
     }
 }
 
-#[cfg(feature = "prepared-effect-loop-jit")]
-fn bind_prepared_effect_loop_entry(
-    service: &NativeCodeService,
-    server: &mut dreamvm_code_server::CodeServer,
-    bifs: &BifTable,
-    request: &NativeLocalCallEntryRequest,
-) -> Option<CodeBindingLease> {
-    let product = dreamvm_native_code::NativeExecutionProduct::PreparedBifEffectLoopAbi21;
-    let head = Some((request.entry_ip(), request.arity()));
-    if let Ok(binding) =
-        service.bind_callable_product_head(server, request.callable(), head, Some(product))
-    {
-        return Some(binding);
-    }
-
-    let declaration = service
-        .inner
-        .plan
-        .limits()
-        .artifact()
-        .prebuild_declaration();
-    match service.request_prepared_effect_loop_head(
-        request.callable().module().module(),
-        request.entry_ip(),
-        request.arity(),
-        bifs,
-        declaration,
-    ) {
-        NativeTextRequest::Owned => service
-            .bind_callable_product_head(server, request.callable(), head, Some(product))
-            .ok(),
-        NativeTextRequest::Pending(waiter) => {
-            drop(waiter);
-            None
-        }
-        NativeTextRequest::Bypass(_) => None,
-    }
-}
-
 impl SelectedNativeExecutor for Executor {
     fn execution_available(&self) -> bool {
         if !cfg!(all(
@@ -441,21 +357,6 @@ impl SelectedNativeExecutor for Executor {
             });
             return Some(continuation.resume_in_scope(scope));
         }
-        #[cfg(feature = "prepared-effect-loop-jit")]
-        if !request.is_return_resume()
-            && request.entry_mode() == dreamvm_interp::NativeLocalCallEntryMode::PreparedEffectLoop
-        {
-            let service = self.service.upgrade()?;
-            let binding = scope.with_native_binding(|server, bifs| {
-                bind_prepared_effect_loop_entry(&service, server, bifs, &request)
-            });
-            let binding = binding.flatten()?;
-            drop(service);
-            return Some(prepared_effect_loop::enter_in_scope(
-                &mut scope, request, binding,
-            ));
-        }
-
         #[cfg(feature = "scoped-term-control-jit")]
         {
             let mode = request.entry_mode();
@@ -2322,26 +2223,18 @@ pub(super) mod observation {
         pub opaque_root_relocated: bool,
         pub opaque_return_alias: Option<bool>,
         pub exits: [u64; 5],
-        pub prepared_entries: u64,
-        pub prepared_effects: u64,
-        pub prepared_resumes: u64,
-        pub prepared_budget_yields: u64,
-        pub effects_at_first_prepared_budget_yield: Option<u64>,
-        pub prepared_scope_retirements: u64,
-        pub scope_retirements_at_first_prepared_resume: Option<u64>,
     }
     #[derive(Clone, Copy)]
     struct Watch {
         source: Option<RawBeamSha256>,
         capacity: usize,
         term_head: Option<(usize, u32)>,
-        prepared_head: Option<(usize, u32)>,
         opaque_identity: Option<u64>,
         counts: Counts,
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,term_head:None,prepared_head:None,opaque_identity:None,counts:Counts{entered_child_stop:None,calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,opaque_alias_observations:0,opaque_aliases_valid:true,opaque_root_relocated:false,opaque_return_alias:None,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
+            source:None,capacity:256,term_head:None,opaque_identity:None,counts:Counts{entered_child_stop:None,calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,opaque_alias_observations:0,opaque_aliases_valid:true,opaque_root_relocated:false,opaque_return_alias:None,exits:[0;5]}
         }) };
     }
     pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
@@ -2349,7 +2242,6 @@ pub(super) mod observation {
             source: Some(source),
             capacity,
             term_head: None,
-            prepared_head: None,
             opaque_identity: None,
             counts: Counts {
                 entered_child_stop: None,
@@ -2366,13 +2258,6 @@ pub(super) mod observation {
                 opaque_root_relocated: false,
                 opaque_return_alias: None,
                 exits: [0; 5],
-                prepared_entries: 0,
-                prepared_effects: 0,
-                prepared_resumes: 0,
-                prepared_budget_yields: 0,
-                effects_at_first_prepared_budget_yield: None,
-                prepared_scope_retirements: 0,
-                scope_retirements_at_first_prepared_resume: None,
             },
         });
     }
@@ -2423,90 +2308,6 @@ pub(super) mod observation {
         WATCH.set(watch);
     }
 
-    pub(in crate::native_code_service) fn begin_prepared(
-        source: RawBeamSha256,
-        entry_ip: usize,
-        arity: u32,
-    ) {
-        begin(source, 256);
-        let mut watch = WATCH.get();
-        watch.prepared_head = Some((entry_ip, arity));
-        WATCH.set(watch);
-    }
-
-    fn matches_prepared_head(
-        watch: Watch,
-        source: BeamSourceIdentity,
-        entry_ip: usize,
-        arity: u32,
-    ) -> bool {
-        matches!(source, BeamSourceIdentity::RawBeam(source) if Some(source) == watch.source)
-            && watch.prepared_head == Some((entry_ip, arity))
-    }
-
-    pub(super) fn record_prepared_entry(source: BeamSourceIdentity, entry_ip: usize, arity: u32) {
-        let mut watch = WATCH.get();
-        if matches_prepared_head(watch, source, entry_ip, arity) {
-            watch.counts.prepared_entries += 1;
-            WATCH.set(watch);
-        }
-    }
-
-    pub(super) fn record_prepared_effect(source: BeamSourceIdentity, entry_ip: usize, arity: u32) {
-        let mut watch = WATCH.get();
-        if matches_prepared_head(watch, source, entry_ip, arity) {
-            watch.counts.prepared_effects += 1;
-            WATCH.set(watch);
-        }
-    }
-
-    pub(super) fn record_prepared_budget_yield(
-        source: BeamSourceIdentity,
-        entry_ip: usize,
-        arity: u32,
-    ) {
-        let mut watch = WATCH.get();
-        if matches_prepared_head(watch, source, entry_ip, arity) {
-            watch.counts.prepared_budget_yields += 1;
-            if watch
-                .counts
-                .effects_at_first_prepared_budget_yield
-                .is_none()
-            {
-                watch.counts.effects_at_first_prepared_budget_yield =
-                    Some(watch.counts.prepared_effects);
-            }
-            WATCH.set(watch);
-        }
-    }
-
-    pub(super) fn record_prepared_resume(source: BeamSourceIdentity, entry_ip: usize, arity: u32) {
-        let mut watch = WATCH.get();
-        if matches_prepared_head(watch, source, entry_ip, arity) {
-            watch.counts.prepared_resumes += 1;
-            if watch
-                .counts
-                .scope_retirements_at_first_prepared_resume
-                .is_none()
-            {
-                watch.counts.scope_retirements_at_first_prepared_resume =
-                    Some(watch.counts.prepared_scope_retirements);
-            }
-            WATCH.set(watch);
-        }
-    }
-
-    pub(super) fn record_prepared_scope_retirement(
-        source: BeamSourceIdentity,
-        entry_ip: usize,
-        arity: u32,
-    ) {
-        let mut watch = WATCH.get();
-        if matches_prepared_head(watch, source, entry_ip, arity) {
-            watch.counts.prepared_scope_retirements += 1;
-            WATCH.set(watch);
-        }
-    }
     pub(super) fn record_term(
         source: BeamSourceIdentity,
         entry_ip: usize,

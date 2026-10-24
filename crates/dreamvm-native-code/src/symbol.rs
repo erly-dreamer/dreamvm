@@ -38,12 +38,6 @@ pub enum NativeFunctionRole {
     ScopedTermControlBody = 10,
     /// Sole local thunk calling the runtime-installed operation pointer.
     ScopedTermControlOperationThunk = 11,
-    /// Entry into a source-derived prepared-BIF effect loop (ABI 2.1).
-    PreparedBifEffectLoopEntry = 21,
-    /// Scalar body with one planned prepared-effect callout edge.
-    PreparedBifEffectLoopBody = 22,
-    /// Local thunk into the invocation-scoped prepared-effect bridge.
-    PreparedBifEffectCallout = 23,
 }
 
 impl NativeFunctionRole {
@@ -67,9 +61,6 @@ impl NativeFunctionRole {
             9 => Self::ScopedTermControlEntry,
             10 => Self::ScopedTermControlBody,
             11 => Self::ScopedTermControlOperationThunk,
-            21 => Self::PreparedBifEffectLoopEntry,
-            22 => Self::PreparedBifEffectLoopBody,
-            23 => Self::PreparedBifEffectCallout,
             _ => return None,
         })
     }

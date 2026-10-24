@@ -623,64 +623,6 @@ impl<'scope, 'heap, 'dispatch, 'ctx> SelectedNativeRunScope<'scope, 'heap, 'disp
         }
     }
 
-    /// Lend the original Dispatcher and a nonescaping counters effect scope.
-    ///
-    /// The effect capability is created only inside the Dispatcher context
-    /// loan and is retired before that loan restores scheduler ownership.
-    /// Direct process entry has no CallExt Dispatcher and refuses.
-    #[cfg(feature = "prepared-effect-loop-jit")]
-    #[doc(hidden)]
-    pub fn with_native_prepared_effect_loop_entry<'plan, R>(
-        &mut self,
-        request: &dreamvm_interp::NativeLocalCallEntryRequest,
-        plan: &'plan dreamvm_native_statepoint::PreparedEffectLoopPlan,
-        expected_bif: dreamvm_term::BifRef,
-        callback: impl for<'bound, 'loan, 'brand> FnOnce(
-            &mut dreamvm_interp::NativePreparedEffectLoopLoan<
-                'bound,
-                'loan,
-                'dispatch,
-                'ctx,
-                'heap,
-                'plan,
-            >,
-            &mut dreamvm_interp::NativePreparedCountersAddScope<'brand>,
-            &std::sync::atomic::AtomicU64,
-            &std::sync::atomic::AtomicU64,
-        ) -> R,
-    ) -> Result<R, SelectedNativeLoanRefusal> {
-        let code_epoch = self.epoch;
-        let trace_generation = self
-            .trace_generation
-            .ok_or(SelectedNativeLoanRefusal::Entry(
-                dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
-            ))?;
-        match &mut self.source {
-            SelectedNativeRunScopeSource::Direct { .. } => Err(SelectedNativeLoanRefusal::Entry(
-                dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
-            )),
-            SelectedNativeRunScopeSource::Dispatcher {
-                dispatcher,
-                identity_runtime_owner,
-            } => dispatcher
-                .with_native_local_call_context(request, *identity_runtime_owner, |mut original| {
-                    original.with_prepared_effect_loop_plan(plan, expected_bif, |bound| {
-                        dreamvm_interp::with_native_prepared_counters_add_scope(
-                            expected_bif,
-                            |effect_scope| {
-                                let result =
-                                    callback(bound, effect_scope, code_epoch, trace_generation);
-                                effect_scope.retire();
-                                result
-                            },
-                        )
-                    })
-                })
-                .map_err(SelectedNativeLoanRefusal::Entry)?
-                .map_err(SelectedNativeLoanRefusal::Entry),
-        }
-    }
-
     /// Lend the original accepted invocation in this already active quantum.
     /// The callback receives the same pre-loan pending-retirement snapshot used
     /// by quiet polling, so its result can retain that scalar for ready entry.

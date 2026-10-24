@@ -259,15 +259,12 @@ instructions/moved bytes at 1, 64, and 4,096 queued accepts.
 
 ## Native statepoint plan compilation and lookup tables
 
-Four `dreamvm-native-statepoint` leads trade small-plan setup or branch work
+Three `dreamvm-native-statepoint` leads trade small-plan setup or branch work
 against asymptotic improvements on larger plans:
 
 - **Integer recursion parent slot table (`integer_recursion_parents.rs`):**
   scanning parent call edges per instruction offset can be replaced with a
   pre-indexed slot lookup table once functions exceed a small block count.
-- **Prepared effect-loop block target resolution (`prepared_effect_loop.rs`):**
-  repeated linear instruction scans during effect-loop validation can use a
-  sorted offset-to-index lookup or direct dense table.
 - **Term-control read-span binary search (`term_control.rs`):**
   `self.read_spans.iter().find(|span| span.start == start)` scans a strictly
   sorted span slice linearly; compare `binary_search_by_key(&start, |span|

@@ -52,13 +52,6 @@ pub use integer_recursion_initialization::{
     InitializedIntegerWords, IntegerRecursionInitialization,
     IntegerRecursionInitializationRejection, prove_integer_recursion_initialization,
 };
-mod prepared_effect_loop;
-pub use prepared_effect_loop::{
-    PreparedEffectLoopCallTarget, PreparedEffectLoopGuard, PreparedEffectLoopOperation,
-    PreparedEffectLoopPlan, PreparedEffectLoopRegisterState, PreparedEffectLoopRejection,
-    PreparedEffectLoopResourceRootRecipe, PreparedEffectLoopShape, PreparedEffectLoopSite,
-    PreparedEffectLoopTarget, PreparedEffectLoopValue, prepare_prepared_effect_loop_plan,
-};
 mod integer_recursion_parents;
 // The bounded backend-dataflow audit is an extracted precursor: whole-operation
 // evidence constructors stay absent until their compiler authorities land, so

@@ -9041,13 +9041,7 @@ fn real_bitwise_and_arithmetic_context_invocations_preserve_original_outcomes() 
         heap.with_term_scope(|mut scope| {
             let context = dreamvm_process::ProcessTermContext::new(&mut scope);
             let (target, invocation, _prepared_fixed_atom) = process
-                .invoke_resident_stateless_bif_in_context(
-                    &mut request,
-                    &context,
-                    &bifs,
-                    &atoms,
-                    None,
-                )
+                .invoke_resident_stateless_bif_in_context(&mut request, &context, &bifs, &atoms)
                 .unwrap()
                 .unwrap();
             if immediate {

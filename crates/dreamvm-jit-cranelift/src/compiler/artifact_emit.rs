@@ -459,9 +459,6 @@ pub(super) enum ArtifactObjectError {
     SourceMismatch,
     #[error("artifact consumer digest does not match the complete persistent key")]
     ArtifactIdentityMismatch,
-    #[cfg(not(feature = "prepared-effect-loop-jit"))]
-    #[error("prepared-effect artifact provider is not connected yet")]
-    PreparedEffectLoopUnavailable,
     #[error("artifact build preparation failed: {0}")]
     Preparation(#[from] PreparedTextArtifactBuildError),
     #[error("artifact key differs from the current provider at {kind:?}")]
@@ -1110,15 +1107,6 @@ fn lower_artifact_definition(
     let standard = definition.calling_convention == ArtifactCallConvention::Standard;
 
     match &definition.recipe {
-        #[cfg(feature = "prepared-effect-loop-jit")]
-        ArtifactEmissionRecipe::PreparedEffectLoopEntry { .. }
-        | ArtifactEmissionRecipe::PreparedEffectLoopBody { .. }
-        | ArtifactEmissionRecipe::PreparedEffectLoopCallout { .. } => {
-            Err(ArtifactObjectError::IncompatibleRecipe {
-                definition: definition_identity,
-                reason: "selected native recipes require their sealed prepared Context and packet",
-            })
-        }
         ArtifactEmissionRecipe::TermEntry { .. }
         | ArtifactEmissionRecipe::TermBody { .. }
         | ArtifactEmissionRecipe::TermThunk { .. }
@@ -1625,15 +1613,6 @@ fn artifact_abi_requirements(
         }
         NativeExecutionProduct::ScopedTermControlAbi30 => {
             crate::execution_word_lowering::term_entry_adapter::term_provider_requirements()
-        }
-        #[cfg(feature = "prepared-effect-loop-jit")]
-        NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
-            crate::execution_word_lowering::prepared_effect_loop::
-                prepared_effect_loop_provider_requirements()
-        }
-        #[cfg(not(feature = "prepared-effect-loop-jit"))]
-        NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
-            return Err(ArtifactObjectError::PreparedEffectLoopUnavailable);
         }
     })
 }
