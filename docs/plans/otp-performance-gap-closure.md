@@ -64,13 +64,13 @@ and narrow trace/alias regressions. A fetch change cannot expose a MONITOR not
 yet published. Native monitor acknowledgement has its own contract. Preserve
 both rather than applying one timing rule to every home.
 
-Focused checks still reproduce the HAMT query reduction mismatch, priority
-monitor polling that does not reach readiness, and a distinct-peer gen-call
-reply missing its fitting publication consumer. Preserve the original
-workloads, deadlines and assertions. Trace actual heap admission, logical-turn
-budget across Service returns and the receiver fitting guards before changing
-those policies. These remain open qualification work, alongside final release
-checks in both repositories.
+Focused checks still reproduce the HAMT query reduction mismatch and priority
+monitor polling that does not reach readiness. The query delta comes from
+loop-frame GC admission before the lookup executes. Complete current-owner
+allocation-cache publication and logical-turn budget retention across Service
+returns, preserving the original workloads, deadlines and assertions. These
+remain open qualification work, alongside final release checks in both
+repositories.
 
 The [interop plan](first-class-rust-beam-interop.md) owns retained-source typed
 decode and monitored native requests in parallel. SDK decoding does not own the

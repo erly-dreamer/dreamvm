@@ -453,7 +453,11 @@ impl ProcessKernel {
                         .with_active_beam(|scope| {
                             let (task, mut heap_scope, mut store_roots, mut resident) =
                                 scope.into_parts();
-                            if matches!(intent, ResidentStagedDrainIntent::RequiredInboxPrefix) {
+                            let required_prefix = matches!(
+                                intent,
+                                ResidentStagedDrainIntent::RequiredInboxPrefix
+                            );
+                            let required_prefix_complete = required_prefix && {
                                 assert!(resident.has_required_inbox_prefix(),
                                     "required self intake retains its original resident obligation");
                                 // No permitted fold precedes this original validation.
@@ -464,17 +468,41 @@ impl ProcessKernel {
                                     ).expect("required self service begins at the original receive seat");
                                     resident.begin_requested_self_signal_prefix();
                                 }
-                                if resident.required_inbox_prefix_frontier_reached() {
-                                    return ResidentStagedDrainTransaction::Drained { retirement_incident: false };
+                                resident.required_inbox_prefix_frontier_reached()
+                            };
+                            if required_prefix_complete {
+                                if let Some(owner) = resident.process_mut().take_arrival_owner_claim() {
+                                    let mut suffix =
+                                        dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(
+                                            owner,
+                                        );
+                                    let retained = suffix
+                                        .claim_front()
+                                        .map(|front| front.restore_and_take_owner_claim());
+                                    if let Some(owner) = retained {
+                                        resident.process_mut().restore_arrival_owner_claim(owner);
+                                    } else if resident.has_current_pending_action() {
+                                        // The required prefix excludes this suffix. Its guarded
+                                        // empty probe only retires an Action when no later source
+                                        // remains to wake the resident.
+                                        resident.complete_current_pending_action();
+                                    }
+                                } else if resident.has_current_pending_action() {
+                                    resident.complete_current_pending_action();
                                 }
-                                if resident.required_inbox_prefix_folds_signals()
-                                    && resident.process().inbox.has_private_receive_signal()
-                                {
-                                    return ResidentStagedDrainTransaction::SignalBoundary { retirement_incident: false };
-                                }
+                                return ResidentStagedDrainTransaction::Drained {
+                                    retirement_incident: false,
+                                };
+                            }
+                            if required_prefix
+                                && resident.required_inbox_prefix_folds_signals()
+                                && resident.process().inbox.has_private_receive_signal()
+                            {
+                                return ResidentStagedDrainTransaction::SignalBoundary { retirement_incident: false };
                             }
                             let Some(owner) = resident.process_mut().take_arrival_owner_claim() else {
-                                assert!(!matches!(intent, ResidentStagedDrainIntent::RequiredInboxPrefix),
+                                assert!(
+                                    !required_prefix || required_prefix_complete,
                                     "an unfinished required prefix retains the same arrival claim");
                                 if resident.has_current_pending_action() {
                                     resident.complete_current_pending_action();
@@ -493,7 +521,20 @@ impl ProcessKernel {
                                 if matches!(intent, ResidentStagedDrainIntent::RequiredInboxPrefix)
                                     && resident.required_inbox_prefix_frontier_reached()
                                 {
-                                    resident.process_mut().restore_arrival_owner_claim(drain.into_owner_claim());
+                                    let mut suffix =
+                                        dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(
+                                            drain.into_owner_claim(),
+                                        );
+                                    let retained = suffix
+                                        .claim_front()
+                                        .map(|front| front.restore_and_take_owner_claim());
+                                    if let Some(owner) = retained {
+                                        resident.process_mut().restore_arrival_owner_claim(owner);
+                                    } else if resident.has_current_pending_action() {
+                                        // Do not consume beyond the captured prefix. The
+                                        // guarded empty probe retires only an exhausted Action.
+                                        resident.complete_current_pending_action();
+                                    }
                                     break ResidentStagedDrainTransaction::Drained { retirement_incident };
                                 }
                                 let append = resident.process().inbox.receive_append_positions();
@@ -2856,6 +2897,13 @@ mod self_signal_drain_tests {
                 ),
             ResidentStagedDrainOutcome::Drained { .. }
         ));
+        assert!(
+            scheduler
+                .kernel
+                .residents
+                .resident_has_pending_action(&pid)
+                .unwrap()
+        );
         let staged = scheduler.kernel.with_resident_mut(&pid, |process| {
             let owner = process
                 .take_arrival_owner_claim()
@@ -2886,6 +2934,118 @@ mod self_signal_drain_tests {
             }),
             Some(1),
             "later external work is retained without an arbitrary flush"
+        );
+    }
+
+    #[test]
+    fn exhausted_required_prefix_quiets_empty_ingress_and_retires_action() {
+        use dreamvm_process::{ResidentInboxFetchKind, ResidentInboxFetchStep};
+
+        let (mut scheduler, pid) = receiver();
+        let delivery = scheduler
+            .kernel
+            .state
+            .prepare_resident_delivery_route(&pid)
+            .unwrap()
+            .unwrap()
+            .prepare_dist_unlink_ack(pid.clone(), 1)
+            .unwrap_or_else(|_| panic!("prepare original signal"));
+        scheduler.kernel.with_resident_owner(|owner| {
+            assert!(
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery).unwrap()
+            );
+        });
+        assert!(
+            scheduler
+                .kernel
+                .residents
+                .resident_has_pending_action(&pid)
+                .unwrap()
+        );
+
+        let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        assert_eq!(
+            lease
+                .with_active_beam(|scope| {
+                    let (_, _, _, mut resident) = scope.into_parts();
+                    resident.begin_inbox_fetch(ResidentInboxFetchKind::Receive)
+                })
+                .unwrap(),
+            ResidentInboxFetchStep::Service { charge: true }
+        );
+        lease.restore_origin().unwrap();
+
+        assert!(matches!(
+            scheduler
+                .kernel
+                .drain_selected_resident_staging_with_intent(
+                    &pid,
+                    None,
+                    ResidentStagedDrainIntent::RequiredInboxPrefix,
+                    None,
+                    None,
+                ),
+            ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        assert!(
+            !scheduler
+                .kernel
+                .residents
+                .resident_has_pending_action(&pid)
+                .unwrap()
+        );
+        assert_eq!(
+            scheduler.kernel.with_resident_mut(&pid, |process| {
+                match process.take_arrival_owner_claim() {
+                    None => true,
+                    Some(owner) => {
+                        process.restore_arrival_owner_claim(owner);
+                        false
+                    }
+                }
+            }),
+            Some(true),
+            "the guarded empty probe leaves no empty owner claim"
+        );
+        assert!(scheduler.kernel.complete_required_inbox_prefix(&pid));
+        assert_eq!(
+            scheduler
+                .kernel
+                .with_resident(&pid, |process| process.inbox.signal_len()),
+            Some(1),
+            "prefix completion keeps the installed signal in its original inbox"
+        );
+
+        let later = scheduler
+            .kernel
+            .state
+            .prepare_resident_delivery_route(&pid)
+            .unwrap()
+            .unwrap()
+            .prepare_dist_unlink_ack(pid.clone(), 2)
+            .unwrap_or_else(|_| panic!("a later signal uses the quiet ingress"));
+        scheduler.kernel.with_resident_owner(|owner| {
+            assert!(
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, later).unwrap()
+            );
+        });
+        assert!(
+            scheduler
+                .kernel
+                .residents
+                .resident_has_pending_action(&pid)
+                .unwrap()
+        );
+        assert_eq!(
+            scheduler.kernel.with_resident_mut(&pid, |process| {
+                let owner = process
+                    .take_arrival_owner_claim()
+                    .expect("the later signal installs a fresh owner claim");
+                let pending = owner.pending_len();
+                process.restore_arrival_owner_claim(owner);
+                pending
+            }),
+            Some(1)
         );
     }
 
