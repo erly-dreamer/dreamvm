@@ -57,23 +57,128 @@ impl SelectedNativeServiceBackendFactory for SelectedFactory {
 pub(super) fn build_selected(
     plan: VmNativeTextPlan,
 ) -> (SelectedNativeServiceConstruction, Weak<NativeCodeService>) {
+    build_selected_with_executor(plan, |service| Arc::new(Executor { service }))
+}
+
+#[cfg(test)]
+pub(super) fn build_selected_integer(
+    plan: VmNativeTextPlan,
+) -> (SelectedNativeServiceConstruction, Weak<NativeCodeService>) {
+    build_selected_with_executor(plan, |service| {
+        Arc::new(IntegerAbi21Executor(Executor { service }))
+    })
+}
+
+fn build_selected_with_executor(
+    plan: VmNativeTextPlan,
+    executor: impl FnOnce(Weak<NativeCodeService>) -> Arc<dyn SelectedNativeExecutor>,
+) -> (SelectedNativeServiceConstruction, Weak<NativeCodeService>) {
     let handoff = Arc::new(Mutex::new(None));
     let owner = NativeCodeServiceFactory::new(LifecycleFactory(Arc::clone(&handoff))).build(plan);
     let service = lock(&handoff)
         .take()
         .expect("original lifecycle issues its weak provider");
-    let construction = SelectedNativeServiceConstruction::new(
-        owner,
-        Arc::new(Executor {
-            service: service.clone(),
-        }),
-    );
+    let construction = SelectedNativeServiceConstruction::new(owner, executor(service.clone()));
     (construction, service)
+}
+
+/// Test adapter for cases whose contract specifically exercises integer ABI
+/// 2.1, independent of a feature-unified scoped-term product.
+#[cfg(test)]
+struct IntegerAbi21Executor(Executor);
+
+#[cfg(test)]
+impl NativeLocalCallEntryProbe for IntegerAbi21Executor {
+    fn should_nominate(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+        needs_word_transport: bool,
+    ) -> bool {
+        self.0
+            .should_nominate(callable, entry_ip, arity, bifs, needs_word_transport)
+    }
+
+    fn ready_integer_entry(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+        needs_word_transport: bool,
+    ) -> bool {
+        if !integer_entry_candidate_is_eligible(
+            callable,
+            entry_ip,
+            arity,
+            bifs,
+            needs_word_transport,
+        ) {
+            return false;
+        }
+        // This test adapter selects only integer ABI 2.1, so the mixed
+        // executor's higher-priority scoped-term refusal gate does not apply.
+        self.0
+            .service
+            .upgrade()
+            .is_some_and(|service| service.integer_entry_ready(callable, entry_ip, arity))
+    }
+}
+
+#[cfg(test)]
+impl SelectedNativeExecutor for IntegerAbi21Executor {
+    fn execution_available(&self) -> bool {
+        self.0.execution_available()
+    }
+
+    fn enter<'store>(
+        &self,
+        lease: SelectedNativeRunLease<'store>,
+        request: NativeLocalCallEntryRequest,
+    ) -> SelectedNativeRunResult<'store> {
+        self.0.enter(lease, request)
+    }
+
+    fn enter_in_scope(
+        &self,
+        scope: SelectedNativeRunScope<'_, '_, '_, '_>,
+        request: NativeLocalCallEntryRequest,
+    ) -> Option<SelectedNativeScopedRunResult> {
+        self.0.enter_in_scope(scope, request)
+    }
 }
 
 struct Executor {
     service: Weak<NativeCodeService>,
 }
+
+fn integer_entry_candidate_is_eligible(
+    callable: &dreamvm_code_server::CallableGenerationLease,
+    entry_ip: usize,
+    arity: u32,
+    bifs: &BifTable,
+    needs_word_transport: bool,
+) -> bool {
+    if !(1..=2).contains(&arity) {
+        return false;
+    }
+    if needs_word_transport {
+        let module = callable.module().module();
+        let Some(head) = module.function_at_ip(entry_ip) else {
+            return false;
+        };
+        let Some(range) = module.function_instruction_range(head) else {
+            return false;
+        };
+        if integer_entry_is_declined_before_nomination(&module.instructions[range], bifs) {
+            return false;
+        }
+    }
+    true
+}
+
 impl NativeLocalCallEntryProbe for Executor {
     fn ready_integer_entry(
         &self,
@@ -83,20 +188,14 @@ impl NativeLocalCallEntryProbe for Executor {
         bifs: &BifTable,
         needs_word_transport: bool,
     ) -> bool {
-        if !(1..=2).contains(&arity) {
+        if !integer_entry_candidate_is_eligible(
+            callable,
+            entry_ip,
+            arity,
+            bifs,
+            needs_word_transport,
+        ) {
             return false;
-        }
-        if needs_word_transport {
-            let module = callable.module().module();
-            let Some(head) = module.function_at_ip(entry_ip) else {
-                return false;
-            };
-            let Some(range) = module.function_instruction_range(head) else {
-                return false;
-            };
-            if integer_entry_is_declined_before_nomination(&module.instructions[range], bifs) {
-                return false;
-            }
         }
         self.service.upgrade().is_some_and(|service| {
             service.ready_integer_entry_without_nomination(callable, entry_ip, arity)

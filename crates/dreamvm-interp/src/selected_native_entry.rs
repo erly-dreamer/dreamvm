@@ -4356,7 +4356,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         published: bool,
         source: InstructionSource,
         success_ip: usize,
-        opcode_debit: u32,
+        authored_opcode_debit: u32,
+        paid_debit: u32,
     ) -> Result<NativeCallExtDispatchOutcome, NativeLocalCallEntryRefusal> {
         self.process
             .validate_native_local_call_entry_for_owner(request, self.cur_module.owner())?;
@@ -4371,7 +4372,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
         if self.process.ip != source.offset.index()
             || state.source != source
-            || state.paid != Some(opcode_debit)
+            || state.paid != Some(paid_debit)
             || state.generation != request.generation
             || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
         {
@@ -4384,7 +4385,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         else {
             return Err(NativeLocalCallEntryRefusal::Publication);
         };
-        if LatencyPolicy::cost(instruction) != opcode_debit {
+        if LatencyPolicy::cost(instruction) != authored_opcode_debit {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
 
@@ -4507,7 +4508,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                     && state.generation == request.generation
                                     && Arc::ptr_eq(&state.owner.0, &request.owner.0)
                                     && state.source == source
-                                    && state.paid == Some(opcode_debit)
+                                    && state.paid == Some(paid_debit)
                             })
                     })
             {
@@ -4532,7 +4533,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     state.generation == request.generation
                         && Arc::ptr_eq(&state.owner.0, &request.owner.0)
                         && state.source == source
-                        && state.paid == Some(opcode_debit)
+                        && state.paid == Some(paid_debit)
                 });
             if same_owner && next_ip == success_ip && original_holder_remains {
                 if signal_drained {
@@ -4597,7 +4598,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         request: &NativeLocalCallEntryRequest,
         published: bool,
         source: InstructionSource,
-        opcode_debit: u32,
+        authored_opcode_debit: u32,
+        paid_debit: u32,
         operation: dreamvm_native_statepoint::TermControlOperation,
         success_ip: Option<usize>,
         failure_ip: Option<usize>,
@@ -4617,7 +4619,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
         if self.process.ip != source.offset.index()
             || state.source != source
-            || state.paid != Some(opcode_debit)
+            || state.paid != Some(paid_debit)
             || state.generation != request.generation
             || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
         {
@@ -4630,7 +4632,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .instructions
             .get(source.offset.index())
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-        if LatencyPolicy::cost(instruction) != opcode_debit {
+        if LatencyPolicy::cost(instruction) != authored_opcode_debit {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
         let matches_operation = native_term_operation_matches_instruction(operation, instruction);
@@ -4784,7 +4786,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 state.generation == request.generation
                     && Arc::ptr_eq(&state.owner.0, &request.owner.0)
                     && state.source == source
-                    && state.paid == Some(opcode_debit)
+                    && state.paid == Some(paid_debit)
             });
         if let Some(holder) = holder {
             // This source has completed. The next same-loan operation pays its
@@ -5026,10 +5028,63 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
 impl<'loan, 'dispatch, 'heap, 'term_scope>
     NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, 'term_scope>
 {
+    pub(super) fn selected_instruction_cost(
+        &mut self,
+        source: InstructionSource,
+    ) -> Result<u32, NativeLocalCallEntryRefusal> {
+        let NativeLocalCallContextLoan {
+            dispatcher,
+            request,
+            published,
+            ..
+        } = self;
+        if *published {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        dispatcher
+            .process
+            .validate_native_local_call_holder_for_owner(request, dispatcher.cur_module.owner())?;
+        let state = dispatcher
+            .process
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        if dispatcher.process.ip != source.offset.index()
+            || source.function.module != request.owner.module().semantic_identity()
+            || state.source.function != source.function
+            || state.generation != request.generation
+            || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        if let Some(paid) = state.paid {
+            return if state.source == source {
+                Ok(paid)
+            } else {
+                Err(NativeLocalCallEntryRefusal::Stale)
+            };
+        }
+        let instruction = request
+            .owner
+            .module()
+            .instructions
+            .get(source.offset.index())
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        Ok(
+            dispatcher.selected_instruction_cost(
+                instruction,
+                &request.owner,
+                source.offset.index(),
+            ),
+        )
+    }
+
     pub(super) fn dispatch_term_operation(
         &mut self,
         source: InstructionSource,
-        opcode_debit: u32,
+        authored_opcode_debit: u32,
+        paid_debit: u32,
         operation: dreamvm_native_statepoint::TermControlOperation,
         success_ip: Option<usize>,
         failure_ip: Option<usize>,
@@ -5044,7 +5099,8 @@ impl<'loan, 'dispatch, 'heap, 'term_scope>
             request,
             *published,
             source,
-            opcode_debit,
+            authored_opcode_debit,
+            paid_debit,
             operation,
             success_ip,
             failure_ip,
@@ -5055,7 +5111,8 @@ impl<'loan, 'dispatch, 'heap, 'term_scope>
         &mut self,
         source: InstructionSource,
         success_ip: usize,
-        opcode_debit: u32,
+        authored_opcode_debit: u32,
+        paid_debit: u32,
     ) -> Result<NativeCallExtDispatchOutcome, NativeLocalCallEntryRefusal> {
         let NativeLocalCallContextLoan {
             dispatcher,
@@ -5063,7 +5120,14 @@ impl<'loan, 'dispatch, 'heap, 'term_scope>
             published,
             ..
         } = self;
-        dispatcher.dispatch_native_call_ext(request, *published, source, success_ip, opcode_debit)
+        dispatcher.dispatch_native_call_ext(
+            request,
+            *published,
+            source,
+            success_ip,
+            authored_opcode_debit,
+            paid_debit,
+        )
     }
 
     fn with_parts<R>(

@@ -37,10 +37,10 @@ fn charge_and_poll_term_site(
     process: &mut ProcessImpl,
     epoch: &std::sync::atomic::AtomicU64,
     site: &dreamvm_native_statepoint::TermControlSite,
+    paid_debit: u32,
     steps: u32,
 ) -> Result<Option<NativeTermControlResult>, NativeLocalCallEntryRefusal> {
-    let debit =
-        i32::try_from(site.opcode_debit).map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+    let debit = i32::try_from(paid_debit).map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
     let state = process
         .native_local_call
         .active
@@ -48,7 +48,7 @@ fn charge_and_poll_term_site(
         .ok_or(NativeLocalCallEntryRefusal::Stale)?;
     let already_paid = match state.paid {
         None => false,
-        Some(paid) if state.source == site.source && paid == site.opcode_debit => true,
+        Some(paid) if state.source == site.source && paid == paid_debit => true,
         Some(_) => return Err(NativeLocalCallEntryRefusal::Publication),
     };
     if !already_paid {
@@ -61,7 +61,7 @@ fn charge_and_poll_term_site(
         .expect("qualified original native holder");
     state.source = site.source;
     state.resume = site.source.offset.index() as u64 + 1;
-    state.paid = Some(site.opcode_debit);
+    state.paid = Some(paid_debit);
     if LatencyPolicy::ALLOW_PREEMPTION
         && (LatencyPolicy::should_yield(process.fcalls)
             || steps >= SLOT_STEP_CAP
@@ -415,18 +415,32 @@ impl<'scope, 'loan, 'heap, 'dispatch, 'term_scope>
         &mut self,
         source: dreamvm_ir::InstructionSource,
         success_ip: usize,
-        opcode_debit: u32,
+        authored_opcode_debit: u32,
+        paid_debit: u32,
     ) -> Result<NativeCallExtDispatchOutcome, NativeLocalCallEntryRefusal> {
         match self {
             Self::Direct(_) => Err(NativeLocalCallEntryRefusal::Stale),
-            Self::Context(original) => original.dispatch_call_ext(source, success_ip, opcode_debit),
+            Self::Context(original) => {
+                original.dispatch_call_ext(source, success_ip, authored_opcode_debit, paid_debit)
+            }
+        }
+    }
+
+    fn selected_instruction_cost(
+        &mut self,
+        source: InstructionSource,
+    ) -> Result<u32, NativeLocalCallEntryRefusal> {
+        match self {
+            Self::Direct(_) => Err(NativeLocalCallEntryRefusal::Stale),
+            Self::Context(original) => original.selected_instruction_cost(source),
         }
     }
 
     fn dispatch_term_operation(
         &mut self,
         source: dreamvm_ir::InstructionSource,
-        opcode_debit: u32,
+        authored_opcode_debit: u32,
+        paid_debit: u32,
         operation: dreamvm_native_statepoint::TermControlOperation,
         success_ip: Option<usize>,
         failure_ip: Option<usize>,
@@ -435,7 +449,8 @@ impl<'scope, 'loan, 'heap, 'dispatch, 'term_scope>
             Self::Direct(_) => Err(NativeLocalCallEntryRefusal::Stale),
             Self::Context(original) => original.dispatch_term_operation(
                 source,
-                opcode_debit,
+                authored_opcode_debit,
+                paid_debit,
                 operation,
                 success_ip,
                 failure_ip,
@@ -727,7 +742,9 @@ impl NativeTermControlLoan<'_, '_, '_, '_, '_, '_> {
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
-        if let Some(stop) = charge_and_poll_term_site(process, epoch, &site, steps)? {
+        if let Some(stop) =
+            charge_and_poll_term_site(process, epoch, &site, site.opcode_debit, steps)?
+        {
             return Ok(stop);
         }
         let result = match NativeLocalCallLoan::consume_term_control_site(
@@ -1217,7 +1234,10 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>
         _lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
     ) -> Result<NativeTermControlResult, NativeLocalCallEntryRefusal> {
-        if poll && let Some(stop) = charge_and_poll_term_site(process, epoch, &site, steps)? {
+        if poll
+            && let Some(stop) =
+                charge_and_poll_term_site(process, epoch, &site, site.opcode_debit, steps)?
+        {
             return Ok(stop);
         }
         let owner = &request.owner;
@@ -1320,6 +1340,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>
             plan,
             binding,
         } = &mut *self.loan;
+        let paid_debit = original.selected_instruction_cost(site.source)?;
         let plan = *plan;
         let binding = &*binding;
         let stop = original.with_term_lexical_context(
@@ -1359,14 +1380,14 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>
                 {
                     return Err(NativeLocalCallEntryRefusal::Stale);
                 }
-                charge_and_poll_term_site(process, epoch, &site, steps)
+                charge_and_poll_term_site(process, epoch, &site, paid_debit, steps)
             },
         )??;
         if let Some(stop) = stop {
             return Ok(stop);
         }
 
-        match original.dispatch_call_ext(site.source, success_ip, opcode_debit) {
+        match original.dispatch_call_ext(site.source, success_ip, opcode_debit, paid_debit) {
             Ok(NativeCallExtDispatchOutcome::Completed { next_ip }) => {
                 Ok(NativeTermControlResult::Completed { next_ip })
             }
@@ -1463,6 +1484,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>
             plan,
             binding,
         } = &mut *self.loan;
+        let paid_debit = original.selected_instruction_cost(site.source)?;
         let plan = *plan;
         let binding = &*binding;
         let stop = original.with_term_lexical_context(
@@ -1508,7 +1530,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>
                 {
                     return Err(NativeLocalCallEntryRefusal::Stale);
                 }
-                charge_and_poll_term_site(process, epoch, &site, steps)
+                charge_and_poll_term_site(process, epoch, &site, paid_debit, steps)
             },
         )??;
         if let Some(stop) = stop {
@@ -1517,6 +1539,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>
         match original.dispatch_term_operation(
             site.source,
             opcode_debit,
+            paid_debit,
             operation,
             success_ip,
             failure_ip,
@@ -2025,7 +2048,9 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>
         let word = {
             let steps = self.steps;
             let word = self.loan.with_process(|process, _request, _published| {
-                if let Some(stop) = charge_and_poll_term_site(process, epoch, &first, steps)? {
+                if let Some(stop) =
+                    charge_and_poll_term_site(process, epoch, &first, first.opcode_debit, steps)?
+                {
                     return Ok(Err(stop));
                 }
                 let word = match source {
@@ -2102,8 +2127,14 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>
                             .expect("original native holder")
                             .paid = None;
                         *steps = steps.saturating_add(1);
-                        if let Some(stop) = charge_and_poll_term_site(process, epoch, &heap, *steps)
-                            .map_err(|_| InterpError::MalformedLexicalOperand)?
+                        if let Some(stop) = charge_and_poll_term_site(
+                            process,
+                            epoch,
+                            &heap,
+                            heap.opcode_debit,
+                            *steps,
+                        )
+                        .map_err(|_| InterpError::MalformedLexicalOperand)?
                         {
                             return Ok((heap_ordinal, Some(stop)));
                         }
@@ -2122,8 +2153,14 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>
                             .expect("original native holder")
                             .paid = None;
                         *steps = steps.saturating_add(1);
-                        if let Some(stop) = charge_and_poll_term_site(process, epoch, &read, *steps)
-                            .map_err(|_| InterpError::MalformedLexicalOperand)?
+                        if let Some(stop) = charge_and_poll_term_site(
+                            process,
+                            epoch,
+                            &read,
+                            read.opcode_debit,
+                            *steps,
+                        )
+                        .map_err(|_| InterpError::MalformedLexicalOperand)?
                         {
                             return Ok((read_ordinal, Some(stop)));
                         }
@@ -2244,13 +2281,35 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'term_scope, 'plan>
             // Direct metadata traversal may retain a zero debit. A charged
             // opcode instead keeps its receipt until ordinary dispatch consumes
             // that original source in the next slot, without charging it again.
-            let _ = self.loan.with_process(|process, _request, _published| {
-                if let Some(state) = process.native_local_call.active.as_mut()
-                    && state.paid == Some(0)
-                {
-                    state.paid = None;
-                }
-            });
+            let zero_paid_source = self
+                .loan
+                .with_process(|process, request, _published| {
+                    let state = process.native_local_call.active.as_ref()?;
+                    (state.generation == request.generation
+                        && state.owner.same_dispatch_owner(&request.owner)
+                        && state.paid == Some(0))
+                    .then_some(state.source)
+                })
+                .ok()
+                .flatten();
+            if let Some(source) = zero_paid_source.filter(|source| {
+                self.loan
+                    .plan
+                    .sites()
+                    .iter()
+                    .any(|site| site.source == *source && site.opcode_debit == 0)
+            }) {
+                let _ = self.loan.with_process(|process, request, _published| {
+                    if let Some(state) = process.native_local_call.active.as_mut()
+                        && state.generation == request.generation
+                        && state.owner.same_dispatch_owner(&request.owner)
+                        && state.source == source
+                        && state.paid == Some(0)
+                    {
+                        state.paid = None;
+                    }
+                });
+            }
         }
         if matches!(
             self.escape.output,

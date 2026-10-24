@@ -417,27 +417,44 @@ fn generic_artifact_module_seam_preserves_existing_mixed_material_product() {
 
     let manifest = product.manifest().canonical_bytes();
     assert_eq!(manifest.len(), 1_109);
+    // The complete key binds the sorted BIF ABI inventory supplied by this
+    // test binary. The default and scoped test compositions have different
+    // key, object, and manifest digests, so pin both while keeping the
+    // structural and material assertions shared. Object symbols also use
+    // the complete key digest.
+    let (expected_graph, expected_plan, expected_object, expected_manifest) =
+        if cfg!(feature = "scoped-term-control-jit") {
+            (
+                "2007e095f9a2fc9a25a5c14c8dbf09553122c2626d5e8225d6ff7c8c3feb497f",
+                "ae7086e9c276fedf00b2d26824b7c75c58ab2244259b584246d2ec052176884b",
+                "fd7b90c692ff3d95478867dc2e8ca39c0d6b84362df394baf12cbc7486e13f01",
+                "d045ca38712641a15031da8727c32d0908c1fbd37160eb0021e4760e292f7709",
+            )
+        } else {
+            (
+                "fc74b8575ba2b097c43410455309648547b39eddfdf0fb2d4b7a115e46acf1b4",
+                "02ecc057e7c0457d21c5ac4f5ab471f024941cd66f255bd3e616fe06b2dd3a21",
+                "22eda42634f9288059e9d2bafeb62a7e9ff4235725624bf475dce4c20019cb38",
+                "0219d6473a88c290e1fdada0d60bef242c1679610ec3b5924457c9b369813eae",
+            )
+        };
     let digest_mismatches = [
         (
             "graph",
             digest(format!("{graph:#?}").as_bytes()).to_string(),
-            "fc74b8575ba2b097c43410455309648547b39eddfdf0fb2d4b7a115e46acf1b4",
+            expected_graph,
         ),
         (
             "plan",
             digest(format!("{plan:#?}").as_bytes()).to_string(),
-            "02ecc057e7c0457d21c5ac4f5ab471f024941cd66f255bd3e616fe06b2dd3a21",
+            expected_plan,
         ),
         (
             "object",
             digest(product.object()).to_string(),
-            "22eda42634f9288059e9d2bafeb62a7e9ff4235725624bf475dce4c20019cb38",
+            expected_object,
         ),
-        (
-            "manifest",
-            digest(&manifest).to_string(),
-            "0219d6473a88c290e1fdada0d60bef242c1679610ec3b5924457c9b369813eae",
-        ),
+        ("manifest", digest(&manifest).to_string(), expected_manifest),
     ]
     .into_iter()
     .filter_map(|(label, actual, expected)| {
@@ -1091,10 +1108,13 @@ struct BaseArtifactGolden {
     fixture: &'static str,
     key_bytes: usize,
     key_sha256: &'static str,
+    scoped_key_sha256: &'static str,
     object_bytes: usize,
     object_sha256: &'static str,
+    scoped_object_sha256: &'static str,
     manifest_bytes: usize,
     manifest_sha256: &'static str,
+    scoped_manifest_sha256: &'static str,
     definition_descriptor_count: usize,
     definition_descriptor_sha256: &'static str,
     relocation_count: usize,
@@ -1109,20 +1129,25 @@ struct BaseArtifactGolden {
 // an empty runtime feature set; the default does not retag this fixture.
 // ADR 0042 binds each artifact key to the exact BIF ABI, and canonical
 // object symbols include that key digest. A BIF inventory correction must
-// therefore refresh key, object, and manifest pins together. Definition,
-// relocation, rejection, and size pins independently prevent blessing a
-// compiler-shape drift as if it were only an ABI identity change. The
-// manifest assertion separately keeps the LegacyOwningAbi12 frame at
-// its existing 272-byte layout while the BIF identity changes.
+// therefore refresh key, object, and manifest pins together. The default and
+// scoped test compositions have different linked BIF ABI identities, so keep
+// exact identity pins for both. Definition, relocation, rejection, and size
+// pins remain common and independently prevent blessing a compiler-shape
+// drift as if it were only an ABI identity change. The manifest assertion
+// separately keeps the LegacyOwningAbi12 frame at its existing 272-byte
+// layout while the BIF identity changes.
 const PREPARED_BUILD_BASE_GOLDENS: &[BaseArtifactGolden] = &[
     BaseArtifactGolden {
         fixture: "arith",
         key_bytes: 328,
         key_sha256: "844da91c856fd46cd9ea4a397f884359f37a39902ebb0d065d30391d92f03ac0",
+        scoped_key_sha256: "58edf803987730eced730ee913b2f1b151e4c6facb5cdec1e27b940518234984",
         object_bytes: 2_392,
         object_sha256: "4f772c4d9996132140790d171e084da55caf0b7c007aad92f1eba372509fec32",
+        scoped_object_sha256: "c91b5b35dc22409cfe02f0fec99a77225b4232e1232bdea6f26baf839488bd2d",
         manifest_bytes: 668,
         manifest_sha256: "cb28ad5f7e986e1af64a1960cb8f408aa8c12a119f6ce96b9ee82dda1fe2ad47",
+        scoped_manifest_sha256: "0bc906038fe465adc8adfb49d756f0ebd187c937e12a538a04461bc49af9b3e3",
         definition_descriptor_count: 5,
         definition_descriptor_sha256: "27f5b435e8a7b2eb40f9fb58cd5fdf4411679519e031c5ee1a9714cc887a6a58",
         relocation_count: 0,
@@ -1136,10 +1161,13 @@ const PREPARED_BUILD_BASE_GOLDENS: &[BaseArtifactGolden] = &[
         fixture: "rec_mutual",
         key_bytes: 328,
         key_sha256: "d1bf22d724ac29ed700104323b405a4958b6918c169f1132b5b027d5bbfe49b2",
+        scoped_key_sha256: "1e8f8a126c858c4bad1119e5e038d671b48fd1bf530a4ab8e1997e41f6f0203f",
         object_bytes: 23_832,
         object_sha256: "94ee55a8f200bf4bada35bc9c1be787bce00d747e5aeb8dfa27b766d0f1706c5",
+        scoped_object_sha256: "8972ca6285f071f5f2b660001d47c843a6972a59494d67082a80ce1defd4405c",
         manifest_bytes: 1_611,
         manifest_sha256: "f78d2ca60996fb6516b1b6e3ed740ad64eed9378996c91ae53eec549e9b6ca9e",
+        scoped_manifest_sha256: "2e7a044ac5415a80972c3a4ba2dde2d9369959e349567dd16c37c5b6549ed495",
         definition_descriptor_count: 19,
         definition_descriptor_sha256: "0ccf04ffe8e3d76f5e1c98450f4239dea40523e374d4782ca92f7ecad0f81ecd",
         relocation_count: 13,
@@ -1150,10 +1178,13 @@ const PREPARED_BUILD_BASE_GOLDENS: &[BaseArtifactGolden] = &[
         fixture: "sieve",
         key_bytes: 328,
         key_sha256: "6235b53430086d7e2e1c56ee3a74ae760b7658153b47bfe15a8c62e407c7d9d0",
+        scoped_key_sha256: "53740fc91182b770c522e86c31a3ec99c5e1d0fee13f6e085d35ace113f5604a",
         object_bytes: 2_040,
         object_sha256: "1c8051ceda39993c309c64877db9365dcb6dc535150f91d87a488c13d5a22483",
+        scoped_object_sha256: "a2fcda372aaa545843a21b274357ad7ede51f8d975d9c5fdd5087e2f35a9c705",
         manifest_bytes: 599,
         manifest_sha256: "3388039181db1f7bc0020b8460da4e80090a33819be8eef191835138e9b25ea0",
+        scoped_manifest_sha256: "6bcefa0c3adee7910e8c9aad43ff7df344c6d997b06c2c474527f4e8a8e33d09",
         definition_descriptor_count: 2,
         definition_descriptor_sha256: "147c4d98d9ec54809030e0de5a721d257cc7a45a5991311665ad9b22f8f697b7",
         relocation_count: 1,
@@ -1164,10 +1195,13 @@ const PREPARED_BUILD_BASE_GOLDENS: &[BaseArtifactGolden] = &[
         fixture: "jit_shared_callout_literals",
         key_bytes: 328,
         key_sha256: "70eb892b168d61aecad66cbc1a57f1faa3831bb0fcac0623e15010050d481c83",
+        scoped_key_sha256: "a8f5d9c964d8c1faae2ab0934541cab90764233d21ef449bddd636071bf4477f",
         object_bytes: 6_440,
         object_sha256: "22eda42634f9288059e9d2bafeb62a7e9ff4235725624bf475dce4c20019cb38",
+        scoped_object_sha256: "fd7b90c692ff3d95478867dc2e8ca39c0d6b84362df394baf12cbc7486e13f01",
         manifest_bytes: 1_109,
         manifest_sha256: "0219d6473a88c290e1fdada0d60bef242c1679610ec3b5924457c9b369813eae",
+        scoped_manifest_sha256: "d045ca38712641a15031da8727c32d0908c1fbd37160eb0021e4760e292f7709",
         definition_descriptor_count: 5,
         definition_descriptor_sha256: "4d414cc522a383ea5b0e6b1b0280db24e84cd32682c304047996a5d95548cd06",
         relocation_count: 3,
@@ -1285,17 +1319,31 @@ fn prepared_artifact_build_matches_independent_base_goldens() {
         let manifest_bytes = product.manifest().canonical_bytes();
         let definition_descriptors = format!("{:#?}", product.manifest().definitions());
         let relocations = format!("{:#?}", product.manifest().relocations());
+        let (key_sha256, object_sha256, manifest_sha256) =
+            if cfg!(feature = "scoped-term-control-jit") {
+                (
+                    golden.scoped_key_sha256,
+                    golden.scoped_object_sha256,
+                    golden.scoped_manifest_sha256,
+                )
+            } else {
+                (
+                    golden.key_sha256,
+                    golden.object_sha256,
+                    golden.manifest_sha256,
+                )
+            };
         for (label, actual, expected) in [
-            ("key", digest(&key_bytes).to_string(), golden.key_sha256),
+            ("key", digest(&key_bytes).to_string(), key_sha256),
             (
                 "object",
                 digest(product.object()).to_string(),
-                golden.object_sha256,
+                object_sha256,
             ),
             (
                 "manifest",
                 digest(&manifest_bytes).to_string(),
-                golden.manifest_sha256,
+                manifest_sha256,
             ),
             (
                 "definition descriptors",
@@ -1722,6 +1770,16 @@ fn text_artifact_budget_observation_matches_exact_goldens_and_conserves_drop() {
     use crate::text_artifact_observation::TextArtifactAccountingObservation;
 
     let unavailable = TextArtifactBudgetDeclaredBytes::UnavailableBeforeObjectInspection;
+    // The scoped test composition carries its optional term commitment in
+    // every TextArtifact owner, including legacy artifacts where it is None.
+    // Keep the measured owner cost explicit instead of deriving the expected
+    // value from the same type whose size the ledger reports.
+    let concrete_owner_bytes = if cfg!(feature = "scoped-term-control-jit") {
+        240
+    } else {
+        176
+    };
+    let scoped_owner_extra_bytes = concrete_owner_bytes - 176;
     let bif_table = BifTable::new();
     for golden in TEXT_ARTIFACT_BUDGET_GOLDENS {
         let module = lowered_fixture_module(golden.fixture, &bif_table);
@@ -1852,10 +1910,11 @@ fn text_artifact_budget_observation_matches_exact_goldens_and_conserves_drop() {
             "{} budget",
             golden.fixture
         );
-        // The selected machine-child commitment is retained in every artifact:
-        // its two 32-byte digests, Option tag and owner alignment add 72 bytes.
+        // The selected machine-child commitment is retained in every artifact.
+        // The scoped composition adds its optional term commitment to the
+        // physical owner, even when the legacy product stores None.
         assert_eq!(
-            actuals.metadata.concrete_owner_bytes, 176,
+            actuals.metadata.concrete_owner_bytes, concrete_owner_bytes,
             "{} budget",
             golden.fixture
         );
@@ -1865,7 +1924,8 @@ fn text_artifact_budget_observation_matches_exact_goldens_and_conserves_drop() {
             golden.fixture
         );
         assert_eq!(
-            actuals.metadata.retained_heap_bytes, golden.retained_heap_bytes,
+            actuals.metadata.retained_heap_bytes,
+            golden.retained_heap_bytes + scoped_owner_extra_bytes,
             "{} budget",
             golden.fixture
         );
@@ -1880,7 +1940,8 @@ fn text_artifact_budget_observation_matches_exact_goldens_and_conserves_drop() {
             golden.fixture
         );
         assert_eq!(
-            actuals.retained_requested_bytes, golden.retained_requested_bytes,
+            actuals.retained_requested_bytes,
+            golden.retained_requested_bytes + scoped_owner_extra_bytes,
             "{} budget",
             golden.fixture
         );

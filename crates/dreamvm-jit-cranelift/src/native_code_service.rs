@@ -4225,7 +4225,7 @@ mod tests {
                 offset: dreamvm_ir::InstructionOffset::new(child_return),
             };
             let (construction, provider) =
-                execution_word_invocation::build_selected((*plan).clone());
+                execution_word_invocation::build_selected_integer((*plan).clone());
             if probe_callee {
                 let service = provider.upgrade().expect("original service owner");
                 assert!(matches!(
@@ -4372,7 +4372,8 @@ mod tests {
         let entry_ip = callee
             .resolve_exported_function(&Atom::known("add"), 2)
             .expect("original exported leaf");
-        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let (construction, provider) =
+            execution_word_invocation::build_selected_integer((*plan).clone());
         let service = provider.upgrade().expect("original service owner");
         assert!(matches!(
             service.request_integer_head_for(
@@ -4501,7 +4502,7 @@ mod tests {
             let mut scheduler = if native {
                 let plan = production_plan(&bifs);
                 let (construction, service) =
-                    execution_word_invocation::build_selected((*plan).clone());
+                    execution_word_invocation::build_selected_integer((*plan).clone());
                 let owner = service.upgrade().unwrap();
                 for (module, name, arity, purpose) in [
                     (
@@ -4769,7 +4770,7 @@ mod tests {
             let mut scheduler = if native {
                 let plan = production_plan(&bifs);
                 let (construction, provider) =
-                    execution_word_invocation::build_selected((*plan).clone());
+                    execution_word_invocation::build_selected_integer((*plan).clone());
                 let service = provider.upgrade().unwrap();
                 match service.request_module(&module, &bifs, declaration(plan.limits())) {
                     NativeTextRequest::Pending(waiter) => {
@@ -4848,6 +4849,152 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
+    fn real_saved_call_send_keeps_the_original_sender_reductions() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+
+        // sendop/2 passes self() to the loop so this process owns every Send.
+        const SENDS: u8 = 4;
+        let run = |native: bool| {
+            let mut bifs = BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let module = lowered_fixture_module("dream_reduction_model_probe", &bifs);
+            let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+                panic!("real Send source");
+            };
+            let loop_head = module
+                .functions
+                .iter()
+                .find(|head| {
+                    head.arity == 2
+                        && module
+                            .atom(head.name)
+                            .is_some_and(|name| name.as_str() == "sendop_loop")
+                })
+                .expect("original recursive Send head");
+            let entry_ip = *module
+                .label_offsets
+                .get(&loop_head.entry)
+                .expect("original Send head entry");
+            let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+                std::iter::empty::<(String, String)>(),
+            ));
+            let mut scheduler = if native {
+                let plan = production_plan(&bifs);
+                let (construction, provider) =
+                    execution_word_invocation::build_selected((*plan).clone());
+                let service = provider.upgrade().expect("original selected service");
+                match service.request_term_head(
+                    &module,
+                    entry_ip,
+                    loop_head.arity,
+                    &bifs,
+                    declaration(plan.limits()),
+                ) {
+                    NativeTextRequest::Pending(waiter) => {
+                        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned)
+                    }
+                    NativeTextRequest::Owned => {}
+                    NativeTextRequest::Bypass(reason) => {
+                        panic!("original Send head admission: {reason:?}")
+                    }
+                }
+                Scheduler::with_environment_and_native_code_service(
+                    dreamvm_atom_table::AtomTable::default(),
+                    bifs,
+                    environment,
+                    construction,
+                )
+                .expect("original selected service")
+            } else {
+                Scheduler::with_environment(
+                    dreamvm_atom_table::AtomTable::default(),
+                    bifs,
+                    environment,
+                )
+                .expect("original interpreted scheduler")
+            };
+            let activated = scheduler
+                .activate_portable_module(module)
+                .expect("original Send module publication");
+            let function = scheduler.atom_table().intern("sendop").unwrap();
+            let invocation = scheduler
+                .prepare_selected_direct_entry(
+                    function,
+                    &[
+                        erly_etf::Term::SmallInteger(SENDS),
+                        erly_etf::Term::SmallInteger(0),
+                    ],
+                )
+                .expect("original Send invocation");
+            let pid = scheduler
+                .try_spawn_activated_boot_driver(activated, invocation)
+                .expect("original Send process");
+            assert!(scheduler.test_set_save_calls_depth(&pid, Some(8)));
+
+            execution_word_invocation::observation::begin_term(source, entry_ip, 2);
+            crate::execution_word_lowering::term_invocation::test_observation::begin();
+            let gc_before = scheduler.vm_registries().gc_accounting.totals().0;
+            let reductions_before = scheduler.vm_registries().runtime_metrics.reductions_total();
+            for _ in 0..100 {
+                match scheduler.run_one() {
+                    RunResult::Exited(owner, SchedulerExitReason::Normal, value)
+                        if owner == pid =>
+                    {
+                        assert_eq!(
+                            dreamvm_etf::owned_to_etf(value).unwrap(),
+                            erly_etf::Term::Atom(Atom::known("ok"))
+                        );
+                        let reductions = scheduler
+                            .vm_registries()
+                            .runtime_metrics
+                            .reductions_total()
+                            .checked_sub(reductions_before)
+                            .expect("runtime reduction counter is monotone");
+                        let collections = scheduler.vm_registries().gc_accounting.totals().0;
+                        assert_eq!(
+                            collections, gc_before,
+                            "the bounded Send source does not collect"
+                        );
+                        let calls = execution_word_invocation::observation::snapshot();
+                        let operations = crate::execution_word_lowering::term_invocation::
+                            test_observation::snapshot();
+                        if native {
+                            assert!(
+                                calls.term_calls > 0,
+                                "actual generated Send entry: {calls:?}"
+                            );
+                            assert!(
+                                calls.term_returns > 0,
+                                "actual generated Send return: {calls:?}"
+                            );
+                            assert_eq!(
+                                operations.sends,
+                                u64::from(SENDS),
+                                "each original Send executes in selected code: {operations:?}"
+                            );
+                        }
+                        return reductions;
+                    }
+                    RunResult::Exception(owner, error) if owner == pid => {
+                        panic!("original Send function failed: {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+            panic!("original Send source must finish within the scheduler bound")
+        };
+
+        let interpreted = run(false);
+        let native = run(true);
+        assert_eq!(
+            native, interpreted,
+            "saved-call Send keeps the exact sender reduction total"
+        );
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
@@ -6588,7 +6735,7 @@ mod tests {
             let probe = dreamvm_native_code::NativeBoundaryProbe::install(selector)
                 .expect("exact original CallExt observer");
             let (construction, provider) =
-                execution_word_invocation::build_selected((*plan).clone());
+                execution_word_invocation::build_selected_integer((*plan).clone());
             let service = provider.upgrade().expect("original service owner");
             for module in [&first, &second] {
                 let waiter =
@@ -6738,7 +6885,8 @@ mod tests {
         let run = module
             .resolve_exported_function(&erly_symbols::Atom::known("run"), 1)
             .expect("the actual public BEAM entry");
-        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let (construction, provider) =
+            execution_word_invocation::build_selected_integer((*plan).clone());
         let service = provider.upgrade().expect("original service owner");
         // This guard-only wrapper ends in a local tail call outside its own
         // recursion group. It has no useful native arithmetic before escaping.
@@ -6824,7 +6972,7 @@ mod tests {
             let mut scheduler = if native {
                 let plan = production_plan(&bifs);
                 let (construction, service) =
-                    execution_word_invocation::build_selected((*plan).clone());
+                    execution_word_invocation::build_selected_integer((*plan).clone());
                 let owner = service.upgrade().unwrap();
                 let request = owner.request_integer_head(
                     &module,
@@ -6929,7 +7077,7 @@ mod tests {
         let mut scheduler = if native {
             let plan = production_plan(&bifs);
             let (construction, provider) =
-                execution_word_invocation::build_selected((*plan).clone());
+                execution_word_invocation::build_selected_integer((*plan).clone());
             let service = provider.upgrade().expect("original service owner");
             let entry = module
                 .resolve_exported_function(&erly_symbols::Atom::known(head), arguments.len() as u32)
@@ -7391,7 +7539,7 @@ mod tests {
         let mut scheduler = if native {
             let plan = production_plan(&bifs);
             let (construction, service) =
-                execution_word_invocation::build_selected((*plan).clone());
+                execution_word_invocation::build_selected_integer((*plan).clone());
             let owner = service.upgrade().expect("original native service");
             let entry = caller
                 .resolve_exported_function(&erly_symbols::Atom::known(head), 2)
@@ -8719,7 +8867,7 @@ mod tests {
         let mut scheduler = if native_capacity.is_some() {
             let plan = production_plan(&bifs);
             let (construction, provider) =
-                execution_word_invocation::build_selected((*plan).clone());
+                execution_word_invocation::build_selected_integer((*plan).clone());
             let service = provider.upgrade().expect("original service owner");
             let request = if matches!(collect, FrozenParentCollection::Unwinding(_)) {
                 let head = module
@@ -9245,7 +9393,8 @@ mod tests {
             BeamSourceIdentity::RawBeam(source) => source,
             _ => panic!("real fixture source"),
         };
-        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let (construction, provider) =
+            execution_word_invocation::build_selected_integer((*plan).clone());
         let service = provider
             .upgrade()
             .expect("original construction retains service");
@@ -9334,9 +9483,7 @@ mod tests {
         target_arch = "x86_64",
         target_os = "linux",
         not(miri),
-        feature = "execution-word-jit",
-        not(feature = "prepared-effect-loop-jit"),
-        not(feature = "scoped-term-control-jit")
+        feature = "execution-word-jit"
     ))]
     #[test]
     fn real_scheduler_default_integer_append_projects_and_falls_back() {
@@ -9378,7 +9525,8 @@ mod tests {
             })
             .expect("original append CallExt source");
 
-        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let (construction, provider) =
+            execution_word_invocation::build_selected_integer((*plan).clone());
         let service = provider.upgrade().expect("original integer service owner");
         let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
             std::iter::empty::<(String, String)>(),

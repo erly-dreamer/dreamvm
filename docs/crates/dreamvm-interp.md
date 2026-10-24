@@ -190,6 +190,9 @@ inline arithmetic suppresses that fixed baseline while retaining dynamic and
 extra-work charges. Dynamic apply, external funs, saved-call routes, custom
 providers and canonical heavy BIFs keep their actual ingress classification.
 Loaded apply wrappers execute their real body rather than a synthetic debit.
+Scoped term packets retain their authored debit as a static instruction proof,
+while the original Dispatcher selects the paid debit for CallExt and Send.
+Retries reuse that receipt, including a selected zero, without repricing.
 
 Pressure, instruction-cap and heap-reservation stops return instruction Service
 without authoring a call checkpoint. After GC spends an allowance, ordinary
