@@ -117,6 +117,7 @@ mod timer_duration_tests {
 
 pub(crate) fn send_from_process_home<T>(
     from: &DreamPid,
+    mailbox: &NativeMailbox,
     host_op_tx: &RuntimeHostEffects,
     dest: impl IntoDest,
     msg: T,
@@ -124,6 +125,7 @@ pub(crate) fn send_from_process_home<T>(
 where
     T: Encode + Send + 'static,
 {
+    mailbox.wait_owner_idle_for_effect(host_op_tx)?;
     let dest = match dest.into_dest() {
         Dest::Pid(pid) if pid.local_parts(host_op_tx.identity_domain()).is_some() => {
             SendDest::LocalPid(pid)
@@ -158,6 +160,7 @@ where
 
 pub(super) fn reply_from_process_home<T>(
     from: &DreamPid,
+    mailbox: &NativeMailbox,
     host_op_tx: &RuntimeHostEffects,
     reply_to: ReplyTo,
     value: T,
@@ -165,6 +168,7 @@ pub(super) fn reply_from_process_home<T>(
 where
     T: Encode + Send + 'static,
 {
+    mailbox.wait_owner_idle_for_effect(host_op_tx)?;
     let (target, source) = dreamvm_messaging::runtime::into_scoped_node_reply_source(
         reply_to,
         host_op_tx.reply_scope(),

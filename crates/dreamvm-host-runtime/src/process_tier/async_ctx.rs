@@ -17,7 +17,7 @@ pub struct AsyncCtx {
 
 impl AsyncCtx {
     fn ensure_live(&self) -> Result<(), ProcessEffectError> {
-        self.mailbox.ensure_live()
+        self.mailbox.ensure_live_for_effect(&self.host_op_tx)
     }
 
     /// Enter a BEAM function as this process and resume with its result.
@@ -158,6 +158,10 @@ impl AsyncCtx {
         caught: bool,
     ) -> dreamvm_messaging::ProcessApplyResult {
         let pending = PendingProcessApply::new(target, arguments);
+        self.mailbox
+            .wait_owner_idle(&self.host_op_tx)
+            .await
+            .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
         self.ensure_live()
             .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
         self.ack.fire(InitAck::Ready);
@@ -306,7 +310,13 @@ impl AsyncCtx {
     /// Explicitly ack init success for a loop-less body (one that never calls
     /// [`recv`](Self::recv) before doing its work). Idempotent.
     pub fn ready(&mut self) {
-        self.ack.fire(InitAck::Ready);
+        if self
+            .mailbox
+            .ensure_live_for_effect(&self.host_op_tx)
+            .is_ok()
+        {
+            self.ack.fire(InitAck::Ready);
+        }
     }
 
     /// Send a typed message to a pid or registered name.
@@ -335,7 +345,7 @@ impl AsyncCtx {
         T: Encode + Send + 'static,
     {
         self.ensure_live()?;
-        send_from_process_home(&self.pid, &self.host_op_tx, dest, msg)
+        send_from_process_home(&self.pid, &self.mailbox, &self.host_op_tx, dest, msg)
     }
 
     /// Answer a received gen call as this process.
@@ -361,7 +371,7 @@ impl AsyncCtx {
         T: Encode + Send + 'static,
     {
         self.ensure_live()?;
-        reply_from_process_home(&self.pid, &self.host_op_tx, to, value)
+        reply_from_process_home(&self.pid, &self.mailbox, &self.host_op_tx, to, value)
     }
 
     /// Arm a one-shot timer delivering `{timeout, Reference, Message}`.
@@ -857,6 +867,7 @@ impl AsyncCtx {
     /// wins concurrently. Receive-trace settlement still completes exactly
     /// once. Use one exclusive context for receive and BEAM apply.
     pub async fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
+        self.mailbox.wait_owner_idle(&self.host_op_tx).await.ok()?;
         self.ack.fire(InitAck::Ready);
         let source = self
             .mailbox
@@ -888,6 +899,7 @@ impl AsyncCtx {
         &mut self,
         timeout: Duration,
     ) -> Result<Delivery<T>, RecvTimeout> {
+        self.mailbox.wait_owner_idle(&self.host_op_tx).await?;
         self.ack.fire(InitAck::Ready);
         let source = self
             .mailbox
@@ -910,6 +922,13 @@ impl AsyncCtx {
     ///
     /// Returns `Empty` at the owner's empty cutoff, or `Closed` after exit.
     pub async fn probe<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
+        self.mailbox
+            .wait_owner_idle(&self.host_op_tx)
+            .await
+            .map_err(|error| match error {
+                RecvTimeout::Timeout => TryRecvError::Empty,
+                RecvTimeout::Closed => TryRecvError::Closed,
+            })?;
         self.ack.fire(InitAck::Ready);
         let source = self
             .mailbox

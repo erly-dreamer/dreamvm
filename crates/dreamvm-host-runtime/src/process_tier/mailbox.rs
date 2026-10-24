@@ -88,6 +88,7 @@ pub(super) struct NativeMailboxState {
     pub(super) request: Option<NativeReceiveRequest>,
     closed: bool,
     pub(super) scope_waker: Option<std::task::Waker>,
+    idle_waker: Option<std::task::Waker>,
     pub(super) owner_prompt: Option<NativeOwnerPrompt>,
 }
 
@@ -136,6 +137,7 @@ pub(super) struct NativeReceiveRequest {
     deadline: Option<std::time::Instant>,
     probe: bool,
     claimed: bool,
+    cancelled: bool,
     pub(super) result: Option<Result<NativeReceiveReply, RecvTimeout>>,
     waker: Option<std::task::Waker>,
 }
@@ -148,7 +150,7 @@ pub(super) struct NativeReceiveGuard<'a> {
 
 impl Drop for NativeReceiveGuard<'_> {
     fn drop(&mut self) {
-        let retired = {
+        let (retired, wake) = {
             let mut state = self
                 .mailbox
                 .state
@@ -159,15 +161,38 @@ impl Drop for NativeReceiveGuard<'_> {
                 .as_ref()
                 .is_some_and(|request| request.generation == self.generation)
             {
-                state.request.take()
+                if state
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| request.result.is_some())
+                {
+                    (state.request.take(), state.idle_waker.take())
+                } else {
+                    let request = state
+                        .request
+                        .as_mut()
+                        .expect("the matching receive intent remains installed");
+                    request.cancelled = true;
+                    (None, request.waker.take())
+                }
             } else {
-                None
+                (None, state.idle_waker.take())
             }
         };
-        // Owned delivery retirement and arbitrary resource destructors run
-        // outside the endpoint lock. Owner service cancels source preparation.
+        // A pending intent remains as a tombstone until the scheduler cancels
+        // its exact mailbox preparation. Owned delivery retirement and
+        // arbitrary resource destructors run outside the endpoint lock.
         retire_native_home_value(retired);
+        if let Some(waker) = wake {
+            wake_without_unwind(waker);
+        }
         self.mailbox.prompt_owner(self.effects);
+    }
+}
+
+fn wake_without_unwind(waker: std::task::Waker) {
+    if let Err(incident) = std::panic::catch_unwind(AssertUnwindSafe(|| waker.wake())) {
+        retire_native_home_value(incident);
     }
 }
 
@@ -207,6 +232,14 @@ impl NativeMailbox {
         Ok(())
     }
 
+    pub(super) fn ensure_live_for_effect(
+        &self,
+        effects: &RuntimeHostEffects,
+    ) -> Result<(), ProcessEffectError> {
+        self.wait_owner_idle_for_effect(effects)?;
+        self.ensure_live()
+    }
+
     pub(crate) async fn receive(
         self: &Arc<Self>,
         effects: &RuntimeHostEffects,
@@ -224,6 +257,7 @@ impl NativeMailbox {
         request_ref: DreamRef,
         timeout: Option<Duration>,
     ) -> Result<OwnedTerm, RecvTimeout> {
+        self.wait_owner_idle(effects).await?;
         let (guard, deadline) = self.begin_receive(
             effects,
             timeout,
@@ -295,6 +329,7 @@ impl NativeMailbox {
         probe: bool,
         purpose: NativeReceivePurpose,
     ) -> Result<NativeReceiveReply, RecvTimeout> {
+        self.wait_owner_idle(effects).await?;
         let (guard, deadline) = self.begin_receive(effects, timeout, probe, purpose, None)?;
         self.prompt_owner(effects);
         // The timer only prompts the resident owner. It cannot select timeout
@@ -319,7 +354,7 @@ impl NativeMailbox {
         waker: &std::task::Waker,
     ) -> std::task::Poll<Result<NativeReceiveReply, RecvTimeout>> {
         let mut retired_waker = Some(waker.clone());
-        let (poll, retired_request) = {
+        let (poll, retired_request, idle_waker) = {
             let mut state = self.state.lock().expect("native receive endpoint poisoned");
             let request = state
                 .request
@@ -335,7 +370,11 @@ impl NativeMailbox {
                     .take()
                     .expect("the completed receive is installed");
                 let result = request.result.take().unwrap_or(Err(RecvTimeout::Closed));
-                (std::task::Poll::Ready(result), Some(request))
+                (
+                    std::task::Poll::Ready(result),
+                    Some(request),
+                    state.idle_waker.take(),
+                )
             } else {
                 std::mem::swap(
                     &mut state
@@ -345,12 +384,64 @@ impl NativeMailbox {
                         .waker,
                     &mut retired_waker,
                 );
-                (std::task::Poll::Pending, None)
+                (std::task::Poll::Pending, None, None)
             }
         };
         retire_native_home_value(retired_request);
         retire_native_home_value(retired_waker);
+        if let Some(waker) = idle_waker {
+            wake_without_unwind(waker);
+        }
         poll
+    }
+
+    pub(super) async fn wait_owner_idle(
+        &self,
+        effects: &RuntimeHostEffects,
+    ) -> Result<(), RecvTimeout> {
+        std::future::poll_fn(|context| {
+            let mut state = self.state.lock().expect("native context poisoned");
+            if state.closed {
+                return std::task::Poll::Ready(Err(RecvTimeout::Closed));
+            }
+            if state.request.is_none() {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            state.idle_waker = Some(context.waker().clone());
+            drop(state);
+            self.prompt_owner(effects);
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    pub(super) fn wait_owner_idle_blocking(
+        &self,
+        effects: &RuntimeHostEffects,
+    ) -> Result<(), RecvTimeout> {
+        let waker =
+            std::task::Waker::from(Arc::new(crate::node::ThreadWake(std::thread::current())));
+        loop {
+            let mut state = self.state.lock().expect("native context poisoned");
+            if state.closed {
+                return Err(RecvTimeout::Closed);
+            }
+            if state.request.is_none() {
+                return Ok(());
+            }
+            state.idle_waker = Some(waker.clone());
+            drop(state);
+            self.prompt_owner(effects);
+            std::thread::park();
+        }
+    }
+
+    pub(super) fn wait_owner_idle_for_effect(
+        &self,
+        effects: &RuntimeHostEffects,
+    ) -> Result<(), ProcessEffectError> {
+        self.wait_owner_idle_blocking(effects)
+            .map_err(|_| ProcessEffectError::ProcessGone)
     }
 
     pub(crate) async fn apply(
@@ -361,6 +452,9 @@ impl NativeMailbox {
         arguments: dreamvm_node_substrate::ProcessApplyArguments,
         caught: bool,
     ) -> dreamvm_messaging::ProcessApplyResult {
+        self.wait_owner_idle(effects)
+            .await
+            .map_err(|_| dreamvm_messaging::ProcessApplyError::Closed)?;
         #[cfg(feature = "beam")]
         {
             let (receive, mut cancellation) =
@@ -390,6 +484,8 @@ impl NativeMailbox {
         arguments: dreamvm_node_substrate::ProcessApplyArguments,
         caught: bool,
     ) -> dreamvm_messaging::ProcessApplyResult {
+        self.wait_owner_idle_blocking(effects)
+            .map_err(|_| dreamvm_messaging::ProcessApplyError::Closed)?;
         let (receive, mut cancellation) =
             self.dispatch_apply(effects, pid, target, arguments, caught)?;
         let result = receive
@@ -430,6 +526,7 @@ impl NativeMailbox {
                 deadline,
                 probe,
                 claimed: false,
+                cancelled: false,
                 result: None,
                 waker: None,
             });
@@ -449,6 +546,7 @@ impl NativeMailbox {
         timeout: Option<Duration>,
         probe: bool,
     ) -> Result<OwnedTerm, RecvTimeout> {
+        self.wait_owner_idle_blocking(effects)?;
         let (guard, mut deadline) =
             self.begin_receive(effects, timeout, probe, NativeReceivePurpose::Message, None)?;
         let waker =
@@ -548,21 +646,23 @@ impl NativeMailbox {
     }
 
     pub(crate) fn close(&self) {
-        let (receive, scope, prompt) = {
+        let (receive, scope, idle, prompt) = {
             let mut state = self.state.lock().expect("native receive endpoint poisoned");
             state.closed = true;
             let receive = state
                 .request
                 .as_mut()
                 .and_then(|request| request.waker.take());
-            (receive, state.scope_waker.take(), state.owner_prompt.take())
+            (
+                receive,
+                state.scope_waker.take(),
+                state.idle_waker.take(),
+                state.owner_prompt.take(),
+            )
         };
         retire_native_home_value(prompt);
-        for waker in [receive, scope].into_iter().flatten() {
-            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| waker.wake()));
-            if let Err(incident) = outcome {
-                retire_native_home_value(incident);
-            }
+        for waker in [receive, scope, idle].into_iter().flatten() {
+            wake_without_unwind(waker);
         }
     }
 }
@@ -602,26 +702,51 @@ impl RustProcess for TaskBridge {
             .state
             .lock()
             .expect("native receive endpoint poisoned");
-        if let Some(prompt) = state.owner_prompt.as_ref() {
-            // Complete before inspecting current intent. The private receiver
-            // has no registered waker, so this cannot run user code under the
-            // endpoint lock. A subsequent producer must publish a fresh prompt.
-            prompt.ack.complete(Ok(ProcessEffectOutcome::Done));
-        }
         let generation = state.request.as_ref().map(|request| request.generation);
-        if preparing.is_some() && *preparing != generation {
+        let cancelled = state
+            .request
+            .as_ref()
+            .is_some_and(|request| request.cancelled);
+        if (preparing.is_some() && *preparing != generation) || cancelled {
             drop(state);
             residents.cancel_native_mailbox_receive(pid);
+            *selected = None;
             *preparing = None;
-            // The prompt which published a replacement intent may have been
-            // consumed by this cleanup turn. Recheck it now instead of waiting
-            // for an idle polling backstop.
             state = mailbox
                 .state
                 .lock()
                 .expect("native receive endpoint poisoned");
         }
+        if state
+            .request
+            .as_ref()
+            .is_some_and(|request| request.cancelled)
+        {
+            let request = state.request.take();
+            let idle_waker = state.idle_waker.take();
+            if let Some(prompt) = state.owner_prompt.as_ref() {
+                // The endpoint is idle only after the exact in-flight receive
+                // preparation has been canceled above.
+                prompt.ack.complete(Ok(ProcessEffectOutcome::Done));
+            }
+            drop(state);
+            retire_native_home_value(request);
+            if let Some(waker) = idle_waker {
+                wake_without_unwind(waker);
+            }
+            return Ok(None);
+        }
+        if let Some(prompt) = state.owner_prompt.as_ref() {
+            // The private receiver has no registered waker, so this cannot run
+            // user code under the endpoint lock.
+            prompt.ack.complete(Ok(ProcessEffectOutcome::Done));
+        }
         let Some(request) = state.request.as_mut() else {
+            if let Some(waker) = state.idle_waker.take() {
+                drop(state);
+                wake_without_unwind(waker);
+                return Ok(None);
+            }
             return Ok(None);
         };
         if request.result.is_some() || selected.is_some() {
@@ -708,7 +833,7 @@ impl RustProcess for TaskBridge {
             match state.request.as_mut().filter(|request| {
                 Some(request.generation) == selected.map(|(generation, _)| generation)
             }) {
-                Some(request) => {
+                Some(request) if !request.cancelled => {
                     let (_, kind) = selected
                         .expect("the original selected message retains its generation and kind");
                     request.result = Some(Ok(match kind {
@@ -721,7 +846,7 @@ impl RustProcess for TaskBridge {
                     }));
                     (None, request.waker.take())
                 }
-                None => (Some(source), None),
+                Some(_) | None => (Some(source), None),
             }
         };
         if let Some(source) = retired {
