@@ -1764,8 +1764,7 @@ fn execute(
                 _ => return Err(()),
             };
             let mut child_receipt = child_receipt;
-            let forwarding_target =
-                crate::execution_word_lowering::entry_adapter::ArgumentForwardingTargetCell::new();
+            let mut forwarding_target = None;
             let mut inputs = IntegerEntryInputs::new(
                 reader.code_epoch(),
                 &mut bank.x,
@@ -1776,7 +1775,7 @@ fn execute(
                 observed_epoch,
                 resume,
                 parent_count,
-                Some(&forwarding_target),
+                forwarding_target.as_ref(),
             )
             .ok_or(())?;
             let entry_receipt = child_receipt.as_deref_mut();
@@ -1978,7 +1977,9 @@ fn execute(
                                 reason = "end the adapter's bank and target borrows before replacing the forwarding permission"
                             )]
                             drop(inputs);
-                            forwarding_target.set(binding);
+                            forwarding_target = Some(
+                                crate::execution_word_lowering::entry_adapter::ArgumentForwardingTarget::from_binding(binding),
+                            );
                             inputs = IntegerEntryInputs::new(
                                 reader.code_epoch(),
                                 &mut bank.x,
@@ -1989,7 +1990,7 @@ fn execute(
                                 observed_epoch,
                                 resume,
                                 parent_count,
-                                Some(&forwarding_target),
+                                forwarding_target.as_ref(),
                             )
                             .ok_or(())?;
                             if let (Some(target), Some((_, frame)), Some(receipt)) = (

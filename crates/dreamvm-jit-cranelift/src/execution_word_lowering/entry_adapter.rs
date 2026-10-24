@@ -57,46 +57,7 @@ pub(crate) struct ArgumentForwardingTarget<'reader> {
     _reader: core::marker::PhantomData<&'reader NativeArgumentForwardingBinding<'reader>>,
 }
 
-pub(crate) struct ArgumentForwardingTargetCell<'reader> {
-    target: std::cell::Cell<ArgumentForwardingTarget<'reader>>,
-    _reader: core::marker::PhantomData<&'reader NativeArgumentForwardingBinding<'reader>>,
-}
-
-impl<'reader> ArgumentForwardingTargetCell<'reader> {
-    pub(crate) fn new() -> Self {
-        Self {
-            target: std::cell::Cell::new(ArgumentForwardingTarget::inactive()),
-            _reader: core::marker::PhantomData,
-        }
-    }
-
-    pub(crate) fn set(&self, binding: NativeArgumentForwardingBinding<'reader>) {
-        self.target
-            .set(ArgumentForwardingTarget::from_binding(binding));
-    }
-
-    fn as_ptr(&self) -> *const ArgumentForwardingTarget<'reader> {
-        self.target.as_ptr().cast_const()
-    }
-}
-
 impl<'reader> ArgumentForwardingTarget<'reader> {
-    pub(crate) fn inactive() -> Self {
-        Self {
-            valid: 0,
-            source: 0,
-            successor: 0,
-            arguments: [0; 2],
-            ordinal: 0,
-            debit: 0,
-            callable_epoch: 0,
-            trace_generation: core::ptr::null(),
-            expected_trace_generation: 0,
-            debugger_attached: core::ptr::null(),
-            _reader: core::marker::PhantomData,
-        }
-    }
-
     pub(crate) fn from_binding(binding: NativeArgumentForwardingBinding<'reader>) -> Self {
         Self {
             valid: 1,
@@ -520,7 +481,7 @@ pub(crate) struct IntegerEntryInputs<'borrow, 'reader> {
     parents: &'borrow mut [NativeIntegerParentWord],
     metadata: &'borrow mut [u64; 4],
     machine_child: Option<MachineChildInputs<'borrow>>,
-    _forwarding_target: Option<&'borrow ArgumentForwardingTargetCell<'reader>>,
+    _forwarding_target: core::marker::PhantomData<&'borrow ArgumentForwardingTarget<'reader>>,
 }
 #[cfg(feature = "execution-word-jit")]
 impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
@@ -538,7 +499,7 @@ impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
         observed: u64,
         resume: u64,
         parent_count: usize,
-        forwarding_target: Option<&'borrow ArgumentForwardingTargetCell<'reader>>,
+        forwarding_target: Option<&'borrow ArgumentForwardingTarget<'reader>>,
     ) -> Option<Self> {
         if parents.len() > (1 << 20) || parent_count > parents.len() {
             return None;
@@ -552,7 +513,7 @@ impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
         }
         Some(Self {
             machine_child: None,
-            _forwarding_target: forwarding_target,
+            _forwarding_target: core::marker::PhantomData,
             runtime: RuntimePrefix {
                 header: header::<RuntimePrefix>(AbiKind::RUNTIME_CTX),
                 interrupt: epoch,
@@ -561,7 +522,7 @@ impl<'borrow, 'reader> IntegerEntryInputs<'borrow, 'reader> {
                 header: header::<CodePrefix>(AbiKind::CODE_CTX),
                 target: core::ptr::null(),
                 forwarding_target: forwarding_target.map_or(core::ptr::null(), |target| {
-                    target.as_ptr().cast::<ArgumentForwardingTarget<'static>>()
+                    core::ptr::from_ref(target).cast::<ArgumentForwardingTarget<'static>>()
                 }),
             },
             frame: FramePrefix {
