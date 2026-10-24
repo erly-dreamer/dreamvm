@@ -8027,52 +8027,17 @@ mod tests {
         );
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_os = "linux",
-        not(miri),
-        feature = "repeated-pure-forwarding-jit"
-    ))]
     #[test]
-    fn previous_integer_layout_is_refused_before_physical_mapping() {
-        use dreamvm_native_code::ArtifactManifestDecodeLimits;
+    fn manifest_decoder_rejects_the_previous_integer_layout() {
+        use dreamvm_native_code::{ArtifactManifestDecodeLimits, ArtifactManifestError};
 
-        // Emitted from the committed fixture with the previous feature-off
-        // provider, this pair proves current rejection before mapping.
-        let object = include_bytes!("../tests/fixtures/integer-v4-code-prefix32.o").to_vec();
-        let object_bytes = u64::try_from(object.len()).expect("object size fits u64");
-        let manifest = ArtifactManifest::decode(
+        // This small manifest records the previous integer layout.
+        // Its schema is rejected before the object bytes are needed.
+        let error = ArtifactManifest::decode(
             include_bytes!("../tests/fixtures/integer-v4-code-prefix32.manifest"),
             ArtifactManifestDecodeLimits::default(),
         )
-        .expect("the checked previous-layout manifest is canonical");
-        assert_eq!(manifest.key().dimensions().schemas.admission(), 4);
-        assert_eq!(manifest.abi().code_ctx().minimum_layout.size(), 32);
-        assert_eq!(manifest.abi().code_ctx().minimum_layout.align(), 8);
-
-        let accounting = ArtifactAccountingScope::new();
-        let artifact = StaticModuleArtifact::from_test_parts(object, manifest);
-        let error = load_static_module_artifact_for_store(artifact, &accounting)
-            .expect_err("the current provider refuses the old integer commitment");
-        assert!(matches!(
-            error.error,
-            SafeArtifactLoadError::IntegerProductCommitment
-        ));
-
-        let observed = accounting.observation();
-        assert_eq!(observed.load_attempts, 1);
-        assert_eq!(observed.build_failures, 1);
-        assert_eq!(observed.successful_loads, 0);
-        assert_eq!(observed.maps_created, 0, "refusal precedes mapping");
-        assert_eq!(observed.mapped_bytes_created, 0);
-        assert_eq!(observed.relocation_writes, 0);
-        assert_eq!(observed.object_bytes_received, object_bytes);
-        assert_eq!(observed.object_bytes_retired, object_bytes);
-        assert_eq!(observed.scratch_owners_received, 1);
-        assert_eq!(observed.scratch_owners_retired, 1);
-        assert!(observed.load_terminals_conserve());
-        assert!(observed.object_terminals_conserve(0));
-        assert!(observed.scratch_terminals_conserve(0));
-        assert!(observed.map_terminals_conserve(0, 0));
+        .expect_err("the previous schema is not admitted by the current decoder");
+        assert!(matches!(error, ArtifactManifestError::IntegerProductGraph));
     }
 }

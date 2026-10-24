@@ -477,13 +477,12 @@ mod tests {
     }
 
     #[test]
-    fn integer_manifest_admission_selects_one_exact_code_prefix_layout() {
-        selected_integer_manifest(4, AbiLayout::new(32, 8))
-            .expect("ordinary ABI 2.1 retains its exact 32-byte code prefix");
+    fn integer_manifest_admission_requires_the_selected_code_prefix_layout() {
         selected_integer_manifest(5, AbiLayout::new(40, 8))
-            .expect("forwarding admission uses its exact 40-byte code prefix");
+            .expect("selected ABI 2.1 uses its exact 40-byte code prefix");
 
         for (admission, layout) in [
+            (4, AbiLayout::new(32, 8)),
             (4, AbiLayout::new(40, 8)),
             (5, AbiLayout::new(32, 8)),
             (6, AbiLayout::new(40, 8)),

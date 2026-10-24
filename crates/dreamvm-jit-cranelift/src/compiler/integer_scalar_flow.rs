@@ -195,7 +195,6 @@ fn events(draft: &IntegerBodyDraft, child: Option<&ChildMemory>) -> Option<BTree
         insert(child.debit, Event::ExternalDebit)?;
         insert(child.returned_reductions, Event::ChildReturn)?;
     }
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     for forwarding in &draft.forwardings {
         // The completed forwarding proof qualifies the source, guarded
         // constant debit and successor. Join its actual subtraction to the

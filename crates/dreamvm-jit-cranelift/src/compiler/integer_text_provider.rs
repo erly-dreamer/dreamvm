@@ -94,22 +94,8 @@ impl PreparedIntegerTextArtifactBuild {
             crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT;
         // Lowering schema 7 binds the selected integer body and its
         // independently verified canonical input and parent-flow contract.
-        // Admission schema 5 identifies the candidate's larger code prefix.
-        let admission_schema = if cfg!(feature = "repeated-pure-forwarding-jit") {
-            5
-        } else {
-            4
-        };
-        dimensions.schemas = ArtifactSchemaVersions::new(
-            ARTIFACT_MANIFEST_ENCODING_VERSION,
-            7,
-            1,
-            1,
-            admission_schema,
-            2,
-            2,
-            2,
-        );
+        dimensions.schemas =
+            ArtifactSchemaVersions::new(ARTIFACT_MANIFEST_ENCODING_VERSION, 7, 1, 1, 5, 2, 2, 2);
         let key = PersistentArtifactKey::try_new_execution_word_integer(
             module.metadata.source_identity,
             dimensions,

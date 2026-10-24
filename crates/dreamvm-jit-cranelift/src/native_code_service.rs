@@ -1976,8 +1976,6 @@ enum WorkerBuild {
     },
     #[cfg(test)]
     Test(TestBuild),
-    #[cfg(all(test, feature = "repeated-pure-forwarding-jit"))]
-    PreviousStaticArtifact(crate::StaticModuleArtifact),
 }
 
 struct BuildCommand {
@@ -3341,17 +3339,6 @@ fn build_product(
             let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
             build.run(_source, inner.product_accounting.clone())
         }
-        #[cfg(all(test, feature = "repeated-pure-forwarding-jit"))]
-        WorkerBuild::PreviousStaticArtifact(artifact) => {
-            let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
-            if artifact.manifest().key().beam() != _source {
-                return Err(NativeTextTerminal::InvalidSourceIdentity);
-            }
-            let loaded = load_static_module_artifact_for_store(artifact, &inner.accounting)
-                .map_err(|_| NativeTextTerminal::BackendRejected)?;
-            drop(loaded);
-            Err(NativeTextTerminal::BackendRejected)
-        }
     }
 }
 
@@ -3670,7 +3657,7 @@ mod tests {
         target_arch = "x86_64",
         target_os = "linux",
         not(miri),
-        feature = "repeated-pure-forwarding-jit"
+        feature = "execution-word-jit"
     ))]
     #[derive(Clone, Copy)]
     enum ForwardingObserverChange {
@@ -3682,7 +3669,7 @@ mod tests {
         target_arch = "x86_64",
         target_os = "linux",
         not(miri),
-        feature = "repeated-pure-forwarding-jit"
+        feature = "execution-word-jit"
     ))]
     enum ForwardingObserverUpdate {
         TraceGeneration(u64),
@@ -3693,7 +3680,7 @@ mod tests {
         target_arch = "x86_64",
         target_os = "linux",
         not(miri),
-        feature = "repeated-pure-forwarding-jit"
+        feature = "execution-word-jit"
     ))]
     fn change_forwarding_observer(
         vm: &dreamvm_bif_erlang::vm_registries::VmRegistries,
@@ -3706,7 +3693,7 @@ mod tests {
                     .selected_debugger_register(
                         pid.clone(),
                         |candidate| candidate == pid,
-                        |row| Ok::<_, ()>(row),
+                        Ok::<_, ()>,
                     )
                     .map_err(|()| "selected debugger registration commit failed".to_owned())?
                     .ok_or_else(|| "selected debugger was already registered".to_owned())?;
@@ -3776,7 +3763,7 @@ mod tests {
         target_arch = "x86_64",
         target_os = "linux",
         not(miri),
-        feature = "repeated-pure-forwarding-jit"
+        feature = "execution-word-jit"
     ))]
     fn real_scheduler_forwarding_observer_change(change: ForwardingObserverChange) {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
@@ -3975,7 +3962,7 @@ mod tests {
                         );
                         call_count = match values.get(1) {
                             Some(erly_etf::Term::SmallInteger(count)) => Some(i32::from(*count)),
-                            Some(erly_etf::Term::Integer(count)) => i32::try_from(*count).ok(),
+                            Some(erly_etf::Term::Integer(count)) => Some(*count),
                             _ => None,
                         };
                         break;
@@ -10210,17 +10197,11 @@ mod tests {
         }
 
         let iterations = 4_i32;
-        #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
-        let iteration_count = u64::try_from(iterations).expect("positive loop count");
         let multiple = Term::List {
             elements: vec![Term::SmallInteger(0), Term::SmallInteger(1)],
             tail: Box::new(Term::Nil),
         };
         let change_iterations = 3_i32;
-        #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
-        let change_iteration_count =
-            u64::try_from(change_iterations).expect("positive operand-changing loop count");
-        #[cfg(feature = "repeated-pure-forwarding-jit")]
         let exact_budget;
         let (native_reductions, fallback_native_reductions, change_native_reductions) = {
             let mut run_case = |function: &dreamvm_term::AtomIndex,
@@ -10268,33 +10249,13 @@ mod tests {
             let (actual, forwarded, native_reductions) =
                 run_case(&call_run, append_offset, iterations, &singleton);
             assert_eq!(actual, singleton, "append returns the original opaque list");
-            #[cfg(feature = "repeated-pure-forwarding-jit")]
-            {
-                assert_eq!(forwarded.forward_projections, 1, "{forwarded:?}");
-                assert_eq!(forwarded.forward_source_debits, 1, "{forwarded:?}");
-                assert_eq!(forwarded.forward_bif_debits, 0, "{forwarded:?}");
-                assert_eq!(forwarded.forward_misses, 0, "{forwarded:?}");
-                assert_eq!(forwarded.forward_fallbacks, 0, "{forwarded:?}");
-                assert_eq!(forwarded.exits[3], 1, "initial source deopts once");
-                assert_eq!(forwarded.exits[0], 1, "generated loop returns once");
-            }
-            #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
-            assert_eq!(
-                forwarded.forward_projections, iteration_count,
-                "{forwarded:?}"
-            );
-            assert_eq!(
-                forwarded.forward_source_debits,
-                i64::try_from(forwarded.forward_projections).expect("bounded projection count")
-            );
-            assert_eq!(forwarded.forward_bif_debits, 0);
-            assert_eq!(forwarded.forward_misses, 0);
-            assert_eq!(forwarded.forward_fallbacks, 0);
-            #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
-            assert_eq!(forwarded.exits[3], iteration_count, "{forwarded:?}");
-            assert_eq!(forwarded.exits[0], 1, "the generated loop returns once");
-            #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
-            assert_eq!(forwarded.calls, iteration_count + 1, "{forwarded:?}");
+            assert_eq!(forwarded.forward_projections, 1, "{forwarded:?}");
+            assert_eq!(forwarded.forward_source_debits, 1, "{forwarded:?}");
+            assert_eq!(forwarded.forward_bif_debits, 0, "{forwarded:?}");
+            assert_eq!(forwarded.forward_misses, 0, "{forwarded:?}");
+            assert_eq!(forwarded.forward_fallbacks, 0, "{forwarded:?}");
+            assert_eq!(forwarded.exits[3], 1, "initial source deopts once");
+            assert_eq!(forwarded.exits[0], 1, "generated loop returns once");
 
             let (actual, change_forwarded, change_reductions) = run_case(
                 &call_change,
@@ -10306,56 +10267,28 @@ mod tests {
                 actual, singleton,
                 "after the left-identity case, right-identity returns its distinct word"
             );
-            #[cfg(feature = "repeated-pure-forwarding-jit")]
-            {
-                assert_eq!(
-                    change_forwarded.forward_projections, 2,
-                    "{change_forwarded:?}"
-                );
-                assert_eq!(
-                    change_forwarded.forward_source_debits, 2,
-                    "{change_forwarded:?}"
-                );
-                assert_eq!(
-                    change_forwarded.forward_bif_debits, 0,
-                    "{change_forwarded:?}"
-                );
-                assert_eq!(change_forwarded.forward_misses, 0, "{change_forwarded:?}");
-                assert_eq!(
-                    change_forwarded.forward_fallbacks, 0,
-                    "{change_forwarded:?}"
-                );
-                assert_eq!(
-                    change_forwarded.exits[3], 2,
-                    "one initial deopt and one changed-word deopt"
-                );
-                assert_eq!(change_forwarded.exits[0], 1, "generated loop returns once");
-            }
-            #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
-            assert_eq!(change_forwarded.forward_projections, change_iteration_count);
             assert_eq!(
-                change_forwarded.forward_source_debits,
-                i64::try_from(change_forwarded.forward_projections)
-                    .expect("bounded operand-changing projection count")
-            );
-            assert_eq!(change_forwarded.forward_bif_debits, 0);
-            assert_eq!(change_forwarded.forward_misses, 0);
-            assert_eq!(change_forwarded.forward_fallbacks, 0);
-            #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
-            assert_eq!(
-                change_forwarded.exits[3], change_iteration_count,
+                change_forwarded.forward_projections, 2,
                 "{change_forwarded:?}"
             );
             assert_eq!(
-                change_forwarded.exits[0], 1,
-                "the operand-changing loop returns once"
-            );
-            #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
-            assert_eq!(
-                change_forwarded.calls,
-                change_iteration_count + 1,
+                change_forwarded.forward_source_debits, 2,
                 "{change_forwarded:?}"
             );
+            assert_eq!(
+                change_forwarded.forward_bif_debits, 0,
+                "{change_forwarded:?}"
+            );
+            assert_eq!(change_forwarded.forward_misses, 0, "{change_forwarded:?}");
+            assert_eq!(
+                change_forwarded.forward_fallbacks, 0,
+                "{change_forwarded:?}"
+            );
+            assert_eq!(
+                change_forwarded.exits[3], 2,
+                "one initial deopt and one changed-word deopt"
+            );
+            assert_eq!(change_forwarded.exits[0], 1, "generated loop returns once");
 
             let (actual, fallback, fallback_native_reductions) =
                 run_case(&call_run, append_offset, 1, &multiple);
@@ -10363,10 +10296,7 @@ mod tests {
             assert_eq!(fallback.forward_projections, 0, "{fallback:?}");
             assert_eq!(fallback.forward_misses, 1, "{fallback:?}");
             assert_eq!(fallback.forward_fallbacks, 1, "{fallback:?}");
-            #[cfg(feature = "repeated-pure-forwarding-jit")]
-            {
-                exact_budget = run_case(&call_run, append_offset, 3000, &singleton);
-            }
+            exact_budget = run_case(&call_run, append_offset, 3000, &singleton);
             (
                 native_reductions,
                 fallback_native_reductions,
@@ -10460,7 +10390,6 @@ mod tests {
             fallback_native_reductions, interpreter_fallback_reductions,
             "a declined projection preserves the ordinary fallback reduction total"
         );
-        #[cfg(feature = "repeated-pure-forwarding-jit")]
         {
             let (actual, boundary, native_reductions) = exact_budget;
             assert_eq!(actual, singleton, "exact-budget refusal preserves output");
@@ -10496,7 +10425,7 @@ mod tests {
         target_arch = "x86_64",
         target_os = "linux",
         not(miri),
-        feature = "repeated-pure-forwarding-jit",
+        feature = "execution-word-jit",
         feature = "test-observability"
     ))]
     #[test]
@@ -10693,113 +10622,22 @@ mod tests {
         assert_eq!(native_reductions, interpreter_reductions);
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_os = "linux",
-        not(miri),
-        feature = "repeated-pure-forwarding-jit"
-    ))]
-    #[test]
-    fn previous_integer_artifact_is_rejected_by_the_store_worker() {
-        use dreamvm_native_code::ArtifactManifestDecodeLimits;
-
-        // Emitted from the committed fixture with the previous feature-off
-        // provider, this pair exercises only the current worker refusal.
-        let object = include_bytes!("../tests/fixtures/integer-v4-code-prefix32.o").to_vec();
-        let manifest = dreamvm_native_code::ArtifactManifest::decode(
-            include_bytes!("../tests/fixtures/integer-v4-code-prefix32.manifest"),
-            ArtifactManifestDecodeLimits::default(),
-        )
-        .expect("the checked previous-layout manifest is canonical");
-        assert_eq!(manifest.key().dimensions().schemas.admission(), 4);
-        assert_eq!(manifest.abi().code_ctx().minimum_layout.size(), 32);
-        assert_eq!(manifest.abi().code_ctx().minimum_layout.align(), 8);
-        let source = manifest.key().beam();
-        let artifact_bytes = u64::try_from(object.len()).expect("object size fits u64");
-
-        let bifs = BifTable::new();
-        let plan = production_plan(&bifs);
-        let module = lowered_fixture_module("callext_bif_loop", &bifs);
-        assert_eq!(
-            module.metadata.source_identity,
-            BeamSourceIdentity::RawBeam(source)
-        );
-        let head = module
-            .functions
-            .iter()
-            .find(|head| {
-                head.arity == 2
-                    && module
-                        .atom_image
-                        .get(head.name)
-                        .is_some_and(|name| name.as_str() == "run")
-            })
-            .expect("real fixture run/2 head");
-        let entry_ip = *module
-            .label_offsets
-            .get(&head.entry)
-            .expect("real fixture entry offset");
-
-        let mut harness = real_binding_harness(&plan);
-        let service = harness.provider.upgrade().expect("original paired owner");
-        publish_real_binding_module(&mut harness, Arc::clone(&module));
-        let callable = harness
-            .server
-            .admit_current_module(module.module_name())
-            .expect("published real fixture generation");
-        let waiter = pending(service.submit(
-            source,
-            declaration(plan.limits()),
-            WorkerBuild::PreviousStaticArtifact(crate::StaticModuleArtifact::from_test_parts(
-                object, manifest,
-            )),
-        ));
-        assert_eq!(await_terminal(&waiter), NativeTextTerminal::BackendRejected);
-
-        let rejected = service.snapshot();
-        assert_eq!(rejected.owned_entries, 0);
-        assert_eq!(rejected.building_entries, 0);
-        assert_eq!(rejected.artifact_accounting.load_attempts, 1);
-        assert_eq!(rejected.artifact_accounting.build_failures, 1);
-        assert_eq!(rejected.artifact_accounting.successful_loads, 0);
-        assert_eq!(
-            rejected.artifact_accounting.object_bytes_received,
-            artifact_bytes
-        );
-        assert_eq!(
-            rejected.artifact_accounting.object_bytes_retired,
-            artifact_bytes
-        );
-        assert_eq!(rejected.artifact_accounting.maps_created, 0);
-        assert!(rejected.artifact_accounting.load_terminals_conserve());
-        assert!(rejected.artifact_accounting.object_terminals_conserve(0));
-        assert!(rejected.artifact_accounting.scratch_terminals_conserve(0));
-        assert!(rejected.artifact_accounting.map_terminals_conserve(0, 0));
-        assert!(!service.integer_entry_ready(&callable, entry_ip, head.arity));
-
-        drop(waiter);
-        drop(callable);
-        drop(harness.server);
-        service.close();
-        await_closed(&service);
-    }
-
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    #[cfg(feature = "execution-word-jit")]
     #[test]
     fn real_scheduler_forwarding_rechecks_published_trace_generation() {
         real_scheduler_forwarding_observer_change(ForwardingObserverChange::SelectedCallCount);
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    #[cfg(feature = "execution-word-jit")]
     #[test]
     fn real_scheduler_forwarding_rechecks_actual_debugger_attachment() {
         real_scheduler_forwarding_observer_change(ForwardingObserverChange::DebuggerRegistration);
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    #[cfg(feature = "execution-word-jit")]
     #[test]
     fn real_scheduler_forwarding_binding_ends_before_major_gc_and_resume() {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};

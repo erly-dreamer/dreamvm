@@ -16,12 +16,12 @@ and tests.
 The selected integer product is ABI 2.1, persistent discriminant 10. The
 existing `execution-word-jit` default includes one bounded already-loaded
 user-module CallExt child. Retired ABI 2.0 artifacts are rejected; its emission,
-layout and invocation alternatives and temporary experiment selector are
-removed. Interpreter-only builds retain `--no-default-features`. Completed-CLIF
-qualification and the sealed finished-object proof remain mandatory before
-integer text can execute. Scoped term-control ABI 3.0 retains its separate
-contract. The ADR 0057 prepared-effect candidate was rejected and deleted; its
-product and role identities are unrecognized.
+layout and invocation alternatives are removed. Interpreter-only builds
+retain `--no-default-features`. Completed-CLIF qualification and the sealed
+finished-object proof remain mandatory before integer text can execute.
+Scoped term-control ABI 3.0 retains its separate contract. The ADR 0057
+prepared-effect candidate was rejected and deleted; its product and role
+identities are unrecognized.
 
 This selects bounded capability with an explicit gain/cost tradeoff. Frozen
 prototype measurements do not qualify the final ordinary default composition;
@@ -199,41 +199,37 @@ projection keeps the original BIF fallback and reduction total. These controls
 qualify the current default consumer path; they do not measure per-call BIF
 lookup cost or establish broader performance recovery.
 
-[ADR 0064](../decisions/0064-repeated-pure-bif-forwarding.md) governs the direct,
-default-off `repeated-pure-forwarding-jit` experiment. After the first successful
-canonical constant-cost probe, an opaque reader binding can qualify a private
-JIT target for that exact source, successor and pair of argument words.
-Generated code checks the current tagged SSA operands, ordinal, callable epoch,
-trace generation, actual debugger attachment and strict remaining budget. It
-pays the original entry-plus-body debit once and continues at the sealed
-successor with the selected current operand in X0 and canonical nil in X1..X3.
-This matches the CallReturn transfer, which defines X0 and invalidates the
-higher X words. Misses retain the original unpaid CallExt and canonical
-fallback. There is no generated heap inspection, callback, second BIF provider
-or additional root bank.
+[ADR 0064](../decisions/0064-repeated-pure-bif-forwarding.md) selects the
+reader-scoped continuation as ordinary ABI 2.1 behavior. After the canonical
+probe first admits a constant-cost forwarding case, an opaque reader binding
+qualifies the exact BIF, source, successor, original argument words and
+selected ordinal. Generated code checks the current tagged operands, callable
+epoch, actual trace generation, actual debugger attachment and strict
+remaining budget. It pays the original entry-plus-body debit once and
+continues at the sealed successor with the selected current operand in X0 and
+canonical nil in X1..X3. The CallReturn transfer defines X0 and invalidates
+the higher X words. A changed observer, word, source, or budget returns to the
+original unpaid CallExt and canonical fallback. There is no generated heap
+inspection, callback, second BIF provider or additional root bank.
 
 The target borrows the original reader and ends before refill, collection,
 suspension, publication or owner transfer. The existing entry adapter remains
 reusable; only replacement of a qualified target ends and rebuilds its borrow.
 The public three-context and private thirteen-argument body signatures stay
-unchanged. The candidate extends the code prefix from 32 to 40 bytes and has a
-distinct layout fingerprint; old-layout artifacts cannot bind to it. Completed
-code qualification checks actual guarded memory, atomic loads, single debit,
-current operands and successor flow. Source tests and compiler admission do
-not select this experiment or establish a performance gain. The focused
-append controls also require an argument-dependent `++/2` cost callback to
-remain on all three original host projections with the interpreter's exact
-result and reduction total. A feature-off schema 4 artifact with its 32-byte
-code prefix is injected through the physical loader and real store worker; the
-loader rejects its integer product commitment before mapping and the worker
-publishes no ready entry. These controls keep dynamic costs and previous
-layouts outside the generated continuation. Matched release measurement and
-the ADR's promotion or deletion outcome remain required.
+unchanged. Admission schema 5 and the 40-byte code prefix identify the selected
+layout; its fingerprint binds the prefix and guard/debit meaning. Older
+schema/layouts cannot bind to the product. The completed-object check verifies
+guarded memory, atomic observer loads, the single debit, current operands and
+successor flow. Argument-dependent `++/2` costs remain on each original host
+projection, and interpreter comparison retains exact output and reductions.
+Runtime controls also cover trace/debugger publication, exact-budget refusal,
+collection and resume, artifact rejection, reload and machine-child
+composition.
 
-Physical publication checks join each store to its recorded emitted word;
-the interpreter requalifies resident words before publication. This spike's
-focused yield, deoptimization and word/error checks do not establish complete
-compound-root GC, tracing, reload or fairness qualification.
+Physical publication checks join each store to its recorded emitted word; the
+interpreter requalifies resident words before publication. This selected
+forwarding case does not expand the broader native lifecycle, compound-root
+coverage or fairness contract.
 
 Repeated synchronous projections share the interpreter's existing lexical
 term reader for one uninterrupted native invocation. The generated body keeps

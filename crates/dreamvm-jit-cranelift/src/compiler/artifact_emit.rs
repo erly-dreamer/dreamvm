@@ -200,11 +200,6 @@ impl StaticModuleArtifact {
     pub fn into_parts(self) -> (Vec<u8>, ArtifactManifest) {
         (self.object, self.manifest)
     }
-
-    #[cfg(all(test, feature = "repeated-pure-forwarding-jit"))]
-    pub(crate) fn from_test_parts(object: Vec<u8>, manifest: ArtifactManifest) -> Self {
-        Self { object, manifest }
-    }
 }
 
 /// Opaque failure from exact static module emission.

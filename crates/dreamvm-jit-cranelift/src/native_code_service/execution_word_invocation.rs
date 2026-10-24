@@ -1763,15 +1763,9 @@ fn execute(
                 (None, None, None) => None,
                 _ => return Err(()),
             };
-            #[cfg(feature = "repeated-pure-forwarding-jit")]
             let mut child_receipt = child_receipt;
-            #[cfg(feature = "repeated-pure-forwarding-jit")]
             let forwarding_target =
                 crate::execution_word_lowering::entry_adapter::ArgumentForwardingTargetCell::new();
-            #[cfg(feature = "repeated-pure-forwarding-jit")]
-            let forwarding_target_ref = Some(&forwarding_target);
-            #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
-            let forwarding_target_ref = None;
             let mut inputs = IntegerEntryInputs::new(
                 reader.code_epoch(),
                 &mut bank.x,
@@ -1782,13 +1776,10 @@ fn execute(
                 observed_epoch,
                 resume,
                 parent_count,
-                forwarding_target_ref,
+                Some(&forwarding_target),
             )
             .ok_or(())?;
-            #[cfg(feature = "repeated-pure-forwarding-jit")]
             let entry_receipt = child_receipt.as_deref_mut();
-            #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
-            let entry_receipt = child_receipt;
             if let (Some(target), Some((_, frame)), Some(receipt)) =
                 (target.as_ref(), child_contexts.as_mut(), entry_receipt)
             {
@@ -1882,7 +1873,6 @@ fn execute(
                             .map_err(|_| ())?,
                     };
                     let body_budget = reductions.checked_sub(entry_cost).unwrap_or(i32::MIN);
-                    #[cfg(feature = "repeated-pure-forwarding-jit")]
                     let mut forwarding_binding = None;
                     let result = match &call.operation {
                         ProjectedCallOperation::Arithmetic { op, a, b }
@@ -1934,7 +1924,6 @@ fn execute(
                                 {
                                     return None;
                                 }
-                                #[cfg(feature = "repeated-pure-forwarding-jit")]
                                 if projection.has_constant_cost() {
                                     forwarding_binding =
                                         Some(reader.qualify_argument_forwarding_binding(
@@ -1977,13 +1966,12 @@ fn execute(
                         #[cfg(test)]
                         let projected_forward =
                             matches!(&call.operation, ProjectedCallOperation::Forward { .. });
-                        #[cfg(all(test, feature = "repeated-pure-forwarding-jit"))]
+                        #[cfg(test)]
                         let forwarding_bound = forwarding_binding.is_some();
                         x.fill(encode(NativeIntegerSlot::Nil)?);
                         x[0] = value;
                         metadata[0] = i64::from(reductions.saturating_sub(cost)) as u64;
                         metadata[2] = call.successor as u64 + 1;
-                        #[cfg(feature = "repeated-pure-forwarding-jit")]
                         if let Some(binding) = forwarding_binding {
                             #[allow(
                                 clippy::drop_non_drop,
@@ -1991,7 +1979,6 @@ fn execute(
                             )]
                             drop(inputs);
                             forwarding_target.set(binding);
-                            let forwarding_target_ref = Some(&forwarding_target);
                             inputs = IntegerEntryInputs::new(
                                 reader.code_epoch(),
                                 &mut bank.x,
@@ -2002,7 +1989,7 @@ fn execute(
                                 observed_epoch,
                                 resume,
                                 parent_count,
-                                forwarding_target_ref,
+                                Some(&forwarding_target),
                             )
                             .ok_or(())?;
                             if let (Some(target), Some((_, frame)), Some(receipt)) = (
@@ -2022,7 +2009,7 @@ fn execute(
                                 cost,
                             );
                         }
-                        #[cfg(all(test, feature = "repeated-pure-forwarding-jit"))]
+                        #[cfg(test)]
                         if forwarding_bound {
                             observation::pause_after_forward_binding();
                         }
@@ -2453,11 +2440,9 @@ pub(super) mod observation {
             source:None,capacity:256,term_head:None,forward_source_offset:None,opaque_identity:None,counts:Counts{entered_child_stop:None,calls:0,term_calls:0,term_pending:0,term_returns:0,resumes:0,scoped_entries:0,quiet_refills:0,quiet_refill_parent_records:0,opaque_alias_observations:0,opaque_aliases_valid:true,opaque_root_relocated:false,opaque_return_alias:None,forward_projections:0,forward_source_debits:0,forward_bif_debits:0,forward_equal_budget_refusals:0,forward_misses:0,forward_fallbacks:0,exits:[0;5],}
         }) };
     }
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     std::thread_local! {
         static AFTER_FORWARD_BINDING: std::cell::RefCell<Option<ForwardBindingPause>> = const { std::cell::RefCell::new(None) };
     }
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     struct ForwardBindingPause {
         qualified: std::sync::mpsc::SyncSender<()>,
         observer_updated: std::sync::mpsc::Receiver<Result<(), String>>,
@@ -2499,7 +2484,6 @@ pub(super) mod observation {
         watch.forward_source_offset = Some(call_offset);
         WATCH.set(watch);
     }
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     pub(in crate::native_code_service) fn pause_on_next_forward_binding(
         qualified: std::sync::mpsc::SyncSender<()>,
         observer_updated: std::sync::mpsc::Receiver<Result<(), String>>,
@@ -2511,7 +2495,6 @@ pub(super) mod observation {
             });
         });
     }
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     pub(super) fn pause_after_forward_binding() {
         let pause = AFTER_FORWARD_BINDING.with(|slot| slot.borrow_mut().take());
         if let Some(pause) = pause {

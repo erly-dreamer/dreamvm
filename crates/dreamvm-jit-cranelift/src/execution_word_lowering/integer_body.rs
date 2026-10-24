@@ -17,7 +17,6 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_interp::StandardCost;
-#[cfg(feature = "repeated-pure-forwarding-jit")]
 use dreamvm_ir::CallTarget;
 use dreamvm_ir::{
     CompilerExecutionIr, ControlFlowEdgeKind, DreamModule, ExecutionAction, ExecutionInstruction,
@@ -143,7 +142,6 @@ pub(crate) struct IntegerBodyDebit {
 }
 
 /// Actual generated source-bound BIF forwarding and its single semantic debit.
-#[cfg(feature = "repeated-pure-forwarding-jit")]
 pub(crate) struct IntegerBodyForwarding {
     pub(crate) source: InstructionSource,
     pub(crate) successor: InstructionSource,
@@ -188,7 +186,6 @@ pub(crate) struct IntegerBodyDraft {
     pub(crate) execution: Vec<CompilerExecutionIr>,
     pub(crate) initialization: Vec<IntegerRecursionInitialization>,
     pub(crate) debits: Vec<IntegerBodyDebit>,
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     pub(crate) forwardings: Vec<IntegerBodyForwarding>,
     pub(crate) refusal: IntegerBodyRefusal,
     pub(crate) defensive_refusal: IntegerBodyRefusal,
@@ -199,7 +196,6 @@ pub(crate) struct IntegerBodyDraft {
     /// Actual scalar SSA at block entry, checked against every CFG edge and
     /// the finite debit, parent and canonical reload transitions.
     pub(crate) scalar_entries: BTreeMap<Block, [Value; 2]>,
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     pub(crate) source_blocks: BTreeMap<usize, Block>,
     pub(crate) canonical_inputs: Vec<IntegerBodyCanonicalInput>,
 }
@@ -788,7 +784,6 @@ pub(crate) fn lower_integer_body(
         initializations.push(initialization.proof);
         executions.push(execution);
     }
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     let forwarding_sites: BTreeMap<usize, (dreamvm_term::BifRef, usize)> = executions
         .iter()
         .flat_map(|execution| execution.instructions())
@@ -833,7 +828,6 @@ pub(crate) fn lower_integer_body(
                 .map(|(bif, successor)| (node.source.offset.index(), (bif, successor)))
         })
         .collect();
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     let forwarding_successors: BTreeSet<usize> = forwarding_sites
         .values()
         .map(|(_, successor)| *successor)
@@ -969,9 +963,7 @@ pub(crate) fn lower_integer_body(
     let mut frontend = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
     let mut pending_exits = Vec::new();
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     let mut forwardings = Vec::new();
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     let mut source_x_entries = BTreeMap::new();
     let entry = builder.create_block();
     let fresh = builder.create_block();
@@ -1255,7 +1247,6 @@ pub(crate) fn lower_integer_body(
     };
     for (&ip, &block) in &blocks {
         switch_to_block(&mut builder, block, &variables);
-        #[cfg(feature = "repeated-pure-forwarding-jit")]
         if forwarding_successors.contains(&ip) {
             // Capture the source block's SSA entry before this instruction
             // writes any register. Every X variable has a canonical entry
@@ -1487,7 +1478,6 @@ pub(crate) fn lower_integer_body(
                 builder.ins().jump(handoff, &[]);
             }
             Instruction::CallExt { .. } | Instruction::CallExtOnly { .. } => {
-                #[cfg(feature = "repeated-pure-forwarding-jit")]
                 if let Some((_, successor_ip)) = forwarding_sites.get(&ip).copied()
                     && let Instruction::CallExt { arity: 2, .. } = instruction
                     && variables.tagged_words
@@ -1735,7 +1725,6 @@ pub(crate) fn lower_integer_body(
             _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
         }
     }
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     for forwarding in &mut forwardings {
         forwarding.successor_x = *source_x_entries
             .get(&forwarding.successor.offset.index())
@@ -1876,7 +1865,6 @@ pub(crate) fn lower_integer_body(
         execution: executions,
         initialization: initializations,
         debits,
-        #[cfg(feature = "repeated-pure-forwarding-jit")]
         forwardings,
         defensive_refusal,
         refusal: IntegerBodyRefusal {
@@ -1888,7 +1876,6 @@ pub(crate) fn lower_integer_body(
         running_x_words: INTEGER_RUNNING_X_WORDS as u32,
         current_y_words: INTEGER_CURRENT_Y_WORDS as u32,
         scalar_entries: variables.scalar_entries.into_inner(),
-        #[cfg(feature = "repeated-pure-forwarding-jit")]
         source_blocks: blocks,
         canonical_inputs,
     };
@@ -2473,8 +2460,6 @@ fn source_debit(instruction: &Instruction) -> u32 {
         StandardCost::cost(instruction)
     }
 }
-
-#[cfg(feature = "repeated-pure-forwarding-jit")]
 fn emit_argument_forwarding(
     builder: &mut FunctionBuilder<'_>,
     site: Site,
@@ -2698,8 +2683,6 @@ fn emit_argument_forwarding(
         successor_block,
     })
 }
-
-#[cfg(feature = "repeated-pure-forwarding-jit")]
 fn load_forwarding_field(
     builder: &mut FunctionBuilder<'_>,
     target: Value,

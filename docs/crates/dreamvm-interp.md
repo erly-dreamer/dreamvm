@@ -111,6 +111,18 @@ that qualification and rechecks it with the actual debugger attachment flag
 before each projection. Process-only loans without this authority keep
 ordinary dispatch.
 
+For a constant-cost canonical BIF whose probe returns one of its input words,
+the reader may bind a source-qualified forwarding target for the generated
+integer body. The target is tied to that reader and carries the exact BIF,
+CallExt source and successor, original words and selected ordinal. Generated
+execution rechecks the current tagged operands, callable epoch, live trace
+generation and debugger attachment, and the original entry-plus-body debit
+before continuing. The canonical CallReturn edge publishes its selected word
+in X0 and nil in X1 through X3. Dynamic costs, changed words, observer
+publication, budget equality and other refusals keep the original host
+projection. The binding retires before refill, collection, suspension,
+publication or owner transfer.
+
 A call holder qualifies the original module, IP, target, argument extent,
 destination, failure label and tail mode. Arguments and pending results remain
 rooted across suspension. Dynamic apply captures the expanded callee arguments

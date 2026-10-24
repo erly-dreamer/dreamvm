@@ -72,7 +72,7 @@ keeps the current direction clear while preserving useful prior reasoning.
 - [0061: Commit bounded effects in place and derive allocation origin from placement](0061-commit-bounded-effects-in-place.md) (accepted in part: the effect counters and laws, the process-BIF completion move and the allocation-origin decision are implemented; amends 0052 by replacing the address index with jemalloc arena placement and a slim index for other backends; the inline commit and single-copy delivery land with the rest of S3)
 - [0062: Run native code in the slot, on a process-owned stack, through link cells and helpers](0062-native-stack-links-and-helpers.md) (proposed; selects one native stack and in-slot link architecture for review)
 - [0063: Bound data operations the OTP way](0063-bounded-data-operations.md) (proposed; specifies the next bounded data-operation ownership cut)
-- [0064: Compare generated continuation for repeated pure BIF forwarding](0064-repeated-pure-bif-forwarding.md) (accepted as a default-off direct-crate experiment under 0051; production adoption remains subject to the matched comparison)
+- [0064: Continue qualified pure BIF forwarding in the integer body](0064-repeated-pure-bif-forwarding.md) (accepted; one reader-bound continuation under the selected integer layout, with canonical host fallback)
 
 ## How to add an ADR
 

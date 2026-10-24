@@ -10,7 +10,6 @@ use crate::execution_word_lowering::{
 use core::mem::offset_of;
 use cranelift_codegen::ir::{Inst, InstructionData, Opcode, ValueDef};
 use cranelift_codegen::{dominator_tree::DominatorTree, flowgraph::ControlFlowGraph};
-#[cfg(feature = "repeated-pure-forwarding-jit")]
 use dreamvm_ir::XRegisterClobber;
 use dreamvm_ir::{
     CallTarget, ControlFlowEdgeKind, InstructionReachability, InstructionSource, Register,
@@ -552,7 +551,6 @@ fn publication_writes(draft: &IntegerBodyDraft, params: &[Value]) -> Option<BTre
 /// Qualify the reader-owned forwarding record through the actual completed
 /// loads, guard edges and SSA transfer. The receipt supplies instruction
 /// locators; it cannot authorize an address, debit or result on its own.
-#[cfg(feature = "repeated-pure-forwarding-jit")]
 fn forwarding_reads(draft: &IntegerBodyDraft, params: &[Value]) -> Option<BTreeSet<Inst>> {
     use crate::execution_word_lowering::entry_adapter::ArgumentForwardingTarget as Target;
     use dreamvm_native_statepoint::StatepointLocation;
@@ -1514,19 +1512,10 @@ pub(crate) fn verify_body(
         if op.can_store()
             || op.is_call()
             || draft.debits.iter().any(|debit| debit.instruction == inst)
-            || {
-                #[cfg(feature = "repeated-pure-forwarding-jit")]
-                {
-                    draft
-                        .forwardings
-                        .iter()
-                        .any(|forwarding| forwarding.debit == inst)
-                }
-                #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
-                {
-                    false
-                }
-            }
+            || draft
+                .forwardings
+                .iter()
+                .any(|forwarding| forwarding.debit == inst)
         {
             let block = function.layout.inst_block(inst)?;
             if block != draft.refusal.block && block != draft.defensive_refusal.block {
@@ -1544,13 +1533,9 @@ pub(crate) fn verify_body(
         }
     }
     let mut child_memory = None;
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     let forwarding = forwarding_reads(draft, params)?;
-    #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
-    let forwarding = BTreeSet::new();
     match (expected, call) {
         (None, None) => {}
-        #[cfg(feature = "repeated-pure-forwarding-jit")]
         (Some((source, _)), None)
             if draft
                 .forwardings
@@ -2564,8 +2549,6 @@ mod tests {
             .unwrap()
             .0
     }
-
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     #[test]
     fn forwarding_guards_are_actual_completed_comparisons() {
         let (original, identity) = draft("callext_bif_loop", "run");
@@ -2602,8 +2585,6 @@ mod tests {
             assert!(verify_body(&draft, identity).is_none(), "guard {index}");
         }
     }
-
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     #[test]
     fn forwarding_memory_is_exact_and_guarded_before_each_read() {
         let (original, _) = draft("callext_bif_loop", "run");
@@ -2641,8 +2622,6 @@ mod tests {
             assert!(verify_body(&draft, identity).is_none(), "load {index}");
         }
     }
-
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
     #[test]
     fn forwarding_cannot_change_the_debit_operand_result_or_successor() {
         for mutation in 0..8 {
