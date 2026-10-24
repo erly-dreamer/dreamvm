@@ -64,12 +64,12 @@ and narrow trace/alias regressions. A fetch change cannot expose a MONITOR not
 yet published. Native monitor acknowledgement has its own contract. Preserve
 both rather than applying one timing rule to every home.
 
-Focused checks still reproduce the HAMT query reduction mismatch and priority
-monitor polling that does not reach readiness. The query delta comes from
-loop-frame GC admission before the lookup executes. Complete current-owner
-allocation-cache publication and logical-turn budget retention across Service
-returns, preserving the original workloads, deadlines and assertions. These
-remain open qualification work, alongside final release checks in both
+Current-owner stateless result construction publishes committed young occupancy
+to the allocation cache. The unchanged HAMT query differential now matches
+pinned OTP reductions; root, process-info, GC and fitting-effect checks pass.
+Priority-monitor polling still needs logical-turn budget retention across
+Service returns, preserving the original workload, deadline and assertions.
+This remains open qualification work, alongside final release checks in both
 repositories.
 
 The [interop plan](first-class-rust-beam-interop.md) owns retained-source typed

@@ -2282,6 +2282,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
     ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
+        let built = self.install_running_stateless_term(task, heap_scope, plan, pins)?;
+        // Only this original current-owner boundary can refresh the active
+        // allocation cache. A stopped peer's build shares this thread but
+        // must not replace the sender's occupancy. RegionSet growth here
+        // preserves the process heap limit, stack and outstanding GC request.
+        let (_, occupied) = heap_scope.young_allocation_pressure_base();
+        dreamvm_term::refresh_young_alloc_occupancy(occupied);
+        Ok(built)
+    }
+
+    fn install_running_stateless_term(
+        &mut self,
+        task: &mut crate::Task,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        plan: PreparedTermBuildPlan,
+        pins: Vec<RegionSetPinnedTerm>,
+    ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_interp::ResidentStatelessBifFailure;
 
@@ -2482,11 +2499,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => pending,
         };
-        self.build_running_prepared_stateless_term(task, heap_scope, pending)
+        self.install_running_prepared_stateless_term(task, heap_scope, pending)
     }
 
     /// Consume the exact inline tail miss under the original complete-root fallback.
     pub(crate) fn build_running_prepared_stateless_term(
+        &mut self,
+        task: &mut crate::Task,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        pending: dreamvm_gc::PreparedProcessRegionTermTailBuild,
+    ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
+        let built = self.install_running_prepared_stateless_term(task, heap_scope, pending)?;
+        let (_, occupied) = heap_scope.young_allocation_pressure_base();
+        dreamvm_term::refresh_young_alloc_occupancy(occupied);
+        Ok(built)
+    }
+
+    fn install_running_prepared_stateless_term(
         &mut self,
         task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,

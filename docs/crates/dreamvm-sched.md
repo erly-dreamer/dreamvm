@@ -57,6 +57,12 @@ its owner acknowledgment. Active BEAM scopes lend this cell to `ResidentOps`,
 so the interpreter checks an action without a scheduler callback per
 instruction.
 
+Successful stateless result construction refreshes the running owner's
+allocation-pressure occupancy from its committed contiguous young stock.
+Tail fits and complete-root growth share this publication boundary. The
+refresh preserves the pending reservation, logical stack and sticky pressure;
+stopped-peer builds cannot replace the sender's allocation cache.
+
 Execution is exhaustively classified as pending spawn, taskless, BEAM,
 RustHost or Fiber. Generated continuations remain in the real BEAM task.
 Host and fiber attachments retain their exact activation and cleanup gates

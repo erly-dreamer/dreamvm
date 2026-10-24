@@ -733,6 +733,97 @@ fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
 
 #[cfg(all(feature = "beam", feature = "test-observability"))]
 #[test]
+fn current_stateless_result_refreshes_allocation_occupancy_without_erasing_debt() {
+    std::thread::Builder::new()
+        .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let mut scheduler =
+                crate::Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new())
+                    .unwrap();
+            let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "selected_send_destinations",
+            ))
+            .unwrap();
+            let portable =
+                dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref())
+                    .unwrap();
+            let module = scheduler
+                .activate_portable_module(Arc::new(portable))
+                .unwrap();
+            let pid = scheduler.spawn_activated_module(
+                module,
+                crate::EntryPoint {
+                    function: scheduler.atom_table().intern("receive_two").unwrap(),
+                    args: Vec::new(),
+                },
+                SpawnOpts::default(),
+            );
+            let address = scheduler.kernel.residents.observe(&pid).unwrap().unwrap();
+            let limit = std::sync::atomic::AtomicU64::new(0);
+            scheduler
+                .kernel
+                .drive_selected_beam(
+                    None,
+                    usize::MAX,
+                    Some((&pid, address)),
+                    false,
+                    &Cell::new(true),
+                    &limit,
+                    None,
+                    |scope| {
+                        let (task, mut heap, mut resident) = scope.into_parts();
+                        let (capacity, occupied) = heap.young_allocation_pressure_base();
+                        dreamvm_gc::arm_alloc_pressure_cap(capacity, occupied);
+                        dreamvm_gc::set_stack_words(7);
+                        for fields in [2, 4096] {
+                            if fields == 4096 {
+                                assert!(!dreamvm_gc::request_young_capacity(capacity + 1));
+                            }
+                            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                                let value = builder.small(1)?;
+                                let tuple = builder.tuple(&vec![value; fields])?;
+                                builder.select_result(tuple)
+                            })
+                            .unwrap();
+                            let built = resident
+                                .build_running_resident_stateless_term(
+                                    task,
+                                    &mut heap,
+                                    plan,
+                                    Vec::new(),
+                                )
+                                .unwrap();
+                            let mut root = heap.nil();
+                            built.built.publish_into(&mut root);
+                            heap.with_term_ref(root, |_| ()).unwrap();
+                            let snapshot = dreamvm_term::snapshot_young_capacity(0).unwrap();
+                            let (after_capacity, after_occupied) =
+                                heap.young_allocation_pressure_base();
+                            assert_eq!(snapshot.occupied_words(), after_occupied);
+                            assert_eq!(snapshot.cap_words(), after_capacity);
+                            assert_eq!(after_capacity, capacity);
+                            assert_eq!(snapshot.base_stack_words(), 7);
+                            if fields == 4096 {
+                                assert!(snapshot.pressure());
+                                let request = dreamvm_gc::take_young_capacity_request().unwrap();
+                                assert_eq!(request.additional_words(), capacity + 1);
+                                assert_eq!(request.reserved_words(), capacity + 12);
+                            }
+                        }
+                        dreamvm_gc::clear_alloc_pressure_cap();
+                    },
+                    |_, _, _| {},
+                )
+                .unwrap()
+                .unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(all(feature = "beam", feature = "test-observability"))]
+#[test]
 fn quiet_monitor_message_copy_is_atomic_and_preserves_misses() {
     let outcome = std::thread::Builder::new()
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
