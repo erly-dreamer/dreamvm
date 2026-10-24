@@ -1734,13 +1734,15 @@ impl HostAttachmentStore {
             .ordered_operation
             .take()
             .expect("the selected operation remains owned");
+        #[cfg(feature = "beam")]
         let pending = match head.state {
             PendingSelectedHostOperationState::HostedExit(pending) => pending,
-            #[cfg(feature = "beam")]
             PendingSelectedHostOperationState::Send(_) => {
                 unreachable!("the selected head is a hosted exit")
             }
         };
+        #[cfg(not(feature = "beam"))]
+        let PendingSelectedHostOperationState::HostedExit(pending) = head.state;
         Some((pid, directory, key, pending))
     }
 
@@ -1835,13 +1837,15 @@ impl HostAttachmentStore {
         let head = self
             .take_operation_for(key)
             .expect("the exact hosted exit remains selected");
+        #[cfg(feature = "beam")]
         let pending = match head.state {
             PendingSelectedHostOperationState::HostedExit(pending) => pending,
-            #[cfg(feature = "beam")]
             PendingSelectedHostOperationState::Send(_) => {
                 unreachable!("the exact head is a hosted exit")
             }
         };
+        #[cfg(not(feature = "beam"))]
+        let PendingSelectedHostOperationState::HostedExit(pending) = head.state;
         let (state, ack) = pending.into_parts();
         let PendingSelectedHostedExitState::Waiting { callback_reason } = state else {
             panic!("only a prepared hosted exit releases its HostOp cutoff");

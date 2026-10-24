@@ -1092,8 +1092,9 @@ fn subscription_waits_for_abandoned_request(nodes: bool) {
         panic!("the original request remains queued with its exact source");
     };
     drop(call);
-    assert!(request.control.is_cancelled());
-    assert!(!request.control.is_idle());
+    let control = Arc::clone(&request.request().control);
+    assert!(request.request().control.is_cancelled());
+    assert!(!request.request().control.is_idle());
     if nodes {
         let mut subscribe = Box::pin(test.ctx.monitor_nodes());
         assert!(subscribe.as_mut().poll(&mut context).is_pending());
@@ -1107,7 +1108,11 @@ fn subscription_waits_for_abandoned_request(nodes: bool) {
         "no subscription is queued before idle"
     );
     assert!(mailbox.state.lock().unwrap().request.is_some());
-    request.reject(dreamvm_messaging::ProcessCallError::Closed);
+    drop(request);
+    assert!(
+        control.is_idle(),
+        "dropping the retained source acknowledges idle"
+    );
 }
 
 #[test]

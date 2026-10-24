@@ -2786,6 +2786,7 @@ impl ProcessKernel {
     /// when the process is resident here, leave it for a sibling scheduler
     /// while the process is alive elsewhere, and discard it once the process
     /// is gone from the VM, since no scheduler will ever hold it again.
+    #[cfg(feature = "beam")]
     pub(crate) fn drain_disposition(&self, pid: &DreamPid) -> DrainDisposition {
         if pid.local_parts(self.state().identity_domain()).is_none() {
             return DrainDisposition::Leave;

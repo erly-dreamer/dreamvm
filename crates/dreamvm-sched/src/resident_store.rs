@@ -22,14 +22,17 @@ use dreamvm_gc::{ProcessHeap, ProcessTermScope};
 #[cfg(feature = "beam")]
 use dreamvm_process::PendingSpawnActivation;
 
+#[cfg(any(feature = "beam", test))]
+use dreamvm_process::PidMigrationError;
 use dreamvm_process::PreparedResidentPostleaseReconcile;
 use dreamvm_process::{
-    DirectoryGeneration, PidDirectory, PidMigrationError, PidRouteRelation, Process,
-    ProcessPriority, ProcessStatus, ResidentCloseClaim, ResidentGenerationClaim, ResolvedPidRoute,
-    ResolvedPidRouteState, RouteEpoch, RuntimePidPublication, RuntimeResidentCandidate,
-    RuntimeResidentPhase,
+    DirectoryGeneration, PidDirectory, PidRouteRelation, Process, ProcessPriority, ProcessStatus,
+    ResidentCloseClaim, ResidentGenerationClaim, RouteEpoch, RuntimePidPublication,
+    RuntimeResidentCandidate, RuntimeResidentPhase,
 };
 use dreamvm_process::{ProcessState, SpawnOpts};
+#[cfg(any(feature = "beam", test))]
+use dreamvm_process::{ResolvedPidRoute, ResolvedPidRouteState};
 #[cfg(feature = "beam")]
 use dreamvm_process::{SpawnIntent, SpawnLimitError};
 
@@ -212,6 +215,7 @@ enum LeaseOrigin {
 enum Membership {
     Parked,
     Queued(QueueGap),
+    #[cfg(feature = "beam")]
     Migrating {
         transfer: LeaseGeneration,
         origin: LeaseOrigin,
@@ -237,6 +241,7 @@ impl Membership {
     fn linked_gap(self) -> Option<QueueGap> {
         match self {
             Self::Queued(gap) => Some(gap),
+            #[cfg(feature = "beam")]
             Self::Migrating {
                 origin: LeaseOrigin::Queued(gap),
                 ..
@@ -248,6 +253,7 @@ impl Membership {
     fn replace_linked_gap(&mut self, gap: QueueGap) {
         match self {
             Self::Queued(current) => *current = gap,
+            #[cfg(feature = "beam")]
             Self::Migrating {
                 origin: LeaseOrigin::Queued(current),
                 ..
@@ -262,6 +268,7 @@ impl Membership {
             Self::Queued(gap) => {
                 let _: &QueueGap = gap;
             }
+            #[cfg(feature = "beam")]
             Self::Migrating { transfer, origin } => {
                 let _: &LeaseGeneration = transfer;
                 let _: &LeaseOrigin = origin;
@@ -1054,6 +1061,7 @@ pub(crate) enum RequiredInboxPrefixReason {
 }
 
 impl RequiredInboxPrefix {
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn is_pending(self) -> bool {
         !matches!(self, Self::Idle)
     }
@@ -1067,6 +1075,7 @@ impl RequiredInboxPrefix {
         }
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn is_ready(self) -> bool {
         #[cfg(any(feature = "beam", test))]
         if matches!(self, Self::Ready(_)) {
@@ -1576,7 +1585,10 @@ pub(crate) enum ResidentSeatError {
     ForeignPid,
     ProcessIdentity,
     StaleDirectory,
-    Route(#[allow(dead_code)] PidMigrationError),
+    #[cfg(any(feature = "beam", test))]
+    Route(
+        #[allow(dead_code, reason = "retain the route rejection in diagnostics")] PidMigrationError,
+    ),
     Duplicate,
     Allocation,
     SlotCoordinateExhausted,
@@ -2668,6 +2680,7 @@ pub(crate) struct ResidentAddress {
 
 /// Original source seat retained while its unique body travels separately.
 /// This token owns no heap, roots, execution state or destination authority.
+#[cfg(feature = "beam")]
 #[must_use = "the original migration seat must restore or commit"]
 pub(crate) struct ResidentMigrationSource {
     directory: Arc<PidDirectory>,
@@ -2690,12 +2703,14 @@ pub(crate) struct ResidentMigrationPendingOrigin {
     address: ResidentAddress,
 }
 
+#[cfg(feature = "beam")]
 #[derive(Clone, Copy)]
 pub(crate) struct ResidentMigrationMembership {
     queued: bool,
     pending: [bool; 6],
 }
 
+#[cfg(feature = "beam")]
 impl ResidentMigrationMembership {
     const KINDS: [PendingResidentKind; 6] = [
         PendingResidentKind::Spawn,
@@ -2707,6 +2722,7 @@ impl ResidentMigrationMembership {
     ];
 }
 
+#[cfg(feature = "beam")]
 impl ResidentMigrationSource {
     pub(crate) fn membership(&self) -> ResidentMigrationMembership {
         self.membership
@@ -2714,6 +2730,7 @@ impl ResidentMigrationSource {
 }
 
 /// Acknowledgement minted only by installation in the actual destination Store.
+#[cfg(feature = "beam")]
 pub(crate) struct ResidentMigrationDestinationAck {
     directory: Arc<PidDirectory>,
     pid: Pid,
@@ -2721,7 +2738,7 @@ pub(crate) struct ResidentMigrationDestinationAck {
     address: ResidentAddress,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "beam"))]
 impl ResidentMigrationDestinationAck {
     pub(crate) fn address(&self) -> ResidentAddress {
         self.address
@@ -3496,6 +3513,7 @@ impl PreparedResidentSeat<'_> {
         self.publish_with_arrival_gate(body, enqueue, false)
     }
 
+    #[cfg(any(test, feature = "beam"))]
     fn publish_with_arrival_gate(
         self,
         body: ResidentBodyOwner,
@@ -3724,8 +3742,16 @@ impl ResidentStore {
                 && slot.directory_generation == Some(address.directory)
                 && slot.resident_generation == address.resident
                 && slot.slot_generation == address.slot_generation
-                && (slot.migration_arrival_pending
-                    || matches!(slot.membership, Membership::Migrating { .. }))
+                && (slot.migration_arrival_pending || {
+                    #[cfg(feature = "beam")]
+                    {
+                        matches!(slot.membership, Membership::Migrating { .. })
+                    }
+                    #[cfg(not(feature = "beam"))]
+                    {
+                        false
+                    }
+                })
         })
     }
 
@@ -3911,6 +3937,7 @@ impl ResidentStore {
         Ok((source, body))
     }
 
+    #[cfg(feature = "beam")]
     fn migration_origin(
         &self,
         source: &ResidentMigrationSource,
@@ -4413,6 +4440,7 @@ impl ResidentStore {
         Ok(())
     }
 
+    #[cfg(feature = "beam")]
     fn binding_requires_transfer(&self, slot: SlotId) -> bool {
         self.arena[slot.index()].body.as_ref().is_some_and(|body| {
             body.process
@@ -4490,6 +4518,7 @@ impl ResidentStore {
         self.accounting = Some(accounting);
     }
 
+    #[cfg(any(feature = "beam", all(test, feature = "test-observability")))]
     pub(crate) fn retain_identity_runtime_owner(
         &mut self,
         owner: &dreamvm_term::VmIdentityRuntimeOwner,
@@ -4605,6 +4634,7 @@ impl ResidentStore {
                 self.wake_observation.record_enqueue();
                 Ok(true)
             }
+            #[cfg(feature = "beam")]
             Membership::Migrating { .. } => Err(ResidentSeatError::StaleDirectory),
             Membership::Leased { .. }
             | Membership::Closing { .. }
@@ -5281,6 +5311,7 @@ impl ResidentStore {
         })
     }
 
+    #[cfg(any(feature = "beam", test))]
     fn resolve_route_with_runtime(
         &self,
         pid: &Pid,
@@ -5293,6 +5324,7 @@ impl ResidentStore {
         }
     }
 
+    #[cfg(any(feature = "beam", test))]
     fn validate_route(
         &self,
         pid: &Pid,
@@ -5302,6 +5334,7 @@ impl ResidentStore {
         self.validate_route_with_runtime(pid, directory, observed, None)
     }
 
+    #[cfg(any(feature = "beam", test))]
     fn validate_route_with_runtime(
         &self,
         pid: &Pid,
@@ -5335,6 +5368,7 @@ impl ResidentStore {
 
     // This observation is obtained in the current call. It is not a retained
     // address or evidence for a later withdrawal, mutation or restoration.
+    #[cfg(any(feature = "beam", test))]
     fn validate_fresh_route(
         &self,
         pid: &Pid,
@@ -5492,6 +5526,7 @@ impl ResidentStore {
         let Some(slot) = self.index.get(&key).copied() else {
             return Ok(None);
         };
+        #[cfg(feature = "beam")]
         if matches!(
             self.arena[slot.index()].membership,
             Membership::Migrating { .. }
@@ -5539,6 +5574,7 @@ impl ResidentStore {
         if slot.key != key {
             return Err(ResidentSeatError::StaleDirectory);
         }
+        #[cfg(feature = "beam")]
         if matches!(slot.membership, Membership::Migrating { .. }) {
             return Ok(None);
         }
@@ -5748,6 +5784,7 @@ impl ResidentStore {
                         .arena
                         .get(slot_id.index())
                         .ok_or(ResidentSeatError::StaleDirectory)?;
+                    #[cfg(feature = "beam")]
                     if matches!(slot.membership, Membership::Migrating { .. }) {
                         return Ok(None);
                     }
@@ -6667,6 +6704,7 @@ impl ResidentStore {
     }
 
     /// Visit every resident without allocating a PID staging vector.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn visit_residents(&self, mut visit: impl for<'resident> FnMut(&'resident Process)) {
         for slot in &self.arena {
             if let Some(body) = slot.body.as_deref() {
@@ -8194,6 +8232,7 @@ impl ResidentStore {
         Ok(())
     }
 
+    #[cfg(feature = "beam")]
     fn prevalidate_extracted_local(
         &self,
         address: ResidentAddress,
@@ -8282,6 +8321,7 @@ impl ResidentStore {
         let origin = match slot.membership {
             Membership::Parked => LeaseOrigin::Parked,
             Membership::Queued(gap) => LeaseOrigin::Queued(gap),
+            #[cfg(feature = "beam")]
             Membership::Migrating { .. } => {
                 return Err(ResidentSeatError::StaleDirectory);
             }
@@ -9750,6 +9790,7 @@ impl<'store> RunLease<'store> {
                 resident: ActiveBeamResidentScope {
                     runtime_owner,
                     startup_child_kind,
+                    #[cfg(feature = "beam")]
                     terminal_attachment: ResidentTerminalAttachment::None,
                     startup_cleanup,
                     slot_requests,
@@ -10231,6 +10272,7 @@ impl<'store> RunLease<'store> {
         closing: Option<&PreparedClosingLeaseDisposition>,
         run: impl for<'scope> FnOnce(ActiveBeamResidentScope<'scope>, ProcessTermScope<'scope>) -> R,
     ) -> R {
+        #[cfg(feature = "beam")]
         let terminal_attachment = self.body().execution.terminal_attachment();
         let address = self.address;
         let lease_generation = self.lease_generation;
@@ -10276,6 +10318,7 @@ impl<'store> RunLease<'store> {
                     runtime_owner: None,
                     #[cfg(feature = "beam")]
                     startup_child_kind,
+                    #[cfg(feature = "beam")]
                     terminal_attachment,
                     #[cfg(feature = "beam")]
                     startup_cleanup,
@@ -10788,6 +10831,7 @@ impl<'store> RunLease<'store> {
         let Some(slot) = self.store().index.get(&key).copied() else {
             return Ok(None);
         };
+        #[cfg(feature = "beam")]
         if matches!(
             self.store().arena[slot.index()].membership,
             Membership::Migrating { .. }
@@ -11337,6 +11381,7 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
     runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
     #[cfg(feature = "beam")]
     startup_child_kind: Option<crate::spawn_child::ChildExecutionKind>,
+    #[cfg(feature = "beam")]
     terminal_attachment: ResidentTerminalAttachment,
     #[cfg(feature = "beam")]
     startup_cleanup: &'scope mut Option<ExactChildCleanup>,
@@ -11355,6 +11400,7 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
 }
 
 impl<'scope> ActiveBeamResidentScope<'scope> {
+    #[cfg(feature = "beam")]
     pub(crate) fn identity_runtime_owner(&self) -> Option<&dreamvm_term::VmIdentityRuntimeOwner> {
         self.runtime_owner
     }
@@ -11889,10 +11935,12 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
         self.slot_requests.request_self_signal_drain();
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn slot_requests(&self) -> &'scope dreamvm_process::ResidentSlotRequests {
         self.slot_requests
     }
 
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn has_required_inbox_prefix(&self) -> bool {
         self.required_inbox_prefix.is_pending()
     }
@@ -12727,6 +12775,7 @@ impl<'store> PeerPairWithdrawal<'store> {
         match store.arena[address.slot.index()].membership {
             Membership::Parked => Ok(()),
             Membership::Queued(gap) => store.prevalidate_gap(address.slot, gap),
+            #[cfg(feature = "beam")]
             Membership::Migrating { .. } => Err(ResidentSeatError::StaleDirectory),
             Membership::Leased { .. }
             | Membership::Closing { .. }
@@ -12898,6 +12947,7 @@ impl<'store> PeerWithdrawal<'store> {
                 store.prevalidate_gap(address.slot, gap)?;
                 LeaseOrigin::Queued(gap)
             }
+            #[cfg(feature = "beam")]
             Membership::Migrating { .. } => {
                 return Err(ResidentSeatError::StaleDirectory);
             }
@@ -13830,6 +13880,7 @@ mod tests {
         fixture.store.arena[address.slot.index()].route_epoch = original_route;
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn migrating_process_observation_does_not_panic() {
         let mut fixture = Fixture::new();

@@ -2,7 +2,9 @@
 
 use super::*;
 use dreamvm_messaging::{ProcessCallError, UnroutableDest};
-use dreamvm_node_substrate::{ProcessRequest, ProcessRequestAck, ProcessRequestControl};
+use dreamvm_node_substrate::{
+    ProcessRequest, ProcessRequestAck, ProcessRequestControl, ProcessRequestStorage,
+};
 use dreamvm_process::{
     AliasMonitorMode, DistMonitorTarget, PendingDistDemonitor, PendingDistMonitor,
 };
@@ -103,7 +105,7 @@ pub(crate) struct FiberRequestGroup {
     responses: Vec<Option<tokio::sync::oneshot::Receiver<Result<OwnedTerm, ProcessCallError>>>>,
     outcomes: Vec<(DreamPid, Result<OwnedTerm, ProcessCallError>)>,
     finished: Vec<bool>,
-    submissions: Vec<ProcessRequest>,
+    submissions: Vec<ProcessRequestStorage>,
     source: Option<FiberRequestSource>,
     scan_refs: Vec<DreamRef>,
     scan_members: Vec<usize>,
@@ -818,9 +820,16 @@ impl ProcessKernel {
                     return true;
                 }
             };
+            let Some(mut request_storage) = ProcessRequestStorage::try_new() else {
+                retire_request_source(envelope.into_transfer());
+                group.outcomes[index].1 = Err(ProcessCallError::EncodingUnavailable);
+                group.finished[index] = true;
+                group.next_envelope += 1;
+                continue;
+            };
             let (ack, response) = ProcessRequestAck::channel();
             group.responses[index] = Some(response);
-            group.submissions.push(ProcessRequest {
+            let request = ProcessRequest {
                 generation: group.controls[index].generation(),
                 reference: group.references[index].clone(),
                 destination: group.destinations[index]
@@ -830,7 +839,9 @@ impl ProcessKernel {
                 deadline: group.deadline,
                 control: Arc::clone(&group.controls[index]),
                 ack,
-            });
+            };
+            request_storage.install(request);
+            group.submissions.push(request_storage);
             group.next_envelope += 1;
         }
         retire_request_source(request);
@@ -1130,7 +1141,11 @@ impl ProcessKernel {
         cancelled
     }
 
-    pub(crate) fn apply_process_request(&mut self, caller: DreamPid, request: ProcessRequest) {
+    pub(crate) fn apply_process_request(
+        &mut self,
+        caller: DreamPid,
+        request: ProcessRequestStorage,
+    ) {
         if let Some(request) = self.accept_process_request(caller.clone(), request) {
             assert!(
                 self.pending_selected_host_relationship.is_none(),
@@ -1406,8 +1421,9 @@ impl ProcessKernel {
     pub(crate) fn accept_process_request(
         &mut self,
         caller: DreamPid,
-        request: ProcessRequest,
-    ) -> Option<ProcessRequest> {
+        request: ProcessRequestStorage,
+    ) -> Option<ProcessRequestStorage> {
+        let request_ref = request.request();
         let Some(directory) = self
             .state
             .pid_directory_handle()
@@ -1416,12 +1432,12 @@ impl ProcessKernel {
             request.reject(ProcessCallError::Closed);
             return None;
         };
-        let fiber_index = self.fiber_request_admission_index(&caller, &request);
+        let fiber_index = self.fiber_request_admission_index(&caller, request_ref);
         let host_home = self
             .host_attachments
             .request_slot_available(&caller, directory);
-        if request.generation != request.control.generation()
-            || request
+        if request_ref.generation != request_ref.control.generation()
+            || request_ref
                 .reference
                 .local_parts(self.state.identity_domain())
                 .is_none()
@@ -1443,18 +1459,18 @@ impl ProcessKernel {
                 return Some(request);
             }
         }
-        if request.control.is_cancelled() {
+        if request_ref.control.is_cancelled() {
             request.reject(ProcessCallError::Closed);
             return None;
         }
-        if request
+        if request_ref
             .deadline
             .is_some_and(|deadline| std::time::Instant::now() >= deadline)
         {
             request.reject(ProcessCallError::Timeout);
             return None;
         }
-        let target = match self.resolve_request_target(&caller, &request.destination) {
+        let target = match self.resolve_request_target(&caller, &request_ref.destination) {
             Ok(target) => target,
             Err(error) => {
                 request.reject(error);
@@ -1496,23 +1512,24 @@ impl ProcessKernel {
         }
         let alias = match self
             .state
-            .reserve_selected_process_alias(request.reference.clone(), caller.clone())
+            .reserve_selected_process_alias(request_ref.reference.clone(), caller.clone())
         {
             Ok(alias) => alias,
             Err(_) => return Some(request),
         };
-        let mut monitor = match self.prepare_request_monitor(&caller, &request.reference, &target) {
-            Ok(monitor) => monitor,
-            Err(()) => return Some(request),
-        };
-        if request.control.is_cancelled()
-            || request
+        let mut monitor =
+            match self.prepare_request_monitor(&caller, &request_ref.reference, &target) {
+                Ok(monitor) => monitor,
+                Err(()) => return Some(request),
+            };
+        if request_ref.control.is_cancelled()
+            || request_ref
                 .deadline
                 .is_some_and(|deadline| std::time::Instant::now() >= deadline)
         {
             drop(alias);
             retire_request_source(monitor);
-            let error = if request.control.is_cancelled() {
+            let error = if request_ref.control.is_cancelled() {
                 ProcessCallError::Closed
             } else {
                 ProcessCallError::Timeout
@@ -1521,7 +1538,8 @@ impl ProcessKernel {
             return None;
         }
         let established =
-            self.commit_request_monitor(&caller, &request.reference, &target, &mut monitor);
+            self.commit_request_monitor(&caller, &request_ref.reference, &target, &mut monitor);
+        let request = request.take();
         let mut pending = ResidentRequest::new(request);
         pending.target = Some(target);
         pending.monitor = Some(monitor);

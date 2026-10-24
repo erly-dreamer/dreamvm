@@ -122,7 +122,9 @@ pub use process_apply::{
     EtfArgsEncode, ProcessApplyAck, ProcessApplyArguments, ProcessApplyRequest, ProcessApplyResult,
     ProcessApplyTarget,
 };
-pub use process_request::{ProcessRequest, ProcessRequestAck, ProcessRequestControl};
+pub use process_request::{
+    ProcessRequest, ProcessRequestAck, ProcessRequestControl, ProcessRequestStorage,
+};
 mod query;
 #[doc(hidden)]
 #[cfg(feature = "beam")]

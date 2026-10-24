@@ -366,6 +366,13 @@ typed return owner, raised class plus reason and stacktrace owners, or a
 resource-limit result.
 A value shaped like `{'EXIT', Reason}` therefore remains an ordinary return in the runtime.
 
+Same-process requests cross the ordered ingress in a fallibly pre-reserved
+single request slot. The resident adapter carries that slot unchanged, and
+scheduler admission keeps it intact while capacity or route preparation asks
+the original FIFO head to retry. Accepted admission takes the request into
+the existing resident owner; terminal refusal retires its original source and
+reply route through the same slot.
+
 Cancellation uses the trusted `HostOp` lane rather than the bounded request
 lane. `EvalCancellationGuard` can therefore queue alias cleanup from `Drop`
 without blocking or losing cleanup merely because request ingress is full.

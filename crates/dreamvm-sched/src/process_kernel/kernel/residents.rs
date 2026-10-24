@@ -276,6 +276,7 @@ impl ProcessKernel {
     }
 
     /// Whether `target` is currently migrating to another scheduler.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn owner_route_is_moving(&self, target: &DreamPid) -> bool {
         if target.local_parts(self.state.identity_domain()).is_none() {
             return false;
@@ -642,6 +643,7 @@ impl ProcessKernel {
     }
 
     /// Snapshot resident processes on this kernel for `system_info(procs)`.
+    #[cfg(any(feature = "beam", test))]
     pub(crate) fn process_snapshots(&self) -> Vec<dreamvm_process::ProcessSnapshot> {
         let domain = self.state.identity_domain();
         let names: HashMap<(u32, u32), AtomIndex> = self

@@ -169,20 +169,23 @@ fn accepted_request_trace_prefix_finishes_before_cancel_or_timeout_cleanup() {
         )
         .unwrap_or_else(|_| panic!("the original request envelope encodes"))
         .into_transfer();
+        let mut request_storage = ProcessRequestStorage::try_new()
+            .expect("one request storage is admitted before FIFO publication");
+        request_storage.install(ProcessRequest {
+            generation: 1,
+            reference: reference.clone(),
+            destination: SendDest::LocalPid(server.clone()),
+            source,
+            deadline: None,
+            control: Arc::clone(&control),
+            ack,
+        });
         scheduler
             .kernel
             .host_op_tx
             .send(HostOp::RequestInProcess {
                 pid: caller.clone(),
-                request: ProcessRequest {
-                    generation: 1,
-                    reference: reference.clone(),
-                    destination: SendDest::LocalPid(server.clone()),
-                    source,
-                    deadline: None,
-                    control: Arc::clone(&control),
-                    ack,
-                },
+                request: request_storage,
             })
             .unwrap_or_else(|_| panic!("the original request enters the trusted FIFO"));
         scheduler.drive_context().drain_host_ops_for_test();

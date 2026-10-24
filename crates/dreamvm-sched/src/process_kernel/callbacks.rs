@@ -40,6 +40,7 @@ pub(crate) enum ResidentAccess<'store> {
 }
 
 impl ResidentAccess<'_> {
+    #[cfg(feature = "beam")]
     pub(crate) fn identity_runtime_owner(&self) -> Option<&dreamvm_term::VmIdentityRuntimeOwner> {
         match self {
             Self::Current(resident) => resident.identity_runtime_owner(),
@@ -324,6 +325,7 @@ impl ResidentAccess<'_> {
         }
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn has_required_inbox_prefix(&self) -> bool {
         match self {
             Self::Current(lease) => lease.has_required_inbox_prefix(),
@@ -1890,7 +1892,7 @@ impl ResidentCallbackContext<'_, '_> {
     /// distributed demonitor before entering this allocation-free terminal.
     /// A same-home target is removed directly first. Passing no target records
     /// that the remote, sibling, or dead-target half has already settled.
-    #[cfg(any(test, not(feature = "beam")))]
+    #[cfg(test)]
     pub(crate) fn prepare_selected_process_demonitor_flush(
         &mut self,
         observer: &DreamPid,
@@ -1920,7 +1922,7 @@ impl ResidentCallbackContext<'_, '_> {
         })
     }
 
-    #[cfg(any(test, not(feature = "beam")))]
+    #[cfg(test)]
     pub(crate) fn commit_prepared_selected_process_demonitor(
         &mut self,
         observer: &DreamPid,

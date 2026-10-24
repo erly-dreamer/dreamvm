@@ -413,6 +413,11 @@ impl NativeMailbox {
         ),
         dreamvm_messaging::ProcessCallError,
     > {
+        let Some(mut request_storage) = dreamvm_node_substrate::ProcessRequestStorage::try_new()
+        else {
+            retire_native_home_value((destination, source));
+            return Err(dreamvm_messaging::ProcessCallError::EncodingUnavailable);
+        };
         let mut publication = Some((destination, source));
         let admission = {
             let mut state = self.state.lock().expect("native context poisoned");
@@ -430,17 +435,6 @@ impl NativeMailbox {
                 let generation = state.generation;
                 let control = dreamvm_node_substrate::ProcessRequestControl::new(generation);
                 let (ack, receive) = dreamvm_node_substrate::ProcessRequestAck::channel();
-                state.request = Some(NativeReceiveRequest {
-                    generation,
-                    purpose: NativeReceivePurpose::ProcessRequest,
-                    process_control: Some(Arc::clone(&control)),
-                    deadline,
-                    probe: false,
-                    claimed: false,
-                    cancelled: false,
-                    result: None,
-                    waker: None,
-                });
                 let (destination, source) = publication
                     .take()
                     .expect("one request source is installed after admission");
@@ -453,7 +447,19 @@ impl NativeMailbox {
                     control: Arc::clone(&control),
                     ack,
                 };
-                Some((generation, control, request, receive))
+                request_storage.install(request);
+                state.request = Some(NativeReceiveRequest {
+                    generation,
+                    purpose: NativeReceivePurpose::ProcessRequest,
+                    process_control: Some(Arc::clone(&control)),
+                    deadline,
+                    probe: false,
+                    claimed: false,
+                    cancelled: false,
+                    result: None,
+                    waker: None,
+                });
+                Some((generation, control, request_storage, receive))
             }
         };
         let Some((generation, control, request, receive)) = admission else {

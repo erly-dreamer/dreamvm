@@ -2399,7 +2399,7 @@ pub enum HostOp {
         /// Original resident caller.
         pid: Pid,
         /// Exact request, cancellation seat and completion custody.
-        request: crate::ProcessRequest,
+        request: crate::ProcessRequestStorage,
     },
     /// Abandon one exact apply and terminalize its process context.
     CancelProcessApply {
@@ -2856,7 +2856,7 @@ pub enum ResidentHostOp {
     /// Admit one request under this exact resident generation.
     RequestInProcess {
         /// Original resolved request and cancellation custody.
-        request: crate::ProcessRequest,
+        request: crate::ProcessRequestStorage,
     },
     /// Terminalize an abandoned exact same-process application.
     CancelProcessApply {
