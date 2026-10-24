@@ -29,14 +29,16 @@ enum RequestTarget {
 
 enum RequestMonitor {
     Local,
-    Routed {
-        monitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
-        demonitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
-    },
+    Routed(Box<[RoutedRequestMonitor; 1]>),
     Remote {
         monitor: Option<dreamvm_process::PreparedSelectedDistMonitorAdmission>,
         demonitor: Option<dreamvm_process::PreparedSelectedDistDemonitorAdmission>,
     },
+}
+
+struct RoutedRequestMonitor {
+    monitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    demonitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -504,14 +506,21 @@ impl ProcessKernel {
         #[cfg(feature = "beam")]
         {
             let mut retained = Some(group);
-            let Some(result) = self.with_beam_task_mut(caller, |task| {
-                task.try_install_fiber_request_group(retained.take().expect("one admitted group"))
-            }) else {
+            let installed = self
+                .with_beam_task_mut(caller, |task| {
+                    match task.try_install_fiber_request_group(
+                        retained.take().expect("one admitted group"),
+                    ) {
+                        Ok(()) => true,
+                        Err(group) => {
+                            retained = Some(group);
+                            false
+                        }
+                    }
+                })
+                .unwrap_or(false);
+            if !installed {
                 retire_request_source(retained);
-                return Err(unavailable());
-            };
-            if let Err(group) = result {
-                retire_request_source(group);
                 return Err(unavailable());
             }
             if let Some(deadline) = deadline {
@@ -1109,11 +1118,10 @@ impl ProcessKernel {
         if let Some(member) = group[0].members.iter_mut().flatten().find(|member| {
             member.phase == RequestPhase::Sending
                 && (member.control.is_cancelled() || member.expired())
-        }) {
-            if self.withdraw_process_request_send(caller, &member.reference) {
-                member.phase = RequestPhase::Waiting;
-                cancelled = true;
-            }
+        }) && self.withdraw_process_request_send(caller, &member.reference)
+        {
+            member.phase = RequestPhase::Waiting;
+            cancelled = true;
         }
         self.restore_fiber_requests(caller, group);
         if cancelled {
@@ -1468,6 +1476,15 @@ impl ProcessKernel {
         {
             return Some(request);
         }
+        // Host send transport retains the sealed recipe in one cold holder.
+        // Admit it before relationships become visible; refusal preserves the
+        // exact request at the FIFO head. BEAM Fiber restores directly below.
+        let mut recipe_storage = Vec::new();
+        if (fiber_index.is_none() || !cfg!(feature = "beam"))
+            && (recipe_storage.try_reserve_exact(1).is_err() || recipe_storage.capacity() != 1)
+        {
+            return Some(request);
+        }
         let alias = match self
             .state
             .reserve_selected_process_alias(request.reference.clone(), caller.clone())
@@ -1561,6 +1578,15 @@ impl ProcessKernel {
                 return None;
             }
         }
+        let into_host_source = |source| {
+            recipe_storage.push(source);
+            let source = recipe_storage
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .expect("one preadmitted request recipe holder");
+            SelectedHostSendSource::from_recipe_transfer(source)
+        };
         if let Some(source) = source {
             if fiber_index.is_some() {
                 #[cfg(feature = "beam")]
@@ -1613,14 +1639,14 @@ impl ProcessKernel {
                     caller.clone(),
                     None,
                     destination,
-                    SelectedHostSendSource::from_recipe_transfer(source),
+                    into_host_source(source),
                 );
             } else {
                 self.accept_selected_rust_host_send_source(
                     caller.clone(),
                     directory,
                     destination,
-                    SelectedHostSendSource::from_recipe_transfer(source),
+                    into_host_source(source),
                 );
             }
         }
@@ -1731,6 +1757,12 @@ impl ProcessKernel {
                 }
             }
             RequestTarget::Local { pid, name } => {
+                // Admit retained monitor and cleanup custody before preparing
+                // either delivery or publishing either relationship half.
+                let mut storage = Vec::new();
+                if storage.try_reserve_exact(1).is_err() || storage.capacity() != 1 {
+                    return Err(());
+                }
                 let monitor = self
                     .state
                     .prepare_resident_delivery_route(pid)?
@@ -1745,10 +1777,16 @@ impl ProcessKernel {
                     .prepare_resident_delivery_route(pid)?
                     .ok_or(())?
                     .prepare_process_demonitor(reference.clone())?;
-                Ok(RequestMonitor::Routed {
+                storage.push(RoutedRequestMonitor {
                     monitor: Some(monitor),
                     demonitor: Some(demonitor),
-                })
+                });
+                let storage = storage
+                    .into_boxed_slice()
+                    .try_into()
+                    .ok()
+                    .expect("one preadmitted routed request monitor");
+                Ok(RequestMonitor::Routed(storage))
             }
             RequestTarget::Remote(target) => {
                 let monitor = self
@@ -1795,7 +1833,7 @@ impl ProcessKernel {
                     )
                     .is_some()
                 }),
-            (RequestTarget::Local { pid, name }, RequestMonitor::Routed { monitor, .. }) => {
+            (RequestTarget::Local { pid, name }, RequestMonitor::Routed(routed)) => {
                 let local_node = self
                     .atom_table
                     .intern(self.state.local_node().as_str())
@@ -1813,7 +1851,7 @@ impl ProcessKernel {
                 self.with_resident_owner(|owner| {
                     dreamvm_process::commit_prepared_resident_signal_delivery(
                         owner,
-                        monitor.take().expect("one admitted monitor"),
+                        routed[0].monitor.take().expect("one admitted monitor"),
                     )
                 })
                 .unwrap_or_else(|incident| {
@@ -1883,18 +1921,18 @@ impl ProcessKernel {
                         });
                     }
                 }
-                RequestMonitor::Routed { monitor, demonitor } => {
+                RequestMonitor::Routed(routed) => {
+                    let RoutedRequestMonitor { monitor, demonitor } = &mut routed[0];
                     if active
                         && monitor.is_none()
                         && let Some(delivery) = demonitor.take()
-                    {
-                        if let Err(incident) = self.with_resident_owner(|owner| {
+                        && let Err(incident) = self.with_resident_owner(|owner| {
                             dreamvm_process::commit_prepared_resident_signal_delivery(
                                 owner, delivery,
                             )
-                        }) {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
+                        })
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
                     }
                 }
                 RequestMonitor::Remote { monitor, demonitor } => {

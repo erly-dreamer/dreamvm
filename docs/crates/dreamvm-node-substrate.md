@@ -330,10 +330,14 @@ In the ordinary runtime, `HostOp::Eval` carries one
 Rust value; the scheduler creates a destination recipe only after the FIFO
 admits the request.
 The selected `HostOp::OffVmSendSource` carries one
-`SelectedHostSendSource`, which can retain either an ordinary typed message or the
-complete scoped tag and value of a detached reply. Both remain semantic while
-bounded ingress owns the FIFO head, including across scheduler-local capacity
-retry, and every rejection retires the exact source once.
+`SelectedHostSendSource`, which can retain an ordinary typed message, the
+complete scoped tag and value of a detached reply, or an original caller-sealed
+recipe. A sealed recipe uses one cold singleton holder admitted before request
+publication. Moving that holder into the send source and restoring its original
+roles and build plan allocate nothing and never repeat caller encoding.
+These sources remain semantic while bounded ingress owns the FIFO head,
+including across scheduler-local capacity retry, and every rejection retires
+the exact source once.
 The recipient-qualified runtime system lane uses that same source for
 accepted shutdown work after cooperative external admission closes. It
 checks the canonical recipient route, returns the original source on route

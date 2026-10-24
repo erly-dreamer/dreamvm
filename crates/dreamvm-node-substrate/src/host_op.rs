@@ -442,13 +442,13 @@ const SELECTED_HOST_SEND_MAX_SCALAR_BYTES: usize = 32 * 1024 * 1024;
 
 /// Send-safe semantic source for one resident native-host message.
 ///
-/// The source owns one arbitrary thread-safe typed encoder, including its
-/// destructors and owned-term roles. It crosses the HostOp channel without a
-/// resident word, heap borrow, or [`PreparedTermBuildPlan`]. The scheduler
-/// prepares the lexical plan only after retaining the exact sender generation
-/// and destination authority. Borrowed payloads, `Rc` values, and encoders
-/// tied to thread-local state are deliberately excluded by the source's
-/// `Send + 'static` boundary.
+/// The source retains a thread-safe typed encoder or a caller-sealed inert
+/// recipe, including its exact owned-term roles. It crosses the HostOp channel
+/// without a resident word, heap borrow, or thread-bound
+/// [`PreparedTermBuildPlan`]. The scheduler prepares or restores that plan only
+/// after retaining the exact sender generation and destination authority.
+/// Unsealed encoders require `Send + 'static`; borrowed or thread-local inputs
+/// can instead be encoded by their caller before transferring the owned recipe.
 #[doc(hidden)]
 #[must_use = "a selected host send source must be prepared or retired"]
 pub struct SelectedHostSendSource {
@@ -456,7 +456,7 @@ pub struct SelectedHostSendSource {
 }
 
 enum SelectedHostSendSourceKind {
-    Recipe(Option<dreamvm_nif::EncodeRecipeTransfer>),
+    Recipe(Option<Box<[dreamvm_nif::EncodeRecipeTransfer; 1]>>),
     Etf(dreamvm_etf::SelectedEtfTermBuildRecipe),
     Typed(SelectedNodeSource),
     Reply(SelectedNodeSource),
@@ -699,8 +699,11 @@ impl core::fmt::Debug for SelectedHostedExitSource {
 
 impl SelectedHostSendSource {
     /// Retain the original caller-sealed recipe until owner send preflight.
+    ///
+    /// The singleton holder is admitted before request publication, so this
+    /// conversion allocates nothing and refusal keeps the original source.
     #[doc(hidden)]
-    pub fn from_recipe_transfer(source: dreamvm_nif::EncodeRecipeTransfer) -> Self {
+    pub fn from_recipe_transfer(source: Box<[dreamvm_nif::EncodeRecipeTransfer; 1]>) -> Self {
         Self {
             source: SelectedHostSendSourceKind::Recipe(Some(source)),
         }
@@ -774,11 +777,8 @@ impl SelectedHostSendSource {
     ) -> SelectedHostSendPreparation {
         match &mut self.source {
             SelectedHostSendSourceKind::Recipe(source) => {
-                let (owned, plan) = source
-                    .take()
-                    .expect("one original recipe is prepared once")
-                    .restore()
-                    .into_parts();
+                let [source] = *source.take().expect("one original recipe is prepared once");
+                let (owned, plan) = source.restore().into_parts();
                 SelectedHostSendPreparation::Ready {
                     owned,
                     plan,

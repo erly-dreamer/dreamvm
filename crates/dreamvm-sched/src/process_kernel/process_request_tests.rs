@@ -121,7 +121,7 @@ fn send_reply(
         } else {
             SendDest::LocalPid(caller.clone())
         },
-        source: SelectedHostSendSource::from_recipe_transfer(recipe.into_transfer()),
+        source: SelectedHostSendSource::from_recipe_transfer(Box::new([recipe.into_transfer()])),
     });
     finish_send(kernel);
     drain(kernel, caller);

@@ -94,12 +94,11 @@ impl ProcessRequestControl {
             self.state.store(IDLE, Ordering::Release);
             slot.take()
         };
-        if let Some(waker) = wake {
-            if let Err(incident) =
+        if let Some(waker) = wake
+            && let Err(incident) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()))
-            {
-                retire(incident);
-            }
+        {
+            retire(incident);
         }
     }
 }

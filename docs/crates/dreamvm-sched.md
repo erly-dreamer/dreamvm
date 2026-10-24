@@ -317,6 +317,16 @@ boot Task under complete roots and resumes on the original scheduler thread.
 Cancellation, panic, future drop and VM stop retire the original body through
 the common terminal authority.
 
+Resident request admission reserves the host send recipe holder before alias
+or monitor publication. Storage refusal returns the complete original request
+to the trusted FIFO head. The accepted tail moves that preadmitted holder into
+send preflight without allocation; BEAM Fiber restores the recipe directly in
+its existing Task send state. Cross-home local requests retain their prepared
+monitor and demonitor in one active-only holder, reserved before either
+delivery is prepared or published. Fiber group installation writes refused
+source custody back to the caller and returns only scalar status through the
+Task loan. Source retirement remains outside resident loans.
+
 A process-aware callback parks its actual caller Task while child execution
 uses the same heap and moved dictionary. Count, root visitation and process-code
 scans walk the actual ancestor chain, including native banks and exact code

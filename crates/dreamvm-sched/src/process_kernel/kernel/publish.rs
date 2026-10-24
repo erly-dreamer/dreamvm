@@ -3082,7 +3082,6 @@ impl ProcessKernel {
                                         | Trace::PreparedModuleEvent(_)
                                 )
                             }),
-                            ..Default::default()
                         }
                     }
                     _ => SelectedSendSideConsumers::default(),

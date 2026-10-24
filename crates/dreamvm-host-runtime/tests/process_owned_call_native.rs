@@ -75,15 +75,18 @@ fn native_thread_and_init_calls_retire_borrowed_sources_after_unavailable_resolu
             move |mut context| {
                 let thread = std::thread::current().id();
                 let values = vec![20, 22];
-                unavailable(context.call(
-                    Dest::global(atom("missing_native_registry")).unwrap(),
-                    Borrowed {
-                        values: &values,
-                        local: Rc::new(()),
-                        drops,
-                    },
-                    TIMEOUT,
-                ));
+                unavailable(
+                    context.call(
+                        Dest::global(erly_symbols::Atom::known("missing_native_registry"))
+                            .unwrap_or_else(|_| panic!("the registry name encodes")),
+                        Borrowed {
+                            values: &values,
+                            local: Rc::new(()),
+                            drops,
+                        },
+                        TIMEOUT,
+                    ),
+                );
                 context.send(context.self_pid(), 7_u64).unwrap();
                 assert!(matches!(context.recv::<u64>(), Some(Delivery::Info(7))));
                 assert_eq!(thread, std::thread::current().id());
@@ -100,7 +103,8 @@ fn native_thread_and_init_calls_retire_borrowed_sources_after_unavailable_resolu
             move |context| {
                 let values = vec![20, 22];
                 let call = context.call(
-                    Dest::global(atom("missing_native_registry")).unwrap(),
+                    Dest::global(erly_symbols::Atom::known("missing_native_registry"))
+                        .unwrap_or_else(|_| panic!("the registry name encodes")),
                     Borrowed {
                         values: &values,
                         local: Rc::new(()),

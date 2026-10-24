@@ -3154,10 +3154,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
             });
         }
-        if request
-            .as_deref_mut()
-            .is_some_and(|request| !request.begin_send_publication())
-        {
+        if request.is_some_and(|request| !request.begin_send_publication()) {
             return RustHostResidentSendSettlement::Cancelled(PendingResidentSend::Prepared {
                 admission,
                 completion,
@@ -4279,23 +4276,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &completion,
             crate::task::PendingResidentSendCompletion::NativeRequest { .. }
         ) && let PendingResidentSendPayload::Ready(delivery) = &mut payload
-        {
-            if delivery.prepare_owner_local_message_storage().is_err()
+            && (delivery.prepare_owner_local_message_storage().is_err()
                 || self
                     .context
                     .prepare_message_pending_monitor(delivery)
-                    .is_err()
-            {
-                return RunningResidentSendSettlement::Retry(
-                    crate::task::PendingResidentSend::Prepared {
-                        admission,
-                        completion,
-                        ordinary,
-                        seq_trace,
-                        payload,
-                    },
-                );
-            }
+                    .is_err())
+        {
+            return RunningResidentSendSettlement::Retry(
+                crate::task::PendingResidentSend::Prepared {
+                    admission,
+                    completion,
+                    ordinary,
+                    seq_trace,
+                    payload,
+                },
+            );
         }
 
         match self.vm_registries {
