@@ -105,11 +105,41 @@ fn nodeup_refusal_retains_fifo_then_precedes_regsend_without_action() {
         "the recovered NodeUp is the sole published host message",
     );
 
-    let service_delay = scheduler
-        .time_until_next_timer()
-        .expect("the admitted host retains its original GeneralService deadline");
-    clock.advance(service_delay);
-    scheduler.drive_context().drive_rust_hosts_for_bench();
+    let nodeup_dispatch_turn = (1..=4).find(|turn| {
+        let service_delay = scheduler
+            .time_until_next_timer()
+            .expect("the admitted host retains its original GeneralService deadline");
+        clock.advance(service_delay);
+        scheduler.drive_context().drive_rust_hosts_for_bench();
+        let dispatched = seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        if dispatched == 0 {
+            assert_eq!(
+                scheduler.test_with_resident(&host, |process| process.inbox.message_len()),
+                Some(1),
+                "the initial owner-service phase retains NodeUp in the host mailbox",
+            );
+            assert_eq!(
+                scheduler.test_selected_nodeup_rust_host_retry_observation(&host),
+                (None, 1, false),
+                "the initial owner-service phase leaves RegSend behind NodeUp",
+            );
+            if *turn < 4 {
+                assert!(
+                    scheduler.time_until_next_timer().is_some(),
+                    "the retained NodeUp mailbox keeps its next owner-service deadline",
+                );
+            }
+        }
+        dispatched == 1
+    });
+    assert_eq!(
+        nodeup_dispatch_turn,
+        Some(2),
+        "the initial root-host service phase precedes NodeUp callback dispatch",
+    );
     scheduler.test_drain_dist_inbox();
     assert_eq!(
         *seen
@@ -130,6 +160,10 @@ fn nodeup_refusal_retains_fifo_then_precedes_regsend_without_action() {
     );
 
     let regsend_dispatch_turn = (1..=4).find(|_| {
+        let service_delay = scheduler
+            .time_until_next_timer()
+            .expect("the retained RegSend keeps its original GeneralService deadline");
+        clock.advance(service_delay);
         scheduler.drive_context().drive_rust_hosts_for_bench();
         seen.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
