@@ -1699,6 +1699,376 @@ fn fused_module_literal_build_faults_preserve_owner_roots_and_source() {
 }
 
 #[test]
+fn fitting_cold_literal_cohorts_reuse_vacancies_and_compound_aliases() {
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let literal = EtfTerm::Tuple(vec![
+        EtfTerm::Float(erly_etf::EtfFloat::try_from(1.25).unwrap()),
+        EtfTerm::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: vec![0x17; 16],
+        }),
+        EtfTerm::Map(vec![(EtfTerm::SmallInteger(5), EtfTerm::SmallInteger(7))]),
+    ]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported = sender
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let parent = imported.exported_roots[0];
+    let mut scalar = ExecutionWord::nil();
+    sender
+        .project_owner_tuple_element_into(parent, 0, &mut scalar)
+        .unwrap();
+    // Independent detached backings retain the same original literal child.
+    // The later compound source must alias the earlier new cold record.
+    let mut sources = Vec::new();
+    for root in [scalar, parent] {
+        sources.push(
+            sender
+                .detach_fragment_root_batch(&domain.lease, &[root])
+                .unwrap()
+                .fragment
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .next()
+                .unwrap(),
+        );
+    }
+    sender.close();
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(2, 128, DirectStartShape::Cons),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(float(2.0)), Some(float(3.0)), Some(float(4.0))]
+                .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 3,
+        },
+    )
+    .unwrap();
+    let retained = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+        .unwrap();
+    let collected = owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([retained]),
+            B5CollectionMode::Minor,
+            None,
+        )
+        .ok()
+        .unwrap();
+    let mut owner = collected.owner;
+    let retained = collected.roots[0];
+    assert_eq!(
+        LiveB5Source::open(&owner)
+            .unwrap()
+            .core
+            .free_cold_slots
+            .len(),
+        3
+    );
+    let backing = b5_families::physical_identity(&owner);
+    let mut results = vec![retained];
+    let mut first_scalar = None;
+    let mut first_parent = None;
+    for _ in 0..2 {
+        let prepared = PreparedTermBuildPlan::build(2, |builder, roots| {
+            let scalar = builder.existing(roots.get(0).unwrap())?;
+            let parent = builder.existing(roots.get(1).unwrap())?;
+            let result = builder.tuple(&[scalar, parent])?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_owned_term_term_build(sources.clone(), |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+        let commit = owner
+            .install_prepared_same_vm_owned_term_term_build(
+                &domain.lease,
+                results.clone().into_boxed_slice(),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        assert_eq!(b5_families::physical_identity(&owner), backing);
+        assert_eq!(commit.rewritten_existing_roots.as_ref(), results.as_slice());
+        let mut selected_scalar = ExecutionWord::nil();
+        let mut selected_parent = ExecutionWord::nil();
+        owner
+            .project_owner_tuple_element_into(commit.exported_root, 0, &mut selected_scalar)
+            .unwrap();
+        owner
+            .project_owner_tuple_element_into(commit.exported_root, 1, &mut selected_parent)
+            .unwrap();
+        let mut child = ExecutionWord::nil();
+        owner
+            .project_owner_tuple_element_into(selected_parent, 0, &mut child)
+            .unwrap();
+        assert_eq!(selected_scalar, child);
+        owner
+            .with_owner_term_ref(selected_scalar, |term| {
+                assert_eq!(term.exact_f64().unwrap(), Some(1.25))
+            })
+            .unwrap();
+        if let Some(previous) = first_scalar {
+            assert_eq!(selected_scalar, previous);
+        }
+        if let Some(previous) = first_parent {
+            assert_eq!(selected_parent, previous);
+        }
+        first_scalar = Some(selected_scalar);
+        first_parent = Some(selected_parent);
+        let header = owner.live_header().unwrap();
+        assert_eq!(header.descriptor.cold_len, 3);
+        assert!(header.free_cold_slots.is_empty());
+        assert_eq!(header.literal_origins.len(), 4);
+        for origin in &header.literal_origins {
+            owner
+                .with_term_ref(&domain.lease, origin.word, |_| ())
+                .expect("literal metadata names the admitted physical seat");
+        }
+        results.push(commit.exported_root);
+        assert_heap_stock_matches_census(&owner);
+        assert_eq!(
+            owner.heap_word_observation().young_words,
+            2 + (results.len() - 1) * 3
+        );
+    }
+    let collected = owner
+        .collect_stopped(results.into_boxed_slice())
+        .ok()
+        .unwrap();
+    for origin in &collected.owner.live_header().unwrap().literal_origins {
+        collected
+            .owner
+            .with_term_ref(&domain.lease, origin.word, |_| ())
+            .unwrap();
+    }
+    assert_heap_stock_matches_census(&collected.owner);
+    collected.owner.close();
+}
+
+#[test]
+fn fitting_ets_row_build_reuses_vacant_imported_and_generated_cold_slots() {
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let base = RegionSetFragmentInstallVHeapBase {
+        young_binary_words: 11,
+        old_binary_words: 13,
+    };
+    let pid = domain.vm.mint_pid(17, 19).unwrap();
+    let integer = (NumBigInt::from(1_u8) << 100_u32) + NumBigInt::from(23_u8);
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let row = PreparedTermBuildPlan::build(0, |builder, _| {
+        let pid = builder.pid(pid.clone())?;
+        let float = builder.float(-1.25)?;
+        let integer = builder.bigint(integer.clone())?;
+        let row = builder.tuple(&[pid, float, integer, integer])?;
+        builder.select_result(row)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let row = sender
+        .install_prepared_term_build(&domain.lease, Box::new([]), base, row)
+        .unwrap()
+        .exported_root;
+    let row = sender
+        .detach_fragment_root_batch(&domain.lease, &[row])
+        .unwrap()
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+
+    for generated_float in [false, true] {
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input_with_capacity(2, 128, DirectStartShape::Cons),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(float(1.0)), Some(float(2.0)), Some(float(3.0))]
+                    .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 4,
+            },
+        )
+        .unwrap();
+        let retained = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+            .unwrap();
+        let stale = owner
+            .descriptor_reference(NonZeroU32::new(1).unwrap())
+            .unwrap();
+        let collected = owner
+            .collect_stopped_for(
+                &domain.lease,
+                Box::new([retained]),
+                B5CollectionMode::Minor,
+                None,
+            )
+            .ok()
+            .unwrap();
+        let mut owner = collected.owner;
+        let retained = collected.roots[0];
+        let before_backing = b5_families::physical_identity(&owner);
+        let before_identity = owner.owner_identity().unwrap();
+        let before_descriptor = LiveB5Source::open(&owner).unwrap().descriptor;
+        assert_eq!(
+            LiveB5Source::open(&owner)
+                .unwrap()
+                .core
+                .free_cold_slots
+                .len(),
+            3
+        );
+        let scalar = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let value = builder.existing(roots.get(0).unwrap())?;
+            builder.select_result(value)
+        })
+        .unwrap()
+        .prepare_same_vm_owned_term_term_build(
+            vec![OwnedTerm::portable_small(31).unwrap()],
+            |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+        )
+        .unwrap();
+        let scalar = owner
+            .install_prepared_same_vm_owned_term_term_build(
+                &domain.lease,
+                Box::new([retained]),
+                scalar,
+                base,
+            )
+            .unwrap();
+        assert_eq!(scalar.exported_root, ExecutionWord::small(31).unwrap());
+        assert_eq!(b5_families::physical_identity(&owner), before_backing);
+        assert_eq!(owner.owner_identity().unwrap(), before_identity);
+        assert_eq!(
+            LiveB5Source::open(&owner).unwrap().descriptor,
+            before_descriptor
+        );
+        let prepared = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let row = builder.existing(roots.get(0).unwrap())?;
+            let item = if generated_float {
+                let value = builder.float(7.5)?;
+                builder.tuple(&[row, value])?
+            } else {
+                row
+            };
+            let nil = builder.nil()?;
+            let result = builder.cons(item, nil)?;
+            builder.select_result(result)
+        })
+        .unwrap()
+        .prepare_same_vm_owned_term_term_build(vec![row.clone()], |atom| {
+            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+        let commit = owner
+            .install_prepared_same_vm_owned_term_term_build(
+                &domain.lease,
+                Box::new([retained]),
+                prepared,
+                base,
+            )
+            .unwrap();
+        let after = owner_projection_state(&owner);
+        assert_eq!(b5_families::physical_identity(&owner), before_backing);
+        assert_eq!(owner.owner_identity().unwrap(), before_identity);
+        assert_eq!(commit.rewritten_existing_roots.as_ref(), &[retained]);
+        assert_eq!(commit.report.replacement_young_binary_words, 11);
+        assert_eq!(commit.report.replacement_old_binary_words, 13);
+        assert!(
+            LiveB5Source::open(&owner)
+                .unwrap()
+                .core
+                .free_cold_slots
+                .is_empty()
+        );
+        assert_eq!(after.descriptor.cold_len, 3 + usize::from(generated_float));
+        assert!(matches!(
+            owner.project_descriptor(stale),
+            Err(B5ProjectionRejection::SlotGenerationMismatch { .. }
+                | B5ProjectionRejection::ScopeEpochMismatch { .. })
+        ));
+        let mut cursor = commit.exported_root;
+        let mut item = ExecutionWord::nil();
+        assert_eq!(
+            owner
+                .project_owner_list_cell_into(&mut cursor, &mut item)
+                .unwrap(),
+            RegionSetResidentListCell::Cons
+        );
+        assert_eq!(cursor, ExecutionWord::nil());
+        if generated_float {
+            let mut value = ExecutionWord::nil();
+            owner
+                .project_owner_tuple_element_into(item, 1, &mut value)
+                .unwrap();
+            owner
+                .with_owner_term_ref(value, |term| {
+                    assert_eq!(term.exact_f64().unwrap(), Some(7.5))
+                })
+                .unwrap();
+            let mut row = ExecutionWord::nil();
+            owner
+                .project_owner_tuple_element_into(item, 0, &mut row)
+                .unwrap();
+            item = row;
+        }
+        let mut fields = [ExecutionWord::nil(); 4];
+        for (index, field) in fields.iter_mut().enumerate() {
+            owner
+                .project_owner_tuple_element_into(item, index, field)
+                .unwrap();
+        }
+        assert_eq!(fields[2], fields[3]);
+        owner
+            .with_owner_term_ref(fields[0], |term| {
+                assert_eq!(term.with_pid(Clone::clone).unwrap(), Some(pid.clone()))
+            })
+            .unwrap();
+        owner
+            .with_owner_term_ref(fields[1], |term| {
+                assert_eq!(term.exact_f64().unwrap(), Some(-1.25))
+            })
+            .unwrap();
+        owner
+            .with_owner_term_ref(fields[2], |term| {
+                assert_exact_integer(term, integer.clone())
+            })
+            .unwrap();
+        assert_heap_stock_matches_census(&owner);
+        owner.close();
+    }
+    sender.close();
+}
+
+#[test]
 fn fitting_imported_term_build_preserves_owner_and_compound_aliases() {
     use core::convert::Infallible;
     let domain = Domain::new();

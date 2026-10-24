@@ -9548,6 +9548,17 @@ enum PreparedTermBuildTailRecord {
     Hamt(HamtDescriptor),
 }
 
+// One combined admission supplies physical seats for both imported and
+// generated records. Generated logical ordinals remap through that same cohort.
+#[derive(Clone, Copy)]
+struct ImportedTermTail<'a> {
+    roots: &'a [ExecutionWord],
+    direct_end: usize,
+    logical_cold_end: usize,
+    fragment_records: &'a [DescriptorRecordPlan],
+    generated_slots: &'a [usize],
+}
+
 /// Initialized unpublished facts for one fitting resident term tail.
 // Exact immutable preflight output. It stays private and is consumed by the
 // original owner commit immediately after its source loan ends.

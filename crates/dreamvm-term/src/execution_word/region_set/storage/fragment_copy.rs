@@ -4619,10 +4619,18 @@ impl FragmentCopyPlan {
             Ok(plan.index)
         };
         for object in self.objects.iter_mut() {
-            if object.reused.is_none()
-                && let FragmentCopyPlacement::Cold { zero_based_slot } = &mut object.placement
-            {
+            if let FragmentCopyPlacement::Cold { zero_based_slot } = &mut object.placement {
                 *zero_based_slot = assign(*zero_based_slot)?;
+            }
+            if let Some(LiteralResidentCoordinate::Cold { slot, .. }) = &mut object.reused {
+                let index =
+                    usize::try_from(*slot - 1).map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                *slot = u32::try_from(
+                    assign(index)?
+                        .checked_add(1)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                )
+                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
             }
             if let Some(slot) = &mut object.binary_lease_slot {
                 *slot = assign(*slot)?;

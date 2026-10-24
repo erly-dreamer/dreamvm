@@ -3410,6 +3410,10 @@ mod tests {
         assert!(typed_source.has_same_retained_root(&expected_source));
         assert_eq!(counters.saves.load(Ordering::SeqCst), 2);
 
+        // The independent Store binding consumes the sole Fragment owner after
+        // the retained-source refusal checks finish.
+        drop((typed_source, expected_source));
+
         let store = super::super::persistent_term_store::ResidentPersistentTermStoreVersion::new(
             domain.clone(),
         );

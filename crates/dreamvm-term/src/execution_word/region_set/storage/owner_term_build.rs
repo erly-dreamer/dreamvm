@@ -1147,40 +1147,38 @@ impl RegionSetOwner {
         binary_base: RegionSetFragmentInstallVHeapBase,
         source: &LiveB5Source<'_>,
         qualified: Option<&QualifiedBinaryMatchSource<'_, '_>>,
-        imported: Option<(&[ExecutionWord], usize, usize, &[DescriptorRecordPlan])>,
+        imported: Option<ImportedTermTail<'_>>,
     ) -> Result<Option<PreparedTermBuildTailStage>, RegionSetTermBuildRejection> {
         let mut descriptor = source.descriptor;
-        let imported_layout =
-            if let Some((_, first_direct, first_descriptor, record_plans)) = imported {
-                let expected_fragment_records = first_descriptor
-                    .checked_sub(source.descriptor.cold_len)
-                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                if !source.core.free_cold_slots.is_empty()
-                    || record_plans.len() != expected_fragment_records
-                    || record_plans.iter().enumerate().any(|(ordinal, record)| {
-                        source.descriptor.cold_len.checked_add(ordinal) != Some(record.index)
-                    })
-                {
-                    return Ok(None);
-                }
-                descriptor.young_len = first_direct;
-                descriptor.cold_len = first_descriptor;
-                Some((first_descriptor, record_plans))
-            } else {
-                None
-            };
-        let imported_roots = imported.map_or(&[][..], |(roots, _, _, _)| roots);
+        let imported_layout = if let Some(imported) = imported {
+            let ImportedTermTail {
+                direct_end,
+                logical_cold_end,
+                fragment_records,
+                generated_slots,
+                ..
+            } = imported;
+            let expected_fragment_records = logical_cold_end
+                .checked_sub(source.descriptor.cold_len)
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            if fragment_records.len() != expected_fragment_records
+                || generated_slots.len() != plan.cold_descriptors
+            {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            descriptor.young_len = direct_end;
+            descriptor.cold_len = logical_cold_end;
+            Some((fragment_records, generated_slots))
+        } else {
+            None
+        };
+        let imported_roots = imported.map_or(&[][..], |imported| imported.roots);
         let young_end = descriptor
             .young_len
             .checked_add(plan.direct_words)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let planned_cold_end = descriptor
-            .cold_len
-            .checked_add(plan.cold_descriptors)
-            .ok_or(RegionSetTermBuildRejection::Capacity)?;
         if young_end > descriptor.young_capacity
             || !collection::direct_tail_fits(descriptor, young_end)
-            || (imported_layout.is_some() && planned_cold_end > descriptor.cold_capacity)
         {
             return Ok(None);
         }
@@ -1233,16 +1231,24 @@ impl RegionSetOwner {
         if record_count != plan.cold_descriptors || plan.direct_starts.len() != plan.direct_words {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        let cold_slots = if imported_layout.is_some() {
+        let cold_slots = if let Some((fragment_records, generated_slots)) = imported_layout {
             let mut indices = Vec::new();
             indices
                 .try_reserve_exact(record_count)
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            indices.extend(descriptor.cold_len..planned_cold_end);
-            ColdSlotAppendPlan {
-                indices,
-                cold_len: planned_cold_end,
+            indices.extend_from_slice(generated_slots);
+            let cold_len = fragment_records
+                .iter()
+                .map(|record| record.index)
+                .chain(generated_slots.iter().copied())
+                .try_fold(source.descriptor.cold_len, |len, index| {
+                    index.checked_add(1).map(|end| len.max(end))
+                })
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            if cold_len > descriptor.cold_capacity {
+                return Ok(None);
             }
+            ColdSlotAppendPlan { indices, cold_len }
         } else {
             match prepare_cold_slot_append(source, record_count)
                 .map_err(map_term_build_build_rejection)?

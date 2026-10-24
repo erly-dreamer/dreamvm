@@ -1652,7 +1652,10 @@ impl RegionSetOwner {
                 input,
                 Some(PreparedFragmentDescriptor::FlatMap(_))
                     | Some(PreparedFragmentDescriptor::Resident(
-                        ResidentDescriptorInput::Pid(_) | ResidentDescriptorInput::Ref(_)
+                        ResidentDescriptorInput::Pid(_)
+                            | ResidentDescriptorInput::Ref(_)
+                            | ResidentDescriptorInput::Float(_)
+                            | ResidentDescriptorInput::BigInt(_)
                     ))
             )
         }) && plan.binary_inputs.iter().all(|binary| {
@@ -1682,7 +1685,10 @@ impl RegionSetOwner {
                                 FragmentObjectShape::FlatMap,
                                 FragmentCopyPlacement::Cold { .. }
                             ) | (
-                                FragmentObjectShape::Pid | FragmentObjectShape::Ref,
+                                FragmentObjectShape::Pid
+                                    | FragmentObjectShape::Ref
+                                    | FragmentObjectShape::Float
+                                    | FragmentObjectShape::BigInt,
                                 FragmentCopyPlacement::Cold { .. }
                             )
                         ) || (allow_inline_binary
@@ -1760,6 +1766,8 @@ impl RegionSetOwner {
                             | FragmentObjectShape::Fun
                             | FragmentObjectShape::Pid
                             | FragmentObjectShape::Ref
+                            | FragmentObjectShape::Float
+                            | FragmentObjectShape::BigInt
                     ) {
                         return Err(FragmentHeapCopyRejection::InvalidReference);
                     }
@@ -2349,6 +2357,7 @@ impl RegionSetOwner {
                         | TermBuildNode::Cons { .. }
                         | TermBuildNode::FlatMap { .. }
                         | TermBuildNode::Pid { .. }
+                        | TermBuildNode::Float { .. }
                         | TermBuildNode::Resource { .. }
                 )
             })
@@ -2357,18 +2366,20 @@ impl RegionSetOwner {
             && plans
                 .iter()
                 .all(|plan| Self::is_fused_term_build_fragment_graph(plan, allow_inline_binary))
-            && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
+            && let Some(cold_slots) = prepare_cold_slot_append(
                 &source,
-                &mut plans,
                 next_descriptor
-                    .checked_sub(plan.cold_descriptors)
-                    .and_then(|end| end.checked_sub(source.descriptor.cold_len))
+                    .checked_sub(source.descriptor.cold_len)
                     .ok_or(FragmentHeapCopyRejection::Capacity)?,
-            )?
+            )
+            .map_err(map_fragment_build_rejection)?
         {
+            let fragment_record_count = cold_slots.indices.len() - plan.cold_descriptors;
+            let (fragment_slots, generated_slots) =
+                cold_slots.indices.split_at(fragment_record_count);
+            let record_plans =
+                Self::prepare_fragment_tail_record_layout_at_slots(&plans, fragment_slots)?;
             import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
-            let literal_origins =
-                source.prepare_nonmoving_literal_origins(lease, fragments, &plans)?;
             let fragment_direct_end = next_direct
                 .checked_sub(plan.direct_words)
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
@@ -2407,7 +2418,15 @@ impl RegionSetOwner {
                             .get(*root)
                             .and_then(|index| imported.objects().get(*index))
                             .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-                        fragment_object_word(object, source.core)?
+                        let word = fragment_object_word(object, source.core)?;
+                        remap_cold_append_word(
+                            &source,
+                            source.descriptor.cold_len,
+                            fragment_slots,
+                            word,
+                        )
+                        .map_err(map_fragment_relocation_rejection)?
+                        .0
                     }
                 };
                 imported_roots.push(word);
@@ -2419,16 +2438,19 @@ impl RegionSetOwner {
                 binary_vheap_base,
                 &source,
                 None,
-                Some((
-                    &imported_roots,
-                    fragment_direct_end,
-                    fragment_descriptor_end,
-                    record_plans.as_slice(),
-                )),
+                Some(ImportedTermTail {
+                    roots: &imported_roots,
+                    direct_end: fragment_direct_end,
+                    logical_cold_end: fragment_descriptor_end,
+                    fragment_records: record_plans.as_slice(),
+                    generated_slots,
+                }),
             )
             .map_err(map_term_build_fragment_rejection)?
             {
                 Self::assign_fragment_tail_record_layout(&source, &mut plans, &record_plans)?;
+                let literal_origins =
+                    source.prepare_nonmoving_literal_origins(lease, fragments, &plans)?;
                 let generated_records = stage.records;
                 let records = Self::prepare_fragment_tail_records(
                     &source,
@@ -2462,7 +2484,7 @@ impl RegionSetOwner {
                 let starts = finish_exact_box(starts, next_direct - source.descriptor.young_len)
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                 tail.young_end = next_direct;
-                tail.cold_end = next_descriptor;
+                tail.cold_end = cold_slots.cold_len;
                 tail.records = records;
                 let mut outputs = Vec::new();
                 outputs

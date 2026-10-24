@@ -3242,9 +3242,16 @@ impl RegionSetOwner {
                 Some(slots) => slots,
                 None => return Ok(None),
             };
+        Self::prepare_fragment_tail_record_layout_at_slots(plans, &cold_slots.indices).map(Some)
+    }
+
+    pub(super) fn prepare_fragment_tail_record_layout_at_slots(
+        plans: &[FragmentCopyPlan],
+        slots: &[usize],
+    ) -> Result<BuildVec<DescriptorRecordPlan>, FragmentHeapCopyRejection> {
         let mut record_plans = BuildVec::new_in(capture_allocator());
         record_plans
-            .try_reserve_exact(record_count)
+            .try_reserve_exact(slots.len())
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         for input in plans.iter().flat_map(|plan| plan.descriptor_inputs.iter()) {
             let kind = match input {
@@ -3258,10 +3265,15 @@ impl RegionSetOwner {
                 Some(PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::Ref(_))) => {
                     DescriptorRecordKind::ResidentRef
                 }
+                Some(PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::Float(_))) => {
+                    DescriptorRecordKind::ResidentFloat
+                }
+                Some(PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::BigInt(_))) => {
+                    DescriptorRecordKind::ResidentBigInt
+                }
                 _ => return Err(FragmentHeapCopyRejection::InvalidReference),
             };
-            let offset = *cold_slots
-                .indices
+            let offset = *slots
                 .get(record_plans.len())
                 .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
             record_plans.push(DescriptorRecordPlan {
@@ -3269,10 +3281,10 @@ impl RegionSetOwner {
                 index: offset,
             });
         }
-        if record_plans.len() != record_count {
+        if record_plans.len() != slots.len() {
             return Err(FragmentHeapCopyRejection::InvalidReference);
         }
-        Ok(Some(record_plans))
+        Ok(record_plans)
     }
 
     pub(super) fn assign_fragment_tail_record_layout(
@@ -3329,8 +3341,10 @@ impl RegionSetOwner {
             for input in inputs {
                 let record = match input {
                     Some(PreparedFragmentDescriptor::Resident(
-                        record
-                        @ (ResidentDescriptorInput::Pid(_) | ResidentDescriptorInput::Ref(_)),
+                        record @ (ResidentDescriptorInput::Pid(_)
+                        | ResidentDescriptorInput::Ref(_)
+                        | ResidentDescriptorInput::Float(_)
+                        | ResidentDescriptorInput::BigInt(_)),
                     )) => record,
                     Some(PreparedFragmentDescriptor::FlatMap(mut map)) => {
                         let child_count = map.source_children.len();
