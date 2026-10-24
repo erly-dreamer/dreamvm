@@ -1,27 +1,27 @@
-%% CROSS-MODULE call loop (the "A" / caller half) -- the S7 CallExt DEOPT leg.
+%% CROSS-MODULE call loop (the "A" / caller half) for the JIT CallExt leg.
 %%
-%% WHY THIS EXISTS: the JIT call-path perf harness `callext` leg needs a workload
-%% whose hot loop crosses a MODULE boundary on every iteration, to isolate the
-%% cost of `call_ext` / `call_ext_only` dispatch in the shape that CANNOT
-%% native-lower. This `run/2` is a SELF-tail loop (`call_only` to self, the S3b
-%% recursion-mode idiom) whose body makes one cross-module `call_ext` to
-%% `jit_callext_b:add/2` per iteration. A recursion-mode body cannot coexist
-%% with a `CallExt` (the cross-module lowering requires an acyclic head), so this
-%% leg compiles nothing useful: each per-iteration `call_ext` unwinds to the
-%% interpreter. The A/B quantifies WHERE this boundary sits today -- it is the
-%% CONTROL shape for the loop-with-cross-module-call that stays on deopt.
+%% The call-path workload crosses a MODULE boundary on every iteration.
+%% This self-tail loop (call_only to self) makes one call_ext to
+%% jit_callext_b:add/2 per iteration, then recurs with the returned value.
+%% The selected integer caller can use one bounded MachineChild edge when
+%% the child product is already admitted. The child remains a separate closed
+%% entry, not an imported native binding.
 %%
-%% The NATIVE cross-module CallExt lowering (P1/P2, which DID land) is exercised
-%% by the SEPARATE `callext_native` leg: `jit_callext_native_drv:run/1` driving
-%% `jit_callext_native_a:hot/1` (an ACYCLIC head making K=4 head-level cross-
-%% module CallExts). See those sources + `jit_callext_native_activation.rs`.
+%% A direct B:add/2 nomination still declines this short scalar leaf, so
+%% ordinary calls keep the portable bytecode path.
 %%
-%% `run/2` is the self-tail driver (`call_only` to self) making exactly ONE
-%% cross-module CallExt to `jit_callext_b:add/2` per iteration. That isolates the
-%% per-iteration cross-module dispatch cost on the deopt path.
+%% Tests distinguish the paths: direct Nomination remains NoDefinitions,
+%% while the recursive caller can use an admitted MachineChild and preserve
+%% the original result. A cold scheduler run also checks the exact result
+%% without depending on asynchronous admission order.
 %%
-%% run(N, 0) = N * (N + 1) / 2  (sum 1..N). Fixnum for moderate N; a plain
-%% integer result so `scripts/perf-throughput.sh` can compare it to OTP.
+%% The separate acyclic external caller fixture makes four head-level
+%% calls: jit_callext_native_drv:run/1 drives jit_callext_native_a:hot/1.
+%%
+%% run(N, 0) = N * (N + 1) / 2 (the sum from 1 through N).
+%% The result remains a plain BEAM integer for comparison with OTP.
+%%
+%% Source remains a normal BEAM loop without generated helper code.
 -module(jit_callext_a).
 -export([run/2]).
 

@@ -4521,31 +4521,19 @@ mod tests {
                 digits: (value as u64).to_le_bytes().to_vec(),
             })
         };
-        for (caller_name, function_name, args, expected, _overflow, prewarm) in [
-            // Cold admission retains the same portable leaf policy without a
-            // test-owned request or readiness probe.
+        for (caller_name, function_name, args, expected, probe_callee) in [
             (
                 "jit_callext_a",
                 "run",
                 vec![erly_etf::Term::Integer(50000), erly_etf::Term::Integer(0)],
                 Some(erly_etf::Term::Integer(1250025000)),
                 false,
-                false,
-            ),
-            (
-                "jit_callext_a",
-                "run",
-                vec![erly_etf::Term::Integer(2), erly_etf::Term::Integer(0)],
-                Some(erly_etf::Term::SmallInteger(3)),
-                false,
-                true,
             ),
             (
                 "jit_callext_native_a",
                 "hot",
                 vec![erly_etf::Term::Integer(7)],
                 Some(erly_etf::Term::SmallInteger(17)),
-                false,
                 true,
             ),
             (
@@ -4553,7 +4541,6 @@ mod tests {
                 "hot",
                 vec![big(dreamvm_term::fixnum::FIXNUM_MAX - 5)],
                 Some(big(dreamvm_term::fixnum::FIXNUM_MAX + 5)),
-                true,
                 true,
             ),
             (
@@ -4563,7 +4550,6 @@ mod tests {
                     "not_integer",
                 ))],
                 None,
-                false,
                 true,
             ),
         ] {
@@ -4576,9 +4562,19 @@ mod tests {
                 BeamSourceIdentity::RawBeam(source) => source,
                 _ => panic!("real fixture source"),
             };
+            let child_entry = callee
+                .resolve_exported_function(&Atom::known("add"), 2)
+                .expect("original exported leaf");
+            let expected_child_source = dreamvm_ir::InstructionSource {
+                function: dreamvm_ir::FunctionSourceIdentity {
+                    module: callee.semantic_identity(),
+                    entry: callee.function_at_ip(child_entry).unwrap().entry,
+                },
+                offset: dreamvm_ir::InstructionOffset::new(child_entry),
+            };
             let (construction, provider) =
                 execution_word_invocation::build_selected((*plan).clone());
-            if prewarm {
+            if probe_callee {
                 let service = provider.upgrade().expect("original service owner");
                 assert!(matches!(
                     service.request_module(&callee, &bifs, declaration(plan.limits())),
@@ -4624,12 +4620,43 @@ mod tests {
                                 *expected
                             );
                             let counts = execution_word_invocation::observation::snapshot();
-                            // The selected nomination policy declines this tiny
-                            // leaf; caller projection or bytecode preserves the
-                            // same normal, tail and overflow results.
-                            assert_eq!(counts.calls, 0, "short leaf stays portable: {counts:?}");
-                            assert_eq!(counts.resumes, 0);
-                            assert_eq!(counts.exits, [0; 5]);
+                            if caller_name == "jit_callext_a" {
+                                // This cold recursive caller may reach B:add
+                                // only through the distinct MachineChild
+                                // purpose. Its source-filtered observations
+                                // are optional because this case intentionally
+                                // leaves admission to the original scheduler.
+                                assert_eq!(
+                                    counts.calls,
+                                    counts.exits.iter().sum(),
+                                    "every observed child entry has one terminal: {counts:?}"
+                                );
+                                assert_eq!(
+                                    counts.exits[2..],
+                                    [0; 3],
+                                    "only return and budget-yield terminals are valid: {counts:?}"
+                                );
+                                if let Some((status, actual_source)) = counts.entered_child_stop {
+                                    assert_eq!(
+                                        status, 1,
+                                        "the small child stops only for budget: {counts:?}"
+                                    );
+                                    assert_eq!(
+                                        actual_source, expected_child_source,
+                                        "budget stop retains the exact B:add source"
+                                    );
+                                }
+                            } else {
+                                // Ordinary external dispatch declines this
+                                // short leaf. The caller preserves normal,
+                                // tail and overflow results through its path.
+                                assert_eq!(
+                                    counts.calls, 0,
+                                    "short leaf stays portable: {counts:?}"
+                                );
+                                assert_eq!(counts.resumes, 0);
+                                assert_eq!(counts.exits, [0; 5]);
+                            }
                         } else {
                             let SchedulerExitReason::Abnormal(reason) = reason else {
                                 panic!("noninteger guard must fail");
@@ -4675,6 +4702,181 @@ mod tests {
                 "external leaf exceeded original scheduler step bound"
             );
         }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_direct_short_external_leaf_declines_nomination() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let callee = lowered_fixture_module("jit_callext_b", &bifs);
+        let BeamSourceIdentity::RawBeam(source) = callee.metadata.source_identity else {
+            panic!("real fixture source");
+        };
+        let entry_ip = callee
+            .resolve_exported_function(&Atom::known("add"), 2)
+            .expect("original exported leaf");
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider.upgrade().expect("original service owner");
+        assert!(matches!(
+            service.request_integer_head_for(
+                &callee,
+                entry_ip,
+                2,
+                &bifs,
+                declaration(plan.limits()),
+                IntegerEntryPurpose::Nomination,
+            ),
+            NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
+        ));
+        drop(service);
+
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("qualified real scheduler");
+        let activated = scheduler
+            .activate_portable_module(callee)
+            .expect("original callee publication");
+        let function = scheduler.atom_table().intern("add").expect("entry atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                function,
+                &[erly_etf::Term::Integer(1), erly_etf::Term::Integer(2)],
+            )
+            .expect("ordinary direct entry");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("ordinary entry");
+
+        execution_word_invocation::observation::begin(source, 256);
+        let mut result = None;
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, reason, value) if owner == pid => {
+                    assert!(matches!(reason, SchedulerExitReason::Normal));
+                    result = Some(dreamvm_etf::owned_to_etf(value).expect("original result"));
+                    break;
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("ordinary short leaf raised {error:?}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(result, Some(erly_etf::Term::SmallInteger(3)));
+        let counts = execution_word_invocation::observation::snapshot();
+        assert_eq!(
+            counts.calls, 0,
+            "ordinary nomination stays portable: {counts:?}"
+        );
+        assert_eq!(counts.resumes, 0);
+        assert_eq!(counts.exits, [0; 5]);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_recursive_external_leaf_uses_machine_child_admission() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let callee = lowered_fixture_module("jit_callext_b", &bifs);
+        let caller = lowered_fixture_module("jit_callext_a", &bifs);
+        let source = match callee.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real fixture source"),
+        };
+        let child_entry = callee
+            .resolve_exported_function(&Atom::known("add"), 2)
+            .expect("original exported child");
+        let caller_entry = caller
+            .resolve_exported_function(&Atom::known("run"), 2)
+            .expect("original recursive caller");
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider.upgrade().expect("original service owner");
+        let caller_waiter = pending(service.request_integer_head_for(
+            &caller,
+            caller_entry,
+            2,
+            &bifs,
+            declaration(plan.limits()),
+            IntegerEntryPurpose::Nomination,
+        ));
+        assert_eq!(await_terminal(&caller_waiter), NativeTextTerminal::Owned);
+        let child_waiter = pending(service.request_integer_head_for(
+            &callee,
+            child_entry,
+            2,
+            &bifs,
+            declaration(plan.limits()),
+            IntegerEntryPurpose::MachineChild,
+        ));
+        assert_eq!(await_terminal(&child_waiter), NativeTextTerminal::Owned);
+        drop(caller_waiter);
+        drop(child_waiter);
+        drop(service);
+
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("qualified real scheduler");
+        scheduler
+            .activate_portable_module(callee)
+            .expect("original child publication");
+        let activated = scheduler
+            .activate_portable_module(caller)
+            .expect("original caller publication");
+        let function = scheduler.atom_table().intern("run").expect("entry atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                function,
+                &[erly_etf::Term::Integer(2), erly_etf::Term::Integer(0)],
+            )
+            .expect("original direct entry");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("ordinary entry");
+
+        execution_word_invocation::observation::begin(source, 256);
+        let mut result = None;
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, reason, value) if owner == pid => {
+                    assert!(matches!(reason, SchedulerExitReason::Normal));
+                    result = Some(dreamvm_etf::owned_to_etf(value).expect("original result"));
+                    break;
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("recursive caller raised {error:?}");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(result, Some(erly_etf::Term::SmallInteger(3)));
+        let counts = execution_word_invocation::observation::snapshot();
+        assert_eq!(counts.calls, 2, "both machine children return: {counts:?}");
+        assert_eq!(counts.resumes, 0, "no ordinary external resume: {counts:?}");
+        assert_eq!(counts.exits, [2, 0, 0, 0, 0]);
+        assert_eq!(counts.entered_child_stop, None);
     }
 
     #[cfg(all(
