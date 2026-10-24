@@ -759,15 +759,15 @@ impl ThreadCtx {
         let (destination, reference, source) = pending.into_parts();
         let mut source = Some(source);
         let destination = match destination {
-            ProcessRequestDestination::Direct(destination) => destination,
-            ProcessRequestDestination::Resolve { module, name } => {
+            ProcessRequestDestinationTransfer::Direct(destination) => destination,
+            ProcessRequestDestinationTransfer::Resolve { module, name } => {
                 let target = dreamvm_messaging::ProcessApplyTarget::Mfa {
                     module,
                     function: Atom::known("whereis_name"),
                 };
                 let arguments = dreamvm_node_substrate::ProcessApplyArguments::Prepared {
                     arity: 1,
-                    recipe: Box::new(name.into_transfer()),
+                    recipe: Box::new(name),
                 };
                 let resolved = match self.apply_arguments(target, arguments, true) {
                     Ok(resolved) => resolved,

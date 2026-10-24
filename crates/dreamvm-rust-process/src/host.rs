@@ -107,6 +107,11 @@ pub struct SelectedNativeReceiveTrace {
 }
 
 impl SelectedNativeReceiveTrace {
+    /// Retain the actual consumed message and its detached sequence token.
+    #[doc(hidden)]
+    pub fn new(message: OwnedTerm, token: OwnedSeqTraceToken) -> Self {
+        Self { message, token }
+    }
     /// Consume the two immutable roles without exposing a resident word.
     #[doc(hidden)]
     pub fn into_parts(self) -> (OwnedTerm, OwnedSeqTraceToken) {
@@ -147,7 +152,12 @@ pub enum SelectedRustProcessDriveStop {
 pub trait DriveRustProcess: Send {
     /// Service only receive cancellation while an older send blocks callbacks.
     #[doc(hidden)]
-    fn service_cancelled_receive(&mut self, _residents: &mut ResidentOps<'_, '_>) -> Result<bool, RustHostFatalExit> { Ok(false) }
+    fn service_cancelled_receive(
+        &mut self,
+        _residents: &mut ResidentOps<'_, '_>,
+    ) -> Result<bool, RustHostFatalExit> {
+        Ok(false)
+    }
     /// The VM-owned PID of the supervised process.
     fn pid(&self) -> &DreamPid;
 
@@ -206,9 +216,14 @@ pub struct DriveOutcome {
 }
 
 impl<T: RustProcess> DriveRustProcess for RustProcessHost<T> {
-    fn service_cancelled_receive(&mut self, residents: &mut ResidentOps<'_, '_>) -> Result<bool, RustHostFatalExit> {
+    fn service_cancelled_receive(
+        &mut self,
+        residents: &mut ResidentOps<'_, '_>,
+    ) -> Result<bool, RustHostFatalExit> {
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.resource.with_value_mut(|implementation: &mut T| implementation.service_cancelled_receive(residents, &self.pid))
+            self.resource.with_value_mut(|implementation: &mut T| {
+                implementation.service_cancelled_receive(residents, &self.pid)
+            })
         }));
         match outcome {
             Ok(Ok(progressed)) => Ok(progressed),

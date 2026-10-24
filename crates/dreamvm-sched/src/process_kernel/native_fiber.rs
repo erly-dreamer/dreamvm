@@ -103,11 +103,13 @@ impl NativeFiber {
             future,
             resume,
             park,
+            requests,
             #[cfg(test)]
                 terminal_drop_probe: _,
         } = self;
         let _: &FiberFuture = future;
         let _: &Resume = resume;
+        let _: &Option<Box<[FiberRequestGroup; 1]>> = requests;
         park.assert_gc_field_contract();
     }
 }
@@ -524,6 +526,7 @@ impl NativeFiberRegistry {
         self.entries.remove(&resident).map(|entry| entry.fiber)
     }
 
+    #[cfg(not(feature = "beam"))]
     pub(crate) fn get_mut(&mut self, pid: &DreamPid) -> Option<&mut NativeFiber> {
         let key = self.key(pid)?;
         self.entries.get_mut(&key).map(|entry| &mut entry.fiber)
@@ -589,6 +592,7 @@ impl DetachedTerminalAttachment {
 
 pub(crate) enum NativeFiberPark {
     Ready,
+    #[cfg(not(feature = "beam"))]
     Requests,
     #[cfg(not(feature = "beam"))]
     StartupWaiting,
@@ -801,7 +805,9 @@ pub(crate) fn build_native_selected_process_exit_reason<'roots, 'owner>(
 impl NativeFiberPark {
     fn assert_gc_field_contract(&self) {
         match self {
-            Self::Ready | Self::Requests => {}
+            Self::Ready => {}
+            #[cfg(not(feature = "beam"))]
+            Self::Requests => {}
             #[cfg(not(feature = "beam"))]
             Self::StartupWaiting | Self::StartupReleased => {}
 

@@ -109,6 +109,7 @@ impl FiberRequestGroup {
     pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
         self.deadline
     }
+    #[cfg(feature = "beam")]
     pub(crate) fn may_publish_send(&self, reference: &DreamRef) -> bool {
         self.members
             .iter()
@@ -117,6 +118,7 @@ impl FiberRequestGroup {
             .expect("one source-bound request")
             .may_publish_send()
     }
+    #[cfg(feature = "beam")]
     pub(crate) fn begin_send_publication(&mut self, reference: &DreamRef) -> bool {
         self.members
             .iter_mut()
@@ -125,6 +127,7 @@ impl FiberRequestGroup {
             .expect("the exact send retains its original request")
             .begin_send_publication()
     }
+    #[cfg(feature = "beam")]
     pub(crate) fn sent(&mut self, reference: &DreamRef) {
         let member = self
             .members
@@ -195,6 +198,7 @@ impl Drop for FiberRequestGroup {
 }
 
 impl ResidentRequest {
+    #[cfg(feature = "beam")]
     fn may_publish_send(&self) -> bool {
         self.phase == RequestPhase::Publishing || (!self.control.is_cancelled() && !self.expired())
     }
@@ -658,10 +662,10 @@ impl ProcessKernel {
                     if let Some(token) = token {
                         member.receive_trace = Some(
                             crate::host_attachment::PendingSelectedNativeReceiveSettlement::Native(
-                                dreamvm_rust_process::SelectedNativeReceiveTrace {
-                                    message: message.clone(),
+                                dreamvm_rust_process::SelectedNativeReceiveTrace::new(
+                                    message.clone(),
                                     token,
-                                },
+                                ),
                             ),
                         );
                     }
@@ -918,6 +922,7 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(not(feature = "beam"))]
     pub(crate) fn begin_process_request_send_publication(&mut self, caller: &DreamPid) -> bool {
         if let Some(mut storage) = self.host_attachments.take_request(caller) {
             let accepted = storage[0].begin_send_publication();
@@ -944,6 +949,7 @@ impl ProcessKernel {
         true
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn process_request_send_may_publish(&mut self, caller: &DreamPid) -> bool {
         if let Some(storage) = self.host_attachments.take_request(caller) {
             let active = storage[0].may_publish_send();
@@ -955,6 +961,7 @@ impl ProcessKernel {
         true
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn record_process_request_send_publication(&mut self, caller: &DreamPid) {
         if let Some(mut storage) = self.host_attachments.take_request(caller) {
             assert!(matches!(
@@ -1189,7 +1196,7 @@ impl ProcessKernel {
                     Ok(Some((message, _, kind, token))) => {
                         if let Some(token) = token {
                             request.receive_trace = Some(crate::host_attachment::PendingSelectedNativeReceiveSettlement::Native(
-                            dreamvm_rust_process::SelectedNativeReceiveTrace { message: message.clone(), token }));
+                            dreamvm_rust_process::SelectedNativeReceiveTrace::new(message.clone(), token)));
                         }
                         request.matched = Some((message, kind));
                         RequestStep::Advanced
@@ -1280,6 +1287,8 @@ impl ProcessKernel {
         caller: &DreamPid,
         request: &mut ResidentRequest,
     ) -> bool {
+        #[cfg(not(feature = "beam"))]
+        let _ = caller;
         use crate::host_attachment::PendingSelectedNativeReceiveSettlement as Pending;
         let Some(pending) = request.receive_trace.take() else {
             return true;
@@ -1478,6 +1487,7 @@ impl ProcessKernel {
         } else {
             None
         };
+        #[cfg(feature = "beam")]
         let reference = pending.reference.clone();
         if let Some(index) = fiber_index {
             let Some(mut group) = self.take_fiber_requests(&caller) else {
@@ -1519,8 +1529,14 @@ impl ProcessKernel {
                         }
                         SendDest::RemoteName { node, name } => {
                             PendingResidentSendTarget::RemoteRegistered {
-                                name: AtomIndex::pack(name, 0, 0),
-                                node: AtomIndex::pack(node.as_atom().clone(), 0, 0),
+                                name: self
+                                    .atom_table
+                                    .intern(name.as_str())
+                                    .expect("request destination name was admitted"),
+                                node: self
+                                    .atom_table
+                                    .intern(node.as_atom().as_str())
+                                    .expect("request destination node was admitted"),
                             }
                         }
                         _ => unreachable!(
@@ -1593,23 +1609,36 @@ impl ProcessKernel {
                 Ok(RequestTarget::Local { pid, name })
             }
         };
+        let local_name = |name: &erly_symbols::Atom| {
+            // Registry lookup compares canonical identity only. Retained
+            // monitor fields below use actual admitted dispatch indices.
+            let key = AtomIndex::pack(name.clone(), 0, 0);
+            match self.state.whereis_name(&key) {
+                Some(RegName::Pid(pid)) if &pid == caller => Err(ProcessCallError::CallingSelf),
+                Some(RegName::Pid(pid)) => {
+                    let name = self
+                        .atom_table
+                        .intern(name.as_str())
+                        .map_err(|_| ProcessCallError::EncodingUnavailable)?;
+                    self.atom_table
+                        .intern(self.state.local_node().as_str())
+                        .map_err(|_| ProcessCallError::EncodingUnavailable)?;
+                    local_pid(pid, Some(name))
+                }
+                _ => Err(ProcessCallError::ServerDown(OwnedTerm::portable_atom(
+                    erly_symbols::Atom::known("noproc"),
+                ))),
+            }
+        };
         match destination {
             SendDest::LocalPid(pid) | SendDest::RemotePid(pid)
                 if pid.local_parts(self.state.identity_domain()).is_some() =>
             {
                 local_pid(pid.clone(), None)
             }
-            SendDest::LocalName(name) | SendDest::RemoteName { name, node: _ }
-                if matches!(destination, SendDest::LocalName(_))
-                    || matches!(destination, SendDest::RemoteName { node, .. } if self.state.is_local_node(node.as_atom())) =>
-            {
-                let name = AtomIndex::pack(name.clone(), 0, 0);
-                match self.state.whereis_name(&name) {
-                    Some(RegName::Pid(pid)) => local_pid(pid, Some(name)),
-                    _ => Err(ProcessCallError::ServerDown(OwnedTerm::portable_atom(
-                        erly_symbols::Atom::known("noproc"),
-                    ))),
-                }
+            SendDest::LocalName(name) => local_name(name),
+            SendDest::RemoteName { name, node } if self.state.is_local_node(node.as_atom()) => {
+                local_name(name)
             }
             SendDest::LocalPid(pid) | SendDest::RemotePid(pid)
                 if self.request_remote_transport_available() =>
@@ -1617,9 +1646,15 @@ impl ProcessKernel {
                 Ok(RequestTarget::Remote(DistMonitorTarget::Pid(pid.clone())))
             }
             SendDest::RemoteName { node, name } if self.request_remote_transport_available() => {
+                self.atom_table
+                    .intern(name.as_str())
+                    .map_err(|_| ProcessCallError::EncodingUnavailable)?;
+                self.atom_table
+                    .intern(node.as_atom().as_str())
+                    .map_err(|_| ProcessCallError::EncodingUnavailable)?;
                 Ok(RequestTarget::Remote(DistMonitorTarget::Name {
-                    name: AtomIndex::pack(name.clone(), 0, 0),
-                    node: AtomIndex::pack(node.as_atom().clone(), 0, 0),
+                    name: name.clone(),
+                    node: node.as_atom().clone(),
                 }))
             }
             _ => Err(ProcessCallError::Unroutable(UnroutableDest)),
@@ -1634,8 +1669,7 @@ impl ProcessKernel {
         target: &RequestTarget,
     ) -> Result<RequestMonitor, ()> {
         let origin = self.with_resident_mut(caller, |process| {
-            process.try_reserve_selected_process_monitor_origin()?;
-            process.rare_mut().alias_monitors_out.try_reserve(1)
+            process.try_reserve_selected_alias_monitor_origin()
         });
         if !matches!(origin, Some(Ok(()))) {
             return Err(());
@@ -1715,7 +1749,10 @@ impl ProcessKernel {
                     .is_some()
                 }),
             (RequestTarget::Local { pid, name }, RequestMonitor::Routed { monitor, .. }) => {
-                let local_node = AtomIndex::pack(self.state.local_node(), 0, 0);
+                let local_node = self
+                    .atom_table
+                    .intern(self.state.local_node().as_str())
+                    .expect("request destination admission retains its local node atom");
                 self.with_resident_mut(caller, |process| match name {
                     Some(name) => process.commit_selected_local_name_monitor_origin(
                         reference.clone(),
@@ -1738,16 +1775,33 @@ impl ProcessKernel {
                 })
             }
             (RequestTarget::Remote(target), RequestMonitor::Remote { monitor, .. }) => {
-                self.with_resident_mut(caller, |process| match target {
-                    DistMonitorTarget::Pid(pid) => process
-                        .commit_selected_process_monitor_origin(reference.clone(), pid.clone()),
-                    DistMonitorTarget::Name { name, node } => process
-                        .commit_selected_process_name_monitor_origin(
-                            reference.clone(),
-                            name.clone(),
-                            node.clone(),
-                        ),
-                });
+                match target {
+                    DistMonitorTarget::Pid(pid) => {
+                        self.with_resident_mut(caller, |process| {
+                            process.commit_selected_process_monitor_origin(
+                                reference.clone(),
+                                pid.clone(),
+                            )
+                        });
+                    }
+                    DistMonitorTarget::Name { name, node } => {
+                        let name = self
+                            .atom_table
+                            .intern(name.as_str())
+                            .expect("request destination admission retains its name atom");
+                        let node = self
+                            .atom_table
+                            .intern(node.as_str())
+                            .expect("request destination admission retains its node atom");
+                        self.with_resident_mut(caller, |process| {
+                            process.commit_selected_process_name_monitor_origin(
+                                reference.clone(),
+                                name,
+                                node,
+                            )
+                        });
+                    }
+                }
                 self.state.commit_selected_dist_monitor(
                     monitor.take().expect("one admitted remote monitor"),
                 );
@@ -1815,3 +1869,11 @@ impl ProcessKernel {
         request.phase = RequestPhase::Cleanup;
     }
 }
+
+#[cfg(all(test, not(feature = "beam")))]
+#[path = "process_request_tests.rs"]
+mod tests;
+
+#[cfg(all(test, feature = "beam"))]
+#[path = "process_request_trace_tests.rs"]
+mod trace_tests;

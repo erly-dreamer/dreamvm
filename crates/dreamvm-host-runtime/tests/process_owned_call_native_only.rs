@@ -173,7 +173,8 @@ fn native_only_fiber_call_and_multicall_timeouts_preserve_the_caller() {
         .spawn_service_blocking(dreamvm_host_runtime::ServiceSpec::typed(|| NoReplyService))
         .unwrap();
     let target_pid = target.pid().clone();
-    let process = runtime
+    let (completed, completed_rx) = std::sync::mpsc::sync_channel(1);
+    let _process = runtime
         .node()
         .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
             assert!(matches!(
@@ -190,8 +191,13 @@ fn native_only_fiber_call_and_multicall_timeouts_preserve_the_caller() {
             let self_pid = fiber.self_pid();
             fiber.send(self_pid, 91_u64).unwrap();
             assert!(matches!(fiber.recv::<u64>(), Delivery::Info(91)));
+            completed
+                .send(())
+                .expect("test observes Fiber request completion");
             Ok(())
         }))
         .unwrap();
-    process.wait_blocking().unwrap();
+    completed_rx
+        .recv_timeout(TIMEOUT)
+        .expect("Fiber settles single and grouped timeout requests");
 }

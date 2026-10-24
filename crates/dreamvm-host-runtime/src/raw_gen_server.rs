@@ -979,7 +979,10 @@ pub struct CallApply<S> {
 #[doc(hidden)]
 pub struct CallRequest<S> {
     pub(crate) state: S,
-    pub(crate) pending: Result<crate::process_tier::PendingNativeProcessRequest, dreamvm_messaging::ProcessCallError>,
+    pub(crate) pending: Result<
+        crate::process_tier::PendingNativeProcessRequest,
+        dreamvm_messaging::ProcessCallError,
+    >,
     pub(crate) timeout: dreamvm_messaging::Timeout,
     pub(crate) resume: Box<RawCallRequestContinuation<S>>,
 }
@@ -1054,7 +1057,10 @@ pub struct ActionApply<S> {
 #[doc(hidden)]
 pub struct ActionRequest<S> {
     pub(crate) state: S,
-    pub(crate) pending: Result<crate::process_tier::PendingNativeProcessRequest, dreamvm_messaging::ProcessCallError>,
+    pub(crate) pending: Result<
+        crate::process_tier::PendingNativeProcessRequest,
+        dreamvm_messaging::ProcessCallError,
+    >,
     pub(crate) timeout: dreamvm_messaging::Timeout,
     pub(crate) resume: Box<RawActionRequestContinuation<S>>,
 }
@@ -1195,10 +1201,10 @@ impl<S: 'static> Action<S> {
         request: Q,
         timeout: impl Into<dreamvm_messaging::Timeout>,
         resume: impl FnOnce(
-                S,
-                Result<Q::Reply, dreamvm_messaging::ProcessCallError>,
-                &mut Context<'_>,
-            ) -> Self
+            S,
+            Result<Q::Reply, dreamvm_messaging::ProcessCallError>,
+            &mut Context<'_>,
+        ) -> Self
         + Send
         + 'static,
     ) -> Self
@@ -1217,7 +1223,7 @@ impl<S: 'static> Action<S> {
             destination,
             request,
         );
-        Self::Request(CallRequest {
+        Self::Request(ActionRequest {
             state,
             pending,
             timeout: timeout.into(),
@@ -1406,12 +1412,12 @@ impl<S: 'static> CallReply<S> {
         request: Q,
         timeout: impl Into<dreamvm_messaging::Timeout>,
         resume: impl FnOnce(
-                S,
-                Result<Q::Reply, dreamvm_messaging::ProcessCallError>,
-                &mut Context<'_>,
-            ) -> Self
-            + Send
-            + 'static,
+            S,
+            Result<Q::Reply, dreamvm_messaging::ProcessCallError>,
+            &mut Context<'_>,
+        ) -> Self
+        + Send
+        + 'static,
     ) -> Self
     where
         Q: dreamvm_messaging::Request,
@@ -1424,7 +1430,7 @@ impl<S: 'static> CallReply<S> {
             destination,
             request,
         );
-        Self::Request(ActionRequest {
+        Self::Request(CallRequest {
             state,
             pending,
             timeout: timeout.into(),

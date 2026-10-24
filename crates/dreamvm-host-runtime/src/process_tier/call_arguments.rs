@@ -42,38 +42,6 @@ impl<D, R> Drop for BorrowedCallSources<D, R> {
     }
 }
 
-// Ordinary gen_server:call/3 arguments. Destinations use normal BEAM values,
-// including {via, Module, Name}; the gen path owns their resolution.
-pub(super) struct ProcessCallArguments<D, R> {
-    destination: D,
-    request: R,
-    timeout_millis: u128,
-}
-
-impl<D: Encode, R: Encode> Encode for ProcessCallArguments<D, R> {
-    fn owned_role_count(&self) -> usize {
-        self.destination
-            .owned_role_count()
-            .saturating_add(self.request.owned_role_count())
-    }
-
-    fn encode<'build>(
-        &self,
-        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
-    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
-        let destination = self.destination.encode(context)?;
-        let request = self.request.encode(context)?;
-        let timeout = match u64::try_from(self.timeout_millis) {
-            Ok(millis) => context.unsigned(millis)?,
-            Err(_) => self.timeout_millis.encode(context)?,
-        };
-        let nil = context.nil()?;
-        let tail = context.cons(timeout, nil)?;
-        let tail = context.cons(request, tail)?;
-        context.cons(destination, tail)
-    }
-}
-
 pub(crate) enum ProcessRequestDestination {
     Direct(dreamvm_node_substrate::SendDest),
     Resolve {
@@ -426,42 +394,6 @@ pub(crate) fn retire_process_request_input<T>(
     }
 }
 
-impl<D: Encode, R: Encode> dreamvm_nif::imports::ProcessImportArguments
-    for ProcessCallArguments<D, R>
-{
-    fn retire(self) -> std::thread::Result<()> {
-        let Self {
-            destination,
-            request,
-            timeout_millis: _,
-        } = self;
-        let mut incident = None;
-        for retirement in [
-            std::panic::catch_unwind(AssertUnwindSafe(|| drop(destination))),
-            std::panic::catch_unwind(AssertUnwindSafe(|| drop(request))),
-        ] {
-            retain_process_argument_incident(&mut incident, retirement);
-        }
-        match incident {
-            Some(incident) => Err(incident),
-            None => Ok(()),
-        }
-    }
-}
-
-pub(super) fn retain_process_argument_incident(
-    first: &mut Option<Box<dyn std::any::Any + Send>>,
-    retirement: std::thread::Result<()>,
-) {
-    if let Err(incident) = retirement {
-        if first.is_none() {
-            *first = Some(incident);
-        } else {
-            retire_native_home_value(incident);
-        }
-    }
-}
-
 /// Seal under the original VM identity before any execution lease or await.
 /// Original sources and fresh roles retire independently on every refusal.
 pub(crate) fn prepare_original_process_arguments<
@@ -561,32 +493,6 @@ pub(crate) fn retire_process_apply_arguments(
     }
 }
 
-// Borrowed inputs end here; only the original recipe crosses suspension.
-pub(crate) fn prepare_process_call_arguments<D: Encode, R: Encode>(
-    effects: &RuntimeHostEffects,
-    mailbox: &NativeMailbox,
-    pid: &DreamPid,
-    destination: D,
-    request: R,
-    timeout: Duration,
-) -> Result<dreamvm_node_substrate::ProcessApplyArguments, crate::CallError> {
-    let recipe = prepare_original_process_arguments(
-        effects,
-        Some(mailbox),
-        pid,
-        ProcessCallArguments {
-            destination,
-            request,
-            timeout_millis: timeout.as_millis(),
-        },
-    )
-    .map_err(crate::CallError::Apply)?;
-    Ok(dreamvm_node_substrate::ProcessApplyArguments::Prepared {
-        arity: 3,
-        recipe: Box::new(recipe),
-    })
-}
-
 pub(crate) fn process_import_target(
     registration: &dreamvm_nif::imports::BeamImportRegistration,
 ) -> dreamvm_messaging::ProcessApplyTarget {
@@ -603,28 +509,6 @@ pub(crate) fn process_import_arguments(
     dreamvm_node_substrate::ProcessApplyArguments::Prepared {
         arity: registration.arity as usize,
         recipe: Box::new(recipe),
-    }
-}
-
-pub(crate) fn process_call_arguments<D: Encode + Send + 'static, R: Encode + Send + 'static>(
-    destination: D,
-    request: R,
-    timeout: Duration,
-) -> dreamvm_node_substrate::ProcessApplyArguments {
-    dreamvm_node_substrate::ProcessApplyArguments::Encoded {
-        arity: 3,
-        source: dreamvm_nif::EncodeSource::from_owned(ProcessCallArguments {
-            destination,
-            request,
-            timeout_millis: timeout.as_millis(),
-        }),
-    }
-}
-
-pub(crate) fn process_call_target() -> dreamvm_messaging::ProcessApplyTarget {
-    dreamvm_messaging::ProcessApplyTarget::Mfa {
-        module: Atom::known("gen_server"),
-        function: Atom::known("call"),
     }
 }
 

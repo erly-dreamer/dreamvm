@@ -2168,25 +2168,6 @@ impl HostAttachmentStore {
             .expect("a prepared host terminal remains exact until detach")
     }
 
-    /// Drive selected hosts while settling each receive event first.
-    ///
-    /// A token-carrying mailbox removal arms `pending_receive_trace` and the
-    /// host retains the callback message. This method never calls that host
-    /// again in the same pass. A later pass first publishes the retained event
-    /// through `settle`; only a successful settlement permits a subsequent
-    /// pass to enter user code.
-    pub(crate) fn drive_selected_pid_with(
-        &mut self,
-        pid: &Pid,
-        service: impl for<'host> FnMut(
-            &Pid,
-            SelectedHostServiceWork<'host>,
-        ) -> SelectedHostServiceOutcome,
-        observe: impl FnMut(&'static str, u32, Duration),
-    ) -> (bool, Vec<(Pid, SelectedHostDriveExit)>, bool) {
-        self.drive_selected_pid_with_mode(pid, false, service, observe)
-    }
-
     /// The caller supplies a cancellation-only Drive service when permitting
     /// this exact send-head owner through. Ordinary callbacks remain gated.
     pub(crate) fn drive_selected_pid_with_mode(

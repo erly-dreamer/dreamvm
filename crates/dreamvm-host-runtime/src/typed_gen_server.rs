@@ -1491,6 +1491,24 @@ pub trait HandleCall<R: Request>: Sized {
     ) -> TypedCallReply<R::Reply, Self>;
 }
 
+/// Opaque request continuation carried by `TypedCallDispatch`.
+#[doc(hidden)]
+pub struct SelectedTypedRequest<S> {
+    state: S,
+    pending: Result<
+        crate::process_tier::PendingNativeProcessRequest,
+        dreamvm_messaging::ProcessCallError,
+    >,
+    timeout: dreamvm_messaging::Timeout,
+    resume: Box<
+        dyn FnOnce(
+                S,
+                Result<OwnedTerm, dreamvm_messaging::ProcessCallError>,
+            ) -> TypedCallDispatch<S>
+            + Send,
+    >,
+}
+
 #[doc(hidden)]
 #[allow(missing_docs)]
 // Decode refusal carries the withdrawn request and its exact reply authority
@@ -1519,17 +1537,7 @@ pub enum TypedCallDispatch<S> {
         resume: Box<dyn FnOnce(S, dreamvm_messaging::ProcessApplyResult) -> Self + Send>,
     },
 
-    Request {
-        state: S,
-        pending: Result<
-            crate::process_tier::PendingNativeProcessRequest,
-            dreamvm_messaging::ProcessCallError,
-        >,
-        timeout: dreamvm_messaging::Timeout,
-        resume: Box<
-            dyn FnOnce(S, Result<OwnedTerm, dreamvm_messaging::ProcessCallError>) -> Self + Send,
-        >,
-    },
+    Request(SelectedTypedRequest<S>),
 
     Unmatched {
         state: S,
@@ -2336,12 +2344,12 @@ fn retire_call_dispatch<S>(dispatch: TypedCallDispatch<S>) -> S {
             retire(resume);
             state
         }
-        TypedCallDispatch::Request {
+        TypedCallDispatch::Request(SelectedTypedRequest {
             state,
             pending,
             resume,
             ..
-        } => {
+        }) => {
             retire(pending);
             retire(resume);
             state
@@ -2419,7 +2427,7 @@ fn dispatch_call_reply<R: Encode + Send + 'static, S: Send + 'static>(
                 dispatch_call_reply(next, state, reply_context)
             }),
         },
-        TypedCallReply::Request(request) => TypedCallDispatch::Request {
+        TypedCallReply::Request(request) => TypedCallDispatch::Request(SelectedTypedRequest {
             state,
             pending: request.pending,
             timeout: request.timeout,
@@ -2430,7 +2438,7 @@ fn dispatch_call_reply<R: Encode + Send + 'static, S: Send + 'static>(
                 };
                 dispatch_call_reply(next, state, reply_context)
             }),
-        },
+        }),
         TypedCallReply::Reply(reply) => TypedCallDispatch::Continue {
             state,
             reply: Some(SelectedTypedReply::new(reply_context, reply)),
@@ -2808,12 +2816,12 @@ async fn apply_call_dispatch<T: TypedGenServer>(
             dispatch = resume(state, result);
             continue;
         }
-        if let TypedCallDispatch::Request {
+        if let TypedCallDispatch::Request(SelectedTypedRequest {
             state,
             pending,
             timeout,
             resume,
-        } = dispatch
+        }) = dispatch
         {
             let result = match pending {
                 Ok(pending) => pending.await_reply(timeout).await,
@@ -2841,7 +2849,7 @@ async fn apply_call_dispatch<T: TypedGenServer>(
             TypedCallDispatch::Apply { .. } => {
                 unreachable!("apply action is settled before reply disposition")
             }
-            TypedCallDispatch::Request { .. } => {
+            TypedCallDispatch::Request(_) => {
                 unreachable!("request action is settled before reply disposition")
             }
 

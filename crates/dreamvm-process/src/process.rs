@@ -10401,6 +10401,16 @@ impl Process {
             .try_reserve(1)
     }
 
+    /// Reserve the origin and alias-mode seats of one selected monitor.
+    /// Refusal exposes neither the alias nor the monitor.
+    #[doc(hidden)]
+    pub fn try_reserve_selected_alias_monitor_origin(
+        &mut self,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.try_reserve_selected_process_monitor_origin()?;
+        self.rare_mut().alias_monitors_out.try_reserve(1)
+    }
+
     /// Commit the already-reserved origin half of one selected PID monitor.
     ///
     /// The scheduler calls this only after the target monitor signal has won

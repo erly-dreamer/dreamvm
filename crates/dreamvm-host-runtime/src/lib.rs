@@ -814,10 +814,10 @@ pub use dreamvm_sched::{ClockCapabilityError, TestClock};
 #[doc(hidden)]
 pub use typed_gen_server::spawn_typed_gen_server;
 pub use typed_gen_server::{
-    CallCons, CallSet, HandleCall, NoMessage, ServiceContext, ServiceInitContext, TypedAction,
-    TypedActionApply, TypedCallApply, TypedCallDispatch, TypedCallReply, TypedCallRequest,
-    TypedDeferredReply,
-    TypedGenServer, TypedHibernate, TypedReplyContext,
+    CallCons, CallSet, HandleCall, NoMessage, SelectedTypedRequest, ServiceContext,
+    ServiceInitContext, TypedAction, TypedActionApply, TypedCallApply, TypedCallDispatch,
+    TypedCallReply, TypedCallRequest, TypedDeferredReply, TypedGenServer, TypedHibernate,
+    TypedReplyContext,
 };
 
 // Run an OTP-style supervisor tree over Rust services.

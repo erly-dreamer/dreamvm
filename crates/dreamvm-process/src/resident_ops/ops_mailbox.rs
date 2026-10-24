@@ -508,28 +508,6 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         )
     }
 
-    /// Detach only an alias-backed request reply or matching monitor DOWN.
-    ///
-    /// The caller supplies the exact reference owned by its request. Bare-ref
-    /// replies and malformed correlated tuples remain unread.
-    #[doc(hidden)]
-    pub fn take_native_request_message_owned(
-        &mut self,
-        pid: &Pid,
-        request_ref: DreamRef,
-    ) -> Result<
-        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
-        ResidentNativeMailboxTakeFailure,
-    > {
-        self.take_native_mailbox_message_with_selection(
-            pid,
-            NativeMailboxTakeMode::Any,
-            NativeMailboxOutput::Message(None),
-            Some(request_ref),
-            false,
-        )
-    }
-
     /// Detach one correlated reply or DOWN from the frozen ordinary cleanup prefix.
     #[doc(hidden)]
     pub fn take_native_request_cleanup_message_owned(

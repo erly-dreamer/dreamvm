@@ -4950,12 +4950,6 @@ fn decode_selected_call_reply<T: Decode>(source: OwnedTerm) -> Result<T, CallErr
     Ok(value)
 }
 
-pub(crate) fn decode_process_call_reply<T: Decode>(source: OwnedTerm) -> Result<T, CallError> {
-    let (source, value) = decode_selected_call_value(source)?;
-    crate::process_tier::retire_native_home_value(source);
-    Ok(value)
-}
-
 pub(crate) fn decode_process_request_pid(
     source: OwnedTerm,
 ) -> Result<DreamPid, dreamvm_messaging::ProcessCallError> {

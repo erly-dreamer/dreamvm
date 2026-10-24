@@ -736,12 +736,19 @@ fn install_fiber_reply_with_process_roots(
     heap: &mut ProcessHeap,
     lease: &SchedulerTermLease,
     reference: DreamRef,
+    alias_tag: bool,
 ) -> ExecutionWord {
     let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
         assert!(roots.is_empty());
         let reference = builder.reference(reference)?;
+        let tag = if alias_tag {
+            let alias = builder.atom(erly_symbols::Atom::known("alias"))?;
+            builder.cons(alias, reference)?
+        } else {
+            reference
+        };
         let body = builder.small(79)?;
-        let tuple = builder.tuple(&[reference, body])?;
+        let tuple = builder.tuple(&[tag, body])?;
         builder.select_result(tuple)
     })
     .expect("fiber reply plan");
@@ -749,6 +756,7 @@ fn install_fiber_reply_with_process_roots(
 }
 
 fn install_non_gen_call_ref_tuple(
+    process: &mut Process,
     heap: &mut ProcessHeap,
     lease: &SchedulerTermLease,
     reference: DreamRef,
@@ -762,7 +770,7 @@ fn install_non_gen_call_ref_tuple(
         builder.select_result(tuple)
     })
     .expect("non-gen-call tuple plan");
-    install_plan(heap, lease, plan)
+    install_plan_with_process_roots(process, heap, lease, plan)
 }
 
 fn install_fiber_down(
@@ -771,7 +779,11 @@ fn install_fiber_down(
     reference: DreamRef,
     object: Pid,
 ) -> ExecutionWord {
-    let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+    install_plan(heap, lease, fiber_down_plan(reference, object))
+}
+
+fn fiber_down_plan(reference: DreamRef, object: Pid) -> PreparedTermBuildPlan {
+    PreparedTermBuildPlan::build(0, |builder, roots| {
         assert!(roots.is_empty());
         let down = builder.atom(erly_symbols::Atom::known("DOWN"))?;
         let reference = builder.reference(reference)?;
@@ -781,8 +793,7 @@ fn install_fiber_down(
         let tuple = builder.tuple(&[down, reference, process, object, reason])?;
         builder.select_result(tuple)
     })
-    .expect("fiber DOWN plan");
-    install_plan(heap, lease, plan)
+    .expect("fiber DOWN plan")
 }
 
 fn publish_message(
@@ -1982,6 +1993,7 @@ fn selected_native_request_scan_requires_alias_reply_and_keeps_malformed_correla
         &mut heap,
         table.term_domain_lease(),
         watched.clone(),
+        false,
     );
     publish_message(
         &mut process,
@@ -1990,8 +2002,12 @@ fn selected_native_request_scan_requires_alias_reply_and_keeps_malformed_correla
         InboxMessageTokenPurpose::Preserve,
         false,
     );
-    let malformed =
-        install_non_gen_call_ref_tuple(&mut heap, table.term_domain_lease(), watched.clone());
+    let malformed = install_non_gen_call_ref_tuple(
+        &mut process,
+        &mut heap,
+        table.term_domain_lease(),
+        watched.clone(),
+    );
     publish_message(
         &mut process,
         malformed,
@@ -1999,8 +2015,13 @@ fn selected_native_request_scan_requires_alias_reply_and_keeps_malformed_correla
         InboxMessageTokenPurpose::Preserve,
         false,
     );
-    let alias_reply =
-        install_fiber_reply(&mut heap, table.term_domain_lease(), watched.clone(), true);
+    let alias_reply = install_fiber_reply_with_process_roots(
+        &mut process,
+        &mut heap,
+        table.term_domain_lease(),
+        watched.clone(),
+        true,
+    );
     publish_message(
         &mut process,
         alias_reply,
@@ -2029,6 +2050,34 @@ fn selected_native_request_scan_requires_alias_reply_and_keeps_malformed_correla
     assert_eq!(selected.1, 0);
     assert_eq!(selected.2, ResidentFiberReceiveMatchKind::Reply);
     assert_eq!(process.pending_message_len(), 2);
+    for expected in [
+        ResidentFiberReceiveMatchKind::Reply,
+        ResidentFiberReceiveMatchKind::Other,
+    ] {
+        let mut remaining = None;
+        for _ in 0..128 {
+            match take_refs_step(
+                &mut process,
+                &mut heap,
+                table.term_domain_lease(),
+                std::slice::from_ref(&watched),
+            ) {
+                Err(ResidentNativeMailboxTakeFailure::Pending { .. }) => {}
+                Ok(Some(value)) => {
+                    remaining = Some(value);
+                    break;
+                }
+                other => panic!("the original unmatched mailbox value stays valid: {other:?}"),
+            }
+        }
+        assert_eq!(
+            remaining
+                .expect("the original unmatched value remains in order")
+                .2,
+            expected
+        );
+    }
+    assert_eq!(process.pending_message_len(), 0);
 }
 
 #[test]
@@ -2038,8 +2087,12 @@ fn selected_native_request_scan_accepts_only_exact_down_shape() {
         .identity_domain()
         .mint_ref([94, 0, 0])
         .expect("fixture request ref");
-    let malformed =
-        install_non_gen_call_ref_tuple(&mut heap, table.term_domain_lease(), watched.clone());
+    let malformed = install_non_gen_call_ref_tuple(
+        &mut process,
+        &mut heap,
+        table.term_domain_lease(),
+        watched.clone(),
+    );
     publish_message(
         &mut process,
         malformed,
@@ -2047,12 +2100,9 @@ fn selected_native_request_scan_accepts_only_exact_down_shape() {
         InboxMessageTokenPurpose::Preserve,
         false,
     );
-    let down = install_fiber_down(
-        &mut heap,
-        table.term_domain_lease(),
-        watched.clone(),
-        process.pid.clone(),
-    );
+    let plan = fiber_down_plan(watched.clone(), process.pid.clone());
+    let down =
+        install_plan_with_process_roots(&mut process, &mut heap, table.term_domain_lease(), plan);
     publish_message(
         &mut process,
         down,

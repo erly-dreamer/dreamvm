@@ -1936,13 +1936,9 @@ pub(crate) struct PendingResidentInetControlForward {
 }
 
 /// Postcommit native-fiber outcome installed exactly once by the scheduler.
-// Keep the move-only transaction inline: advancing a prepared effect or
-// retaining its refusal must not add a new allocation.
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingNativeFiberSendSuccess {
     DistPending { receipt: dreamvm_term::Ref },
     EffectDone,
-    Deliver(dreamvm_process::FiberDeliver),
 }
 
 // Keep the move-only transaction inline: advancing a prepared effect or

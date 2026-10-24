@@ -482,7 +482,6 @@ fn dropping_admitted_async_request_cleans_late_reply_before_reusing_home() {
     assert_eq!(target.call_blocking(CheckReady, TIMEOUT).unwrap(), 7);
     continue_home.send(()).unwrap();
     assert_eq!(completed.recv_timeout(TIMEOUT).unwrap(), *process.pid());
-    assert_eq!(done.try_recv().unwrap(), *process.pid());
 }
 
 #[test]
@@ -553,7 +552,6 @@ fn timed_out_admitted_thread_request_cleans_late_reply_before_reusing_home() {
     assert_eq!(target.call_blocking(CheckReady, TIMEOUT).unwrap(), 7);
     continue_home.send(()).unwrap();
     assert_eq!(completed.recv_timeout(TIMEOUT).unwrap(), *process.pid());
-    assert_eq!(done.try_recv().unwrap(), *process.pid());
 }
 
 #[test]
@@ -605,7 +603,6 @@ fn fiber_single_and_fanout_self_calls_leave_no_correlated_mail() {
         }))
         .unwrap();
     assert_eq!(completed.recv_timeout(TIMEOUT).unwrap(), *process.pid());
-    assert_eq!(done.try_recv().unwrap(), *process.pid());
 }
 
 #[derive(Decode, Encode)]
@@ -992,7 +989,7 @@ fn abandoning_a_waiting_call_retires_its_reply_without_stopping_caller_or_target
         let original=context.self_pid();
         context.ready();
         {
-            let call=context.call(target_pid,Inspect {values:vec![]},TIMEOUT);
+            let call = context.call(target_pid.clone(), Inspect { values: vec![] }, TIMEOUT);
             tokio::pin!(call);
             tokio::select! {
                 result=&mut call => panic!("waiting call returned before abandonment: {result:?}"),

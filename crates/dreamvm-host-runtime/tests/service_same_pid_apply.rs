@@ -134,7 +134,7 @@ impl TypedGenServer for TypedRequestAction {
             atom("resident_action_echo"),
             EchoRequest(40),
             TIMEOUT,
-            |state, result, _| {
+            |state: &mut Self, result, _| {
                 state.result = result.expect("typed action request succeeds");
                 TypedAction::Continue
             },
@@ -435,7 +435,10 @@ impl dreamvm_host_runtime::raw_gen_server::GenServer for RawRequestAction {
         call: dreamvm_host_runtime::raw_gen_server::Call,
         _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
     ) -> dreamvm_host_runtime::raw_gen_server::CallReply<Self::State> {
-        call.reply(Term::SmallInteger(state as i32), state)
+        call.reply(
+            Term::Integer(i32::try_from(state).expect("service counter fits an ETF integer")),
+            state,
+        )
     }
 
     fn handle_cast(
@@ -458,10 +461,8 @@ impl dreamvm_host_runtime::raw_gen_server::GenServer for RawRequestAction {
                 atom("resident_action_echo"),
                 EchoRequest(51),
                 TIMEOUT,
-                |_, result, _| {
-                    dreamvm_host_runtime::raw_gen_server::Action::Continue {
-                        state: result.expect("raw action request succeeds"),
-                    }
+                |_, result, _| dreamvm_host_runtime::raw_gen_server::Action::Continue {
+                    state: result.expect("raw action request succeeds"),
                 },
             )
         } else {

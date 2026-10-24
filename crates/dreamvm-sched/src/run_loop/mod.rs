@@ -7612,13 +7612,7 @@ impl Scheduler {
                                         ),
                                     );
                                 }
-                                crate::task::PendingNativeFiberSendSuccess::Deliver(deliver) => {
-                                    active_kernel
-                                        .process_mut()
-                                        .set_fiber_park(dreamvm_process::FiberPark::Deliver(
-                                            deliver,
-                                        ));
-                                }
+
 
                             }
                                     active_kernel.process_mut().status = ProcessStatus::TrapWaiting;

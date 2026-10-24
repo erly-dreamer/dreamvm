@@ -69,6 +69,7 @@ mod native_fiber;
 mod process_request;
 pub(crate) use process_request::FiberRequestDrive;
 pub(crate) use process_request::FiberRequestGroup;
+#[cfg(feature = "beam")]
 pub(crate) use process_request::ResidentRequest;
 pub(crate) use process_request::ResidentRequestBox;
 #[cfg(feature = "beam")]
@@ -476,6 +477,8 @@ use dreamvm_process::DirectoryGeneration;
 
 use dreamvm_process::ProcessStateRootAuthorities;
 
+#[cfg(any(feature = "beam", test))]
+use dreamvm_process::ResidentOwner;
 use dreamvm_process::StagedEntry;
 use dreamvm_process::signal_queue::Signal;
 #[cfg(feature = "beam")]
@@ -492,7 +495,7 @@ use dreamvm_process::{
 use dreamvm_process::{
     ExitReason, ExitStatusReason, MonitorRef, NameRegError, PendingWorkDefaultsStore,
     PendingWorkLimits, ProcessLimit, ProcessServices, ProcessState, ProcessStatus, RegName,
-    ResidentOwner, ResidentRetirement, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
+    ResidentRetirement, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
 
 use dreamvm_process::{

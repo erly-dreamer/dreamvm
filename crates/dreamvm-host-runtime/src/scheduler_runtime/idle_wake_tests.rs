@@ -53,6 +53,28 @@ impl HandleCall<Ping> for DelayedReply {
     }
 }
 
+#[cfg(not(feature = "beam"))]
+struct NativeOnlyNoReply {
+    admitted: std::sync::mpsc::SyncSender<()>,
+}
+
+#[cfg(not(feature = "beam"))]
+impl TypedGenServer for NativeOnlyNoReply {
+    type Calls = Ping;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+#[cfg(not(feature = "beam"))]
+impl HandleCall<Ping> for NativeOnlyNoReply {
+    fn handle_call(&mut self, _: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<i64, Self> {
+        self.admitted
+            .send(())
+            .expect("test observes the native request admission");
+        TypedCallReply::defer(std::future::pending::<i64>())
+    }
+}
+
 #[test]
 fn typed_gen_server_reply_wakes_an_idle_scheduler() {
     const LOST_WAKE_BACKSTOP: Duration = Duration::from_secs(5);
@@ -179,6 +201,117 @@ fn fiber_reply_continuation_does_not_wait_for_the_idle_backstop() {
         .expect("call task completes")
         .expect("fiber call succeeds");
     assert_eq!(reply, 42);
+
+    drop(vm);
+    drop(runtime);
+}
+
+#[test]
+#[cfg(not(feature = "beam"))]
+fn native_only_fiber_request_deadlines_wake_before_the_idle_backstop() {
+    const IDLE_BACKSTOP: Duration = Duration::from_secs(10);
+    const REQUEST_DEADLINE: Duration = Duration::from_millis(500);
+    const WAKE_DEADLINE: Duration = Duration::from_secs(3);
+    const PROGRESS_DEADLINE: Duration = Duration::from_secs(2);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime builds");
+    let (park_tx, park_rx) = std::sync::mpsc::channel();
+    let (target_tx, target_rx) = std::sync::mpsc::sync_channel(1);
+    let (admitted_tx, admitted_rx) = std::sync::mpsc::sync_channel(3);
+    let vm = SchedulerRuntime::try_spawn_inner_with_idle_park(
+        vec![Scheduler::new()],
+        runtime.handle().clone(),
+        None,
+        crate::process_tier::DEFAULT_THREAD_CEILING,
+        IDLE_BACKSTOP.as_millis() as u64,
+        Some(park_tx),
+        move |scheduler, handle| {
+            let target = spawn_typed_gen_server(
+                scheduler,
+                atom("native_no_reply"),
+                NativeOnlyNoReply {
+                    admitted: admitted_tx,
+                },
+                handle,
+            )
+            .expect("native-only typed server starts");
+            target_tx
+                .send(target)
+                .expect("test receives the native target pid");
+            Ok::<_, std::convert::Infallible>(None)
+        },
+    )
+    .expect("native-only scheduler runtime starts");
+    let target = target_rx
+        .recv_timeout(PROGRESS_DEADLINE)
+        .expect("boot publishes the no-reply target");
+    park_rx
+        .recv_timeout(PROGRESS_DEADLINE)
+        .expect("scheduler reaches its long idle park");
+
+    let (single_done_tx, single_done_rx) = std::sync::mpsc::sync_channel(1);
+    let (group_started_tx, group_started_rx) = std::sync::mpsc::sync_channel(1);
+    let (group_done_tx, group_done_rx) = std::sync::mpsc::sync_channel(1);
+    vm.node()
+        .spawn_process_blocking(ProcessSpec::fiber(move |mut fiber| {
+            assert!(matches!(
+                fiber.call(target.clone(), Ping, REQUEST_DEADLINE),
+                Err(dreamvm_messaging::ProcessCallError::Timeout)
+            ));
+            single_done_tx
+                .send(())
+                .expect("test observes the single request timeout");
+
+            group_started_tx
+                .send(())
+                .expect("test observes multi_call start");
+            let destinations = [target.clone(), target.clone()];
+            let outcomes = fiber.multi_call(&destinations, Ping, REQUEST_DEADLINE);
+            assert_eq!(outcomes.len(), 2);
+            assert!(outcomes.iter().all(|outcome| {
+                outcome.destination() == &target
+                    && matches!(
+                        outcome.result(),
+                        Err(dreamvm_messaging::ProcessCallError::Timeout)
+                    )
+            }));
+
+            let self_pid = fiber.self_pid();
+            fiber.send(self_pid, atom("request_owner_reused")).unwrap();
+            assert!(matches!(
+                fiber.recv::<Atom>(),
+                Delivery::Info(value) if value == atom("request_owner_reused")
+            ));
+            group_done_tx
+                .send(())
+                .expect("test observes grouped request cleanup");
+            Ok(())
+        }))
+        .expect("Fiber starts");
+
+    admitted_rx
+        .recv_timeout(PROGRESS_DEADLINE)
+        .expect("server admits the single no-reply request");
+    single_done_rx
+        .recv_timeout(WAKE_DEADLINE)
+        .expect("single request deadline wakes the long-idle scheduler");
+
+    group_started_rx
+        .recv_timeout(PROGRESS_DEADLINE)
+        .expect("Fiber starts the grouped request");
+    let group_cutoff = std::time::Instant::now() + WAKE_DEADLINE;
+    for _ in 0..2 {
+        admitted_rx
+            .recv_timeout(group_cutoff.saturating_duration_since(std::time::Instant::now()))
+            .expect("server admits both grouped no-reply requests");
+    }
+    group_done_rx
+        .recv_timeout(group_cutoff.saturating_duration_since(std::time::Instant::now()))
+        .expect("group deadline wakes the long-idle scheduler and cleans both requests");
 
     drop(vm);
     drop(runtime);
