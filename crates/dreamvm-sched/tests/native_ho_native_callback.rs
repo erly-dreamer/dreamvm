@@ -397,23 +397,46 @@ fn yielding_static_bif_callback_uses_the_same_staged_continuation_path() {
         .build()
         .expect("dirty worker runtime");
     let _entered = runtime.enter();
+    // The reverse/1 wrapper consumes two cells. Its remaining tail must
+    // exceed reverse/2's bounded native slice of 160000 cells.
     const COUNT: usize = 160_003;
 
     let (mut scheduler, driver) = scheduler_and_driver();
     let input = ascending_list(&mut scheduler, COUNT);
     let pid = spawn_args(&mut scheduler, driver, "run_reverse", vec![input]);
 
-    // The higher-order maps BIF stages lists:reverse/1 uniformly.
-    let first = scheduler.run_one();
+    // The OTP maps wrapper calls lists:reverse/1, whose bytecode stages the
+    // selected lists:reverse/2 continuation. Preparation can take several
+    // turns; the actual native slice must yield with that owner still live.
+    let mut bounded_slice_observed = false;
+    for slot in 0..2_000 {
+        let result = scheduler.run_one();
+        match &result {
+            RunResult::Yielded(yielded) | RunResult::Waiting(yielded) if yielded == &pid => {
+                if scheduler.test_has_resident_yielding_bif(&pid) {
+                    assert!(
+                        matches!(&result, RunResult::Yielded(_)),
+                        "the bounded native reverse slice must yield: {result:?}"
+                    );
+                    bounded_slice_observed = true;
+                    break;
+                }
+            }
+            other => panic!(
+                "callback did not stage its resident yielding BIF after {slot} preparation slots: {other:?}"
+            ),
+        }
+    }
     assert!(
-        matches!(&first, RunResult::Yielded(yielded) if yielded == &pid),
-        "callback initial staging: {first:?}"
+        bounded_slice_observed,
+        "callback did not yield with its resident BIF within 2000 preparation slots"
     );
-    // The first native activation exhausts its bounded CPU slice.
-    let first = scheduler.run_one();
+
+    // Completing the remaining tail rejoins the original maps continuation.
+    let resumed = scheduler.run_one();
     assert!(
-        matches!(&first, RunResult::Yielded(yielded) if yielded == &pid),
-        "callback initial staging: {first:?}"
+        matches!(&resumed, RunResult::Yielded(yielded) if yielded == &pid),
+        "callback reverse completion rejoins its continuation: {resumed:?}"
     );
 
     let result = loop {
