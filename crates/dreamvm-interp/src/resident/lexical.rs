@@ -806,9 +806,6 @@ pub(crate) fn shared_selected_semantic_pair(
         },
     };
     let capability = module.lexical_semantic_capability();
-    let work_budget = usize::try_from((*fcalls).max(1))
-        .unwrap_or(1)
-        .min(SEMANTIC_SLICE_WORK);
     *context.read_used_this_lease = true;
     let resident_left = match left {
         LexicalSemanticOperand::Resident(word) => Some(word),
@@ -901,9 +898,6 @@ pub(crate) fn shared_selected_semantic_pair(
         let loan_outcome = terms.with_yielding_semantic_pair_loan(|loan| {
             let mut promoted = !optimistic_pair;
             loop {
-                let work_budget = usize::try_from((*fcalls).max(1))
-                    .unwrap_or(1)
-                    .min(SEMANTIC_SLICE_WORK);
                 let progress = {
                     let holder = &mut process.resident_lexical_semantic;
                     let roots = if optimistic_pair && !promoted {
@@ -929,7 +923,7 @@ pub(crate) fn shared_selected_semantic_pair(
                         left_role,
                         &right,
                         right_role,
-                        work_budget,
+                        SEMANTIC_SLICE_WORK,
                     )
                 };
                 let progress = match progress {
@@ -1378,7 +1372,7 @@ pub(crate) fn shared_selected_semantic_pair(
         purpose,
         &left,
         &right,
-        work_budget,
+        SEMANTIC_SLICE_WORK,
     ) {
         Ok(attempt) => attempt,
         Err(rejection) => {
@@ -1598,9 +1592,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 context.workspace.is_clear() && !context.workspace.has_instruction_barrier()
             });
         if no_pending_hash {
-            let work_budget = usize::try_from(*fcalls)
-                .unwrap_or(0)
-                .min(SEMANTIC_SLICE_WORK);
             let source = match resident {
                 Some(word) => LexicalSemanticOperand::Resident(word),
                 None => resolve_lexical_semantic_operand(
@@ -1611,7 +1602,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             };
             if let LexicalSemanticOperand::Resident(word) = source {
                 let ready = with_selected_resident_term(terms, word, |value| {
-                    value.try_exact_hash_atom_pair(work_budget).map_err(|_| ())
+                    value
+                        .try_exact_hash_atom_pair(SEMANTIC_SLICE_WORK)
+                        .map_err(|_| ())
                 })
                 .map_err(|_| InterpError::MalformedLexicalOperand)?;
                 if let Some((hash, work_charged)) = ready {
@@ -1665,9 +1658,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             },
         };
         let capability = module.lexical_semantic_capability();
-        let work_budget = usize::try_from((*fcalls).max(1))
-            .unwrap_or(1)
-            .min(SEMANTIC_SLICE_WORK);
         *context.read_used_this_lease = true;
         if let LexicalSemanticOperand::Resident(word) = operand {
             let role = match process.prepare_resident_lexical_hash(ip, word) {
@@ -1692,7 +1682,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     ip,
                     &capability,
                     role,
-                    work_budget,
+                    SEMANTIC_SLICE_WORK,
                 )
             });
             return match progress {
@@ -1953,7 +1943,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             context.workspace,
             &capability,
             &operand,
-            work_budget,
+            SEMANTIC_SLICE_WORK,
         ) {
             Ok(attempt) => attempt,
             Err(rejection) => {
@@ -2476,6 +2466,8 @@ pub(crate) fn release_completed_lexical_semantic_read(
     }
 }
 
+// Atomic instruction preparation keeps its bounded physical slices even after
+// this allowance is spent. Its next authored checkpoint still owns renewal.
 pub(crate) fn charge_lexical_semantic_work(
     fcalls: &mut i32,
     virtual_reduction_adjustment: &mut i64,

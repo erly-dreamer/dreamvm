@@ -86,6 +86,15 @@ preparation can continue on a spent allowance, while external and native-stub
 call bodies retain their admission guard. Completed terminals need settlement,
 not another body allowance.
 
+Map and lexical instruction preparation retain their fixed physical slice cap
+after spending the allowance. Their internal work debits `fcalls` with an equal
+virtual adjustment, so public reductions do not grow from implementation work.
+Each Service preserves the original operation and its lease barriers. It does
+not renew the logical allowance or shrink later work slices to one event.
+OTP's `erl_map.c::maps_get_2` and JIT map-element lookup finish synchronously
+without another reduction checkpoint; DREAM's bounded preparation reaches the
+same original instruction completion before call or return admission.
+
 `process_info(self(), reductions)` includes the current turn's in-flight spend
 in addition to the cumulative count from completed turns. This makes a process
 able to observe work it has already performed without waiting for a context

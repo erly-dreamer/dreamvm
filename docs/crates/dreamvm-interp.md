@@ -200,6 +200,12 @@ Inline `Bif` and `GcBif` sites remain instruction preparation even when they
 use a resident process-BIF provider. A completed return can settle on a spent
 allowance without invoking its body again.
 
+Atomic map lookup, update and lexical preparation use their existing bounded
+physical work slices independently of the remaining allowance. Their virtual
+debits still account for scheduling work without adding public reductions.
+Private Service preserves progress until the original call or return checkpoint;
+a spent allowance cannot reduce every retry to one semantic event.
+
 An external stateless BIF retains its inspected target and original arguments
 through successful-return settlement. A ready return held across Service or GC
 still owns that call view; only the committed return transfers inspection back

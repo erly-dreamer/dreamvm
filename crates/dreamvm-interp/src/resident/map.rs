@@ -1669,9 +1669,6 @@ impl ProcessImpl {
             };
         }
 
-        let work_budget = usize::try_from(self.fcalls.max(1))
-            .unwrap_or(1)
-            .min(SEMANTIC_SLICE_WORK);
         let progress = {
             let holder = self
                 .resident_get_map_elements
@@ -1740,7 +1737,7 @@ impl ProcessImpl {
                         PreparedLexicalSemanticOperandRef::Resident(key),
                         Some(key_role),
                         None,
-                        work_budget,
+                        SEMANTIC_SLICE_WORK,
                     )
                 }
                 (
@@ -1769,7 +1766,7 @@ impl ProcessImpl {
                             PreparedLexicalSemanticOperandRef::Activated(&key),
                             None,
                             Some(key_ordinal),
-                            work_budget,
+                            SEMANTIC_SLICE_WORK,
                         )
                     })
                     .map_err(|_| GetMapElementsSettlementFailure::StaleRequest)?
@@ -1800,7 +1797,7 @@ impl ProcessImpl {
                             PreparedLexicalSemanticOperandRef::Resident(key),
                             Some(key_role),
                             None,
-                            work_budget,
+                            SEMANTIC_SLICE_WORK,
                         )
                     })
                     .map_err(|_| GetMapElementsSettlementFailure::StaleRequest)?
@@ -1834,7 +1831,7 @@ impl ProcessImpl {
                                 PreparedLexicalSemanticOperandRef::Activated(&key),
                                 None,
                                 Some(key_ordinal),
-                                work_budget,
+                                SEMANTIC_SLICE_WORK,
                             )
                         })
                     })
@@ -3468,9 +3465,6 @@ impl ProcessImpl {
             });
         }
 
-        let work_budget = usize::try_from(self.fcalls.max(1))
-            .unwrap_or(1)
-            .min(SEMANTIC_SLICE_WORK);
         if let ResidentMapUpdateStage::PointFlatQuery {
             selection,
             pair_count,
@@ -3505,7 +3499,7 @@ impl ProcessImpl {
                     PreparedLexicalSemanticOperandRef::Resident(incoming),
                     Some(key_role),
                     None,
-                    work_budget,
+                    SEMANTIC_SLICE_WORK,
                 )
             };
             let progress = progress.map_err(|failure| {
@@ -3812,7 +3806,7 @@ impl ProcessImpl {
                     roots,
                     &mut holder.candidate_semantics,
                     &capability,
-                    work_budget,
+                    SEMANTIC_SLICE_WORK,
                 )
             };
             let progress = progress.map_err(|failure| {
@@ -4098,7 +4092,7 @@ impl ProcessImpl {
                     PreparedLexicalSemanticOperandRef::Resident(right),
                     Some(right_role),
                     None,
-                    work_budget,
+                    SEMANTIC_SLICE_WORK,
                 )
             };
             let progress = progress.map_err(|failure| {
@@ -4399,7 +4393,7 @@ impl ProcessImpl {
                 roots,
                 &capability,
                 &mut holder.candidate_semantics,
-                work_budget,
+                SEMANTIC_SLICE_WORK,
             );
             progress.map_err(|failure| {
                 charge_lexical_semantic_work(
@@ -4448,7 +4442,7 @@ impl ProcessImpl {
                     PreparedLexicalSemanticOperandRef::Resident(candidate_word),
                     Some(candidate_role),
                     None,
-                    work_budget,
+                    SEMANTIC_SLICE_WORK,
                 )
                 .map_err(|failure| {
                     charge_lexical_semantic_work(
@@ -4777,9 +4771,6 @@ impl ProcessImpl {
                     allocation_retry: false,
                 });
             }
-            let work_budget = usize::try_from(self.fcalls.max(1))
-                .unwrap_or(1)
-                .min(SEMANTIC_SLICE_WORK);
             let progress = {
                 let holder = self
                     .resident_map_update
@@ -4818,7 +4809,7 @@ impl ProcessImpl {
                     Some(key_role),
                     resident_candidate,
                     resident_candidate_role,
-                    work_budget,
+                    SEMANTIC_SLICE_WORK,
                 )
             };
             let progress = progress.map_err(|failure| {
@@ -5213,9 +5204,6 @@ impl ProcessImpl {
             let admission = self.prepare_map_update_semantic_root_admission(request, need)?;
             return Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission });
         }
-        let work_budget = usize::try_from(self.fcalls.max(1))
-            .unwrap_or(1)
-            .min(SEMANTIC_SLICE_WORK);
         let progress = {
             let holder = self
                 .resident_map_update
@@ -5247,7 +5235,7 @@ impl ProcessImpl {
                 PreparedLexicalSemanticOperandRef::Resident(candidate_root),
                 Some(candidate_role),
                 None,
-                work_budget,
+                SEMANTIC_SLICE_WORK,
             )
         };
         let progress = progress.map_err(|failure| {
@@ -5494,9 +5482,6 @@ impl ProcessImpl {
                 .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
             (pair_position, next_position, key)
         };
-        let work_budget = usize::try_from(self.fcalls.max(1))
-            .unwrap_or(1)
-            .min(SEMANTIC_SLICE_WORK);
         let progress = {
             let holder = self
                 .resident_map_update
@@ -5519,7 +5504,7 @@ impl ProcessImpl {
                         resident_roots,
                         &mut holder.candidate_semantics,
                         &capability,
-                        work_budget,
+                        SEMANTIC_SLICE_WORK,
                     )
                 }
                 ResidentMapUpdateOperandLocus::Activated(activated_ordinal) => {
@@ -5541,7 +5526,7 @@ impl ProcessImpl {
                                 &mut holder.candidate_semantics,
                                 &capability,
                                 &operand,
-                                work_budget,
+                                SEMANTIC_SLICE_WORK,
                             )
                         })
                         .map_err(|_| MapUpdateSettlementFailure::InvalidInstruction)?
@@ -5758,9 +5743,6 @@ impl ProcessImpl {
     ) -> Result<MapUpdateSettlementAction, MapUpdateSettlementFailure> {
         const SEMANTIC_SLICE_WORK: usize = 64;
 
-        let work_budget = usize::try_from(self.fcalls.max(1))
-            .unwrap_or(1)
-            .min(SEMANTIC_SLICE_WORK);
         let progress = {
             let holder = self
                 .resident_map_update
@@ -5823,7 +5805,7 @@ impl ProcessImpl {
                         PreparedLexicalSemanticOperandRef::Resident(right),
                         Some(right_role),
                         None,
-                        work_budget,
+                        SEMANTIC_SLICE_WORK,
                     )
                 }
                 (
@@ -5857,7 +5839,7 @@ impl ProcessImpl {
                                 PreparedLexicalSemanticOperandRef::Activated(&right),
                                 None,
                                 Some(right_ordinal),
-                                work_budget,
+                                SEMANTIC_SLICE_WORK,
                             )
                         })
                         .map_err(|_| MapUpdateSettlementFailure::InvalidInstruction)?
@@ -5892,7 +5874,7 @@ impl ProcessImpl {
                             PreparedLexicalSemanticOperandRef::Resident(right),
                             Some(right_role),
                             None,
-                            work_budget,
+                            SEMANTIC_SLICE_WORK,
                         )
                     })
                     .map_err(|_| MapUpdateSettlementFailure::InvalidInstruction)?
@@ -5934,7 +5916,7 @@ impl ProcessImpl {
                                 PreparedLexicalSemanticOperandRef::Activated(&right),
                                 None,
                                 Some(right_ordinal),
-                                work_budget,
+                                SEMANTIC_SLICE_WORK,
                             )
                         })
                     })
@@ -6606,9 +6588,6 @@ impl ProcessImpl {
             candidate_count
         };
 
-        let work_budget = usize::try_from(self.fcalls.max(1))
-            .unwrap_or(1)
-            .min(SEMANTIC_SLICE_WORK);
         let progress = {
             let holder = self
                 .resident_map_update
@@ -6668,7 +6647,7 @@ impl ProcessImpl {
                         Some(ordinal),
                         resident_candidate,
                         resident_candidate_role,
-                        work_budget,
+                        SEMANTIC_SLICE_WORK,
                     )
                 }
                 ResidentMapUpdateOperandLocus::Activated(ordinal) => {
@@ -6698,7 +6677,7 @@ impl ProcessImpl {
                                 None,
                                 resident_candidate,
                                 resident_candidate_role,
-                                work_budget,
+                                SEMANTIC_SLICE_WORK,
                             )
                         })
                         .map_err(|_| MapUpdateSettlementFailure::InvalidInstruction)?
@@ -6944,9 +6923,6 @@ impl ProcessImpl {
         lease: &SchedulerTermLease,
     ) -> Result<MapUpdateSettlementAction, MapUpdateSettlementFailure> {
         const SEMANTIC_SLICE_WORK: usize = 64;
-        let work_budget = usize::try_from(self.fcalls.max(1))
-            .unwrap_or(1)
-            .min(SEMANTIC_SLICE_WORK);
         let progress = {
             let holder = self
                 .resident_map_update
@@ -6995,7 +6971,7 @@ impl ProcessImpl {
                         PreparedLexicalSemanticOperandRef::Resident(incoming),
                         Some(ordinal),
                         None,
-                        work_budget,
+                        SEMANTIC_SLICE_WORK,
                     )
                 }
                 ResidentMapUpdateOperandLocus::Activated(ordinal) => {
@@ -7023,7 +6999,7 @@ impl ProcessImpl {
                                 PreparedLexicalSemanticOperandRef::Activated(&incoming),
                                 None,
                                 Some(ordinal),
-                                work_budget,
+                                SEMANTIC_SLICE_WORK,
                             )
                         })
                         .map_err(|_| MapUpdateSettlementFailure::InvalidInstruction)?
@@ -7241,9 +7217,6 @@ impl ProcessImpl {
     ) -> Result<MapUpdateSettlementAction, MapUpdateSettlementFailure> {
         const SEMANTIC_SLICE_WORK: usize = 64;
 
-        let work_budget = usize::try_from(self.fcalls.max(1))
-            .unwrap_or(1)
-            .min(SEMANTIC_SLICE_WORK);
         let progress = {
             let holder = self
                 .resident_map_update
@@ -7303,7 +7276,7 @@ impl ProcessImpl {
                                 PreparedLexicalSemanticOperandRef::Resident(incoming),
                                 Some(ordinal),
                                 None,
-                                work_budget,
+                                SEMANTIC_SLICE_WORK,
                             )
                         })
                         .map_err(|_| MapUpdateSettlementFailure::InvalidInstruction)?
@@ -7334,7 +7307,7 @@ impl ProcessImpl {
                                     PreparedLexicalSemanticOperandRef::Activated(&incoming),
                                     None,
                                     Some(ordinal),
-                                    work_budget,
+                                    SEMANTIC_SLICE_WORK,
                                 )
                             })
                         })
