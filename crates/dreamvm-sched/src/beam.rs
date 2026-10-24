@@ -890,10 +890,11 @@ pub enum RunResult {
     /// Runtime owners keep driving accepted control and terminal work and park
     /// briefly between attempts through [`Scheduler::park_for_io_public`].
     TraceLifecycleWait,
-    /// The given process used its full reduction budget and was re-enqueued.
+    /// The process ended an execution slice and was re-enqueued.
     ///
     /// The scheduler returned control to the caller; the process will run
-    /// again when `run_one()` or `run()` is called again.
+    /// again when `run_one()` or `run()` is called again. A real scheduling
+    /// checkpoint closes its allowance; an internal Service return retains it.
     Yielded(dreamvm_term::Pid),
     /// The given process exited normally (its top-level function returned).
     ///

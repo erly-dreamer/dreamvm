@@ -131,7 +131,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         self.process
             .record_gc_live(u32::try_from(live).expect("validated debugger live extent"));
         if !dreamvm_gc::request_young_capacity(live.saturating_add(2)) && self.preemptible {
-            return Ok(DispatchStep::Yield {
+            return Ok(DispatchStep::Service {
                 resume_ip: self.process.ip,
             });
         }
@@ -143,7 +143,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             || self.process.try_reserve_y_words(live).is_err()
             || self.process.try_reserve_return_frames(1).is_err()
         {
-            return Ok(DispatchStep::Yield {
+            return Ok(DispatchStep::Service {
                 resume_ip: self.process.ip,
             });
         }

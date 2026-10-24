@@ -1887,6 +1887,12 @@ pub enum DispatchStep {
         /// IP to resume at on the next scheduler slot.
         resume_ip: usize,
     },
+    /// Preparation or completed-instruction cleanup needs scheduler service;
+    /// the original call or return still owns the scheduling checkpoint.
+    Service {
+        /// The original source or its already-committed successor.
+        resume_ip: usize,
+    },
     /// The process parked on a receive (empty mailbox, no timeout).
     Wait {
         /// IP to resume at when a message arrives (the `LoopRec` label).
@@ -9163,7 +9169,8 @@ fn selected_dynamic_mfa_requires_register_restore(
                 | InterpError::GetMapElementsSettlementRequested { .. }
                 | InterpError::CallablePurgePending { .. }
                 | InterpError::SelectedCallTraceEmissionRequested { .. }
-                | InterpError::RuntimeDebuggerSendRequested { .. })
+                | InterpError::RuntimeDebuggerSendRequested { .. }
+                | InterpError::InstructionService { .. })
         )
 }
 
@@ -9602,8 +9609,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     ///
     /// - Scheduling / blocking signals the caller must act on:
     ///   `WaitingForMessage`, `WaitingForTimeout`, `AwaitingMailbox`,
-    ///   `MailboxAwaitContinue`, `Yielded`, `DeferredMessageBuildYielded`,
-    ///   `Hibernate`, `Trapped`, `ApplyFunRequested`,
+    ///   `MailboxAwaitContinue`, `Yielded`, `InstructionService`,
+    ///   `DeferredMessageBuildYielded`, `Hibernate`, `Trapped`, `ApplyFunRequested`,
     ///   and `HaltCalled`.
     /// - `Exception(exc)`: an Erlang exception propagated uncaught to the
     ///   top of the call stack; becomes the process's exit reason.
@@ -9919,7 +9926,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             match step {
                 DispatchStep::Continue => {
                     if self.check_post_bif_gc_yield() {
-                        return self.finalize_step(DispatchStep::Yield {
+                        return self.finalize_step(DispatchStep::Service {
                             resume_ip: self.process.ip,
                         });
                     }
@@ -9985,6 +9992,19 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 )
             })
         {
+            if self.call_prebody_stop_due()
+                && self
+                    .process
+                    .parked_direct_process_bif_trap
+                    .as_ref()
+                    .is_some_and(|holder| {
+                        holder.stage == ParkedResidentProcessBifTrapStage::BeforeBody
+                    })
+            {
+                return self.finalize_step(DispatchStep::Yield {
+                    resume_ip: self.process.ip,
+                });
+            }
             let step = match self.resume_process_bif_prebody() {
                 Ok(step) => step,
                 Err(error) => {
@@ -10376,7 +10396,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
                 self.process.release_saved_call_refresh();
                 self.save_dispatch_module();
-                return Err(InterpError::Yielded { resume_ip: ip });
+                return Err(if quantum_exhausted {
+                    InterpError::Yielded { resume_ip: ip }
+                } else {
+                    InterpError::InstructionService { resume_ip: ip }
+                });
             }
 
             if !paid_stateless_source
@@ -10441,11 +10465,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     return self.finalize_step(step);
                 }
 
-                Err(DispatchStop::Error(e @ InterpError::Yielded { resume_ip }))
-                    if deferred_saved_call_refresh
-                        && !self.process.gates.saved_call_refresh_pending()
-                        && resume_ip == ip
-                        && module_arc.same_owner(self.cur_module.owner()) =>
+                Err(DispatchStop::Error(
+                    e @ (InterpError::Yielded { resume_ip }
+                    | InterpError::InstructionService { resume_ip }),
+                )) if deferred_saved_call_refresh
+                    && !self.process.gates.saved_call_refresh_pending()
+                    && resume_ip == ip
+                    && module_arc.same_owner(self.cur_module.owner()) =>
                 {
                     // This original call/receive checkpoint has not executed
                     // its body or admitted history/trace work. Its replay pays
@@ -10831,6 +10857,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 self.save_dispatch_module();
                 Err(InterpError::Yielded { resume_ip })
             }
+            DispatchStep::Service { resume_ip } => {
+                self.process.release_saved_call_refresh();
+                self.save_dispatch_module();
+                Err(InterpError::InstructionService { resume_ip })
+            }
             DispatchStep::Wait { resume_ip } => {
                 // OTP beam_jit_wait_locked publishes arity zero: an accepted
                 // receive wait has no live X values. Retained holders and Y
@@ -10871,7 +10902,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             self.process.ip = *ip;
             self.process.fcalls = *fcalls;
             self.save_dispatch_module();
-            return Err(InterpError::Yielded { resume_ip: *ip });
+            return Err(InterpError::InstructionService { resume_ip: *ip });
         }
         let self_signal_drain = action == dreamvm_process::ResidentInstructionAction::DrainSignals;
         if self_signal_drain {
@@ -11230,7 +11261,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // reserve both that frame and the committed helper frame beforehand.
         self.process
             .try_reserve_return_frames(2)
-            .map_err(|_| InterpError::Yielded {
+            .map_err(|_| InterpError::InstructionService {
                 resume_ip: self.process.ip,
             })?;
         let atoms = self
@@ -13316,7 +13347,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .try_reserve(bank.live.saturating_sub(self.process.x_regs.len()))
                 .is_err()
         {
-            return Ok(DispatchStep::Yield {
+            return Ok(DispatchStep::Service {
                 resume_ip: self.process.ip,
             });
         }
@@ -15395,7 +15426,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     }
 
     fn paid_call_prebody_yield(&self, step: &Result<DispatchStep, InterpError>) -> bool {
-        matches!(step, Err(InterpError::Yielded { resume_ip }) if self.process.gates.paid_call_source().as_ref().is_some_and(|source| source.matches(self.cur_module.owner(), *resume_ip)))
+        matches!(step, Err(InterpError::Yielded { resume_ip } | InterpError::InstructionService { resume_ip }) if self.process.gates.paid_call_source().as_ref().is_some_and(|source| source.matches(self.cur_module.owner(), *resume_ip)))
     }
 
     fn drain_admitted_stop_signals(&mut self) -> Result<(), InterpError> {
@@ -19150,7 +19181,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             dreamvm_process::FittingOwnerLocalEffectResult::Miss => None,
             dreamvm_process::FittingOwnerLocalEffectResult::Published => {
                 if is_non_tail_call_ext && self.check_post_bif_gc_yield() {
-                    Some(DispatchStep::Yield {
+                    Some(DispatchStep::Service {
                         resume_ip: self.process.ip,
                     })
                 } else {
@@ -19369,7 +19400,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             match dreamvm_bif_erlang::debugger::prepare_line_breakpoint(vm, *install) {
                 Ok(prepared) => Some(prepared),
                 Err(_) => {
-                    return Err(InterpError::Yielded {
+                    return Err(InterpError::InstructionService {
                         resume_ip: self.process.ip,
                     });
                 }
@@ -19444,7 +19475,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             debug_assert!(!holder.tail);
                             self.process.ip += 1;
                             if self.check_post_bif_gc_yield() {
-                                return Ok(DispatchStep::Yield {
+                                return Ok(DispatchStep::Service {
                                     resume_ip: self.process.ip,
                                 });
                             }
@@ -19462,7 +19493,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             if matches!(step, DispatchStep::Continue)
                                 && self.check_post_bif_gc_yield()
                             {
-                                return Ok(DispatchStep::Yield {
+                                return Ok(DispatchStep::Service {
                                     resume_ip: self.process.ip,
                                 });
                             }
@@ -19843,7 +19874,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             DispatchStep::Continue
         };
         if matches!(step, DispatchStep::Continue) && self.check_post_bif_gc_yield() {
-            return Ok(DispatchStep::Yield {
+            return Ok(DispatchStep::Service {
                 resume_ip: self.process.ip,
             });
         }
@@ -23329,9 +23360,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
 /// scheduler still returns that signal variant: this convenience entry has
 /// no scheduler to hand it to, so callers that may execute `receive`
 /// should drive a [`Dispatcher`] directly instead. The remaining
-/// [`InterpError`] variants signal an interpreter or bytecode consistency
-/// fault; see the enum's own docs, and [`Dispatcher::run`] for the full
-/// variant breakdown this shares.
+/// [`InterpError`] variants include source-preserving service requests such
+/// as [`InterpError::InstructionService`] as well as interpreter faults. See
+/// the enum's own docs and [`Dispatcher::run`] for their control-flow roles.
 // Keep the canonical move-only interpreter handoff inline on the Err path.
 #[allow(clippy::result_large_err)]
 pub fn run(

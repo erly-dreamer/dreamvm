@@ -320,6 +320,16 @@ pub enum InterpError {
         resume_ip: usize,
     },
 
+    /// Instruction preparation needs scheduler service before execution can
+    /// continue at the original source. This does not establish a scheduling
+    /// checkpoint, even when earlier collection spent the live allowance.
+    #[doc(hidden)]
+    #[error("instruction requires scheduler service (resume ip: {resume_ip})")]
+    InstructionService {
+        /// The unchanged or already-committed continuation in its saved owner.
+        resume_ip: usize,
+    },
+
     /// Immutable sources need guard-free retirement before another instruction.
     /// This preserves the current reduction budget and does not surrender the
     /// invoking scheduler slot. The scheduler must end its resident lease,
@@ -1011,6 +1021,7 @@ impl InterpError {
             Self::FunctionNotFound { .. } => "FunctionNotFound",
             Self::WaitingForMessage { .. } => "WaitingForMessage",
             Self::Yielded { .. } => "Yielded",
+            Self::InstructionService { .. } => "InstructionService",
             Self::ResidentSourceRetirementRequired { .. } => "ResidentSourceRetirementRequired",
             Self::ResidentYieldingBifReady => "ResidentYieldingBifReady",
             Self::OperandMaterializationRequested { .. } => "OperandMaterializationRequested",

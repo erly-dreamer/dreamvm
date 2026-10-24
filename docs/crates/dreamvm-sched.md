@@ -160,9 +160,11 @@ Postlease trace producers acknowledge their already published work. GC keeps
 its direct public charge and debits any open interpreter allowance with that
 same scaled cost, acknowledging it before the next ordinary fold. GC after a
 closed turn does not reopen or debit an allowance. Running and parked
-system-task collectors share this law. Reentry schedules out an exhausted open
-allowance before any guest opcode or resumed body; a retained post-dispatch
-collector first finishes its original result and collection. Same-pid callback application moves the
+system-task collectors share this law. A spent allowance reaches ordinary
+bytecode's authored call or return checkpoint, including zero-cost preparation;
+it cannot resume an admitted native or BIF body. Instruction Service and GC
+completion alone do not close the allowance. A retained post-dispatch collector
+first finishes its original result and collection. Same-pid callback application moves the
 allowance with the executing Task while its original caller parks closed.
 Complete Task movement and rollback retain that scalar accounting state.
 A native mailbox await closes at its accepted-send completion. Its earlier

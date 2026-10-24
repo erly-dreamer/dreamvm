@@ -4085,6 +4085,24 @@ fn prebody_process_call_keeps_expanded_apply_roots_without_a_future() {
             .unwrap(),
         target
     );
+    drop(dispatcher);
+    let stopped = test_dispatcher(&mut process, &module, &bifs, None).run();
+    assert!(matches!(
+        stopped,
+        Err(InterpError::Yielded { resume_ip: 0 })
+    ));
+    let holder = process.parked_direct_process_bif_trap.as_ref().unwrap();
+    assert_eq!(holder.stage, ParkedResidentProcessBifTrapStage::BeforeBody);
+    assert_eq!(
+        process
+            .direct_process_bif_argument_word(&holder.call, 0)
+            .unwrap(),
+        target
+    );
+    assert_eq!(
+        process.fcalls, 0,
+        "the uninvoked body retains its exhausted source"
+    );
 }
 
 /// Constructed direct-call handoff: the scheduler still reads the target
@@ -5641,7 +5659,10 @@ fn allocate_reserves_y_slots_and_saved_cp_before_opening_frame() {
         dreamvm_gc::take_young_capacity_request().map(|request| request.reserved_words());
     dreamvm_gc::clear_alloc_pressure_cap();
 
-    assert!(matches!(first, Err(InterpError::Yielded { resume_ip: 0 })));
+    assert!(matches!(
+        first,
+        Err(InterpError::InstructionService { resume_ip: 0 })
+    ));
     assert_eq!(
         requested,
         Some(8),
@@ -8410,7 +8431,7 @@ fn check_real_call_ext_original_argument_completion(prepaid: bool, initial_budge
                 dreamvm_gc::clear_alloc_pressure_cap();
                 assert!(matches!(
                     stopped,
-                    Err(InterpError::Yielded { resume_ip }) if resume_ip == ip
+                    Err(InterpError::InstructionService { resume_ip }) if resume_ip == ip
                 ));
                 assert_eq!(dispatcher.process.ip, ip);
                 assert_eq!(dispatcher.process.fcalls, before, "no unexecuted debit");
@@ -8419,6 +8440,35 @@ fn check_real_call_ext_original_argument_completion(prepaid: bool, initial_budge
                     prepaid
                 );
                 assert_eq!(dispatcher.test_inline_stateless_bif_invocations, 0);
+            }
+            if initial_budget <= 1 {
+                for attempt in 0..2 {
+                    let before = process.fcalls;
+                    let mut dispatcher =
+                        test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
+                    let stopped = dispatcher.run_slot();
+                    assert!(matches!(
+                        stopped, Err(InterpError::Yielded { resume_ip }) if resume_ip == ip
+                    ));
+                    assert_eq!(
+                        dispatcher.process.fcalls,
+                        before - i32::from(attempt == 0 && !prepaid),
+                        "real admission pays once; an exhausted prebody never invokes"
+                    );
+                    assert_eq!(dispatcher.test_inline_stateless_bif_invocations, 0);
+                    let holder = dispatcher
+                        .process
+                        .gates
+                        .resident_stateless_bif()
+                        .as_ref()
+                        .unwrap();
+                    assert!(holder.prebody_request.is_some());
+                    assert_eq!(
+                        holder.arguments.as_slice(),
+                        &[dispatcher.process.nil_word, right]
+                    );
+                    assert!(holder.terminal.is_none());
+                }
             }
             let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
                 .with_preemptible(false);
@@ -9174,7 +9224,10 @@ fn allocate_heap_shortfall_yields_before_opening_frame_and_retries_once() {
         dreamvm_gc::take_young_capacity_request().map(|request| request.reserved_words());
     dreamvm_gc::clear_alloc_pressure_cap();
 
-    assert!(matches!(first, Err(InterpError::Yielded { resume_ip: 0 })));
+    assert!(matches!(
+        first,
+        Err(InterpError::InstructionService { resume_ip: 0 })
+    ));
     // 1 Y + CP + 4 heap + the pinned reference's four guard words.
     assert_eq!(requested, Some(10));
     assert_eq!(process.ip, 0, "the reservation instruction must retry");

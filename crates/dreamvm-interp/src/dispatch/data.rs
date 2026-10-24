@@ -110,7 +110,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         self.process.record_gc_live(*live as u32);
         let need = *stack_need as usize;
         if !dreamvm_gc::request_young_capacity(need.saturating_add(1)) && self.preemptible {
-            return Err(DispatchStop::Step(DispatchStep::Yield { resume_ip: *ip }));
+            return Err(DispatchStop::Step(DispatchStep::Service { resume_ip: *ip }));
         }
         self.process.open_y_frame(need);
         *ip += 1;
@@ -135,7 +135,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .saturating_add(1);
         if !dreamvm_gc::request_young_capacity(need) && self.preemptible {
             self.process.record_gc_live(*live as u32);
-            return Err(DispatchStop::Step(DispatchStep::Yield { resume_ip: *ip }));
+            return Err(DispatchStop::Step(DispatchStep::Service { resume_ip: *ip }));
         }
         self.process.record_gc_live(*live as u32);
         self.process.open_y_frame(*stack_need as usize);
@@ -179,7 +179,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     ) -> Result<(), DispatchStop> {
         self.process.record_gc_live(*live);
         if !dreamvm_gc::request_young_capacity(*heap_need as usize) && self.preemptible {
-            return Err(DispatchStop::Step(DispatchStep::Yield { resume_ip: *ip }));
+            return Err(DispatchStop::Step(DispatchStep::Service { resume_ip: *ip }));
         }
         *ip += 1;
         Ok(())
@@ -224,7 +224,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         self.process.record_gc_live(*live as u32);
         let need = *stack_need as usize;
         if !dreamvm_gc::request_young_capacity(need.saturating_add(1)) && self.preemptible {
-            return Ok(DispatchStep::Yield {
+            return Ok(DispatchStep::Service {
                 resume_ip: self.process.ip,
             });
         }
@@ -253,7 +253,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .saturating_add(1);
         if !dreamvm_gc::request_young_capacity(need) && self.preemptible {
             self.process.record_gc_live(*live as u32);
-            return Ok(DispatchStep::Yield {
+            return Ok(DispatchStep::Service {
                 resume_ip: self.process.ip,
             });
         }
@@ -623,7 +623,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let _ = module;
         self.process.record_gc_live(*live);
         if !dreamvm_gc::request_young_capacity(*heap_need as usize) && self.preemptible {
-            return Ok(DispatchStep::Yield {
+            return Ok(DispatchStep::Service {
                 resume_ip: self.process.ip,
             });
         }

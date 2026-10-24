@@ -6509,8 +6509,7 @@ impl Scheduler {
                 }
                 macro_rules! finish_turn_classification {
                     () => {{
-                        if (task.reduction_accounting.open && task.interp.fcalls <= 0)
-                            || active_kernel.process().pending_trap.is_some()
+                        if active_kernel.process().pending_trap.is_some()
                             || matches!(
                                 &post_effect,
                                 PostBeamSlotEffect::ApplyResult { .. }
@@ -7458,12 +7457,24 @@ impl Scheduler {
                         ) {
                             native_settlement.take();
                         }
-                        // PostDispatch GC bypasses this loop and finishes its
-                        // original collection before classifying exhaustion.
+                        // Ordinary bytecode reaches its authored call/return
+                        // checkpoint after GC, including zero-cost preparation.
+                        // Retained bodies already have an admitted source and
+                        // must not resume on an exhausted allowance.
                         if task.reduction_accounting.open
                             && task.interp.fcalls <= 0
                             && native_settlement.is_none()
+                            && (task.interp.has_resident_yielding_bif()
+                                || task.pending_native_execution.is_some()
+                                || matches!(
+                                    task.pending_resident_materialization.as_ref(),
+                                    Some(
+                                        PendingResidentMaterialization::StatelessBif(_)
+                                            | PendingResidentMaterialization::NifInit(_)
+                                    )
+                                ))
                         {
+                            selected_turn_completion.set(crate::BeamTurnCompletion::ScheduleOut);
                             active_kernel.process_mut().status = ProcessStatus::Runnable;
                             finish_slot!(RunResult::Yielded(erl_pid));
                         }
@@ -8073,6 +8084,10 @@ impl Scheduler {
                                         }
                                         continue;
                                     }
+                                    if task.interp.fcalls <= 0 {
+                                        selected_turn_completion
+                                            .set(crate::BeamTurnCompletion::ScheduleOut);
+                                    }
                                     break (
                                         Err(InterpError::Yielded {
                                             resume_ip: task.interp.ip,
@@ -8281,12 +8296,16 @@ impl Scheduler {
                         } else {
                             // Settlement or an inline native continuation may
                             // have spent the last allowance in this iteration.
-                            // Keep an already paid Direct admission intact;
-                            // ordinary bytecode must take schedule-out first.
+                            // An admitted native body needs a fresh allowance.
+                            // Ordinary bytecode still owns its next checkpoint;
+                            // an already paid Direct admission remains intact.
                             if task.reduction_accounting.open
                                 && task.interp.fcalls <= 0
                                 && initial_native_request.is_none()
+                                && context_native_continuation.is_some()
                             {
+                                selected_turn_completion
+                                    .set(crate::BeamTurnCompletion::ScheduleOut);
                                 if let Some(continuation) = context_native_continuation.take() {
                                     assert!(task.pending_native_execution.is_none());
                                     task.pending_native_execution = Some(continuation);
@@ -8765,6 +8784,15 @@ impl Scheduler {
                                     Some(operand_materialization_elapsed),
                                 );
                             }
+                        }
+
+                        // Only the original execution outcome can establish a
+                        // reduction checkpoint. Later Service settlement and GC
+                        // may spend the allowance without admitting that stop.
+                        if task.interp.fcalls <= 0
+                            && matches!(&iteration_result, Err(InterpError::Yielded { .. }))
+                        {
+                            selected_turn_completion.set(crate::BeamTurnCompletion::ScheduleOut);
                         }
 
                         if !matches!(
@@ -10851,7 +10879,8 @@ impl Scheduler {
                     {
                         let stays_runnable = matches!(
                             result,
-                            Err(InterpError::Yielded { .. })
+                            Err(InterpError::Yielded { .. }
+                                | InterpError::InstructionService { .. })
                                 | Err(InterpError::OperandMaterializationFailed(_))
                                 | Err(InterpError::SelectValMaterializationFailed(_))
                         );
@@ -12123,16 +12152,15 @@ impl Scheduler {
                         }
                         RunResult::Waiting(erl_pid)
                     }
-                    Err(InterpError::Yielded { resume_ip }) => {
-                        // A.3: the process exhausted its reduction budget, or selected
-                        // `erlang:yield/0` explicitly surrendered through its direct
-                        // ProcessBIF disposition. Unlike a receive, it stays `Runnable`:
-                        // re-enqueue it at the tail of its priority class, after processes
-                        // already runnable at that priority. This is what prevents a tight
-                        // loop in one process from starving another runnable process.
-                        //
-                        // A true schedule-out closes the logical allowance. A
-                        // positive-budget Service return keeps it for reentry.
+                    Err(
+                        InterpError::Yielded { resume_ip }
+                        | InterpError::InstructionService { resume_ip },
+                    ) => {
+                        // Both an authored yield and instruction Service return
+                        // the runnable process to its priority queue tail. Only
+                        // the original typed completion closes its allowance;
+                        // Service can carry a GC-spent budget to the next real
+                        // call or return checkpoint.
                         //
                         // OTP reduction exhaustion reaches `erts_schedule` when `fcalls`
                         // goes non-positive. Loader-selected `i_yield` instead publishes
@@ -15128,7 +15156,7 @@ mod suspended_signal_service_tests {
                         task.pending_post_dispatch_gc = Some(Box::new([Some(
                             PendingGc::PostDispatch(PendingPostDispatchGc {
                                 generation: resident.directory_generation(),
-                                result: Some(Err(InterpError::Yielded {
+                                result: Some(Err(InterpError::InstructionService {
                                     resume_ip: task.interp.ip,
                                 })),
                                 owned_return_value: None,
@@ -15169,7 +15197,7 @@ mod suspended_signal_service_tests {
                             0
                         };
                         assert_eq!(task.interp.fcalls, remaining - debit);
-                        assert_eq!(task.reduction_accounting.open, open && remaining > debit);
+                        assert_eq!(task.reduction_accounting.open, open);
                         assert_eq!(
                             task.reduction_accounting
                                 .current_spent(task.interp.current_slot_reductions()),
@@ -15341,18 +15369,50 @@ mod suspended_signal_service_tests {
                     assert!(
                         matches!(sched.run_one(), RunResult::Yielded(ref pid) if pid == &target)
                     );
-                    sched
-                        .kernel
-                        .with_beam_task(&target, |task| {
+                    let process_bifs = Arc::clone(&sched.env.bifs.process_bif_table);
+                    let mut lease = sched.kernel.residents.lease_pid(&target).unwrap().unwrap();
+                    lease
+                        .with_active_beam(|scope| {
+                            let (task, mut heap, _, _) = scope.into_parts();
+                            assert!(
+                                task.interp.ip > original_ip,
+                                "zero-cost preparation reaches the real call"
+                            );
                             assert_eq!(
-                                task.interp.ip, original_ip,
-                                "exhaustion precedes every guest opcode"
+                                task.interp.fcalls,
+                                remaining - i32::try_from(gc_work).unwrap() - 1
                             );
                             assert!(!task.reduction_accounting.open);
+                            let parsed = task
+                                .interp
+                                .parse_selected_introspect_request(
+                                    &mut heap,
+                                    &dreamvm_resources::IntrospectItems::CurrentFunction,
+                                )
+                                .unwrap();
+                            let snapshot = task
+                                .interp
+                                .selected_introspect_execution_snapshot(
+                                    &process_bifs,
+                                    &mut heap,
+                                    &parsed,
+                                    &mut Vec::new(),
+                                    false,
+                                    0,
+                                    false,
+                                )
+                                .unwrap();
+                            assert_eq!(
+                                snapshot.current,
+                                Some((Atom::known("erlang"), Atom::known("process_info"), 2)),
+                                "the original prebody stops before process_info returns or advances"
+                            );
+                            assert!(task.pending_resident_materialization.is_none());
                         })
                         .unwrap();
-                    assert_eq!(reductions_of(&sched, &target) - before, gc_work);
-                    assert_eq!(metrics.reductions_total() - runtime_before, gc_work);
+                    lease.restore_origin().unwrap();
+                    assert_eq!(reductions_of(&sched, &target) - before, gc_work + 1);
+                    assert_eq!(metrics.reductions_total() - runtime_before, gc_work + 1);
                 }
             }
         });

@@ -79,7 +79,8 @@ The separate instruction-count slot cap bounds call-free execution without
 adding process-visible reductions. A pressure or instruction-cap stop before
 instruction admission restores its tentative debit before retaining the same
 instruction pointer. Replay pays once; a true reduction-exhaustion stop keeps
-its original debit and overshoot.
+its original debit and overshoot. Instruction Service is a distinct typed
+outcome, so a later collection debit cannot turn preparation into a checkpoint.
 
 `process_info(self(), reductions)` includes the current turn's in-flight spend
 in addition to the cumulative count from completed turns. This makes a process
@@ -100,9 +101,15 @@ while the allowance remains open, it also debits `fcalls` and acknowledges that
 already published charge. The later ordinary fold cannot bill collection twice.
 Collection after a closed turn neither debits an allowance nor opens one.
 The same rule covers running and parked system-task collection. A postlease
-GC or trace debit can exhaust an open allowance between execution slices;
-scheduler reentry completes schedule-out before any guest opcode or resumed
-body. An unfinished post-dispatch collector first settles its original GC.
+GC or trace debit can exhaust an open allowance between execution slices.
+Ordinary bytecode then reaches its original call or return admission, including
+zero-cost preparation, before schedule-out. Already admitted native and BIF
+bodies wait for a fresh allowance. OTP's JIT GC helper subtracts collection
+work and returns to its caller (`jit/x86/beam_asm_global.cpp`); light-BIF entry
+then publishes its export MFA and argument count before yielding
+(`jit/x86/instr_bif.cpp`). An unfinished post-dispatch collector first settles
+its original GC. Neither collection nor instruction Service alone authors
+that scheduling checkpoint.
 Physical schedule trace pairs and long-schedule timing describe execution
 slices independently of this logical budget boundary.
 

@@ -9662,6 +9662,9 @@ pub(crate) enum InterpErrorOwnerFlight {
     Yielded {
         resume_ip: usize,
     },
+    InstructionService {
+        resume_ip: usize,
+    },
     ResidentSourceRetirementRequired {
         resume_ip: usize,
     },
@@ -9830,6 +9833,7 @@ pub(crate) enum InterpErrorOwnerForwardStorage {
     FunctionNotFound {},
     WaitingForMessage {},
     Yielded {},
+    InstructionService {},
     ResidentSourceRetirementRequired {},
     ResidentYieldingBifReady {},
     OperandMaterializationRequested {},
@@ -9943,6 +9947,7 @@ pub(crate) enum InterpErrorOwnerInverseStorage {
     FunctionNotFound {},
     WaitingForMessage {},
     Yielded {},
+    InstructionService {},
     ResidentSourceRetirementRequired {},
     ResidentYieldingBifReady {},
     OperandMaterializationRequested {},
@@ -10202,6 +10207,10 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             InterpError::Yielded { .. } => Ok((
                 InterpErrorOwnerForwardStorage::Yielded {},
                 InterpErrorOwnerInverseStorage::Yielded {},
+            )),
+            InterpError::InstructionService { .. } => Ok((
+                InterpErrorOwnerForwardStorage::InstructionService {},
+                InterpErrorOwnerInverseStorage::InstructionService {},
             )),
             InterpError::ResidentSourceRetirementRequired { .. } => Ok((
                 InterpErrorOwnerForwardStorage::ResidentSourceRetirementRequired {},
@@ -10599,6 +10608,9 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             InterpErrorOwnerFlight::Yielded { .. } => {
                 Ok(InterpErrorOwnerInverseStorage::Yielded {})
             }
+            InterpErrorOwnerFlight::InstructionService { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::InstructionService {})
+            }
             InterpErrorOwnerFlight::ResidentSourceRetirementRequired { .. } => {
                 Ok(InterpErrorOwnerInverseStorage::ResidentSourceRetirementRequired {})
             }
@@ -10850,6 +10862,7 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             InterpErrorOwnerFlight::FunctionNotFound { .. } => Ok(()),
             InterpErrorOwnerFlight::WaitingForMessage { .. } => Ok(()),
             InterpErrorOwnerFlight::Yielded { .. } => Ok(()),
+            InterpErrorOwnerFlight::InstructionService { .. } => Ok(()),
             InterpErrorOwnerFlight::ResidentSourceRetirementRequired { .. } => Ok(()),
             InterpErrorOwnerFlight::ResidentYieldingBifReady => Ok(()),
             InterpErrorOwnerFlight::OperandMaterializationRequested { .. } => Ok(()),
@@ -11047,6 +11060,9 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             }
             (InterpError::Yielded { resume_ip }, InterpErrorOwnerForwardStorage::Yielded {  }) => {
                 InterpErrorOwnerFlight::Yielded { resume_ip }
+            }
+            (InterpError::InstructionService { resume_ip }, InterpErrorOwnerForwardStorage::InstructionService {  }) => {
+                InterpErrorOwnerFlight::InstructionService { resume_ip }
             }
             (InterpError::ResidentSourceRetirementRequired { resume_ip }, InterpErrorOwnerForwardStorage::ResidentSourceRetirementRequired {  }) => {
                 InterpErrorOwnerFlight::ResidentSourceRetirementRequired { resume_ip }
@@ -11351,6 +11367,9 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             }
             (InterpErrorOwnerFlight::Yielded { resume_ip }, InterpErrorOwnerInverseStorage::Yielded {  }) => {
                 InterpError::Yielded { resume_ip }
+            }
+            (InterpErrorOwnerFlight::InstructionService { resume_ip }, InterpErrorOwnerInverseStorage::InstructionService {  }) => {
+                InterpError::InstructionService { resume_ip }
             }
             (InterpErrorOwnerFlight::ResidentSourceRetirementRequired { resume_ip }, InterpErrorOwnerInverseStorage::ResidentSourceRetirementRequired {  }) => {
                 InterpError::ResidentSourceRetirementRequired { resume_ip }

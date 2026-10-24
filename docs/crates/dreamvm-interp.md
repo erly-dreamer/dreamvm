@@ -191,6 +191,12 @@ extra-work charges. Dynamic apply, external funs, saved-call routes, custom
 providers and canonical heavy BIFs keep their actual ingress classification.
 Loaded apply wrappers execute their real body rather than a synthetic debit.
 
+Pressure, instruction-cap and heap-reservation stops return instruction Service
+without authoring a call checkpoint. After GC spends an allowance, ordinary
+bytecode still performs zero-cost preparation and reaches its real call or
+return admission. That admission publishes the original frame and argument
+bank before yielding; an already admitted BIF body waits for a fresh allowance.
+
 Successful sends consume OTP's virtual scheduling allowance separately from
 public reductions. Errors and `noconnect` refusals do not pay the success-only
 charge. Port operations retain their own operation cost. Receive outer-queue
@@ -202,7 +208,7 @@ their distinct source-backed rules. Retry receipts prevent double charging.
 physical allowance without inventing a public debit. Private yielded slices
 retain an anti-spin floor. Budget exhaustion is also a signal safe point:
 interpreted and admitted native busy loops must remain killable and service
-system tasks before another user instruction.
+system tasks at their original execution checkpoints.
 
 Saved-call history is one bounded process-owned ring. Actual call targets,
 accepted sends, committed receives and executed timeouts append once. Scanning
