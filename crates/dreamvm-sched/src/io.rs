@@ -950,6 +950,9 @@ impl NativeQuietIo<'_> {
 /// A one-shot route recorded when a transient applier is spawned: on the
 /// applier's exit, its outcome (return value, or `{'EXIT', Reason}` on a raise)
 /// is delivered to the route's sink.
+// Keep the exact selected native result inline instead of allocating a box for
+// this scheduler-owned completion route.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ApplyResultRoute {
     /// KA-3 file-device `get_until`: deliver `{'$file_io_apply_result', token,
     /// Result}` into `device_pid`'s mailbox; the `FileDeviceDriver` picks it up

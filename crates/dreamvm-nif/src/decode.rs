@@ -256,6 +256,11 @@ impl DecodeCursor {
     }
 
     /// Grow the existing cursor's checked traversal stack between pulls.
+    ///
+    /// # Errors
+    ///
+    /// Returns the cursor's storage refusal if it cannot reserve `required`
+    /// traversal entries.
     pub fn reserve_capacity(
         &mut self,
         required: usize,
@@ -316,6 +321,11 @@ pub struct DecodeMapFieldCursor {
 
 impl DecodeMapFieldCursor {
     /// Read the next atom key, skipping no value automatically.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal map phase disagrees with the current cursor
+    /// event.
     pub fn next_key(
         &mut self,
         cursor: &mut DecodeCursor,
@@ -856,20 +866,11 @@ impl Decode for bool {
 }
 
 #[doc(hidden)]
+#[derive(Default)]
 pub struct IntegerDecodeState {
     phase: u8,
     sign: Option<dreamvm_term::FragmentBigIntSign>,
     limb: u64,
-}
-
-impl Default for IntegerDecodeState {
-    fn default() -> Self {
-        Self {
-            phase: 0,
-            sign: None,
-            limb: 0,
-        }
-    }
 }
 
 fn decode_integer<T: TryFrom<i128>>(
@@ -1062,18 +1063,10 @@ impl Decode for () {
 }
 
 #[doc(hidden)]
+#[derive(Default)]
 pub struct BytesDecodeState {
     phase: u8,
     bytes: Vec<u8>,
-}
-
-impl Default for BytesDecodeState {
-    fn default() -> Self {
-        Self {
-            phase: 0,
-            bytes: Vec::new(),
-        }
-    }
 }
 
 impl Decode for Bytes {

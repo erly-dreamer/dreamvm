@@ -2289,11 +2289,10 @@ fn retire_call_dispatch<S>(dispatch: TypedCallDispatch<S>) -> S {
             state,
             reply,
             request,
-            rejection,
+            rejection: _,
         } => {
             retire(reply);
             retire(request);
-            drop(rejection);
             state
         }
         TypedCallDispatch::DefaultBadCall { state, request } => {
@@ -3004,10 +3003,7 @@ mod selected_decode_tests {
                 }
                 1 => {
                     state.set(2);
-                    dreamvm_nif::DecodeProgress::NeedCapacity {
-                        work_charged: 1,
-                        additional: 1,
-                    }
+                    dreamvm_nif::DecodeProgress::Pending { work_charged: 1 }
                 }
                 _ => dreamvm_nif::DecodeProgress::Ready {
                     value: Self(state.get()),

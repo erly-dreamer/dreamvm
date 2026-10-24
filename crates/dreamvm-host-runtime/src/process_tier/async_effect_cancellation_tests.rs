@@ -192,22 +192,56 @@ fn canceled_bounded_detach_retires_before_a_new_receive_generation() {
             let mut context = Context::from_waker(Waker::noop());
             let mut first = Box::pin(mailbox.receive(&effects, None, false));
             assert!(first.as_mut().poll(&mut context).is_pending());
-            scheduler.run_one();
-            let original = scheduler
-                .test_with_resident(&pid, |process| {
-                    process.resident_native_mailbox_detach_request()
-                })
-                .flatten()
-                .expect("original bounded detach retains its source");
+            let mut original = None;
+            for _ in 0..100 {
+                // One pass exposes the retained Pending generation. `run_one`
+                // keeps servicing its due nomination until the receive ends.
+                scheduler.drive_rust_hosts_for_bench();
+                original = scheduler
+                    .test_with_resident(&pid, |process| {
+                        process.resident_native_mailbox_detach_request()
+                    })
+                    .flatten();
+                if original.is_some() {
+                    break;
+                }
+                assert!(
+                    mailbox
+                        .state
+                        .lock()
+                        .unwrap()
+                        .request
+                        .as_ref()
+                        .is_some_and(|request| request.result.is_none()),
+                    "the first receive completes before its detach boundary is observable"
+                );
+            }
+            let original = original.expect("original bounded detach retains its source");
+            assert!(
+                mailbox
+                    .state
+                    .lock()
+                    .unwrap()
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| request.result.is_none()),
+                "the retained detach has not completed the receive"
+            );
             drop(first);
             let mut next = Box::pin(mailbox.receive(&effects, None, false));
             assert!(next.as_mut().poll(&mut context).is_pending());
-            scheduler.run_one();
-            let current = scheduler
-                .test_with_resident(&pid, |process| {
-                    process.resident_native_mailbox_detach_request()
-                })
-                .flatten();
+            let mut current = Some(original);
+            for _ in 0..100 {
+                scheduler.drive_rust_hosts_for_bench();
+                current = scheduler
+                    .test_with_resident(&pid, |process| {
+                        process.resident_native_mailbox_detach_request()
+                    })
+                    .flatten();
+                if current != Some(original) {
+                    break;
+                }
+            }
             assert_ne!(
                 current,
                 Some(original),

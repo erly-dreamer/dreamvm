@@ -4758,6 +4758,8 @@ impl PreparedSharedOwnedTermImport {
     }
 }
 
+// Keep the exact Store edge paired with its materialization cause on failure.
+#[allow(clippy::type_complexity)]
 fn materialize_persistent_map_import(
     edge: PersistentNestedStoreEdge,
     root_count: usize,

@@ -562,17 +562,14 @@ fn fiber_receive_returns_typed_output_refusal_and_keeps_next_receive_live() {
     let (result_tx, result_rx) = channel();
     let process = node
         .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-            let first = match fiber.recv::<OutputRefusal>() {
+            let first = matches!(
+                fiber.recv::<OutputRefusal>(),
                 Delivery::DecodeRejected {
                     source,
                     rejection: OwnedDecodeRejection::Storage,
                 } if source.as_portable_atom().map(Atom::as_str)
-                    == Some("reject_fiber_message") =>
-                {
-                    true
-                }
-                _ => false,
-            };
+                    == Some("reject_fiber_message")
+            );
             let second = matches!(fiber.recv::<u64>(), Delivery::Info(47));
             result_tx
                 .send((first, second))
@@ -604,17 +601,14 @@ fn task_bridge_receive_returns_typed_output_refusal_and_keeps_context_live() {
     let process = node
         .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
             context.ready();
-            let first = match context.recv::<OutputRefusal>().await {
+            let first = matches!(
+                context.recv::<OutputRefusal>().await,
                 Some(Delivery::DecodeRejected {
                     source,
                     rejection: OwnedDecodeRejection::Storage,
                 }) if source.as_portable_atom().map(Atom::as_str)
-                    == Some("reject_task_bridge_message") =>
-                {
-                    true
-                }
-                _ => false,
-            };
+                    == Some("reject_task_bridge_message")
+            );
             let second = matches!(context.recv::<u64>().await, Some(Delivery::Info(53)));
             result_tx
                 .send((first, second))

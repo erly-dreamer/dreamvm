@@ -1684,12 +1684,10 @@ impl RegionSetOwner {
             shared: Box<[PreparedSharedOwnedTermImport]>,
             rejection: FragmentHeapCopyRejection,
         ) -> RegionSetFragmentInstallFailure {
-            let retirement_incident = shared
-                .into_vec()
-                .into_iter()
-                .fold(false, |incident, source| {
-                    source.retire_contained() || incident
-                });
+            let mut retirement_incident = false;
+            for source in shared.into_vec() {
+                retirement_incident |= source.retire_contained();
+            }
             RegionSetFragmentInstallFailure {
                 rejection: map_fragment_install_rejection(rejection),
                 retirement_incident,
