@@ -62,6 +62,9 @@
 //! - [`Request`] and its derive associate a request type with its reply type.
 //! - [`Dest`] and [`IntoDest`] name the destination forms accepted by OTP
 //!   calls: pid, registered name, `{name, node}`, `global`, and `via`.
+//! - [`Timeout`] represents a finite request deadline or an unbounded wait.
+//! - [`ProcessCallError`] preserves request failures and exact typed-decode
+//!   sources across native process homes.
 //! - [`ProcessMonitor`] wraps a monitor ref so it compares directly with the
 //!   one carried by [`Delivery::Down`].
 //!
@@ -98,7 +101,10 @@ mod dest;
 #[path = "selected_kernel.rs"]
 mod kernel;
 mod lifecycle;
+mod timeout;
+pub use timeout::Timeout;
 mod process_apply;
+mod process_call;
 #[path = "selected_reply.rs"]
 mod reply;
 mod request;
@@ -115,12 +121,37 @@ pub use process_apply::{
     ProcessApplyArguments, ProcessApplyError, ProcessApplyResult, ProcessApplyTarget,
     process_import_failure,
 };
+pub use process_call::{ProcessCallError, UnroutableDest};
 pub use reply::{ReplyError, ReplyScope, ReplyScopeError, ReplyTo};
 pub use reply::{
     SelectedNodeReplyPanic, SelectedNodeReplyPreparation, SelectedNodeReplySourceFailure,
     SelectedNodeSource, SelectedReplyFailure,
 };
 pub use request::Request;
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::Timeout;
+    use std::time::Duration;
+
+    #[test]
+    fn timeout_lowering_never_shortens_a_finite_wait() {
+        assert_eq!(Timeout::from(Duration::ZERO).as_relative_ms(), Some(0));
+        assert_eq!(
+            Timeout::from(Duration::from_nanos(1)).as_relative_ms(),
+            Some(1)
+        );
+        assert_eq!(
+            Timeout::from(Duration::from_millis(1) + Duration::from_nanos(1)).as_relative_ms(),
+            Some(2)
+        );
+        assert_eq!(
+            Timeout::from(Duration::new(u64::MAX, 999_999_999)).as_relative_ms(),
+            Some(u64::MAX)
+        );
+        assert_eq!(Timeout::infinity().as_relative_ms(), None);
+    }
+}
 
 /// The kernel-subscription vocabulary native process homes take and
 /// `ProcessFlags` stores, re-exported from `dreamvm-bif-traits` so authors reach it

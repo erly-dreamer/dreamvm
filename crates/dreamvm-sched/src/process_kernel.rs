@@ -67,6 +67,8 @@ mod lease;
 mod mailbox_await;
 mod mailbox_publication;
 mod native_fiber;
+mod process_request;
+pub(crate) use process_request::ResidentRequest;
 #[cfg(feature = "beam")]
 mod nif_env;
 mod off_vm;

@@ -7434,6 +7434,55 @@ impl Process {
             .map_err(|_| crate::ResidentNativeMailboxTakeFailure::StaleCandidate)
     }
 
+    /// Start finite cleanup for one abandoned or completed alias-backed request.
+    /// Call once when entering the cleanup phase; bounded retries retain this cursor.
+    pub(crate) fn begin_native_request_cleanup(&mut self) {
+        self.clear_selected_native_ref_scan();
+        self.inbox.begin_native_request_cleanup();
+    }
+
+    /// Select one ordinary candidate from the frozen request cleanup prefix.
+    pub(crate) fn next_native_request_cleanup_candidate(
+        &mut self,
+    ) -> Result<Option<ResidentMailboxAwaitCandidate>, crate::ResidentNativeMailboxTakeFailure>
+    {
+        if self.rare.is_none() {
+            self.rare = Some(
+                ProcessRareStateBox::try_new(self.identity_domain.clone())
+                    .map_err(crate::ResidentNativeMailboxTakeFailure::ColdState)?,
+            );
+        }
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .expect("one request cleanup owns its cold process state");
+        if rare.selected_native_ref_cursor.is_none() {
+            rare.selected_native_ref_cursor = Some(
+                self.inbox
+                    .resident_mailbox_await_cursor()
+                    .map_err(|_| crate::ResidentNativeMailboxTakeFailure::StaleCandidate)?,
+            );
+        }
+        self.inbox
+            .next_native_request_cleanup_candidate(
+                rare.selected_native_ref_cursor
+                    .as_mut()
+                    .expect("one request cleanup retains its scan cursor"),
+            )
+            .map_err(|_| crate::ResidentNativeMailboxTakeFailure::StaleCandidate)
+    }
+
+    /// Whether an accepted deferred publication remains in the frozen prefix.
+    pub(crate) fn native_request_cleanup_has_deferred(&self) -> bool {
+        self.inbox.native_request_cleanup_has_deferred()
+    }
+
+    /// Finish request cleanup and retire its independent scan cursor.
+    pub(crate) fn finish_native_request_cleanup(&mut self) {
+        self.inbox.finish_native_request_cleanup();
+        self.clear_selected_native_ref_scan();
+    }
+
     /// Advance only the native-fiber ref cursor after an unrelated message.
     pub(crate) fn advance_selected_native_ref_candidate(
         &mut self,

@@ -125,7 +125,7 @@ pub(crate) fn send_from_process_home<T>(
 where
     T: Encode + Send + 'static,
 {
-    mailbox.wait_owner_idle_for_effect(host_op_tx)?;
+    mailbox.ensure_live()?;
     let dest = match dest.into_dest() {
         Dest::Pid(pid) if pid.local_parts(host_op_tx.identity_domain()).is_some() => {
             SendDest::LocalPid(pid)
@@ -168,7 +168,7 @@ pub(super) fn reply_from_process_home<T>(
 where
     T: Encode + Send + 'static,
 {
-    mailbox.wait_owner_idle_for_effect(host_op_tx)?;
+    mailbox.ensure_live()?;
     let (target, source) = dreamvm_messaging::runtime::into_scoped_node_reply_source(
         reply_to,
         host_op_tx.reply_scope(),

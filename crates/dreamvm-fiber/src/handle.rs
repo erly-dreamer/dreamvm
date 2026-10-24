@@ -62,16 +62,7 @@ use crate::channel::{self, Desire, Resume, TimerDeadline};
 
 use crate::channel::MultiCallCompletion;
 
-/// How long a fiber operation may wait.
-///
-/// Pass a [`Duration`] directly for a finite timeout. Use
-/// [`Timeout::infinity`] when the operation should wait without a deadline.
-/// Finite sub-millisecond values round up to the scheduler's next millisecond
-/// so the wait never ends earlier than requested. Durations beyond the
-/// scheduler clock's range saturate at its latest deadline rather than
-/// overflowing into an immediate timeout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Timeout(Option<Duration>);
+pub use dreamvm_messaging::Timeout;
 
 /// Drop an owned value whose `Drop` may panic, on a coroutine stack that must
 /// not unwind through the scheduler. A panic is contained; if the panic
@@ -114,25 +105,6 @@ impl From<Cancelled> for CallError {
 impl From<Cancelled> for EvalError {
     fn from(Cancelled: Cancelled) -> Self {
         Self::Unavailable
-    }
-}
-
-impl Timeout {
-    /// Never time out (`infinity`).
-    pub const fn infinity() -> Self {
-        Self(None)
-    }
-
-    /// The relative timeout in ms, or `None` for `infinity`: the shape the
-    /// [`Desire`] carries.
-    fn as_relative_ms(self) -> Option<u64> {
-        self.0.map(duration_to_relative_ms)
-    }
-}
-
-impl From<Duration> for Timeout {
-    fn from(duration: Duration) -> Self {
-        Self(Some(duration))
     }
 }
 

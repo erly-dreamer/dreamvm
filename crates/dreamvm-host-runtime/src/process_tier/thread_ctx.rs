@@ -35,13 +35,7 @@ impl ThreadCtx {
 
     /// Explicitly ack init success for a loop-less body. Idempotent.
     pub fn ready(&mut self) {
-        if self
-            .mailbox
-            .ensure_live_for_effect(&self.host_op_tx)
-            .is_ok()
-        {
-            self.ack.fire(InitAck::Ready);
-        }
+        self.mailbox.ready(&self.host_op_tx, &self.ack);
     }
 
     /// Send a typed message to a pid or registered name.
@@ -69,7 +63,7 @@ impl ThreadCtx {
     where
         T: Encode + Send + 'static,
     {
-        self.mailbox.ensure_live_for_effect(&self.host_op_tx)?;
+        self.mailbox.ensure_live()?;
         send_from_process_home(&self.pid, &self.mailbox, &self.host_op_tx, dest, msg)
     }
 
@@ -95,7 +89,7 @@ impl ThreadCtx {
     where
         T: Encode + Send + 'static,
     {
-        self.mailbox.ensure_live_for_effect(&self.host_op_tx)?;
+        self.mailbox.ensure_live()?;
         reply_from_process_home(&self.pid, &self.mailbox, &self.host_op_tx, to, value)
     }
 
@@ -151,7 +145,7 @@ impl ThreadCtx {
     where
         T: Encode + Send + 'static,
     {
-        self.mailbox.ensure_live_for_effect(&self.host_op_tx)?;
+        self.mailbox.ensure_live()?;
         let destination = timer_dest_to_selected(
             self.host_op_tx.identity_domain(),
             &self.host_op_tx.live_node(),
@@ -212,7 +206,7 @@ impl ThreadCtx {
         timer: &DreamRef,
         cancel: bool,
     ) -> Result<Option<Duration>, ProcessEffectError> {
-        self.mailbox.ensure_live_for_effect(&self.host_op_tx)?;
+        self.mailbox.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send_selected_native_timer_access(self.pid.clone(), timer.clone(), cancel, Some(ack))
@@ -241,7 +235,7 @@ impl ThreadCtx {
     /// [`ProcessEffectError::VmStopped`] if the VM stops before the link can
     /// be applied or acknowledged.
     pub fn link(&mut self, target: DreamPid) -> Result<(), ProcessEffectError> {
-        self.mailbox.ensure_live_for_effect(&self.host_op_tx)?;
+        self.mailbox.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Link {
@@ -274,7 +268,7 @@ impl ThreadCtx {
     /// [`ProcessEffectError::VmStopped`] if the VM stops before the unlink can
     /// be applied or acknowledged.
     pub fn unlink(&mut self, target: DreamPid) -> Result<(), ProcessEffectError> {
-        self.mailbox.ensure_live_for_effect(&self.host_op_tx)?;
+        self.mailbox.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Unlink {
@@ -327,7 +321,7 @@ impl ThreadCtx {
     where
         T: Encode + Send + 'static,
     {
-        self.mailbox.ensure_live_for_effect(&self.host_op_tx)?;
+        self.mailbox.ensure_live()?;
         {
             let source = SelectedHostSendSource::from_typed(reason);
             let (ack, rx) = ProcessEffectAck::channel();
@@ -364,7 +358,7 @@ impl ThreadCtx {
     /// [`ProcessEffectError::VmStopped`] if the VM stops before the monitor
     /// can be applied or acknowledged.
     pub fn monitor(&mut self, target: DreamPid) -> Result<ProcessMonitor, ProcessEffectError> {
-        self.mailbox.ensure_live_for_effect(&self.host_op_tx)?;
+        self.mailbox.ensure_live()?;
         let reference = fresh_process_ref(self.host_op_tx.identity_domain());
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
@@ -395,7 +389,7 @@ impl ThreadCtx {
     /// can be applied or acknowledged. A `monitor` this process is not (or no
     /// longer) watching through is not an error: it resolves to `Ok(false)`.
     pub fn demonitor(&mut self, monitor: &ProcessMonitor) -> Result<bool, ProcessEffectError> {
-        self.mailbox.ensure_live_for_effect(&self.host_op_tx)?;
+        self.mailbox.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Demonitor {
@@ -426,7 +420,7 @@ impl ThreadCtx {
     /// [`ProcessEffectError::VmStopped`] if the VM stops before the
     /// subscription can be applied or acknowledged.
     pub fn monitor_nodes(&mut self) -> Result<Vec<NodeName>, ProcessEffectError> {
-        self.mailbox.ensure_live_for_effect(&self.host_op_tx)?;
+        self.mailbox.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::MonitorNodes {
@@ -464,7 +458,7 @@ impl ThreadCtx {
     /// [`ProcessEffectError::VmStopped`] if the VM stops before the
     /// subscription can be applied or acknowledged.
     pub fn trap_signal(&mut self, signal: Sig) -> Result<(), ProcessEffectError> {
-        self.mailbox.ensure_live_for_effect(&self.host_op_tx)?;
+        self.mailbox.ensure_live()?;
         #[cfg(not(feature = "beam"))]
         {
             let _ = signal;

@@ -17,7 +17,7 @@ pub struct AsyncCtx {
 
 impl AsyncCtx {
     fn ensure_live(&self) -> Result<(), ProcessEffectError> {
-        self.mailbox.ensure_live_for_effect(&self.host_op_tx)
+        self.mailbox.ensure_live()
     }
 
     /// Enter a BEAM function as this process and resume with its result.
@@ -184,113 +184,85 @@ impl AsyncCtx {
         }
     }
 
-    /// Call a typed service request as this process through `gen_server:call/3`.
+    /// Send a typed same-pid service request and wait for its reply.
     ///
-    /// Pass a BEAM destination such as a pid, registered atom, or a
-    /// `(via, module, name)` tuple. Registry callbacks run under this pid and
-    /// dictionary. Selective receive leaves unrelated mail unread. The timeout
-    /// is passed in milliseconds and bounds ordinary BEAM reply waiting;
-    /// registry resolution follows the registry's own behavior.
+    /// The runtime sends the ordinary OTP `'$gen_call'` envelope. Global and
+    /// `via` names resolve as this process before the request deadline begins.
+    /// Pid and registered-name destinations work in native-only runtimes.
     ///
-    /// Destination and request may borrow local non-Send state. They encode and
-    /// retire on the caller's executor before their owned recipe enters the
-    /// original process heap. An encoding or subsequent preparation retirement
-    /// panic closes the process with `system_limit`; capacity refusal remains a
-    /// typed error. Dropping an unpolled call only retires its inputs.
-    ///
-    /// Dropping an active call terminates this process.
+    /// Destination and request encoders may borrow local non-Send state. They
+    /// encode on this task before suspension. Dropping an unpolled request only
+    /// retires its inputs; dropping an admitted request cancels its reply wait
+    /// while leaving the caller process and accepted server work alive.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::CallError::Apply`] for admission errors or exact caught
-    /// BEAM exceptions, including timeout and calling self. A runtime without
-    /// BEAM execution reports `Unavailable`. Reply decoding uses the request's
-    /// associated reply type and reports ordinary codec errors.
+    /// Returns [`dreamvm_messaging::ProcessCallError`] with an exact server
+    /// exit reason, timeout, resolver error, or source-preserving reply decode
+    /// failure.
     pub fn call<R, D>(
         &mut self,
         destination: D,
         request: R,
-        timeout: Duration,
-    ) -> impl std::future::Future<Output = Result<R::Reply, crate::CallError>>
+        timeout: impl Into<dreamvm_messaging::Timeout>,
+    ) -> impl std::future::Future<Output = Result<R::Reply, dreamvm_messaging::ProcessCallError>>
     where
         R: dreamvm_messaging::Request,
-        D: Encode,
+        D: IntoDest,
     {
         let sources = BorrowedCallSources {
             destination: Some(destination),
             request: Some(request),
         };
         async move {
-            self.ensure_live().map_err(|_| {
-                crate::CallError::Apply(dreamvm_messaging::ProcessApplyError::Closed)
-            })?;
-            self.ack.fire(InitAck::Ready);
+            self.ensure_live()
+                .map_err(|_| dreamvm_messaging::ProcessCallError::Closed)?;
+            self.mailbox.ready(&self.host_op_tx, &self.ack);
             if !self.ack.wait_startup_ready().await {
-                return Err(crate::CallError::Apply(
-                    dreamvm_messaging::ProcessApplyError::Closed,
-                ));
+                return Err(dreamvm_messaging::ProcessCallError::Closed);
             }
             let (destination, request) = sources.into_parts();
-            #[cfg(not(feature = "beam"))]
-            {
-                let _ = timeout;
-                let mut incident = None;
-                for retirement in [
-                    std::panic::catch_unwind(AssertUnwindSafe(|| drop(destination))),
-                    std::panic::catch_unwind(AssertUnwindSafe(|| drop(request))),
-                ] {
-                    if let Err(later) = retirement {
-                        if incident.is_none() {
-                            incident = Some(later);
-                        } else {
-                            retire_native_home_value(later);
-                        }
-                    }
+            let destination = process_request_destination(destination.into_dest(), &self.host_op_tx)?;
+            let reference = fresh_process_ref(self.host_op_tx.identity_domain());
+            let source = prepare_process_request_source(
+                &self.host_op_tx,
+                &self.mailbox,
+                &self.pid,
+                &reference,
+                request,
+            )?;
+            let destination = match destination {
+                ProcessRequestDestination::Direct(destination) => destination,
+                ProcessRequestDestination::Resolve { module, name } => {
+                    let target = dreamvm_messaging::ProcessApplyTarget::Mfa {
+                        module: module.clone(),
+                        function: Atom::known("whereis_name"),
+                    };
+                    let arguments = dreamvm_node_substrate::ProcessApplyArguments::Prepared {
+                        arity: 1,
+                        recipe: Box::new(name.into_transfer()),
+                    };
+                    let resolved = self
+                        .apply_arguments(target, arguments, true)
+                        .await
+                        .map_err(|error| process_request_resolve_error(error, module.clone()))?;
+                    crate::node::decode_process_request_pid(resolved)?
                 }
-                if let Some(incident) = incident {
-                    self.mailbox.close();
-                    if let Err(source) = self.host_op_tx.send_selected_native_exit_source(
-                        self.pid.clone(),
-                        SelectedNativeExitSource::system_limit(),
-                    ) {
-                        crate::retire_selected_native_exit_source(source);
-                    }
-                    retire_native_home_value(incident);
-                    return Err(crate::CallError::Apply(
-                        dreamvm_messaging::ProcessApplyError::Closed,
-                    ));
-                }
-                Err(crate::CallError::Apply(
-                    dreamvm_messaging::ProcessApplyError::Unavailable,
-                ))
-            }
-            #[cfg(feature = "beam")]
-            {
-                let arguments =
-                    self.prepare_borrowed_call_arguments(destination, request, timeout)?;
-                self.apply_arguments(process_call_target(), arguments, true)
-                    .await
-                    .map_err(crate::CallError::Apply)
-                    .and_then(crate::node::decode_process_call_reply)
-            }
+            };
+            let deadline = process_request_deadline(timeout.into());
+            let reply = self
+                .mailbox
+                .process_request(
+                    &self.host_op_tx,
+                    &self.pid,
+                    reference,
+                    destination,
+                    source,
+                    deadline,
+                )
+                .await?;
+            crate::node::decode_native_process_request_reply(reply)
         }
-    }
-
-    #[cfg(feature = "beam")]
-    fn prepare_borrowed_call_arguments<D: Encode, R: Encode>(
-        &self,
-        destination: D,
-        request: R,
-        timeout: Duration,
-    ) -> Result<dreamvm_node_substrate::ProcessApplyArguments, crate::CallError> {
-        prepare_process_call_arguments(
-            &self.host_op_tx,
-            &self.mailbox,
-            &self.pid,
-            destination,
-            request,
-            timeout,
-        )
     }
 
     /// This process's pid.
@@ -310,13 +282,7 @@ impl AsyncCtx {
     /// Explicitly ack init success for a loop-less body (one that never calls
     /// [`recv`](Self::recv) before doing its work). Idempotent.
     pub fn ready(&mut self) {
-        if self
-            .mailbox
-            .ensure_live_for_effect(&self.host_op_tx)
-            .is_ok()
-        {
-            self.ack.fire(InitAck::Ready);
-        }
+        self.mailbox.ready(&self.host_op_tx, &self.ack);
     }
 
     /// Send a typed message to a pid or registered name.

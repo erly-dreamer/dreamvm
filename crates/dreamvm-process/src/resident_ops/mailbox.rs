@@ -2412,6 +2412,22 @@ impl ResidentNativeMailboxTermScope<'_, '_> {
         Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
         ResidentNativeMailboxTakeFailure,
     > {
+        if self.request_cleanup {
+            let reference = self
+                .request_ref
+                .as_ref()
+                .expect("request cleanup retains its exact request reference");
+            return self
+                .heap
+                .take_native_request_cleanup_matching_owned_with_kind(
+                    process,
+                    lease,
+                    std::slice::from_ref(reference),
+                )
+                .map(|matched| {
+                    matched.map(|(message, _, _, token)| (message, token))
+                });
+        }
         let taken = if let Some(reference) = self.request_ref.as_ref() {
             take_native_mailbox_message_owned_from(
                 process,
@@ -2451,6 +2467,7 @@ pub(super) enum NativeMailboxTakeMode<'refs> {
     System,
     Metadata,
     AliasRequest(&'refs [DreamRef]),
+    AliasRequestCleanup(&'refs [DreamRef]),
     Refs {
         refs: &'refs [DreamRef],
         strict_gen_call: bool,
@@ -2482,6 +2499,7 @@ pub(super) fn take_native_mailbox_message_owned_from(
                         ) | (
                             ResidentNativeMailboxCandidate::Refs(..),
                             NativeMailboxTakeMode::AliasRequest(..)
+                                | NativeMailboxTakeMode::AliasRequestCleanup(..)
                                 | NativeMailboxTakeMode::Refs { .. }
                                 | NativeMailboxTakeMode::System
                         )
@@ -2567,9 +2585,18 @@ pub(super) fn take_native_mailbox_message_owned_from(
                     )
                 }
                 selection @ (NativeMailboxTakeMode::AliasRequest(..)
+                | NativeMailboxTakeMode::AliasRequestCleanup(..)
                 | NativeMailboxTakeMode::Refs { .. }
                 | NativeMailboxTakeMode::System) => {
-                    let Some(candidate) = process.next_selected_native_ref_candidate()? else {
+                    let candidate = if matches!(
+                        selection,
+                        NativeMailboxTakeMode::AliasRequestCleanup(..)
+                    ) {
+                        process.next_native_request_cleanup_candidate()?
+                    } else {
+                        process.next_selected_native_ref_candidate()?
+                    };
+                    let Some(candidate) = candidate else {
                         return Ok(None);
                     };
                     let parent = process.parent.as_ref();
@@ -2600,6 +2627,12 @@ pub(super) fn take_native_mailbox_message_owned_from(
                                                 ResidentFiberReceiveSelection::AliasRequests(refs),
                                             )
                                         }
+                                        NativeMailboxTakeMode::AliasRequestCleanup(refs) => {
+                                            resident_fiber_receive_match(
+                                                message,
+                                                ResidentFiberReceiveSelection::AliasRequests(refs),
+                                            )
+                                        }
                                         NativeMailboxTakeMode::Any
                                         | NativeMailboxTakeMode::Service
                                         | NativeMailboxTakeMode::Metadata => unreachable!(),
@@ -2620,6 +2653,7 @@ pub(super) fn take_native_mailbox_message_owned_from(
                                         strict_gen_call: true,
                                         ..
                                     } | NativeMailboxTakeMode::AliasRequest(..)
+                                        | NativeMailboxTakeMode::AliasRequestCleanup(..)
                                 ) && kind == ResidentFiberReceiveMatchKind::Other
                                 {
                                     return Ok(None);

@@ -74,6 +74,145 @@ impl<D: Encode, R: Encode> Encode for ProcessCallArguments<D, R> {
     }
 }
 
+struct ProcessRequestEnvelope<'a, R> {
+    caller: &'a DreamPid,
+    reference: &'a DreamRef,
+    request: &'a R,
+}
+
+impl<R: Encode> Encode for ProcessRequestEnvelope<'_, R> {
+    fn owned_role_count(&self) -> usize {
+        self.request.owned_role_count()
+    }
+
+    fn encode<'build>(
+        &self,
+        context: &mut dreamvm_nif::EncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        let gen_call = context.atom(Atom::known("$gen_call"))?;
+        let caller = context.pid(self.caller.clone())?;
+        let alias = context.atom(Atom::known("alias"))?;
+        let reference = context.reference(self.reference.clone())?;
+        let tag = context.cons(alias, reference)?;
+        let from = context.tuple(&[caller, tag])?;
+        let request = self.request.encode(context)?;
+        context.tuple(&[gen_call, from, request])
+    }
+}
+
+pub(crate) enum ProcessRequestDestination {
+    Direct(dreamvm_node_substrate::SendDest),
+    Resolve {
+        module: Atom,
+        name: dreamvm_nif::EncodeRecipe,
+    },
+}
+
+pub(crate) fn process_request_destination(
+    destination: Dest,
+    effects: &RuntimeHostEffects,
+) -> Result<ProcessRequestDestination, dreamvm_messaging::ProcessCallError> {
+    use dreamvm_messaging::ProcessCallError;
+    use dreamvm_node_substrate::SendDest;
+
+    Ok(match destination {
+        Dest::Pid(pid) if pid.local_parts(effects.identity_domain()).is_some() => {
+            ProcessRequestDestination::Direct(SendDest::LocalPid(pid))
+        }
+        Dest::Pid(pid) => ProcessRequestDestination::Direct(SendDest::RemotePid(pid)),
+        Dest::Name(name) => ProcessRequestDestination::Direct(SendDest::LocalName(name)),
+        Dest::NameOnNode(name, node) if node == effects.live_node() => {
+            ProcessRequestDestination::Direct(SendDest::LocalName(name))
+        }
+        Dest::NameOnNode(name, node) => {
+            ProcessRequestDestination::Direct(SendDest::RemoteName { node, name })
+        }
+        Dest::Global(name) => ProcessRequestDestination::Resolve {
+            module: Atom::known("global"),
+            name,
+        },
+        Dest::Via(module, name) => ProcessRequestDestination::Resolve { module, name },
+        Dest::Alias(_) => {
+            return Err(ProcessCallError::Unroutable(
+                dreamvm_messaging::UnroutableDest,
+            ));
+        }
+    })
+}
+
+pub(crate) fn prepare_process_request_source<R: Encode>(
+    effects: &RuntimeHostEffects,
+    mailbox: &NativeMailbox,
+    pid: &DreamPid,
+    reference: &DreamRef,
+    request: R,
+) -> Result<dreamvm_nif::EncodeRecipeTransfer, dreamvm_messaging::ProcessCallError> {
+    use dreamvm_messaging::ProcessCallError;
+
+    if mailbox.ensure_live().is_err() {
+        retire_native_home_value(request);
+        return Err(ProcessCallError::Closed);
+    }
+
+    let envelope = ProcessRequestEnvelope {
+        caller: pid,
+        reference,
+        request: &request,
+    };
+    let encoded = dreamvm_nif::EncodeRecipe::try_from_borrowed_in(
+        &envelope,
+        effects.identity_domain(),
+    );
+    let retirement = std::panic::catch_unwind(AssertUnwindSafe(|| drop(request)));
+    if let Err(incident) = retirement {
+        if let Ok(recipe) = encoded {
+            retire_native_home_value(recipe);
+        }
+        close_after_request_source_panic(mailbox, effects, pid, incident);
+        return Err(ProcessCallError::Closed);
+    }
+
+    match encoded {
+        Ok(recipe) => Ok(recipe.into_transfer()),
+        Err(failure) => {
+            let (roles, rejection, incident) = failure.into_parts();
+            retire_native_home_value(roles);
+            if let Some(incident) = incident {
+                close_after_request_source_panic(mailbox, effects, pid, incident);
+                Err(ProcessCallError::Closed)
+            } else if rejection.is_some() {
+                Err(ProcessCallError::EncodingUnavailable)
+            } else {
+                unreachable!("a failed request encode retains a rejection or panic")
+            }
+        }
+    }
+}
+
+fn close_after_request_source_panic(
+    mailbox: &NativeMailbox,
+    effects: &RuntimeHostEffects,
+    pid: &DreamPid,
+    incident: Box<dyn std::any::Any + Send>,
+) {
+    mailbox.close();
+    if let Err(source) = effects.send_selected_native_exit_source(
+        pid.clone(),
+        SelectedNativeExitSource::system_limit(),
+    ) {
+        crate::retire_selected_native_exit_source(source);
+    }
+    retire_native_home_value(incident);
+}
+
+pub(crate) fn process_request_deadline(
+    timeout: dreamvm_messaging::Timeout,
+) -> Option<std::time::Instant> {
+    timeout
+        .duration()
+        .and_then(|duration| std::time::Instant::now().checked_add(duration))
+}
+
 impl<D: Encode, R: Encode> dreamvm_nif::imports::ProcessImportArguments
     for ProcessCallArguments<D, R>
 {

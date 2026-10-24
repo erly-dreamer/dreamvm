@@ -504,6 +504,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             NativeMailboxTakeMode::Any,
             NativeMailboxOutput::Message(None),
             None,
+            false,
         )
     }
 
@@ -525,7 +526,59 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             NativeMailboxTakeMode::Any,
             NativeMailboxOutput::Message(None),
             Some(request_ref),
+            false,
         )
+    }
+
+    /// Detach one correlated reply or DOWN from the frozen ordinary cleanup prefix.
+    #[doc(hidden)]
+    pub fn take_native_request_cleanup_message_owned(
+        &mut self,
+        pid: &Pid,
+        request_ref: DreamRef,
+    ) -> Result<
+        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
+        ResidentNativeMailboxTakeFailure,
+    > {
+        self.take_native_mailbox_message_with_selection(
+            pid,
+            NativeMailboxTakeMode::Any,
+            NativeMailboxOutput::Message(None),
+            Some(request_ref),
+            true,
+        )
+    }
+
+    /// Freeze the original resident inbox prefix for finite request retirement.
+    #[doc(hidden)]
+    pub fn begin_native_request_cleanup(&mut self, pid: &Pid) -> bool {
+        self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.begin_native_request_cleanup();
+            true
+        })
+    }
+
+    /// Whether an accepted deferred publication remains in the frozen prefix.
+    #[doc(hidden)]
+    pub fn native_request_cleanup_has_deferred(&self, pid: &Pid) -> bool {
+        self.read_process(pid, |process| {
+            process.is_some_and(Process::native_request_cleanup_has_deferred)
+        })
+    }
+
+    /// Release the finite prefix after request cleanup and receive settlement.
+    #[doc(hidden)]
+    pub fn finish_native_request_cleanup(&mut self, pid: &Pid) -> bool {
+        self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return false;
+            };
+            process.finish_native_request_cleanup();
+            true
+        })
     }
 
     /// Detach one service message with its original-parent classification.
@@ -554,6 +607,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             mode,
             NativeMailboxOutput::Message(Some(&mut kind)),
             None,
+            false,
         )
         .map(|message| message.map(|(message, token)| (message, token, kind)))
     }
@@ -570,6 +624,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             NativeMailboxTakeMode::Metadata,
             NativeMailboxOutput::Metadata(&mut metadata),
             None,
+            false,
         )?;
         Ok(metadata)
     }
@@ -580,6 +635,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         purpose: NativeMailboxTakeMode<'static>,
         output: NativeMailboxOutput<'call>,
         request_ref: Option<DreamRef>,
+        request_cleanup: bool,
     ) -> Result<
         Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
         ResidentNativeMailboxTakeFailure,
@@ -596,6 +652,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
                 heap,
                 purpose,
                 request_ref,
+                request_cleanup,
                 output,
             },
         )

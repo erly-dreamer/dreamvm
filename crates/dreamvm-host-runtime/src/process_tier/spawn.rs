@@ -78,6 +78,7 @@ pub(super) async fn drive_async(
     host_op_tx: RuntimeHostEffects,
     pid: DreamPid,
     service: String,
+    mailbox: Arc<NativeMailbox>,
 ) {
     use futures_util::FutureExt as _;
     let outcome = match AssertUnwindSafe(fut).catch_unwind().await {
@@ -85,6 +86,9 @@ pub(super) async fn drive_async(
         Ok(Err(reason)) => Err(TaskFault::Exit(reason)),
         Err(payload) => Err(task_fault_from_panic(payload)),
     };
+    // A dropped receive or request still owns cleanup at the resident. Do not
+    // publish init readiness or a terminal until that exact owner is idle.
+    let _ = mailbox.wait_owner_idle(&host_op_tx).await;
     let Some(reason) = select_terminal_reason(outcome, &latch, &service) else {
         return;
     };
@@ -434,7 +438,7 @@ pub(crate) fn async_spawn_factory(
                         .expect("an activated async process retains its resource owner");
                     let ctx = AsyncCtx {
                         pid: task_pid.clone(),
-                        mailbox,
+                        mailbox: Arc::clone(&mailbox),
                         ack: task_latch.clone(),
                         host_op_tx: host_op_tx.clone(),
                         kernel_mask: KernelMask::EMPTY,
@@ -458,7 +462,7 @@ pub(crate) fn async_spawn_factory(
                             return;
                         }
                     };
-                    drive_async(fut, task_latch, host_op_tx, task_pid, service).await;
+                    drive_async(fut, task_latch, host_op_tx, task_pid, service, mailbox).await;
                 };
                 let drive = crate::supervise::AccountedFuture::new(drive, accounting);
                 drive.await;
@@ -578,13 +582,16 @@ pub(crate) fn thread_spawn_factory(
                         .expect("an activated thread process retains its resource owner");
                     let ctx = ThreadCtx {
                         pid: thread_pid.clone(),
-                        mailbox,
+                        mailbox: Arc::clone(&mailbox),
                         ack: thread_latch.clone(),
                         host_op_tx: host_op_tx.clone(),
                         kernel_mask: KernelMask::EMPTY,
                         resource_owner,
                     };
                     let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| body(ctx)));
+                    // Keep this process's OS thread and pool permit until any
+                    // canceled resident receive has completed owner cleanup.
+                    let _ = mailbox.wait_owner_idle_blocking(&host_op_tx);
                     // Publish termination only after replacement capacity is
                     // available. Otherwise a supervisor can observe this
                     // process's exit while its thread still holds the permit

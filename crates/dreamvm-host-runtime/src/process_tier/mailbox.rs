@@ -90,6 +90,7 @@ pub(super) struct NativeMailboxState {
     pub(super) scope_waker: Option<std::task::Waker>,
     idle_waker: Option<std::task::Waker>,
     pub(super) owner_prompt: Option<NativeOwnerPrompt>,
+    pending_ready: Option<AckLatch>,
 }
 
 /// The actual outstanding owner prompt, acknowledged only by endpoint service.
@@ -103,6 +104,7 @@ pub(super) struct NativeOwnerPrompt {
 pub(super) enum NativeReceivePurpose {
     Message,
     Request,
+    ProcessRequest,
     Service,
     System,
     SysMetadata,
@@ -134,12 +136,35 @@ pub(super) struct NativeReceiveRequest {
     generation: u64,
     purpose: NativeReceivePurpose,
     request_ref: Option<DreamRef>,
+    process_control: Option<Arc<dreamvm_node_substrate::ProcessRequestControl>>,
     deadline: Option<std::time::Instant>,
     probe: bool,
     claimed: bool,
     cancelled: bool,
     pub(super) result: Option<Result<NativeReceiveReply, RecvTimeout>>,
     waker: Option<std::task::Waker>,
+}
+
+pub(super) struct NativeProcessRequestGuard<'a> {
+    mailbox: &'a NativeMailbox,
+    effects: &'a RuntimeHostEffects,
+    control: Arc<dreamvm_node_substrate::ProcessRequestControl>,
+    armed: bool,
+}
+
+impl NativeProcessRequestGuard<'_> {
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for NativeProcessRequestGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.control.cancel();
+            self.mailbox.prompt_owner(self.effects);
+        }
+    }
 }
 
 pub(super) struct NativeReceiveGuard<'a> {
@@ -150,7 +175,7 @@ pub(super) struct NativeReceiveGuard<'a> {
 
 impl Drop for NativeReceiveGuard<'_> {
     fn drop(&mut self) {
-        let (retired, wake) = {
+        let (retired, wake, ready) = {
             let mut state = self
                 .mailbox
                 .state
@@ -166,17 +191,21 @@ impl Drop for NativeReceiveGuard<'_> {
                     .as_ref()
                     .is_some_and(|request| request.result.is_some())
                 {
-                    (state.request.take(), state.idle_waker.take())
+                    (
+                        state.request.take(),
+                        state.idle_waker.take(),
+                        state.pending_ready.take(),
+                    )
                 } else {
                     let request = state
                         .request
                         .as_mut()
                         .expect("the matching receive intent remains installed");
                     request.cancelled = true;
-                    (None, request.waker.take())
+                    (None, request.waker.take(), None)
                 }
             } else {
-                (None, state.idle_waker.take())
+                (None, state.idle_waker.take(), state.pending_ready.take())
             }
         };
         // A pending intent remains as a tombstone until the scheduler cancels
@@ -185,6 +214,9 @@ impl Drop for NativeReceiveGuard<'_> {
         retire_native_home_value(retired);
         if let Some(waker) = wake {
             wake_without_unwind(waker);
+        }
+        if let Some(ack) = ready {
+            ack.fire(InitAck::Ready);
         }
         self.mailbox.prompt_owner(self.effects);
     }
@@ -232,12 +264,27 @@ impl NativeMailbox {
         Ok(())
     }
 
-    pub(super) fn ensure_live_for_effect(
-        &self,
-        effects: &RuntimeHostEffects,
-    ) -> Result<(), ProcessEffectError> {
-        self.wait_owner_idle_for_effect(effects)?;
-        self.ensure_live()
+    /// Acknowledge readiness immediately when the endpoint is idle. If a
+    /// canceled receive still belongs to the resident owner, let that owner
+    /// acknowledge readiness after it retires the exact receive first.
+    pub(super) fn ready(&self, effects: &RuntimeHostEffects, ack: &AckLatch) {
+        let (ready_now, retired) = {
+            let mut state = self.state.lock().expect("native context poisoned");
+            if state.closed {
+                return;
+            }
+            if state.request.is_none() {
+                (true, None)
+            } else {
+                (false, state.pending_ready.replace(ack.clone()))
+            }
+        };
+        retire_native_home_value(retired);
+        if ready_now {
+            ack.fire(InitAck::Ready);
+        } else {
+            self.prompt_owner(effects);
+        }
     }
 
     pub(crate) async fn receive(
@@ -279,6 +326,204 @@ impl NativeMailbox {
         })
         .await
         .map(NativeReceiveReply::into_message)
+    }
+
+    pub(crate) async fn process_request(
+        self: &Arc<Self>,
+        effects: &RuntimeHostEffects,
+        pid: &DreamPid,
+        reference: DreamRef,
+        destination: dreamvm_node_substrate::SendDest,
+        source: dreamvm_nif::EncodeRecipeTransfer,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<OwnedTerm, dreamvm_messaging::ProcessCallError> {
+        self.wait_owner_idle(effects)
+            .await
+            .map_err(|_| dreamvm_messaging::ProcessCallError::Closed)?;
+        let (mut guard, receive) = self.begin_process_request(
+            effects,
+            pid,
+            reference,
+            destination,
+            source,
+            deadline,
+        )?;
+        let mut receive = Box::pin(receive);
+        let mut timer = deadline.map(|deadline| Box::pin(tokio::time::sleep_until(deadline.into())));
+        let result = std::future::poll_fn(|context| {
+            if let Some(sleep) = timer.as_mut()
+                && sleep.as_mut().poll(context).is_ready()
+            {
+                timer = None;
+                self.prompt_owner(effects);
+            }
+            match receive.as_mut().poll(context) {
+                std::task::Poll::Ready(result) => std::task::Poll::Ready(
+                    result.unwrap_or(Err(dreamvm_messaging::ProcessCallError::Closed)),
+                ),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await;
+        guard.disarm();
+        self.wait_owner_idle(effects)
+            .await
+            .map_err(|_| dreamvm_messaging::ProcessCallError::Closed)?;
+        result
+    }
+
+    pub(crate) fn process_request_blocking(
+        self: &Arc<Self>,
+        effects: &RuntimeHostEffects,
+        pid: &DreamPid,
+        reference: DreamRef,
+        destination: dreamvm_node_substrate::SendDest,
+        source: dreamvm_nif::EncodeRecipeTransfer,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<OwnedTerm, dreamvm_messaging::ProcessCallError> {
+        self.wait_owner_idle_blocking(effects)
+            .map_err(|_| dreamvm_messaging::ProcessCallError::Closed)?;
+        let (mut guard, receive) = self.begin_process_request(
+            effects,
+            pid,
+            reference,
+            destination,
+            source,
+            deadline,
+        )?;
+        let mut receive = Box::pin(receive);
+        let waker = std::task::Waker::from(Arc::new(crate::node::ThreadWake(std::thread::current())));
+        let mut context = std::task::Context::from_waker(&waker);
+        let mut prompted = false;
+        let result = loop {
+            if let std::task::Poll::Ready(result) = receive.as_mut().poll(&mut context) {
+                break result.unwrap_or(Err(dreamvm_messaging::ProcessCallError::Closed));
+            }
+            if !prompted && deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                prompted = true;
+                self.prompt_owner(effects);
+            }
+            match deadline.filter(|_| !prompted) {
+                Some(deadline) => std::thread::park_timeout(
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                ),
+                None => std::thread::park(),
+            }
+        };
+        guard.disarm();
+        self.wait_owner_idle_blocking(effects)
+            .map_err(|_| dreamvm_messaging::ProcessCallError::Closed)?;
+        result
+    }
+
+    fn begin_process_request<'a>(
+        &'a self,
+        effects: &'a RuntimeHostEffects,
+        pid: &DreamPid,
+        reference: DreamRef,
+        destination: dreamvm_node_substrate::SendDest,
+        source: dreamvm_nif::EncodeRecipeTransfer,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<
+        (
+            NativeProcessRequestGuard<'a>,
+            tokio::sync::oneshot::Receiver<Result<OwnedTerm, dreamvm_messaging::ProcessCallError>>,
+        ),
+        dreamvm_messaging::ProcessCallError,
+    > {
+        let mut publication = Some((destination, source));
+        let admission = {
+            let mut state = self.state.lock().expect("native context poisoned");
+            if state.closed {
+                None
+            } else {
+                assert!(
+                    state.request.is_none(),
+                    "one process context admits one request intent"
+                );
+                state.generation = state
+                    .generation
+                    .checked_add(1)
+                    .expect("process operation generation exhausted");
+                let generation = state.generation;
+                let control = dreamvm_node_substrate::ProcessRequestControl::new(generation);
+                let (ack, receive) = dreamvm_node_substrate::ProcessRequestAck::channel();
+                state.request = Some(NativeReceiveRequest {
+                    generation,
+                    purpose: NativeReceivePurpose::ProcessRequest,
+                    request_ref: Some(reference.clone()),
+                    process_control: Some(Arc::clone(&control)),
+                    deadline,
+                    probe: false,
+                    claimed: false,
+                    cancelled: false,
+                    result: None,
+                    waker: None,
+                });
+                let (destination, source) = publication
+                    .take()
+                    .expect("one request source is installed after admission");
+                let request = dreamvm_node_substrate::ProcessRequest {
+                    generation,
+                    reference,
+                    destination,
+                    source,
+                    deadline,
+                    control: Arc::clone(&control),
+                    ack,
+                };
+                Some((generation, control, request, receive))
+            }
+        };
+        let Some((generation, control, request, receive)) = admission else {
+            retire_native_home_value(publication);
+            return Err(dreamvm_messaging::ProcessCallError::Closed);
+        };
+        let guard = NativeProcessRequestGuard {
+            mailbox: self,
+            effects,
+            control,
+            armed: true,
+        };
+        let mut guard = guard;
+        if effects
+            .send(HostOp::RequestInProcess {
+                pid: pid.clone(),
+                request,
+            })
+            .is_err()
+        {
+            guard.disarm();
+            self.rollback_process_request(generation);
+            return Err(dreamvm_messaging::ProcessCallError::Closed);
+        }
+        Ok((guard, receive))
+    }
+
+    fn rollback_process_request(&self, generation: u64) {
+        let (request, idle_waker, pending_ready) = {
+            let mut state = self.state.lock().expect("native context poisoned");
+            if state
+                .request
+                .as_ref()
+                .is_some_and(|request| request.generation == generation)
+            {
+                (
+                    state.request.take(),
+                    state.idle_waker.take(),
+                    state.pending_ready.take(),
+                )
+            } else {
+                (None, None, None)
+            }
+        };
+        retire_native_home_value(request);
+        if let Some(waker) = idle_waker {
+            wake_without_unwind(waker);
+        }
+        if let Some(ack) = pending_ready {
+            ack.fire(InitAck::Ready);
+        }
     }
 
     pub(crate) async fn receive_service(
@@ -354,7 +599,7 @@ impl NativeMailbox {
         waker: &std::task::Waker,
     ) -> std::task::Poll<Result<NativeReceiveReply, RecvTimeout>> {
         let mut retired_waker = Some(waker.clone());
-        let (poll, retired_request, idle_waker) = {
+        let (poll, retired_request, idle_waker, pending_ready) = {
             let mut state = self.state.lock().expect("native receive endpoint poisoned");
             let request = state
                 .request
@@ -374,6 +619,7 @@ impl NativeMailbox {
                     std::task::Poll::Ready(result),
                     Some(request),
                     state.idle_waker.take(),
+                    state.pending_ready.take(),
                 )
             } else {
                 std::mem::swap(
@@ -384,13 +630,16 @@ impl NativeMailbox {
                         .waker,
                     &mut retired_waker,
                 );
-                (std::task::Poll::Pending, None, None)
+                (std::task::Poll::Pending, None, None, None)
             }
         };
         retire_native_home_value(retired_request);
         retire_native_home_value(retired_waker);
         if let Some(waker) = idle_waker {
             wake_without_unwind(waker);
+        }
+        if let Some(ack) = pending_ready {
+            ack.fire(InitAck::Ready);
         }
         poll
     }
@@ -400,15 +649,19 @@ impl NativeMailbox {
         effects: &RuntimeHostEffects,
     ) -> Result<(), RecvTimeout> {
         std::future::poll_fn(|context| {
-            let mut state = self.state.lock().expect("native context poisoned");
-            if state.closed {
-                return std::task::Poll::Ready(Err(RecvTimeout::Closed));
-            }
-            if state.request.is_none() {
-                return std::task::Poll::Ready(Ok(()));
-            }
-            state.idle_waker = Some(context.waker().clone());
-            drop(state);
+            let retired_waker = {
+                let mut state = self.state.lock().expect("native context poisoned");
+                if state.closed {
+                    return std::task::Poll::Ready(Err(RecvTimeout::Closed));
+                }
+                if state.request.is_none() {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                state.idle_waker.replace(context.waker().clone())
+            };
+            // A Waker may own arbitrary executor state. Retire it after the
+            // endpoint lock is released.
+            retire_native_home_value(retired_waker);
             self.prompt_owner(effects);
             std::task::Poll::Pending
         })
@@ -422,26 +675,20 @@ impl NativeMailbox {
         let waker =
             std::task::Waker::from(Arc::new(crate::node::ThreadWake(std::thread::current())));
         loop {
-            let mut state = self.state.lock().expect("native context poisoned");
-            if state.closed {
-                return Err(RecvTimeout::Closed);
-            }
-            if state.request.is_none() {
-                return Ok(());
-            }
-            state.idle_waker = Some(waker.clone());
-            drop(state);
+            let retired_waker = {
+                let mut state = self.state.lock().expect("native context poisoned");
+                if state.closed {
+                    return Err(RecvTimeout::Closed);
+                }
+                if state.request.is_none() {
+                    return Ok(());
+                }
+                state.idle_waker.replace(waker.clone())
+            };
+            retire_native_home_value(retired_waker);
             self.prompt_owner(effects);
             std::thread::park();
         }
-    }
-
-    pub(super) fn wait_owner_idle_for_effect(
-        &self,
-        effects: &RuntimeHostEffects,
-    ) -> Result<(), ProcessEffectError> {
-        self.wait_owner_idle_blocking(effects)
-            .map_err(|_| ProcessEffectError::ProcessGone)
     }
 
     pub(crate) async fn apply(
@@ -523,6 +770,7 @@ impl NativeMailbox {
                 generation,
                 purpose,
                 request_ref,
+                process_control: None,
                 deadline,
                 probe,
                 claimed: false,
@@ -646,7 +894,7 @@ impl NativeMailbox {
     }
 
     pub(crate) fn close(&self) {
-        let (receive, scope, idle, prompt) = {
+        let (receive, scope, idle, prompt, pending_ready) = {
             let mut state = self.state.lock().expect("native receive endpoint poisoned");
             state.closed = true;
             let receive = state
@@ -658,9 +906,11 @@ impl NativeMailbox {
                 state.scope_waker.take(),
                 state.idle_waker.take(),
                 state.owner_prompt.take(),
+                state.pending_ready.take(),
             )
         };
         retire_native_home_value(prompt);
+        retire_native_home_value(pending_ready);
         for waker in [receive, scope, idle].into_iter().flatten() {
             wake_without_unwind(waker);
         }
@@ -702,6 +952,30 @@ impl RustProcess for TaskBridge {
             .state
             .lock()
             .expect("native receive endpoint poisoned");
+        if let Some(control) = state
+            .request
+            .as_ref()
+            .and_then(|request| request.process_control.as_ref())
+        {
+            if !control.is_idle() {
+                return Ok(None);
+            }
+            let request = state.request.take();
+            let idle_waker = state.idle_waker.take();
+            let pending_ready = state.pending_ready.take();
+            if let Some(prompt) = state.owner_prompt.as_ref() {
+                prompt.ack.complete(Ok(ProcessEffectOutcome::Done));
+            }
+            drop(state);
+            retire_native_home_value(request);
+            if let Some(waker) = idle_waker {
+                wake_without_unwind(waker);
+            }
+            if let Some(ack) = pending_ready {
+                ack.fire(InitAck::Ready);
+            }
+            return Ok(None);
+        }
         let generation = state.request.as_ref().map(|request| request.generation);
         let cancelled = state
             .request
@@ -724,6 +998,7 @@ impl RustProcess for TaskBridge {
         {
             let request = state.request.take();
             let idle_waker = state.idle_waker.take();
+            let pending_ready = state.pending_ready.take();
             if let Some(prompt) = state.owner_prompt.as_ref() {
                 // The endpoint is idle only after the exact in-flight receive
                 // preparation has been canceled above.
@@ -734,6 +1009,9 @@ impl RustProcess for TaskBridge {
             if let Some(waker) = idle_waker {
                 wake_without_unwind(waker);
             }
+            if let Some(ack) = pending_ready {
+                ack.fire(InitAck::Ready);
+            }
             return Ok(None);
         }
         if let Some(prompt) = state.owner_prompt.as_ref() {
@@ -742,10 +1020,18 @@ impl RustProcess for TaskBridge {
             prompt.ack.complete(Ok(ProcessEffectOutcome::Done));
         }
         let Some(request) = state.request.as_mut() else {
+            let pending_ready = state.pending_ready.take();
             if let Some(waker) = state.idle_waker.take() {
                 drop(state);
+                if let Some(ack) = pending_ready {
+                    ack.fire(InitAck::Ready);
+                }
                 wake_without_unwind(waker);
                 return Ok(None);
+            }
+            drop(state);
+            if let Some(ack) = pending_ready {
+                ack.fire(InitAck::Ready);
             }
             return Ok(None);
         };
@@ -776,6 +1062,9 @@ impl RustProcess for TaskBridge {
                     .expect("a request receive retains its exact reference")
                     .clone(),
             ),
+            NativeReceivePurpose::ProcessRequest => {
+                unreachable!("the kernel owns an admitted process request")
+            }
             NativeReceivePurpose::SysMetadata => {
                 match residents.take_native_sys_metadata_owned(pid) {
                     Ok(Some(metadata)) => {

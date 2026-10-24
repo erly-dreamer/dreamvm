@@ -140,6 +140,7 @@ struct PendingSelectedHostOperation {
     reason = "move the original FIFO operation without allocating another holder"
 )]
 enum PendingSelectedHostOperationState {
+    Request,
     #[cfg(feature = "beam")]
     Send(PendingSelectedRustHostSend),
     HostedExit(PendingSelectedHostedExit),
@@ -548,6 +549,7 @@ impl HostAttachmentPhase {
 }
 
 struct HostAttachmentEntry {
+    pending_request: Option<Box<crate::process_kernel::ResidentRequest>>,
     #[cfg(feature = "beam")]
     native_apply_generation: u64,
     key: HostAttachmentKey,
@@ -609,6 +611,7 @@ impl RustHostAttachmentRootAuthority<'_> {
 
     pub(crate) fn retain(&self) {
         let HostAttachmentEntry {
+            pending_request: _,
             #[cfg(feature = "beam")]
                 native_apply_generation: _,
             key: _,
@@ -885,6 +888,7 @@ impl HostAttachmentStore {
             .as_ref()
             .filter(|head| head.key == key)?;
         match &head.state {
+            PendingSelectedHostOperationState::Request => None,
             PendingSelectedHostOperationState::HostedExit(pending) => Some(pending),
             #[cfg(feature = "beam")]
             PendingSelectedHostOperationState::Send(_) => None,
@@ -894,6 +898,7 @@ impl HostAttachmentStore {
     fn selected_send_key(&self) -> Option<HostAttachmentKey> {
         let head = self.ordered_operation.as_ref()?;
         match head.state {
+            PendingSelectedHostOperationState::Request => None,
             #[cfg(feature = "beam")]
             PendingSelectedHostOperationState::Send(_) => Some(head.key),
             PendingSelectedHostOperationState::HostedExit(_) => None,
@@ -1011,6 +1016,7 @@ impl HostAttachmentStore {
             "a prepared Rust host cannot replace a live attachment"
         );
         self.install_entry(HostAttachmentEntry {
+            pending_request: None,
             #[cfg(feature = "beam")]
             native_apply_generation: 0,
             key: prepared.key,
@@ -1041,6 +1047,7 @@ impl HostAttachmentStore {
             "a prepared Rust host cannot replace a live attachment"
         );
         self.install_entry(HostAttachmentEntry {
+            pending_request: None,
             #[cfg(feature = "beam")]
             native_apply_generation: 0,
             key: prepared.key,
@@ -1516,6 +1523,53 @@ impl HostAttachmentStore {
         self.ordered_operation.is_some()
     }
 
+    /// Install the request in this home, retaining the existing trusted FIFO
+    /// cutoff until its alias, monitor and original send have been admitted.
+    pub(crate) fn install_request(
+        &mut self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+        request: Box<crate::process_kernel::ResidentRequest>,
+    ) -> Result<(), Box<crate::process_kernel::ResidentRequest>> {
+        if self.ordered_operation.is_some() {
+            return Err(request);
+        }
+        let Some(entry) = self.entry_for_pid_mut(pid).filter(|entry| {
+            entry.key.directory_generation() == directory
+                && matches!(entry.phase, HostAttachmentPhase::Active(_))
+                && entry.pending_request.is_none()
+        }) else {
+            return Err(request);
+        };
+        let key = entry.key;
+        entry.pending_request = Some(request);
+        self.ordered_operation = Some(PendingSelectedHostOperation {
+            key,
+            state: PendingSelectedHostOperationState::Request,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn take_request(&mut self, pid: &Pid) -> Option<Box<crate::process_kernel::ResidentRequest>> {
+        self.entry_for_pid_mut(pid)?.pending_request.take()
+    }
+
+    pub(crate) fn restore_request(&mut self, pid: &Pid, request: Box<crate::process_kernel::ResidentRequest>) -> Result<(), Box<crate::process_kernel::ResidentRequest>> {
+        let Some(entry) = self.entry_for_pid_mut(pid) else { return Err(request) };
+        assert!(entry.pending_request.is_none(), "one native home owns one request transaction");
+        entry.pending_request = Some(request);
+        Ok(())
+    }
+
+    pub(crate) fn release_request_admission(&mut self, pid: &Pid) {
+        let Some(entry) = self.entry_for_pid(pid) else { return };
+        if self.ordered_operation.as_ref().is_some_and(|head| {
+            head.key == entry.key && matches!(head.state, PendingSelectedHostOperationState::Request)
+        }) {
+            self.ordered_operation = None;
+        }
+    }
+
     /// Identify the selected hosted exit currently blocking later HostOps.
     pub(crate) fn selected_hosted_exit_identity(
         &self,
@@ -1666,6 +1720,7 @@ impl HostAttachmentStore {
             .expect("the selected operation remains owned");
         let pending = match head.state {
             PendingSelectedHostOperationState::HostedExit(pending) => pending,
+            PendingSelectedHostOperationState::Request => unreachable!("the selected head is a hosted exit"),
             #[cfg(feature = "beam")]
             PendingSelectedHostOperationState::Send(_) => {
                 unreachable!("the selected head is a hosted exit")
@@ -1767,6 +1822,7 @@ impl HostAttachmentStore {
             .expect("the exact hosted exit remains selected");
         let pending = match head.state {
             PendingSelectedHostOperationState::HostedExit(pending) => pending,
+            PendingSelectedHostOperationState::Request => unreachable!("the selected head is a hosted exit"),
             #[cfg(feature = "beam")]
             PendingSelectedHostOperationState::Send(_) => {
                 unreachable!("the exact head is a hosted exit")
@@ -1800,6 +1856,7 @@ impl HostAttachmentStore {
             .expect("the selected operation remains owned");
         let pending = match head.state {
             PendingSelectedHostOperationState::Send(pending) => pending,
+            PendingSelectedHostOperationState::Request => unreachable!("the selected head is a send"),
             PendingSelectedHostOperationState::HostedExit(_) => {
                 unreachable!("the selected head is a send")
             }

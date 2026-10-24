@@ -456,6 +456,7 @@ pub struct SelectedHostSendSource {
 }
 
 enum SelectedHostSendSourceKind {
+    Recipe(Option<dreamvm_nif::EncodeRecipeTransfer>),
     Etf(dreamvm_etf::SelectedEtfTermBuildRecipe),
     Typed(SelectedNodeSource),
     Reply(SelectedNodeSource),
@@ -697,6 +698,11 @@ impl core::fmt::Debug for SelectedHostedExitSource {
 }
 
 impl SelectedHostSendSource {
+    /// Retain the original caller-sealed recipe until owner send preflight.
+    #[doc(hidden)]
+    pub fn from_recipe_transfer(source: dreamvm_nif::EncodeRecipeTransfer) -> Self {
+        Self { source: SelectedHostSendSourceKind::Recipe(Some(source)) }
+    }
     /// Compile one structurally validated ETF value into a bounded semantic
     /// source before it becomes visible to the scheduler.
     #[doc(hidden)]
@@ -765,6 +771,10 @@ impl SelectedHostSendSource {
         identity_domain: Option<&VmIdentityDomain>,
     ) -> SelectedHostSendPreparation {
         match &mut self.source {
+            SelectedHostSendSourceKind::Recipe(source) => {
+                let (owned, plan) = source.take().expect("one original recipe is prepared once").restore().into_parts();
+                SelectedHostSendPreparation::Ready { owned, plan, retirement_incident: false }
+            }
             SelectedHostSendSourceKind::Etf(recipe) => match recipe.prepare_plan() {
                 Ok(plan) => SelectedHostSendPreparation::Ready {
                     owned: Vec::new(),
@@ -856,6 +866,9 @@ impl SelectedHostSendSource {
     #[doc(hidden)]
     pub fn retire_with_incident(self) -> Option<dreamvm_messaging::SelectedNodeReplyPanic> {
         match self.source {
+            SelectedHostSendSourceKind::Recipe(source) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))).err()
+            }
             SelectedHostSendSourceKind::Etf(recipe) => {
                 drop(recipe);
                 None
@@ -2371,6 +2384,13 @@ pub enum HostOp {
         /// Owned arguments and original continuation completion.
         request: crate::ProcessApplyRequest,
     },
+    /// Admit one owner-managed request after earlier trusted FIFO effects.
+    RequestInProcess {
+        /// Original resident caller.
+        pid: Pid,
+        /// Exact request, cancellation seat and completion custody.
+        request: crate::ProcessRequest,
+    },
     /// Abandon one exact apply and terminalize its process context.
     CancelProcessApply {
         /// Applying resident.
@@ -2823,6 +2843,11 @@ pub enum ResidentHostOp {
         /// Owned target, arguments and original completion.
         request: crate::ProcessApplyRequest,
     },
+    /// Admit one request under this exact resident generation.
+    RequestInProcess {
+        /// Original resolved request and cancellation custody.
+        request: crate::ProcessRequest,
+    },
     /// Terminalize an abandoned exact same-process application.
     CancelProcessApply {
         /// Exact context operation identity.
@@ -2999,6 +3024,7 @@ impl ResidentHostOp {
             },
 
             Self::ApplyInProcess { request } => HostOp::ApplyInProcess { pid, request },
+            Self::RequestInProcess { request } => HostOp::RequestInProcess { pid, request },
             Self::CancelProcessApply { generation } => {
                 HostOp::CancelProcessApply { pid, generation }
             }
@@ -3127,6 +3153,9 @@ impl ResidentHostOp {
 
             Self::ApplyInProcess { request } => {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(request)));
+            }
+            Self::RequestInProcess { request } => {
+                request.reject(dreamvm_messaging::ProcessCallError::Closed)
             }
             Self::CancelProcessApply { .. } => {}
             Self::ApplyMfa { source, .. } => retire_selected_apply_mfa_source(source),

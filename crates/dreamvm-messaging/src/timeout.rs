@@ -1,0 +1,44 @@
+//! Shared timeout input for native process request operations.
+
+use std::time::Duration;
+
+/// A finite timeout or an unbounded wait.
+///
+/// Pass a [`Duration`] for a finite deadline. Use [`Timeout::infinity`] to
+/// wait without a deadline. Nonzero fractional milliseconds round up when a
+/// scheduler converts the timeout, so the wait does not end early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeout(Option<Duration>);
+
+impl Timeout {
+    /// Wait without a deadline.
+    pub const fn infinity() -> Self {
+        Self(None)
+    }
+
+    /// Return the finite duration, or `None` for an unbounded wait.
+    #[must_use]
+    pub const fn duration(self) -> Option<Duration> {
+        self.0
+    }
+
+    /// Lower the timeout to the relative millisecond value used by the
+    /// scheduler. Nonzero fractions round up and values saturate.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn as_relative_ms(self) -> Option<u64> {
+        self.0.map(|duration| {
+            if duration.is_zero() {
+                return 0;
+            }
+            let millis = duration.as_nanos().div_ceil(1_000_000);
+            u64::try_from(millis).unwrap_or(u64::MAX)
+        })
+    }
+}
+
+impl From<Duration> for Timeout {
+    fn from(duration: Duration) -> Self {
+        Self(Some(duration))
+    }
+}

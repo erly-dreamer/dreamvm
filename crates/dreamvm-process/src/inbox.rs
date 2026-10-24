@@ -1152,6 +1152,10 @@ pub struct Inbox {
     /// Visible inner message queues, distinct from the fetched middle prefix.
     receive_inner_end: usize,
     priority_receive_inner_end: usize,
+    /// Fixed ordinary Inbox prefix admitted after request alias shutdown.
+    /// Positions follow the same physical insertion/removal law as receives;
+    /// later arrivals and the independent priority lane cannot extend it.
+    native_request_cleanup_end: Option<usize>,
     /// Packed count of [`InboxEntry::Message`] entries and the exact number of
     /// in-place term slots [`Self::visit_roots_mut`] will expose from on-heap
     /// messages and their live sequence-trace labels.
@@ -1327,6 +1331,7 @@ impl Inbox {
             priority_receive_private_end: 0,
             receive_inner_end: 0,
             priority_receive_inner_end: 0,
+            native_request_cleanup_end: None,
 
             message_counts: InboxMessageCounts::default(),
             deferred_message_count: 0,
@@ -1806,6 +1811,7 @@ impl Inbox {
             };
             let signal = matches!(entry, InboxEntry::Signal(_));
             self.entries.insert(index, entry);
+            self.adjust_native_request_cleanup_for_insertion(index);
             if index < self.save_ptr {
                 self.save_ptr += 1;
             }
@@ -2157,6 +2163,78 @@ impl Inbox {
             ordinary: 0,
             generation: self.receive_generation()?,
         })
+    }
+
+    /// Freeze already published ordinary mail for one owner-managed request
+    /// cleanup. Retrying admission preserves the original cutoff. Deferred
+    /// payload placeholders already in this prefix retain their positions.
+    #[doc(hidden)]
+    pub fn begin_native_request_cleanup(&mut self) -> bool {
+        if self.native_request_cleanup_end.is_some() {
+            return false;
+        }
+        // Place the already normalized suffix behind the same owner fetch
+        // frontier. Later Arrival fronts insert at or beyond this cutoff;
+        // they cannot be moved into the old cleanup prefix.
+        self.fetch_normalized_receive_prefix();
+        self.native_request_cleanup_end = Some(self.entries.len());
+        true
+    }
+
+    /// Release the finite prefix after its matching replies have passed
+    /// through ordinary receive and trace settlement.
+    #[doc(hidden)]
+    pub fn finish_native_request_cleanup(&mut self) {
+        self.native_request_cleanup_end = None;
+    }
+
+    /// An accepted payload in the cleanup prefix still needs its original
+    /// deferred publication. Absence of a visible match is not completion
+    /// while such a placeholder remains.
+    #[doc(hidden)]
+    pub fn native_request_cleanup_has_deferred(&self) -> bool {
+        self.native_request_cleanup_end.is_some_and(|end| {
+            self.entries.iter().take(end).any(|entry| matches!(entry,
+                InboxEntry::Signal(signal) if matches!(signal.as_ref(), Signal::DeferredMessage { .. })))
+        })
+    }
+
+    /// Scan only the frozen ordinary prefix. Priority mail is never selected
+    /// by request retirement, even when it carries a correlated tag.
+    pub(crate) fn next_native_request_cleanup_candidate(
+        &self,
+        cursor: &mut ResidentMailboxAwaitCursor,
+    ) -> Result<Option<ResidentMailboxAwaitCandidate>, ResidentReceiveCandidateRejection> {
+        let Some(end) = self.native_request_cleanup_end else {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        };
+        let generation = self.receive_generation()?;
+        if cursor.generation != generation {
+            cursor.ordinary = 0;
+            cursor.generation = generation;
+        }
+        for index in cursor.ordinary..end {
+            match &self.entries[index] {
+                InboxEntry::Message { .. } => {
+                    let candidate = ResidentMailboxAwaitCandidate {
+                        lane: ResidentReceiveLane::Ordinary,
+                        index,
+                        generation,
+                    };
+                    self.validate_resident_mailbox_await_candidate(&candidate)?;
+                    return Ok(Some(candidate));
+                }
+                InboxEntry::Signal(signal)
+                    if matches!(signal.as_ref(), Signal::DeferredMessage { .. }) =>
+                {
+                    cursor.ordinary = index;
+                    return Ok(None);
+                }
+                InboxEntry::Signal(_) => {}
+            }
+        }
+        cursor.ordinary = end;
+        Ok(None)
     }
 
     /// Select the next message for one independent native-mailbox scan.
@@ -2827,6 +2905,9 @@ impl Inbox {
     }
 
     fn adjust_receive_for_ordinary_removal(&mut self, index: usize) {
+        if let Some(end) = self.native_request_cleanup_end.as_mut() {
+            *end = end.saturating_sub(usize::from(index < *end));
+        }
         self.receive_private_end = self
             .receive_private_end
             .saturating_sub(usize::from(index < self.receive_private_end));
@@ -2861,6 +2942,7 @@ impl Inbox {
     }
 
     fn adjust_receive_for_ordinary_insertion(&mut self, index: usize) {
+        self.adjust_native_request_cleanup_for_insertion(index);
         if index < self.receive_inner_end {
             self.receive_inner_end += 1;
         }
@@ -2879,6 +2961,14 @@ impl Inbox {
             if !matches!(slot.state, RecvMarkerState::Free) && precedes_boundary {
                 slot.ordinary_watermark += 1;
             }
+        }
+    }
+
+    fn adjust_native_request_cleanup_for_insertion(&mut self, index: usize) {
+        if let Some(end) = self.native_request_cleanup_end.as_mut()
+            && index < *end
+        {
+            *end += 1;
         }
     }
 

@@ -637,6 +637,33 @@ impl<'scope> ProcessTermContext<'scope> {
         })
     }
 
+    /// Select correlated request messages only from the frozen ordinary prefix.
+    /// Unmatched and malformed envelopes stay installed for ordinary receive.
+    #[doc(hidden)]
+    pub fn take_native_request_cleanup_matching_owned_with_kind(
+        &self,
+        process: &mut Process,
+        lease: &SchedulerTermLease,
+        refs: &[DreamRef],
+    ) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
+        take_native_mailbox_message_owned_from(
+            process,
+            self,
+            lease,
+            NativeMailboxTakeMode::AliasRequestCleanup(refs),
+        )
+        .map(|matched| {
+            matched.map(|taken| {
+                let NativeMailboxTaken::Message(message, token, selected, _) = taken else {
+                    unreachable!("request cleanup does not request system metadata");
+                };
+                let (watched_index, kind) =
+                    selected.expect("one cleanup match retains its watched ref");
+                (message, watched_index, kind, token)
+            })
+        })
+    }
+
     /// Lend two execution words through one non-escaping owner borrow.
     ///
     /// # Errors

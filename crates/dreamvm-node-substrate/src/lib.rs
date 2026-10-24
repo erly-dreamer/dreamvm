@@ -115,12 +115,14 @@ mod eval;
 mod host_op;
 mod native_callback;
 mod process_apply;
+mod process_request;
 pub use process_apply::ProcessApplyError;
 #[doc(hidden)]
 pub use process_apply::{
     EtfArgsEncode, ProcessApplyAck, ProcessApplyArguments, ProcessApplyRequest, ProcessApplyResult,
     ProcessApplyTarget,
 };
+pub use process_request::{ProcessRequest, ProcessRequestAck, ProcessRequestControl};
 mod query;
 #[doc(hidden)]
 #[cfg(feature = "beam")]
