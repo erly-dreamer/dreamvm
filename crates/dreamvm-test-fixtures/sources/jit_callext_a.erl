@@ -3,17 +3,17 @@
 %% The call-path workload crosses a MODULE boundary on every iteration.
 %% This self-tail loop (call_only to self) makes one call_ext to
 %% jit_callext_b:add/2 per iteration, then recurs with the returned value.
-%% The selected integer caller can use one bounded MachineChild edge when
-%% the child product is already admitted. The child remains a separate closed
-%% entry, not an imported native binding.
+%% MachineChild is a distinct admitted purpose, not a widened direct
+%% nomination. The jit_machine_child fixture exercises that recursive path.
+%% A short direct B:add/2 leaf remains on the portable bytecode path.
 %%
-%% A direct B:add/2 nomination still declines this short scalar leaf, so
-%% ordinary calls keep the portable bytecode path.
-%%
-%% Tests distinguish the paths: direct Nomination remains NoDefinitions,
-%% while the recursive caller can use an admitted MachineChild and preserve
-%% the original result. A cold scheduler run also checks the exact result
-%% without depending on asynchronous admission order.
+%% Call-path tests distinguish direct nomination from MachineChild behavior
+%% while preserving the exact result for this recursive source.
+%% The cold scheduler case does not depend on asynchronous admission order.
+%% The edge keeps its original source-bound debit and child generation.
+%% No imported function ID or synthetic result is stored in the caller.
+%% If the selected child is unavailable, ordinary CallExt remains available.
+%% Selected and interpreted execution return the same BEAM integer.
 %%
 %% The separate acyclic external caller fixture makes four head-level
 %% calls: jit_callext_native_drv:run/1 drives jit_callext_native_a:hot/1.

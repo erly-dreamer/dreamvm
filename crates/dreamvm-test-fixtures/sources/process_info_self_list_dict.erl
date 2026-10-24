@@ -38,6 +38,21 @@ receipt(Pid, Keys) ->
 %% The target exits before either call, so the number of requested keys must
 %% add no item fee. Invalid keys likewise fail validation before item work.
 refusal_receipts() ->
+    Parent = self(),
+    {Worker, Monitor} = spawn_opt(fun() ->
+        true = erlang:garbage_collect(),
+        Parent ! {self(), refusal_receipts_worker()}
+    end, [monitor, {min_heap_size, 32768}]),
+    receive
+        {Worker, Result} -> Result;
+        {'DOWN', Monitor, process, Worker, Reason} -> error({receipt_worker, Reason})
+    after 5000 -> error(receipt_worker_timeout)
+    end.
+
+%% These brackets isolate item fees from OTP's live-word GC charge. Realize
+%% the bounded worker's heap floor before sampling and assert that its minor
+%% collection count remains unchanged across every original bracket.
+refusal_receipts_worker() ->
     {Pid, Ref} = spawn_monitor(fun() -> ok end),
     receive {'DOWN', Ref, process, Pid, normal} -> ok end,
     {dead_receipt(Pid, [status, reductions]),
@@ -46,12 +61,15 @@ refusal_receipts() ->
      bad_receipt([invalid_process_info_key])}.
 
 dead_receipt(Pid, Keys) ->
+    MinorGcs = minor_gcs(),
     {reductions, Before} = erlang:process_info(self(), reductions),
     undefined = erlang:process_info(Pid, Keys),
     {reductions, After} = erlang:process_info(self(), reductions),
+    MinorGcs = minor_gcs(),
     After - Before.
 
 bad_receipt(Keys) ->
+    MinorGcs = minor_gcs(),
     {reductions, Before} = erlang:process_info(self(), reductions),
     try erlang:process_info(self(), Keys) of
         _ -> erlang:error(expected_badarg)
@@ -59,7 +77,13 @@ bad_receipt(Keys) ->
         error:badarg -> ok
     end,
     {reductions, After} = erlang:process_info(self(), reductions),
+    MinorGcs = minor_gcs(),
     After - Before.
+
+minor_gcs() ->
+    {garbage_collection, Info} = erlang:process_info(self(), garbage_collection),
+    {minor_gcs, Count} = lists:keyfind(minor_gcs, 1, Info),
+    Count.
 
 list_dict() ->
     put(a, 1),

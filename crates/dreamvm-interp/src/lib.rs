@@ -9999,6 +9999,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     .as_ref()
                     .is_some_and(|holder| {
                         holder.stage == ParkedResidentProcessBifTrapStage::BeforeBody
+                            && !holder.call.site.is_inline()
                     })
             {
                 return self.finalize_step(DispatchStep::Yield {
@@ -10024,7 +10025,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .gates
                 .resident_stateless_bif()
                 .as_ref()
-                .is_some_and(|holder| holder.prebody_request.is_some())
+                .is_some_and(|holder| holder.prebody_request.is_some() && !holder.site.is_inline())
         {
             self.save_dispatch_module();
             return self.finalize_step(DispatchStep::Yield {
@@ -10679,7 +10680,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
                     mut request,
                 })) => {
-                    if !semantic_continuation && self.call_prebody_stop_due() {
+                    if !semantic_continuation
+                        && !request.site.is_inline()
+                        && self.call_prebody_stop_due()
+                    {
                         self.process
                             .park_stateless_bif_prebody(request)
                             .map_err(InterpError::StatelessBifDispatchFailed)?;
@@ -18798,7 +18802,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
         // Ready terminals above already own their invocation. Only the
         // original not-yet-invoked call can become a prebody continuation.
-        if allow_prebody_stop && self.call_prebody_stop_due() {
+        if allow_prebody_stop && !call.site.is_inline() && self.call_prebody_stop_due() {
             self.process
                 .validate_direct_process_bif_invocation(call, &current_owner)?;
             assert!(self.process.parked_direct_process_bif_trap.is_none());

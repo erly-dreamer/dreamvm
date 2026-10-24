@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-24T03:57:58Z"
-git_commit       = "274962b4c03c54540d7131116d9b71c6d364a6df"
+generated_at     = "2026-10-24T06:51:13Z"
+git_commit       = "014c49defa52bf69275ab1a944dbad2d408fb174"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -251,7 +251,7 @@ init_get_argument_probe = "97314fcb293d3f7c070d74cea7eafc45b16f4043429db71fd4fcc
 init_started_gate = "5259e376b7f0fec8cda4cda7f9935e85ed198fc33d19df4e8e03bbbd516e3dbf"
 inline_effect_probes = "3a01efd5969cdf291804490b1cbdda4c37a3ab2c01b327c70c11070c1e7834f5"
 jit_bitmatch = "14bfa3615a560294f3e8ba6d05bed0cb7a81e910f02104a52eae4c279a009654"
-jit_callext_a = "60ced2c4289abf31c400c2207a54ddf0a3ae504e7afe1409c19f77f3dc9af8ce"
+jit_callext_a = "191582f779ea58f1c3d3c3c7c46bb951a53daf8efd11479cd04511c126a425ef"
 jit_callext_b = "fcc1190c5e807239c26e5af4ca4933d0bfc6531f2e0b933bc7fd83b42b63836d"
 jit_callext_b_v2 = "c269dc0a15e0d6e9fc4a4cfdf20ab1733d1f4c1798063d868abf9574dde00104"
 jit_callext_native_a = "9c16bfc6d857fafff18e803a07ef6ff67f8db61e04e9c66f727e400d58e1bb7a"
@@ -372,7 +372,7 @@ process_info_cross_o4b = "006cdd8892ac5c62dc1ab87a4213a97f099f3bcdf3a93f8c9eb758
 process_info_cross_o4c = "0a4c024d53fe98f1c1a151292f477c09b80f897ceef7d71783a978aafad16d6e"
 process_info_cross_stacktrace = "08ea3a16bd97dc9b37af7ef5e95ebfdcb831500d81efd61febc2b856c533a7ae"
 process_info_selected_transport = "6d35c4241994268e842fed723c1c2879ff753601e080c39750fb3ffdafb1171f"
-process_info_self_list_dict = "0a80dd86630423a1cbdb9b62459212a7fb3102aff86c422e0eb15c9f6e654cfc"
+process_info_self_list_dict = "df82af04039b62d0a6c192a8d3e3629d47a5f6f9e6572be610be2d3dbd88cfb3"
 process_info_taskless = "9765e1114cb048fbe55f15b25f2ed40da09e49876247ba6b59036822ce3a0595"
 profile_admission_probe = "202ad2ab3342a196b1ef22b440d8c177468fe37ff6b92c3939c2cda0a9c78ddb"
 purge_live_frame = "ce3225b805135a9d41d6115b45c35bacf6cde95a3ec1174626febd66bc2aceca"

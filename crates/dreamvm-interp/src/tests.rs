@@ -8456,18 +8456,23 @@ fn check_real_call_ext_original_argument_completion(prepaid: bool, initial_budge
                         "real admission pays once; an exhausted prebody never invokes"
                     );
                     assert_eq!(dispatcher.test_inline_stateless_bif_invocations, 0);
-                    let holder = dispatcher
-                        .process
-                        .gates
-                        .resident_stateless_bif()
-                        .as_ref()
-                        .unwrap();
-                    assert!(holder.prebody_request.is_some());
+                    let owner = dispatcher.process.dispatch_module.as_ref().unwrap();
+                    assert!(
+                        dispatcher
+                            .process
+                            .gates
+                            .paid_call_source()
+                            .as_ref()
+                            .is_some_and(|source| source.matches(owner, ip))
+                    );
                     assert_eq!(
-                        holder.arguments.as_slice(),
+                        &dispatcher.process.x_regs[..2],
                         &[dispatcher.process.nil_word, right]
                     );
-                    assert!(holder.terminal.is_none());
+                    assert!(
+                        dispatcher.process.gates.resident_stateless_bif().is_none(),
+                        "the erlang call preflight retains its paid source before body admission"
+                    );
                 }
             }
             let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
@@ -10687,6 +10692,7 @@ fn debugger_inspection_post_body_settlement() {
     // Part A: gates.resident_stateless_bif with holder.terminal
     {
         let mut process = make_process();
+        process.bif_table = Some(Arc::new(bifs.clone()));
         process.seed_activated_dispatch_module(&module);
         let value = proof.small(123).unwrap();
         process.x_regs[0] = value;
@@ -10703,6 +10709,7 @@ fn debugger_inspection_post_body_settlement() {
             Err(InterpError::StatelessBifDispatchRequested { request }) => request,
             other => panic!("expected StatelessBifDispatchRequested, got {other:?}"),
         };
+        assert!(process.resident_stateless_bif_needs_call_allowance(&request));
         process
             .publish_resident_stateless_bif_inline_admission(&mut request)
             .unwrap();
@@ -10710,7 +10717,13 @@ fn debugger_inspection_post_body_settlement() {
         process
             .finish_resident_stateless_bif_return_argument(target, 0)
             .unwrap();
+        assert!(!process.resident_stateless_bif_needs_call_allowance(&request));
 
+        process.x_regs[0] = process.nil_word;
+        assert_eq!(
+            process.inspected_stateless_bif_call().unwrap().unwrap().1,
+            &[value]
+        );
         assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 1);
 
         let domain = dreamvm_term::VmIdentityDomain::new();
@@ -10718,6 +10731,28 @@ fn debugger_inspection_post_body_settlement() {
         let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
         let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).unwrap();
         heap.with_term_scope(|mut scope| {
+            let parsed = process
+                .parse_selected_introspect_request(
+                    &mut scope,
+                    &dreamvm_resources::IntrospectItems::CurrentFunction,
+                )
+                .unwrap();
+            let snapshot = process
+                .selected_introspect_execution_snapshot(
+                    &process_bifs,
+                    &mut scope,
+                    &parsed,
+                    &mut Vec::new(),
+                    false,
+                    0,
+                    true,
+                )
+                .unwrap();
+            assert_eq!(
+                snapshot.current,
+                Some((Atom::known("erlang"), Atom::known("atom_to_list"), 1)),
+                "the ready external return retains its actual call until settlement commits"
+            );
             let mut pins = Vec::new();
             let _plan_reg = process
                 .prepare_debugger_inspection(

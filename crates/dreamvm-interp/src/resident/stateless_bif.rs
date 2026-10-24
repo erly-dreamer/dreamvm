@@ -20,6 +20,15 @@ pub enum ResidentStatelessBifSite {
     GcBif,
 }
 
+impl ResidentStatelessBifSite {
+    /// Whether the operation belongs to the current function's instruction
+    /// body rather than an admitted call entry.
+    #[must_use]
+    pub const fn is_inline(self) -> bool {
+        matches!(self, Self::Bif | Self::GcBif)
+    }
+}
+
 /// Exact registration pole selected for one resident BIF request.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1027,31 +1036,33 @@ impl ProcessImpl {
         Ok(Some(holder))
     }
 
-    // Borrow the original admitted arguments for external and resident BIF
-    // calls. Inline Bif/GcBif and compatibility recipes have different saved
-    // context contracts and cannot use this external-call view.
-    pub(crate) fn inspected_stateless_bif_prebody(
+    // The external call owns its original arguments until successful return
+    // settlement commits, including a ready return retained across Service.
+    // Inline opcodes and compatibility recipes have different saved contexts.
+    pub(crate) fn inspected_stateless_bif_call(
         &self,
     ) -> Result<Option<(ResidentBifTarget, &[ProcessWord])>, ResidentStatelessBifFailure> {
         let Some(owner) = self.dispatch_module.as_ref() else {
             return Ok(None);
         };
-        let holder = if let Some(holder) = self.validated_stateless_bif_prebody(owner)? {
-            holder
-        } else {
-            let Some(holder) = self.gates.resident_stateless_bif().as_ref() else {
-                return Ok(None);
+        let holder =
+            if let Some(holder) = self.validated_stateless_bif_prebody(owner)? {
+                holder
+            } else {
+                let Some(holder) = self.gates.resident_stateless_bif().as_ref() else {
+                    return Ok(None);
+                };
+                if holder.terminal.as_ref().is_some_and(|terminal| {
+                    !matches!(terminal, ResidentStatelessBifTerminal::Return)
+                }) || holder.once_terminal.is_some()
+                    || holder.exception.is_some()
+                    || holder.resume_ip != self.ip
+                    || !holder.owner.same_dispatch_owner(&owner.dispatch_borrow())
+                {
+                    return Ok(None);
+                }
+                holder
             };
-            if holder.terminal.is_some()
-                || holder.once_terminal.is_some()
-                || holder.exception.is_some()
-                || holder.resume_ip != self.ip
-                || !holder.owner.same_dispatch_owner(&owner.dispatch_borrow())
-            {
-                return Ok(None);
-            }
-            holder
-        };
         if !matches!(
             holder.site,
             ResidentStatelessBifSite::CallExt
@@ -1142,6 +1153,31 @@ impl ProcessImpl {
             generation: request.generation,
             _thread_bound: core::marker::PhantomData,
         })
+    }
+
+    /// Whether this exact request still has an external call body to invoke.
+    /// Inline opcodes and already prepared terminals retain source settlement
+    /// without establishing another call checkpoint.
+    #[doc(hidden)]
+    pub fn resident_stateless_bif_needs_call_allowance(
+        &self,
+        request: &ResidentStatelessBifRequest,
+    ) -> bool {
+        if request.site.is_inline() {
+            return false;
+        }
+        // This packet still owns its original uninvoked input slab before
+        // publication into the process holder.
+        if request.inline_admission.is_some() {
+            return true;
+        }
+        self.validate_resident_stateless_bif_request(request)
+            .is_ok()
+            && self
+                .gates
+                .resident_stateless_bif()
+                .as_ref()
+                .is_some_and(|holder| holder.once_terminal.is_none())
     }
 
     /// Whether this exact holder already owns its activated-literal prefix.

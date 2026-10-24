@@ -7466,12 +7466,16 @@ impl Scheduler {
                             && native_settlement.is_none()
                             && (task.interp.has_resident_yielding_bif()
                                 || task.pending_native_execution.is_some()
-                                || matches!(
-                                    task.pending_resident_materialization.as_ref(),
-                                    Some(
-                                        PendingResidentMaterialization::StatelessBif(_)
-                                            | PendingResidentMaterialization::NifInit(_)
-                                    )
+                                || task.pending_resident_materialization.as_ref().is_some_and(
+                                    |pending| match pending {
+                                        PendingResidentMaterialization::StatelessBif(request) => {
+                                            task.interp.resident_stateless_bif_needs_call_allowance(
+                                                request,
+                                            )
+                                        }
+                                        PendingResidentMaterialization::NifInit(_) => true,
+                                        _ => false,
+                                    },
                                 ))
                         {
                             selected_turn_completion.set(crate::BeamTurnCompletion::ScheduleOut);

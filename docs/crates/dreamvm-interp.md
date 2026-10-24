@@ -196,6 +196,14 @@ without authoring a call checkpoint. After GC spends an allowance, ordinary
 bytecode still performs zero-cost preparation and reaches its real call or
 return admission. That admission publishes the original frame and argument
 bank before yielding; an already admitted BIF body waits for a fresh allowance.
+Inline `Bif` and `GcBif` sites remain instruction preparation even when they
+use a resident process-BIF provider. A completed return can settle on a spent
+allowance without invoking its body again.
+
+An external stateless BIF retains its inspected target and original arguments
+through successful-return settlement. A ready return held across Service or GC
+still owns that call view; only the committed return transfers inspection back
+to the caller. Exception and inline-opcode views retain their own contracts.
 
 Successful sends consume OTP's virtual scheduling allowance separately from
 public reductions. Errors and `noconnect` refusals do not pay the success-only

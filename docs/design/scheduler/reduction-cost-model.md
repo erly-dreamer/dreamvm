@@ -81,6 +81,10 @@ instruction admission restores its tentative debit before retaining the same
 instruction pointer. Replay pays once; a true reduction-exhaustion stop keeps
 its original debit and overshoot. Instruction Service is a distinct typed
 outcome, so a later collection debit cannot turn preparation into a checkpoint.
+The actual source site selects call admission: inline `Bif` and `GcBif`
+preparation can continue on a spent allowance, while external and native-stub
+call bodies retain their admission guard. Completed terminals need settlement,
+not another body allowance.
 
 `process_info(self(), reductions)` includes the current turn's in-flight spend
 in addition to the cumulative count from completed turns. This makes a process
@@ -251,16 +255,16 @@ into another region instead of performing OTP's separate heap-resize copy.
 Hibernate collection uses `GcStats::hibernate_reduction_cost`, which passes the
 retained size as both arguments to match OTP's exact-size compaction shape.
 
-A collection during positive-budget Service spends the original allowance.
-If that debit exhausts it, the scheduler completes logical schedule-out and
-pending signal publication before another guest instruction. Collection after
-a closed turn retains its direct public charge without granting a new budget.
+Collection during Service spends the original allowance. If that debit
+exhausts it, ordinary execution reaches its authored call or return checkpoint
+before logical schedule-out and pending signal publication. Retained bodies
+wait for their guarded admission before resuming. Collection after a closed
+turn retains its direct public charge without granting a new budget.
 
-Collection runs when the process yields. With the arena collector, a
-thread-local allocation-pressure flag can end a turn before the 4,000-reduction
-budget is spent. The scheduler arms it from the process's current young-heap
-limit, the interpreter observes it at a safe yield boundary, and the existing
-slot-boundary collector runs with a complete root set. Heap-limit growth jumps
+A thread-local allocation-pressure flag can end an instruction slice before
+the 4,000-reduction budget is spent. The scheduler arms it from the process's
+current young-heap limit, the interpreter requests Service at a safe boundary,
+and the existing collector runs with complete roots. Heap-limit growth jumps
 to a size that fits the live set rather than advancing one size-table entry at
 a time.
 

@@ -1250,7 +1250,7 @@ impl ProcessImpl {
             // A parked external BIF reports its selected export as current,
             // while stack frames keep the original caller PC and call stack.
             let (current, current_location) = if wants_current {
-                if let Some((target, _)) = self.inspected_stateless_bif_prebody()? {
+                if let Some((target, _)) = self.inspected_stateless_bif_call()? {
                     let (mod_name, func_name, arity) = match target {
                         ResidentBifTarget::Stateless(bif) => {
                             let entry = self

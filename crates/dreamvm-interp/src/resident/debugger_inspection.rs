@@ -268,7 +268,7 @@ impl ProcessImpl {
             }
             return Ok(extent);
         }
-        if let Some((_, arguments)) = self.inspected_stateless_bif_prebody()? {
+        if let Some((_, arguments)) = self.inspected_stateless_bif_call()? {
             return Ok(arguments.len());
         }
         if let Some((_, arguments)) = self.inspected_process_bif_prebody(process_bifs)? {
@@ -429,7 +429,7 @@ impl ProcessImpl {
                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;
             return pin_slot(scope, word, maximum_words, pins).map(Some);
         }
-        if let Some((_, arguments)) = self.inspected_stateless_bif_prebody()? {
+        if let Some((_, arguments)) = self.inspected_stateless_bif_call()? {
             return pin_slot(scope, arguments[index], maximum_words, pins).map(Some);
         }
         if let Some((_, arguments)) = self.inspected_process_bif_prebody(process_bifs)? {
