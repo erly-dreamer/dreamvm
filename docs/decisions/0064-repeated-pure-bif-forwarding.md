@@ -28,6 +28,9 @@ tagged operands and live VM atomics, with remaining reductions strictly above
 the original entry plus body debit. Dynamic cost models and observer misses
 keep the existing unpaid host/interpreter path. The token ends with its reader,
 before collection, refill, suspension, publication or owner transfer.
+The source's CallReturn transfer defines X0 and invalidates higher X words, so
+the accepted edge writes the selected current operand to X0 and canonical nil
+to X1 through X3 before entering the sealed successor.
 
 The ordinary product keeps admission schema 4 with its exact 32-byte code
 prefix. The candidate uses admission schema 5 with its exact 40-byte code

@@ -206,9 +206,11 @@ JIT target for that exact source, successor and pair of argument words.
 Generated code checks the current tagged SSA operands, ordinal, callable epoch,
 trace generation, actual debugger attachment and strict remaining budget. It
 pays the original entry-plus-body debit once and continues at the sealed
-successor, preserving live X words and clearing dead words to canonical nil.
-Misses retain the original unpaid CallExt and canonical fallback. There is no
-generated heap inspection, callback, second BIF provider or additional root bank.
+successor with the selected current operand in X0 and canonical nil in X1..X3.
+This matches the CallReturn transfer, which defines X0 and invalidates the
+higher X words. Misses retain the original unpaid CallExt and canonical
+fallback. There is no generated heap inspection, callback, second BIF provider
+or additional root bank.
 
 The target borrows the original reader and ends before refill, collection,
 suspension, publication or owner transfer. The existing entry adapter remains

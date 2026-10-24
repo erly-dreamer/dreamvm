@@ -4288,9 +4288,7 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         else {
             return None;
         };
-        let Some(table) = self.bif_table.as_deref() else {
-            return None;
-        };
+        let table = self.bif_table.as_deref()?;
         let source_module = module.atom(dest.module)?;
         let source_function = module.atom(dest.function)?;
         let source_bif = dest
@@ -4306,12 +4304,9 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         {
             return None;
         }
-        let Some(constant_cost) = table
+        let constant_cost = table
             .entry_view(projection.bif)
-            .and_then(|entry| entry.cost_model.constant())
-        else {
-            return None;
-        };
+            .and_then(|entry| entry.cost_model.constant())?;
         let constant_body_debit = table
             .external_call_body_cost(projection.bif, constant_cost)
             .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
@@ -4325,12 +4320,9 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         if entry_debit != canonical_entry_debit {
             return None;
         }
-        let Some(debit) = u64::try_from(canonical_entry_debit)
+        let debit = u64::try_from(canonical_entry_debit)
             .ok()
-            .and_then(|entry| entry.checked_add(u64::from(projection.body_debit)))
-        else {
-            return None;
-        };
+            .and_then(|entry| entry.checked_add(u64::from(projection.body_debit)))?;
         if debit == 0 || self.code_epoch().load(Ordering::Acquire) != expected_epoch {
             return None;
         }

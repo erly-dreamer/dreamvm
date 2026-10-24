@@ -166,8 +166,6 @@ pub(crate) struct IntegerBodyForwarding {
     pub(crate) arguments: [Value; 2],
     pub(crate) selected: Value,
     pub(crate) result: Value,
-    pub(crate) live_x_after: u8,
-    pub(crate) dead_x_values: Vec<Value>,
     pub(crate) successor_x: [Value; INTEGER_RUNNING_X_WORDS],
     pub(crate) successor_block: Block,
 }
@@ -204,23 +202,6 @@ pub(crate) struct IntegerBodyDraft {
     #[cfg(feature = "repeated-pure-forwarding-jit")]
     pub(crate) source_blocks: BTreeMap<usize, Block>,
     pub(crate) canonical_inputs: Vec<IntegerBodyCanonicalInput>,
-}
-
-impl IntegerBodyDraft {
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
-    pub(crate) fn live_x_after(&self, source: InstructionSource) -> Option<u8> {
-        self.execution.iter().find_map(|execution| {
-            if !execution
-                .instructions()
-                .iter()
-                .any(|node| node.source == source)
-            {
-                return None;
-            }
-            let live_after = live_registers_after(execution);
-            live_after.get(&source.offset.index()).map(x_register_mask)
-        })
-    }
 }
 
 impl IntegerBodyDraft {
@@ -677,68 +658,6 @@ struct Site {
     source: InstructionSource,
     initialized: InitializedWords,
     y_words: u16,
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
-    live_x_after: u8,
-}
-
-#[cfg(feature = "repeated-pure-forwarding-jit")]
-fn live_registers_after(execution: &CompilerExecutionIr) -> BTreeMap<usize, BTreeSet<Register>> {
-    let instructions = execution.instructions();
-    let by_source: BTreeMap<_, _> = instructions
-        .iter()
-        .enumerate()
-        .map(|(index, node)| (node.source.offset.index(), index))
-        .collect();
-    let mut live_in = vec![BTreeSet::new(); instructions.len()];
-    loop {
-        let mut changed = false;
-        for (index, node) in instructions.iter().enumerate().rev() {
-            let mut input = BTreeSet::new();
-            for action in node.actions() {
-                if let Some(target) = action
-                    .target
-                    .map(|coordinate| coordinate.source())
-                    .and_then(|source| by_source.get(&source.offset.index()).copied())
-                {
-                    input.extend(live_in[target].iter().copied());
-                }
-            }
-            for definition in node.term_definitions() {
-                input.remove(definition);
-            }
-            input.extend(node.term_uses().iter().copied());
-            if input != live_in[index] {
-                live_in[index] = input;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    instructions
-        .iter()
-        .map(|node| {
-            let live_after = node
-                .actions()
-                .iter()
-                .filter_map(|action| action.target.map(|coordinate| coordinate.source()))
-                .filter_map(|source| by_source.get(&source.offset.index()).copied())
-                .flat_map(|target| live_in[target].iter().copied())
-                .collect();
-            (node.source.offset.index(), live_after)
-        })
-        .collect()
-}
-
-#[cfg(feature = "repeated-pure-forwarding-jit")]
-fn x_register_mask(registers: &BTreeSet<Register>) -> u8 {
-    registers.iter().fold(0, |live, register| match register {
-        Register::X(index) if usize::from(*index) < INTEGER_RUNNING_X_WORDS => {
-            live | (1u8 << usize::from(*index))
-        }
-        _ => live,
-    })
 }
 
 struct Variables {
@@ -817,8 +736,6 @@ pub(crate) fn lower_integer_body(
             .map_err(|_| RecursiveCallPublicationError::Semantic)?;
         let initialization = initialized_function_words(module, function, &facts)?;
         let execution = facts.compiler_execution_ir();
-        #[cfg(feature = "repeated-pure-forwarding-jit")]
-        let live_after = live_registers_after(&execution);
         executions
             .try_reserve(1)
             .map_err(|_| RecursiveCallPublicationError::Storage)?;
@@ -852,11 +769,6 @@ pub(crate) fn lower_integer_body(
                     source: node.source,
                     initialized,
                     y_words,
-                    #[cfg(feature = "repeated-pure-forwarding-jit")]
-                    live_x_after: live_after
-                        .get(&node.source.offset.index())
-                        .map(x_register_mask)
-                        .unwrap_or_default(),
                 },
             );
             for action in node.actions() {
@@ -907,9 +819,9 @@ pub(crate) fn lower_integer_body(
                     if !bif_table.is_selected_argument_forwarding(bif) {
                         return None;
                     }
-                    if !bif_table
+                    if bif_table
                         .entry_view(bif)
-                        .is_some_and(|entry| entry.cost_model.constant().is_some())
+                        .is_none_or(|entry| entry.cost_model.constant().is_none())
                     {
                         return None;
                     }
@@ -1593,7 +1505,6 @@ pub(crate) fn lower_integer_body(
                         inputs,
                         &variables,
                         &mut pending_exits,
-                        site.live_x_after,
                     )?;
                     forwardings
                         .try_reserve(1)
@@ -2572,7 +2483,6 @@ fn emit_argument_forwarding(
     inputs: Inputs,
     variables: &Variables,
     pending: &mut Vec<(Block, Site, IntegerBodyExit)>,
-    live_x_after: u8,
 ) -> Result<IntegerBodyForwarding, RecursiveCallPublicationError> {
     use crate::execution_word_lowering::entry_adapter::ArgumentForwardingTarget as Target;
     use crate::execution_word_lowering::entry_adapter::CodePrefix;
@@ -2695,12 +2605,12 @@ fn emit_argument_forwarding(
     checks.push(builder.ins().icmp_imm(
         IntCC::Equal,
         source,
-        selector_for(site.source.offset.index())? as i64,
+        selector_for(site.source.offset.index())?,
     ));
     checks.push(builder.ins().icmp_imm(
         IntCC::Equal,
         after,
-        selector_for(successor.source.offset.index())? as i64,
+        selector_for(successor.source.offset.index())?,
     ));
     checks.push(builder.ins().icmp(IntCC::Equal, argument0, arguments[0]));
     checks.push(builder.ins().icmp(IntCC::Equal, argument1, arguments[1]));
@@ -2753,15 +2663,9 @@ fn emit_argument_forwarding(
         .select(first_argument, arguments[0], arguments[1]);
     builder.def_var(variables.x[0], selected);
     let nil = builder.ins().iconst(I64, NIL_WORD as i64);
-    let mut dead_x_values = Vec::new();
-    dead_x_values
-        .try_reserve_exact(INTEGER_RUNNING_X_WORDS - 1)
-        .map_err(|_| RecursiveCallPublicationError::Storage)?;
-    for (index, variable) in variables.x.iter().enumerate().skip(1) {
-        if live_x_after & (1u8 << index) == 0 {
-            builder.def_var(*variable, nil);
-            dead_x_values.push(builder.use_var(*variable));
-        }
+    // The source CallReturn defines X0 and invalidates every higher X word.
+    for variable in variables.x.iter().skip(1) {
+        builder.def_var(*variable, nil);
     }
     // Keep a valid edge snapshot until the successor's normal source visit
     // supplies its actual SSA block entry.
@@ -2790,8 +2694,6 @@ fn emit_argument_forwarding(
         arguments,
         selected,
         result: selected,
-        live_x_after,
-        dead_x_values,
         successor_x,
         successor_block,
     })

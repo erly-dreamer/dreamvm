@@ -10,7 +10,11 @@ use crate::execution_word_lowering::{
 use core::mem::offset_of;
 use cranelift_codegen::ir::{Inst, InstructionData, Opcode, ValueDef};
 use cranelift_codegen::{dominator_tree::DominatorTree, flowgraph::ControlFlowGraph};
-use dreamvm_ir::{CallTarget, ControlFlowEdgeKind, InstructionReachability, InstructionSource};
+#[cfg(feature = "repeated-pure-forwarding-jit")]
+use dreamvm_ir::XRegisterClobber;
+use dreamvm_ir::{
+    CallTarget, ControlFlowEdgeKind, InstructionReachability, InstructionSource, Register,
+};
 use dreamvm_native_code::{ArtifactKeyDigest, Fingerprint};
 use sha2::{Digest, Sha256};
 
@@ -562,20 +566,25 @@ fn forwarding_reads(draft: &IntegerBodyDraft, params: &[Value]) -> Option<BTreeS
         if !sources.insert(forwarding.source.offset.index()) {
             return None;
         }
-        let successor = draft
+        let action = draft
             .semantic_site(forwarding.source)?
             .actions()
             .iter()
-            .find_map(|action| match &action.kind {
-                ControlFlowEdgeKind::CallReturn {
+            .find(|action| {
+                matches!(&action.kind, ControlFlowEdgeKind::CallReturn {
                     target: CallTarget::External { target },
-                } if target.arity == 2 => action.target.map(|target| target.source()),
-                _ => None,
+                } if target.arity == 2)
             })?;
+        let definitions = action.transfer.term_definitions();
+        if action.transfer.x_clobber != XRegisterClobber::From(0)
+            || definitions.len() != 1
+            || definitions[0] != Register::X(0)
+        {
+            return None;
+        }
+        let successor = action.target?.source();
         let source_block = *draft.source_blocks.get(&forwarding.source.offset.index())?;
-        let live_x_after = draft.live_x_after(forwarding.source)?;
         if successor != forwarding.successor
-            || forwarding.live_x_after != live_x_after
             || successor.function != forwarding.source.function
             || successor.offset.index() != forwarding.source.offset.index().checked_add(1)?
             || draft.source_blocks.get(&successor.offset.index())
@@ -851,14 +860,6 @@ fn forwarding_reads(draft: &IntegerBodyDraft, params: &[Value]) -> Option<BTreeS
             || !same(function, selected_args[2], forwarding.arguments[1])
             || !same(function, forwarding.selected, forwarding.result)
             || !dom.dominates(forwarding.debit, selected, &function.layout)
-            || forwarding.dead_x_values.len()
-                != (1..dreamvm_native_statepoint::INTEGER_RUNNING_X_WORDS)
-                    .filter(|index| live_x_after & (1u8 << index) == 0)
-                    .count()
-            || forwarding
-                .dead_x_values
-                .iter()
-                .any(|value| constant(function, *value) != Some(dreamvm_term::fixnum::NIL_WORD))
         {
             return None;
         }
@@ -874,21 +875,6 @@ fn forwarding_reads(draft: &IntegerBodyDraft, params: &[Value]) -> Option<BTreeS
                 scalar_flow::edge_value(function, *value, forwarding.successor_block, destination)?;
             if if index == 0 {
                 !same(function, actual, forwarding.selected)
-            } else if live_x_after & (1u8 << index) != 0 {
-                let (_, _, original) = fallback.term_stores.iter().find(|(location, _, _)| {
-                    matches!(location.location, StatepointLocation::RunningXBank { index: original }
-                        if usize::from(original) == index)
-                })?;
-                let InstructionData::Brif { blocks, .. } =
-                    &function.dfg.insts[forwarding.guard_branch]
-                else {
-                    return None;
-                };
-                !same(
-                    function,
-                    actual,
-                    scalar_flow::edge_value(function, *original, fallback.block, &blocks[1])?,
-                )
             } else {
                 constant(function, actual) != Some(dreamvm_term::fixnum::NIL_WORD)
             } {
@@ -2658,16 +2644,8 @@ mod tests {
 
     #[cfg(feature = "repeated-pure-forwarding-jit")]
     #[test]
-    fn forwarding_cannot_redefine_source_liveness() {
-        let (mut draft, identity) = draft("callext_bif_loop", "run");
-        draft.forwardings[0].live_x_after ^= 1 << 1;
-        assert!(verify_body(&draft, identity).is_none());
-    }
-
-    #[cfg(feature = "repeated-pure-forwarding-jit")]
-    #[test]
     fn forwarding_cannot_change_the_debit_operand_result_or_successor() {
-        for mutation in 0..7 {
+        for mutation in 0..8 {
             let (mut draft, identity) = draft("callext_bif_loop", "run");
             let forwarding = &draft.forwardings[0];
             let function = &mut draft.context.func;
@@ -2710,27 +2688,51 @@ mod tests {
                     };
                     destination.set_block(forwarding.fallback, &mut dfg.value_lists);
                 }
-                _ => {
-                    let value = function.dfg.resolve_aliases(forwarding.successor_x[0]);
-                    let ValueDef::Param(block, index) = function.dfg.value_def(value) else {
-                        panic!("forwarding successor joins its result with canonical reload");
-                    };
-                    assert_eq!(block, forwarding.successor_block);
-                    let dfg = &mut function.dfg;
-                    let InstructionData::Jump { destination, .. } = &mut dfg.insts[jump] else {
-                        panic!("forwarding continues by a jump");
-                    };
-                    let mut ordinal = 0;
-                    destination.update_args(&mut dfg.value_lists, |arg| {
-                        let arg = if ordinal == index {
-                            forwarding.arguments[0].into()
-                        } else {
-                            arg
-                        };
-                        ordinal += 1;
-                        arg
-                    });
+                6 | 7 => {
+                    let x_index = if mutation == 6 { 0 } else { 1 };
+                    let value = function
+                        .dfg
+                        .resolve_aliases(forwarding.successor_x[x_index]);
+                    match function.dfg.value_def(value) {
+                        ValueDef::Param(block, index) => {
+                            assert_eq!(block, forwarding.successor_block);
+                            let dfg = &mut function.dfg;
+                            let InstructionData::Jump { destination, .. } = &mut dfg.insts[jump]
+                            else {
+                                panic!("forwarding continues by a jump");
+                            };
+                            let mut ordinal = 0;
+                            destination.update_args(&mut dfg.value_lists, |arg| {
+                                let arg = if ordinal == index {
+                                    forwarding.arguments[0].into()
+                                } else {
+                                    arg
+                                };
+                                ordinal += 1;
+                                arg
+                            });
+                        }
+                        ValueDef::Result(inst, _)
+                            if x_index == 1
+                                && constant(function, value)
+                                    == Some(dreamvm_term::fixnum::NIL_WORD) =>
+                        {
+                            let InstructionData::UnaryImm {
+                                opcode: Opcode::Iconst,
+                                imm,
+                            } = &mut function.dfg.insts[inst]
+                            else {
+                                panic!("canonical nil is emitted as an integer constant");
+                            };
+                            *imm = 1.into();
+                        }
+                        _ if x_index == 0 => {
+                            panic!("forwarding successor joins its result with canonical reload")
+                        }
+                        _ => panic!("the successor's invalidated X1 is canonical nil"),
+                    }
                 }
+                _ => unreachable!("the mutation range is exhaustive"),
             }
             assert!(
                 verify_body(&draft, identity).is_none(),
