@@ -8,13 +8,21 @@ fn drain_trace_recipient(kernel: &mut ProcessKernel, pid: &DreamPid) {
             ResidentStagedDrainOutcome::Drained {
                 retirement_incident: false,
             }
+            | ResidentStagedDrainOutcome::SignalBoundary {
+                retirement_incident: false,
+            }
             | ResidentStagedDrainOutcome::Parked => {}
             _ => panic!("the original trace or request arrival retains its valid owner"),
         }
+        // MONITOR and deferred-message fronts stop intake at the original
+        // signal boundary. Fold that prefix before retrying its arrival suffix.
         kernel.drain_native_process_signals(pid);
         if !kernel.resident_has_staged_ingress(pid)
-            && kernel.with_resident(pid, |process| !process.has_deferred_message_builders())
-                == Some(true)
+            && kernel.with_resident(pid, |process| {
+                !process.has_pending_signals()
+                    && process.resident_signal_fold_request().is_none()
+                    && !process.has_deferred_message_builders()
+            }) == Some(true)
         {
             return;
         }
