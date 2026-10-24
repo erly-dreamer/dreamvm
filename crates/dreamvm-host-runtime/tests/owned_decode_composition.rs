@@ -551,7 +551,7 @@ fn tuple_struct_call_alternatives_check_tag_before_refusing_fields() {
     let reply = service
         .call_blocking(AcceptedTaggedCall(57), TIMEOUT)
         .expect("the matching tagged alternative handles the call");
-    assert_eq!(reply.as_portable_small(), Some(57));
+    assert_eq!(reply, 57);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
