@@ -9,22 +9,40 @@ including retained counter lowering, is the recovery reference; do not select
 per-row minima from incompatible products. Current pinned OTP separately owns
 semantic correctness and provides the contemporary performance comparator.
 
-## Latest CPU standing
+## Latest focused comparison
+
+The [reader-bound forwarding comparison](runs/reader-bound-forwarding-2026-10-24.md)
+measures the selected ordinary release on the original append workloads.
+Against its published parent, 5M append uses 61.6% less child CPU and 70.4%
+fewer instructions; 200M uses 88.2% less CPU and 83.4% fewer instructions.
+The final frozen build's external-call control is near flat across fourteen
+paired samples. These are focused product results,
+not a refreshed complete basket or general BIF improvement.
+
+| Original append workload | CPU cost vs historical | Instruction cost vs historical |
+| --- | ---: | ---: |
+| 5M, `[0]` | 3.14x | 2.40x |
+| 200M, `[0]` | 1.55x | 1.50x |
+
+Both rows still exceed the pre-C1/C3 reconstruction. Whole-command peak RSS
+remains about 149 to 150 MiB versus about 85 MiB; this is not density recovery.
+The dated report binds the frozen source, executable, inputs and method.
+
+## Latest complete CPU basket
 
 The [October 24 refresh](runs/runtime-cost-refresh-2026-10-24.md) measures the
 complete seventeen-command CPU basket on the published ordinary release,
 including BIF facts and tuple reads, physical Old-preserving Minor collection,
 owned decoding, retained logical allowance and canonical checkpoint repairs.
-All seventeen commands still cost more CPU than the reconstructed coherent
-August 2 default. Mutual recursion is nearest at 1.09x; long append is furthest
-at 13.13x. None has recovered on its historical CPU metric.
+All seventeen commands on that frozen source cost more CPU than the
+reconstructed coherent August 2 default. The focused comparison above
+supersedes its two append rows for the later selected source. No measured row
+has recovered on its historical CPU metric.
 
 | Selected workload | CPU cost vs historical |
 | --- | ---: |
 | Ring, 1,000 x 750K | 4.71x |
 | gen_server, 300K | 5.21x |
-| Append identity call, 5M | 8.54x |
-| Append identity call, 200M | 13.13x |
 | ETF roundtrip, 500 | 8.05x |
 
 Cost is candidate divided by historical; lower is better. The dated report
