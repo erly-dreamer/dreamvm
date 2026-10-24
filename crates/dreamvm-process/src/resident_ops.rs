@@ -647,6 +647,7 @@ const _: () = {
 pub struct ResidentNativeMailboxTermScope<'output, 'scope> {
     heap: &'output ProcessTermContext<'scope>,
     purpose: NativeMailboxTakeMode<'static>,
+    request_ref: Option<DreamRef>,
     output: NativeMailboxOutput<'output>,
 }
 

@@ -610,6 +610,33 @@ impl<'scope> ProcessTermContext<'scope> {
         })
     }
 
+    /// Select only alias-tagged request replies and their exact monitor DOWNs.
+    /// A bare-reference reply is left in the mailbox for ordinary receive.
+    #[doc(hidden)]
+    pub fn take_native_request_matching_owned_with_kind(
+        &self,
+        process: &mut Process,
+        lease: &SchedulerTermLease,
+        refs: &[DreamRef],
+    ) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
+        take_native_mailbox_message_owned_from(
+            process,
+            self,
+            lease,
+            NativeMailboxTakeMode::AliasRequest(refs),
+        )
+        .map(|matched| {
+            matched.map(|taken| {
+                let NativeMailboxTaken::Message(message, token, selected, _) = taken else {
+                    unreachable!("request selection does not request system metadata");
+                };
+                let (watched_index, kind) =
+                    selected.expect("one request-selected message retains its watched ref");
+                (message, watched_index, kind, token)
+            })
+        })
+    }
+
     /// Lend two execution words through one non-escaping owner borrow.
     ///
     /// # Errors

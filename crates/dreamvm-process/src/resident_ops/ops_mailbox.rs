@@ -503,6 +503,28 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             pid,
             NativeMailboxTakeMode::Any,
             NativeMailboxOutput::Message(None),
+            None,
+        )
+    }
+
+    /// Detach only an alias-backed request reply or matching monitor DOWN.
+    ///
+    /// The caller supplies the exact reference owned by its request. Bare-ref
+    /// replies and malformed correlated tuples remain unread.
+    #[doc(hidden)]
+    pub fn take_native_request_message_owned(
+        &mut self,
+        pid: &Pid,
+        request_ref: DreamRef,
+    ) -> Result<
+        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
+        ResidentNativeMailboxTakeFailure,
+    > {
+        self.take_native_mailbox_message_with_selection(
+            pid,
+            NativeMailboxTakeMode::Any,
+            NativeMailboxOutput::Message(None),
+            Some(request_ref),
         )
     }
 
@@ -531,6 +553,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             pid,
             mode,
             NativeMailboxOutput::Message(Some(&mut kind)),
+            None,
         )
         .map(|message| message.map(|(message, token)| (message, token, kind)))
     }
@@ -546,6 +569,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             pid,
             NativeMailboxTakeMode::Metadata,
             NativeMailboxOutput::Metadata(&mut metadata),
+            None,
         )?;
         Ok(metadata)
     }
@@ -555,6 +579,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         pid: &Pid,
         purpose: NativeMailboxTakeMode<'static>,
         output: NativeMailboxOutput<'call>,
+        request_ref: Option<DreamRef>,
     ) -> Result<
         Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
         ResidentNativeMailboxTakeFailure,
@@ -570,6 +595,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             ResidentNativeMailboxTermScope {
                 heap,
                 purpose,
+                request_ref,
                 output,
             },
         )

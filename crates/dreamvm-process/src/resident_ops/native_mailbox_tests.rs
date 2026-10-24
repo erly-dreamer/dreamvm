@@ -947,6 +947,18 @@ fn take_gen_call_refs_step(
     })
 }
 
+fn take_request_refs_step(
+    process: &mut Process,
+    heap: &mut ProcessHeap,
+    lease: &SchedulerTermLease,
+    refs: &[DreamRef],
+) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
+    heap.with_term_scope(|mut scope| {
+        ProcessTermContext::new(&mut scope)
+            .take_native_request_matching_owned_with_kind(process, lease, refs)
+    })
+}
+
 fn collect_process_roots(
     process: &mut Process,
     heap: &mut ProcessHeap,
@@ -2024,6 +2036,119 @@ fn selected_native_gen_call_scan_keeps_other_ref_tuple_in_order() {
         .expect("the other tuple remains first");
     assert!(remaining.1.is_none());
     assert_eq!(process.inbox.resident_root_counts(), (0, 0));
+}
+
+#[test]
+fn selected_native_request_scan_requires_alias_reply_and_keeps_malformed_correlations() {
+    let (mut process, mut heap, table) = fixture_process();
+    let watched = table
+        .identity_domain()
+        .mint_ref([93, 0, 0])
+        .expect("fixture request ref");
+    let bare_reply = install_fiber_reply_with_process_roots(
+        &mut process,
+        &mut heap,
+        table.term_domain_lease(),
+        watched.clone(),
+    );
+    publish_message(
+        &mut process,
+        bare_reply,
+        None,
+        InboxMessageTokenPurpose::Preserve,
+        false,
+    );
+    let malformed =
+        install_non_gen_call_ref_tuple(&mut heap, table.term_domain_lease(), watched.clone());
+    publish_message(
+        &mut process,
+        malformed,
+        None,
+        InboxMessageTokenPurpose::Preserve,
+        false,
+    );
+    let alias_reply =
+        install_fiber_reply(&mut heap, table.term_domain_lease(), watched.clone(), true);
+    publish_message(
+        &mut process,
+        alias_reply,
+        None,
+        InboxMessageTokenPurpose::Preserve,
+        false,
+    );
+
+    let mut selected = None;
+    for _ in 0..128 {
+        match take_request_refs_step(
+            &mut process,
+            &mut heap,
+            table.term_domain_lease(),
+            std::slice::from_ref(&watched),
+        ) {
+            Err(ResidentNativeMailboxTakeFailure::Pending { .. }) => {}
+            Ok(Some(value)) => {
+                selected = Some(value);
+                break;
+            }
+            other => panic!("only the alias-tagged reply is selectable: {other:?}"),
+        }
+    }
+    let selected = selected.expect("the bounded request scan reaches its alias reply");
+    assert_eq!(selected.1, 0);
+    assert_eq!(selected.2, ResidentFiberReceiveMatchKind::Reply);
+    assert_eq!(process.pending_message_len(), 2);
+}
+
+#[test]
+fn selected_native_request_scan_accepts_only_exact_down_shape() {
+    let (mut process, mut heap, table) = fixture_process();
+    let watched = table
+        .identity_domain()
+        .mint_ref([94, 0, 0])
+        .expect("fixture request ref");
+    let malformed =
+        install_non_gen_call_ref_tuple(&mut heap, table.term_domain_lease(), watched.clone());
+    publish_message(
+        &mut process,
+        malformed,
+        None,
+        InboxMessageTokenPurpose::Preserve,
+        false,
+    );
+    let down = install_fiber_down(
+        &mut heap,
+        table.term_domain_lease(),
+        watched.clone(),
+        process.pid.clone(),
+    );
+    publish_message(
+        &mut process,
+        down,
+        None,
+        InboxMessageTokenPurpose::Preserve,
+        true,
+    );
+
+    let mut selected = None;
+    for _ in 0..128 {
+        match take_request_refs_step(
+            &mut process,
+            &mut heap,
+            table.term_domain_lease(),
+            std::slice::from_ref(&watched),
+        ) {
+            Err(ResidentNativeMailboxTakeFailure::Pending { .. }) => {}
+            Ok(Some(value)) => {
+                selected = Some(value);
+                break;
+            }
+            other => panic!("only the exact DOWN is selectable: {other:?}"),
+        }
+    }
+    let selected = selected.expect("the bounded request scan reaches its DOWN");
+    assert_eq!(selected.1, 0);
+    assert_eq!(selected.2, ResidentFiberReceiveMatchKind::Down);
+    assert_eq!(process.pending_message_len(), 1);
 }
 
 struct MetadataResourceDrop {

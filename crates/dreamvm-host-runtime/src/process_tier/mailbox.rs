@@ -101,6 +101,7 @@ pub(super) struct NativeOwnerPrompt {
 #[derive(Clone, Copy)]
 pub(super) enum NativeReceivePurpose {
     Message,
+    Request,
     Service,
     System,
     SysMetadata,
@@ -131,6 +132,7 @@ impl NativeReceiveReply {
 pub(super) struct NativeReceiveRequest {
     generation: u64,
     purpose: NativeReceivePurpose,
+    request_ref: Option<DreamRef>,
     deadline: Option<std::time::Instant>,
     probe: bool,
     claimed: bool,
@@ -216,6 +218,35 @@ impl NativeMailbox {
             .map(NativeReceiveReply::into_message)
     }
 
+    pub(crate) async fn receive_request(
+        self: &Arc<Self>,
+        effects: &RuntimeHostEffects,
+        request_ref: DreamRef,
+        timeout: Option<Duration>,
+    ) -> Result<OwnedTerm, RecvTimeout> {
+        let (guard, deadline) = self.begin_receive(
+            effects,
+            timeout,
+            false,
+            NativeReceivePurpose::Request,
+            Some(request_ref),
+        )?;
+        self.prompt_owner(effects);
+        let mut timer =
+            deadline.map(|deadline| Box::pin(tokio::time::sleep_until(deadline.into())));
+        std::future::poll_fn(|context| {
+            if let Some(sleep) = timer.as_mut()
+                && sleep.as_mut().poll(context).is_ready()
+            {
+                self.prompt_owner(effects);
+                timer = None;
+            }
+            self.poll_receive_completion(guard.generation, context.waker())
+        })
+        .await
+        .map(NativeReceiveReply::into_message)
+    }
+
     pub(crate) async fn receive_service(
         self: &Arc<Self>,
         effects: &RuntimeHostEffects,
@@ -264,7 +295,7 @@ impl NativeMailbox {
         probe: bool,
         purpose: NativeReceivePurpose,
     ) -> Result<NativeReceiveReply, RecvTimeout> {
-        let (guard, deadline) = self.begin_receive(effects, timeout, probe, purpose)?;
+        let (guard, deadline) = self.begin_receive(effects, timeout, probe, purpose, None)?;
         self.prompt_owner(effects);
         // The timer only prompts the resident owner. It cannot select timeout
         // against mail or a candidate already undergoing bounded detachment.
@@ -374,6 +405,7 @@ impl NativeMailbox {
         timeout: Option<Duration>,
         probe: bool,
         purpose: NativeReceivePurpose,
+        request_ref: Option<DreamRef>,
     ) -> Result<(NativeReceiveGuard<'a>, Option<std::time::Instant>), RecvTimeout> {
         let (generation, deadline) = {
             let mut state = self.state.lock().expect("native receive endpoint poisoned");
@@ -394,6 +426,7 @@ impl NativeMailbox {
             state.request = Some(NativeReceiveRequest {
                 generation,
                 purpose,
+                request_ref,
                 deadline,
                 probe,
                 claimed: false,
@@ -417,7 +450,7 @@ impl NativeMailbox {
         probe: bool,
     ) -> Result<OwnedTerm, RecvTimeout> {
         let (guard, mut deadline) =
-            self.begin_receive(effects, timeout, probe, NativeReceivePurpose::Message)?;
+            self.begin_receive(effects, timeout, probe, NativeReceivePurpose::Message, None)?;
         let waker =
             std::task::Waker::from(Arc::new(crate::node::ThreadWake(std::thread::current())));
         self.prompt_owner(effects);
@@ -610,6 +643,14 @@ impl RustProcess for TaskBridge {
             NativeReceivePurpose::Message => {
                 dreamvm_rust_process::take_native_message_with_residents(residents, pid)
             }
+            NativeReceivePurpose::Request => residents.take_native_request_message_owned(
+                pid,
+                request
+                    .request_ref
+                    .as_ref()
+                    .expect("a request receive retains its exact reference")
+                    .clone(),
+            ),
             NativeReceivePurpose::SysMetadata => {
                 match residents.take_native_sys_metadata_owned(pid) {
                     Ok(Some(metadata)) => {
@@ -731,7 +772,7 @@ mod completion_tests {
                     .expect("bind the original resident generation"),
                 );
                 let (first_guard, _) = mailbox
-                    .begin_receive(&effects, None, false, NativeReceivePurpose::Message)
+                    .begin_receive(&effects, None, false, NativeReceivePurpose::Message, None)
                     .unwrap();
                 assert!(
                     mailbox
@@ -766,7 +807,7 @@ mod completion_tests {
                 );
 
                 let (next_guard, _) = mailbox
-                    .begin_receive(&effects, None, false, NativeReceivePurpose::Message)
+                    .begin_receive(&effects, None, false, NativeReceivePurpose::Message, None)
                     .unwrap();
                 drop(first_guard);
                 assert_eq!(
