@@ -355,8 +355,7 @@ pub use resident_ops::SelectedSignalAdmission;
 pub use resident_ops::{
     AtomTable as ResidentAtomTableCallback, CurrentResident,
     ExportLookupCallback as ResidentExportLookupCallback,
-    IdentityDomain as ResidentIdentityDomainCallback,
-    IdentityRuntimeOwner as ResidentIdentityRuntimeOwnerCallback, NativeResidentSnapshot,
+    IdentityDomain as ResidentIdentityDomainCallback, NativeResidentSnapshot,
     ResidentCallbackBackend, ResidentCallbacks, ResidentExecutionSnapshot, ResidentExitWatch,
     ResidentInboxFetchKind, ResidentInboxFetchStep, ResidentInstructionAction, ResidentOps,
     ResidentSemanticCallbacks, ResidentSlotRequests,

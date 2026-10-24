@@ -197,7 +197,6 @@ pub struct ResidentCallbacks<C> {
     native_quiet_ready:
         fn(&C, &LocalPidKey, u64, usize, dreamvm_gc::ProcessHeapObservation) -> bool,
     identity_domain: IdentityDomain<C>,
-    identity_runtime_owner: IdentityRuntimeOwner<C>,
     atom_table: AtomTable<C>,
     atom_table_handle: fn(&C) -> Arc<dreamvm_atom_table::AtomTable>,
     export_lookup: ExportLookupCallback<C>,
@@ -235,7 +234,6 @@ impl<C> ResidentCallbacks<C> {
             dreamvm_gc::ProcessHeapObservation,
         ) -> bool,
         identity_domain: IdentityDomain<C>,
-        identity_runtime_owner: IdentityRuntimeOwner<C>,
         atom_table: AtomTable<C>,
         atom_table_handle: fn(&C) -> Arc<dreamvm_atom_table::AtomTable>,
         export_lookup: ExportLookupCallback<C>,
@@ -250,7 +248,6 @@ impl<C> ResidentCallbacks<C> {
             visit_current_mut,
             native_quiet_ready,
             identity_domain,
-            identity_runtime_owner,
             atom_table,
             atom_table_handle,
             export_lookup,
@@ -415,10 +412,6 @@ impl<'context, 'callbacks, C> ResidentCallbackBackend<'context, 'callbacks, C> {
 }
 
 impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
-    fn identity_runtime_owner(&self) -> Option<&dreamvm_term::VmIdentityRuntimeOwner> {
-        (self.callbacks.identity_runtime_owner)(self.context)
-    }
-
     fn try_fitting_owner_local_effect(
         &mut self,
         source: &mut dreamvm_gc::ProcessTermScope<'_>,

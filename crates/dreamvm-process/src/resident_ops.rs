@@ -123,9 +123,6 @@ pub type VisitProcessByKeyMut<C> =
 #[doc(hidden)]
 pub type IdentityDomain<C> = for<'context> fn(&'context C) -> &'context VmIdentityDomain;
 #[doc(hidden)]
-pub type IdentityRuntimeOwner<C> =
-    for<'context> fn(&'context C) -> Option<&'context dreamvm_term::VmIdentityRuntimeOwner>;
-#[doc(hidden)]
 pub type AtomTable<C> = for<'context> fn(&'context C) -> &'context dreamvm_atom_table::AtomTable;
 #[doc(hidden)]
 pub type ExportLookupCallback<C> =
@@ -321,11 +318,6 @@ pub enum ResidentInboxFetchStep {
 }
 
 trait ResidentBackend: ResidentSemanticBackend {
-    /// The original VM owner for an exact current-resident scope, when one exists.
-    fn identity_runtime_owner(&self) -> Option<&dreamvm_term::VmIdentityRuntimeOwner> {
-        None
-    }
-
     fn try_fitting_owner_local_effect(
         &mut self,
         _source: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -671,12 +663,9 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             return;
         };
         let domain = backend.identity_domain();
-        let runtime_owner = backend.identity_runtime_owner();
-        let local_parts = |pid: &Pid| match runtime_owner {
-            Some(owner) => pid.local_parts_in_runtime(domain, owner),
-            None => pid.local_parts(domain),
-        };
-        let supplied_parts = local_parts(current.pid)
+        let supplied_parts = current
+            .pid
+            .local_parts(domain)
             .expect("a current resident pid must retain provenance for the exact resident VM");
         assert_eq!(
             current.key.local_parts(domain),
@@ -689,7 +678,9 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             visited = true;
             let seated =
                 seated.expect("a current resident key must resolve in the exact resident backend");
-            let seated_parts = local_parts(&seated.pid)
+            let seated_parts = seated
+                .pid
+                .local_parts(domain)
                 .expect("a seated process must retain exact VM-local pid provenance");
             assert_eq!(
                 supplied_parts, seated_parts,
@@ -795,15 +786,11 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             return false;
         };
         let domain = self.backend.identity_domain();
-        let candidate_parts = match self.backend.identity_runtime_owner() {
-            Some(owner) => pid.local_parts_in_runtime(domain, owner),
-            None => pid.local_parts(domain),
-        };
-        let Some(candidate_parts) = candidate_parts else {
+        let Some(candidate_parts) = pid.local_parts(domain) else {
             return false;
         };
         // Binding validates the immutable current pid and key together. The
-        // candidate still needs exact local provenance on every call.
+        // candidate still qualifies against the live VM lifecycle on each call.
         candidate_parts == (current.pid.id(), current.pid.serial())
     }
 

@@ -566,7 +566,6 @@ impl ResidentCallbackContext<'_, '_> {
             #[cfg(not(feature = "beam"))]
             |_, _, _, _, _| false,
             |context| context.state.identity_domain(),
-            |context| context.residents.identity_runtime_owner(),
             |context| context.state.atom_table(),
             |context| context.state.arc_atom_table(),
             |context| context.state.export_lookup(),
