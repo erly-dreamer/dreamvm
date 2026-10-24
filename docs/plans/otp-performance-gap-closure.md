@@ -64,13 +64,12 @@ and narrow trace/alias regressions. A fetch change cannot expose a MONITOR not
 yet published. Native monitor acknowledgement has its own contract. Preserve
 both rather than applying one timing rule to every home.
 
-Current-owner stateless result construction publishes committed young occupancy
-to the allocation cache. The unchanged HAMT query differential now matches
-pinned OTP reductions; root, process-info, GC and fitting-effect checks pass.
-Priority-monitor polling still needs logical-turn budget retention across
-Service returns, preserving the original workload, deadline and assertions.
-This remains open qualification work, alongside final release checks in both
-repositories.
+Complete the integrated workspace qualification and refresh the retained CPU
+basket before selecting the next implementation boundary. Focused accounting,
+monitor-publication, native handoff and reduction checks pass; final release
+checks in both repositories remain open. The current-owner allocation cache,
+retained logical allowance and pressure-replay contracts live in their owning
+crate scopes and reduction design.
 
 The [interop plan](first-class-rust-beam-interop.md) owns retained-source typed
 decode and monitored native requests in parallel. SDK decoding does not own the

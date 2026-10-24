@@ -915,7 +915,10 @@ fn prepublication_refusal_retries_without_resending_the_system_request() {
     for _ in 0..DRIVE_BUDGET {
         // Observe one owner-service pass. The full driver may retry an
         // immediately due continuation before run_one returns.
-        scenario.scheduler.drive_context().drive_rust_hosts_for_bench();
+        scenario
+            .scheduler
+            .drive_context()
+            .drive_rust_hosts_for_bench();
         let observation = scenario
             .scheduler
             .test_take_selected_mailbox_await_terminal_observation();

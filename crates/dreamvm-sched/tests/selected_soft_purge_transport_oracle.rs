@@ -491,7 +491,15 @@ fn trapped_exit_converts_without_resuming_the_soft_purge_barrier() {
         .expect("the trapped exit cannot cancel the live purge barrier");
     assert_eq!(
         preserved,
-        (ProcessStatus::TrapWaiting, true, false, false, true, 1, true),
+        (
+            ProcessStatus::TrapWaiting,
+            true,
+            false,
+            false,
+            true,
+            1,
+            true
+        ),
         "the original exit converts to one unread message while the purge continuation stays parked"
     );
 
