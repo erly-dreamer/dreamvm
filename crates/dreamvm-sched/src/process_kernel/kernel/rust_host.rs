@@ -1454,7 +1454,6 @@ impl ProcessKernel {
             &sender,
             target,
             dreamvm_interp::SelectedSendPolicy::default(),
-            None,
         ) {
             Ok(prepared) => prepared,
             Err(target) => return RustHostResidentSendPreflightOutcome::Retry(target),

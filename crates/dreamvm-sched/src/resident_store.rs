@@ -11400,11 +11400,6 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
 }
 
 impl<'scope> ActiveBeamResidentScope<'scope> {
-    #[cfg(feature = "beam")]
-    pub(crate) fn identity_runtime_owner(&self) -> Option<&dreamvm_term::VmIdentityRuntimeOwner> {
-        self.runtime_owner
-    }
-
     /// Observe the live generation's ingress before its notice is folded.
     #[cfg(feature = "beam")]
     pub(crate) fn generation_has_staged_arrival(&self) -> bool {

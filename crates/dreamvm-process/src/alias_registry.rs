@@ -250,19 +250,6 @@ impl AliasRefKey {
 
     fn for_domain(alias: &Ref, domain: &VmIdentityDomain) -> Option<Self> {
         alias.local_parts(domain)?;
-        Some(Self::from_local(alias))
-    }
-
-    fn for_runtime(
-        alias: &Ref,
-        domain: &VmIdentityDomain,
-        owner: &dreamvm_term::VmIdentityRuntimeOwner,
-    ) -> Option<Self> {
-        alias.local_parts_in_runtime(domain, owner)?;
-        Some(Self::from_local(alias))
-    }
-
-    fn from_local(alias: &Ref) -> Self {
         let normalized_len = alias
             .ids()
             .iter()
@@ -270,10 +257,10 @@ impl AliasRefKey {
             .map_or(0, |index| index + 1);
         let mut words = [0; erly_symbols::REF_MAX_IDS];
         words[..normalized_len].copy_from_slice(&alias.ids()[..normalized_len]);
-        Self {
+        Some(Self {
             words,
             len: normalized_len as u8,
-        }
+        })
     }
 }
 
@@ -395,14 +382,6 @@ impl AliasRegistry {
 
     fn alias_key(&self, alias: &Ref) -> Option<AliasRefKey> {
         AliasRefKey::for_domain(alias, &self.domain)
-    }
-
-    fn alias_key_in_runtime(
-        &self,
-        alias: &Ref,
-        owner: &dreamvm_term::VmIdentityRuntimeOwner,
-    ) -> Option<AliasRefKey> {
-        AliasRefKey::for_runtime(alias, &self.domain, owner)
     }
 
     fn pid_key(&self, pid: &Pid) -> Option<AliasPidKey> {
@@ -798,21 +777,6 @@ impl AliasRegistry {
         })
     }
 
-    /// Whether `alias` is a live priority alias under the original runtime owner.
-    #[doc(hidden)]
-    pub fn is_priority_in_runtime(
-        &self,
-        alias: &Ref,
-        owner: &dreamvm_term::VmIdentityRuntimeOwner,
-    ) -> bool {
-        self.alias_key_in_runtime(alias, owner).is_some_and(|key| {
-            matches!(
-                self.alias_to_target.get(&key),
-                Some((_, AliasTarget::Pid(_)))
-            ) && self.priority_aliases.contains(&key)
-        })
-    }
-
     /// Resolve an alias ref to its owner pid, if it is a live *process* alias.
     ///
     /// A channel alias (the off-VM completion route) is never a BEAM-visible pid
@@ -827,23 +791,6 @@ impl AliasRegistry {
             Some((_, AliasTarget::Channel(_))) | None => None,
 
             Some((_, AliasTarget::ChannelReserved { .. })) => None,
-        }
-    }
-
-    /// Resolve a process alias while borrowing the original runtime owner.
-    #[doc(hidden)]
-    pub fn get_in_runtime(
-        &self,
-        alias: &Ref,
-        owner: &dreamvm_term::VmIdentityRuntimeOwner,
-    ) -> Option<Pid> {
-        let key = self.alias_key_in_runtime(alias, owner)?;
-        match self.alias_to_target.get(&key) {
-            Some((_, AliasTarget::Pid(owner))) => Some(owner.clone()),
-            Some((_, AliasTarget::PidReserved { .. }))
-            | Some((_, AliasTarget::Channel(_)))
-            | Some((_, AliasTarget::ChannelReserved { .. }))
-            | None => None,
         }
     }
 
@@ -1448,39 +1395,6 @@ mod tests {
 
     fn alias_ref(domain: &VmIdentityDomain, n: u32) -> Ref {
         domain.mint_ref([n, 0, 0]).expect("valid local test ref")
-    }
-
-    #[test]
-    fn runtime_alias_lookup_preserves_exact_local_provenance() {
-        let domain = VmIdentityDomain::new();
-        let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
-        let foreign_domain = VmIdentityDomain::new();
-        let foreign_owner = dreamvm_term::VmIdentityRuntimeOwner::new(foreign_domain.clone());
-        let alias = alias_ref(&domain, 31);
-        let external_alias = Ref::external(alias.to_erly());
-        let foreign_alias = alias_ref(&foreign_domain, 31);
-        let target = pid(&domain, 41);
-        let mut registry = AliasRegistry::new(domain.clone());
-        registry.insert_priority(alias.clone(), target.clone());
-        registry.insert(alias.clone(), target.clone());
-
-        assert_eq!(
-            registry.get_in_runtime(&alias, &runtime_owner),
-            Some(target)
-        );
-        assert!(registry.is_priority_in_runtime(&alias, &runtime_owner));
-        assert_eq!(registry.get_in_runtime(&alias, &foreign_owner), None);
-        assert!(!registry.is_priority_in_runtime(&alias, &foreign_owner));
-        assert_eq!(
-            registry.get_in_runtime(&foreign_alias, &runtime_owner),
-            None
-        );
-        assert!(!registry.is_priority_in_runtime(&foreign_alias, &runtime_owner));
-        assert_eq!(
-            registry.get_in_runtime(&external_alias, &runtime_owner),
-            None
-        );
-        assert!(!registry.is_priority_in_runtime(&external_alias, &runtime_owner));
     }
 
     fn assert_process_owner_index(registry: &AliasRegistry) {

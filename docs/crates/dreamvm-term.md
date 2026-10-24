@@ -251,10 +251,6 @@ borrowed term or a second backing owner.
 `erly-symbols` identities. Packed indices never replace canonical equality or
 hashing. Local authority requires the exact `VmIdentityDomain`. Known-source
 cross-VM values remain External even when their visible wire fields match.
-While a runtime borrow holds the original `VmIdentityRuntimeOwner`, PID and
-reference projection can use its exact domain proof without rereading the
-domain lifecycle. That proof excludes identity terminalization only; process
-liveness, alias membership and route freshness retain their own checks.
 
 External carriers retain canonical collision leases and receiving-VM node
 membership without retaining a foreign VM. Name-keyed entries use

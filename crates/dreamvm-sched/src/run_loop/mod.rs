@@ -6666,10 +6666,9 @@ impl Scheduler {
                 // retain it across scheduler entry, accounting, and common result
                 // paths. The interpreter receives the same key below; no separate
                 // process borrow or lifecycle authority escapes dispatch.
-                let current_pid_key = dreamvm_process::LocalPidKey::validated_in_runtime(
+                let current_pid_key = dreamvm_process::LocalPidKey::validated(
                     active_kernel.identity_domain(),
                     &erl_pid,
-                    identity_runtime_owner,
                 )
                 .expect("a scheduler slot always runs a local process");
 

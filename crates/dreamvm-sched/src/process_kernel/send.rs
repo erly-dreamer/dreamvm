@@ -93,26 +93,19 @@ pub(crate) fn selected_send_noconnect_short_circuit(
     vm: &dreamvm_bif_erlang::VmRegistries,
     target: &dreamvm_interp::SelectedSendTarget,
     policy: dreamvm_interp::SelectedSendPolicy,
-    runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
 ) -> bool {
     if !policy.noconnect {
         return false;
     }
-    let is_local_pid = |pid: &DreamPid| match runtime_owner {
-        Some(owner) => pid
-            .local_parts_in_runtime(state.identity_domain(), owner)
-            .is_some(),
-        None => pid.local_parts(state.identity_domain()).is_some(),
-    };
-    let is_local_alias = |alias: &DreamRef| match runtime_owner {
-        Some(owner) => alias
-            .local_parts_in_runtime(state.identity_domain(), owner)
-            .is_some(),
-        None => alias.local_parts(state.identity_domain()).is_some(),
-    };
     let remote_node = match target {
-        dreamvm_interp::SelectedSendTarget::Pid(pid) if !is_local_pid(pid) => Some(pid.node_atom()),
-        dreamvm_interp::SelectedSendTarget::Alias(alias) if !is_local_alias(alias) => {
+        dreamvm_interp::SelectedSendTarget::Pid(pid)
+            if pid.local_parts(state.identity_domain()).is_none() =>
+        {
+            Some(pid.node_atom())
+        }
+        dreamvm_interp::SelectedSendTarget::Alias(alias)
+            if alias.local_parts(state.identity_domain()).is_none() =>
+        {
             Some(alias.node_atom())
         }
         dreamvm_interp::SelectedSendTarget::RemoteRegistered { node, .. } => Some(node.clone()),
@@ -150,7 +143,6 @@ pub(crate) fn prepare_selected_send_destination_in(
     sender: &DreamPid,
     target: crate::task::PendingResidentSendTarget,
     policy: dreamvm_interp::SelectedSendPolicy,
-    runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
 ) -> Result<PreparedSelectedSendDestination, crate::task::PendingResidentSendTarget> {
     use crate::task::{PendingResidentSendDestination as Destination, PendingResidentSendTarget};
     use dreamvm_process::{DistSendTarget, ResidentSendTraceOperation as Operation};
@@ -171,42 +163,34 @@ pub(crate) fn prepare_selected_send_destination_in(
     let dead_direct_pid = matches!(&target, PendingResidentSendTarget::Pid(_));
     let alias_target = matches!(&target, PendingResidentSendTarget::Alias(_));
     let destination = match &target {
-        PendingResidentSendTarget::Pid(pid) => {
-            let route = match runtime_owner {
-                Some(owner) => state.prepare_direct_pid_delivery_route_in_runtime(pid, owner),
-                None => state.prepare_direct_pid_delivery_route(pid),
-            };
-            match route {
-                Ok(dreamvm_process::PreparedDirectPidDeliveryRoute::Local(Some(route))) => {
-                    let mut roots = Vec::new();
-                    if roots.try_reserve_exact(2).is_err() {
-                        return Err(target);
-                    }
-                    Destination::LocalPid {
-                        route,
-                        priority: policy.priority,
-                        roots,
-                    }
+        PendingResidentSendTarget::Pid(pid) => match state.prepare_direct_pid_delivery_route(pid) {
+            Ok(dreamvm_process::PreparedDirectPidDeliveryRoute::Local(Some(route))) => {
+                let mut roots = Vec::new();
+                if roots.try_reserve_exact(2).is_err() {
+                    return Err(target);
                 }
-                Ok(dreamvm_process::PreparedDirectPidDeliveryRoute::Local(None)) => {
-                    Destination::Dead
-                }
-                Err(()) => return Err(target),
-                Ok(dreamvm_process::PreparedDirectPidDeliveryRoute::Foreign) => {
-                    let admission = match state.prepare_owned_dist_send(
-                        DistSendTarget::Pid {
-                            pid: pid.clone(),
-                            priority: policy.priority,
-                        },
-                        sender.clone(),
-                    ) {
-                        Ok(admission) => admission,
-                        Err(()) => return Err(target),
-                    };
-                    Destination::Remote { admission }
+                Destination::LocalPid {
+                    route,
+                    priority: policy.priority,
+                    roots,
                 }
             }
-        }
+            Ok(dreamvm_process::PreparedDirectPidDeliveryRoute::Local(None)) => Destination::Dead,
+            Err(()) => return Err(target),
+            Ok(dreamvm_process::PreparedDirectPidDeliveryRoute::Foreign) => {
+                let admission = match state.prepare_owned_dist_send(
+                    DistSendTarget::Pid {
+                        pid: pid.clone(),
+                        priority: policy.priority,
+                    },
+                    sender.clone(),
+                ) {
+                    Ok(admission) => admission,
+                    Err(()) => return Err(target),
+                };
+                Destination::Remote { admission }
+            }
+        },
         PendingResidentSendTarget::RemotePidGenCall {
             target: pid,
             reply_ref,
@@ -226,13 +210,7 @@ pub(crate) fn prepare_selected_send_destination_in(
         }
         PendingResidentSendTarget::DisconnectedRemotePidGenCall { .. } => Destination::Dead,
         PendingResidentSendTarget::Alias(alias) => {
-            let is_local = match runtime_owner {
-                Some(owner) => alias
-                    .local_parts_in_runtime(state.identity_domain(), owner)
-                    .is_some(),
-                None => alias.local_parts(state.identity_domain()).is_some(),
-            };
-            if !is_local {
+            if alias.local_parts(state.identity_domain()).is_none() {
                 let admission = match state.prepare_owned_dist_send(
                     DistSendTarget::AliasRef {
                         alias: alias.clone(),
@@ -244,17 +222,8 @@ pub(crate) fn prepare_selected_send_destination_in(
                     Err(()) => return Err(target),
                 };
                 Destination::Remote { admission }
-            } else if let Some(owner_pid) = match runtime_owner {
-                Some(owner) => state.resolve_alias_in_runtime(alias, owner),
-                None => state.resolve_alias(alias),
-            } {
-                let route = match runtime_owner {
-                    Some(owner) => {
-                        state.prepare_resident_delivery_route_in_runtime(&owner_pid, owner)
-                    }
-                    None => state.prepare_resident_delivery_route(&owner_pid),
-                };
-                match route {
+            } else if let Some(owner) = state.resolve_alias(alias) {
+                match state.prepare_resident_delivery_route(&owner) {
                     Ok(Some(route)) => {
                         let mut roots = Vec::new();
                         if roots.try_reserve_exact(2).is_err() {
@@ -263,11 +232,7 @@ pub(crate) fn prepare_selected_send_destination_in(
                         Destination::LocalAlias {
                             alias: alias.clone(),
                             route,
-                            priority: policy.priority
-                                && match runtime_owner {
-                                    Some(owner) => state.is_priority_alias_in_runtime(alias, owner),
-                                    None => state.is_priority_alias(alias),
-                                },
+                            priority: policy.priority && state.is_priority_alias(alias),
                             roots,
                         }
                     }
@@ -455,27 +420,18 @@ pub(crate) fn try_dispatcher_owner_local_send(
             // Channel, dead and external aliases retain their original owning
             // destination consumer. Local alias identity and priority are
             // rechecked by the receiver's ordered AliasMsg signal fold.
-            let resolved = match context.residents.identity_runtime_owner() {
-                Some(runtime_owner) => context.state.resolve_alias_in_runtime(alias, runtime_owner),
-                None => {
-                    if alias.local_parts(context.state.identity_domain()).is_none() {
-                        return Outcome::Miss;
-                    }
-                    context.state.resolve_alias(alias)
-                }
-            };
-            let Some(owner) = resolved else {
+            if alias.local_parts(context.state.identity_domain()).is_none() {
+                return Outcome::Miss;
+            }
+            let Some(owner) = context.state.resolve_alias(alias) else {
                 return Outcome::Miss;
             };
             alias_owner = owner;
-            let effective_priority = priority
-                && match context.residents.identity_runtime_owner() {
-                    Some(runtime_owner) => context
-                        .state
-                        .is_priority_alias_in_runtime(alias, runtime_owner),
-                    None => context.state.is_priority_alias(alias),
-                };
-            (&alias_owner, Some(alias), effective_priority)
+            (
+                &alias_owner,
+                Some(alias),
+                priority && context.state.is_priority_alias(alias),
+            )
         }
     };
     if target == sender {
@@ -485,13 +441,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
             Outcome::Miss
         };
     }
-    let route = match context.residents.identity_runtime_owner() {
-        Some(runtime_owner) => context
-            .state
-            .prepare_resident_delivery_route_in_runtime(target, runtime_owner),
-        None => context.state.prepare_resident_delivery_route(target),
-    };
-    let Ok(Some(route)) = route else {
+    let Ok(Some(route)) = context.state.prepare_resident_delivery_route(target) else {
         return Outcome::Miss;
     };
     let owner_local = if alias.is_none() {
