@@ -2000,7 +2000,7 @@ impl Scheduler {
                 let Ok(Some((gc_reductions, kill, incident))) = outcome else {
                     return false;
                 };
-                self.charge_parked_system_reductions(pid, gc_reductions);
+                self.charge_parked_gc_reductions(pid, gc_reductions);
                 if kill {
                     if let Some(incident) = incident {
                         self.terminate_process_immediately_with_incident(
@@ -2083,7 +2083,7 @@ impl Scheduler {
             else {
                 return false;
             };
-            self.charge_parked_system_reductions(pid, reductions);
+            self.charge_parked_gc_reductions(pid, reductions);
             if let Some(incident) = incident {
                 self.terminate_process_immediately_with_incident(
                     pid,
@@ -2722,6 +2722,15 @@ impl Scheduler {
             }
             ParkedFoldOutcome::Drained
         }
+    }
+
+    fn charge_parked_gc_reductions(&mut self, pid: &DreamPid, reductions: u32) {
+        self.charge_parked_system_reductions(pid, reductions);
+        self.kernel.with_beam_task_mut(pid, |task| {
+            if task.reduction_accounting.open {
+                task.charge_published_reductions(reductions);
+            }
+        });
     }
 
     fn charge_parked_system_reductions(&mut self, pid: &DreamPid, reductions: u32) {

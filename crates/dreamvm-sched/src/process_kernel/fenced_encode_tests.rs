@@ -973,6 +973,32 @@ fn real_fenced_encoder_preserves_original_mailbox_identity_and_converted_exit_or
 #[test]
 fn real_raw_encoder_resumes_after_owner_migration_or_original_source_rollback() {
     use erly_etf::Term;
+    fn retained_turn(kernel: &ProcessKernel, pid: &DreamPid) -> (i32, u64, u64) {
+        let (remaining, reported) = kernel
+            .with_beam_task(pid, |task| {
+                assert!(task.reduction_accounting.open);
+                assert!(
+                    task.interp.fcalls > 0
+                        && task.interp.fcalls < dreamvm_interp::LatencyPolicy::SLOT_BUDGET
+                );
+                let reported = task.interp.current_slot_reductions();
+                assert!(reported > 0);
+                assert_eq!(
+                    task.reduction_accounting.current_spent(reported),
+                    0,
+                    "the original Service prefix is already published"
+                );
+                (task.interp.fcalls, reported)
+            })
+            .unwrap();
+        (
+            remaining,
+            reported,
+            kernel
+                .with_resident(pid, |process| process.reductions)
+                .unwrap(),
+        )
+    }
     for target_accepts in [false, true] {
         with_fixture(move |scheduler, module| {
             scheduler.test_surrender_slot_per_yielded_slice(true);
@@ -1018,6 +1044,8 @@ fn real_raw_encoder_resumes_after_owner_migration_or_original_source_rollback() 
                 }
             }
             let original_slices = PROBE.with(|probe| probe.borrow().fenced_slices);
+            let original_resume_count = PROBE.with(|probe| probe.borrow().resume_fcalls.len());
+            let original_turn = retained_turn(&scheduler.kernel, &pid);
             let original_probe = PROBE.with(|probe| std::mem::take(&mut *probe.borrow_mut()));
             let kernel = &mut scheduler.kernel;
             let directory = kernel.state.pid_directory_handle();
@@ -1110,6 +1138,11 @@ fn real_raw_encoder_resumes_after_owner_migration_or_original_source_rollback() 
                         .residents
                         .finish_installed_arrival_claim(address, &mut migration)
                         .unwrap();
+                    assert_eq!(
+                        retained_turn(&target.kernel, &target_pid),
+                        original_turn,
+                        "forward seating retains budget and its published prefix"
+                    );
                     PROBE.with(|probe| *probe.borrow_mut() = original_probe);
                     reply_tx
                         .send(Ok((ack, migration)))
@@ -1147,6 +1180,11 @@ fn real_raw_encoder_resumes_after_owner_migration_or_original_source_rollback() 
                         PROBE.with(|probe| probe.borrow().fenced_slices) > original_slices,
                         "the same body advances raw traversal under its new physical owner"
                     );
+                    assert_eq!(
+                        PROBE.with(|probe| probe.borrow().resume_fcalls[original_resume_count]),
+                        original_turn.0,
+                        "the first continuation uses the original allowance"
+                    );
                 })
                 .unwrap();
             match reply_rx
@@ -1183,6 +1221,11 @@ fn real_raw_encoder_resumes_after_owner_migration_or_original_source_rollback() 
                         .residents
                         .finish_installed_arrival_claim(address, &mut migration)
                         .unwrap();
+                    assert_eq!(
+                        retained_turn(&scheduler.kernel, &pid),
+                        original_turn,
+                        "source rollback retains budget and its published prefix"
+                    );
                     PROBE.with(|probe| *probe.borrow_mut() = original_probe);
                     loop {
                         assert!(
@@ -1211,6 +1254,11 @@ fn real_raw_encoder_resumes_after_owner_migration_or_original_source_rollback() 
                         }
                     }
                     assert!(PROBE.with(|probe| probe.borrow().fenced_slices) > original_slices);
+                    assert_eq!(
+                        PROBE.with(|probe| probe.borrow().resume_fcalls[original_resume_count]),
+                        original_turn.0,
+                        "rollback resumes without renewing the allowance"
+                    );
                 }
             }
             worker.join().unwrap();

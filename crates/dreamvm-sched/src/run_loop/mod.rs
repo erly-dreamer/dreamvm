@@ -7449,6 +7449,24 @@ impl Scheduler {
                     )
                 } else {
                     let (result, wakeups, signal_wakeups, deleted_modules, slot_elapsed) = loop {
+                        // A source-bearing native escape must first enter its
+                        // ordinary holder or retirement path. ContinueBytecode
+                        // owns no source and can reach the budget gate now.
+                        if matches!(
+                            native_settlement,
+                            Some(crate::process_kernel::NativeStepOutcome::ContinueBytecode)
+                        ) {
+                            native_settlement.take();
+                        }
+                        // PostDispatch GC bypasses this loop and finishes its
+                        // original collection before classifying exhaustion.
+                        if task.reduction_accounting.open
+                            && task.interp.fcalls <= 0
+                            && native_settlement.is_none()
+                        {
+                            active_kernel.process_mut().status = ProcessStatus::Runnable;
+                            finish_slot!(RunResult::Yielded(erl_pid));
+                        }
                         if task.pending_native_execution.is_none() {
                             task.interp.reconcile_completed_native_pending_source();
                         }
@@ -8260,6 +8278,21 @@ impl Scheduler {
                                 None,
                             )
                         } else {
+                            // Settlement or an inline native continuation may
+                            // have spent the last allowance in this iteration.
+                            // Keep an already paid Direct admission intact;
+                            // ordinary bytecode must take schedule-out first.
+                            if task.reduction_accounting.open
+                                && task.interp.fcalls <= 0
+                                && initial_native_request.is_none()
+                            {
+                                if let Some(continuation) = context_native_continuation.take() {
+                                    assert!(task.pending_native_execution.is_none());
+                                    task.pending_native_execution = Some(continuation);
+                                }
+                                active_kernel.process_mut().status = ProcessStatus::Runnable;
+                                finish_slot!(RunResult::Yielded(erl_pid));
+                            }
                             // Snapshot the read-mostly slot context handles. The cache refreshes
                             // only when a generation changed; unchanged compute slots avoid the
                             // module/init-args read locks entirely.
@@ -11661,9 +11694,10 @@ impl Scheduler {
                     {
                         let proc = active_kernel.process_mut();
 
-                        // Collection already reports its completed work directly
-                        // to Process and VM counters. It is outside the retained
-                        // interpreter receipt and must not enter its later fold.
+                        // GC publishes its cost directly to Process and VM.
+                        // A retained live allowance also pays that scaled cost,
+                        // acknowledging it so the ordinary fold cannot bill it
+                        // again (OTP erl_gc.c::erts_garbage_collect, BUMP_REDS).
                         let gc_reds = gc_reds_cell.get();
                         if gc_reds > 0 {
                             let scaled = (gc_reds as u64)
@@ -11674,6 +11708,11 @@ impl Scheduler {
                                 .vm_registries
                                 .runtime_metrics
                                 .add_reductions(scaled);
+                            if task.reduction_accounting.open {
+                                task.charge_published_reductions(
+                                    u32::try_from(scaled).unwrap_or(u32::MAX),
+                                );
+                            }
                         }
 
                         // Capture heap sizes for the system_monitor GC hooks below.
@@ -15038,6 +15077,282 @@ mod suspended_signal_service_tests {
             );
             assert!(take_mailbox(&mut sched, &requester).is_none());
         }
+    }
+
+    #[test]
+    fn completed_gc_spends_only_an_open_allowance_without_duplicate_public_work() {
+        on_beam_stack(|| {
+            for (open, remaining) in [(true, 100), (true, 1), (false, 1)] {
+                let mut sched = new_scheduler();
+                let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                    "gc_stats_probe",
+                ))
+                .unwrap();
+                let module = dreamvm_ir::lower(&beam, sched.env.bifs.bif_table.as_ref()).unwrap();
+                let module = sched.activate_portable_module(Arc::new(module)).unwrap();
+                let run = sched.atom_table().intern("run").unwrap();
+                let target = sched.spawn_activated_module(
+                    module,
+                    EntryPoint {
+                        function: run,
+                        args: vec![],
+                    },
+                    SpawnOpts::default(),
+                );
+                let metrics = Arc::clone(&sched.env.vm_registries.runtime_metrics);
+                let mut lease = sched.kernel.residents.lease_pid(&target).unwrap().unwrap();
+                let original_ip = lease
+                    .with_active_beam(|scope| {
+                        let (task, _, _, mut resident) = scope.into_parts();
+                        task.interp.seed_activated_dispatch_module(&task.module);
+                        task.reduction_accounting
+                            .begin_turn(&mut task.interp, &metrics);
+                        task.interp.charge_reductions(37);
+                        task.reduction_accounting.fold(
+                            task.interp.current_slot_reductions(),
+                            &metrics,
+                            |spent| {
+                                resident.process_mut().reductions += spent;
+                                true
+                            },
+                        );
+                        task.interp.bump_leave_reductions(remaining);
+                        if !open {
+                            task.reduction_accounting.close();
+                        }
+                        resident.process_mut().request_gc(GcRequest::Major);
+                        // Resume the real post-dispatch collection owner without
+                        // executing another instruction from the loaded fixture.
+                        task.pending_post_dispatch_gc = Some(Box::new([Some(
+                            PendingGc::PostDispatch(PendingPostDispatchGc {
+                                generation: resident.directory_generation(),
+                                result: Some(Err(InterpError::Yielded {
+                                    resume_ip: task.interp.ip,
+                                })),
+                                owned_return_value: None,
+                                post_effect: PostBeamSlotEffect::None,
+                                on_load_returned: false,
+                                selected_native_fiber_wait: false,
+                                state: None,
+                            }),
+                        )]));
+                        task.interp.ip
+                    })
+                    .unwrap();
+                lease.restore_origin().unwrap();
+                let before = reductions_of(&sched, &target);
+                let runtime_before = metrics.reductions_total();
+                let collections_before = sched.env.vm_registries.gc_accounting.totals().0;
+                assert!(matches!(sched.run_one(), RunResult::Yielded(ref pid) if pid == &target));
+                let gc_work = reductions_of(&sched, &target) - before;
+                assert!(
+                    gc_work > 0,
+                    "the real collection charges its original process"
+                );
+                assert_eq!(metrics.reductions_total() - runtime_before, gc_work);
+                assert_eq!(
+                    sched.env.vm_registries.gc_accounting.totals().0,
+                    collections_before + 1
+                );
+                sched
+                    .kernel
+                    .with_beam_task(&target, |task| {
+                        assert_eq!(
+                            task.interp.ip, original_ip,
+                            "GC executes no guest instruction"
+                        );
+                        let debit = if open {
+                            i32::try_from(gc_work).unwrap()
+                        } else {
+                            0
+                        };
+                        assert_eq!(task.interp.fcalls, remaining - debit);
+                        assert_eq!(task.reduction_accounting.open, open && remaining > debit);
+                        assert_eq!(
+                            task.reduction_accounting
+                                .current_spent(task.interp.current_slot_reductions()),
+                            0
+                        );
+                    })
+                    .unwrap();
+                if open && remaining == 100 {
+                    let mut lease = sched.kernel.residents.lease_pid(&target).unwrap().unwrap();
+                    lease
+                        .with_active_beam(|scope| {
+                            let (task, _, _, mut resident) = scope.into_parts();
+                            task.interp.charge_reductions(3);
+                            task.reduction_accounting.fold(
+                                task.interp.current_slot_reductions(),
+                                &metrics,
+                                |spent| {
+                                    resident.process_mut().reductions += spent;
+                                    true
+                                },
+                            );
+                        })
+                        .unwrap();
+                    lease.restore_origin().unwrap();
+                    assert_eq!(reductions_of(&sched, &target) - before, gc_work + 3);
+                    assert_eq!(metrics.reductions_total() - runtime_before, gc_work + 3);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn parked_system_gc_spends_retained_allowance_before_guest_reentry() {
+        on_beam_stack(|| {
+            for (open, remaining) in [(true, 100), (true, 1), (false, 1)] {
+                let mut sched = new_scheduler();
+                let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                    "gc_stats_probe",
+                ))
+                .unwrap();
+                let module = dreamvm_ir::lower(&beam, sched.env.bifs.bif_table.as_ref()).unwrap();
+                let module = sched.activate_portable_module(Arc::new(module)).unwrap();
+                let run = sched.atom_table().intern("run").unwrap();
+                let target = sched.spawn_activated_module(
+                    module,
+                    EntryPoint {
+                        function: run,
+                        args: vec![],
+                    },
+                    SpawnOpts::default(),
+                );
+                let requester = sched.test_admit_resident(SpawnOpts::default());
+                let metrics = Arc::clone(&sched.env.vm_registries.runtime_metrics);
+                let mut lease = sched.kernel.residents.lease_pid(&target).unwrap().unwrap();
+                let original_ip = lease
+                    .with_active_beam(|scope| {
+                        let (task, _, _, mut resident) = scope.into_parts();
+                        task.interp.seed_activated_dispatch_module(&task.module);
+                        task.reduction_accounting
+                            .begin_turn(&mut task.interp, &metrics);
+                        task.interp.charge_reductions(37);
+                        task.reduction_accounting.fold(
+                            task.interp.current_slot_reductions(),
+                            &metrics,
+                            |spent| {
+                                resident.process_mut().reductions += spent;
+                                true
+                            },
+                        );
+                        task.interp.bump_leave_reductions(remaining);
+                        if !open {
+                            task.reduction_accounting.close();
+                        }
+                        resident.process_mut().status = ProcessStatus::Waiting;
+                        resident.process_mut().synchronous_port_call = true;
+                        task.interp.ip
+                    })
+                    .unwrap();
+                lease.finish_parked();
+                let route = sched
+                    .kernel
+                    .state()
+                    .prepare_resident_delivery_route(&target)
+                    .unwrap()
+                    .unwrap();
+                let roles = dreamvm_term::OwnedTermCohort::new(vec![
+                    OwnedTerm::portable_small(42).unwrap(),
+                ])
+                .unwrap();
+                let delivery = route
+                    .prepare_system_task(
+                        roles,
+                        requester.clone(),
+                        SystemTaskKind::GarbageCollect {
+                            mode: GcRequest::Major,
+                        },
+                        None,
+                    )
+                    .unwrap();
+                assert!(
+                    sched
+                        .kernel
+                        .with_resident_owner(|owner| {
+                            dreamvm_process::commit_prepared_resident_signal_delivery(
+                                owner, delivery,
+                            )
+                        })
+                        .unwrap()
+                );
+                let before = reductions_of(&sched, &target);
+                let runtime_before = metrics.reductions_total();
+                let collections_before = sched.env.vm_registries.gc_accounting.totals().0;
+                for _ in 0..OBSERVATION_BUDGET {
+                    sched.drain_resident_signal_wakeups();
+                    sched.drain_pending_resident_services();
+                    if sched.env.vm_registries.gc_accounting.totals().0 > collections_before {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    sched.env.vm_registries.gc_accounting.totals().0,
+                    collections_before + 1
+                );
+                let gc_work = reductions_of(&sched, &target) - before;
+                assert!(gc_work > 0);
+                assert_eq!(metrics.reductions_total() - runtime_before, gc_work);
+                sched
+                    .kernel
+                    .with_beam_task(&target, |task| {
+                        assert_eq!(
+                            task.interp.ip, original_ip,
+                            "parked collection preserves the source continuation"
+                        );
+                        assert_eq!(
+                            task.interp.fcalls,
+                            remaining
+                                - if open {
+                                    i32::try_from(gc_work).unwrap()
+                                } else {
+                                    0
+                                }
+                        );
+                        assert_eq!(task.reduction_accounting.open, open);
+                        assert_eq!(
+                            task.reduction_accounting
+                                .current_spent(task.interp.current_slot_reductions()),
+                            0
+                        );
+                        assert!(
+                            task.pending_post_dispatch_gc.is_none(),
+                            "the system collector retires its original purpose"
+                        );
+                    })
+                    .unwrap();
+                assert_eq!(
+                    sched
+                        .kernel
+                        .with_resident(&target, |process| process.has_pending_system_gc()),
+                    Some(false)
+                );
+                if open && remaining == 1 {
+                    sched
+                        .kernel
+                        .with_rescheduled_resident_mut(&target, |process| {
+                            process.status = ProcessStatus::Runnable;
+                        })
+                        .unwrap();
+                    assert!(
+                        matches!(sched.run_one(), RunResult::Yielded(ref pid) if pid == &target)
+                    );
+                    sched
+                        .kernel
+                        .with_beam_task(&target, |task| {
+                            assert_eq!(
+                                task.interp.ip, original_ip,
+                                "exhaustion precedes every guest opcode"
+                            );
+                            assert!(!task.reduction_accounting.open);
+                        })
+                        .unwrap();
+                    assert_eq!(reductions_of(&sched, &target) - before, gc_work);
+                    assert_eq!(metrics.reductions_total() - runtime_before, gc_work);
+                }
+            }
+        });
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]

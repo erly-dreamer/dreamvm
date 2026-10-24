@@ -92,7 +92,14 @@ terminal completion close the turn; a retained collection completion cannot open
 alone keeps `fcalls` and virtual adjustment. Same-pid callback entry moves these
 owners into the child and parks its caller without a second live allowance.
 Postlease work which directly updates public counters acknowledges its debit
-in that prefix. Collection's separate direct charge stays outside this receipt.
+in that prefix. Collection publishes its cost directly to Process and VM;
+while the allowance remains open, it also debits `fcalls` and acknowledges that
+already published charge. The later ordinary fold cannot bill collection twice.
+Collection after a closed turn neither debits an allowance nor opens one.
+The same rule covers running and parked system-task collection. A postlease
+GC or trace debit can exhaust an open allowance between execution slices;
+scheduler reentry completes schedule-out before any guest opcode or resumed
+body. An unfinished post-dispatch collector first settles its original GC.
 Physical schedule trace pairs and long-schedule timing describe execution
 slices independently of this logical budget boundary.
 
@@ -233,6 +240,11 @@ collection. DREAM uses zero for `resize_words` because its collectors reclaim
 into another region instead of performing OTP's separate heap-resize copy.
 Hibernate collection uses `GcStats::hibernate_reduction_cost`, which passes the
 retained size as both arguments to match OTP's exact-size compaction shape.
+
+A collection during positive-budget Service spends the original allowance.
+If that debit exhausts it, the scheduler completes logical schedule-out and
+pending signal publication before another guest instruction. Collection after
+a closed turn retains its direct public charge without granting a new budget.
 
 Collection runs when the process yields. With the arena collector, a
 thread-local allocation-pressure flag can end a turn before the 4,000-reduction

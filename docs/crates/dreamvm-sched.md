@@ -156,8 +156,13 @@ ordinary prefix already published to Process and VM counters; running snapshots
 and subsequent folds include only the remaining suffix. `ProcessImpl` remains
 the sole owner of remaining reductions and virtual-work adjustment. True waits,
 explicit yields, exhaustion, suspension and terminal completion close that allowance.
-Postlease trace producers acknowledge their already published work, and GC
-keeps its existing direct charge. Same-pid callback application moves the
+Postlease trace producers acknowledge their already published work. GC keeps
+its direct public charge and debits any open interpreter allowance with that
+same scaled cost, acknowledging it before the next ordinary fold. GC after a
+closed turn does not reopen or debit an allowance. Running and parked
+system-task collectors share this law. Reentry schedules out an exhausted open
+allowance before any guest opcode or resumed body; a retained post-dispatch
+collector first finishes its original result and collection. Same-pid callback application moves the
 allowance with the executing Task while its original caller parks closed.
 Complete Task movement and rollback retain that scalar accounting state.
 Physical schedule trace pairs and long-schedule timing keep their slice policy;
