@@ -79,10 +79,11 @@ status they leave behind. No borrowed resident or heap authority escapes a
 scoped visit.
 
 The production Store retains the original VM identity runtime owner and lends
-it to an active BEAM scope. Current PID keys and selected local PID or alias
-routes can use that borrow for exact-domain qualification. Directory liveness,
-route freshness, alias membership and ingress publication remain separately
-checked.
+it to an active BEAM scope. The `ResidentCallbackContext` projects that same
+borrow through its current resident backend for `ResidentOps` PID binding and
+selected local PID or alias routes. The facade carries no duplicate owner
+field. Directory liveness, route freshness, alias membership and ingress
+publication remain separately checked.
 
 Close is one composite transaction. It claims Closing, withdraws execution
 and the live directory claim, performs lifecycle fanout and cleanup, destroys

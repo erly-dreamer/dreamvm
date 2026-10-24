@@ -72,8 +72,11 @@ epoch does not substitute for original directory provenance. Corrupt route
 states fail closed; topology beyond scheduler index 65,535 rejects before
 route mutation.
 
-An active scheduler slot may borrow the original runtime owner to qualify local
-PID coordinates without repeating the VM identity lifecycle read. This proof
+The callback-backed `ResidentOps` facade asks its original backend for the
+optional runtime owner when it qualifies a current PID. A leased scheduler
+scope projects the original borrow from its current resident; standalone
+tables and unleased callbacks provide none and keep their ordinary lifecycle
+qualification. The facade does not retain a second owner field. This proof
 does not bypass the live directory, generation, route epoch or ingress checks.
 Current-resident binding still compares the supplied PID and key with the exact
 seated process.

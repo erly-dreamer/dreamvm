@@ -8263,12 +8263,11 @@ impl Scheduler {
                                             &mut heap_scope,
                                         );
                                         let resident_ops =
-                                            ResidentOps::bind_callbacks_with_current_heap_in_runtime(
+                                            ResidentOps::bind_callbacks_with_current_heap(
                                                 &mut resident_backend,
                                                 CurrentResident::new(&erl_pid, &current_pid_key),
                                                 &term_context,
                                                 slot_requests,
-                                                identity_runtime_owner,
                                             );
                                         let (port_table, pending_halt, quiet_io) =
                                             slot.io.split_native_quiet();
