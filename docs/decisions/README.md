@@ -67,8 +67,12 @@ keeps the current direction clear while preserving useful prior reasoning.
 - [0057: Use prepared BIF effects in source-derived native loops](0057-prepared-bif-effects-in-native-loops.md) (rejected as slower; candidate implementation deleted)
 
 - [0058: Deliver Rust interop and performance together](0058-deliver-interop-and-performance-together.md) (accepted planning direction; gives both equal shipping priority, establishes an early interpreted same-pid consumer, reopens measured physical choices, and retains current ownership and safety evidence without selecting a new layout)
+- [0059: The run lease is the custody proof](0059-run-lease-custody-proof.md) (proposed; claim-backed implementation is integrated, full acceptance remains open)
 - [0060: Qualify process storage per segment and per mint](0060-slot-scoped-storage-access.md) (accepted; one storage segment per exclusive scope, holder words qualified once when they enter it, fitting cons and tuple construction without root admission, one per-instruction obligations word; amends ADR 0041's projection sentence)
 - [0061: Commit bounded effects in place and derive allocation origin from placement](0061-commit-bounded-effects-in-place.md) (accepted in part: the effect counters and laws, the process-BIF completion move and the allocation-origin decision are implemented; amends 0052 by replacing the address index with jemalloc arena placement and a slim index for other backends; the inline commit and single-copy delivery land with the rest of S3)
+- [0062: Run native code in the slot, on a process-owned stack, through link cells and helpers](0062-native-stack-links-and-helpers.md) (proposed; selects one native stack and in-slot link architecture for review)
+- [0063: Bound data operations the OTP way](0063-bounded-data-operations.md) (proposed; specifies the next bounded data-operation ownership cut)
+- [0064: Compare generated continuation for repeated pure BIF forwarding](0064-repeated-pure-bif-forwarding.md) (accepted as a default-off direct-crate experiment under 0051; production adoption remains subject to the matched comparison)
 
 ## How to add an ADR
 

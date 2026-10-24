@@ -1,0 +1,61 @@
+# 0064: Compare generated continuation for repeated pure BIF forwarding
+
+Status: Accepted as a default-off experiment under ADR 0051
+Date: 2026-10-24
+
+## Context
+
+The selected integer product already uses the canonical `erlang:++/2`
+provider to return an original argument for the bounded singleton and empty
+left-list cases. The real append loop still returns from generated code to the
+host for each successful `CallExt`, even though the BIF does no list copying
+for those cases. This experiment asks one question: does continuing repeated
+qualified forwarding in the generated integer body improve the existing append
+workload enough to keep the added guard and layout costs?
+
+## Decision
+
+Run the comparison only in `dreamvm-jit-cranelift`, behind its direct,
+default-off `repeated-pure-forwarding-jit` feature. Do not forward the feature
+through a facade or add a runtime selector.
+
+The candidate may bind an opaque reader-scoped token after the ordinary
+canonical forwarding probe succeeds. The token binds the exact BIF, source,
+successor, original argument words, selected ordinal, constant resolved debit,
+callable epoch and inactive trace/debugger observer state. Generated code may
+continue only after checking those facts against the current source, current
+tagged operands and live VM atomics, with remaining reductions strictly above
+the original entry plus body debit. Dynamic cost models and observer misses
+keep the existing unpaid host/interpreter path. The token ends with its reader,
+before collection, refill, suspension, publication or owner transfer.
+
+The candidate has its own code-prefix layout requirement and provider
+fingerprint. Artifacts produced for the other layout must be refused at
+build, reload and ready binding. The existing canonical BIF probe remains the
+only source of append semantics; this candidate does not inspect list cells or
+add a second append implementation.
+
+Before the decision-bearing measurement, commit one coherent candidate source
+revision. Compare ordinary default and candidate on the existing
+`callext_bif_loop:run/2` short and long append rows, with matched output,
+exit-status, whole-call reductions, CPU and instruction measurements. The
+source control also changes the two current words at one `CallExt` site from
+ordinal zero to ordinal one, with a distinct right operand, then repeats the
+same pair. Keep the existing arithmetic and link controls. Run the targeted
+source, budget, observer, reload and ownership tests on the same candidate.
+Do not use a win against an intermediate regression as evidence of recovery
+against the pre-C1/C3 reference.
+
+The candidate stops if it changes BEAM output or reductions, weakens exact
+source/refusal behavior, cannot safely retire before an observer or owner
+boundary, loses its artifact proof, costs more on the append comparison, or
+adds machinery whose measured gain does not justify its maintenance cost.
+
+## Consequences
+
+If the candidate wins, remove the experiment feature and make the reviewed
+implementation the ordinary direct JIT path, retaining only the existing
+canonical host fallback for first, dynamic, changed-word or refused cases. If
+it loses, delete the candidate target, guards, layout and feature, and retain
+the existing host projection. In either outcome, no second BIF provider,
+public SDK API, facade feature or permanent product selector remains.

@@ -661,9 +661,19 @@ pub struct NativeLocalCallLoan<'loan, 'heap> {
 }
 
 #[derive(Clone, Copy)]
-struct NativeArgumentForwardingObserver<'observer> {
+pub(super) struct NativeArgumentForwardingObserver<'observer> {
     vm: &'observer dreamvm_bif_erlang::VmRegistries,
     expected_trace_generation: u64,
+}
+
+impl NativeArgumentForwardingObserver<'_> {
+    pub(super) fn is_current(self) -> bool {
+        self.vm
+            .selected_trace_pattern_generation
+            .load(Ordering::Acquire)
+            == self.expected_trace_generation
+            && !self.vm.debugger_attachment_active()
+    }
 }
 
 /// Exact result of the ordinary canonical forwarding probe.
@@ -678,7 +688,7 @@ pub struct NativeArgumentForwardingProjection {
     constant_cost: bool,
     /// Original tagged argument words used by the canonical probe.
     arguments: [u64; 2],
-    bif: dreamvm_bif_erlang::BifRef,
+    bif: BifRef,
 }
 
 impl NativeArgumentForwardingProjection {
@@ -3857,8 +3867,7 @@ pub struct NativeLocalCallReader<'reader, 'owner, 'effect> {
     terms: &'reader dreamvm_term::RegionSetTermReadLoan<'owner>,
     request: &'reader NativeLocalCallEntryRequest,
     binary: std::cell::RefCell<Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>>,
-    forwarding_shape:
-        std::cell::Cell<Option<(dreamvm_bif_erlang::BifRef, [ProcessWord; 2], usize)>>,
+    forwarding_shape: std::cell::Cell<Option<(BifRef, [ProcessWord; 2], usize)>>,
     forwarding_observer: Option<NativeArgumentForwardingObserver<'reader>>,
     fixed_counter_result: std::cell::Cell<Option<(ProcessWord, &'static erly_symbols::Atom)>>,
     fixed_counter_atom: std::cell::RefCell<Option<erly_symbols::Atom>>,
@@ -4142,6 +4151,9 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         bif: BifRef,
         arguments: [NativeIntegerSlot; 2],
     ) -> Result<Option<NativeArgumentForwardingProjection>, NativeLocalCallEntryRefusal> {
+        if !self.argument_forwarding_allowed() || !self.argument_forwarding_observers_current() {
+            return Ok(None);
+        }
         let mut words = [dreamvm_term::execution_word_proof().nil(); 2];
         for (word, argument) in words.iter_mut().zip(arguments) {
             *word = match argument {
@@ -4208,14 +4220,20 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
     /// set captured when this reader began.
     #[doc(hidden)]
     pub fn argument_forwarding_observers_current(&self) -> bool {
-        self.forwarding_observer.is_some_and(|observer| {
-            observer
-                .vm
-                .selected_trace_pattern_generation
-                .load(Ordering::Acquire)
-                == observer.expected_trace_generation
-                && !observer.vm.debugger_attachment_active()
-        })
+        self.forwarding_observer
+            .is_some_and(NativeArgumentForwardingObserver::is_current)
+    }
+
+    fn argument_forwarding_allowed(&self) -> bool {
+        self.request.entry_mode == NativeLocalCallEntryMode::Direct
+            && self.forwarding_observer.is_some()
+            && self.save_calls_depth.is_none()
+            && !self.gates.saved_call_refresh_pending()
+            && self.gates.paid_call_source().is_none()
+            && self.gates.resident_stateless_bif().is_none()
+            && self.selected_call_trace.is_none()
+            && self.gates.selected_completed_call_trace_entry().is_none()
+            && self.resident_lexical_semantic.identity.is_none()
     }
 
     /// Bind one successful canonical probe to its original CallExt source.
@@ -4231,9 +4249,10 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         entry_debit: i32,
         expected_epoch: u64,
     ) -> Option<NativeArgumentForwardingBinding<'reader>> {
-        let Some(observer) = self.forwarding_observer else {
+        if !self.argument_forwarding_allowed() {
             return None;
-        };
+        }
+        let observer = self.forwarding_observer?;
         if !self.argument_forwarding_observers_current()
             || projection.ordinal >= 2
             || entry_debit < 0
@@ -4251,13 +4270,11 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         let Some(table) = self.bif_table.as_deref() else {
             return None;
         };
-        let source_bif = dest.bif_ref().or_else(|| {
-            table.lookup(
-                module.atom(dest.module).atom().as_str(),
-                module.atom(dest.function).atom().as_str(),
-                dest.arity,
-            )
-        });
+        let source_module = module.atom(dest.module)?;
+        let source_function = module.atom(dest.function)?;
+        let source_bif = dest
+            .bif_ref()
+            .or_else(|| table.lookup(source_module.as_str(), source_function.as_str(), dest.arity));
         let function = self.request.owner.function_at_ip(source.offset.index())?;
         let successor_function = self.request.owner.function_at_ip(successor)?;
         if dest.arity != 2
@@ -4451,10 +4468,29 @@ impl Drop for NativeLocalCallLoan<'_, '_> {
 }
 
 impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
-    fn forwarding_observer(&self) -> Option<NativeArgumentForwardingObserver<'_>> {
-        let vm = self.proc_ctx.as_deref()?.vm_registries?;
+    pub(super) fn forwarding_observer(&self) -> Option<NativeArgumentForwardingObserver<'ctx>> {
+        let context = self.proc_ctx.as_deref()?;
+        let vm = context.vm_registries?;
         let before = vm.selected_trace_pattern_generation.load(Ordering::Acquire);
-        if !self.selected_call_trace_is_idle() || vm.debugger_attachment_active() {
+        let trace_idle = self.selected_call_trace_is_idle();
+        let lexical_workspace_clear = context.lexical_semantics.as_ref().is_some_and(|semantic| {
+            semantic.workspace.is_clear() && !semantic.workspace.has_instruction_barrier()
+        });
+        if !trace_idle
+            || !lexical_workspace_clear
+            || self.process.save_calls_depth.is_some()
+            || self.process.gates.saved_call_refresh_pending()
+            || self.process.gates.paid_call_source().is_some()
+            || self.process.gates.resident_stateless_bif().is_some()
+            || self.process.selected_call_trace.is_some()
+            || self
+                .process
+                .gates
+                .selected_completed_call_trace_entry()
+                .is_some()
+            || self.process.resident_lexical_semantic.identity.is_some()
+            || vm.debugger_attachment_active()
+        {
             return None;
         }
         let after = vm.selected_trace_pattern_generation.load(Ordering::Acquire);

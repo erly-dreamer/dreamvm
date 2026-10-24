@@ -183,6 +183,13 @@ rejection retain ordinary dispatch. No separate counter update kernel or
 retained resource provider is introduced. Rejected arguments can repeat pure
 validation when the ordinary path publishes their exception.
 
+Argument forwarding requires the original Dispatcher's inactive-observer
+qualification. The reader retains the actual trace-pattern generation and
+debugger attachment gate and checks them before host projection. A context
+without that qualification, including a process-only loan, keeps ordinary
+dispatch. Debugger capability configuration is not attachment, and callable
+epoch alone does not qualify mutable observers.
+
 The real `callext_bif_loop` fixture exercises this forwarding path through the
 ordinary default Scheduler, including cold nomination rather than a direct
 service request. Its singleton `[0] ++ []` case checks the exact CallExt
@@ -191,6 +198,28 @@ an independent interpreter run. A multi-cell input checks that a declined
 projection keeps the original BIF fallback and reduction total. These controls
 qualify the current default consumer path; they do not measure per-call BIF
 lookup cost or establish broader performance recovery.
+
+[ADR 0064](../decisions/0064-repeated-pure-bif-forwarding.md) governs the direct,
+default-off `repeated-pure-forwarding-jit` experiment. After the first successful
+canonical constant-cost probe, an opaque reader binding can qualify a private
+JIT target for that exact source, successor and pair of argument words.
+Generated code checks the current tagged SSA operands, ordinal, callable epoch,
+trace generation, actual debugger attachment and strict remaining budget. It
+pays the original entry-plus-body debit once and continues at the sealed
+successor, preserving live X words and clearing dead words to canonical nil.
+Misses retain the original unpaid CallExt and canonical fallback. There is no
+generated heap inspection, callback, second BIF provider or additional root bank.
+
+The target borrows the original reader and ends before refill, collection,
+suspension, publication or owner transfer. The existing entry adapter remains
+reusable; only replacement of a qualified target ends and rebuilds its borrow.
+The public three-context and private thirteen-argument body signatures stay
+unchanged. The candidate extends the code prefix from 32 to 40 bytes and has a
+distinct layout fingerprint; old-layout artifacts cannot bind to it. Completed
+code qualification checks actual guarded memory, atomic loads, single debit,
+current operands and successor flow. Source tests and compiler admission do
+not select this experiment or establish a performance gain. Matched release
+measurement and the ADR's promotion or deletion outcome remain required.
 
 Physical publication checks join each store to its recorded emitted word;
 the interpreter requalifies resident words before publication. This spike's

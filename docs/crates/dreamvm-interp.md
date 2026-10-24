@@ -103,6 +103,13 @@ Selected small arithmetic and argument-forwarding opcodes use immutable facts
 from their exact BIF row. `erlang:++/2` still checks the current operands and
 calls its dynamic reduction model. Multi-field tuple decoders borrow one
 scoped tuple view, keeping child reads under the same immutable term source.
+The host forwarding projection is available only through the original
+Dispatcher-backed term reader when call recording, saved-call refresh, paid
+call settlement, stateless BIF work, selected call tracing and lexical
+semantic work are inactive. The reader captures the VM trace generation around
+that qualification and rechecks it with the actual debugger attachment flag
+before each projection. Process-only loans without this authority keep
+ordinary dispatch.
 
 A call holder qualifies the original module, IP, target, argument extent,
 destination, failure label and tail mode. Arguments and pending results remain

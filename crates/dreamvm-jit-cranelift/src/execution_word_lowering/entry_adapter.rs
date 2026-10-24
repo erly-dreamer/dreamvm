@@ -492,6 +492,26 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
     ] {
         digest.update((value as u64).to_le_bytes());
     }
+    #[cfg(feature = "repeated-pure-forwarding-jit")]
+    {
+        digest.update(b"forwarding-target.source-words-observers-once-debit.v1\0");
+        for value in [
+            offset_of!(ArgumentForwardingTarget<'static>, valid),
+            offset_of!(ArgumentForwardingTarget<'static>, source),
+            offset_of!(ArgumentForwardingTarget<'static>, successor),
+            offset_of!(ArgumentForwardingTarget<'static>, arguments),
+            offset_of!(ArgumentForwardingTarget<'static>, ordinal),
+            offset_of!(ArgumentForwardingTarget<'static>, debit),
+            offset_of!(ArgumentForwardingTarget<'static>, callable_epoch),
+            offset_of!(ArgumentForwardingTarget<'static>, trace_generation),
+            offset_of!(ArgumentForwardingTarget<'static>, expected_trace_generation),
+            offset_of!(ArgumentForwardingTarget<'static>, debugger_attached),
+            size_of::<ArgumentForwardingTarget<'static>>(),
+            core::mem::align_of::<ArgumentForwardingTarget<'static>>(),
+        ] {
+            digest.update((value as u64).to_le_bytes());
+        }
+    }
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())
 }
 

@@ -12,7 +12,7 @@
 %% Used by `crates/dreamvm/benches/jit_call_paths.rs` (the `callext_bif`
 %% leg) and the `callext_bif` row in `scripts/perf-throughput.sh`.
 -module(callext_bif_loop).
--export([run/2, call_run/2]).
+-export([run/2, call_run/2, run_change/2]).
 
 run(0, Acc) -> Acc;
 run(N, Acc) when is_integer(N), N > 0 ->
@@ -22,3 +22,11 @@ run(N, Acc) when is_integer(N), N > 0 ->
 %% interpreted and reaches the retained self-tail loop through a local call.
 call_run(N, Acc) ->
     run(N, Acc).
+
+%% Change the words at the same append source from the left identity to the
+%% right identity, then repeat the right identity with stable words.
+run_change(0, Acc) -> Acc;
+run_change(N, Acc) when is_integer(N), N > 0 ->
+    Left = case N of 3 -> Acc; _ -> [] end,
+    Right = case N of 3 -> []; _ -> Acc end,
+    run_change(N - 1, Left ++ Right).

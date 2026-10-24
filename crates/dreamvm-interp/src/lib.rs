@@ -19721,9 +19721,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         if module_name == "erlang"
             && func_name == "++"
             && arg_count == 2
-            && self.process.gates.resident_stateless_bif().is_none()
-            && self.process.selected_call_trace.is_none()
-            && self.process.resident_lexical_semantic.identity.is_none()
+            && let Some(forwarding_observer) = self.forwarding_observer()
             && self.proc_ctx.as_deref().is_some_and(|ctx| {
                 self.cur_module
                     .activated_module()
@@ -19749,7 +19747,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
                 self.bif_table.probe_argument_forwarding(bif_ref, args)
             });
-            if let Some((argument, cost)) = forwarded {
+            if let Some((argument, cost)) = forwarded
+                && forwarding_observer.is_current()
+            {
                 let result = arguments[argument];
                 let charge = cost
                     .saturating_mul(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)

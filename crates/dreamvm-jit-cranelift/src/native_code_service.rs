@@ -9486,7 +9486,7 @@ mod tests {
         feature = "execution-word-jit"
     ))]
     #[test]
-    fn real_scheduler_default_integer_append_projects_and_falls_back() {
+    fn real_scheduler_default_integer_append_tracks_operands_and_falls_back() {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         use erly_etf::Term;
 
@@ -9509,21 +9509,45 @@ mod tests {
                         .is_some_and(|name| name.as_str() == "run")
             })
             .expect("real exported append loop head");
+        let change_head = module
+            .functions
+            .iter()
+            .find(|head| {
+                head.arity == 2
+                    && module
+                        .atom_image
+                        .get(head.name)
+                        .is_some_and(|name| name.as_str() == "run_change")
+            })
+            .expect("real exported operand-changing append loop head");
         let entry_ip = *module
             .label_offsets
             .get(&head.entry)
             .expect("original append loop entry");
+        let change_entry_ip = *module
+            .label_offsets
+            .get(&change_head.entry)
+            .expect("original operand-changing loop entry");
         let arity = head.arity;
-        let append_offset = module
-            .instructions
-            .iter()
-            .position(|instruction| {
-                matches!(instruction, dreamvm_ir::Instruction::CallExt { dest, .. }
+        let (run_start, run_end) = crate::compiler::function_instruction_range(&module, head);
+        let append_offset = (run_start..run_end)
+            .find(|offset| {
+                matches!(&module.instructions[*offset], dreamvm_ir::Instruction::CallExt { dest, .. }
                     if module.atom_image.get(dest.module).unwrap().as_str() == "erlang"
                         && module.atom_image.get(dest.function).unwrap().as_str() == "++"
                         && dest.arity == 2)
             })
             .expect("original append CallExt source");
+        let (change_start, change_end) =
+            crate::compiler::function_instruction_range(&module, change_head);
+        let change_append_offset = (change_start..change_end)
+            .find(|offset| {
+                matches!(&module.instructions[*offset], dreamvm_ir::Instruction::CallExt { dest, .. }
+                    if module.atom_image.get(dest.module).unwrap().as_str() == "erlang"
+                        && module.atom_image.get(dest.function).unwrap().as_str() == "++"
+                        && dest.arity == 2)
+            })
+            .expect("original operand-changing append CallExt source");
 
         let (construction, provider) =
             execution_word_invocation::build_selected_integer((*plan).clone());
@@ -9647,72 +9671,246 @@ mod tests {
             }
         }
 
+        let change_function = scheduler
+            .atom_table()
+            .intern("run_change")
+            .expect("run_change atom");
+        let mut change_ready = {
+            let callable = scheduler
+                .code_server()
+                .admit_current_module(&Atom::known("callext_bif_loop"))
+                .expect("ordinary activated append generation");
+            service.integer_entry_ready(&callable, change_entry_ip, arity)
+        };
+        for _ in 0..INTEGER_COLD_OBSERVATIONS {
+            if change_ready {
+                break;
+            }
+            let warmup = scheduler
+                .prepare_selected_direct_entry(
+                    change_function.clone(),
+                    &[Term::Integer(1), singleton.clone()],
+                )
+                .expect("ordinary operand-changing warmup entry");
+            let warmup_pid = scheduler
+                .try_spawn_activated_boot_driver(Arc::clone(&activated), warmup)
+                .expect("ordinary operand-changing warmup process");
+            execution_word_invocation::observation::begin_forward(source, change_append_offset);
+            let mut warmup_result = None;
+            for _ in 0..10000 {
+                match scheduler.run_one() {
+                    RunResult::Exited(owner, SchedulerExitReason::Normal, value)
+                        if owner == warmup_pid =>
+                    {
+                        warmup_result =
+                            Some(dreamvm_etf::owned_to_etf(value).expect("warmup result"));
+                        break;
+                    }
+                    RunResult::Exception(owner, error) if owner == warmup_pid => {
+                        panic!("real operand-changing nomination warmup raised: {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                warmup_result.expect("ordinary operand-changing warmup completes"),
+                singleton,
+                "the right-argument warmup preserves its accumulator"
+            );
+            change_ready = {
+                let callable = scheduler
+                    .code_server()
+                    .admit_current_module(&Atom::known("callext_bif_loop"))
+                    .expect("ordinary activated append generation");
+                service.integer_entry_ready(&callable, change_entry_ip, arity)
+            };
+        }
+        if !change_ready {
+            let build_pending = {
+                let state = lock(&service.inner.state);
+                state
+                    .find_integer_head(source, change_entry_ip, arity)
+                    .is_some_and(|slot| {
+                        matches!(&state.entry(slot).state, EntryState::Building { .. })
+                    })
+            };
+            assert!(
+                change_ready || build_pending,
+                "ordinary Scheduler nomination admits the operand-changing worker build"
+            );
+            let change_deadline = Instant::now() + Duration::from_secs(5);
+            while !change_ready {
+                change_ready = {
+                    let callable = scheduler
+                        .code_server()
+                        .admit_current_module(&Atom::known("callext_bif_loop"))
+                        .expect("ordinary activated append generation");
+                    service.integer_entry_ready(&callable, change_entry_ip, arity)
+                };
+                assert!(
+                    change_ready || Instant::now() < change_deadline,
+                    "ordinary Scheduler nomination publishes the operand-changing head"
+                );
+                if !change_ready {
+                    std::thread::yield_now();
+                }
+            }
+        }
+
         let iterations = 4_i32;
         let iteration_count = u64::try_from(iterations).expect("positive loop count");
         let multiple = Term::List {
             elements: vec![Term::SmallInteger(0), Term::SmallInteger(1)],
             tail: Box::new(Term::Nil),
         };
-        let (native_reductions, fallback_native_reductions) = {
-            let mut run_case = |iterations: i32, accumulator: &Term| {
-                let entry = scheduler
-                    .prepare_selected_direct_entry(
-                        call_run.clone(),
-                        &[Term::Integer(iterations), accumulator.clone()],
-                    )
-                    .expect("ordinary append loop entry");
-                let pid = scheduler
-                    .try_spawn_activated_boot_driver(Arc::clone(&activated), entry)
-                    .expect("ordinary append loop process");
-                let reductions_before =
-                    scheduler.vm_registries().runtime_metrics.reductions_total();
-                execution_word_invocation::observation::begin_forward(source, append_offset);
-                let mut result = None;
-                for _ in 0..10000 {
-                    match scheduler.run_one() {
-                        RunResult::Exited(owner, SchedulerExitReason::Normal, value)
-                            if owner == pid =>
-                        {
-                            result = Some(dreamvm_etf::owned_to_etf(value).expect("loop result"));
-                            break;
+        let change_iterations = 3_i32;
+        let change_iteration_count =
+            u64::try_from(change_iterations).expect("positive operand-changing loop count");
+        let (native_reductions, fallback_native_reductions, change_native_reductions) = {
+            let mut run_case =
+                |function: &Atom, forward_offset: usize, iterations: i32, accumulator: &Term| {
+                    let entry = scheduler
+                        .prepare_selected_direct_entry(
+                            function.clone(),
+                            &[Term::Integer(iterations), accumulator.clone()],
+                        )
+                        .expect("ordinary append loop entry");
+                    let pid = scheduler
+                        .try_spawn_activated_boot_driver(Arc::clone(&activated), entry)
+                        .expect("ordinary append loop process");
+                    let reductions_before =
+                        scheduler.vm_registries().runtime_metrics.reductions_total();
+                    execution_word_invocation::observation::begin_forward(source, forward_offset);
+                    let mut result = None;
+                    for _ in 0..10000 {
+                        match scheduler.run_one() {
+                            RunResult::Exited(owner, SchedulerExitReason::Normal, value)
+                                if owner == pid =>
+                            {
+                                result =
+                                    Some(dreamvm_etf::owned_to_etf(value).expect("loop result"));
+                                break;
+                            }
+                            RunResult::Exited(owner, reason, _) if owner == pid => {
+                                panic!("real append loop exited abnormally: {reason:?}")
+                            }
+                            RunResult::Exception(owner, error) if owner == pid => {
+                                panic!("real append loop raised: {error:?}")
+                            }
+                            _ => {}
                         }
-                        RunResult::Exited(owner, reason, _) if owner == pid => {
-                            panic!("real append loop exited abnormally: {reason:?}")
-                        }
-                        RunResult::Exception(owner, error) if owner == pid => {
-                            panic!("real append loop raised: {error:?}")
-                        }
-                        _ => {}
                     }
-                }
-                (
-                    result.expect("bounded real append loop completes"),
-                    execution_word_invocation::observation::snapshot(),
-                    scheduler.vm_registries().runtime_metrics.reductions_total()
-                        - reductions_before,
-                )
-            };
+                    (
+                        result.expect("bounded real append loop completes"),
+                        execution_word_invocation::observation::snapshot(),
+                        scheduler.vm_registries().runtime_metrics.reductions_total()
+                            - reductions_before,
+                    )
+                };
 
-            let (actual, forwarded, native_reductions) = run_case(iterations, &singleton);
+            let (actual, forwarded, native_reductions) =
+                run_case(&call_run, append_offset, iterations, &singleton);
             assert_eq!(actual, singleton, "append returns the original opaque list");
+            #[cfg(feature = "repeated-pure-forwarding-jit")]
+            {
+                assert_eq!(forwarded.forward_projections, 1, "{forwarded:?}");
+                assert_eq!(forwarded.forward_source_debits, 1, "{forwarded:?}");
+                assert_eq!(forwarded.forward_bif_debits, 0, "{forwarded:?}");
+                assert_eq!(forwarded.forward_misses, 0, "{forwarded:?}");
+                assert_eq!(forwarded.forward_fallbacks, 0, "{forwarded:?}");
+                assert_eq!(forwarded.exits[3], 1, "initial source deopts once");
+                assert_eq!(forwarded.exits[0], 1, "generated loop returns once");
+            }
+            #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
             assert_eq!(
                 forwarded.forward_projections, iteration_count,
                 "{forwarded:?}"
             );
-            assert_eq!(forwarded.forward_source_debits, i64::from(iterations));
+            assert_eq!(
+                forwarded.forward_source_debits,
+                i64::try_from(forwarded.forward_projections).expect("bounded projection count")
+            );
             assert_eq!(forwarded.forward_bif_debits, 0);
             assert_eq!(forwarded.forward_misses, 0);
             assert_eq!(forwarded.forward_fallbacks, 0);
+            #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
             assert_eq!(forwarded.exits[3], iteration_count, "{forwarded:?}");
             assert_eq!(forwarded.exits[0], 1, "the generated loop returns once");
+            #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
             assert_eq!(forwarded.calls, iteration_count + 1, "{forwarded:?}");
 
-            let (actual, fallback, fallback_native_reductions) = run_case(1, &multiple);
+            let (actual, change_forwarded, change_reductions) = run_case(
+                &change_function,
+                change_append_offset,
+                change_iterations,
+                &singleton,
+            );
+            assert_eq!(
+                actual, singleton,
+                "after the left-identity case, right-identity returns its distinct word"
+            );
+            #[cfg(feature = "repeated-pure-forwarding-jit")]
+            {
+                assert_eq!(
+                    change_forwarded.forward_projections, 2,
+                    "{change_forwarded:?}"
+                );
+                assert_eq!(
+                    change_forwarded.forward_source_debits, 2,
+                    "{change_forwarded:?}"
+                );
+                assert_eq!(
+                    change_forwarded.forward_bif_debits, 0,
+                    "{change_forwarded:?}"
+                );
+                assert_eq!(change_forwarded.forward_misses, 0, "{change_forwarded:?}");
+                assert_eq!(
+                    change_forwarded.forward_fallbacks, 0,
+                    "{change_forwarded:?}"
+                );
+                assert_eq!(
+                    change_forwarded.exits[3], 2,
+                    "one initial deopt and one changed-word deopt"
+                );
+                assert_eq!(change_forwarded.exits[0], 1, "generated loop returns once");
+            }
+            #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
+            assert_eq!(change_forwarded.forward_projections, change_iteration_count);
+            assert_eq!(
+                change_forwarded.forward_source_debits,
+                i64::try_from(change_forwarded.forward_projections)
+                    .expect("bounded operand-changing projection count")
+            );
+            assert_eq!(change_forwarded.forward_bif_debits, 0);
+            assert_eq!(change_forwarded.forward_misses, 0);
+            assert_eq!(change_forwarded.forward_fallbacks, 0);
+            #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
+            assert_eq!(
+                change_forwarded.exits[3], change_iteration_count,
+                "{change_forwarded:?}"
+            );
+            assert_eq!(
+                change_forwarded.exits[0], 1,
+                "the operand-changing loop returns once"
+            );
+            #[cfg(not(feature = "repeated-pure-forwarding-jit"))]
+            assert_eq!(
+                change_forwarded.calls,
+                change_iteration_count + 1,
+                "{change_forwarded:?}"
+            );
+
+            let (actual, fallback, fallback_native_reductions) =
+                run_case(&call_run, append_offset, 1, &multiple);
             assert_eq!(actual, multiple, "the original BIF path preserves the list");
             assert_eq!(fallback.forward_projections, 0, "{fallback:?}");
             assert_eq!(fallback.forward_misses, 1, "{fallback:?}");
             assert_eq!(fallback.forward_fallbacks, 1, "{fallback:?}");
-            (native_reductions, fallback_native_reductions)
+            (
+                native_reductions,
+                fallback_native_reductions,
+                change_reductions,
+            )
         };
 
         let mut interpreter_bifs = BifTable::new();
@@ -9733,10 +9931,14 @@ mod tests {
             .atom_table()
             .intern("call_run")
             .expect("interpreter call_run atom");
-        let mut run_interpreter_case = |iterations: i32, accumulator: &Term| {
+        let interpreter_change_function = interpreter
+            .atom_table()
+            .intern("run_change")
+            .expect("interpreter operand-changing atom");
+        let mut run_interpreter_case = |function: &Atom, iterations: i32, accumulator: &Term| {
             let entry = interpreter
                 .prepare_selected_direct_entry(
-                    interpreter_call_run.clone(),
+                    function.clone(),
                     &[Term::Integer(iterations), accumulator.clone()],
                 )
                 .expect("interpreter append loop entry");
@@ -9775,14 +9977,21 @@ mod tests {
             )
         };
         let (interpreter_actual, interpreter_reductions) =
-            run_interpreter_case(iterations, &singleton);
+            run_interpreter_case(&interpreter_call_run, iterations, &singleton);
         assert_eq!(interpreter_actual, singleton);
         assert_eq!(
             native_reductions, interpreter_reductions,
             "forwarding preserves the whole-call reduction total"
         );
+        let (interpreter_actual, interpreter_change_reductions) =
+            run_interpreter_case(&interpreter_change_function, change_iterations, &singleton);
+        assert_eq!(interpreter_actual, singleton);
+        assert_eq!(
+            change_native_reductions, interpreter_change_reductions,
+            "operand-changing forwarding preserves the whole-call reduction total"
+        );
         let (interpreter_actual, interpreter_fallback_reductions) =
-            run_interpreter_case(1, &multiple);
+            run_interpreter_case(&interpreter_call_run, 1, &multiple);
         assert_eq!(interpreter_actual, multiple);
         assert_eq!(
             fallback_native_reductions, interpreter_fallback_reductions,
