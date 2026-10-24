@@ -130,7 +130,11 @@ cancel(Dead) ->
 reduction_boundary(Dead) ->
     Ref = monitor(process, Dead),
     spin(5000),
-    {reduction_boundary, down(Ref, Dead)}.
+    %% Inspect before receiving: receive itself publishes a pending MONITOR,
+    %% so eventual DOWN delivery alone cannot prove the budget boundary did.
+    {messages, Messages} = process_info(self(), messages),
+    {reduction_boundary, Messages =:= [{'DOWN', Ref, process, Dead, noproc}],
+     down(Ref, Dead)}.
 
 spin(0) -> ok;
 spin(N) -> spin(N - 1).

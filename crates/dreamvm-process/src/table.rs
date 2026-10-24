@@ -3825,6 +3825,34 @@ impl SameOwnerMessageArrivalCommitLoan<'_> {
 }
 
 impl PreparedResidentDeliveryRoute {
+    /// Lend a quiet local route through direct Inbox publication.
+    /// Routed arrivals retain their producer lock until the callback returns,
+    /// so no concurrent arrival can precede the direct publication. The
+    /// callback must also qualify the stopped receiver's own empty frontier.
+    #[doc(hidden)]
+    pub fn with_quiet_owner_local_message_copy<O: ResidentOwner, R>(
+        &self,
+        owner: &mut O,
+        publish: impl FnOnce(&mut O, Pid, O::PreparedOwnerLocalArrival) -> R,
+    ) -> Option<R> {
+        let (target, ingress) = match &self.0 {
+            PreparedResidentDeliveryTarget::OwnerLocal(target) => (target, None),
+            PreparedResidentDeliveryTarget::Routed(SelectedOwnerExitPublicationRoute {
+                producer,
+                wake: SelectedOwnerExitWake::Local { route, .. },
+            }) => (route.key().pid(), Some(producer)),
+            _ => return None,
+        };
+        let attempt = || {
+            let action = owner.prepare_owner_local_arrival(target).ok()??;
+            Some(publish(owner, target.clone(), action))
+        };
+        match ingress {
+            Some(ingress) => ingress.with_quiet_owner_local_arrival(attempt).flatten(),
+            None => attempt(),
+        }
+    }
+
     /// Prepare the exact owner-local resident action.
     /// This does not publish a message or qualify a receiver heap.
     #[doc(hidden)]

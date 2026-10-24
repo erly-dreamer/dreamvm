@@ -10755,6 +10755,10 @@ impl Scheduler {
                     // process and statistics readouts. Its signed adjustment
                     // also retains completed ordinary overshoot when the virtual
                     // operation restores the normalized zero-budget floor.
+                    // Classify exhaustion while the logical turn is still
+                    // open. Folding consumes that receipt, but must not erase
+                    // the schedule-out obligation that publishes MONITOR.
+                    finish_turn_classification!();
                     fold_slot_reductions!();
 
                     // system_profile(runnable_procs / scheduler) schedule-OUT hook.

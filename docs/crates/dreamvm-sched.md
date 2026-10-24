@@ -187,6 +187,10 @@ stopped owner. A copy or admission miss retains the original monitor and
 message for their queued cohort; it cannot stage an unprefixed copied message.
 Aliases retain the queued cohort for a matching monitor at the shared alias
 copy boundary, including owning settlement after Dispatcher declines.
+An alias reply on a local shared route can use the same signal copy while
+the original ingress is quiet. Its producer lock stays held through Inbox
+publication, and the stopped receiver must also have an empty arrival-owner
+frontier. An outstanding arrival or wake keeps the ordered staged path.
 An unrelated pending monitor does not disable copying to another target.
 Accepted publication is never replayed after peer restoration or sender
 settlement refuses.

@@ -3062,6 +3062,30 @@ impl Drop for GuardedResidentStagedDrain {
 }
 
 impl ArrivalIngress {
+    /// Keep future producers behind one direct owner publication while this
+    /// ingress has no accepted or borrowed arrival and no outstanding wake.
+    pub(crate) fn with_quiet_owner_local_arrival<R>(
+        &self,
+        publish: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let state = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed
+            || state.owner_transfer
+            || state.borrowed != 0
+            || state.accepted != state.observed
+            || state.batch.is_some()
+            || !matches!(state.wake, ArrivalWakeState::Quiet(_))
+        {
+            return None;
+        }
+        let result = publish();
+        drop(state);
+        Some(result)
+    }
+
     /// Fence owner consumption before an exact resident handoff.
     ///
     /// The caller holds the withdrawn resident. An existing owner claim must
@@ -3618,6 +3642,34 @@ impl Inbox {
 mod monitor_cohort_tests {
     use super::*;
     use crate::ResidentOwner;
+
+    #[test]
+    fn quiet_direct_publication_locks_the_frontier_and_refuses_an_older_signal() {
+        let ingress = ArrivalIngress::new(false);
+        assert_eq!(
+            ingress.with_quiet_owner_local_arrival(|| {
+                assert!(matches!(
+                    ingress.staged.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                7
+            }),
+            Some(7)
+        );
+        let table = crate::ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
+        let signal = PreparedResidentSignalBatch::try_identity(Signal::Demonitor {
+            ref_id: table.state().mint_ref(),
+        })
+        .unwrap();
+        let wake = ingress
+            .begin_prepared_resident_signal_commit(signal)
+            .ok()
+            .unwrap()
+            .commit();
+        assert_eq!(ingress.with_quiet_owner_local_arrival(|| 9), None);
+        assert!(ingress.has_staged());
+        drop(wake);
+    }
 
     #[test]
     fn routed_monitor_cohorts_count_every_arrival() {

@@ -455,8 +455,13 @@ pub(crate) fn try_dispatcher_owner_local_send(
     let Ok(Some(route)) = context.state.prepare_resident_delivery_route(target) else {
         return Outcome::Miss;
     };
-    let Some((target, action)) = route.prepare_owner_local_message_copy(context) else {
-        return Outcome::Miss;
+    let owner_local = if alias.is_none() {
+        let Some(prepared) = route.prepare_owner_local_message_copy(context) else {
+            return Outcome::Miss;
+        };
+        Some(prepared)
+    } else {
+        None
     };
     // This Dispatcher retains the exact current body and lease. Its resident
     // callbacks cannot install host/fiber or startup attachments; native entry
@@ -480,10 +485,9 @@ pub(crate) fn try_dispatcher_owner_local_send(
             priority,
             message,
             sender,
-            target,
-            action,
         )
     } else {
+        let (target, action) = owner_local.expect("a PID send retains its prepared Action");
         commit_owner_local_send_copy(
             context,
             containment,
@@ -885,84 +889,85 @@ pub(crate) fn commit_owner_local_alias_copy(
     priority: bool,
     message: dreamvm_term::ExecutionWord,
     sender: &DreamPid,
-    target_pid: DreamPid,
-    action: PreparedPendingResident,
 ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
-    if context.pending_local_monitor_for(&target_pid).is_some() {
-        // Both Dispatcher and owning settlement enter here. A copied AliasMsg
-        // cannot bypass its matching parked MONITOR; retain both original
-        // sources for the queued cohort rather than publishing it alone.
-        return Ok(route);
-    }
-    let lease = context.state.term_domain_lease();
     let mut published = false;
+    let mut published_action = None;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let result = context.residents.with_stopped_send_peer_terms(
-            &target_pid,
-            action,
-            |peer, mut target, stopped_stack_words, ready| {
-                // Fenced receivers retain raw codec coordinates. Keep both direct
-                // publication and the same-owner heap-copy fallback out of their
-                // heap; the original send route still owns detached delivery.
-                if target.is_encode_fenced() {
-                    return (false, false);
-                }
-                let Some(stack_words) = stopped_stack_words else {
-                    return (false, false);
-                };
-                let incoming = target.incoming_message_allocation(
-                    !peer.flags.message_queue_data_off_heap,
-                    stack_words,
-                );
-                if !ready {
-                    return (false, false);
-                }
-                let accepted = peer
-                    .with_empty_owner_local_arrival_frontier(|peer| {
-                        let prepared = peer
-                            .inbox
-                            .prepare_owner_local_alias_signal(
-                                alias.clone(),
-                                dreamvm_resources::SelectedMessageFrom::Process(sender.clone()),
-                                priority,
-                            )
-                            .ok()?;
-                        target
-                            .with_prepared_resident_message_copy(
-                                source,
-                                lease,
-                                &[message],
-                                incoming,
-                                |copy| {
-                                    let copy = copy?;
-                                    let built = copy.commit().ok()?;
-                                    published = true;
-                                    if prepared.publish(built).is_err() {
-                                        unreachable!(
-                                            "one qualified alias copy fills its original signal"
-                                        );
-                                    }
-                                    Some(true)
-                                },
-                            )
-                            .ok()
-                            .flatten()
-                    })
-                    .unwrap_or(false);
-                // The same Action still owns alias conversion and its wake.
-                (accepted, false)
-            },
-        );
-        if published {
-            context.residents.commit_pending(action);
-        }
-        drop(result);
+        route.with_quiet_owner_local_message_copy(context, |context, target_pid, action| {
+            if target_pid == *sender || context.pending_local_monitor_for(&target_pid).is_some() {
+                // A matching MONITOR keeps the original queued cohort. The
+                // receiver's signal fold still owns alias validation.
+                return;
+            }
+            let lease = context.state.term_domain_lease();
+            let result = context.residents.with_stopped_send_peer_terms(
+                &target_pid,
+                action,
+                |peer, mut target, stopped_stack_words, ready| {
+                    // Fenced receivers retain raw codec coordinates. Keep both direct
+                    // publication and the same-owner heap-copy fallback out of their
+                    // heap; the original send route still owns detached delivery.
+                    if target.is_encode_fenced() {
+                        return (false, false);
+                    }
+                    let Some(stack_words) = stopped_stack_words else {
+                        return (false, false);
+                    };
+                    let incoming = target.incoming_message_allocation(
+                        !peer.flags.message_queue_data_off_heap,
+                        stack_words,
+                    );
+                    if !ready {
+                        return (false, false);
+                    }
+                    let accepted = peer
+                        .with_empty_owner_local_arrival_frontier(|peer| {
+                            let prepared = peer
+                                .inbox
+                                .prepare_owner_local_alias_signal(
+                                    alias.clone(),
+                                    dreamvm_resources::SelectedMessageFrom::Process(sender.clone()),
+                                    priority,
+                                )
+                                .ok()?;
+                            target
+                                .with_prepared_resident_message_copy(
+                                    source,
+                                    lease,
+                                    &[message],
+                                    incoming,
+                                    |copy| {
+                                        let copy = copy?;
+                                        let built = copy.commit().ok()?;
+                                        published = true;
+                                        published_action = Some(action);
+                                        if prepared.publish(built).is_err() {
+                                            unreachable!(
+                                                "one qualified alias copy fills its original signal"
+                                            );
+                                        }
+                                        Some(true)
+                                    },
+                                )
+                                .ok()
+                                .flatten()
+                        })
+                        .unwrap_or(false);
+                    // The same Action still owns alias conversion and its wake.
+                    (accepted, false)
+                },
+            );
+            if published {
+                context.residents.commit_pending(action);
+            }
+            drop(result);
+        });
     }));
     match outcome {
         Ok(()) if published => Err(()),
         Ok(()) => Ok(route),
         Err(incident) => {
-            if published {
+            if let Some(action) = published_action {
                 context.residents.commit_pending(action);
             }
             containment.terminal.holder_drop_panic = Some(incident);

@@ -2257,13 +2257,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         priority: bool,
         message: dreamvm_term::ExecutionWord,
     ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
-        let Some((target_pid, action)) = route.prepare_owner_local_message_copy(&mut self.context)
-        else {
-            return Ok(route);
-        };
-        if target_pid == self.process().pid {
-            return Ok(route);
-        }
         let sender = self.process().pid.clone();
         commit_owner_local_alias_copy(
             &mut self.context,
@@ -2274,8 +2267,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             priority,
             message,
             &sender,
-            target_pid,
-            action,
         )
     }
 
