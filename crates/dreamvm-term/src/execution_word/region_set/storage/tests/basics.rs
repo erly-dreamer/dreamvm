@@ -3,6 +3,64 @@
 use super::*;
 
 #[test]
+fn private_map_start_uses_the_reserved_metadata_bit() {
+    for shape in [DirectStartShape::Boxed, DirectStartShape::Cons] {
+        let start = DirectStartMetadata::private_map_allocation(shape);
+        assert_eq!(start.bits() & 0b1000, 0b1000);
+        assert_eq!(DirectStartMetadata::from_bits(start.bits()), Ok(start));
+    }
+    assert_eq!(
+        DirectStartMetadata::from_bits(0b1100),
+        Err(B5ProjectionRejection::InvalidCanonicalDescriptor)
+    );
+    assert_eq!(
+        DirectStartMetadata::from_bits(0b1000),
+        Err(B5ProjectionRejection::InvalidCanonicalDescriptor)
+    );
+}
+
+#[test]
+fn public_value_admission_rejects_a_private_map_allocation_start() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput {
+                words: vec![
+                    ObjectStorageWord::header(ObjectKind::Tuple, 1).unwrap(),
+                    ObjectStorageWord::execution(nil_word()),
+                ]
+                .into_boxed_slice(),
+                starts: vec![DirectStartShape::Boxed, DirectStartShape::Interior]
+                    .into_boxed_slice(),
+                capacity: 2,
+            },
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    owner
+        .live_core_mut()
+        .unwrap()
+        .young
+        .set_start(
+            0,
+            DirectStartMetadata::private_map_allocation(DirectStartShape::Boxed),
+        )
+        .unwrap();
+
+    assert!(owner
+        .with_owner_term_ref(root, |term| term.class())
+        .is_err());
+}
+
+#[test]
 fn selected_owned_magnitude_retry_retains_the_same_limb_allocation() {
     let mut session = SelectedTermBuildSession::new();
     let mut source = Vec::new();

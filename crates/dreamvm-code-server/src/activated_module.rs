@@ -788,6 +788,10 @@ impl ActivatedExecutionModule {
         self.literals.lexical_semantic_capability()
     }
 
+    pub(crate) fn resident_literal_area(&self) -> Option<&dreamvm_term::ResidentLiteralArea> {
+        self.literals.resident_literal_area()
+    }
+
     /// Bind every portable operand family to one opaque activated value.
     ///
     /// Callers receive no inline-versus-image selector. Canonical atoms resolve

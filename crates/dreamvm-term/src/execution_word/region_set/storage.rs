@@ -6948,6 +6948,7 @@ impl DirectStartShape {
 struct DirectStartMetadata {
     shape: DirectStartShape,
     placement: HeapObjectPlacement,
+    private_map_allocation: bool,
 }
 
 impl DirectStartMetadata {
@@ -6959,6 +6960,7 @@ impl DirectStartMetadata {
             } else {
                 HeapObjectPlacement::Heap
             },
+            private_map_allocation: false,
         }
     }
 
@@ -6966,15 +6968,28 @@ impl DirectStartMetadata {
         Self {
             shape,
             placement: HeapObjectPlacement::Heap,
+            private_map_allocation: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn private_map_allocation(shape: DirectStartShape) -> Self {
+        Self {
+            shape,
+            placement: HeapObjectPlacement::Heap,
+            private_map_allocation: true,
         }
     }
 
     fn bits(self) -> u8 {
-        self.shape as u8 | ((self.placement == HeapObjectPlacement::Fragment) as u8) << 2
+        self.shape as u8
+            | ((self.placement == HeapObjectPlacement::Fragment) as u8) << 2
+            | (self.private_map_allocation as u8) << 3
     }
 
     fn from_bits(bits: u8) -> Result<Self, B5ProjectionRejection> {
         let shape = DirectStartShape::from_bits(bits & 0b11)?;
+        let private_map_allocation = bits & 0b1000 != 0;
         let placement = if bits & 0b0100 == 0 {
             HeapObjectPlacement::Heap
         } else {
@@ -6983,10 +6998,17 @@ impl DirectStartMetadata {
             }
             HeapObjectPlacement::Fragment
         };
-        if bits & 0b1000 != 0 {
+        if private_map_allocation
+            && (!matches!(shape, DirectStartShape::Boxed | DirectStartShape::Cons)
+                || placement != HeapObjectPlacement::Heap)
+        {
             return Err(B5ProjectionRejection::InvalidCanonicalDescriptor);
         }
-        Ok(Self { shape, placement })
+        Ok(Self {
+            shape,
+            placement,
+            private_map_allocation,
+        })
     }
 }
 
@@ -7879,7 +7901,13 @@ impl<'owner> LiveB5Source<'owner> {
         space: DirectSpace,
         index: usize,
     ) -> Result<ExecutionWord, B5RelocationRejection> {
-        let kind = match self.start(space, index)? {
+        let metadata = self.start_metadata(space, index)?;
+        if metadata.private_map_allocation {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped {
+                location: RelocationWordLocation::Direct { space, index },
+            });
+        }
+        let kind = match metadata.shape {
             DirectStartShape::Cons => DirectKind::Cons,
             DirectStartShape::Boxed => DirectKind::Boxed,
             observed => {
@@ -8106,7 +8134,11 @@ impl<'owner> LiveB5Source<'owner> {
                 DirectKind::Boxed => DirectStartShape::Boxed,
                 DirectKind::Cons => DirectStartShape::Cons,
             };
-            let observed = self.start(space, index)?;
+            let metadata = self.start_metadata(space, index)?;
+            if metadata.private_map_allocation {
+                return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+            }
+            let observed = metadata.shape;
             if observed == DirectStartShape::Interior || observed == DirectStartShape::Vacant {
                 return Err(B5RelocationRejection::DirectNotExactStart { location });
             }
@@ -21309,6 +21341,7 @@ pub(in crate::execution_word) fn copy_persistent_binding_original_roots(
     publication: &crate::FragmentVmDomain,
     key: &PersistentRoot,
     value: &PersistentRoot,
+    force_copy: bool,
 ) -> Result<Option<(PersistentRoot, PersistentRoot)>, PersistentMapRejection> {
     if key.as_inline().is_some() && value.as_inline().is_some() {
         return Ok(None);
@@ -21376,7 +21409,7 @@ pub(in crate::execution_word) fn copy_persistent_binding_original_roots(
             .is_literal(node)
             .map_err(map_persistent_binding_copy_rejection)?;
     }
-    if !has_literal {
+    if !has_literal && !force_copy {
         return Ok(normalized_pair());
     }
     let detached = seal_region_set_detach_borrowed_source(

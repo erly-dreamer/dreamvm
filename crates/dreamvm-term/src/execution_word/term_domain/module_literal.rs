@@ -26,7 +26,7 @@ use crate::{BinaryBuilder, BuildError, BuildFlags};
 
 use super::super::AtomResolver;
 use super::super::fragment_lifecycle::{
-    ModuleLiteralImportPreparationRejection, ModuleLiteralManifestEntry,
+    ModuleLiteralImportPreparationRejection, ModuleLiteralManifestEntry, ResidentLiteralArea,
     PreparedSharedModuleLiteralImport,
 };
 use super::super::persistent_map::{PersistentRoot, PortableImmediate};
@@ -167,6 +167,13 @@ pub struct ActivatedModuleLiteralCohort {
 }
 
 impl ActivatedModuleLiteralCohort {
+    /// Borrow the immutable source area retained for runtime literal sharing.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn resident_literal_area(&self) -> Option<&ResidentLiteralArea> {
+        self.state.area.as_ref()
+    }
+
     /// Borrow the nonforgable semantic authority of this exact activation.
     ///
     /// The capability contains no owning `Arc` and cannot outlive this cohort.
@@ -207,6 +214,7 @@ struct ActivatedModuleLiteralState {
     roles: Box<[ActivatedModuleLiteralRole]>,
     image_role_count: usize,
     roots: Box<[SharedFragmentRoot]>,
+    area: Option<ResidentLiteralArea>,
     hamts: Option<Arc<ActivatedModuleLiteralHamtCohort>>,
     semantic: Arc<PersistentSemanticForest>,
 }
@@ -2769,6 +2777,7 @@ where
                     roles: roles.into_boxed_slice(),
                     image_role_count,
                     roots: Box::new([]),
+                    area: None,
                     hamts: None,
                     semantic: Arc::new(semantic),
                 }),
@@ -2909,6 +2918,31 @@ where
                 }
                 _ => ModuleLiteralActivationRejection::MapSemantics,
             })?;
+        let area = if let Some(original_semantic_words) =
+            super::super::persistent_map_store::module_literal_area_words(&semantic)
+                .map_err(|rejection| match rejection {
+                    PersistentMapRejection::Storage { .. }
+                    | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
+                        ModuleLiteralActivationRejection::Allocation
+                    }
+                    _ => ModuleLiteralActivationRejection::MapSemantics,
+                })?
+        {
+            let mut area_roots = empty_exact_vec(roots.len())?;
+            area_roots.extend(roots.iter().cloned());
+            Some(
+                ResidentLiteralArea::from_roots(area_roots, original_semantic_words).map_err(
+                    |rejection| match rejection {
+                        super::super::ResidentLiteralAreaBuildRejection::Allocation => {
+                            ModuleLiteralActivationRejection::Allocation
+                        }
+                        _ => ModuleLiteralActivationRejection::MapSemantics,
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
         Ok(ActivatedModuleLiteralCohort {
             state: Arc::new(ActivatedModuleLiteralState {
                 identity: activation,
@@ -2917,6 +2951,7 @@ where
                 roles,
                 image_role_count,
                 roots,
+                area,
                 hamts,
                 semantic,
             }),

@@ -67,6 +67,8 @@ pub struct PendingModule {
     pub(super) generation: NonZeroU64,
     pub(super) on_load: Option<PendingOnLoadState>,
     pub(super) on_load_wait: OnLoadWaitGuard,
+    /// Literal source custody follows this exact candidate through commit or purge.
+    pub(super) literal_publisher: Option<dreamvm_process::RuntimeLiteralPublisherGuard>,
 }
 
 /// Registry state retained while a staged generation exposes an `on_load`
@@ -210,6 +212,8 @@ pub struct ModuleEntry {
     pub name: Atom,
     /// Current (active) generation.
     pub(super) curr: Option<Arc<ActivatedExecutionModule>>,
+    /// Literal source custody published with the current generation.
+    pub(super) curr_literal_publisher: Option<dreamvm_process::RuntimeLiteralPublisherGuard>,
     /// Durable format metadata for `curr`.
     ///
     /// Symmetric with `curr`: updated in step with `curr` on every load/upgrade.
@@ -317,6 +321,7 @@ impl ModuleEntry {
             callable_epoch,
             name,
             curr: None,
+            curr_literal_publisher: None,
             info: None,
             source_path: None,
             nif: None,
@@ -428,6 +433,7 @@ impl ModuleEntry {
                     .transition(CommittedGenerationLifecycle::Old)
                     .then_some(seal)
             }),
+            literal_publisher: self.curr_literal_publisher.take(),
         });
         self.debug_assert_callable_pairing();
     }
@@ -474,6 +480,8 @@ pub(super) struct OldGeneration {
     pub(super) nif: Option<ModuleNifBinding>,
     pub(super) native_generation_record: Option<Arc<GenerationRecord>>,
     pub(super) native_generation: Option<CommittedGenerationSeal>,
+    /// Literal source custody published with this old generation.
+    pub(super) literal_publisher: Option<dreamvm_process::RuntimeLiteralPublisherGuard>,
 }
 
 impl OldGeneration {
@@ -496,6 +504,7 @@ impl OldGeneration {
             generation,
             on_load,
             mut on_load_wait,
+            literal_publisher,
         } = pending;
         on_load_wait.complete();
         debug_assert_eq!(on_load, Some(PendingOnLoadState::FailedAwaitingPurge));
@@ -513,6 +522,7 @@ impl OldGeneration {
             nif,
             native_generation_record: None,
             native_generation: None,
+            literal_publisher,
         }
     }
 
@@ -525,6 +535,7 @@ impl OldGeneration {
             nif,
             native_generation_record,
             native_generation,
+            literal_publisher,
         } = self;
         debug_assert!(
             native_generation_record.is_none() && native_generation.is_none(),
@@ -542,6 +553,7 @@ impl OldGeneration {
             nif,
             on_load: Some(PendingOnLoadState::FailedAwaitingPurge),
             on_load_wait: OnLoadWaitGuard::default(),
+            literal_publisher,
         }
     }
 
@@ -555,8 +567,10 @@ impl OldGeneration {
             nif,
             native_generation_record,
             native_generation,
+            literal_publisher,
         } = self;
         drop((info, source_path));
+        drop(literal_publisher);
         match callable {
             CallableOldGeneration::PurgePending {
                 record, control, ..

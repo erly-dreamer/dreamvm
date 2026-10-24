@@ -850,7 +850,9 @@ impl CodeServer {
         }
 
         let code_server_id = self.code_server_identity();
-        for ((module, info, source_path), generation) in candidates.into_iter().zip(generations) {
+        for ((module, info, source_path), generation) in
+            candidates.into_iter().zip(generations)
+        {
             let name = info.name.clone();
             let control = Arc::new(ModuleActivationControl::new());
             tokens.push(StagedModuleToken {
@@ -1012,6 +1014,31 @@ impl CodeServer {
                 _candidate: candidate,
             });
         }
+        let literal_publisher = match candidate
+            .activated
+            .as_ref()
+            .and_then(|module| module.resident_literal_area())
+        {
+            Some(area) => match &self.literal_release_queue {
+                Some(queue) => match queue.reserve_slot() {
+                    Ok(reservation) => Some(reservation.publish(
+                        area.clone(),
+                        dreamvm_process::RuntimeLiteralReleaseKind::Module,
+                    )),
+                    Err(_) => {
+                        return Err(StageActivatedRejection {
+                            error: StageModuleInvariantError::LiteralReleaseStorage,
+                            _candidate: candidate,
+                        });
+                    }
+                },
+                None => {
+                    area.close_admission();
+                    None
+                }
+            },
+            None => None,
+        };
         let module = ActivatedExecutionModule::bind_candidate(&mut candidate);
         let callable = Arc::new(CallableGenerationRecord {
             identity: CallableGenerationIdentity {
@@ -1052,7 +1079,15 @@ impl CodeServer {
                 matches!(on_load, Some(PendingOnLoadState::AwaitingResult))
                     .then(|| Arc::new(CallablePurgeControl::new())),
             ),
+            literal_publisher,
         });
+        if let Some(publisher) = entry
+            .pending
+            .as_mut()
+            .and_then(|pending| pending.literal_publisher.as_mut())
+        {
+            publisher.publish();
+        }
         let reservation = entry
             .activation_reservation
             .take()
@@ -1090,6 +1125,14 @@ impl CodeServer {
                 error,
                 _candidate: candidate,
             });
+        }
+
+        if let Some(area) = candidate
+            .activated
+            .as_ref()
+            .and_then(|module| module.resident_literal_area())
+        {
+            area.close_admission();
         }
 
         let activated = ActivatedExecutionModule::bind_candidate(&mut candidate);
@@ -1148,6 +1191,49 @@ impl CodeServer {
             });
         }
 
+        let mut literal_publishers = Vec::new();
+        if literal_publishers
+            .try_reserve_exact(batch.candidates.len())
+            .is_err()
+        {
+            return Err(StageActivatedBatchRejection {
+                error: StageModuleInvariantError::LiteralReleaseStorage,
+                _batch: batch,
+            });
+        }
+        let mut literal_release_storage_refused = false;
+        for candidate in &batch.candidates {
+            let area = candidate
+                .activated
+                .as_ref()
+                .and_then(|module| module.resident_literal_area());
+            let publisher = match (area, &self.literal_release_queue) {
+                (Some(area), Some(queue)) => match queue.reserve_slot() {
+                    Ok(reservation) => Some(reservation.publish(
+                        area.clone(),
+                        dreamvm_process::RuntimeLiteralReleaseKind::Module,
+                    )),
+                    Err(_) => {
+                        literal_release_storage_refused = true;
+                        break;
+                    }
+                },
+                (Some(area), None) => {
+                    area.close_admission();
+                    None
+                }
+                (None, _) => None,
+            };
+            literal_publishers.push(publisher);
+        }
+        if literal_release_storage_refused {
+            drop(literal_publishers);
+            return Err(StageActivatedBatchRejection {
+                error: StageModuleInvariantError::LiteralReleaseStorage,
+                _batch: batch,
+            });
+        }
+
         for (position, candidate) in batch.candidates.iter().enumerate() {
             let token = &batch.tokens[position];
             assert_eq!(token.module, candidate.module_name);
@@ -1156,7 +1242,11 @@ impl CodeServer {
         }
 
         let code_server = self.code_server_identity();
-        for candidate in &mut batch.candidates {
+        for (candidate, literal_publisher) in batch
+            .candidates
+            .iter_mut()
+            .zip(literal_publishers)
+        {
             let module = ActivatedExecutionModule::bind_candidate(candidate);
             let callable = Arc::new(CallableGenerationRecord {
                 identity: CallableGenerationIdentity {
@@ -1197,7 +1287,18 @@ impl CodeServer {
                     matches!(on_load, Some(PendingOnLoadState::AwaitingResult))
                         .then(|| Arc::new(CallablePurgeControl::new())),
                 ),
+                literal_publisher,
             });
+        }
+        for candidate in &batch.candidates {
+            if let Some(publisher) = self
+                .modules
+                .get_mut(&candidate.module_name)
+                .and_then(|entry| entry.pending.as_mut())
+                .and_then(|pending| pending.literal_publisher.as_mut())
+            {
+                publisher.publish();
+            }
         }
         for candidate in &mut batch.candidates {
             let reservation = self

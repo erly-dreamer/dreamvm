@@ -89,7 +89,8 @@ use super::BINARY_WINDOW_INLINE;
 mod lexical;
 mod shared_copy_size;
 pub(super) use shared_copy_size::{
-    persistent_literal_area_words, persistent_literal_copy_shape_supported,
+    module_literal_area_words, persistent_literal_area_words,
+    persistent_literal_copy_shape_supported,
 };
 #[cfg(test)]
 mod test_support;
@@ -11965,9 +11966,16 @@ pub struct PersistentMapMutation {
     pub(super) unused: Option<(PersistentRoot, PersistentRoot)>,
     pub(super) unused_key: Option<PersistentRoot>,
     pub(super) superseded_inputs: Option<(PersistentRoot, PersistentRoot)>,
+    candidate_literal_area: Option<super::fragment_lifecycle::ResidentLiteralArea>,
 }
 
 impl PersistentMapMutation {
+    pub(super) fn take_candidate_literal_area(
+        &mut self,
+    ) -> Option<super::fragment_lifecycle::ResidentLiteralArea> {
+        self.candidate_literal_area.take()
+    }
+
     pub(super) fn take_persistent_release(
         &mut self,
     ) -> Option<super::persistent_term_store::ResidentPersistentTermRelease> {
@@ -20055,6 +20063,7 @@ impl PersistentMapScope<'_, '_> {
                 unused: Some((key, value)),
                 unused_key: None,
                 superseded_inputs: None,
+                candidate_literal_area: None,
             });
         }
         #[cfg(test)]
@@ -20066,6 +20075,7 @@ impl PersistentMapScope<'_, '_> {
                 super::persistent_term_store::PreparedPersistentBindingInputs {
                     key,
                     value,
+                    area: None,
                     superseded_inputs: None,
                 }
             }
@@ -20081,6 +20091,7 @@ impl PersistentMapScope<'_, '_> {
         let super::persistent_term_store::PreparedPersistentBindingInputs {
             key,
             value,
+            area: candidate_literal_area,
             mut superseded_inputs,
         } = prepared;
         let insert_policy = match policy {
@@ -20138,6 +20149,7 @@ impl PersistentMapScope<'_, '_> {
             unused: parts.unused,
             unused_key,
             superseded_inputs,
+            candidate_literal_area,
         })
     }
 
@@ -20192,6 +20204,7 @@ impl PersistentMapScope<'_, '_> {
             unused: None,
             unused_key: None,
             superseded_inputs: None,
+            candidate_literal_area: None,
         })
     }
 

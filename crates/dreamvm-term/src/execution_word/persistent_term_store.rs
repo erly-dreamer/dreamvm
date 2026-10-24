@@ -3,7 +3,10 @@
 use core::mem::size_of;
 use std::sync::Arc;
 
-use super::fragment_lifecycle::{OwnedTerm, OwnedTermCohort, OwnedTermStorage};
+use super::fragment_lifecycle::{
+    OwnedTerm, OwnedTermCohort, OwnedTermStorage, ResidentLiteralArea,
+    ResidentLiteralAreaBuildRejection,
+};
 use super::owned_term_visit::{
     OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
     OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
@@ -237,7 +240,13 @@ impl ResidentPersistentTermRelease {
     /// ordinary owning-copy import path and needs no target literal collection.
     #[must_use]
     pub fn requires_literal_collection(&self) -> bool {
-        self.source.publication.literal_area_words().is_some()
+        self.source.area.is_some()
+    }
+
+    /// Borrow the exact immutable source area for this binding.
+    #[must_use]
+    pub fn area(&self) -> Option<&ResidentLiteralArea> {
+        self.source.literal_area()
     }
 
     /// Return the original sharing-preserving key/value literal area.
@@ -293,6 +302,7 @@ pub struct ResidentPersistentTermMutation {
     version: Option<ResidentPersistentTermStoreVersion>,
     outcome: ResidentPersistentTermPutNewOutcome,
     release: Option<ResidentPersistentTermRelease>,
+    candidate_area: Option<ResidentLiteralArea>,
     unused_inputs: Option<[OwnedTerm; 2]>,
     unused_key: Option<OwnedTerm>,
     superseded_inputs: Option<[OwnedTerm; 2]>,
@@ -303,6 +313,13 @@ impl ResidentPersistentTermMutation {
     #[must_use]
     pub const fn outcome(&self) -> ResidentPersistentTermPutNewOutcome {
         self.outcome
+    }
+
+    /// Borrow the new binding's source area before the table publishes this
+    /// candidate version.
+    #[must_use]
+    pub fn candidate_literal_area(&self) -> Option<&ResidentLiteralArea> {
+        self.candidate_area.as_ref()
     }
 
     /// Withdraw candidate roles left unused by comparison or normalization.
@@ -844,6 +861,7 @@ impl ResidentPersistentTermStoreVersion {
                 superseded_inputs: None,
                 outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
                 release: None,
+                candidate_area: None,
             }),
             Ok(Some(false) | None) => {
                 let (key, value) = (owned_into_root(key), owned_into_root(value));
@@ -852,6 +870,7 @@ impl ResidentPersistentTermStoreVersion {
                     .persistent_term_put_cohort(key, value, &self.publication)
                 {
                     Ok(mut mutation) => {
+                        let candidate_area = mutation.take_candidate_literal_area();
                         let release = mutation.take_persistent_release();
                         let (store, unused, unused_key, superseded) = (
                             mutation.store,
@@ -871,6 +890,7 @@ impl ResidentPersistentTermStoreVersion {
                                 .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
                             outcome: ResidentPersistentTermPutNewOutcome::Inserted,
                             release,
+                            candidate_area,
                         })
                     }
                     Err(failure) => Err(cohort_mutation_failure(failure, storage)),
@@ -910,6 +930,7 @@ impl ResidentPersistentTermStoreVersion {
                 superseded_inputs: None,
                 outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
                 release: None,
+                candidate_area: None,
             }),
             Ok(Some(false) | None) => {
                 let (key, value) = (owned_into_root(key), owned_into_root(value));
@@ -918,6 +939,7 @@ impl ResidentPersistentTermStoreVersion {
                     .persistent_term_put_with_release(key, value, &self.publication)
                 {
                     Ok(mut mutation) => {
+                        let candidate_area = mutation.take_candidate_literal_area();
                         let release = mutation.take_persistent_release();
                         let (store, unused, unused_key, superseded) = (
                             mutation.store,
@@ -937,6 +959,7 @@ impl ResidentPersistentTermStoreVersion {
                                 .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
                             outcome: ResidentPersistentTermPutNewOutcome::Inserted,
                             release,
+                            candidate_area,
                         })
                     }
                     Err(failure) => Err(mutation_failure(failure)),
@@ -974,6 +997,7 @@ impl ResidentPersistentTermStoreVersion {
                 superseded_inputs: None,
                 outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
                 release: None,
+                candidate_area: None,
             }),
             Ok(Some(false)) => Ok(ResidentPersistentTermMutation {
                 version: None,
@@ -982,6 +1006,7 @@ impl ResidentPersistentTermStoreVersion {
                 superseded_inputs: None,
                 outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent,
                 release: None,
+                candidate_area: None,
             }),
             Ok(None) => {
                 let (key, value) = (owned_into_root(key), owned_into_root(value));
@@ -990,6 +1015,7 @@ impl ResidentPersistentTermStoreVersion {
                     .persistent_term_put_with_release(key, value, &self.publication)
                 {
                     Ok(mut mutation) => {
+                        let candidate_area = mutation.take_candidate_literal_area();
                         let release = mutation.take_persistent_release();
                         let (store, unused, unused_key, superseded) = (
                             mutation.store,
@@ -1009,6 +1035,7 @@ impl ResidentPersistentTermStoreVersion {
                                 .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
                             outcome: ResidentPersistentTermPutNewOutcome::Inserted,
                             release,
+                            candidate_area,
                         })
                     }
                     Err(failure) => Err(mutation_failure(failure)),
@@ -1053,6 +1080,7 @@ impl ResidentPersistentTermStoreVersion {
                 superseded_inputs: None,
                 outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
                 release: None,
+                candidate_area: None,
             }),
             Ok(Some(false)) => Ok(ResidentPersistentTermMutation {
                 version: None,
@@ -1061,6 +1089,7 @@ impl ResidentPersistentTermStoreVersion {
                 superseded_inputs: None,
                 outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent,
                 release: None,
+                candidate_area: None,
             }),
             Ok(None) => {
                 let (key, value) = (owned_into_root(key), owned_into_root(value));
@@ -1069,6 +1098,7 @@ impl ResidentPersistentTermStoreVersion {
                     .persistent_term_put_cohort(key, value, &self.publication)
                 {
                     Ok(mut mutation) => {
+                        let candidate_area = mutation.take_candidate_literal_area();
                         let release = mutation.take_persistent_release();
                         let (store, unused, unused_key, superseded) = (
                             mutation.store,
@@ -1088,6 +1118,7 @@ impl ResidentPersistentTermStoreVersion {
                                 .map(|(key, value)| [root_into_owned(key), root_into_owned(value)]),
                             outcome: ResidentPersistentTermPutNewOutcome::Inserted,
                             release,
+                            candidate_area,
                         })
                     }
                     Err(failure) => Err(cohort_mutation_failure(failure, storage)),
@@ -1189,6 +1220,7 @@ fn owned_into_root(owned: OwnedTerm) -> PersistentRoot {
 pub(super) struct PreparedPersistentBindingInputs {
     pub(super) key: PersistentRoot,
     pub(super) value: PersistentRoot,
+    pub(super) area: Option<ResidentLiteralArea>,
     pub(super) superseded_inputs: Option<(PersistentRoot, PersistentRoot)>,
 }
 
@@ -1214,10 +1246,19 @@ pub(super) fn prepare_persistent_binding_inputs(
         };
         return Err(PersistentMapMutationError::from_inputs(cause, key, value));
     }
+    let original_forest =
+        super::persistent_map_store::PersistentSemanticForest::from_persistent_binding_roots(
+            key.clone(),
+            value.clone(),
+        )?;
+    let literal_area_words =
+        super::persistent_map_store::persistent_literal_area_words(&original_forest)?;
+    let prepare_area = literal_area_words.is_some() && value.as_inline().is_none();
     let copied = match super::region_set::copy_persistent_binding_original_roots(
         publication,
         &key,
         &value,
+        prepare_area,
     ) {
         Ok(copied) => copied,
         Err(cause) => return Err(PersistentMapMutationError::from_inputs(cause, key, value)),
@@ -1232,6 +1273,7 @@ pub(super) fn prepare_persistent_binding_inputs(
         return Ok(PreparedPersistentBindingInputs {
             key,
             value,
+            area: None,
             superseded_inputs,
         });
     }
@@ -1240,43 +1282,77 @@ pub(super) fn prepare_persistent_binding_inputs(
         superseded_inputs = Some((key, value));
     }
     let result = (|| {
-        let forest =
-            super::persistent_map_store::PersistentSemanticForest::from_persistent_binding_roots(
-                prepared_key.clone(),
-                prepared_value.clone(),
-            )?;
-        let literal_area_words =
-            super::persistent_map_store::persistent_literal_area_words(&forest)?
-                .map(|words| {
-                    usize::try_from(words)
-                        .ok()
-                        .and_then(core::num::NonZeroUsize::new)
-                        .ok_or(PersistentMapRejection::CounterOverflow)
-                })
-                .transpose()?;
+        let literal_area_words = literal_area_words
+            .map(|words| {
+                usize::try_from(words)
+                    .ok()
+                    .and_then(core::num::NonZeroUsize::new)
+                    .ok_or(PersistentMapRejection::CounterOverflow)
+            })
+            .transpose()?;
         let super::persistent_map::PersistentMapPairRoot::Fragment(root) =
             prepared_value.into_map_pair_root()
         else {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
+        let area = if let Some(words) = literal_area_words {
+            let mut area_roots = Vec::new();
+            area_roots
+                .try_reserve_exact(2)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "persistent literal source roots",
+                })?;
+            if let Some(key_root) = prepared_key.fragment_root() {
+                area_roots.push(key_root.clone());
+            }
+            area_roots.push(root.clone());
+            Some(
+                ResidentLiteralArea::from_roots(
+                    area_roots,
+                    u64::try_from(words.get())
+                        .map_err(|_| PersistentMapRejection::CounterOverflow)?,
+                )
+                .map_err(persistent_literal_area_build_rejection)?,
+            )
+        } else {
+            None
+        };
         let value = PersistentRoot::from_persistent_term_value(
             root,
             literal_area_words,
             prepared_key.clone(),
+            area.clone(),
         );
         debug_assert!(value.has_exclusive_table_value_source());
-        Ok((prepared_key, value))
+        Ok((prepared_key, value, area))
     })();
     match result {
-        Ok((key, value)) => Ok(PreparedPersistentBindingInputs {
+        Ok((key, value, area)) => Ok(PreparedPersistentBindingInputs {
             key,
             value,
+            area,
             superseded_inputs,
         }),
         Err(cause) => {
             let (key, value) =
                 superseded_inputs.expect("prepared binding keeps its original roles");
             Err(PersistentMapMutationError::from_inputs(cause, key, value))
+        }
+    }
+}
+
+fn persistent_literal_area_build_rejection(
+    rejection: ResidentLiteralAreaBuildRejection,
+) -> PersistentMapRejection {
+    match rejection {
+        ResidentLiteralAreaBuildRejection::Allocation => PersistentMapRejection::Storage {
+            stage: "persistent literal source area",
+        },
+        ResidentLiteralAreaBuildRejection::EmptyRoots
+        | ResidentLiteralAreaBuildRejection::MixedBacking
+        | ResidentLiteralAreaBuildRejection::MultipleSegments
+        | ResidentLiteralAreaBuildRejection::InvalidRoot => {
+            PersistentMapRejection::InvalidFragmentProjection
         }
     }
 }

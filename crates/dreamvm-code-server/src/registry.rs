@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use dreamvm_term::VmIdentityDomain;
+use dreamvm_process::RuntimeLiteralReleaseQueue;
 use erly_symbols::Atom;
 
 use crate::ActivatedExecutionModule;
@@ -190,6 +191,8 @@ static NEXT_CODE_SERVER_ID: AtomicU64 = AtomicU64::new(1);
 /// activation through the pending window.
 pub struct CodeServer {
     code_permission: Arc<crate::code_permission::CodePermissionGate>,
+    /// The actual runtime release owner, absent for standalone copy-only use.
+    literal_release_queue: Option<Arc<RuntimeLiteralReleaseQueue>>,
     /// Map from module name atom to entry (current + old + pending).
     modules: HashMap<Atom, ModuleEntry>,
 
@@ -316,6 +319,20 @@ impl CodeServer {
                 .control
                 .resolve(ModuleActivationResolution::Aborted);
         }
+        for entry in self.modules.values_mut() {
+            drop(entry.curr_literal_publisher.take());
+            if let Some(pending) = &mut entry.pending {
+                drop(pending.literal_publisher.take());
+            }
+            if let Some(old) = &mut entry.old {
+                drop(old.literal_publisher.take());
+            }
+            if let Some(saved) = &mut entry.saved_old_during_on_load_purge
+                && let Some(old) = &mut saved.old
+            {
+                drop(old.literal_publisher.take());
+            }
+        }
     }
 
     /// Whether this server has entered its one-way terminal phase.
@@ -373,6 +390,7 @@ impl CodeServer {
         crate::nif_interception::validate().expect("invalid link-time NIF interception registry");
         Self {
             modules: HashMap::new(),
+            literal_release_queue: None,
             callable_epoch: Arc::new(AtomicU64::new(0)),
             domain: CodeServerVmDomain {
                 identity: vm,
@@ -421,6 +439,21 @@ impl CodeServer {
             "the callable epoch is chosen before any module is registered"
         );
         self.callable_epoch = epoch;
+        self
+    }
+
+    /// Attach the shared runtime release owner before the first module is staged.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_literal_release_queue(
+        mut self,
+        queue: Arc<RuntimeLiteralReleaseQueue>,
+    ) -> Self {
+        assert!(
+            self.modules.is_empty(),
+            "literal release custody is selected before module publication"
+        );
+        self.literal_release_queue = Some(queue);
         self
     }
 
@@ -1075,9 +1108,12 @@ impl CodeServer {
             nif,
             native_generation_record,
             native_generation,
+            literal_publisher,
         } = old;
+        drop(entry.curr_literal_publisher.take());
         let record = callable.restore_to_current();
         entry.curr = Some(Arc::clone(&record.module));
+        entry.curr_literal_publisher = literal_publisher;
         entry.set_callable(Some(record));
         entry.info = Some(info);
         entry.source_path = source_path;

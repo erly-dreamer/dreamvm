@@ -192,6 +192,9 @@ pub enum StageModuleInvariantError {
         /// Repeated module name.
         module: Atom,
     },
+    /// The runtime could not reserve retirement capacity before publication.
+    #[error("literal release queue storage could not be reserved")]
+    LiteralReleaseStorage,
 }
 
 /// Rejected single-module stage retaining every prepared owner for

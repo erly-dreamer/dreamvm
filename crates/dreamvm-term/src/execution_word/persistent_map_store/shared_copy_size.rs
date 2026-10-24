@@ -48,17 +48,36 @@ pub(in crate::execution_word) fn persistent_literal_copy_shape_supported(
 pub(in crate::execution_word) fn persistent_literal_area_words(
     forest: &PersistentSemanticForest,
 ) -> Result<Option<u64>, PersistentMapRejection> {
-    let [key, value] = forest.roots.as_ref() else {
+    if forest.roots.len() != 2 {
         return Err(PersistentMapRejection::InvalidFragmentProjection);
-    };
-    let mut words = 3_u64;
+    }
+    literal_area_words(forest, 3)
+}
+
+/// Count the complete public root image of one module literal area.
+///
+/// The root image has no enclosing pair object, but otherwise uses the same
+/// source-qualified traversal and shared-allocation accounting as a persistent
+/// binding. A `None` result means at least one graph family cannot be copied by
+/// the current complete literal-release path.
+pub(in crate::execution_word) fn module_literal_area_words(
+    forest: &PersistentSemanticForest,
+) -> Result<Option<u64>, PersistentMapRejection> {
+    literal_area_words(forest, 0)
+}
+
+fn literal_area_words(
+    forest: &PersistentSemanticForest,
+    enclosing_words: u64,
+) -> Result<Option<u64>, PersistentMapRejection> {
+    let mut words = enclosing_words;
     let mut pending = Vec::new();
     pending
-        .try_reserve_exact(2)
+        .try_reserve_exact(forest.roots.len())
         .map_err(|_| PersistentMapRejection::Storage {
             stage: "persistent literal size roots",
         })?;
-    pending.extend([Work::Root(value), Work::Root(key)]);
+    pending.extend(forest.roots.iter().rev().map(Work::Root));
     let mut visits = HashMap::new();
     let mut binary_carriers = HashSet::new();
     let mut visited_hamt_stores = HashSet::new();

@@ -619,6 +619,7 @@ impl CodeServer {
                 generation: _,
                 on_load: _,
                 mut on_load_wait,
+                literal_publisher,
             } = entry.pending.take().expect("candidate was just observed");
 
             let result = if entry.curr.is_some() {
@@ -632,6 +633,7 @@ impl CodeServer {
             debug_assert!(Arc::ptr_eq(&callable.module, &module));
             entry.set_callable(Some(callable));
             entry.curr = Some(module);
+            entry.curr_literal_publisher = literal_publisher;
             entry.info = Some(info);
             entry.source_path = source_path;
             entry.nif = nif;

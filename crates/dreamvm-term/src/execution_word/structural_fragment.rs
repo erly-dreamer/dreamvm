@@ -1705,6 +1705,14 @@ impl fmt::Debug for FragmentBackingV1 {
 }
 
 impl FragmentBackingV1 {
+    pub(super) fn segment_published_words(&self, id: SegmentId) -> Option<u64> {
+        let index = usize::try_from(id.get().checked_sub(1)?).ok()?;
+        self.segments
+            .get(index)
+            .filter(|segment| segment._id == id)
+            .map(|segment| segment._extent.get())
+    }
+
     pub(super) fn retained_requested_allocations(&self) -> u64 {
         segment_backing_allocation_count(&self.segments)
     }
@@ -1842,6 +1850,19 @@ impl ResolvedFragmentRoot {
 
     pub(super) const fn root_location(self) -> FragmentRootLocation {
         self.location
+    }
+
+    pub(super) const fn root_shape(self) -> FragmentRootShape {
+        self.location.shape()
+    }
+
+    pub(super) const fn segment_offset(self) -> (SegmentId, WordOffset) {
+        (
+            SegmentId::new(self.location.segment())
+                .expect("a resolved Fragment root has a nonzero segment"),
+            WordOffset::new(self.location.offset())
+                .expect("a resolved Fragment root has a representable offset"),
+        )
     }
 
     #[cfg(test)]

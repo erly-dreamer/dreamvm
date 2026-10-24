@@ -1532,6 +1532,56 @@ pub(crate) struct ResolvedRoute {
     cell: Arc<ArrivalCell>,
 }
 
+/// Exact published generation retained by a literal-release snapshot.
+///
+/// Unlike `LiveSet`, this observation includes `Closing` so retirement waits
+/// for the original resident heap to publish `Dead` after destruction.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct CapturedPidTarget {
+    pid: Pid,
+    key: LocalLivePidKey,
+    generation: DirectoryGeneration,
+    cell: Arc<ArrivalCell>,
+}
+
+impl CapturedPidTarget {
+    /// Exact generation retained by this snapshot.
+    #[must_use]
+    pub const fn generation(&self) -> DirectoryGeneration {
+        self.generation
+    }
+
+    /// PID whose generation and cell were captured together.
+    #[must_use]
+    pub fn pid(&self) -> &Pid {
+        &self.pid
+    }
+
+    /// Whether this exact route cell has completed its heap terminal.
+    #[must_use]
+    pub fn is_dead(&self) -> bool {
+        let state = self
+            .cell
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.cell
+            .decode(&state)
+            .is_ok_and(|decoded| decoded.phase == ArrivalPhase::Dead)
+    }
+
+    /// Whether a later live route still resolves through this exact cell.
+    #[must_use]
+    pub fn matches_route(&self, route: &ResolvedPidRoute, pid: &Pid) -> bool {
+        route.key.pid == *pid
+            && route.key.directory_generation == self.generation
+            && route.route.cell.key == self.key
+            && route.route.generation == self.generation
+            && Arc::ptr_eq(&route.route.cell, &self.cell)
+    }
+}
+
 impl Clone for ResolvedRoute {
     fn clone(&self) -> Self {
         #[cfg(feature = "test-observability")]
@@ -2487,6 +2537,62 @@ impl LiveSet {
     /// Panics if a stored local address was not minted by this VM.
     pub fn try_snapshot(&self) -> Result<Vec<Pid>, std::collections::TryReserveError> {
         self.try_snapshot_from_shard(0)
+    }
+
+    /// Snapshot every published route cell for retirement fanout.
+    ///
+    /// The snapshot captures PID, generation, and the exact cell under the
+    /// same shard read. It includes `Closing` and moving generations, while
+    /// excluding private `Reserved` and already `Dead` entries.
+    pub(crate) fn try_snapshot_published_targets(
+        &self,
+    ) -> Result<Vec<CapturedPidTarget>, std::collections::TryReserveError> {
+        let mut guards = Vec::new();
+        guards.try_reserve_exact(self.publication.shards.len())?;
+        for shard in &self.publication.shards {
+            guards.push(
+                shard
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
+
+        let capacity = guards.iter().map(|shard| shard.entries.len()).sum();
+        let mut targets = Vec::new();
+        targets.try_reserve_exact(capacity)?;
+        for shard in guards {
+            for (key, entry) in &shard.entries {
+                let Some(cell) = entry.live() else {
+                    continue;
+                };
+                let state = cell
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Ok(decoded) = cell.decode(&state) else {
+                    continue;
+                };
+                if matches!(
+                    decoded.phase,
+                    ArrivalPhase::Reserved | ArrivalPhase::Dead
+                ) {
+                    continue;
+                }
+                let pid = self
+                    .publication
+                    .domain
+                    .mint_pid(key.id, key.serial)
+                    .expect("published route keys were minted by this VM");
+                targets.push(CapturedPidTarget {
+                    pid,
+                    key: *key,
+                    generation: cell.generation,
+                    cell: Arc::clone(cell),
+                });
+            }
+        }
+        targets.sort_by_key(|target| (target.pid.id(), target.pid.serial()));
+        Ok(targets)
     }
 
     // Integer process iterator pages address stable publication buckets, never

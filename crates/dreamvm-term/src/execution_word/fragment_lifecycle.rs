@@ -125,7 +125,7 @@ use super::persistent_map_store::{
     PersistentMapStore, PersistentNestedStoreEdge,
 };
 use super::structural_fragment::{
-    FragmentBinaryProjection, FragmentManifestProjection, FragmentObjectShape,
+    FragmentBinaryProjection, FragmentManifestProjection, FragmentObjectShape, FragmentRootShape,
     ResolvedFragmentRoot, ValidatedFragmentRootTable,
 };
 use super::term_domain::{
@@ -133,7 +133,7 @@ use super::term_domain::{
     FragmentHeapCopyDestination, TermDomainClockRejection,
 };
 use super::{
-    ExecutionWord, ExecutionWordError, FragmentBackingRejection, FragmentBackingV1,
+    ExecutionWord, ExecutionWordError, ExternalKind, FragmentBackingRejection, FragmentBackingV1,
     PortableImmediate, PortableImmediateRejection, ValidatedFragmentStorageProof,
 };
 use super::{ObjectKind, SegmentId, WordOffset};
@@ -6215,6 +6215,348 @@ impl SharedFragmentRootGroup {
             .map(|root| core::mem::replace(&mut root.root, replacement))
     }
 }
+
+/// One immutable literal source shared by module generations and persistent
+/// bindings.
+///
+/// The source retains its complete Fragment backing and publication roots.
+/// A process may retain this area through one typed binding and project exact
+/// public objects by their original word offsets. Admission claims are
+/// source-qualified and move-only so retirement can close new imports before
+/// it waits for preparations already in progress.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ResidentLiteralArea {
+    inner: Arc<ResidentLiteralAreaInner>,
+}
+
+struct ResidentLiteralAreaInner {
+    fragment: SharedImmutableFragment,
+    roots: Box<[ResolvedFragmentRoot]>,
+    segment: SegmentId,
+    original_semantic_words: u64,
+    original_physical_words: u64,
+    admissions: Mutex<ResidentLiteralAreaAdmissionState>,
+}
+
+#[derive(Default)]
+struct ResidentLiteralAreaAdmissionState {
+    publication: ResidentLiteralAreaPublicationState,
+    outstanding: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResidentLiteralAreaPublicationState {
+    Prepared,
+    Live,
+    Retiring,
+}
+
+/// A prepared import's move-only claim on one exact literal source.
+///
+/// The claim retains the area until the consumer either publishes a resident
+/// binding or drops the rejected preparation. It is not an ordinary object
+/// reference and cannot be cloned or retargeted to equal bytes.
+#[doc(hidden)]
+#[must_use = "a literal-area admission must publish or withdraw"]
+pub struct ResidentLiteralAreaAdmission {
+    area: ResidentLiteralArea,
+}
+
+impl fmt::Debug for ResidentLiteralAreaAdmission {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ResidentLiteralAreaAdmission(..)")
+    }
+}
+
+impl Drop for ResidentLiteralAreaAdmission {
+    fn drop(&mut self) {
+        let mut state = self
+            .area
+            .inner
+            .admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.outstanding = state
+            .outstanding
+            .checked_sub(1)
+            .expect("a literal-area admission releases once");
+    }
+}
+
+impl ResidentLiteralAreaAdmission {
+    /// Consume the in-flight claim after the resident binding is published.
+    #[must_use]
+    pub(in crate::execution_word) fn into_published_area(self) -> ResidentLiteralArea {
+        self.area.clone()
+    }
+}
+
+impl ResidentLiteralArea {
+    /// Prepare one source area from roots published out of the same Fragment.
+    ///
+    /// The supplied semantic quantity is the complete original area size
+    /// calculated by the publication planner. The physical extent comes from
+    /// the exact sealed source segment. Retained roots are reduced to checked
+    /// coordinates under one shared Fragment owner before publication.
+    pub(in crate::execution_word) fn from_roots(
+        roots: Vec<SharedFragmentRoot>,
+        original_semantic_words: u64,
+    ) -> Result<Self, ResidentLiteralAreaBuildRejection> {
+        let Some(first) = roots.first() else {
+            return Err(ResidentLiteralAreaBuildRejection::EmptyRoots);
+        };
+        let fragment = first.fragment.clone();
+        let mut coordinates = Vec::new();
+        coordinates
+            .try_reserve_exact(roots.len())
+            .map_err(|_| ResidentLiteralAreaBuildRejection::Allocation)?;
+        let mut segment = None;
+        for root in &roots {
+            if !Arc::ptr_eq(&fragment.backing, &root.fragment.backing) {
+                return Err(ResidentLiteralAreaBuildRejection::MixedBacking);
+            }
+            let coordinate = root
+                .resolve()
+                .map_err(|_| ResidentLiteralAreaBuildRejection::InvalidRoot)?;
+            let (root_segment, _) = coordinate.segment_offset();
+            if segment.is_some_and(|selected| selected != root_segment) {
+                return Err(ResidentLiteralAreaBuildRejection::MultipleSegments);
+            }
+            segment = Some(root_segment);
+            coordinates.push(coordinate);
+        }
+        let segment = segment.expect("a nonempty area has a source segment");
+        let original_physical_words = fragment
+            .backing
+            .fragment_storage()
+            .segment_published_words(segment)
+            .ok_or(ResidentLiteralAreaBuildRejection::InvalidRoot)?;
+        drop(roots);
+        Ok(Self {
+            inner: Arc::new(ResidentLiteralAreaInner {
+                fragment,
+                roots: coordinates.into_boxed_slice(),
+                segment,
+                original_semantic_words,
+                original_physical_words,
+                admissions: Mutex::new(ResidentLiteralAreaAdmissionState {
+                    publication: ResidentLiteralAreaPublicationState::Prepared,
+                    outstanding: 0,
+                }),
+            }),
+        })
+    }
+
+    /// Complete original semantic heap words represented by this source.
+    #[must_use]
+    pub fn original_semantic_words(&self) -> u64 {
+        self.inner.original_semantic_words
+    }
+
+    /// Complete original physical word extent copied when this source retires.
+    #[must_use]
+    pub fn original_physical_words(&self) -> u64 {
+        self.inner.original_physical_words
+    }
+
+    /// Admit one preparation while this exact source remains live.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidentLiteralAreaAdmissionRejection::Retiring`] once the
+    /// publisher closes admission, or `CounterOverflow` if admission custody
+    /// cannot be represented.
+    pub fn try_admit(
+        &self,
+    ) -> Result<ResidentLiteralAreaAdmission, ResidentLiteralAreaAdmissionRejection> {
+        let mut state = self
+            .inner
+            .admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match state.publication {
+            ResidentLiteralAreaPublicationState::Prepared => {
+                return Err(ResidentLiteralAreaAdmissionRejection::NotPublished);
+            }
+            ResidentLiteralAreaPublicationState::Retiring => {
+                return Err(ResidentLiteralAreaAdmissionRejection::Retiring);
+            }
+            ResidentLiteralAreaPublicationState::Live => {}
+        }
+        state.outstanding = state
+            .outstanding
+            .checked_add(1)
+            .ok_or(ResidentLiteralAreaAdmissionRejection::CounterOverflow)?;
+        Ok(ResidentLiteralAreaAdmission { area: self.clone() })
+    }
+
+    /// Enable imports after the runtime has reserved this source's publisher.
+    ///
+    /// A standalone area has no publisher to enable it and remains copy-only.
+    /// The area can transition from Prepared to Live once; retirement is
+    /// permanent.
+    ///
+    /// # Errors
+    /// Returns `AlreadyPublished` after a prior enable, or `Retiring` after
+    /// the publisher has closed admission.
+    pub fn enable_admission(&self) -> Result<(), ResidentLiteralAreaAdmissionRejection> {
+        let mut state = self
+            .inner
+            .admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match state.publication {
+            ResidentLiteralAreaPublicationState::Prepared => {
+                state.publication = ResidentLiteralAreaPublicationState::Live;
+                Ok(())
+            }
+            ResidentLiteralAreaPublicationState::Live => {
+                Err(ResidentLiteralAreaAdmissionRejection::AlreadyPublished)
+            }
+            ResidentLiteralAreaPublicationState::Retiring => {
+                Err(ResidentLiteralAreaAdmissionRejection::Retiring)
+            }
+        }
+    }
+
+    /// Permanently stop new imports from this source.
+    pub fn close_admission(&self) {
+        let mut state = self
+            .inner
+            .admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.publication = ResidentLiteralAreaPublicationState::Retiring;
+    }
+
+    /// Number of preparations that have not published or withdrawn.
+    #[must_use]
+    pub fn outstanding_admissions(&self) -> usize {
+        self.inner
+            .admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .outstanding
+    }
+
+    /// Number of original publication roots retained by this area.
+    #[must_use]
+    pub fn root_count(&self) -> usize {
+        self.inner.roots.len()
+    }
+
+    /// Whether two handles retain the same published source area.
+    ///
+    /// Equal contents from separate publications are distinct sources.
+    #[must_use]
+    pub fn same_source(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub(in crate::execution_word) fn root_coordinate(
+        &self,
+        index: usize,
+    ) -> Option<ResolvedFragmentRoot> {
+        self.inner.roots.get(index).copied()
+    }
+
+    pub(in crate::execution_word) fn root_word(
+        &self,
+        one_based_binding_slot: u32,
+        index: usize,
+    ) -> Option<ExecutionWord> {
+        let root = self.inner.roots.get(index)?;
+        let (segment, offset) = root.segment_offset();
+        if segment != self.inner.segment {
+            return None;
+        }
+        let kind = match root.root_shape() {
+            FragmentRootShape::Boxed => ExternalKind::Boxed,
+            FragmentRootShape::Cons => ExternalKind::Cons,
+        };
+        ExecutionWord::external(kind, one_based_binding_slot, offset.get()).ok()
+    }
+
+    pub(in crate::execution_word) fn fragment_storage(&self) -> &FragmentBackingV1 {
+        self.inner.fragment.backing.fragment_storage()
+    }
+
+    pub(in crate::execution_word) fn fragment_identity(&self) -> UniqueFragmentIdentity {
+        self.inner.fragment.identity()
+    }
+
+    pub(in crate::execution_word) fn segment(&self) -> SegmentId {
+        self.inner.segment
+    }
+}
+
+impl fmt::Debug for ResidentLiteralArea {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentLiteralArea")
+            .field("identity", &self.fragment_identity())
+            .field("roots", &self.root_count())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Failure to create an area from one exact publication cohort.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentLiteralAreaBuildRejection {
+    /// At least one publication root is required.
+    EmptyRoots,
+    /// Roots came from different immutable Fragment backings.
+    MixedBacking,
+    /// One area currently addresses one Fragment segment.
+    MultipleSegments,
+    /// A published root did not resolve under its backing.
+    InvalidRoot,
+    /// Root coordinate storage could not be reserved.
+    Allocation,
+}
+
+impl fmt::Display for ResidentLiteralAreaBuildRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::EmptyRoots => "a literal area requires at least one publication root",
+            Self::MixedBacking => "literal area roots must share one Fragment backing",
+            Self::MultipleSegments => "literal area roots must share one Fragment segment",
+            Self::InvalidRoot => "a literal area root does not resolve under its backing",
+            Self::Allocation => "literal area root coordinates could not be reserved",
+        })
+    }
+}
+
+impl std::error::Error for ResidentLiteralAreaBuildRejection {}
+
+/// Failure to claim an immutable source for a resident import.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentLiteralAreaAdmissionRejection {
+    /// The runtime has not yet published a reserved source publisher.
+    NotPublished,
+    /// The source publisher has withdrawn area admission.
+    Retiring,
+    /// The publisher already enabled this source.
+    AlreadyPublished,
+    /// The in-flight admission count is exhausted.
+    CounterOverflow,
+}
+
+impl fmt::Display for ResidentLiteralAreaAdmissionRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::NotPublished => "literal area has no published runtime publisher",
+            Self::Retiring => "literal area is retiring",
+            Self::AlreadyPublished => "literal area publisher was already enabled",
+            Self::CounterOverflow => "literal area admission count is exhausted",
+        })
+    }
+}
+
+impl std::error::Error for ResidentLiteralAreaAdmissionRejection {}
 
 impl fmt::Debug for SharedFragmentRootGroup {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

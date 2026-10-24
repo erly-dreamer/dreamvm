@@ -143,9 +143,10 @@ pub use fragment_lifecycle::{
     OwnedTermCohort, OwnedTermCohortPreparationRejection, OwnedTermCohortRejection,
     OwnedTermImportBatchPreparationRejection, OwnedTermInstallPreparationRejection,
     OwnedTermPublicationRejection, PreparedOwnedTerm, PreparedOwnedTermCohort,
-    PreparedOwnedTermImportBatch, RootGroup, RootId, SealedUniqueFragment, SharedFragmentRoot,
-    SharedFragmentRootGroup, SharedImmutableFragment, SharedRootPublicationRejection,
-    UniqueFragmentIdentity,
+    PreparedOwnedTermImportBatch, ResidentLiteralArea, ResidentLiteralAreaAdmission,
+    ResidentLiteralAreaAdmissionRejection, ResidentLiteralAreaBuildRejection, RootGroup, RootId,
+    SealedUniqueFragment, SharedFragmentRoot, SharedFragmentRootGroup, SharedImmutableFragment,
+    SharedRootPublicationRejection, UniqueFragmentIdentity,
 };
 pub use fragment_storage::{
     DecodedFragmentStorageWord, FragmentReference, FragmentReferenceKind, FragmentStorageWord,

@@ -7602,6 +7602,17 @@ pub enum PreparedDirectPidDeliveryRoute {
     Local(Option<PreparedResidentDeliveryRoute>),
 }
 
+/// Result of resolving one exact target from a literal-release snapshot.
+#[doc(hidden)]
+pub enum PreparedLiteralReleaseRoute {
+    /// The original generation remains live and owns this prepared route.
+    Ready(PreparedResidentDeliveryRoute),
+    /// The exact captured route cell completed its resident terminal.
+    Dead,
+    /// The original generation is Closing, moving, unavailable, or refused.
+    Retry,
+}
+
 impl ProcessState {
     /// Fail the next selected owner-exit monitor-tag reservation on this
     /// thread before the resident close becomes visible.
@@ -7634,6 +7645,67 @@ impl ProcessState {
                 PreparedDirectPidDeliveryRoute::Foreign => None,
                 PreparedDirectPidDeliveryRoute::Local(route) => route,
             })
+    }
+
+    /// Resolve a literal-release target through its captured PID generation.
+    ///
+    /// A bare PID lookup is insufficient here: the original route cell may
+    /// still be Closing after live visibility has ended. Only that exact cell
+    /// reaching Dead completes a missing target.
+    #[doc(hidden)]
+    pub fn prepare_literal_release_route(
+        &self,
+        target: &crate::LiteralReleaseTarget,
+    ) -> PreparedLiteralReleaseRoute {
+        if target.is_dead() {
+            return PreparedLiteralReleaseRoute::Dead;
+        }
+        let route = match self.pid_directory.resolve_route(target.pid()) {
+            Ok(route) if target.matches_route(&route) => route,
+            Ok(_) => {
+                return if target.is_dead() {
+                    PreparedLiteralReleaseRoute::Dead
+                } else {
+                    PreparedLiteralReleaseRoute::Retry
+                };
+            }
+            Err(crate::PidMigrationError::RoutesDisabled) => {
+                if self.pid_directory.directory_generation(target.pid())
+                    == Some(target.generation())
+                {
+                    return PreparedLiteralReleaseRoute::Ready(
+                        PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::OwnerLocal(
+                            target.pid().clone(),
+                        )),
+                    );
+                }
+                return if target.is_dead() {
+                    PreparedLiteralReleaseRoute::Dead
+                } else {
+                    PreparedLiteralReleaseRoute::Retry
+                };
+            }
+            Err(crate::PidMigrationError::ForeignPid) => return PreparedLiteralReleaseRoute::Retry,
+            Err(_) => {
+                return if target.is_dead() {
+                    PreparedLiteralReleaseRoute::Dead
+                } else {
+                    PreparedLiteralReleaseRoute::Retry
+                };
+            }
+        };
+        match self.prepare_selected_resolved_publication_route(route, false) {
+            Ok(Some(route)) => PreparedLiteralReleaseRoute::Ready(
+                PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::Routed(route)),
+            ),
+            Ok(None) | Err(_) => {
+                if target.is_dead() {
+                    PreparedLiteralReleaseRoute::Dead
+                } else {
+                    PreparedLiteralReleaseRoute::Retry
+                }
+            }
+        }
     }
 
     /// Classify and prepare a direct PID destination from one canonical route
@@ -11731,6 +11803,14 @@ impl ProcessState {
     #[doc(hidden)]
     pub fn try_live_pids(&self) -> Result<Vec<Pid>, std::collections::TryReserveError> {
         self.pid_directory.live_set().try_snapshot()
+    }
+
+    /// Capture exact published targets for literal-area retirement.
+    #[doc(hidden)]
+    pub fn try_snapshot_literal_release_targets(
+        &self,
+    ) -> Result<Vec<crate::LiteralReleaseTarget>, std::collections::TryReserveError> {
+        self.pid_directory.try_snapshot_published_targets()
     }
 
     /// Return the name registered by one PID.

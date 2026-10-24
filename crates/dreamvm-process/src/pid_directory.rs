@@ -18,7 +18,7 @@ use crate::inbox_directory::InboxDirectory;
 #[cfg(feature = "test-observability")]
 use crate::live_set::LifecycleObservation;
 use crate::live_set::{
-    ClosingProcessPublication, DirectoryGeneration, GenerationCellClaim, PreparedInitialRoute,
+    CapturedPidTarget, ClosingProcessPublication, DirectoryGeneration, GenerationCellClaim, PreparedInitialRoute,
     PreparedPendingSpawnActivation, PreparedProcessPublication, PreparedRouteMigrationActivation,
     PreparedRouteMigrationRestoration, PublicationPhase, ResolvedRoute, ResolvedRoutePhase,
     RouteEpoch, SharedLiveSet, StartedRouteMigration, new_shared,
@@ -379,6 +379,18 @@ impl PidDirectory {
     #[doc(hidden)]
     pub fn directory_generation(&self, pid: &Pid) -> Option<DirectoryGeneration> {
         self.live_set.generation(pid)
+    }
+
+    /// Capture every published PID generation with its exact route cell.
+    ///
+    /// Literal retirement uses this snapshot to distinguish an original
+    /// target that is `Closing` from a generation whose heap has reached
+    /// `Dead`. Private reservations and already-dead tombstones are excluded.
+    #[doc(hidden)]
+    pub fn try_snapshot_published_targets(
+        &self,
+    ) -> Result<Vec<CapturedPidTarget>, std::collections::TryReserveError> {
+        self.live_set.try_snapshot_published_targets()
     }
 
     /// Read the original directory while borrowing its exact live runtime owner.

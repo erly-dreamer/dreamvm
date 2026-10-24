@@ -105,6 +105,7 @@ mod dist_signal;
 mod dist_spawn_cleanup_limit;
 pub mod inbox;
 pub mod inbox_directory;
+mod literal_release;
 pub mod live_set;
 #[cfg(feature = "test-observability")]
 pub mod message_observation;
@@ -239,7 +240,13 @@ pub use inbox_directory::InboxDirectory;
 pub use live_set::DirectoryGeneration;
 #[doc(hidden)]
 pub use live_set::RouteEpoch;
-pub use live_set::{LiveSet, SharedLiveSet};
+pub use live_set::{CapturedPidTarget, LiveSet, SharedLiveSet};
+#[doc(hidden)]
+pub use literal_release::{
+    LiteralReleaseCompletion, LiteralReleaseCompletionReceipt, LiteralReleaseTarget,
+    RuntimeLiteralPublisherGuard, RuntimeLiteralReleaseAttempt, RuntimeLiteralReleaseFanout,
+    RuntimeLiteralReleaseKind, RuntimeLiteralReleaseQueue, RuntimeLiteralReleaseReservation,
+};
 pub use name_registry::{NameRegistry, SharedNameRegistry};
 #[doc(hidden)]
 pub use pending::{PendingMessage, PendingMessageTracker};
@@ -447,6 +454,7 @@ pub use table::{
 pub use table::{
     DeferredTimeOffsetDelivery, PendingDistGroupLeader, PendingOwnedDistSend,
     PreparedDirectPidDeliveryRoute, PreparedDistNameMonitorBindFailure,
+    PreparedLiteralReleaseRoute,
     PreparedDistRelationshipNoproc, PreparedOwnedDistExitAdmission, PreparedOwnedDistSendAdmission,
     PreparedResidentCallTraceFailure, PreparedResidentDeliveryCommit,
     PreparedResidentDeliveryRoute, PreparedResidentExitTraceFailure,

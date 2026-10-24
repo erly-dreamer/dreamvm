@@ -34,7 +34,7 @@ use super::fragment_lifecycle::{
     JoinedFragmentBinarySemanticView, JoinedFragmentExternalIdentitySemantic,
     JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection,
     JoinedFragmentMagicProjection, JoinedFragmentResourceIdentity, RootResolutionRejection,
-    WeakSharedFragmentRoot,
+    ResidentLiteralArea, WeakSharedFragmentRoot,
 };
 use super::persistent_map_store::{PersistentMapStore, PersistentNestedStoreEdge};
 use super::structural_fragment::{FragmentBackingV1, ResolvedFragmentRoot};
@@ -279,6 +279,7 @@ enum PersistentRootRepr {
 pub(super) struct PersistentTermValueSource {
     pub(super) root: SharedFragmentRoot,
     pub(super) publication: Arc<PersistentTermValuePublication>,
+    pub(super) area: Option<ResidentLiteralArea>,
     // Eligible bindings own one complete original pair. The value root is
     // above; Drop custody keeps an independently backed key alive until the
     // last Source holder retires, even after the table Entry disappears.
@@ -305,6 +306,10 @@ impl PersistentTermValuePublication {
         self.literal_area_words.map(core::num::NonZeroUsize::get)
     }
 
+    pub(super) fn literal_area(&self) -> Option<&ResidentLiteralArea> {
+        self.area.as_ref()
+    }
+
     pub(super) fn retire(&self) {
         let was_retired = self.retired.swap(true, std::sync::atomic::Ordering::AcqRel);
         assert!(!was_retired, "a persistent value binding retires once");
@@ -317,6 +322,9 @@ impl PersistentTermValueSource {
     }
 
     pub(super) fn retire(&self) {
+        if let Some(area) = &self.area {
+            area.close_admission();
+        }
         self.publication.retire();
     }
 }
@@ -536,11 +544,13 @@ impl PersistentRoot {
         root: SharedFragmentRoot,
         literal_area_words: Option<core::num::NonZeroUsize>,
         key: PersistentRoot,
+        area: Option<ResidentLiteralArea>,
     ) -> Self {
         Self {
             repr: PersistentRootRepr::PersistentTermValue(Arc::new(PersistentTermValueSource {
                 root,
                 _retained_key: literal_area_words.map(|_| key),
+                area,
                 publication: Arc::new(PersistentTermValuePublication {
                     retired: std::sync::atomic::AtomicBool::new(false),
                     literal_area_words,
