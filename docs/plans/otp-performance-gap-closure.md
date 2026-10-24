@@ -24,14 +24,21 @@ contracts live in the owning scopes and decisions. Do not reimplement them
 from the historical starting points in the S1 to S5 designs.
 
 The [October 24 refresh](../perf/runs/runtime-cost-refresh-2026-10-24.md)
-measures the complete seventeen-command CPU basket. Every row remains above
-the historical reference, from mutual recursion at 1.09x to long append at
-13.13x. Against the previous measured product, long append improves while
-ring CPU is near flat. Repeated gen_server, short-append and ETF CPU increases
-need attribution; lower append/ETF instruction counts do not establish lower
-CPU cost. Use the named products and campaigns in that report rather than
-combining old ratios. Earlier instruction projections remain design hypotheses,
-not current costs or completion estimates.
+remains the latest complete seventeen-command CPU basket. Every row in that
+frozen product remained above the historical reference, from mutual recursion
+at 1.09x to long append at 13.13x. A later focused comparison measured the
+published reader-bound forwarding cut on the original 5M and 200M append
+inputs: CPU is 61.6% and 88.2% lower than its published parent, but remains
+3.14x and 1.55x the pre-C1/C3 reconstruction. The focused run does not refresh
+the full basket. See the
+[dated forwarding comparison](../perf/runs/reader-bound-forwarding-2026-10-24.md)
+for identities, ranges and limits. This recurrent host-return cut is already
+integrated; do not reimplement it. Continue against the remaining recurring
+costs, and do not claim full recovery without a matched original basket.
+Repeated gen_server, short-append and ETF CPU increases in the full refresh
+still need attribution. Lower instruction counts do not establish lower CPU
+cost. Earlier instruction projections remain design hypotheses, not current
+costs or completion estimates.
 
 ## Implementation priorities
 
