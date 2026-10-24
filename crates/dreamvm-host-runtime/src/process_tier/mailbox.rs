@@ -264,7 +264,7 @@ impl NativeMailbox {
         probe: bool,
         purpose: NativeReceivePurpose,
     ) -> Result<NativeReceiveReply, RecvTimeout> {
-        let (_guard, deadline) = self.begin_receive(effects, timeout, probe, purpose)?;
+        let (guard, deadline) = self.begin_receive(effects, timeout, probe, purpose)?;
         self.prompt_owner(effects);
         // The timer only prompts the resident owner. It cannot select timeout
         // against mail or a candidate already undergoing bounded detachment.
@@ -277,22 +277,49 @@ impl NativeMailbox {
                 self.prompt_owner(effects);
                 timer = None;
             }
-            let mut state = self.state.lock().expect("native receive endpoint poisoned");
-            let closed = state.closed;
-            let request = state
-                .request
-                .as_mut()
-                .expect("an active receive retains its intent");
-            if let Some(result) = request.result.take() {
-                return std::task::Poll::Ready(result);
-            }
-            if closed {
-                return std::task::Poll::Ready(Err(RecvTimeout::Closed));
-            }
-            request.waker = Some(context.waker().clone());
-            std::task::Poll::Pending
+            self.poll_receive_completion(guard.generation, context.waker())
         })
         .await
+    }
+
+    fn poll_receive_completion(
+        &self,
+        generation: u64,
+        waker: &std::task::Waker,
+    ) -> std::task::Poll<Result<NativeReceiveReply, RecvTimeout>> {
+        let mut retired_waker = Some(waker.clone());
+        let (poll, retired_request) = {
+            let mut state = self.state.lock().expect("native receive endpoint poisoned");
+            let request = state
+                .request
+                .as_ref()
+                .expect("an active receive retains its intent");
+            assert_eq!(request.generation, generation);
+            if request.result.is_some() || state.closed {
+                // Taking the completion also withdraws its intent. Otherwise
+                // the owner can deliver another message into the cleared slot
+                // before the original receive guard drops.
+                let mut request = state
+                    .request
+                    .take()
+                    .expect("the completed receive is installed");
+                let result = request.result.take().unwrap_or(Err(RecvTimeout::Closed));
+                (std::task::Poll::Ready(result), Some(request))
+            } else {
+                std::mem::swap(
+                    &mut state
+                        .request
+                        .as_mut()
+                        .expect("the pending receive is installed")
+                        .waker,
+                    &mut retired_waker,
+                );
+                (std::task::Poll::Pending, None)
+            }
+        };
+        retire_native_home_value(retired_request);
+        retire_native_home_value(retired_waker);
+        poll
     }
 
     pub(crate) async fn apply(
@@ -389,26 +416,16 @@ impl NativeMailbox {
         timeout: Option<Duration>,
         probe: bool,
     ) -> Result<OwnedTerm, RecvTimeout> {
-        let (_guard, mut deadline) =
+        let (guard, mut deadline) =
             self.begin_receive(effects, timeout, probe, NativeReceivePurpose::Message)?;
         let waker =
             std::task::Waker::from(Arc::new(crate::node::ThreadWake(std::thread::current())));
         self.prompt_owner(effects);
         loop {
+            if let std::task::Poll::Ready(result) =
+                self.poll_receive_completion(guard.generation, &waker)
             {
-                let mut state = self.state.lock().expect("native receive endpoint poisoned");
-                let closed = state.closed;
-                let request = state
-                    .request
-                    .as_mut()
-                    .expect("an active receive retains its intent");
-                if let Some(result) = request.result.take() {
-                    return result.map(NativeReceiveReply::into_message);
-                }
-                if closed {
-                    return Err(RecvTimeout::Closed);
-                }
-                request.waker = Some(waker.clone());
+                return result.map(NativeReceiveReply::into_message);
             }
             if let Some(cutoff) = deadline {
                 let remaining = cutoff.saturating_duration_since(std::time::Instant::now());
@@ -678,5 +695,108 @@ impl RustProcess for TaskBridge {
 impl Drop for TaskBridge {
     fn drop(&mut self) {
         self.mailbox.close();
+    }
+}
+
+#[cfg(all(test, feature = "beam"))]
+mod completion_tests {
+    use super::*;
+    use std::task::{Poll, Waker};
+
+    #[test]
+    fn consumed_completion_withdraws_intent_before_its_guard_drops() {
+        std::thread::Builder::new()
+            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                let mut scheduler = dreamvm_sched::Scheduler::new(
+                    dreamvm_atom_table::AtomTable::default(),
+                    dreamvm_bif_erlang::BifTable::new(),
+                )
+                .expect("test scheduler");
+                let mailbox = Arc::new(NativeMailbox::default());
+                let pid = scheduler
+                    .admit_root_rust_host(
+                        TaskBridge::new(Arc::clone(&mailbox)),
+                        dreamvm_sched::RootRustHostConfig::new(
+                            SpawnOpts::default(),
+                            "completion-withdrawal",
+                        ),
+                    )
+                    .expect("admit the real mailbox owner");
+                let effects = RuntimeHostEffects::resident(
+                    dreamvm_node_substrate::ResidentHostEffects::try_bind_current(
+                        scheduler.host_op_sender(),
+                        pid.clone(),
+                    )
+                    .expect("bind the original resident generation"),
+                );
+                let (first_guard, _) = mailbox
+                    .begin_receive(&effects, None, false, NativeReceivePurpose::Message)
+                    .unwrap();
+                assert!(
+                    mailbox
+                        .poll_receive_completion(first_guard.generation, Waker::noop())
+                        .is_pending()
+                );
+                mailbox.prompt_owner(&effects);
+                assert!(
+                    scheduler
+                        .test_deliver_owned_message(&pid, OwnedTerm::portable_small(11).unwrap(),)
+                );
+                scheduler.run_one();
+                assert!(
+                    scheduler
+                        .test_deliver_owned_message(&pid, OwnedTerm::portable_small(13).unwrap(),)
+                );
+
+                // Pause after the shared async/blocking completion consumer,
+                // keeping its original guard alive while the owner runs again.
+                let Poll::Ready(Ok(NativeReceiveReply::Message(first))) =
+                    mailbox.poll_receive_completion(first_guard.generation, Waker::noop())
+                else {
+                    panic!("the original receive has its committed result")
+                };
+                assert_eq!(first.as_portable_small(), Some(11));
+                assert!(mailbox.state.lock().unwrap().request.is_none());
+                scheduler.run_one();
+                assert_eq!(
+                    scheduler.test_with_resident(&pid, |process| process.pending_message_len()),
+                    Some(1),
+                    "another owner turn cannot consume mail for the completed receive"
+                );
+
+                let (next_guard, _) = mailbox
+                    .begin_receive(&effects, None, false, NativeReceivePurpose::Message)
+                    .unwrap();
+                drop(first_guard);
+                assert_eq!(
+                    mailbox
+                        .state
+                        .lock()
+                        .unwrap()
+                        .request
+                        .as_ref()
+                        .unwrap()
+                        .generation,
+                    next_guard.generation,
+                    "the retired guard cannot withdraw the replacement intent"
+                );
+                mailbox.prompt_owner(&effects);
+                scheduler.run_one();
+                let Poll::Ready(Ok(NativeReceiveReply::Message(second))) =
+                    mailbox.poll_receive_completion(next_guard.generation, Waker::noop())
+                else {
+                    panic!("the replacement receive consumes the original unread successor")
+                };
+                assert_eq!(second.as_portable_small(), Some(13));
+                drop(next_guard);
+                assert_eq!(
+                    scheduler.test_with_resident(&pid, |process| process.pending_message_len()),
+                    Some(0)
+                );
+            })
+            .expect("spawn canonical scheduler stack")
+            .join()
+            .unwrap();
     }
 }

@@ -52,6 +52,9 @@ retire the one-shot service and linked callback captures without resuming
 them. This does not assign an OS-thread affinity to serialized service state.
 
 Async and admitted thread homes share one receive intent/completion endpoint.
+Taking a completion withdraws its receive intent under the endpoint lock, so
+the owner cannot consume a successor for that completed generation before its
+guard retires. Displaced wakers and request storage retire outside the lock.
 Unread mail stays under the resident inbox authority. Receive, cancellation and
 deadline changes prompt the exact resident's existing service membership. One
 unacknowledged prompt is retained until actual owner entry, so canceled intent
