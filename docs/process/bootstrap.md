@@ -33,14 +33,16 @@ BEAM calls from call, cast, info and continuation callbacks. Async service
 factories borrow an exclusive initialization context before returning state.
 Async, Thread, service actions and initialization support typed caller-owned
 `gen_server` requests and registry resolution under the original pid and
-dictionary. Reply aliases, timeout and cancellation follow the ordinary call
-and process-terminal contracts. Public behavior lives in the
+dictionary. A request uses the resident monitor-alias transaction: timeout or
+future drop retires the reply wait while the caller stays usable and accepted
+server work may continue. Same-pid `apply` retains its separate
+process-terminal cancellation behavior. Public behavior lives in the
 [process-home reference](../reference/rust-sdk/process-homes.md).
 
 Fiber typed calls also resolve `global` and `via` under the original process,
-then retain their selected monitored request, borrowed inputs and infinity
-contract. Registry-based Fiber sends use the same original-process name
-resolver before their committed send transaction.
+then use the same resident monitor-alias request transaction. Borrowed inputs
+and infinite reply waits remain supported. Registry-based Fiber sends use the
+same original-process name resolver before their committed send transaction.
 
 Linked lexical Rust functions and supported Rustler normal/dirty callbacks
 execute through existing provider and exact-generation module-load owners.

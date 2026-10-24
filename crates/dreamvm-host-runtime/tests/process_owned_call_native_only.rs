@@ -18,7 +18,8 @@ impl Request for Query {
     type Reply = u64;
 }
 fn destination() -> Dest {
-    Dest::global(atom("unavailable_service")).unwrap()
+    Dest::global(atom("unavailable_service"))
+        .unwrap_or_else(|_| panic!("global destination encodes"))
 }
 const TIMEOUT: Duration = Duration::from_secs(5);
 

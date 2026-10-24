@@ -52,12 +52,15 @@ loop, preserving state and reply capabilities across suspension. Their async
 factories borrow an exclusive initialization context before returning state.
 Async, Thread, service actions and initialization can call a typed service and
 resolve its registry name under the original pid and dictionary. Existing
-aliases, monitors, reply timeouts, cancellation and terminal receipts remain
-in authority; no helper pid or second unread queue serves these operations.
-Fiber call resolution uses the same original-process application authority,
-then its existing monitored request path. Its borrowed input and infinity
-contracts remain; sends share that name resolver before their existing
-committed message-publication transaction.
+resident monitor-alias ownership handles admission, reply matching, monitor
+down, timeout, cancellation and finite mailbox cleanup; no helper pid or
+second unread queue serves these operations. Dropping an admitted request
+retires only its reply wait, leaving the caller usable while accepted server
+work continues. Resolver application still runs under the original process;
+its cancellation remains process-terminal. Fiber calls use the same request
+transaction after resolution, preserving borrowed inputs and infinite reply
+waits. Fiber sends share that name resolver before their committed
+message-publication transaction.
 
 Process-aware callbacks select an owned same-pid MFA call or an owned local or
 external fun call through the existing handoff. The restored caller supplies

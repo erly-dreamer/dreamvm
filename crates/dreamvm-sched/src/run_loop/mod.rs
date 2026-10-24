@@ -4052,6 +4052,15 @@ pub struct SchedulerDriveContext<'drive> {
 }
 
 impl SchedulerDriveContext<'_> {
+    #[cfg(test)]
+    pub(crate) fn drain_host_ops_for_test(&mut self) {
+        self.scheduler
+            .kernel
+            .claim_resident_home()
+            .expect("the test drain retains the ordinary scheduler home");
+        self.scheduler.drain_host_ops();
+    }
+
     /// Run one ordinary scheduler turn under the installed VM context.
     ///
     /// # Panics

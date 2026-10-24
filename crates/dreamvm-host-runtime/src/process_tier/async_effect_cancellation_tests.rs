@@ -976,42 +976,125 @@ fn dropped_read_timer_future_keeps_the_queued_query() {
 }
 
 #[test]
-fn failed_node_subscription_enqueue_restores_decode_mask() {
-    let TestContext {
-        _table,
-        mut ctx,
-        host_ops,
-        ..
-    } = test_context("nodes-stop@localhost");
-    drop(host_ops);
+fn failed_node_subscription_enqueue_or_ack_restores_decode_mask() {
+    for queued in [false, true] {
+        let TestContext {
+            _table,
+            mut ctx,
+            host_ops,
+            ..
+        } = test_context("nodes-stop@localhost");
+        let mut host_ops = Some(host_ops);
+        if !queued {
+            drop(host_ops.take());
+        }
+        let mut subscribe = Box::pin(ctx.monitor_nodes());
+        let mut task_context = Context::from_waker(Waker::noop());
+        if queued {
+            assert!(subscribe.as_mut().poll(&mut task_context).is_pending());
+            let HostOp::MonitorNodes { ack, .. } = host_ops.as_ref().unwrap().try_recv().unwrap()
+            else {
+                panic!("the original subscription was accepted before its ack closed");
+            };
+            drop(ack);
+        }
+        assert!(matches!(
+            subscribe.as_mut().poll(&mut task_context),
+            Poll::Ready(Err(ProcessEffectError::VmStopped))
+        ));
+        drop(subscribe);
+        assert_eq!(ctx.kernel_mask, KernelMask::EMPTY);
+    }
+}
 
-    let mut subscribe = Box::pin(ctx.monitor_nodes());
-    let mut task_context = Context::from_waker(Waker::noop());
-    assert!(matches!(
-        subscribe.as_mut().poll(&mut task_context),
-        Poll::Ready(Err(ProcessEffectError::VmStopped))
+fn subscription_waits_for_abandoned_request(nodes: bool) {
+    let mut test = test_context("subscription-owner-idle@localhost");
+    let mailbox = Arc::clone(&test.ctx.mailbox);
+    let effects = test.ctx.host_op_tx.clone();
+    let pid = test.ctx.pid.clone();
+    let reference = fresh_process_ref(effects.identity_domain());
+    let (destination, _) = test
+        ._table
+        .pid_directory_handle()
+        .publish_observation_fixture()
+        .expect("the destination has its own live identity");
+    let envelope = dreamvm_messaging::ProcessRequestEnvelope::new(&pid, &reference, &7_u32);
+    let source =
+        dreamvm_nif::EncodeRecipe::try_from_borrowed_in(&envelope, effects.identity_domain())
+            .unwrap_or_else(|_| panic!("the original borrowed request source encodes"))
+            .into_transfer();
+    let mut call = Box::pin(mailbox.process_request(
+        &effects,
+        &pid,
+        reference,
+        dreamvm_node_substrate::SendDest::LocalPid(destination),
+        source,
+        None,
     ));
-    drop(subscribe);
-    assert_eq!(ctx.kernel_mask, KernelMask::EMPTY);
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(call.as_mut().poll(&mut context).is_pending());
+    let HostOp::RequestInProcess { request, .. } = test.host_ops.try_recv().unwrap() else {
+        panic!("the original request remains queued with its exact source");
+    };
+    drop(call);
+    assert!(request.control.is_cancelled());
+    assert!(!request.control.is_idle());
+    if nodes {
+        let mut subscribe = Box::pin(test.ctx.monitor_nodes());
+        assert!(subscribe.as_mut().poll(&mut context).is_pending());
+    } else {
+        let mut subscribe = Box::pin(test.ctx.trap_signal(Sig::Term));
+        assert!(subscribe.as_mut().poll(&mut context).is_pending());
+    }
+    assert_eq!(test.ctx.kernel_mask, KernelMask::EMPTY);
+    assert!(
+        test.host_ops.try_recv().is_err(),
+        "no subscription is queued before idle"
+    );
+    assert!(mailbox.state.lock().unwrap().request.is_some());
+    request.reject(dreamvm_messaging::ProcessCallError::Closed);
+}
+
+#[test]
+fn node_subscription_waits_for_abandoned_request_before_changing_decode_mask() {
+    subscription_waits_for_abandoned_request(true);
 }
 
 #[cfg(feature = "beam")]
 #[test]
-fn failed_signal_subscription_enqueue_restores_decode_mask() {
-    let TestContext {
-        _table,
-        mut ctx,
-        host_ops,
-        ..
-    } = test_context("signal-stop@localhost");
-    drop(host_ops);
+fn signal_subscription_waits_for_abandoned_request_before_changing_decode_mask() {
+    subscription_waits_for_abandoned_request(false);
+}
 
-    let mut subscribe = Box::pin(ctx.trap_signal(Sig::Term));
-    let mut task_context = Context::from_waker(Waker::noop());
-    assert!(matches!(
-        subscribe.as_mut().poll(&mut task_context),
-        Poll::Ready(Err(ProcessEffectError::VmStopped))
-    ));
-    drop(subscribe);
-    assert_eq!(ctx.kernel_mask, KernelMask::EMPTY);
+#[cfg(feature = "beam")]
+#[test]
+fn failed_signal_subscription_enqueue_or_ack_restores_decode_mask() {
+    for queued in [false, true] {
+        let TestContext {
+            _table,
+            mut ctx,
+            host_ops,
+            ..
+        } = test_context("signal-stop@localhost");
+        let mut host_ops = Some(host_ops);
+        if !queued {
+            drop(host_ops.take());
+        }
+        let mut subscribe = Box::pin(ctx.trap_signal(Sig::Term));
+        let mut task_context = Context::from_waker(Waker::noop());
+        if queued {
+            assert!(subscribe.as_mut().poll(&mut task_context).is_pending());
+            let HostOp::TrapSignal { ack, .. } = host_ops.as_ref().unwrap().try_recv().unwrap()
+            else {
+                panic!("the original subscription was accepted before its ack closed");
+            };
+            drop(ack);
+        }
+        assert!(matches!(
+            subscribe.as_mut().poll(&mut task_context),
+            Poll::Ready(Err(ProcessEffectError::VmStopped))
+        ));
+        drop(subscribe);
+        assert_eq!(ctx.kernel_mask, KernelMask::EMPTY);
+    }
 }

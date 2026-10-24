@@ -300,8 +300,7 @@ impl PendingNativeProcessRequest {
                     module,
                     function: Atom::known("whereis_name"),
                 };
-                let arguments = dreamvm_node_substrate::ProcessApplyArguments::Prepared {
-                    arity: 1,
+                let arguments = dreamvm_node_substrate::ProcessApplyArguments::PreparedOne {
                     recipe: Box::new(name),
                 };
                 let resolved = match mailbox.apply(&effects, &pid, target, arguments, true).await {
@@ -487,7 +486,8 @@ pub(crate) fn retire_process_apply_arguments(
             }
         }
         ProcessApplyArguments::Encoded { source, .. } => retire_native_home_value(source),
-        ProcessApplyArguments::Prepared { recipe, .. } => {
+        ProcessApplyArguments::Prepared { recipe, .. }
+        | ProcessApplyArguments::PreparedOne { recipe } => {
             drop(dreamvm_nif::imports::PreparedProcessImport::new(*recipe));
         }
     }

@@ -309,6 +309,7 @@ type RuntimeCancellationState = ();
 pub struct SchedulerRuntime {
     node: Node,
     stop: Arc<AtomicBool>,
+    primary_wake: Arc<tokio::sync::Notify>,
     shutdown_tx: Sender<ShutdownRequest>,
     quiescence_tx: Sender<QuiescenceRequest>,
     ingress_tx: RuntimeIngressSender,
@@ -621,6 +622,7 @@ impl SchedulerRuntime {
         let mut scheduler = schedulers
             .next()
             .expect("a scheduler runtime must own a primary worker");
+        let primary_wake = scheduler.host_runtime_wake_notify();
         let siblings: Vec<_> = schedulers.collect();
         let ingress_tx = scheduler.host_op_bounded_sender();
         let node = Node::assemble(
@@ -1032,6 +1034,7 @@ impl SchedulerRuntime {
         Ok(Self {
             node,
             stop,
+            primary_wake,
             shutdown_tx,
             quiescence_tx,
             ingress_tx,
@@ -1075,7 +1078,10 @@ impl SchedulerRuntime {
         let mut marker = HostOp::QuiescenceFence { ack: ack.clone() };
         loop {
             match self.ingress_tx.try_send(marker) {
-                Ok(()) => break,
+                Ok(()) => {
+                    self.primary_wake.notify_one();
+                    break;
+                }
                 Err(error) if error.is_full() => {
                     marker = error.into_op();
                     std::thread::yield_now();
@@ -1095,6 +1101,7 @@ impl SchedulerRuntime {
         {
             return None;
         }
+        self.primary_wake.notify_one();
         reply_rx.recv().ok()
     }
 
@@ -1109,15 +1116,13 @@ impl SchedulerRuntime {
             return ShutdownOutcome::SchedulerStopped;
         };
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-        if self
-            .shutdown_tx
-            .send(ShutdownRequest {
-                started: Instant::now(),
-                timeout,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
+        let sent = self.shutdown_tx.send(ShutdownRequest {
+            started: Instant::now(),
+            timeout,
+            reply: reply_tx,
+        });
+        self.primary_wake.notify_one();
+        if sent.is_err() {
             let joined = thread.join();
             let sibling_panicked = self.stop_siblings_and_join();
             self.release_runtime();
@@ -1140,6 +1145,7 @@ impl SchedulerRuntime {
 
     pub(crate) fn stop_and_join(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.primary_wake.notify_one();
         for notify in &self.sibling_notifies {
             notify.notify_one();
         }

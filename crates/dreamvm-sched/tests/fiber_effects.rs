@@ -335,10 +335,27 @@ fn build(label: &str) -> FiberBuild {
 
 struct DistributedVmGuard {
     _connection: dreamvm_term::VmNodeConnectionLease,
+    outbox_wake: std::sync::mpsc::Receiver<()>,
+}
+
+struct ManuallyDrivenDistOutboxPublisher {
+    wake: std::sync::mpsc::SyncSender<()>,
+}
+
+impl dreamvm_sched::DistOutboxPublisher for ManuallyDrivenDistOutboxPublisher {
+    fn publish_dist_outbox(&mut self, state: &mut dreamvm_process::ProcessState) -> bool {
+        if !state.has_pending_dist_outbox() {
+            return true;
+        }
+        let _ = self.wake.try_send(());
+        // The fixture consumes the original outbox below. Until that consumer
+        // claims the work, transfer/offline must retain the original owner.
+        false
+    }
 }
 
 impl DistributedVmGuard {
-    fn install(sched: &Scheduler, peer: &str) -> Self {
+    fn install(sched: &mut Scheduler, peer: &str) -> Self {
         dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&sched.vm_registries(), true);
         let connection = sched
@@ -348,9 +365,20 @@ impl DistributedVmGuard {
             .commit_pending()
             .publish_connection(1, dreamvm_term::VmNodeVisibility::Visible)
             .expect("publish the exact connected peer lease");
+        let (wake, outbox_wake) = std::sync::mpsc::sync_channel(1);
+        sched.install_dist_outbox_publisher(Box::new(ManuallyDrivenDistOutboxPublisher { wake }));
         Self {
             _connection: connection,
+            outbox_wake,
         }
+    }
+
+    fn outbox<'scheduler>(
+        &self,
+        sched: &'scheduler mut Scheduler,
+    ) -> dreamvm_sched::DistOutbox<'scheduler> {
+        while self.outbox_wake.try_recv().is_ok() {}
+        sched.dist_outbox()
     }
 }
 
@@ -416,6 +444,7 @@ fn inject_remote_pong(sched: &mut Scheduler, target: &DreamPid, reference: &Drea
 
 fn claim_remote_calls(
     sched: &mut Scheduler,
+    distributed: &DistributedVmGuard,
     caller: &DreamPid,
     expected: usize,
 ) -> (Vec<PendingDistMonitor>, Vec<PendingOwnedDistSend>) {
@@ -443,7 +472,7 @@ fn claim_remote_calls(
             }
             _ => {}
         }
-        let mut outbox = sched.dist_outbox();
+        let mut outbox = distributed.outbox(sched);
         monitors.extend(outbox.take_monitors());
         sends.extend(outbox.take_sends());
         if monitors.len() == expected && sends.len() == expected {
@@ -1662,7 +1691,7 @@ fn fiber_remote_lifecycle_effects_require_distribution() {
 #[test]
 fn fiber_monitors_nodes_with_a_snapshot_and_typed_deliveries() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("monitor-nodes@host"));
-    let _guard = DistributedVmGuard::install(&sched, "peer@host");
+    let _guard = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
 
     let observer = spawn_fiber(
@@ -1833,7 +1862,7 @@ fn fiber_remote_send_uses_the_distribution_queue() {
 #[test]
 fn fiber_remote_registered_send_uses_the_distribution_queue() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("remote-registered-send@host"));
-    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let distributed = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let service = erly_symbols::Atom::known("worker");
     let remote_node = erly_symbols::NodeName::parse("peer@host").unwrap();
@@ -1871,7 +1900,7 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
                 }
                 _ => {}
             }
-            let pending = sched.dist_outbox().take_sends();
+            let pending = distributed.outbox(&mut sched).take_sends();
             (!pending.is_empty()).then_some(pending)
         })
         .expect("the registered send publishes within the existing queue drive bound");
@@ -1924,7 +1953,7 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
 #[test]
 fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
-    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let distributed = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let service = erly_symbols::Atom::known("worker");
     let remote_node = erly_symbols::NodeName::parse("peer@host").unwrap();
@@ -1942,7 +1971,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
         .expect("stack alloc"),
     );
 
-    let (mut monitors, mut sends) = claim_remote_calls(&mut sched, &fiber_pid, 1);
+    let (mut monitors, mut sends) = claim_remote_calls(&mut sched, &distributed, &fiber_pid, 1);
     let monitor = monitors.pop().expect("the name-target monitor is queued");
     let send = sends.pop().expect("the registered-name request is queued");
     assert!(
@@ -1966,7 +1995,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the registered-name call resumes on its reply");
     assert!(matches!(reason, SchedulerExitReason::Normal));
-    let demonitors = sched.dist_outbox().take_demonitors();
+    let demonitors = distributed.outbox(&mut sched).take_demonitors();
     assert_eq!(demonitors.len(), 1, "reply cleanup queues DEMONITOR_P");
     assert_eq!(demonitors[0].ref_, monitor.ref_);
     assert!(
@@ -1983,7 +2012,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
 #[test]
 fn fiber_remote_registered_call_timeout_cancels_both_unflushed_halves() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
-    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let distributed = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let destination = (
         erly_symbols::Atom::known("worker"),
@@ -2006,7 +2035,7 @@ fn fiber_remote_registered_call_timeout_cancels_both_unflushed_halves() {
         .expect("the zero-deadline registered-name call must time out");
     assert!(matches!(reason, SchedulerExitReason::Normal));
     {
-        let mut outbox = sched.dist_outbox();
+        let mut outbox = distributed.outbox(&mut sched);
         assert!(outbox.take_monitors().is_empty());
         assert!(outbox.take_sends().is_empty());
         assert!(outbox.take_demonitors().is_empty());
@@ -2016,17 +2045,20 @@ fn fiber_remote_registered_call_timeout_cancels_both_unflushed_halves() {
 #[test]
 fn fiber_remote_registered_call_timeout_after_flush_keeps_name_demonitor() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
-    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let distributed = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let service = erly_symbols::Atom::known("worker");
     let remote_node = erly_symbols::NodeName::parse("peer@host").unwrap();
     let destination = (service.clone(), remote_node);
+    let timeout = Duration::from_millis(100);
+    let (entered, started) = std::sync::mpsc::channel();
 
     let fiber_pid = spawn_fiber(
         &mut sched,
         FiberFuture::from_body(build("remote-registered-timeout-flushed"), move |fib| {
+            entered.send(std::time::Instant::now()).unwrap();
             assert!(matches!(
-                fib.call(destination, Ping { seq: 10 }, Duration::from_millis(0)),
+                fib.call(destination, Ping { seq: 10 }, timeout),
                 Err(CallError::Timeout)
             ));
             // Stay alive so monitor cleanup can be inspected independently of
@@ -2037,18 +2069,25 @@ fn fiber_remote_registered_call_timeout_after_flush_keeps_name_demonitor() {
         .expect("stack alloc"),
     );
 
-    let monitor = loop {
-        let _ = sched.run_one();
-        if let Some(monitor) = sched.dist_outbox().take_monitors().pop() {
-            break monitor;
-        }
-    };
-    assert_eq!(
-        sched.dist_outbox().take_sends().len(),
-        1,
-        "the request was flushed with its monitor"
+    let (mut monitors, sends) = claim_remote_calls(&mut sched, &distributed, &fiber_pid, 1);
+    let monitor = monitors
+        .pop()
+        .expect("the admitted name monitor is flushed");
+    assert_eq!(sends.len(), 1, "the request was flushed with its monitor");
+    let started = started
+        .try_recv()
+        .expect("the original Fiber entered its call");
+    assert!(
+        started.elapsed() < timeout,
+        "the request is flushed before expiry"
     );
+    // Hold the peer reply while the existing owner and wheel run through the
+    // positive deadline. The Instant bounds this drive without sleeping.
+    while started.elapsed() < timeout {
+        let _ = sched.run_one();
+    }
 
+    let mut parked_after_timeout = false;
     for _ in 0..20_000 {
         let _ = sched.run_one();
         if sched
@@ -2060,10 +2099,15 @@ fn fiber_remote_registered_call_timeout_after_flush_keeps_name_demonitor() {
             })
             .unwrap_or(false)
         {
+            parked_after_timeout = true;
             break;
         }
     }
-    let demonitors = sched.dist_outbox().take_demonitors();
+    assert!(
+        parked_after_timeout,
+        "the original Fiber resumes after cleanup"
+    );
+    let demonitors = distributed.outbox(&mut sched).take_demonitors();
     assert_eq!(demonitors.len(), 1);
     assert_eq!(demonitors[0].ref_, monitor.ref_);
     assert!(
@@ -2079,7 +2123,7 @@ fn fiber_remote_registered_call_timeout_after_flush_keeps_name_demonitor() {
 #[test]
 fn fiber_remote_registered_call_matches_name_target_down() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
-    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let distributed = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let service = erly_symbols::Atom::known("worker");
     let remote_node = erly_symbols::NodeName::parse("peer@host").unwrap();
@@ -2100,13 +2144,10 @@ fn fiber_remote_registered_call_matches_name_target_down() {
         .expect("stack alloc"),
     );
 
-    let monitor = loop {
-        let _ = sched.run_one();
-        if let Some(monitor) = sched.dist_outbox().take_monitors().pop() {
-            break monitor;
-        }
-    };
-    let _request = sched.dist_outbox().take_sends();
+    let (mut monitors, _request) = claim_remote_calls(&mut sched, &distributed, &fiber_pid, 1);
+    let monitor = monitors
+        .pop()
+        .expect("the admitted name monitor is flushed");
     sched
         .dist_inbox_sender()
         .push(dreamvm_resources::DistEvent::MonitorPExit {
@@ -2119,13 +2160,13 @@ fn fiber_remote_registered_call_matches_name_target_down() {
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the name-target DOWN must resume the fiber");
     assert!(matches!(reason, SchedulerExitReason::Normal));
-    assert!(sched.dist_outbox().take_demonitors().is_empty());
+    assert!(distributed.outbox(&mut sched).take_demonitors().is_empty());
 }
 
 #[test]
 fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("remote-call@host"));
-    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let distributed = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2147,7 +2188,7 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
         .expect("stack alloc"),
     );
 
-    let (monitors, sends) = claim_remote_calls(&mut sched, &fiber_pid, 1);
+    let (monitors, sends) = claim_remote_calls(&mut sched, &distributed, &fiber_pid, 1);
     assert_eq!(monitors.len(), 1, "one distributed monitor must be queued");
     assert_eq!(monitors[0].watcher, local_pid(&sched, &fiber_pid));
     assert_eq!(monitors[0].target, DistMonitorTarget::Pid(remote.clone()));
@@ -2176,7 +2217,7 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
     let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
         .expect("the remote call must resume on its reply");
     assert!(matches!(reason, SchedulerExitReason::Normal));
-    let demonitors = sched.dist_outbox().take_demonitors();
+    let demonitors = distributed.outbox(&mut sched).take_demonitors();
     assert_eq!(demonitors.len(), 1, "reply cleanup must queue DEMONITOR_P");
     assert_eq!(demonitors[0].target, DistMonitorTarget::Pid(remote));
     assert_eq!(demonitors[0].ref_, monitors[0].ref_);
@@ -2185,7 +2226,7 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
 #[test]
 fn fiber_remote_call_timeout_cancels_unflushed_monitor_and_request() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
-    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let distributed = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2210,15 +2251,15 @@ fn fiber_remote_call_timeout_cancels_unflushed_monitor_and_request() {
         .expect("the zero-deadline call must time out");
     assert!(matches!(reason, SchedulerExitReason::Normal));
     assert!(
-        sched.dist_outbox().take_monitors().is_empty(),
+        distributed.outbox(&mut sched).take_monitors().is_empty(),
         "an unflushed monitor must be removed on timeout"
     );
     assert!(
-        sched.dist_outbox().take_sends().is_empty(),
+        distributed.outbox(&mut sched).take_sends().is_empty(),
         "an unflushed request must be removed on timeout"
     );
     assert!(
-        sched.dist_outbox().take_demonitors().is_empty(),
+        distributed.outbox(&mut sched).take_demonitors().is_empty(),
         "a monitor that never reached distribution needs no DEMONITOR_P"
     );
 }
@@ -2226,7 +2267,7 @@ fn fiber_remote_call_timeout_cancels_unflushed_monitor_and_request() {
 #[test]
 fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
-    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let distributed = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2234,12 +2275,15 @@ fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
         0,
         1,
     ));
+    let timeout = Duration::from_millis(100);
+    let (entered, started) = std::sync::mpsc::channel();
 
     let fiber_pid = spawn_fiber(
         &mut sched,
         FiberFuture::from_body(build("remote-timeout-flushed"), move |fib| {
+            entered.send(std::time::Instant::now()).unwrap();
             assert!(matches!(
-                fib.call(remote, Ping { seq: 11 }, Duration::from_millis(0)),
+                fib.call(remote, Ping { seq: 11 }, timeout),
                 Err(CallError::Timeout)
             ));
             // Stay alive after cleanup so the test can inspect monitors_out.
@@ -2249,13 +2293,23 @@ fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
         .expect("stack alloc"),
     );
 
-    let (mut monitors, sends) = claim_remote_calls(&mut sched, &fiber_pid, 1);
+    let (mut monitors, sends) = claim_remote_calls(&mut sched, &distributed, &fiber_pid, 1);
     let monitor = monitors.pop().expect("remote monitor queued");
     assert_eq!(
         sends.len(),
         1,
         "the request queue is drained with the monitor"
     );
+    let started = started
+        .try_recv()
+        .expect("the original Fiber entered its call");
+    assert!(
+        started.elapsed() < timeout,
+        "the request is flushed before expiry"
+    );
+    while started.elapsed() < timeout {
+        let _ = sched.run_one();
+    }
 
     let mut parked_after_timeout = false;
     for _ in 0..20_000 {
@@ -2288,7 +2342,7 @@ fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
             .unwrap_or(false),
         "timeout cleanup must remove the local monitors_out entry"
     );
-    let demonitors = sched.dist_outbox().take_demonitors();
+    let demonitors = distributed.outbox(&mut sched).take_demonitors();
     assert_eq!(demonitors.len(), 1, "one DEMONITOR_P must be queued");
     assert_eq!(demonitors[0].ref_, monitor.ref_);
 }
@@ -2296,7 +2350,7 @@ fn fiber_remote_call_timeout_after_flush_queues_demonitor_and_clears_monitor() {
 #[test]
 fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
-    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let distributed = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2321,7 +2375,7 @@ fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
         .expect("stack alloc"),
     );
 
-    let (mut monitors, _requests) = claim_remote_calls(&mut sched, &fiber_pid, 1);
+    let (mut monitors, _requests) = claim_remote_calls(&mut sched, &distributed, &fiber_pid, 1);
     let monitor = monitors.pop().expect("remote monitor queued");
     sched
         .dist_inbox_sender()
@@ -2336,7 +2390,7 @@ fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
         drive_until_exit(&mut sched, &fiber_pid, 200_000).expect("the DOWN must resume the fiber");
     assert!(matches!(reason, SchedulerExitReason::Normal));
     assert!(
-        sched.dist_outbox().take_demonitors().is_empty(),
+        distributed.outbox(&mut sched).take_demonitors().is_empty(),
         "a one-shot DOWN has already deactivated the remote monitor"
     );
 }
@@ -2344,7 +2398,7 @@ fn fiber_remote_call_noconnection_down_clears_without_redundant_demonitor() {
 #[test]
 fn fiber_remote_call_surfaces_remote_exit_reason() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
-    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let distributed = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2369,7 +2423,7 @@ fn fiber_remote_call_surfaces_remote_exit_reason() {
         .expect("stack alloc"),
     );
 
-    let (mut monitors, _requests) = claim_remote_calls(&mut sched, &fiber_pid, 1);
+    let (mut monitors, _requests) = claim_remote_calls(&mut sched, &distributed, &fiber_pid, 1);
     let monitor = monitors.pop().expect("remote monitor queued");
     sched
         .dist_inbox_sender()
@@ -2395,7 +2449,7 @@ fn fiber_remote_call_surfaces_remote_exit_reason() {
 #[test]
 fn dropping_parked_remote_call_removes_unflushed_distribution_work() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
-    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let distributed = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2435,14 +2489,14 @@ fn dropping_parked_remote_call_removes_unflushed_distribution_work() {
         !sched.test_contains_resident(&fiber_pid),
         "the exact cancelled fiber physically retires"
     );
-    assert!(sched.dist_outbox().take_monitors().is_empty());
-    assert!(sched.dist_outbox().take_sends().is_empty());
+    assert!(distributed.outbox(&mut sched).take_monitors().is_empty());
+    assert!(distributed.outbox(&mut sched).take_sends().is_empty());
 }
 
 #[test]
 fn dropping_parked_remote_call_after_flush_queues_demonitor() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
-    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let distributed = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2459,7 +2513,7 @@ fn dropping_parked_remote_call_after_flush_queues_demonitor() {
         })
         .expect("stack alloc"),
     );
-    let (mut monitors, sends) = claim_remote_calls(&mut sched, &fiber_pid, 1);
+    let (mut monitors, sends) = claim_remote_calls(&mut sched, &distributed, &fiber_pid, 1);
     let monitor = monitors.pop().expect("remote monitor queued");
     assert_eq!(sends.len(), 1);
 
@@ -2481,7 +2535,7 @@ fn dropping_parked_remote_call_after_flush_queues_demonitor() {
         !sched.test_contains_resident(&fiber_pid),
         "the dropped fiber leaves no parked caller"
     );
-    let demonitors = sched.dist_outbox().take_demonitors();
+    let demonitors = distributed.outbox(&mut sched).take_demonitors();
     assert_eq!(demonitors.len(), 1, "one DEMONITOR_P must be queued");
     assert_eq!(demonitors[0].ref_, monitor.ref_);
 }
@@ -2557,7 +2611,7 @@ fn dropping_parked_multi_call_removes_every_local_monitor() {
 #[test]
 fn dropping_parked_remote_multi_call_cancels_unflushed_requests() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
-    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let distributed = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let first = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2605,15 +2659,15 @@ fn dropping_parked_remote_multi_call_cancels_unflushed_requests() {
         !sched.test_contains_resident(&client),
         "the exact cancelled fiber physically retires"
     );
-    assert!(sched.dist_outbox().take_monitors().is_empty());
-    assert!(sched.dist_outbox().take_sends().is_empty());
-    assert!(sched.dist_outbox().take_demonitors().is_empty());
+    assert!(distributed.outbox(&mut sched).take_monitors().is_empty());
+    assert!(distributed.outbox(&mut sched).take_sends().is_empty());
+    assert!(distributed.outbox(&mut sched).take_demonitors().is_empty());
 }
 
 #[test]
 fn dropping_flushed_remote_multi_call_queues_every_demonitor() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("remote-multi-drop@host"));
-    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let distributed = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let first = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2637,7 +2691,7 @@ fn dropping_flushed_remote_multi_call_queues_every_demonitor() {
         })
         .expect("stack alloc"),
     );
-    let (monitors, sends) = claim_remote_calls(&mut sched, &client, 2);
+    let (monitors, sends) = claim_remote_calls(&mut sched, &distributed, &client, 2);
     assert_eq!(monitors.len(), 2);
     assert_eq!(sends.len(), 2);
 
@@ -2655,7 +2709,7 @@ fn dropping_flushed_remote_multi_call_queues_every_demonitor() {
         !sched.test_contains_resident(&client),
         "the exact cancelled fiber physically retires"
     );
-    let demonitors = sched.dist_outbox().take_demonitors();
+    let demonitors = distributed.outbox(&mut sched).take_demonitors();
     assert_eq!(demonitors.len(), 2);
     for monitor in monitors {
         assert!(
@@ -2939,7 +2993,7 @@ fn fiber_multi_call_empty_input_completes_immediately() {
 #[test]
 fn fiber_remote_multi_call_preserves_noconnection_as_server_down() {
     let (mut sched, sibling_mod) = build_fiber_sched_on(Some("fiber-remote@host"));
-    let _distributed = DistributedVmGuard::install(&sched, "peer@host");
+    let distributed = DistributedVmGuard::install(&mut sched, "peer@host");
     let _sibling = spawn_sibling(&mut sched, &sibling_mod, 8_000_000);
     let remote = DreamPid::external(erly_symbols::Pid::new(
         erly_symbols::Atom::known("peer@host"),
@@ -2975,7 +3029,7 @@ fn fiber_remote_multi_call_preserves_noconnection_as_server_down() {
         .expect("stack alloc"),
     );
 
-    let (mut monitors, _requests) = claim_remote_calls(&mut sched, &client, 1);
+    let (mut monitors, _requests) = claim_remote_calls(&mut sched, &distributed, &client, 1);
     let monitor = monitors.pop().expect("remote multi-call monitor queued");
     sched
         .dist_inbox_sender()

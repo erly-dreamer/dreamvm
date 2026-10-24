@@ -701,6 +701,10 @@ impl AsyncCtx {
     /// abandons only the snapshot; later node events remain typed for this
     /// context.
     pub async fn monitor_nodes(&mut self) -> Result<Vec<NodeName>, ProcessEffectError> {
+        self.mailbox
+            .wait_owner_idle(&self.host_op_tx)
+            .await
+            .map_err(|_| ProcessEffectError::ProcessGone)?;
         self.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         let previous_mask = self.kernel_mask;
@@ -716,9 +720,13 @@ impl AsyncCtx {
             self.kernel_mask = previous_mask;
             return Err(ProcessEffectError::VmStopped);
         }
-        match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
-            ProcessEffectOutcome::NodeSnapshot(nodes) => Ok(nodes),
-            other => unreachable!("monitor nodes returned {other:?}"),
+        match rx.await.unwrap_or(Err(ProcessEffectError::VmStopped)) {
+            Ok(ProcessEffectOutcome::NodeSnapshot(nodes)) => Ok(nodes),
+            Ok(other) => unreachable!("monitor nodes returned {other:?}"),
+            Err(error) => {
+                self.kernel_mask = previous_mask;
+                Err(error)
+            }
         }
     }
 
@@ -743,9 +751,10 @@ impl AsyncCtx {
     ///
     /// # Cancellation
     ///
-    /// The first poll queues the subscription. Dropping the future after that
-    /// point abandons only its acknowledgement; a queued subscription stays in
-    /// effect until the process exits.
+    /// Prior abandoned requests retire before this subscription is queued.
+    /// Dropping before publication leaves the subscription unchanged. After
+    /// publication, dropping abandons only its acknowledgement; the queued
+    /// subscription stays in effect until the process exits.
     pub async fn trap_signal(&mut self, signal: Sig) -> Result<(), ProcessEffectError> {
         #[cfg(not(feature = "beam"))]
         {
@@ -755,6 +764,10 @@ impl AsyncCtx {
 
         #[cfg(feature = "beam")]
         {
+            self.mailbox
+                .wait_owner_idle(&self.host_op_tx)
+                .await
+                .map_err(|_| ProcessEffectError::ProcessGone)?;
             self.ensure_live()?;
             let (ack, rx) = ProcessEffectAck::channel();
             let previous_mask = self.kernel_mask;
@@ -771,7 +784,7 @@ impl AsyncCtx {
                 self.kernel_mask = previous_mask;
                 return Err(ProcessEffectError::VmStopped);
             }
-            match rx.await.map_err(|_| ProcessEffectError::VmStopped)? {
+            match rx.await.unwrap_or(Err(ProcessEffectError::VmStopped)) {
                 Ok(ProcessEffectOutcome::Done) => Ok(()),
                 Ok(other) => unreachable!("trap signal returned {other:?}"),
                 Err(error) => {

@@ -1895,6 +1895,12 @@ fn wedge_status_name(status: &str) -> &'static str {
 }
 
 impl Scheduler {
+    /// Clone the primary scheduler's existing idle wake for its host runtime.
+    #[doc(hidden)]
+    pub fn host_runtime_wake_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.kernel.external_ingress_notify_handle()
+    }
+
     /// Record the blocking-pool ceiling selected by this VM's runtime
     /// composition root.
     ///

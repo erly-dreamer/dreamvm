@@ -172,8 +172,9 @@ contracts; a Fiber-specific admission exemption is not that proof.
 Finite waits accept `std::time::Duration` directly. `Timeout::infinity()` is
 the explicit unbounded form. The fiber boundary rounds nonzero fractional
 milliseconds up before handing them to the scheduler, so a timeout or sleep
-never fires earlier than the Rust duration requested. Durations beyond the
-scheduler clock's range saturate at its latest deadline rather than wrapping
+never fires earlier than the Rust duration requested. A request duration beyond
+the monotonic clock's range returns `CallError::DeadlineOutOfRange`. Other
+finite waits saturate at the scheduler's latest deadline rather than wrapping
 into an immediate timeout.
 
 The `_at` timer forms take an absolute deadline instead, in the milliseconds

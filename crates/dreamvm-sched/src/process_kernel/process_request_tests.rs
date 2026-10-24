@@ -46,10 +46,20 @@ fn finish_send(kernel: &mut ProcessKernel) {
     panic!("the admitted scalar send must finish its existing source phases");
 }
 
+fn drain(kernel: &mut ProcessKernel, pid: &DreamPid) {
+    assert!(matches!(
+        kernel.drain_native_selected_resident_staging(pid, ResidentStagedDrainIntent::Service),
+        ResidentStagedDrainOutcome::Drained {
+            retirement_incident: false,
+        }
+    ));
+    kernel.drain_native_process_signals(pid);
+}
+
 fn finish(kernel: &mut ProcessKernel, caller: &DreamPid) -> dreamvm_fiber::channel::Resume {
     for _ in 0..256 {
         kernel.drain_host_ops();
-        kernel.drain_native_process_signals(caller);
+        drain(kernel, caller);
         if let FiberRequestDrive::Ready(resume) = kernel.drive_fiber_requests(caller) {
             return resume;
         }
@@ -114,7 +124,7 @@ fn send_reply(
         source: SelectedHostSendSource::from_recipe_transfer(recipe.into_transfer()),
     });
     finish_send(kernel);
-    kernel.drain_native_process_signals(caller);
+    drain(kernel, caller);
 }
 
 #[test]
@@ -253,6 +263,27 @@ fn malformed_alias_payload_keeps_monitor_until_real_server_down() {
             .unwrap()
     );
     kernel.terminate_process(&server, ExitReason::Normal);
+    for _ in 0..64 {
+        if !kernel.contains_resident(&server) {
+            break;
+        }
+        let due = kernel
+            .pending_owner_exit_retry_deadline()
+            .expect("the server retains its original indexed terminal service");
+        match kernel.drive_due_native_owner_exit(due) {
+            Some(PendingSelectedOwnerExitDrive::Prepared(prepared)) => {
+                kernel.finish_prepared_selected_resident_terminal(prepared);
+            }
+            Some(PendingSelectedOwnerExitDrive::Contained(prepared)) => {
+                kernel.finish_contained_prepared_selected_resident_terminal(prepared);
+            }
+            Some(
+                PendingSelectedOwnerExitDrive::Deferred | PendingSelectedOwnerExitDrive::Reparked,
+            ) => {}
+            None => panic!("the original server terminal remains driveable"),
+        }
+    }
+    assert!(!kernel.contains_resident(&server));
     let dreamvm_fiber::channel::Resume::ProcessRequest(Err(ProcessCallError::ServerDown(reason))) =
         finish(&mut kernel, &caller)
     else {
@@ -303,7 +334,7 @@ fn partial_fanout_keeps_admitted_duplicate_siblings_and_input_order() {
             break;
         }
     }
-    kernel.drain_native_process_signals(&server);
+    drain(&mut kernel, &server);
     assert_eq!(
         kernel.with_resident(&server, |process| process.inbox.message_len()),
         Some(6),
@@ -439,7 +470,7 @@ fn finite_cleanup_receives_published_duplicate_but_preserves_later_direct_and_pr
             dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
         })
         .unwrap();
-    kernel.drain_native_process_signals(&caller);
+    drain(&mut kernel, &caller);
 
     let mut completed = false;
     for _ in 0..128 {

@@ -11,6 +11,14 @@ use dreamvm_process::{
 // service work, independent of a process's BEAM reduction allowance.
 const REQUEST_SERVICE_WORK: usize = 64;
 
+#[cfg(feature = "beam")]
+fn request_wake_deadline_ms(clock_ns: i64, remaining: std::time::Duration) -> u64 {
+    let deadline_ns = u128::try_from(clock_ns.max(0))
+        .expect("a nonnegative clock fits u128")
+        .saturating_add(remaining.as_nanos());
+    u64::try_from(deadline_ns.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+}
+
 enum RequestTarget {
     Local {
         pid: DreamPid,
@@ -507,12 +515,7 @@ impl ProcessKernel {
                 return Err(unavailable());
             }
             if let Some(deadline) = deadline {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                self.arm_fiber_wake(
-                    caller,
-                    dreamvm_timer::now_ms()
-                        .saturating_add(u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX)),
-                );
+                self.arm_fiber_request_wake(caller, deadline);
             }
         }
         #[cfg(not(feature = "beam"))]
@@ -686,12 +689,33 @@ impl ProcessKernel {
             }
         }
         retry |= group.needs_service();
+        #[cfg(feature = "beam")]
+        let deadline = group.deadline;
         self.restore_fiber_requests(caller, storage);
+        #[cfg(feature = "beam")]
+        if !retry
+            && let Some(deadline) = deadline
+            && self.with_resident(caller, |process| process.fiber_wake_timer().is_none())
+                == Some(true)
+        {
+            // An early or clock-compressed wake is only a prompt. The retained
+            // Instant remains authority until it expires or the request ends.
+            self.arm_fiber_request_wake(caller, deadline);
+        }
         if retry {
             FiberRequestDrive::Retry
         } else {
             FiberRequestDrive::Waiting
         }
+    }
+
+    #[cfg(feature = "beam")]
+    fn arm_fiber_request_wake(&mut self, caller: &DreamPid, deadline: std::time::Instant) {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        // Sample the full selected clock after the remaining duration. Rounding
+        // the absolute nanosecond sum avoids either operand losing a fraction.
+        let wake = request_wake_deadline_ms(dreamvm_timer::now_ns(), remaining);
+        self.arm_fiber_wake(caller, wake);
     }
 
     fn prepare_fiber_request_submissions(
@@ -841,21 +865,44 @@ impl ProcessKernel {
         {
             return Some(op);
         }
-        let fenced = matches!(
-            &op,
+        let fenced = match &op {
             Op::SendSource { .. }
-                | Op::ReplySource { .. }
-                | Op::ExitSource { .. }
-                | Op::ArmNativeTimerSource { .. }
-                | Op::CancelNativeTimer { .. }
-                | Op::ReadNativeTimer { .. }
-                | Op::Monitor { .. }
-                | Op::Demonitor { .. }
-                | Op::Link { .. }
-                | Op::Unlink { .. }
-                | Op::ApplyInProcess { .. }
-                | Op::RequestInProcess { .. }
-        );
+            | Op::ReplySource { .. }
+            | Op::ExitSource { .. }
+            | Op::ArmNativeTimerSource { .. }
+            | Op::ArmSubstrateTimer { .. }
+            | Op::CancelNativeTimer { .. }
+            | Op::CancelSubstrateTimer { .. }
+            | Op::ReadNativeTimer { .. }
+            | Op::Monitor { .. }
+            | Op::Demonitor { .. }
+            | Op::Link { .. }
+            | Op::Unlink { .. }
+            | Op::MonitorNodes { .. }
+            | Op::TrapSignal { .. }
+            | Op::ApplyInProcess { .. }
+            | Op::ApplyMfa { .. }
+            | Op::RequestInProcess { .. } => true,
+            // Original admitted effects and terminal/cancellation owners must
+            // finish without waiting behind later reusable-context cleanup.
+            Op::CommitMonitor { .. }
+            | Op::CommitLink { .. }
+            | Op::CommitNativeTimer { .. }
+            | Op::HostedCallbackSendSource { .. }
+            | Op::HostedCallbackCancelNativeTimer { .. }
+            | Op::TerminateSelfSource { .. }
+            | Op::BeginHostedExitSource { .. }
+            | Op::CompleteHostedExitOwned
+            | Op::SupervisedHostTaskStopped { .. }
+            | Op::CancelProcessApply { .. }
+            | Op::PrimitivePortConnectCompleted { .. }
+            | Op::Service => false,
+            #[cfg(feature = "beam")]
+            Op::NativeChildReady { .. }
+            | Op::PortHomeCompleted(_)
+            | Op::PortNameCompleted(_)
+            | Op::ClassicBirthCompleted { .. } => false,
+        };
         if !fenced || self.service_rust_host_cancellation(&subject) {
             return Some(op);
         }

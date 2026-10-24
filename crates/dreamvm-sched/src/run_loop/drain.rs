@@ -9486,11 +9486,14 @@ impl Scheduler {
         let arity = match &arguments {
             Arguments::Owned(arguments) => arguments.len(),
             Arguments::Encoded { arity, .. } | Arguments::Prepared { arity, .. } => *arity,
+            Arguments::PreparedOne { .. } => 1,
         };
         if matches!(&target, dreamvm_messaging::ProcessApplyTarget::Fun(_))
             && matches!(
                 &arguments,
-                Arguments::Encoded { .. } | Arguments::Prepared { .. }
+                Arguments::Encoded { .. }
+                    | Arguments::Prepared { .. }
+                    | Arguments::PreparedOne { .. }
             )
         {
             if let Some(incident) =
@@ -9609,6 +9612,59 @@ impl Scheduler {
                     };
                     self.kernel
                         .prepare_process_prepared_apply_interp(pid, arity, *recipe, bridge)
+                }
+                Arguments::PreparedOne { recipe } => {
+                    let (owned, plan) = recipe.restore().into_parts();
+                    let atom_table = self.kernel.state().arc_atom_table();
+                    let built = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                        self.kernel.state().term_domain_lease(),
+                        owned,
+                        plan,
+                        |atom: Atom| atom_table.intern(atom.as_str()),
+                    );
+                    let (argument, retirement_incident) = match built {
+                        Ok(result) => result,
+                        Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
+                            owned,
+                            plan,
+                        }) => {
+                            return Err(crate::process_kernel::retire_selected_send_values((
+                                owned, plan,
+                            ))
+                            .map_or(Failure::Resources, |incident| {
+                                Failure::Incident(Some(incident))
+                            }));
+                        }
+                        Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                            retirement_incident,
+                        }) => {
+                            return Err(if retirement_incident {
+                                Failure::Incident(None)
+                            } else {
+                                Failure::Resources
+                            });
+                        }
+                    };
+                    if retirement_incident {
+                        return Err(crate::process_kernel::retire_selected_send_values(argument)
+                            .map_or(Failure::Incident(None), |incident| {
+                                Failure::Incident(Some(incident))
+                            }));
+                    }
+                    let mut arguments = Vec::new();
+                    if arguments.try_reserve_exact(1).is_err() {
+                        return Err(crate::process_kernel::retire_selected_send_values(argument)
+                            .map_or(Failure::Resources, |incident| {
+                                Failure::Incident(Some(incident))
+                            }));
+                    }
+                    arguments.push(argument);
+                    match bridge_target {
+                        Some(target) => self
+                            .kernel
+                            .prepare_process_bridge_apply_interp(pid, target, arguments),
+                        None => self.kernel.prepare_process_apply_interp(pid, arguments),
+                    }
                 }
             }?;
             interp.ip = entry;

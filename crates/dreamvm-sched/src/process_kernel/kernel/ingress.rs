@@ -1935,6 +1935,16 @@ impl ProcessKernel {
         &self.external_ingress_notify
     }
 
+    pub(crate) fn external_ingress_notify_handle(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.external_ingress_notify)
+    }
+
+    #[cfg(not(feature = "beam"))]
+    #[doc(hidden)]
+    pub fn host_runtime_wake_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.external_ingress_notify_handle()
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn external_ingress_is_active(&self) -> bool {
         self.external_ingress_active.load(Ordering::Relaxed)

@@ -61,9 +61,11 @@ use dreamvm_nif::imports::{
 };
 use dreamvm_nif::{BeamException, ConvError, Decode, Encode, OwnedTerm};
 
+#[cfg(feature = "beam")]
+use dreamvm_nif::DecodeProgress;
 use dreamvm_nif::{
-    DecodeProgress, EncodeContext, OwnedDecodeCapacityRequest, OwnedDecodeProgress,
-    OwnedDecodeRejection, OwnedDecodeSession,
+    EncodeContext, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeRejection,
+    OwnedDecodeSession,
 };
 #[cfg(feature = "beam")]
 use dreamvm_nif::{EncodeSource, SemanticTermDocument, SemanticTermDocumentSource};

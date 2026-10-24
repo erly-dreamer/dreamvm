@@ -252,12 +252,21 @@ fn native_only_fiber_request_deadlines_wake_before_the_idle_backstop() {
     park_rx
         .recv_timeout(PROGRESS_DEADLINE)
         .expect("scheduler reaches its long idle park");
+    let quiesce_started = std::time::Instant::now();
+    assert!(
+        vm.quiesce(),
+        "quiescence control reaches the idle scheduler"
+    );
+    assert!(
+        quiesce_started.elapsed() < PROGRESS_DEADLINE,
+        "quiescence wakes the scheduler before the long idle backstop"
+    );
 
     let (single_done_tx, single_done_rx) = std::sync::mpsc::sync_channel(1);
     let (group_started_tx, group_started_rx) = std::sync::mpsc::sync_channel(1);
     let (group_done_tx, group_done_rx) = std::sync::mpsc::sync_channel(1);
     vm.node()
-        .spawn_process_blocking(ProcessSpec::fiber(move |mut fiber| {
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
             assert!(matches!(
                 fiber.call(target.clone(), Ping, REQUEST_DEADLINE),
                 Err(dreamvm_messaging::ProcessCallError::Timeout)
@@ -313,7 +322,16 @@ fn native_only_fiber_request_deadlines_wake_before_the_idle_backstop() {
         .recv_timeout(group_cutoff.saturating_duration_since(std::time::Instant::now()))
         .expect("group deadline wakes the long-idle scheduler and cleans both requests");
 
+    while park_rx.try_recv().is_ok() {}
+    park_rx
+        .recv_timeout(PROGRESS_DEADLINE)
+        .expect("scheduler returns to the long idle park after request cleanup");
+    let shutdown_started = std::time::Instant::now();
     drop(vm);
+    assert!(
+        shutdown_started.elapsed() < Duration::from_secs(5),
+        "dropping the runtime wakes the primary scheduler before the 10s backstop"
+    );
     drop(runtime);
 }
 

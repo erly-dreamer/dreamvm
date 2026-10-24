@@ -285,6 +285,19 @@ fn thread_call_uses_original_pid_registry_and_os_thread() {
             assert_eq!(caller, original);
             assert_eq!(sum, 42);
             assert_eq!(std::thread::current().id(), thread);
+            let scalar_name = dreamvm_messaging::Dest::via(
+                atom("fiber_via_registry"),
+                atom("invalid_pid_result"),
+            )
+            .unwrap_or_else(|_| panic!("seal scalar registry name"));
+            let error = context
+                .call(scalar_name, Inspect { values: vec![1] }, TIMEOUT)
+                .unwrap_err();
+            let dreamvm_messaging::ProcessCallError::InvalidResolverResult(source) = error else {
+                panic!("scalar registry name preserves its non-pid result: {error:?}");
+            };
+            assert_eq!(decode_owned::<Atom>(source), atom("not_a_pid"));
+            assert_eq!(std::thread::current().id(), thread);
             let Some(Delivery::Info((tag, caller, value))) = context.recv::<(Atom, Pid, u64)>()
             else {
                 panic!("thread registry probe");
@@ -418,11 +431,18 @@ fn dropping_admitted_async_request_cleans_late_reply_before_reusing_home() {
     let runtime = runtime();
     let (admitted, admitted_rx) = std::sync::mpsc::channel();
     let (release, release_rx) = tokio::sync::oneshot::channel();
+    let target_state = std::sync::Mutex::new(Some(HeldReplyTarget {
+        admitted: Some(admitted),
+        release: Some(release_rx),
+    }));
     let target = runtime
         .node()
-        .spawn_service_blocking(ServiceSpec::typed(move || HeldReplyTarget {
-            admitted: Some(admitted),
-            release: Some(release_rx),
+        .spawn_service_blocking(ServiceSpec::typed(move || {
+            target_state
+                .lock()
+                .expect("fixture target state is available")
+                .take()
+                .expect("the held-reply fixture starts once")
         }))
         .unwrap();
     let target_pid = target.pid().clone();
@@ -447,17 +467,23 @@ fn dropping_admitted_async_request_cleans_late_reply_before_reusing_home() {
 
             context.send(original.clone(), 61_u64).unwrap();
             assert!(matches!(context.recv::<u64>().await, Some(Delivery::Info(61))));
-            context
-                .apply(
-                    atom("convergence_apply_pdict"),
-                    atom("write"),
-                    vec![
-                        OwnedTerm::portable_atom(atom("caller_state")),
-                        OwnedTerm::portable_small(73).unwrap(),
-                    ],
-                )
-                .await
-                .unwrap();
+            assert_eq!(
+                decode_owned::<Atom>(
+                    context
+                        .apply(
+                            atom("convergence_apply_pdict"),
+                            atom("write"),
+                            vec![
+                                OwnedTerm::portable_atom(atom("caller_state")),
+                                OwnedTerm::portable_small(73).unwrap(),
+                            ],
+                        )
+                        .await
+                        .unwrap()
+                ),
+                atom("undefined"),
+                "the first dictionary write returns its previous value"
+            );
             let value = context
                 .apply(
                     atom("convergence_apply_pdict"),
@@ -489,11 +515,18 @@ fn timed_out_admitted_thread_request_cleans_late_reply_before_reusing_home() {
     let runtime = runtime();
     let (admitted, admitted_rx) = std::sync::mpsc::channel();
     let (release, release_rx) = tokio::sync::oneshot::channel();
+    let target_state = std::sync::Mutex::new(Some(HeldReplyTarget {
+        admitted: Some(admitted),
+        release: Some(release_rx),
+    }));
     let target = runtime
         .node()
-        .spawn_service_blocking(ServiceSpec::typed(move || HeldReplyTarget {
-            admitted: Some(admitted),
-            release: Some(release_rx),
+        .spawn_service_blocking(ServiceSpec::typed(move || {
+            target_state
+                .lock()
+                .expect("fixture target state is available")
+                .take()
+                .expect("the held-reply fixture starts once")
         }))
         .unwrap();
     let target_pid = target.pid().clone();
@@ -519,16 +552,22 @@ fn timed_out_admitted_thread_request_cleans_late_reply_before_reusing_home() {
 
             context.send(original.clone(), 62_u64).unwrap();
             assert!(matches!(context.recv::<u64>(), Some(Delivery::Info(62))));
-            context
-                .apply(
-                    atom("convergence_apply_pdict"),
-                    atom("write"),
-                    vec![
-                        OwnedTerm::portable_atom(atom("caller_state")),
-                        OwnedTerm::portable_small(74).unwrap(),
-                    ],
-                )
-                .unwrap();
+            assert_eq!(
+                decode_owned::<Atom>(
+                    context
+                        .apply(
+                            atom("convergence_apply_pdict"),
+                            atom("write"),
+                            vec![
+                                OwnedTerm::portable_atom(atom("caller_state")),
+                                OwnedTerm::portable_small(74).unwrap(),
+                            ],
+                        )
+                        .unwrap()
+                ),
+                atom("undefined"),
+                "the first dictionary write returns its previous value"
+            );
             let value = context
                 .apply(
                     atom("convergence_apply_pdict"),
@@ -565,7 +604,7 @@ fn fiber_single_and_fanout_self_calls_leave_no_correlated_mail() {
     let (done, completed) = std::sync::mpsc::channel();
     let process = runtime
         .node()
-        .spawn_process_blocking(ProcessSpec::fiber(move |mut fiber| {
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
             let original = fiber.self_pid();
             let error = fiber
                 .call(original.clone(), Inspect { values: vec![1] }, TIMEOUT)

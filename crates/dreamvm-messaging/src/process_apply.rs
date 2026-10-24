@@ -31,6 +31,13 @@ pub enum ProcessApplyArguments {
         /// Inert custody of the exact owned roles and semantic recipe.
         recipe: Box<dreamvm_nif::EncodeRecipeTransfer>,
     },
+    /// One sealed scalar that the scheduler imports through the ordinary
+    /// owned-argument path. This is for resolver values already sealed as a
+    /// scalar; unlike `Prepared`, the recipe is not an argument-list source.
+    PreparedOne {
+        /// Inert custody of the exact owned roles and scalar recipe.
+        recipe: Box<dreamvm_nif::EncodeRecipeTransfer>,
+    },
 }
 
 impl std::fmt::Debug for ProcessApplyArguments {
@@ -45,6 +52,9 @@ impl std::fmt::Debug for ProcessApplyArguments {
             Self::Prepared { arity, .. } => formatter
                 .debug_struct("Prepared")
                 .field("arity", arity)
+                .finish_non_exhaustive(),
+            Self::PreparedOne { .. } => formatter
+                .debug_struct("PreparedOne")
                 .finish_non_exhaustive(),
         }
     }

@@ -2,6 +2,122 @@ use super::*;
 use crate::host_attachment::{PendingSelectedRustHostSend, PendingSelectedRustHostSendState};
 use crate::task::{PendingResidentOrdinarySendTrace as Trace, PendingResidentSend};
 
+fn drain_trace_recipient(kernel: &mut ProcessKernel, pid: &DreamPid) {
+    for _ in 0..16 {
+        match kernel.drain_selected_resident_staging(pid, None) {
+            ResidentStagedDrainOutcome::Drained {
+                retirement_incident: false,
+            }
+            | ResidentStagedDrainOutcome::Parked => {}
+            _ => panic!("the original trace or request arrival retains its valid owner"),
+        }
+        kernel.drain_native_process_signals(pid);
+        if !kernel.resident_has_staged_ingress(pid)
+            && kernel.with_resident(pid, |process| !process.has_deferred_message_builders())
+                == Some(true)
+        {
+            return;
+        }
+    }
+    panic!("the scalar trace and request finish their bounded arrival phases");
+}
+
+#[test]
+fn request_wake_rounds_the_absolute_selected_clock_deadline() {
+    assert_eq!(
+        request_wake_deadline_ms(900_000, std::time::Duration::from_micros(200)),
+        2,
+        "rounding each millisecond operand separately can wake before 1.1ms"
+    );
+    assert_eq!(
+        request_wake_deadline_ms(1_000_000, std::time::Duration::from_nanos(1)),
+        2,
+        "a submillisecond request remains pending until its next wheel tick"
+    );
+}
+
+#[test]
+fn early_fiber_request_wake_rearms_the_retained_deadline() {
+    #[derive(dreamvm_nif::Encode)]
+    #[term(tuple)]
+    struct Request;
+    impl dreamvm_messaging::Request for Request {
+        type Reply = u32;
+    }
+
+    let mut scheduler =
+        crate::Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new()).unwrap();
+    let server = scheduler.kernel.spawn_resident(SpawnOpts::default());
+    let future = dreamvm_fiber::FiberFuture::from_body(
+        dreamvm_fiber::FiberBuild {
+            label: "request-early-wake".to_owned(),
+            stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: None,
+        },
+        move |fiber| {
+            let _ = fiber.call(server, Request, std::time::Duration::from_secs(1));
+            dreamvm_fiber::selected_normal_completion()
+        },
+    )
+    .unwrap();
+    let caller = crate::fiber::spawn_fiber(&mut scheduler, future);
+    let mut waiting = false;
+    for _ in 0..128 {
+        scheduler.run_one();
+        waiting = scheduler
+            .kernel
+            .with_beam_task(&caller, |task| {
+                task.pending_process_requests.as_ref().is_some_and(|group| {
+                    group[0].members[0]
+                        .as_ref()
+                        .is_some_and(|member| member.phase == RequestPhase::Waiting)
+                })
+            })
+            .unwrap_or(false);
+        if waiting {
+            break;
+        }
+    }
+    assert!(waiting, "the real Fiber request has published its payload");
+    let deadline = scheduler
+        .kernel
+        .with_beam_task(&caller, |task| {
+            task.pending_process_requests.as_ref().unwrap()[0]
+                .deadline
+                .unwrap()
+        })
+        .unwrap();
+    assert!(std::time::Instant::now() < deadline);
+    let original = scheduler
+        .kernel
+        .with_resident(&caller, |process| process.fiber_wake_timer().cloned())
+        .flatten()
+        .unwrap();
+    // Timer delivery consumes this exact wake seat before prompting the Fiber.
+    // Model that early delivery without advancing the authoritative Instant.
+    scheduler.kernel.clear_fiber_wake(&caller);
+    assert!(matches!(
+        scheduler.kernel.drive_fiber_requests(&caller),
+        FiberRequestDrive::Waiting
+    ));
+    let rearmed = scheduler
+        .kernel
+        .with_resident(&caller, |process| process.fiber_wake_timer().cloned())
+        .flatten()
+        .expect("a pending request cannot lose its deadline prompt");
+    assert_ne!(rearmed, original);
+    assert_eq!(
+        scheduler.kernel.with_beam_task(&caller, |task| {
+            task.pending_process_requests.as_ref().unwrap()[0]
+                .deadline
+                .unwrap()
+        }),
+        Some(deadline),
+        "an early prompt never renews the request deadline"
+    );
+}
+
 /// Exercise the real host send owner with a process trace followed by an
 /// accepted routed Port frame. The peer receipt deliberately holds the suffix;
 /// this control qualifies custody and once-only publication, not Port output.
@@ -10,6 +126,16 @@ fn accepted_request_trace_prefix_finishes_before_cancel_or_timeout_cleanup() {
     struct Host;
     impl dreamvm_rust_process::RustProcess for Host {
         fn handle_message_owned(&mut self, _: OwnedTerm) {}
+    }
+    struct Socket;
+    impl dreamvm_term::ErasedResource for Socket {
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn force_close(&self) {}
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
     }
 
     for timeout in [false, true] {
@@ -35,18 +161,36 @@ fn accepted_request_trace_prefix_finishes_before_cancel_or_timeout_cleanup() {
         )
         .unwrap_or_else(|_| panic!("the original request envelope encodes"))
         .into_transfer();
-        scheduler.kernel.apply_host_op(HostOp::RequestInProcess {
-            pid: caller.clone(),
-            request: ProcessRequest {
-                generation: 1,
-                reference: reference.clone(),
-                destination: SendDest::LocalPid(server.clone()),
-                source,
-                deadline: None,
-                control: Arc::clone(&control),
-                ack,
-            },
-        });
+        scheduler
+            .kernel
+            .host_op_tx
+            .send(HostOp::RequestInProcess {
+                pid: caller.clone(),
+                request: ProcessRequest {
+                    generation: 1,
+                    reference: reference.clone(),
+                    destination: SendDest::LocalPid(server.clone()),
+                    source,
+                    deadline: None,
+                    control: Arc::clone(&control),
+                    ack,
+                },
+            })
+            .unwrap_or_else(|_| panic!("the original request enters the trusted FIFO"));
+        scheduler.drive_context().drain_host_ops_for_test();
+        assert!(scheduler.kernel.host_attachments.request_pending(&caller));
+        assert!(
+            scheduler
+                .kernel
+                .with_resident(&caller, |process| {
+                    process.rare_opt().is_some_and(|rare| {
+                        rare.monitors_out.contains_key(&reference)
+                            && rare.alias_monitors_out.get(&reference)
+                                == Some(&AliasMonitorMode::Demonitor)
+                    })
+                })
+                .unwrap()
+        );
         let (directory, key) = scheduler
             .kernel
             .host_attachments
@@ -55,7 +199,8 @@ fn accepted_request_trace_prefix_finishes_before_cancel_or_timeout_cleanup() {
 
         // Keep the actual request payload and its original send holder. Only
         // install the trace cohort whose accepted suffix the test controls.
-        let (purpose, mut prepared) = loop {
+        let mut prepared = None;
+        for _ in 0..16 {
             let (pid, generation, attachment, pending) = scheduler
                 .kernel
                 .host_attachments
@@ -70,7 +215,8 @@ fn accepted_request_trace_prefix_finishes_before_cancel_or_timeout_cleanup() {
                     pending,
                 )
                 .unwrap_or_else(|_| panic!("the canonical request payload normalizes"));
-                break (purpose, pending);
+                prepared = Some((purpose, pending));
+                break;
             }
             assert!(
                 scheduler
@@ -93,7 +239,8 @@ fn accepted_request_trace_prefix_finishes_before_cancel_or_timeout_cleanup() {
                 ),
                 RustHostSelectedSendDrive::PhaseAdvanced | RustHostSelectedSendDrive::Retry
             ));
-        };
+        }
+        let (purpose, mut prepared) = prepared.expect("the original source reaches prepared send");
 
         let port = scheduler
             .io
@@ -113,10 +260,21 @@ fn accepted_request_trace_prefix_finishes_before_cancel_or_timeout_cleanup() {
             port.clone(),
             trace_recipe().into_selected_port_parts(),
         );
-        assert!(matches!(
-            event.advance(4096),
-            crate::task::SelectedPortTraceAdvance::Ready { .. }
-        ));
+        let mut encoded = false;
+        for _ in 0..16 {
+            match event.advance(4096) {
+                crate::task::SelectedPortTraceAdvance::Ready { .. } => {
+                    encoded = true;
+                    break;
+                }
+                crate::task::SelectedPortTraceAdvance::Pending {
+                    disposition: crate::task::SelectedPortTracePending::Work,
+                    ..
+                } => {}
+                _ => panic!("the scalar Port trace retains its bounded encoder source"),
+            }
+        }
+        assert!(encoded, "all detached roles and the frame have encoded");
         let domain = scheduler.vm_identity_domain().clone();
         let (send, receive) = std::sync::mpsc::channel();
         let sender =
@@ -164,19 +322,24 @@ fn accepted_request_trace_prefix_finishes_before_cancel_or_timeout_cleanup() {
                 )
                 .is_ok()
         );
-        assert!(matches!(
-            scheduler.kernel.drive_rust_host_selected_send(
-                Some(&mut scheduler.io.port_table),
-                &caller,
-                directory,
-                key,
-            ),
-            RustHostSelectedSendDrive::Retry
-        ));
-        let HostOp::SelectedPortTraceFrame(frame) = receive.try_recv().unwrap() else {
-            panic!("the exact suffix frame has entered its original peer route");
-        };
-        scheduler.kernel.drain_native_process_signals(&tracer);
+        let mut accepted = None;
+        for _ in 0..16 {
+            assert!(matches!(
+                scheduler.kernel.drive_rust_host_selected_send(
+                    Some(&mut scheduler.io.port_table),
+                    &caller,
+                    directory,
+                    key,
+                ),
+                RustHostSelectedSendDrive::Retry | RustHostSelectedSendDrive::PhaseAdvanced
+            ));
+            if let Ok(HostOp::SelectedPortTraceFrame(frame)) = receive.try_recv() {
+                accepted = Some(frame);
+                break;
+            }
+        }
+        let frame = accepted.expect("the exact suffix frame enters its original peer route");
+        drain_trace_recipient(&mut scheduler.kernel, &tracer);
         assert_eq!(
             scheduler
                 .kernel
@@ -246,20 +409,113 @@ fn accepted_request_trace_prefix_finishes_before_cancel_or_timeout_cleanup() {
             }
         }
         assert!(installed);
+        // An already admitted deferred arrival belongs to the final receive
+        // prefix. Hold its ordinary conversion to keep real cleanup pending
+        // after the original send head has finished.
+        assert!(matches!(
+            scheduler.kernel.install_selected_http_delivery(
+                &caller,
+                dreamvm_resources::http_delivery::HttpParsed::Error(vec![b'x'; 300]),
+                dreamvm_term::ResourceRef::from_erased(Arc::new(Socket), "request_cleanup_socket")
+                    .into(),
+                dreamvm_resources::socket_delivery::SocketKind::Tcp,
+                false,
+            ),
+            SelectedSocketDataAdmission::Installed
+        ));
+        let (nodes_ack, mut nodes) = dreamvm_node_substrate::ProcessEffectAck::channel();
+        let (signal_ack, mut signal) = dreamvm_node_substrate::ProcessEffectAck::channel();
+        for op in [
+            dreamvm_node_substrate::ResidentHostOp::MonitorNodes { ack: nodes_ack },
+            dreamvm_node_substrate::ResidentHostOp::TrapSignal {
+                signal: dreamvm_messaging::Sig::Winch,
+                ack: signal_ack,
+            },
+        ] {
+            scheduler
+                .kernel
+                .host_op_tx
+                .send(HostOp::Resident {
+                    subject: caller.clone(),
+                    generation: directory,
+                    op,
+                })
+                .unwrap_or_else(|_| panic!("the subscription enters the existing FIFO"));
+        }
+        scheduler.drive_context().drain_host_ops_for_test();
+        assert!(!control.is_idle());
+        let request = scheduler
+            .kernel
+            .host_attachments
+            .take_request(&caller)
+            .unwrap();
+        assert!(request[0].phase == RequestPhase::Cleanup);
+        assert!(
+            scheduler
+                .kernel
+                .host_attachments
+                .restore_request(&caller, request)
+                .is_ok()
+        );
+        assert!(scheduler.kernel.state.resolve_alias(&reference).is_none());
+        assert!(matches!(
+            nodes.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            signal.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            scheduler
+                .kernel
+                .with_resident(&caller, |process| process.flags.kernel_mask),
+            Some(dreamvm_process::KernelMask::EMPTY),
+            "subscription state stays unchanged while the final receive is pending"
+        );
+        drain_trace_recipient(&mut scheduler.kernel, &caller);
         for _ in 0..16 {
-            scheduler.kernel.service_process_request(&caller);
+            scheduler.drive_context().drain_host_ops_for_test();
             if control.is_idle() {
                 break;
             }
         }
         assert!(control.is_idle());
+        assert!(matches!(
+            nodes.try_recv(),
+            Ok(Ok(
+                dreamvm_node_substrate::ProcessEffectOutcome::NodeSnapshot(_)
+            ))
+        ));
+        assert!(matches!(
+            signal.try_recv(),
+            Ok(Ok(dreamvm_node_substrate::ProcessEffectOutcome::Done))
+        ));
+        assert!(matches!(
+            nodes.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(matches!(
+            signal.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        assert_eq!(
+            scheduler
+                .kernel
+                .with_resident(&caller, |process| process.flags.kernel_mask),
+            Some(
+                dreamvm_process::KernelMask::EMPTY
+                    .with(dreamvm_process::KernelMask::NODES)
+                    .with(dreamvm_process::KernelMask::SIGNALS)
+            )
+        );
         let result = response.try_recv().unwrap();
         if timeout {
             assert!(matches!(result, Err(ProcessCallError::Timeout)));
         } else {
             assert!(matches!(result, Err(ProcessCallError::Closed)));
         }
-        scheduler.kernel.drain_native_process_signals(&server);
+        drain_trace_recipient(&mut scheduler.kernel, &server);
         assert_eq!(
             scheduler
                 .kernel

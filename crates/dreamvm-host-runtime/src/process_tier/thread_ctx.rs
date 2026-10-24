@@ -420,6 +420,9 @@ impl ThreadCtx {
     /// [`ProcessEffectError::VmStopped`] if the VM stops before the
     /// subscription can be applied or acknowledged.
     pub fn monitor_nodes(&mut self) -> Result<Vec<NodeName>, ProcessEffectError> {
+        self.mailbox
+            .wait_owner_idle_blocking(&self.host_op_tx)
+            .map_err(|_| ProcessEffectError::ProcessGone)?;
         self.mailbox.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
@@ -467,6 +470,9 @@ impl ThreadCtx {
 
         #[cfg(feature = "beam")]
         {
+            self.mailbox
+                .wait_owner_idle_blocking(&self.host_op_tx)
+                .map_err(|_| ProcessEffectError::ProcessGone)?;
             let (ack, rx) = ProcessEffectAck::channel();
             self.host_op_tx
                 .send(HostOp::TrapSignal {
@@ -765,8 +771,7 @@ impl ThreadCtx {
                     module,
                     function: Atom::known("whereis_name"),
                 };
-                let arguments = dreamvm_node_substrate::ProcessApplyArguments::Prepared {
-                    arity: 1,
+                let arguments = dreamvm_node_substrate::ProcessApplyArguments::PreparedOne {
                     recipe: Box::new(name),
                 };
                 let resolved = match self.apply_arguments(target, arguments, true) {
