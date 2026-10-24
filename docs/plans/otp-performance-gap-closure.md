@@ -41,9 +41,10 @@ remaining boundary. Large work is not a reason to substitute an easier task.
    workloads. Immutable BIF row facts, current-process target selection and
    scoped tuple coordinate reuse are integrated. Preserve dynamic costs, panic
    containment, reductions and trace boundaries while finishing real consumers.
-2. Preserve physical Old storage and complete young-data collection through
-   actual roots, literal, binary and cold-owner consumers. Extend ordinary
-   stock coverage only with its matching semantic census and real consumers.
+2. Complete young-data collection on the existing physical Old-preserving
+   collector through actual roots, literal, binary and cold-owner consumers.
+   Extend ordinary stock coverage only with its matching semantic census and
+   real consumers.
 3. Reduce inactive resident storage and large by-value transfers. Price active
    allocation, cancellation and retained peak as well as idle type size.
 4. Finish local message and request transactions through existing S3 effects,
@@ -62,6 +63,14 @@ and logical schedule-out, compiler completion, Fiber self-call/late replies,
 and narrow trace/alias regressions. A fetch change cannot expose a MONITOR not
 yet published. Native monitor acknowledgement has its own contract. Preserve
 both rather than applying one timing rule to every home.
+
+Focused checks still reproduce the HAMT query reduction mismatch, priority
+monitor polling that does not reach readiness, and a distinct-peer gen-call
+reply missing its fitting publication consumer. Preserve the original
+workloads, deadlines and assertions. Trace actual heap admission, logical-turn
+budget across Service returns and the receiver fitting guards before changing
+those policies. These remain open qualification work, alongside final release
+checks in both repositories.
 
 The [interop plan](first-class-rust-beam-interop.md) owns retained-source typed
 decode and monitored native requests in parallel. SDK decoding does not own the
