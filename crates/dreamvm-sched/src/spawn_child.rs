@@ -1081,7 +1081,6 @@ pub(crate) struct SelectedBeamBirthSource {
     pub(crate) lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     pub(crate) requester: dreamvm_process::ResolvedPidRoute,
     pub(crate) requester_directory: Arc<dreamvm_process::PidDirectory>,
-    pub(crate) target_wake: Arc<tokio::sync::Notify>,
     pub(crate) proc_routes: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
     pub(crate) trace_inheritance: Option<dreamvm_trace::registry::SelectedLinkTraceInheritance>,
     pub(crate) parent_seq_trace: Option<crate::resident_store::PendingBeamSeqTrace>,
@@ -1239,11 +1238,6 @@ impl SelectedBeamBirthReceipt {
             self.cleanup.take();
             return true;
         }
-        self.source
-            .as_ref()
-            .expect("birth source remains retained through acknowledgement")
-            .target_wake
-            .notify_one();
         self.cleanup.take();
         true
     }
@@ -1629,6 +1623,7 @@ pub struct ChildRequestSender {
     sender: std::sync::mpsc::Sender<SpawnChildRequest>,
     ingress_gate: dreamvm_node_substrate::SelectedIngressGate,
     doorbell: Option<Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>>,
+    owner_wake: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// Exact child lifecycle request rejected by the scheduler ingress lane.
@@ -1675,9 +1670,7 @@ impl ChildRequestSender {
         request: SpawnChildRequest,
     ) -> Result<(), SpawnChildRequest> {
         self.sender.send(request).map_err(|error| error.0)?;
-        if let Some(doorbell) = &self.doorbell {
-            doorbell.ring();
-        }
+        self.notify_owner();
         Ok(())
     }
 
@@ -1691,6 +1684,7 @@ impl ChildRequestSender {
             sender,
             ingress_gate,
             doorbell: None,
+            owner_wake: None,
         }
     }
 
@@ -1702,6 +1696,21 @@ impl ChildRequestSender {
     ) -> Self {
         self.doorbell = Some(doorbell);
         self
+    }
+
+    /// Reuse the owning kernel's ingress wake for accepted lifecycle work.
+    pub(crate) fn with_owner_wake(mut self, wake: Arc<tokio::sync::Notify>) -> Self {
+        self.owner_wake = Some(wake);
+        self
+    }
+
+    fn notify_owner(&self) {
+        if let Some(doorbell) = &self.doorbell {
+            doorbell.ring();
+        }
+        if let Some(wake) = &self.owner_wake {
+            wake.notify_one();
+        }
     }
 
     /// Queue one request before scheduler shutdown seals the lifecycle lane.
@@ -1732,9 +1741,7 @@ impl ChildRequestSender {
                 }
             });
             if accepted == Some(true) {
-                if let Some(doorbell) = &self.doorbell {
-                    doorbell.ring();
-                }
+                self.notify_owner();
                 Ok(())
             } else {
                 Err(ChildRequestEnqueueError(Box::new(pending.take().expect(
@@ -1746,15 +1753,14 @@ impl ChildRequestSender {
 
     /// Run one selected child publication while shutdown admission is held
     /// open, without recursively acquiring the shared ingress gate.
-    fn with_open_raw<R>(
+    /// The closure reports whether its raw enqueue actually publishes work.
+    fn with_open_raw(
         &self,
-        publish: impl FnOnce(&std::sync::mpsc::Sender<SpawnChildRequest>) -> R,
-    ) -> Option<R> {
+        publish: impl FnOnce(&std::sync::mpsc::Sender<SpawnChildRequest>) -> bool,
+    ) -> Option<bool> {
         let result = self.ingress_gate.with_open(|| publish(&self.sender));
-        if result.is_some()
-            && let Some(doorbell) = &self.doorbell
-        {
-            doorbell.ring();
+        if result == Some(true) {
+            self.notify_owner();
         }
         result
     }
@@ -4090,6 +4096,9 @@ impl ResidentRuntimeSlot {
                         unreachable!("a rejected late close returns the same request")
                     };
                     settle_disconnected_child_close(reason, ticket);
+                    false
+                } else {
+                    true
                 }
             });
             if opened.is_none() {
@@ -4552,6 +4561,7 @@ impl ResidentRuntimeSlot {
             )
             .with_retired_release(cleanup.retired_release);
             let rejected = raw.send(request).err().map(|error| error.0);
+            let accepted = rejected.is_none();
             drop(slot);
             if let Some(rejected) = rejected {
                 let SpawnChildRequest(SpawnChildRequestKind::Close { reason, ticket, .. }) =
@@ -4562,6 +4572,7 @@ impl ResidentRuntimeSlot {
                 settle_disconnected_child_close(reason, ticket);
             }
             published = Some((claim, runtime));
+            accepted
         });
         if opened.is_none() {
             return Err(pending_reason
@@ -5252,12 +5263,11 @@ pub(crate) struct SelectedBeamBirthAcknowledgement {
     pub(crate) trace_flags: Option<u32>,
 }
 
-/// Existing target lane paired with its owner's existing wake notification.
+/// Existing target lane carrying its owner's publication wake.
 #[cfg(feature = "beam")]
 #[derive(Clone)]
 pub(crate) struct SelectedBeamBirthRoute {
     pub(crate) sender: ChildRequestSender,
-    pub(crate) wake: Arc<tokio::sync::Notify>,
 }
 
 #[cfg(test)]
@@ -5284,6 +5294,38 @@ mod tests {
 
     impl dreamvm_rust_process::RustProcess for IdleProcess {
         fn handle_message_owned(&mut self, _msg: OwnedTerm) {}
+    }
+
+    #[test]
+    fn child_sender_alone_wakes_a_parked_process_kernel() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("the ingress wake test runtime starts");
+        let _entered = runtime.enter();
+        let mut kernel = crate::ProcessKernel::new();
+        let sender = kernel.spawn_child_sender();
+        let plan = ChildPlan::new(
+            SpawnOpts::default(),
+            Box::new(|admission, _receiver| {
+                admission.seat_rust_process(IdleProcess, ChildConfig::new("wake-child"))
+            }),
+        );
+        let (request, _reply) = SpawnChildRequest::new_blocking(plan);
+        std::thread::spawn(move || sender.send(request).expect("the child lane remains open"))
+            .join()
+            .expect("the child producer publishes its request");
+
+        // Publication before park retains a permit when the child lane is
+        // the kernel's only off-owner producer.
+        let started = std::time::Instant::now();
+        kernel.park_for_io_public(10_000);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "child publication wakes its owner before the idle backstop"
+        );
+        assert!(kernel.take_one_spawn_child_request().is_some());
     }
 
     struct DropTrackedProcess(Arc<AtomicUsize>);

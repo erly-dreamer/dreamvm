@@ -580,10 +580,12 @@ impl ProcessKernel {
     /// Clone the scheduler-thread child-spawn sender.
     #[must_use]
     pub fn spawn_child_sender(&self) -> crate::spawn_child::ChildRequestSender {
+        self.external_ingress_active.store(true, Ordering::Relaxed);
         let sender = crate::spawn_child::ChildRequestSender::new(
             self.spawn_child_tx.clone(),
             self.selected_ingress_gate.clone(),
-        );
+        )
+        .with_owner_wake(Arc::clone(&self.external_ingress_notify));
         match &self.scheduler_doorbell {
             Some(doorbell) => sender.with_doorbell(Arc::clone(doorbell)),
             None => sender,
@@ -705,12 +707,9 @@ impl ProcessKernel {
                     self.retained_spawn_child_request = Some(request);
                     return None;
                 };
-                match route.sender.forward_admitted(request) {
-                    Ok(()) => route.wake.notify_one(),
-                    Err(error) => {
-                        self.retained_spawn_child_request = Some(error);
-                        return None;
-                    }
+                if let Err(error) = route.sender.forward_admitted(request) {
+                    self.retained_spawn_child_request = Some(error);
+                    return None;
                 }
             }
         }

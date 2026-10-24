@@ -265,6 +265,7 @@ fn native_only_fiber_request_deadlines_wake_before_the_idle_backstop() {
     let (single_done_tx, single_done_rx) = std::sync::mpsc::sync_channel(1);
     let (group_started_tx, group_started_rx) = std::sync::mpsc::sync_channel(1);
     let (group_done_tx, group_done_rx) = std::sync::mpsc::sync_channel(1);
+    let spawn_started = std::time::Instant::now();
     vm.node()
         .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
             assert!(matches!(
@@ -301,6 +302,10 @@ fn native_only_fiber_request_deadlines_wake_before_the_idle_backstop() {
             Ok(())
         }))
         .expect("Fiber starts");
+    assert!(
+        spawn_started.elapsed() < PROGRESS_DEADLINE,
+        "child admission, activation and readiness wake the idle scheduler before the backstop"
+    );
 
     admitted_rx
         .recv_timeout(PROGRESS_DEADLINE)

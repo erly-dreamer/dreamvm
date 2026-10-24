@@ -312,6 +312,106 @@ fn classify_owned<T: Decode>(source: dreamvm_term::OwnedTerm) -> Delivery<T> {
     panic!("selected delivery exceeded the existing call drive bound")
 }
 
+/// Answer one local Fiber request through the exact alias reply capability.
+fn reply_to_local_request<T: Encode + Send + 'static>(
+    sched: &Scheduler,
+    caller: &DreamPid,
+    expected_server: &DreamPid,
+    from: dreamvm_messaging::ReplyTo,
+    reply: T,
+) -> (
+    dreamvm_messaging::runtime::ReplyTarget,
+    dreamvm_messaging::SelectedNodeSource,
+) {
+    assert_eq!(
+        from.caller(),
+        caller,
+        "the From capability retains its caller"
+    );
+    let (target, source) = from
+        .into_unscoped_node_reply_source(reply)
+        .unwrap_or_else(|_| panic!("the selected Fiber reply is unscoped"));
+    let dreamvm_messaging::runtime::ReplyTarget::Alias(alias_ref) = &target else {
+        panic!("a Fiber request replies through its monitor alias");
+    };
+    assert!(
+        sched
+            .test_with_resident(caller, |process| {
+                process.rare_opt().is_some_and(|rare| {
+                    let monitored_server = match rare.monitors_out.get(alias_ref) {
+                        Some(dreamvm_process::OutgoingMonitorTarget::Pid(pid)) => {
+                            pid == expected_server
+                        }
+                        Some(dreamvm_process::OutgoingMonitorTarget::Name {
+                            resolved_local_pid: Some(pid),
+                            ..
+                        }) => pid == expected_server,
+                        _ => false,
+                    };
+                    monitored_server
+                        && rare.alias_monitors_out.get(alias_ref)
+                            == Some(&dreamvm_process::AliasMonitorMode::Demonitor)
+                })
+            })
+            .unwrap_or(false),
+        "the caller owns the active demonitor-class alias for this server"
+    );
+    (target, source)
+}
+
+/// Read the reply alias from the request that the distribution queue produced.
+fn remote_request_reply_alias(
+    sched: &Scheduler,
+    caller: &DreamPid,
+    monitor_ref: &DreamRef,
+    request_payload: dreamvm_process::ResidentOwnedSendPayload,
+    expected_seq: u32,
+) -> DreamRef {
+    let (request, _) = request_payload.into_owned_parts();
+    let from = match classify_owned::<Ping>(request) {
+        Delivery::Call { msg, from } => {
+            assert_eq!(msg, Ping { seq: expected_seq });
+            from
+        }
+        _ => panic!("the distribution send contains the admitted gen_call"),
+    };
+    assert_eq!(
+        from.caller(),
+        caller,
+        "the wire From retains the caller pid"
+    );
+    let (from_pid, reply_ref, reply_tag, alias) = from
+        .into_unscoped_wire_parts()
+        .unwrap_or_else(|_| panic!("the selected distribution reply is unscoped"));
+    assert_eq!(&from_pid, caller, "the request tag names the sending Fiber");
+    assert!(alias, "the monitored request carries an alias reply tag");
+    assert_eq!(
+        &reply_ref, monitor_ref,
+        "the tag shares the monitor reference"
+    );
+    assert!(
+        sched
+            .test_with_resident(caller, |process| {
+                process.rare_opt().is_some_and(|rare| {
+                    rare.monitors_out.contains_key(&reply_ref)
+                        && rare.alias_monitors_out.get(&reply_ref)
+                            == Some(&dreamvm_process::AliasMonitorMode::Demonitor)
+                })
+            })
+            .unwrap_or(false),
+        "the From ref is the caller's active demonitor-class alias"
+    );
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(reply_tag).expect("project the exact reply tag"),
+        erly_etf::Term::List {
+            elements: vec![erly_etf::Term::Atom(erly_symbols::Atom::known("alias"))],
+            tail: Box::new(erly_etf::Term::Reference(monitor_ref.to_erly())),
+        },
+        "the wire From contains the OTP [alias | Ref] shape"
+    );
+    reply_ref
+}
+
 fn spawn_fiber(sched: &mut Scheduler, fiber: FiberFuture) -> DreamPid {
     spawn_dream_fiber(sched, fiber)
 }
@@ -408,13 +508,17 @@ fn drive_until_exit(
     None
 }
 
-fn inject_remote_pong(sched: &mut Scheduler, target: &DreamPid, reference: &DreamRef, seq: u32) {
-    let reference = reference.clone();
+/// Deliver a remote gen:reply through the caller's actual process alias.
+fn inject_remote_pong(sched: &mut Scheduler, alias_ref: &DreamRef, seq: u32) {
+    let reply_alias = alias_ref.clone();
+    let tag_ref = reply_alias.clone();
     let producer = spawn_fiber(
         sched,
         FiberFuture::from_body(build("remote-reply-input"), move |_| {
             TrapCompletion::Resume(dreamvm_error::resume::return_build(move |builder| {
-                let tag = builder.reference(reference)?;
+                let alias = builder.atom(erly_symbols::Atom::known("alias"))?;
+                let reference = builder.reference(tag_ref)?;
+                let tag = builder.cons(alias, reference)?;
                 let pong_tag = builder.atom(erly_symbols::Atom::known("pong"))?;
                 let seq = builder.small(i64::from(seq))?;
                 let pong = builder.tuple(&[pong_tag, seq])?;
@@ -429,14 +533,14 @@ fn inject_remote_pong(sched: &mut Scheduler, target: &DreamPid, reference: &Drea
     assert!(matches!(reason, SchedulerExitReason::Normal));
     sched
         .dist_inbox_sender()
-        .push(dreamvm_resources::DistEvent::Send {
-            to: target.clone(),
+        .push(dreamvm_resources::DistEvent::AliasSend {
+            alias: reply_alias,
             message: dreamvm_resources::OwnedMessageEnvelope::new(
                 payload,
                 dreamvm_resources::StagedToken::Reset,
                 false,
                 dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
-                    "undefined",
+                    "peer@host",
                 )),
             ),
         });
@@ -718,7 +822,7 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
     let envelope = envelope.expect("the fiber's call never reached the server mailbox");
 
     // The server unwraps the request with the REAL classify and answers through
-    // the REAL ReplyTo wire (plain form -> the caller pid).
+    // the exact monitor-alias capability carried by its From tag.
     let from = match classify_owned::<Ping>(envelope) {
         Delivery::Call { msg, from } => {
             assert_eq!(msg, Ping { seq: 7 }, "classify decodes the typed request");
@@ -726,17 +830,7 @@ fn fiber_call_wires_out_gen_call_and_resumes_with_typed_reply() {
         }
         _ => panic!("the $gen_call must classify as Delivery::Call"),
     };
-    let (target, source) = from
-        .into_unscoped_node_reply_source(Pong { seq: 7 })
-        .unwrap_or_else(|_| panic!("the selected envelope produces an unbound reply"));
-    assert_eq!(
-        match &target {
-            dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => Some(pid.to_erly()),
-            _ => None,
-        },
-        Some(client.to_erly()),
-        "the envelope From carries the fiber's own pid (the poller's self)"
-    );
+    let (target, source) = reply_to_local_request(&sched, &client, &server, from, Pong { seq: 7 });
     sched
         .host_op_sender()
         .send_selected_reply_source(server.clone(), target, source)
@@ -839,15 +933,12 @@ fn fiber_call_routes_to_a_registered_server_on_a_sibling_scheduler() {
         }
         _ => panic!("the sibling server receives a $gen_call"),
     };
-    let (target, source) = from
-        .into_unscoped_node_reply_source(Pong { seq: 11 })
-        .unwrap_or_else(|_| panic!("the selected server reply is unscoped"));
-    assert_eq!(
-        match &target {
-            dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => Some(pid.to_erly()),
-            _ => None,
-        },
-        Some(fiber.to_erly())
+    let (target, source) = reply_to_local_request(
+        &scheds[CALLER_SCHED],
+        &fiber,
+        &server,
+        from,
+        Pong { seq: 11 },
     );
     scheds[SERVER_SCHED]
         .host_op_sender()
@@ -1065,16 +1156,7 @@ fn fiber_global_call_runs_the_real_resolver_then_monitored_gen_call() {
         }
         other => panic!("expected the resolved gen_call envelope, got {other:?}"),
     };
-    let (target, source) = from
-        .into_unscoped_node_reply_source(Pong { seq: 19 })
-        .unwrap_or_else(|_| panic!("the selected server reply is unscoped"));
-    assert_eq!(
-        match &target {
-            dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => Some(pid.to_erly()),
-            _ => None,
-        },
-        Some(fiber.to_erly())
-    );
+    let (target, source) = reply_to_local_request(&sched, &fiber, &server, from, Pong { seq: 19 });
     sched
         .host_op_sender()
         .send_selected_reply_source(server.clone(), target, source)
@@ -1974,6 +2056,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
     let (mut monitors, mut sends) = claim_remote_calls(&mut sched, &distributed, &fiber_pid, 1);
     let monitor = monitors.pop().expect("the name-target monitor is queued");
     let send = sends.pop().expect("the registered-name request is queued");
+    assert_eq!(monitor.watcher, local_pid(&sched, &fiber_pid));
     assert!(
         matches!(
             &monitor.target,
@@ -1984,15 +2067,18 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
         "the monitor retains its remote registered-name target"
     );
 
+    let (send_target, send_from, request_payload) = send.into_parts();
     assert!(matches!(
-        send.target(),
+        &send_target,
         DistSendTarget::RegName { name, node, priority: false }
             if name.atom() == &service && node.atom().as_str() == remote_node.as_str()
     ));
+    assert_eq!(send_from, local_pid(&sched, &fiber_pid));
+    let reply_alias =
+        remote_request_reply_alias(&sched, &fiber_pid, &monitor.ref_, request_payload, 7);
+    inject_remote_pong(&mut sched, &reply_alias, 7);
 
-    inject_remote_pong(&mut sched, &fiber_pid, &monitor.ref_, 7);
-
-    let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
+    let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 20_000)
         .expect("the registered-name call resumes on its reply");
     assert!(matches!(reason, SchedulerExitReason::Normal));
     let demonitors = distributed.outbox(&mut sched).take_demonitors();
@@ -2210,11 +2296,11 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
         "the request must target the monitored remote pid"
     );
 
-    drop(request_payload);
+    let reply_alias =
+        remote_request_reply_alias(&sched, &fiber_pid, &monitors[0].ref_, request_payload, 7);
+    inject_remote_pong(&mut sched, &reply_alias, 7);
 
-    inject_remote_pong(&mut sched, &fiber_pid, &monitors[0].ref_, 7);
-
-    let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 200_000)
+    let (reason, _) = drive_until_exit(&mut sched, &fiber_pid, 20_000)
         .expect("the remote call must resume on its reply");
     assert!(matches!(reason, SchedulerExitReason::Normal));
     let demonitors = distributed.outbox(&mut sched).take_demonitors();
@@ -2736,10 +2822,7 @@ fn answer_envelope<T: Encode + Send + 'static>(
         }
         _ => panic!("the scattered request must classify as Delivery::Call"),
     };
-    let (target, source) = from
-        .into_unscoped_node_reply_source(reply)
-        .unwrap_or_else(|_| panic!("the selected scattered reply is unscoped"));
-    assert!(matches!(&target, dreamvm_messaging::runtime::ReplyTarget::Pid(pid) if pid == client));
+    let (target, source) = reply_to_local_request(sched, client, server, from, reply);
     sched
         .host_op_sender()
         .send_selected_reply_source(server.clone(), target, source)
@@ -3132,10 +3215,13 @@ fn fiber_pg_monitor_subscribes_and_classifies_a_join_delta() {
         .vm_identity_domain()
         .mint_ref([7, 0, 0])
         .expect("the subscription reference belongs to this VM");
-    let (target, source) = from
-        .into_unscoped_node_reply_source((sub_ref.clone(), vec![member.clone()]))
-        .unwrap_or_else(|_| panic!("the selected subscribe reply is unscoped"));
-    assert!(matches!(&target, dreamvm_messaging::runtime::ReplyTarget::Pid(pid) if pid == &fiber));
+    let (target, source) = reply_to_local_request(
+        &sched,
+        &fiber,
+        &scope,
+        from,
+        (sub_ref.clone(), vec![member.clone()]),
+    );
     sched
         .host_op_sender()
         .send_selected_reply_source(scope.clone(), target, source)

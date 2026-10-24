@@ -411,13 +411,9 @@ fn wire_scheduler_refs(
     let beam_birth_routes: Arc<[crate::spawn_child::SelectedBeamBirthRoute]> = Arc::from(
         scheds
             .iter()
-            .zip(notifies.iter())
-            .map(
-                |(scheduler, wake)| crate::spawn_child::SelectedBeamBirthRoute {
-                    sender: scheduler.spawn_child_sender(),
-                    wake: Arc::clone(wake),
-                },
-            )
+            .map(|scheduler| crate::spawn_child::SelectedBeamBirthRoute {
+                sender: scheduler.spawn_child_sender(),
+            })
             .collect::<Vec<_>>(),
     );
     let query_senders: Vec<_> = scheds

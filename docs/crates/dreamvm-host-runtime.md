@@ -504,7 +504,11 @@ The bridge owns the BEAM-visible pid and mailbox. Off-scheduler host state asks
 the scheduler to send, reply, register, exit, or manage timers through queued
 effects. An explicit query channel covers the small set of authoritative reads
 that cannot be answered from host-owned state. An idle scheduler is notified
-when new effects arrive.
+when new effects arrive. Accepted child admission, activation, readiness and
+cleanup requests notify that same ingress wake after publication. Their
+existing lifecycle lane and shutdown gate retain ownership while the driver
+is parked. Minting the child sender activates the kernel's existing ingress
+wait, including when no host-effect sender exists.
 
 Typed and raw call handlers can suspend through one owned apply action. The
 existing shared native endpoint submits the same target/arguments/caught

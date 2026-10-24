@@ -996,7 +996,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             lifecycle,
             requester,
             requester_directory: self.context.state.pid_directory_handle(),
-            target_wake: route.wake.clone(),
             proc_routes,
             trace_inheritance,
             parent_seq_trace,
@@ -1111,7 +1110,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let (request, receiver) = SpawnChildRequest::selected_beam_birth(source);
                 match route.sender.send(request) {
                     Ok(()) => {
-                        route.wake.notify_one();
                         pending.phase = Phase::AwaitTarget(receiver);
                     }
                     Err(error) => {
