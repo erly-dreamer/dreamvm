@@ -3109,6 +3109,8 @@ mod tests {
         );
         assert_eq!(closes.load(Ordering::SeqCst), 0);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(manifest_domain.conservation().acquired.resource, 1);
+        assert_eq!(manifest_domain.conservation().released.resource, 0);
         let empty = super::super::persistent_term_store::ResidentPersistentTermStoreVersion::new(
             domain.clone(),
         );
@@ -3117,6 +3119,10 @@ mod tests {
             .unwrap()
             .into_version()
             .unwrap();
+        // Publication copies the resource shell into the canonical binding
+        // area and retires the original Fragment's manifest owner.
+        assert_eq!(manifest_domain.conservation().acquired.resource, 2);
+        assert_eq!(manifest_domain.conservation().released.resource, 1);
         let mut info = version.begin_info();
         loop {
             match info.resume(1).unwrap() {
@@ -3142,8 +3148,8 @@ mod tests {
         drop(info);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(weak.upgrade().is_none());
-        assert_eq!(manifest_domain.conservation().acquired.resource, 1);
-        assert_eq!(manifest_domain.conservation().released.resource, 1);
+        assert_eq!(manifest_domain.conservation().acquired.resource, 2);
+        assert_eq!(manifest_domain.conservation().released.resource, 2);
     }
 
     #[test]

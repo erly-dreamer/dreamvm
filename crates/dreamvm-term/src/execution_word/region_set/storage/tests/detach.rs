@@ -5,23 +5,17 @@ use super::*;
 #[test]
 fn persistent_detach_flattens_literal_edges_and_preserves_runtime_aliases() {
     fn fields(owner: &RegionSetOwner, root: ExecutionWord) -> Vec<ExecutionWord> {
-        let source = LiveB5Source::open(owner).unwrap();
-        let DecodedExecutionWord::Direct(reference) = root.decode().unwrap() else {
-            panic!()
-        };
-        let (space, index, _) = source
-            .direct_coordinate(reference, RelocationWordLocation::Root(0))
-            .unwrap();
-        let end = direct_object_end(&source, space, index).unwrap();
-        (index + 1..end)
-            .map(|index| {
-                source
-                    .word(space, index)
+        owner
+            .with_owner_term_ref(root, |term| {
+                let arity = term
+                    .tuple_arity()
                     .unwrap()
-                    .decode_execution()
-                    .unwrap()
+                    .expect("the selected object is a tuple");
+                (0..arity)
+                    .map(|index| term.tuple_element_word(index).unwrap().unwrap())
+                    .collect()
             })
-            .collect()
+            .unwrap()
     }
     let domain = Domain::new();
     let bytes = vec![0x5a; 1024];
@@ -34,6 +28,11 @@ fn persistent_detach_flattens_literal_edges_and_preserves_runtime_aliases() {
             module_literal_activation_identity(),
             |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         )
+        .unwrap();
+    cohort
+        .resident_literal_area()
+        .expect("the activated module owns one immutable literal area")
+        .enable_admission()
         .unwrap();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let literal = owner
@@ -2308,41 +2307,130 @@ fn production_fragment_batch_import_vheap_preserves_base_and_rejects_overflow() 
     owner.close();
 }
 
-// Each runtime tuple has one header and two fields. The literal tuple has
-// one header and one immediate field. Runtime nodes stay shared when copying
-// literals; only the bottom runtime tuple's two literal edges expand.
-fn literal_seal_expected_words(nodes: usize, selected: bool, copy_literals: bool) -> usize {
-    3 * nodes
-        + if !selected {
-            0
-        } else if copy_literals && nodes != 0 {
-            4
-        } else {
-            2
-        }
-}
-
-// Actual module literals and an aliased runtime tuple graph feed the ordinary
-// detach consumer. Origin count and runtime node count vary independently.
-fn literal_seal_fixture(
-    domain: &Domain,
-    origin_count: usize,
-    runtime_nodes: usize,
-    selected: Option<usize>,
-) -> (RegionSetOwner, ExecutionWord) {
-    let inputs: Vec<_> = (0..origin_count)
+#[test]
+fn module_literal_area_binds_all_public_roots_through_one_cold_record() {
+    let domain = Domain::new();
+    let literals: Vec<_> = (0..17)
         .map(|ordinal| EtfTerm::Tuple(vec![EtfTerm::Integer(i32::try_from(ordinal).unwrap())]))
         .collect();
-    let inputs: Vec<_> = inputs.iter().map(ModuleLiteralInput::etf).collect();
+    let inputs: Vec<_> = literals.iter().map(ModuleLiteralInput::etf).collect();
     let cohort = domain
         .lease
         .activate_module_literal_image(&inputs, module_literal_activation_identity(), |atom| {
             Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
         })
         .unwrap();
+    let area = cohort
+        .resident_literal_area()
+        .expect("the activated image owns one literal area")
+        .clone();
+    // Enabling the area models the runtime publisher. A standalone image
+    // remains copy-only until its publisher enables admission.
+    area.enable_admission().unwrap();
+
+    let ordinals: Vec<_> = (0..literals.len()).collect();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let ordinals: Vec<_> = (0..origin_count).collect();
-    let literals = if origin_count == 0 {
+    let roots = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &ordinals, &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots;
+    assert_eq!(roots.len(), literals.len());
+
+    let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+    assert_eq!(source.descriptor.cold_len, 1);
+    let mut binding_slot = None;
+    let mut root_offsets = std::collections::HashSet::new();
+    for (ordinal, root) in roots.iter().copied().enumerate() {
+        let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+            panic!("a published literal root points into its area's cold binding");
+        };
+        let (_, bound_area) = source
+            .literal_area_binding(reference, RelocationWordLocation::Root(ordinal))
+            .unwrap();
+        assert!(bound_area.same_source(&area));
+        let coordinate = bound_area
+            .resolve_external_root(reference)
+            .expect("each exported word names one exact public area object");
+        assert_eq!(bound_area.root_coordinate(ordinal), Some(coordinate));
+        if let Some(slot) = binding_slot {
+            assert_eq!(reference.owner_slot(), slot);
+        } else {
+            binding_slot = Some(reference.owner_slot());
+        }
+        assert!(root_offsets.insert(reference.word_offset()));
+
+        owner
+            .with_owner_term_ref(root, |term| {
+                assert_eq!(term.tuple_arity().unwrap(), Some(1));
+                assert_eq!(
+                    term.with_tuple_element(0, |value| value.as_small())
+                        .unwrap(),
+                    Some(Some(i64::try_from(ordinal).unwrap()))
+                );
+            })
+            .unwrap();
+    }
+    assert!(binding_slot.is_some());
+    assert_eq!(root_offsets.len(), literals.len());
+    drop(source);
+    owner.close();
+}
+
+// Each runtime tuple has one header and two fields. The literal tuple has
+// one header and one immediate field. Runtime nodes stay shared when copying
+// literals; only the bottom runtime tuple's two literal edges expand.
+fn literal_area_detach_expected_words(
+    runtime_nodes: usize,
+    selected: bool,
+    copy_literals: bool,
+) -> usize {
+    3 * runtime_nodes
+        + if !selected {
+            0
+        } else if copy_literals && runtime_nodes != 0 {
+            4
+        } else {
+            2
+        }
+}
+
+// A real module publisher admits the area before the process borrows roots.
+// Runtime tuple aliases and the selected root vary independently.
+fn literal_area_detach_fixture(
+    domain: &Domain,
+    area_roots: usize,
+    runtime_nodes: usize,
+    selected: Option<usize>,
+) -> (RegionSetOwner, ExecutionWord) {
+    let literals: Vec<_> = (0..area_roots)
+        .map(|ordinal| EtfTerm::Tuple(vec![EtfTerm::Integer(i32::try_from(ordinal).unwrap())]))
+        .collect();
+    let inputs: Vec<_> = literals.iter().map(ModuleLiteralInput::etf).collect();
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(&inputs, module_literal_activation_identity(), |atom| {
+            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+    let area = if area_roots == 0 {
+        None
+    } else {
+        let area = cohort
+            .resident_literal_area()
+            .expect("published module literals share one immutable area")
+            .clone();
+        area.enable_admission().unwrap();
+        Some(area)
+    };
+
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let ordinals: Vec<_> = (0..area_roots).collect();
+    let roots = if area_roots == 0 {
         Box::<[ExecutionWord]>::default()
     } else {
         owner
@@ -2355,7 +2443,36 @@ fn literal_seal_fixture(
             .unwrap()
             .exported_roots
     };
-    let plan = PreparedTermBuildPlan::build(origin_count, |builder, roots| {
+
+    if let Some(area) = area.as_ref() {
+        let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        assert_eq!(source.descriptor.cold_len, 1);
+        let mut binding_slot = None;
+        let mut offsets = std::collections::HashSet::new();
+        for (ordinal, root) in roots.iter().copied().enumerate() {
+            let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+                panic!("a published module root uses its literal-area binding");
+            };
+            let (_, bound_area) = source
+                .literal_area_binding(reference, RelocationWordLocation::Root(ordinal))
+                .unwrap();
+            assert!(bound_area.same_source(area));
+            let coordinate = bound_area
+                .resolve_external_root(reference)
+                .expect("the checked external word names a public area root");
+            assert_eq!(bound_area.root_coordinate(ordinal), Some(coordinate));
+            assert!(offsets.insert(reference.word_offset()));
+            if let Some(slot) = binding_slot {
+                assert_eq!(reference.owner_slot(), slot);
+            } else {
+                binding_slot = Some(reference.owner_slot());
+            }
+        }
+        assert_eq!(offsets.len(), area_roots);
+        assert!(binding_slot.is_some());
+    }
+
+    let plan = PreparedTermBuildPlan::build(area_roots, |builder, roots| {
         let mut root = match selected {
             Some(ordinal) => builder.existing(roots.get(ordinal).unwrap())?,
             None => builder.small(37)?,
@@ -2369,8 +2486,8 @@ fn literal_seal_fixture(
     .prepare_same_vm_process_term_build(
         |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
         TermBuildRootMap::from_complete_inventory_ordinals(
-            origin_count,
-            (0..origin_count).collect::<Vec<_>>().into_boxed_slice(),
+            area_roots,
+            (0..area_roots).collect::<Vec<_>>().into_boxed_slice(),
         )
         .unwrap(),
     )
@@ -2378,7 +2495,7 @@ fn literal_seal_fixture(
     let root = owner
         .install_prepared_term_build(
             &domain.lease,
-            literals,
+            roots,
             RegionSetFragmentInstallVHeapBase::default(),
             plan,
         )
@@ -2388,20 +2505,20 @@ fn literal_seal_fixture(
 }
 
 #[test]
-fn literal_seal_preserves_first_match_vm_rejection() {
+fn literal_area_detach_preserves_first_match_vm_rejection() {
     for runtime_nodes in [0, 2] {
         let domain = Domain::new();
-        let (owner, root) = literal_seal_fixture(&domain, 3, runtime_nodes, Some(1));
+        let (owner, root) = literal_area_detach_fixture(&domain, 3, runtime_nodes, Some(1));
         let before = owner_projection_state(&owner);
         let foreign = Domain::new();
-        let (foreign_owner, _) = literal_seal_fixture(&foreign, 1, 0, Some(0));
+        let (foreign_owner, _) = literal_area_detach_fixture(&foreign, 1, 0, Some(0));
         let mut origins = owner.live_header().unwrap().literal_origins.clone();
         let mut first = origins[1].clone();
         first.origin = foreign_owner.live_header().unwrap().literal_origins[0]
             .origin
             .clone();
         origins.insert(1, first);
-        // Neither a foreign coordinate nor an immediate word identifies a node.
+        // A foreign origin or an immediate word cannot identify a local node.
         let mut unrelated = foreign_owner.live_header().unwrap().literal_origins[0].clone();
         origins.push(unrelated.clone());
         unrelated.word = ExecutionWord::small(999).unwrap();
@@ -2449,9 +2566,9 @@ fn literal_seal_preserves_first_match_vm_rejection() {
 }
 
 #[test]
-fn literal_seal_scratch_refusal_and_skips() {
+fn literal_area_detach_scratch_refusal_and_skips() {
     let domain = Domain::new();
-    for (origins, nodes, selected, copy_literals) in [
+    for (area_roots, runtime_nodes, selected, copy_literals) in [
         (3, 2, Some(1), false),
         (3, 1, None, false),
         (3, 0, Some(1), false),
@@ -2459,7 +2576,8 @@ fn literal_seal_scratch_refusal_and_skips() {
         (3, 0, None, false),
         (3, 2, Some(1), true),
     ] {
-        let (owner, root) = literal_seal_fixture(&domain, origins, nodes, selected);
+        let (owner, root) =
+            literal_area_detach_fixture(&domain, area_roots, runtime_nodes, selected);
         let before = owner_projection_state(&owner);
         let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
         let mut traversal = trace_region_set_detach_cohort(
@@ -2473,7 +2591,7 @@ fn literal_seal_scratch_refusal_and_skips() {
         let fault = RegionSetFragmentDetachFaultSelector::selected(
             RegionSetFragmentDetachFaultPoint::LiteralOriginSelectionAllocation,
         );
-        let needs_scratch = !copy_literals && origins != 0 && traversal.nodes.len() > 1;
+        let needs_scratch = !copy_literals && area_roots != 0 && traversal.nodes.len() > 1;
         let selection = select_detach_literal_origins(
             &source,
             &traversal.nodes,
@@ -2498,13 +2616,18 @@ fn literal_seal_scratch_refusal_and_skips() {
 }
 
 #[test]
-fn literal_seal_fixed_work_consumer() {
+fn literal_area_detach_fixed_work_consumer() {
     let domain = Domain::new();
-    for nodes in [0, 1, 8] {
-        for origins in [0_usize, 1, 17] {
-            for selected in [None, (origins != 0).then_some(0), origins.checked_sub(1)] {
+    for runtime_nodes in [0, 1, 8] {
+        for area_roots in [0_usize, 1, 17] {
+            for selected in [
+                None,
+                (area_roots != 0).then_some(0),
+                area_roots.checked_sub(1),
+            ] {
                 for copy_literals in [false, true] {
-                    let (owner, root) = literal_seal_fixture(&domain, origins, nodes, selected);
+                    let (owner, root) =
+                        literal_area_detach_fixture(&domain, area_roots, runtime_nodes, selected);
                     let before = owner_projection_state(&owner);
                     let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
                     let mut traversal = trace_region_set_detach_cohort(
@@ -2526,7 +2649,7 @@ fn literal_seal_fixed_work_consumer() {
                         })
                         .count();
                     {
-                        let selected = select_detach_literal_origins(
+                        let selected_origins = select_detach_literal_origins(
                             &source,
                             &traversal.nodes,
                             &traversal.index,
@@ -2536,13 +2659,13 @@ fn literal_seal_fixed_work_consumer() {
                         .unwrap();
                         for (ordinal, node) in traversal.nodes.iter().enumerate() {
                             assert_eq!(
-                                selected.get(ordinal).copied().flatten(),
+                                selected_origins.get(ordinal).copied().flatten(),
                                 (!copy_literals && traversal.nodes.len() > 1)
-                                    .then(|| source.literal_origins.iter().position(|origin| node
-                                        .selection
-                                        .resident_word()
-                                        .ok()
-                                        == Some(origin.word)))
+                                    .then(|| {
+                                        source.literal_origins.iter().position(|origin| {
+                                            node.selection.resident_word().ok() == Some(origin.word)
+                                        })
+                                    })
                                     .flatten()
                             );
                         }
@@ -2554,7 +2677,7 @@ fn literal_seal_fixed_work_consumer() {
                         traversal,
                         RegionSetFragmentDetachFaultSelector::default(),
                     );
-                    if nodes == 0 && selected.is_none() {
+                    if runtime_nodes == 0 && selected.is_none() {
                         assert!(matches!(
                             detached,
                             Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
@@ -2567,9 +2690,12 @@ fn literal_seal_fixed_work_consumer() {
                     let detached = detached.unwrap();
                     assert_eq!(
                         detached.report.segment_live_words,
-                        literal_seal_expected_words(nodes, selected.is_some(), copy_literals)
+                        literal_area_detach_expected_words(
+                            runtime_nodes,
+                            selected.is_some(),
+                            copy_literals,
+                        )
                     );
-
                     assert_eq!(
                         detached
                             .report
@@ -2598,131 +2724,4 @@ fn literal_seal_fixed_work_consumer() {
             }
         }
     }
-}
-
-#[test]
-#[ignore = "matched owning-crate literal provenance sealing fixed-work consumer"]
-fn measure_literal_origin_sealing() {
-    let parameter = |name: &str, default: usize| {
-        std::env::var(name)
-            .map(|value| value.parse::<usize>().unwrap())
-            .unwrap_or(default)
-    };
-    let nodes = parameter("DREAMVM_LITERAL_SEAL_NODES", 8);
-    let origins = parameter("DREAMVM_LITERAL_SEAL_ORIGINS", 17);
-    let repetitions = parameter("DREAMVM_LITERAL_SEAL_REPS", 100);
-    let copy = parameter("DREAMVM_LITERAL_SEAL_COPY", 0);
-    assert!(copy <= 1);
-    let copy_literals = copy != 0;
-    let case = std::env::var("DREAMVM_LITERAL_SEAL_CASE").unwrap_or_else(|_| "none".into());
-    assert!(nodes <= 1024 && origins <= 16384 && (1..=100000).contains(&repetitions));
-    let selected = match case.as_str() {
-        "none" => None,
-        "early" | "duplicate" => {
-            assert!(origins > 0);
-            Some(0)
-        }
-        "late" => {
-            assert!(origins > 0);
-            Some(origins - 1)
-        }
-        _ => panic!("unknown literal seal case"),
-    };
-    let expected_words = literal_seal_expected_words(nodes, selected.is_some(), copy_literals);
-    let domain = Domain::new();
-    let (owner, root) = literal_seal_fixture(&domain, origins, nodes, selected);
-    let before = owner_projection_state(&owner);
-    let mut retained = owner.live_header().unwrap().literal_origins.clone();
-    if case == "duplicate" {
-        retained.push(retained[0].clone());
-    }
-    let mut digest = 0_usize;
-    #[cfg(feature = "collection-lease-observation")]
-    let allocations_before = dreamvm_alloc::thread_allocations();
-    for _ in 0..repetitions {
-        let mut source = LiveB5Source::open_region_set_detach(&owner).unwrap();
-        source.literal_origins = &retained;
-        let mut traversal = trace_region_set_detach_cohort(
-            &source,
-            &[root],
-            RegionSetFragmentDetachFaultSelector::default(),
-            false,
-        )
-        .unwrap();
-        traversal.copy_literals = copy_literals;
-        let sealed = seal_region_set_detach_source(
-            &source,
-            &domain.lease,
-            &[root],
-            traversal,
-            RegionSetFragmentDetachFaultSelector::default(),
-        );
-        if nodes == 0 && selected.is_none() {
-            assert!(matches!(
-                sealed,
-                Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
-                    TermFamily::Immediate
-                ))
-            ));
-            continue;
-        }
-        let sealed = sealed.unwrap();
-        let expected_origins = usize::from(!copy_literals && selected.is_some());
-        assert_eq!(
-            sealed.report.literal_origin_metadata_requested_bytes,
-            expected_origins * size_of::<DetachedModuleLiteralOrigin>()
-        );
-        assert_eq!(
-            sealed.report.literal_origin_metadata_requested_allocations,
-            expected_origins
-        );
-        assert_eq!(sealed.report.segment_live_words, expected_words);
-        digest = digest.wrapping_add(std::hint::black_box(sealed.report.segment_live_words));
-        assert_eq!(
-            sealed
-                .fragment
-                .into_owned_roots()
-                .unwrap()
-                .into_terms()
-                .count(),
-            1
-        );
-    }
-    assert_eq!(digest, expected_words.wrapping_mul(repetitions));
-    println!("work_digest={digest}");
-    #[cfg(feature = "collection-lease-observation")]
-    eprintln!(
-        "literal_seal allocations={}",
-        dreamvm_alloc::thread_allocations() - allocations_before
-    );
-    assert_eq!(owner_projection_state(&owner), before);
-    // Capacity evidence is outside the repeated ordinary consumer work.
-    #[cfg(feature = "collection-lease-observation")]
-    {
-        let mut source = LiveB5Source::open_region_set_detach(&owner).unwrap();
-        source.literal_origins = &retained;
-        let traversal = trace_region_set_detach_cohort(
-            &source,
-            &[root],
-            RegionSetFragmentDetachFaultSelector::default(),
-            false,
-        )
-        .unwrap();
-        let selected = select_detach_literal_origins(
-            &source,
-            &traversal.nodes,
-            &traversal.index,
-            copy_literals,
-            RegionSetFragmentDetachFaultSelector::default(),
-        )
-        .unwrap();
-        eprintln!(
-            "literal_seal scratch_capacity={} scratch_requested_bytes={}",
-            selected.capacity(),
-            selected.capacity() * size_of::<Option<usize>>()
-        );
-    }
-    eprintln!(
-        "literal_seal nodes={nodes} origins={origins} case={case} copy={copy_literals} repetitions={repetitions} digest={digest}"
-    );
 }

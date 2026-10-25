@@ -2177,6 +2177,10 @@ impl PrevalidatedResidentSignalPublication {
                         .install()
                         .map_err(ResidentInboxPublicationInstallFailure::Install)?;
                     retirement_incident = commit.retirement_incident;
+                    credit.literal_area_admissions =
+                        dreamvm_gc::ProcessLiteralAreaAdmissionCustody::from_owned(
+                            commit.literal_area_admissions,
+                        );
                 }
                 ResidentSignalOwnedRoots::Batch(roles) => {
                     let mut roles = Some(roles);
@@ -2247,6 +2251,10 @@ impl PrevalidatedResidentSignalPublication {
                         }
                     };
                     retirement_incident = commit.retirement_incident;
+                    credit.literal_area_admissions =
+                        dreamvm_gc::ProcessLiteralAreaAdmissionCustody::from_owned(
+                            commit.literal_area_admissions,
+                        );
                 }
                 ResidentSignalOwnedRoots::ExitReasonAndTrace { reason, label } => {
                     let mut roles = Vec::new();
@@ -2331,6 +2339,10 @@ impl PrevalidatedResidentSignalPublication {
                         .install_import_batch()
                         .map_err(ResidentInboxPublicationInstallFailure::Install)?;
                     retirement_incident = commit.retirement_incident;
+                    credit.literal_area_admissions =
+                        dreamvm_gc::ProcessLiteralAreaAdmissionCustody::from_owned(
+                            commit.literal_area_admissions,
+                        );
                 }
             }
         } else {
@@ -4499,10 +4511,10 @@ impl Inbox {
             _thread_bound: _,
         } = publication;
         let mut priority_insert_count_units = 0;
-        let mut literal_area_admissions = dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
+        let literal_area_admissions;
         let final_state = match kind {
             SchedulerResidentInboxPostcommitKind::Message {
-                credit,
+                mut credit,
                 mut entry,
                 priority,
                 from: _,
@@ -4571,7 +4583,10 @@ impl Inbox {
                 literal_area_admissions = std::mem::take(&mut credit.literal_area_admissions);
                 final_state
             }
-            SchedulerResidentInboxPostcommitKind::Signal { credit, mut signal } => {
+            SchedulerResidentInboxPostcommitKind::Signal {
+                mut credit,
+                mut signal,
+            } => {
                 if let Signal::AliasMsg {
                     publication_epoch, ..
                 } = signal.as_mut()

@@ -17718,15 +17718,15 @@ fn prepare_canonical_fragment_map_schedule(
 
 pub(super) fn validate_fragment_copy_map_keys(
     source: &FragmentHeapCopySource,
-    root: ResolvedFragmentRoot,
+    roots: &[ResolvedFragmentRoot],
 ) -> Result<(), PersistentMapRejection> {
-    let roots = [root];
     // A copied map can use an opaque Hybrid map as a key. Resolve that
-    // semantic owner while validating this map's keys, without preparing a
-    // schedule for unrelated maps in the source graph.
+    // semantic owner while validating all copied maps' keys in one schedule.
+    // The shared schedule visits nested values once, even when many copied
+    // maps occur in one source graph.
     let _ = prepare_unreported_canonical_fragment_map_schedule(
         source,
-        &roots,
+        roots,
         FragmentMapValidationPolicy::CopyMapKeys,
         None,
         true,
@@ -17736,10 +17736,10 @@ pub(super) fn validate_fragment_copy_map_keys(
 
 /// Prepare the exact key routes needed to normalize one copied structural
 /// FlatMap whose pair count is above OTP's FlatMap limit.
-pub(super) fn prepare_fragment_copy_hamt_hashes(
+pub(super) fn prepare_fragment_copy_hamt_pairs(
     source: &FragmentHeapCopySource,
     map: ResolvedFragmentRoot,
-) -> Result<Vec<MapKeyHash64>, PersistentMapRejection> {
+) -> Result<Vec<(MapKeyHash64, FragmentStorageWord, FragmentStorageWord)>, PersistentMapRejection> {
     let roots = [map];
     let built = prepare_unreported_canonical_fragment_map_schedule(
         source,
@@ -17761,14 +17761,16 @@ pub(super) fn prepare_fragment_copy_hamt_hashes(
         return Err(PersistentMapRejection::InvalidFragmentProjection);
     }
 
-    let mut hashes = Vec::new();
-    hashes
+    let mut pairs = Vec::new();
+    pairs
         .try_reserve_exact(order.pair_count)
         .map_err(|_| PersistentMapRejection::Storage {
             stage: "copied structural HAMT key routes",
         })?;
-    let mut cursor = projection.cursor()?;
-    while let Some((key, _)) = cursor.next_pair(backing)? {
+    for ordinal in 0..order.pair_count {
+        // A large FlatMap is normalized into a HAMT, whose colliding entries
+        // use semantic key order rather than the source FlatMap's loader order.
+        let (key, value) = schedule.ordered_pair(source, map, ordinal)?;
         let semantic_source = FragmentMapSemanticSource::new(
             source,
             schedule,
@@ -17779,12 +17781,12 @@ pub(super) fn prepare_fragment_copy_hamt_hashes(
             &semantic_source,
             semantic_source.root_value()?,
         )?;
-        hashes.push(MapKeyHash64::from_raw(hash));
+        pairs.push((MapKeyHash64::from_raw(hash), key, value));
     }
-    if hashes.len() != order.pair_count || cursor.next_pair(backing)?.is_some() {
+    if pairs.len() != order.pair_count {
         return Err(PersistentMapRejection::InvalidFragmentProjection);
     }
-    Ok(hashes)
+    Ok(pairs)
 }
 
 pub(super) fn prepare_module_literal_fragment_map_schedule(

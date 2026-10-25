@@ -518,10 +518,10 @@ impl ReservedBeamProcess<'_> {
             .map_err(|_| DirectSpawnError::SystemLimit)?;
         let mut resident = Some(seat.install());
         let arguments = loop {
-            // Detach only reachable entry roots. Old unused origin records in
-            // the private heap must not keep a successfully refreshed birth
-            // waiting on an already retired binding.
-            let arguments = if argument_count == 0 {
+            // Existing claims retain permission through PID publication. Only
+            // unclaimed sources need the reachable-entry retirement recheck.
+            let has_literal_area_admissions = publication.has_literal_area_admissions();
+            let arguments = if argument_count == 0 || has_literal_area_admissions {
                 None
             } else {
                 resident
@@ -541,17 +541,10 @@ impl ReservedBeamProcess<'_> {
                             .expect("the original entry prefix remains reserved")
                     })?
             };
-            if publication.has_literal_area_admissions()
-                && let Some(arguments) = arguments.take()
-                && let Some(incident) =
-                    crate::process_kernel::retire_selected_send_values(arguments.into_exact_terms())
-            {
-                crate::host_attachment::retire_panic_contained(incident);
-            }
             let mut retired = false;
             let published = publication.try_publish_if_with_claim(
                 &mut || {
-                    if !publication.has_literal_area_admissions()
+                    if !has_literal_area_admissions
                         && arguments
                             .as_ref()
                             .is_some_and(|cohort| !cohort.persistent_literals_are_published())

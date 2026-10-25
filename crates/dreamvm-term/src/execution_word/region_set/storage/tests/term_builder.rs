@@ -2,6 +2,26 @@
 
 use super::*;
 
+fn literal_area_binding_slot(
+    owner: &RegionSetOwner,
+    root: ExecutionWord,
+    expected: &ResidentLiteralArea,
+) -> u32 {
+    let source = LiveB5Source::open_region_set_detach(owner).unwrap();
+    let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+        panic!("a published literal root uses its checked area binding");
+    };
+    let (_, area) = source
+        .literal_area_binding(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    assert!(area.same_source(expected));
+    let coordinate = area
+        .resolve_external_root(reference)
+        .expect("the process word names an exact public area object");
+    assert!(area.contains_public_root(coordinate));
+    reference.owner_slot()
+}
+
 #[test]
 fn checked_plan_heap_words_include_aliased_boxes_and_reject_partial_families() {
     let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
@@ -965,16 +985,7 @@ fn same_owner_message_conversion_copies_literal_area_label_independently() {
         )
         .unwrap()
         .exported_roots[0];
-    assert!(
-        LiveB5Source::open_region_set_detach(&owner)
-            .unwrap()
-            .literal_origins
-            .iter()
-            .any(|origin| {
-                origin.word == imported_root && origin.origin.matches_literal_area(&published_area)
-            }),
-        "the imported root must retain the published literal area"
-    );
+    let original_area_slot = literal_area_binding_slot(&owner, imported_root, &published_area);
     let grown = owner
         .grow_stopped_inner(
             Some(&domain.lease),
@@ -989,6 +1000,11 @@ fn same_owner_message_conversion_copies_literal_area_label_independently() {
         .unwrap_or_else(|failure| panic!("literal area capacity: {:?}", failure.rejection));
     owner = grown.owner;
     let root = grown.roots[0];
+    assert_eq!(
+        literal_area_binding_slot(&owner, root, &published_area),
+        original_area_slot,
+        "growth keeps the exact published area binding"
+    );
     let original = owner_projection_state(&owner);
     let mut commit = owner
         .with_prepared_same_owner_message_conversion(
@@ -1042,6 +1058,13 @@ fn same_owner_message_conversion_copies_activated_literal_label_independently() 
             |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         )
         .unwrap();
+    let published_area = cohort
+        .resident_literal_area()
+        .expect("the activated module owns one immutable literal area")
+        .clone();
+    // This fixture simulates runtime publication. Standalone activation alone
+    // deliberately remains copy-only.
+    published_area.enable_admission().unwrap();
     let mut young = FreshDirectInput::empty();
     young.capacity = 64;
     let mut owner = RegionSetOwner::build(
@@ -1064,13 +1087,10 @@ fn same_owner_message_conversion_copies_activated_literal_label_independently() 
         )
         .unwrap()
         .exported_roots[0];
-    assert!(matches!(root.decode(), Ok(DecodedExecutionWord::Direct(_))));
-    assert!(
-        LiveB5Source::open_region_set_detach(&owner)
-            .unwrap()
-            .literal_origins
-            .iter()
-            .any(|origin| origin.word == root)
+    assert_eq!(
+        literal_area_binding_slot(&owner, root, &published_area),
+        1,
+        "the label starts in the actual published area binding"
     );
     let mut commit = owner
         .with_prepared_same_owner_message_conversion(
@@ -1087,7 +1107,7 @@ fn same_owner_message_conversion_copies_activated_literal_label_independently() 
         )
         .unwrap();
     let outputs = commit.take_cohort_outputs().unwrap();
-    assert_eq!(outputs[0], root);
+    assert_eq!(outputs[0], root, "the payload retains its area object");
     assert_ne!(outputs[1], root);
     let mut first = ExecutionWord::non_value();
     assert!(
@@ -1133,7 +1153,7 @@ fn same_owner_message_conversion_keeps_zero_word_cohort_without_carrier() {
 }
 
 #[test]
-fn lexical_peer_message_copy_retains_literal_scalar_fallback_without_fit() {
+fn lexical_peer_message_copy_copies_unpublished_module_literal() {
     let domain = Domain::new();
     let mut young = FreshDirectInput::empty();
     young.capacity = 64;
@@ -1158,6 +1178,8 @@ fn lexical_peer_message_copy_retains_literal_scalar_fallback_without_fit() {
             |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         )
         .unwrap();
+    // No runtime publisher has enabled this area, so module installation
+    // materializes an ordinary direct tuple in the process heap.
     let base = RegionSetFragmentInstallVHeapBase::default();
     let root = sender
         .install_prepared_same_vm_module_literal_batch(
@@ -1168,21 +1190,32 @@ fn lexical_peer_message_copy_retains_literal_scalar_fallback_without_fit() {
         )
         .unwrap()
         .exported_roots[0];
-    let source = LiveB5Source::open_region_set_detach(&sender).unwrap();
-    assert!(
-        source
-            .literal_origins
-            .iter()
-            .any(|origin| origin.word == root)
-    );
+    assert!(matches!(root.decode(), Ok(DecodedExecutionWord::Direct(_))));
+    sender
+        .with_owner_term_ref(root, |term| {
+            assert_eq!(term.tuple_arity().unwrap(), Some(2));
+            assert_eq!(
+                term.with_tuple_element(0, |value| value.as_small())
+                    .unwrap(),
+                Some(Some(7))
+            );
+            assert_eq!(
+                term.with_tuple_element(1, |value| value.as_small())
+                    .unwrap(),
+                Some(Some(9))
+            );
+        })
+        .unwrap();
     let source_before = owner_projection_state(&sender);
     let before = owner_projection_state(&receiver);
     receiver
         .with_prepared_resident_message_copy(&sender, &domain.lease, &[root], base, None, |loan| {
             assert!(
-                loan.is_none(),
-                "a fitting scalar literal keeps its provenance"
+                loan.is_some(),
+                "an unpublished module literal is copied as an ordinary tuple"
             );
+            // Dropping the staged loan exercises copy preparation without
+            // publishing into either owner.
         })
         .unwrap();
     let owned = sender

@@ -1153,9 +1153,30 @@ impl<'source> ResidentNativeRecordDefinition<'source> {
         }
     }
 
+    fn literal_area_tuple(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<Option<LiteralAreaObjectView<'source>>, ()> {
+        let DecodedExecutionWord::External(reference) = word.decode().map_err(|_| ())? else {
+            return Ok(None);
+        };
+        let NativeRecordDefinitionSource::Live(source) = self.source else {
+            return Err(());
+        };
+        let view = LiteralAreaObjectView::at(source, reference, RelocationWordLocation::Root(0))
+            .map_err(|_| ())?;
+        if view.shape() != FragmentObjectShape::Tuple {
+            return Err(());
+        }
+        Ok(Some(view))
+    }
+
     fn tuple_arity(&self, word: ExecutionWord) -> Result<usize, ()> {
         if word == ExecutionWord::empty_tuple() {
             return Ok(0);
+        }
+        if let Some(view) = self.literal_area_tuple(word)? {
+            return view.physical_words().checked_sub(1).ok_or(());
         }
         let (space, start) = self.tuple_coordinate(word)?;
         let header = match self
@@ -1172,6 +1193,12 @@ impl<'source> ResidentNativeRecordDefinition<'source> {
     fn tuple_field(&self, word: ExecutionWord, index: usize) -> Result<ExecutionWord, ()> {
         if index >= self.tuple_arity(word)? {
             return Err(());
+        }
+        if let Some(view) = self.literal_area_tuple(word)? {
+            return view
+                .public_value_at(index + 1, RelocationWordLocation::Root(0))
+                .map_err(|_| ())?
+                .ok_or(());
         }
         let (space, start) = self.tuple_coordinate(word)?;
         self.word_at(space, start + 1 + index)?
@@ -5991,6 +6018,14 @@ enum ResidentSelectValScalar<'owner> {
     Other,
 }
 
+enum ResidentSelectValOwnedScalar {
+    Small(i64),
+    BigInt(NumBigInt),
+    Float(u64),
+    Atom(u32),
+    Other,
+}
+
 /// Structural classification from an owner-internal resident list projection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
@@ -6010,8 +6045,15 @@ pub enum RegionSetResidentListCell {
 /// only through [`RegionSetTermRef::with_native_record`], so neither metadata
 /// addresses nor the source owner can escape the lexical read.
 #[doc(hidden)]
+enum RegionSetNativeRecordValues<'owner> {
+    Descriptor(&'owner ResidentNativeRecordDescriptor),
+    LiteralArea(LiteralAreaObjectView<'owner>),
+}
+
 pub struct RegionSetNativeRecordRef<'owner> {
-    descriptor: &'owner ResidentNativeRecordDescriptor,
+    source: &'owner LiveB5Source<'owner>,
+    values: RegionSetNativeRecordValues<'owner>,
+    field_count: usize,
     definition: ResidentNativeRecordDefinition<'owner>,
 }
 

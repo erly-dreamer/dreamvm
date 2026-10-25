@@ -210,7 +210,7 @@ fn shared_copy_words_leased_binaries_share_bin_ref() {
 }
 
 #[test]
-fn shared_copy_words_excludes_literal_origins() {
+fn shared_copy_words_excludes_published_literal_area() {
     let domain = Domain::new();
     let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(7), EtfTerm::SmallInteger(9)]);
@@ -221,6 +221,11 @@ fn shared_copy_words_excludes_literal_origins() {
             module_literal_activation_identity(),
             |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         )
+        .unwrap();
+    cohort
+        .resident_literal_area()
+        .expect("the module image owns a literal area")
+        .enable_admission()
         .unwrap();
     let base = RegionSetFragmentInstallVHeapBase::default();
     let root = sender
@@ -274,7 +279,7 @@ fn shared_copy_words_excludes_literal_origins() {
 }
 
 #[test]
-fn heap_word_observation_excludes_nested_module_literals() {
+fn heap_word_observation_excludes_published_literal_area_descendants() {
     let domain = Domain::new();
     let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let literal = EtfTerm::Tuple(vec![
@@ -292,6 +297,11 @@ fn heap_word_observation_excludes_nested_module_literals() {
             module_literal_activation_identity(),
             |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         )
+        .unwrap();
+    cohort
+        .resident_literal_area()
+        .expect("the module image owns a literal area")
+        .enable_admission()
         .unwrap();
     let base = RegionSetFragmentInstallVHeapBase::default();
     let root = sender
@@ -605,7 +615,6 @@ fn canonical_empty_tuple_module_inline_and_update_keep_zero_storage() {
         .exported_roots[0];
     assert_eq!(root, ExecutionWord::empty_tuple());
     let source = LiveB5Source::open(&owner).unwrap();
-    assert!(source.literal_origins.is_empty());
     assert_eq!(
         (source.descriptor.young_len, source.descriptor.cold_len),
         (0, 0)

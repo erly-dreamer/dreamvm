@@ -1152,6 +1152,178 @@ fn nil_word() -> ExecutionWord {
     dreamvm_term::execution_word_proof().nil()
 }
 
+fn live_persistent_literal_signal_source(
+    table: &crate::ProcessTable,
+) -> (
+    dreamvm_term::ResidentPersistentTermStoreVersion,
+    dreamvm_term::ResidentLiteralArea,
+    crate::RuntimeLiteralPublisherGuard,
+) {
+    use dreamvm_term::{
+        PreparedTermBuildPlan, ResidentPersistentTermStoreVersion, TermBuildRootMap,
+    };
+
+    let lease = table.term_domain_lease();
+    let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease)
+        .expect("the source heap uses the table's term domain");
+    let value = source_heap.with_term_scope(|mut scope| {
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let field = builder.small(7)?;
+            let value = builder.tuple(&[field])?;
+            builder.select_result(value)
+        })
+        .expect("the tuple fixture is a valid resident build");
+        let root_map = TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+            .expect("the tuple fixture has no imported roots");
+        let mut root = scope.nil();
+        scope
+            .prepare_term_build(
+                lease,
+                plan,
+                root_map,
+                |atom: erly_symbols::Atom| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> {
+                    unreachable!("the literal-area fixture has no atoms: {atom}")
+                },
+                |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+            )
+            .expect("the tuple fixture has no inventory roots")
+            .build()
+            .expect("the tuple fixture commits")
+            .into_parts()
+            .0
+            .publish_into(&mut root);
+        scope
+            .detach_owned_term(lease, root)
+            .expect("the tuple fixture detaches into one owned source")
+    });
+
+    let mutation = ResidentPersistentTermStoreVersion::new(lease.fragment_publication_domain())
+        .put(
+            dreamvm_term::OwnedTerm::portable_small(1).expect("the key is a portable small"),
+            value,
+        )
+        .expect("one Fragment-backed value creates an immutable Store version");
+    let area = mutation
+        .candidate_literal_area()
+        .expect("the Fragment-backed value receives a literal area")
+        .clone();
+    let version = mutation
+        .into_version()
+        .expect("the Store mutation changes the empty version");
+
+    let queue = crate::RuntimeLiteralReleaseQueue::new();
+    let mut publisher = queue
+        .reserve_publisher(
+            area.clone(),
+            crate::RuntimeLiteralReleaseKind::PersistentTerm,
+        )
+        .expect("the release queue reserves this area's publisher");
+    publisher.publish();
+    (version, area, publisher)
+}
+
+#[test]
+fn borrowed_literal_signal_claims_survive_close_until_each_inbox_append() {
+    use dreamvm_term::{OwnedTerm, OwnedTermCohort};
+
+    let atoms = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
+    let table = crate::ProcessTable::new(std::sync::Arc::clone(&atoms));
+    let lease = table.term_domain_lease();
+    let (version, area, _publisher) = live_persistent_literal_signal_source(&table);
+    let from = table
+        .identity_domain()
+        .mint_pid(41, 0)
+        .expect("one fixture source pid");
+    let borrow = || {
+        version
+            .lookup(OwnedTerm::portable_small(1).expect("the key is a portable small"))
+            .expect("the fixture key resolves")
+            .expect("the fixture binding has a value")
+    };
+    let abnormal = ResidentSignalPublicationRecipe::abnormal_exit(
+        from.clone(),
+        OwnedTermCohort::new(vec![borrow()]).expect("one borrowed reason forms a cohort"),
+        None,
+        true,
+        false,
+        false,
+    )
+    .expect("an abnormal exit retains exactly its borrowed reason");
+    let down = ResidentSignalPublicationRecipe::down(
+        table
+            .identity_domain()
+            .mint_ref([42, 0, 0])
+            .expect("one fixture monitor ref"),
+        MonitorObject::Pid(from.clone()),
+        OwnedTermCohort::new(vec![borrow()]).expect("one borrowed DOWN reason forms a cohort"),
+    )
+    .expect("a DOWN signal retains exactly its borrowed reason");
+    let selected_link =
+        ResidentSignalPublicationRecipe::selected_link_failure(from, vec![borrow()])
+            .expect("one selected link failure retains its borrowed reason");
+    let mut replaced_traced_exit = ResidentSignalPublicationRecipe::abnormal_exit(
+        table
+            .identity_domain()
+            .mint_pid(43, 0)
+            .expect("one fixture traced source pid"),
+        OwnedTermCohort::new(vec![borrow(), borrow()])
+            .expect("the original reason and trace label share the literal source"),
+        Some(trace_metadata()),
+        true,
+        false,
+        false,
+    )
+    .expect("a traced abnormal exit retains reason then label");
+    replaced_traced_exit.replace_selected_owner_exit_reason(
+        OwnedTermCohort::new(vec![borrow()]).expect("the replacement reason shares the source"),
+    );
+
+    let mut inboxes = Vec::new();
+    let mut heaps = Vec::new();
+    let mut postcommits = Vec::new();
+    for recipe in [abnormal, down, selected_link, replaced_traced_exit] {
+        let mut inbox = Inbox::new();
+        let prepared = inbox
+            .prepare_resident_signal_publication(nil_word(), recipe)
+            .expect("the original signal reserves its exact Inbox lane");
+        let prevalidated = inbox
+            .prevalidate_resident_signal_publication(prepared)
+            .expect("the exact signal credit prevalidates");
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease)
+            .expect("the destination heap uses the source VM domain");
+        let postcommit = heap
+            .with_term_scope(|mut scope| {
+                prevalidated.install_for_scheduler_terminal(
+                    &mut scope,
+                    lease,
+                    atoms.as_ref(),
+                    |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+            })
+            .unwrap_or_else(|_| panic!("the exact prevalidated signal imports and commits"));
+        postcommits.push(postcommit);
+        inboxes.push(inbox);
+        heaps.push(heap);
+    }
+
+    assert_eq!(area.outstanding_admissions(), 4);
+    area.close_admission();
+    assert!(area.is_retiring());
+    for (index, (inbox, postcommit)) in inboxes.iter_mut().zip(postcommits).enumerate() {
+        let result = inbox
+            .prepare_scheduler_resident_inbox_postcommit(postcommit)
+            .publish();
+        assert_eq!(result, (false, 0));
+        assert_eq!(inbox.signal_len(), 1);
+        let mut signal_roots = 0;
+        inbox.resident_signal_root_counts(|_| signal_roots += 1);
+        assert_eq!(signal_roots, if index == 3 { 2 } else { 1 });
+        assert_eq!(area.outstanding_admissions(), 3 - index);
+    }
+    drop(inboxes);
+    drop(heaps);
+}
+
 fn scalar_postcommit(inbox: &mut Inbox) -> SchedulerResidentInboxPostcommitPublication {
     let prepared = inbox
         .prepare_resident_signal_publication(nil_word(), scalar_signal_recipe())

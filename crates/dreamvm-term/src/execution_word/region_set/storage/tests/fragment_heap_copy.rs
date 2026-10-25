@@ -3564,7 +3564,10 @@ pub(super) fn fragment_heap_copy_normalizes_large_structural_maps_to_direct_hamt
             .unwrap();
         let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
             Ok(success) => success,
-            Err(_) => panic!("valid structural Fragment map must install"),
+            Err(failure) => panic!(
+                "valid structural Fragment map must install: {:?}",
+                failure.rejection
+            ),
         };
         assert!(probe.upgrade().is_none());
         let expected_root_count = if source_shape == FragmentObjectShape::HamtMap {

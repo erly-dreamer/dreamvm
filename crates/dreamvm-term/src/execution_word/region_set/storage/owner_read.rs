@@ -781,56 +781,38 @@ impl RegionSetOwner {
         fun: ExecutionWord,
         output_slots: &mut [ExecutionWord],
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        // Each selected word checks its exact coordinate or descriptor record;
-        // unrelated cold-directory entries do not participate in this loan.
         let source = LiveB5Source::open_region_set_detach(self)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let validate_word = |word: ExecutionWord| {
-            let decoded = word
-                .decode()
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            match decoded {
-                DecodedExecutionWord::Small(_)
-                | DecodedExecutionWord::Atom(_)
-                | DecodedExecutionWord::EmptyTuple
-                | DecodedExecutionWord::Nil => Ok(()),
-                DecodedExecutionWord::NonValue => {
-                    Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
-                }
-                DecodedExecutionWord::Direct(reference) => source
-                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                    .map(|_| ())
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
-                DecodedExecutionWord::External(reference) => source
-                    .validate_external(reference, RelocationWordLocation::Root(0))
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
-            }
+        self.validate_owner_term_word_in_source(fun, Some(&source))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let term = RegionSetTermRef {
+            owner: self,
+            word: fun,
+            source: Some(&source),
+            _thread_bound: PhantomData,
         };
-        validate_word(fun)?;
-        let DecodedExecutionWord::External(reference) = fun
-            .decode()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-        else {
+        let Some(metadata) = term.fun_metadata()? else {
             return Ok(false);
         };
-        let one_based_slot = NonZeroU32::new(reference.owner_slot())
-            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let qualified = self
-            .descriptor_reference_in_source(one_based_slot, Some(&source))
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        if qualified.kind != DescriptorRecordKind::ResidentFun {
-            return Ok(false);
-        }
-        let descriptor = self
-            .project_fun_descriptor_in_source(qualified, Some(&source))
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        if descriptor.environment.len() != output_slots.len() {
+        if metadata.environment_len() != output_slots.len() {
             return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
         }
-        for child in descriptor.environment {
-            validate_word(*child)?;
+
+        // The immutable source cannot change between these passes. Validate
+        // every environment edge before writing any caller slot.
+        for index in 0..output_slots.len() {
+            let child = term
+                .fun_environment_element(index)?
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            self.validate_owner_term_word_in_source(child, Some(&source))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         }
-        output_slots.copy_from_slice(descriptor.environment);
+        for (index, output) in output_slots.iter_mut().enumerate() {
+            *output = term
+                .fun_environment_element(index)
+                .expect("the immutable fun source was validated")
+                .expect("a validated fun environment field remains present");
+        }
         Ok(true)
     }
 
@@ -856,53 +838,22 @@ impl RegionSetOwner {
     ) -> Result<bool, RegionSetFunEnvironmentProjectionRejection> {
         let source = LiveB5Source::open_region_set_detach(self)
             .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?;
-        let validate_word = |word: ExecutionWord| {
-            let decoded = word
-                .decode()
-                .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?;
-            match decoded {
-                DecodedExecutionWord::Small(_)
-                | DecodedExecutionWord::Atom(_)
-                | DecodedExecutionWord::EmptyTuple
-                | DecodedExecutionWord::Nil => Ok(()),
-                DecodedExecutionWord::NonValue => {
-                    Err(RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)
-                }
-                DecodedExecutionWord::Direct(reference) => source
-                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                    .map(|_| ())
-                    .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed),
-                DecodedExecutionWord::External(reference) => source
-                    .validate_external(reference, RelocationWordLocation::Root(0))
-                    .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed),
-            }
+        self.validate_owner_term_word_in_source(fun, Some(&source))
+            .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?;
+        let term = RegionSetTermRef {
+            owner: self,
+            word: fun,
+            source: Some(&source),
+            _thread_bound: PhantomData,
         };
-        validate_word(fun)?;
-        let DecodedExecutionWord::External(reference) = fun
-            .decode()
+        let Some(child) = term
+            .fun_environment_element(index)
             .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?
         else {
             return Ok(false);
         };
-        let one_based_slot = NonZeroU32::new(reference.owner_slot())
-            .ok_or(RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?;
-        let qualified = self
-            .descriptor_reference_in_source(one_based_slot, Some(&source))
+        self.validate_owner_term_word_in_source(child, Some(&source))
             .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?;
-        if qualified.kind != DescriptorRecordKind::ResidentFun {
-            return Ok(false);
-        }
-        let descriptor = self
-            .project_fun_descriptor_in_source(qualified, Some(&source))
-            .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?;
-        let environment_len = descriptor.environment.len();
-        let child = descriptor.environment.get(index).copied().ok_or(
-            RegionSetFunEnvironmentProjectionRejection::IndexOutOfBounds {
-                index,
-                environment_len,
-            },
-        )?;
-        validate_word(child)?;
         *output_slot = child;
         Ok(true)
     }
@@ -952,23 +903,28 @@ impl RegionSetOwner {
                     let index = record
                         .field_index(field.atom())
                         .expect("every native-record field was prevalidated");
-                    self.validate_owner_term_word_in_source(
-                        record.descriptor.values()[record
-                            .definition
-                            .value_index(index)
-                            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?],
-                        source.as_ref(),
-                    )
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let value_index = record
+                        .definition
+                        .value_index(index)
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let value = record
+                        .value_word(value_index)?
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    self.validate_owner_term_word_in_source(value, source.as_ref())
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 }
                 for (field, output) in fields.iter().zip(output_slots) {
                     let index = record
                         .field_index(field.atom())
                         .expect("every native-record field was prevalidated");
-                    *output = record.descriptor.values()[record
+                    let value_index = record
                         .definition
                         .value_index(index)
-                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?];
+                        .expect("the immutable native-record definition was prevalidated");
+                    *output = record
+                        .value_word(value_index)
+                        .expect("the immutable native-record source was prevalidated")
+                        .expect("the selected native-record value remains present");
                 }
                 Ok(true)
             })?
@@ -1006,12 +962,10 @@ impl RegionSetOwner {
             _thread_bound: PhantomData,
         };
         let Some(projected) = term.with_native_record(|record| {
-            let Some(child) = record
-                .definition
-                .value_index(index)
-                .and_then(|index| record.descriptor.values().get(index))
-                .copied()
-            else {
+            let Some(value_index) = record.definition.value_index(index) else {
+                return Ok(false);
+            };
+            let Some(child) = record.value_word(value_index)? else {
                 return Ok(false);
             };
             self.validate_owner_term_word_in_source(child, source.as_ref())
@@ -1075,10 +1029,13 @@ impl RegionSetOwner {
                     name: record.definition.name().clone(),
                 });
             };
-            let value = record.descriptor.values()[record
+            let value_index = record
                 .definition
                 .value_index(index)
-                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?];
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let value = record
+                .value_word(value_index)?
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             self.validate_owner_term_word_in_source(value, source.as_ref())
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             *output_slot = value;

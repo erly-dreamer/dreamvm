@@ -109,7 +109,8 @@ use crate::external_manifest::{
     ManifestLeaseId, ManifestLeaseMetadata, ManifestSegment,
 };
 use crate::vm_identity::{
-    FragmentGenerationMintError, LocalReferenceProjectionRejection, ValidatedLocalIdentityPayload,
+    FragmentGenerationMintError, LocalIdentityMaterialization, LocalReferenceProjectionRejection,
+    ValidatedLocalIdentityPayload,
 };
 use crate::{AtomIndex, MagicPayload, Pid, Port, Ref, ResourceRef, VmIdentityDomain};
 
@@ -6922,6 +6923,50 @@ impl ResidentLiteralArea {
             .fragment
             .backing
             .joined_external_identity_semantic(root)
+    }
+
+    pub(in crate::execution_word) fn materialize_fun_creator(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<Option<Pid>, FragmentBuildRejection> {
+        let fun = self
+            .fragment_storage()
+            .fun_projection(root)
+            .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
+        fun.creator
+            .map(
+                |creator| match creator.materialize(self.inner.fragment.backing.vm()) {
+                    LocalIdentityMaterialization::Pid(pid) => Ok(pid),
+                    _ => Err(FragmentBuildRejection::ManifestMetadata),
+                },
+            )
+            .transpose()
+    }
+
+    pub(in crate::execution_word) fn clone_external_identity_for_term(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<Option<B5ExternalIdentityHandoff>, FragmentBuildRejection> {
+        if let Some(identity) = self
+            .inner
+            .fragment
+            .backing
+            .clone_external_identity_for_b5(root)?
+        {
+            return Ok(Some(identity));
+        }
+        let payload = self
+            .fragment_storage()
+            .identity_projection(root)
+            .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
+        let identity = match payload.materialize(self.inner.fragment.backing.vm()) {
+            LocalIdentityMaterialization::Ref(identity) => B5ExternalIdentityHandoff::Ref(identity),
+            LocalIdentityMaterialization::Port(identity) => {
+                B5ExternalIdentityHandoff::Port(identity)
+            }
+            LocalIdentityMaterialization::Pid(identity) => B5ExternalIdentityHandoff::Pid(identity),
+        };
+        Ok(Some(identity))
     }
 
     pub(in crate::execution_word) fn joined_magic_projection(

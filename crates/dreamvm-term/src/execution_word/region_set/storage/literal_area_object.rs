@@ -50,6 +50,14 @@ impl<'area> LiteralAreaObjectView<'area> {
         self.generation
     }
 
+    pub(super) const fn root(&self) -> ResolvedFragmentRoot {
+        self.root
+    }
+
+    pub(super) const fn area(&self) -> &'area ResidentLiteralArea {
+        self.area
+    }
+
     pub(super) const fn physical_words(&self) -> usize {
         self.words.len()
     }

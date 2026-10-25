@@ -2641,10 +2641,8 @@ impl ProcessBuiltTerm {
             "ordered results must publish through their cohort"
         );
         *slot = self.word;
-        (
-            self.fragment_span,
-            self.take_literal_area_admission_custody(),
-        )
+        let literal_area_admissions = self.take_literal_area_admission_custody();
+        (self.fragment_span, literal_area_admissions)
     }
 
     /// Transfer the exact imported-area custody to the next publication owner.

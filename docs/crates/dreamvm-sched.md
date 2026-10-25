@@ -114,10 +114,10 @@ Final Task allocation is reserved before a pending intent is consumed.
 Direct missing-entry failure is a typed admission error; asynchronous BEAM
 spawn retains ordinary child `undef`, badarity or badfun lifecycle semantics.
 An admitted literal-area claim stays with the private process through final
-entry-root detachment and is released only after the PID publication becomes
-visible. Same-PID apply keeps import claims beside its prepared Task through
-the existing task-entry terminal, so release snapshots include the installed
-argument roots.
+PID publication, without detaching its entry roots for another retirement
+check. It is released only after publication becomes visible. Same-PID apply
+keeps import claims beside its prepared Task through the existing task-entry
+terminal, so release snapshots include the installed argument roots.
 
 Mailbox graph-copy admissions stay beside the installed entry and publication
 credit until the Inbox appends or cancels that original entry. The running

@@ -3574,8 +3574,11 @@ pub(super) fn map_map_update_point_relocation_rejection(
 ) -> RegionSetMapUpdatePointRejection {
     match rejection {
         B5RelocationRejection::Build(rejection) => map_map_update_point_build_rejection(rejection),
-        B5RelocationRejection::Injected(RelocationFaultPoint::BeforeAllocation)
-        | B5RelocationRejection::TraversalAllocationFailure
+        #[cfg(test)]
+        B5RelocationRejection::Injected(RelocationFaultPoint::BeforeAllocation) => {
+            RegionSetMapUpdatePointRejection::Allocation
+        }
+        B5RelocationRejection::TraversalAllocationFailure
         | B5RelocationRejection::RootAllocationFailure
         | B5RelocationRejection::DescriptorAllocationFailure { .. } => {
             RegionSetMapUpdatePointRejection::Allocation
