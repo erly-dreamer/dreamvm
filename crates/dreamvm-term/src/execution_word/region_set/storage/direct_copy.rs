@@ -694,13 +694,22 @@ fn expand_literal_area_message_node(
                 let (bits, _) = binary.chunk_bits(start).ok_or_else(invalid)?;
                 bytes.push((bits >> 56) as u8);
             }
+            let bit_len = binary.bit_len();
+            let payload = if bit_len <= BINARY_INLINE_BITS_LIMIT {
+                TermBuildBinaryPayload::Inline(OwnedBinaryBytes::from_vec(bytes))
+            } else {
+                let owner = BinaryOwnerLease::try_from_prepared_bytes(bytes)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                TermBuildBinaryPayload::Leased(ResidentBinaryLeaseDescriptor::from_validated_owner(
+                    BinaryLeaseGeneration::Young,
+                    owner,
+                ))
+            };
             Ok(TermBuildNode::Binary {
                 kind: binary.kind(),
                 bit_start: 0,
-                bit_len: binary.bit_len(),
-                payload: Some(TermBuildBinaryPayload::Inline(OwnedBinaryBytes::from_vec(
-                    bytes,
-                ))),
+                bit_len,
+                payload: Some(payload),
                 source: TermBuildBinarySource::Refc,
             })
         }

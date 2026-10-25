@@ -4399,6 +4399,15 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
         .literal_area_binding(second_reference, RelocationWordLocation::Root(0))
         .unwrap();
     assert!(first_area.same_source(second_area));
+    let synthetic_zero_offset =
+        ExecutionWord::external(ExternalKind::Boxed, first_reference.owner_slot(), 0).unwrap();
+    let DecodedExecutionWord::External(zero_reference) = synthetic_zero_offset.decode().unwrap()
+    else {
+        panic!("the diagnostic cold root uses an External descriptor word")
+    };
+    assert_eq!(first_area.resolve_external_root(zero_reference), None);
+    let retained_area = first_area.clone();
+    let area_identity = first_area.fragment_identity();
     assert_eq!(
         first_area.resolve_external_root(first_reference),
         second_area.resolve_external_root(second_reference)
@@ -4446,12 +4455,21 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
     for kind in [
         None,
         Some(RegionSetCollectionKind::Minor),
-        Some(RegionSetCollectionKind::Full),
+        Some(RegionSetCollectionKind::Minor),
     ] {
         if let Some(kind) = kind {
             first_owner
                 .compact_stopped_roots(&domain.lease, kind, &mut roots)
                 .unwrap();
+            let collected_source = LiveB5Source::open(&first_owner).unwrap();
+            let DecodedExecutionWord::External(retained_reference) = roots[0].decode().unwrap()
+            else {
+                panic!("the retained map root keeps its literal-area source")
+            };
+            let (_, collected_area) = collected_source
+                .literal_area_binding(retained_reference, RelocationWordLocation::Root(0))
+                .unwrap();
+            assert!(collected_area.same_source(&retained_area));
         }
         let repeated = first_owner
             .install_prepared_same_vm_module_literal_batch(
@@ -4499,7 +4517,9 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
     let retained = domain.lease.fragment_lifecycle_snapshot_for_test();
     assert_eq!(retained.live_registrations, before.live_registrations + 1);
 
-    first_owner.close();
+    second_owner.close();
+    drop(cohort);
+    drop(retained_area);
     assert_eq!(
         domain
             .lease
@@ -4507,8 +4527,35 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
             .live_registrations,
         before.live_registrations + 1
     );
-    second_owner.close();
-    drop(cohort);
+    let DecodedExecutionWord::External(last_area_reference) = roots[0].decode().unwrap() else {
+        panic!("the retained map root names its literal-area descriptor")
+    };
+    let area_slot_index = usize::try_from(last_area_reference.owner_slot() - 1).unwrap();
+    roots.clear();
+    // This Minor has no ordinary roots, so it reaches the Area only
+    // through the implicit Old cold scan. Full then reclaims it.
+    first_owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+        .unwrap();
+    {
+        let orphan_source = LiveB5Source::open(&first_owner).unwrap();
+        let (slot, plan, record) = orphan_source.record_pointer(area_slot_index).unwrap();
+        assert_eq!(slot.age, HeapObjectAge::Old);
+        assert_eq!(plan.kind, DescriptorRecordKind::ResidentLiteralArea);
+        assert_eq!(record.literal_area().fragment_identity(), area_identity);
+    }
+    let orphan_minor_retained = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(
+        orphan_minor_retained.live_registrations,
+        before.live_registrations + 1
+    );
+    first_owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+        .unwrap();
+    let full_retired = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(full_retired.live_registrations, before.live_registrations);
+    assert_eq!(full_retired.retirements, activated.retirements + 1);
+    first_owner.close();
     let retired = domain.lease.fragment_lifecycle_snapshot_for_test();
     assert_eq!(retired.live_registrations, before.live_registrations);
     assert_eq!(retired.retirements, activated.retirements + 1);

@@ -763,6 +763,11 @@ fn module_literal_in_excluded_inbox_root_does_not_panic_during_collection() {
             Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
         })
         .unwrap();
+    cohort
+        .resident_literal_area()
+        .expect("the nested tuple and list have a complete literal area")
+        .enable_admission()
+        .unwrap();
     let prepared = prepare_roles(&cohort, &[0], &lease);
 
     let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
@@ -779,9 +784,18 @@ fn module_literal_in_excluded_inbox_root_does_not_panic_during_collection() {
     let (built, _report, retirement_incident) = commit.into_parts();
     assert!(!retirement_incident);
     let mut literal_root = heap.with_term_scope(|scope| scope.nil());
-    for built in built.into_values() {
-        built.publish_into(&mut literal_root);
-    }
+    let mut built_values = built.into_values();
+    let built = built_values
+        .next()
+        .expect("the selected literal role produces one process value");
+    let (fragment_span, literal_area_admission) =
+        built.publish_into_with_fragment_span(&mut literal_root);
+    assert!(fragment_span.is_none());
+    assert!(built_values.next().is_none());
+    assert!(!literal_area_admission.is_empty());
+    // Root publication is complete, so release producer admission custody.
+    drop(built_values);
+    drop(literal_area_admission);
     let mut ordinary_root = heap.with_term_scope(|scope| scope.small(42).unwrap());
 
     let cap = cohort.lexical_semantic_capability();

@@ -2900,10 +2900,7 @@ impl CanonicalFragmentMapSchedule {
                 .0;
             let semantic_source =
                 FragmentMapSemanticSource::new(building, self, &[], FragmentPlanRoot::Word(key))?;
-            let hash = super::otp_internal_hash::otp_internal_hash_source(
-                &semantic_source,
-                semantic_source.root_value()?,
-            )?;
+            let hash = exact_semantic_hash(&FixedMapKeyState, &semantic_source)?.0;
             pair_hashes.push(hash);
         }
         if cursor.next_pair(backing)?.is_some() {
@@ -17716,10 +17713,7 @@ pub(super) fn prepare_fragment_copy_hamt_pairs(
             &built.opaque_maps,
             FragmentPlanRoot::Word(key),
         )?;
-        let hash = super::otp_internal_hash::otp_internal_hash_source(
-            &semantic_source,
-            semantic_source.root_value()?,
-        )?;
+        let hash = exact_semantic_hash(&FixedMapKeyState, &semantic_source)?.0;
         pairs.push((MapKeyHash64::from_raw(hash), key, value));
     }
     if pairs.len() != order.pair_count {

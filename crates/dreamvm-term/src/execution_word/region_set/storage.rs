@@ -8398,8 +8398,8 @@ impl<'owner> LiveB5Source<'owner> {
     }
 
     /// Use the same typed cold boundary for implicit Old roots and exact
-    /// attached Fragment allocations. Private lease and map-origin records
-    /// must never be manufactured as public External roots.
+    /// attached Fragment allocations. Binary leases, map origins, and literal
+    /// areas must never be manufactured as public External roots.
     fn cold_collection_root(
         &self,
         index: usize,
@@ -8430,6 +8430,10 @@ impl<'owner> LiveB5Source<'owner> {
                     generation: descriptor.generation,
                     age: slot.age,
                 })
+            }
+            DescriptorRecordKind::ResidentLiteralArea => {
+                let _ = record.literal_area();
+                ImplicitOldColdRoot::LiteralArea
             }
             DescriptorRecordKind::ResidentMapOrigin => {
                 // SAFETY: the qualified private record contains only this
@@ -15263,6 +15267,7 @@ enum ImplicitOldColdRoot {
     Word(ExecutionWord),
     BinaryLease(ValidatedBinaryLease),
     MapOrigin([ExecutionWord; 2]),
+    LiteralArea,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

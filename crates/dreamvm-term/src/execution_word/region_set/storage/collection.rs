@@ -2397,6 +2397,9 @@ fn extend_cold_collection_roots(
                 &mut reachability.binary_vheap,
                 &mut reachability.young_binary_survivors,
             )?,
+            ImplicitOldColdRoot::LiteralArea => {
+                reachability.descriptors[index] = 1;
+            }
             ImplicitOldColdRoot::MapOrigin(children) => {
                 reachability.descriptors[index] = 1;
                 extend_b5_reachability(

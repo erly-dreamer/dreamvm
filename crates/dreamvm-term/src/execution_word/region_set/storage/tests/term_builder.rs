@@ -1273,6 +1273,126 @@ fn lexical_peer_message_copy_copies_unpublished_module_literal() {
 }
 
 #[test]
+fn lexical_peer_message_copy_uses_canonical_binary_threshold_for_literal_area() {
+    let domain = Domain::new();
+    let inline_bytes = vec![0x31; 64];
+    let large_bytes = vec![0x42; 1024];
+    let mut partial_bytes = vec![0xa5; 65];
+    *partial_bytes.last_mut().unwrap() = 0xa0;
+    let literal = EtfTerm::Tuple(vec![
+        EtfTerm::Binary(inline_bytes.clone()),
+        EtfTerm::Binary(large_bytes.clone()),
+        EtfTerm::BitBinary(erly_etf::BitBinary::new(partial_bytes.clone(), 3).unwrap()),
+    ]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let area = cohort
+        .resident_literal_area()
+        .expect("the activated image owns one resident literal area")
+        .clone();
+    // Simulate runtime publication so the sender retains the actual area root.
+    area.enable_admission().unwrap();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let root = sender
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            base,
+        )
+        .unwrap()
+        .exported_roots[0];
+    assert!(matches!(
+        root.decode(),
+        Ok(DecodedExecutionWord::External(_))
+    ));
+    let source_before = owner_projection_state(&sender);
+    let expected = [
+        (512_u64, inline_bytes.as_slice(), true),
+        (8192_u64, large_bytes.as_slice(), false),
+        (515_u64, partial_bytes.as_slice(), false),
+    ];
+
+    for allocation in [Some(RegionSetIncomingMessageAllocation::new(64)), None] {
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 128;
+        let mut receiver = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 8,
+            },
+        )
+        .unwrap();
+        let mut commit = receiver
+            .with_prepared_resident_message_copy(
+                &sender,
+                &domain.lease,
+                &[root],
+                base,
+                allocation,
+                |loan| {
+                    loan.expect("the copied literal graph fits")
+                        .commit()
+                        .unwrap()
+                },
+            )
+            .unwrap();
+        let outputs = commit.take_cohort_outputs().unwrap();
+        assert_eq!(outputs.len(), 1);
+        let copied = outputs[0];
+        assert_ne!(copied, root);
+        assert!(matches!(
+            copied.decode(),
+            Ok(DecodedExecutionWord::Direct(_))
+        ));
+
+        for (index, (expected_bits, expected_bytes, expected_inline)) in expected.iter().enumerate()
+        {
+            let mut value = ExecutionWord::non_value();
+            assert!(
+                receiver
+                    .project_owner_tuple_element_into(copied, index, &mut value)
+                    .unwrap()
+            );
+            let observed = receiver
+                .with_owner_term_ref(value, |term| {
+                    assert_eq!(term.bitstring_bit_len().unwrap(), Some(*expected_bits));
+                    assert_eq!(term.bitstring_is_inline().unwrap(), Some(*expected_inline));
+                    let mut builder = BinaryBuilder::try_with_bit_capacity(
+                        usize::try_from(*expected_bits).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        term.push_bitstring_into(&mut builder, None, 1)
+                            .unwrap()
+                            .unwrap(),
+                        *expected_bits
+                    );
+                    builder.finish_bits()
+                })
+                .unwrap();
+            assert_eq!(observed.0, expected_bytes.to_vec());
+            assert_eq!(observed.1, *expected_bits);
+        }
+        assert_eq!(owner_projection_state(&receiver).descriptor.cold_len, 2);
+        assert_eq!(owner_projection_state(&sender), source_before);
+        receiver.close();
+    }
+    sender.close();
+}
+
+#[test]
 fn lexical_peer_message_copy_refuses_flattened_overflow_without_mutation() {
     let domain = Domain::new();
     let build = || {

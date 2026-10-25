@@ -1945,6 +1945,7 @@ fn same_vm_owned_term_import_batch_commits_distinct_sources_once() {
         OwnedTerm::portable_atom(destination_atom.atom().clone()),
         OwnedTerm::portable_nil(),
     ]);
+    let original_batch_allocation = guarded_batch.as_ref().unwrap().as_ptr();
     let mut resolver_calls = 0_usize;
     let commit = heap
         .with_term_scope(|mut scope| {
@@ -1972,7 +1973,18 @@ fn same_vm_owned_term_import_batch_commits_distinct_sources_once() {
         })
         .unwrap();
 
-    assert!(guarded_batch.is_none());
+    {
+        let retained_batch = guarded_batch
+            .as_ref()
+            .expect("the borrowed producer batch remains through publication");
+        assert_eq!(retained_batch.len(), 5);
+        assert_eq!(retained_batch.as_ptr(), original_batch_allocation);
+    }
+    let originals = guarded_batch
+        .take()
+        .expect("the caller retires producer terms after successful publication");
+    assert_eq!(originals.as_ptr(), original_batch_allocation);
+    drop(originals);
     assert_eq!(resolver_calls, 1);
     assert_eq!(commit.report.exported_roots, 3);
     assert_eq!(commit.report.imported_young_binary_words, 0);
