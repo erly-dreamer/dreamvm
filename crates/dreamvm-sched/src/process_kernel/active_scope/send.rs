@@ -861,10 +861,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             target.nil(),
                             priority,
                             from,
+                            dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
+                                peer.flags.message_queue_data_off_heap,
+                            ),
                         ) else {
                             return false;
                         };
-                        let accepted = if let Some(slot) =
+                        let accepted = if let Some(mut slot) =
                             peer.inbox.prepare_same_owner_arrival_install(&locator)
                         {
                             target
@@ -878,7 +881,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                             return false;
                                         };
                                         arrival.commit_with(batch, || {
-                                            let Ok(built) = copy.commit() else {
+                                            let Ok(built) = copy.commit_with_fragment_slot(|| {
+                                                slot.try_reserve_fragment_slot().map_err(|_| {
+                                                    dreamvm_term::RegionSetTermBuildRejection::Allocation
+                                                })
+                                            }) else {
                                                 return false;
                                             };
                                             if slot.install(built).is_err() {

@@ -2760,18 +2760,25 @@ impl ProcessKernel {
                             TaskNativeOwnerAuthority { absence: absence.reborrow() }, x_extent, y_extent,
                             BeamResidentRootAuthorities { state: state.gc_root_authorities(), store: store.reborrow() });
                         let inventory = RunningRootInventory::new(roots, plan);
-                        let mut zero = None;
+                        let zero = std::cell::RefCell::new(None::<crate::root_inventory::RetainedZeroRoots<'_>>);
                         let outcome = authority.consume(|capability| {
                             heap.copy_retired_literal_area_messages_lexical(
-                                state.term_domain_lease(), &capability, &source, scan.partial, scan.budget, |admission| {
-                                    let inventory = inventory.admit(admission)?;
+                                state.term_domain_lease(), &capability, &source, scan.partial, scan.budget,
+                                || {
+                                    zero.borrow_mut().as_mut()
+                                        .expect("CLA retains the original Inbox reservation authority")
+                                        .try_reserve_literal_release_fragment_slot()
+                                        .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)
+                                },
+                                |admission| {
+                                    let inventory = inventory.admit_literal_messages(admission)?;
                                     let messages = inventory.qualify_retired_literal_message_roots(
                                         &mut messages,
                                         scan.frontier,
                                         scan.cursors,
                                     )?;
                                     let (roots, zero_roots, post) = inventory.into_process_region_collection_parts();
-                                    zero = Some(zero_roots);
+                                    *zero.borrow_mut() = Some(zero_roots);
                                     Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post, messages))
                                 })
                         });
@@ -3280,8 +3287,7 @@ impl ProcessKernel {
                         }
                         Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Completed(commit)) => {
                             resident.process_mut().take_gc_request();
-                            let off_heap = resident.process().flags.message_queue_data_off_heap;
-                            resident.process_mut().inbox.collection_completed(off_heap);
+                            resident.process_mut().inbox.collection_completed();
                             let reductions =
                                 u32::try_from(commit.stats.reduction_cost()).unwrap_or(u32::MAX);
                             if let Some(trace) = &mut pending.trace {

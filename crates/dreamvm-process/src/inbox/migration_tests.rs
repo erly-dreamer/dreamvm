@@ -7,7 +7,12 @@ fn same_owner_arrival_preparation_retains_invisible_roots_and_rejects_stale_slot
     let from = dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system"));
     let mut inbox = Inbox::new();
     let (first, first_batch) = inbox
-        .prepare_same_owner_arrival(proof.nil(), false, from.clone())
+        .prepare_same_owner_arrival(
+            proof.nil(),
+            false,
+            from.clone(),
+            InboxMessageDataMode::OnHeap,
+        )
         .expect("the original root slot and queue batch preadmit together");
     assert_eq!(inbox.message_len(), 0);
     assert_eq!(inbox.resident_root_counts(), (1, 0));
@@ -26,7 +31,12 @@ fn same_owner_arrival_preparation_retains_invisible_roots_and_rejects_stale_slot
     drop(first_batch);
 
     let (next, next_batch) = inbox
-        .prepare_same_owner_arrival(proof.nil(), false, from.clone())
+        .prepare_same_owner_arrival(
+            proof.nil(),
+            false,
+            from.clone(),
+            InboxMessageDataMode::OnHeap,
+        )
         .expect("the original vacant slot can be reused");
     assert_eq!(first.slot, next.slot);
     assert_ne!(first.generation, next.generation);
@@ -35,12 +45,17 @@ fn same_owner_arrival_preparation_retains_invisible_roots_and_rejects_stale_slot
 
     let mut foreign = Inbox::new();
     let (foreign_first, foreign_first_batch) = foreign
-        .prepare_same_owner_arrival(proof.nil(), false, from.clone())
+        .prepare_same_owner_arrival(
+            proof.nil(),
+            false,
+            from.clone(),
+            InboxMessageDataMode::OnHeap,
+        )
         .expect("another Inbox admits its own root slot");
     assert!(foreign.cancel_same_owner_arrival(&foreign_first));
     drop(foreign_first_batch);
     let (foreign_id, foreign_batch) = foreign
-        .prepare_same_owner_arrival(proof.nil(), false, from)
+        .prepare_same_owner_arrival(proof.nil(), false, from, InboxMessageDataMode::OnHeap)
         .expect("the foreign Inbox reuses its own root slot");
     assert_eq!(next.slot, foreign_id.slot);
     assert_eq!(next.generation, foreign_id.generation);
@@ -62,7 +77,12 @@ fn owner_local_same_owner_arrival_prepares_its_final_fifo_batch_first() {
     let from = dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system"));
     let mut inbox = Inbox::new();
     let (arrival, mut batch) = inbox
-        .prepare_owner_local_same_owner_arrival(proof.nil(), true, from)
+        .prepare_owner_local_same_owner_arrival(
+            proof.nil(),
+            true,
+            from,
+            InboxMessageDataMode::OnHeap,
+        )
         .expect("the queue slot and final owner-local batch are admitted together");
 
     assert_eq!(inbox.message_len(), 0);
@@ -863,6 +883,7 @@ fn selected_receive_trace_structure_change_rejects_stale_credit_and_retries_exac
                 receiver.clone(),
                 TraceTimestampSnapshot::Monotonic(9),
             ),
+            InboxMessageDataMode::OnHeap,
         )
         .unwrap_or_else(|_| panic!("the first destination snapshot prevalidates"));
     let PrevalidatedResidentSeqTraceReceivePublication {
@@ -900,7 +921,11 @@ fn selected_receive_trace_structure_change_rejects_stale_credit_and_retries_exac
     .with_generation(generation);
 
     let retried = inbox
-        .prepare_resident_seq_trace_receive_publication(nil_word(), recipe)
+        .prepare_resident_seq_trace_receive_publication(
+            nil_word(),
+            recipe,
+            InboxMessageDataMode::OnHeap,
+        )
         .unwrap_or_else(|_| {
             panic!("the exact recipe retries against the new destination snapshot")
         });
@@ -1975,7 +2000,12 @@ fn selected_signal_fold_terminals_preserve_prefix_indices_and_late_kill() {
                 .reserve_resident_signal_fold_publication(wrong, priority, 1, None)
                 .unwrap();
             let folded = dreamvm_term::execution_word_proof().small(2001).unwrap();
-            inbox.publish_resident_signal_fold(reservation, folded, ResidentInboxMsgToken::Nil);
+            inbox.publish_resident_signal_fold(
+                reservation,
+                folded,
+                ResidentInboxMsgToken::Nil,
+                None,
+            );
             assert_eq!(inbox.signal_count, 0);
             assert_eq!(inbox.message_len(), prefix + 1);
             assert_eq!(inbox.resident_root_counts(), (prefix + 1, 0));
@@ -2166,7 +2196,12 @@ fn selected_signal_fold_priority_publication_preserves_exact_lane_order() {
     let folded = dreamvm_term::execution_word_proof()
         .small(99)
         .expect("fixture folded message");
-    inbox.publish_resident_signal_fold(reservation, folded, ResidentInboxMsgToken::Nil);
+    inbox.publish_resident_signal_fold(
+        reservation,
+        folded,
+        ResidentInboxMsgToken::Nil,
+        None,
+    );
 
     let mut payloads = Vec::new();
     let authority = inbox.visit_roots_mut(|role, word| {
@@ -2526,7 +2561,11 @@ fn owned_authored_send_target_reserves_one_message_root_and_recovers_both_build_
         let expected_roots = if tagged { 3 } else { 2 };
         let mut inbox = Inbox::new();
         let publication = inbox
-            .prepare_resident_send_trace_publication(nil_word(), recipe)
+            .prepare_resident_send_trace_publication(
+                nil_word(),
+                recipe,
+                InboxMessageDataMode::OnHeap,
+            )
             .unwrap_or_else(|_| panic!("the owned-target recipe prevalidates"));
         assert_eq!(
             publication.reservation.root_count, 1,
@@ -2597,7 +2636,7 @@ fn a_message_fragment_counts_once_received_and_not_after_a_collection() {
     inbox.commit_resident_mailbox_await_candidate(first);
     assert_eq!(inbox.received_fragment_words(), 40);
 
-    inbox.collection_completed(false);
+    inbox.collection_completed();
     assert_eq!(inbox.received_fragment_words(), 0);
     let queued: Vec<u32> = inbox
         .entries
@@ -2639,7 +2678,7 @@ fn collection_completed_preserves_queued_off_heap_fragments() {
     inbox.commit_resident_mailbox_await_candidate(first);
     assert_eq!(inbox.received_fragment_words(), 40);
 
-    inbox.collection_completed(true);
+    inbox.collection_completed();
     assert_eq!(inbox.received_fragment_words(), 0);
     let queued: Vec<u32> = inbox
         .entries
@@ -2793,6 +2832,7 @@ fn deferred_signal_conversion_preserves_count_token_roots_and_later_control() {
                 label: proof.small(77).unwrap(),
                 metadata: trace_metadata(),
             })),
+            None,
         );
         let deferred_epoch = inbox
             .entries
@@ -2952,6 +2992,7 @@ fn fused_monitor_flush_preserves_selected_reply_token_and_other_fifo_positions()
                 reservation,
                 id,
                 DeferredSignalToken::Resident(ResidentInboxMsgToken::Undefined),
+                None,
             );
         }
         publish_reserved_message(&mut inbox, 30, false);

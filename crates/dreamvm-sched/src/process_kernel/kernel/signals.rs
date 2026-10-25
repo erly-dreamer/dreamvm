@@ -29,6 +29,68 @@ pub(crate) enum SelectedSignalDrainOutcome {
     Terminated,
 }
 impl ProcessKernel {
+    #[cfg(feature = "beam")]
+    fn publish_resident_alias_signal_fold_with_marker_scan(
+        &mut self,
+        pid: &DreamPid,
+        request: ResidentSignalFoldRequest,
+        priority: bool,
+        from: dreamvm_resources::SelectedMessageFrom,
+    ) -> Result<Option<u64>, ()> {
+        let receive_vm = self.vm_registries.clone();
+        let Some(mut lease) = self.residents.lease_pid(pid).map_err(|_| ())? else {
+            return Err(());
+        };
+        let result = lease.with_exact_resident(|mut resident, mut heap_scope| {
+            let process = resident.process_mut();
+            let routes = prepare_selected_receive_trace_routes(receive_vm.as_deref(), process)?;
+            if heap_scope.is_encode_fenced()
+                || process.resident_signal_fold_has_owned_source(request)
+            {
+                process.defer_alias_signal_fold_message(request, priority, from, routes)?;
+                return Ok(None);
+            }
+
+            let message = process.with_resident_signal_fold(request, |signal| match signal {
+                Signal::AliasMsg { msg, .. } => Ok(msg.word()),
+                _ => Err(()),
+            })??;
+            let mut publication =
+                process.reserve_resident_signal_fold_publication(request, priority, None)?;
+            if priority {
+                let observed = heap_scope.with_term_ref(message, |term| {
+                    term.visit_internal_refs(|reference| {
+                        publication.observe_priority_marker_reference(reference);
+                    })
+                });
+                if !matches!(observed, Ok(Ok(()))) {
+                    let _ = process.cancel_resident_signal_fold_publication(publication);
+                    return Err(());
+                }
+            }
+
+            let bookmark = publication.selected_message_bookmark();
+            let priority_insert_count_units =
+                process.publish_resident_signal_fold(request, publication, message);
+            if !routes.is_empty() {
+                process.install_selected_receive_trace_holder(
+                    dreamvm_process::SelectedPendingReceiveTrace {
+                        bookmark,
+                        from,
+                        routes,
+                        message_source: None,
+                        batch_prepared: false,
+                    },
+                );
+            }
+            Ok(Some(priority_insert_count_units))
+        });
+        lease
+            .restore_origin()
+            .expect("the alias signal fold restores its exact resident");
+        result
+    }
+
     pub(crate) fn resident_encode_fenced(&self, pid: &DreamPid) -> Option<bool> {
         self.residents
             .process_heap_is_encode_fenced(pid)
@@ -104,21 +166,27 @@ impl ProcessKernel {
                         process, authorities, TasklessNativeOwnerAuthority { absence: absence.reborrow() },
                     );
                     let inventory = RunningRootInventory::new(scope, plan);
-                    let mut zero_roots = None;
+                    let zero_roots = std::cell::RefCell::new(None::<crate::root_inventory::RetainedZeroRoots<'_>>);
                     let unread = heap.copy_retired_literal_area_messages(
                         term_lease,
                         &source,
                         scan.partial,
                         scan.budget,
+                        || {
+                            zero_roots.borrow_mut().as_mut()
+                                .expect("CLA retains the original Inbox reservation authority")
+                                .try_reserve_literal_release_fragment_slot()
+                                .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)
+                        },
                         |admission| {
-                            let inventory = inventory.admit(admission)?;
+                            let inventory = inventory.admit_literal_messages(admission)?;
                             let messages = inventory.qualify_retired_literal_message_roots(
                                 &mut messages,
                                 scan.frontier,
                                 scan.cursors,
                             )?;
                             let (roots, zero, post) = inventory.into_process_region_collection_parts();
-                            zero_roots = Some(zero);
+                            *zero_roots.borrow_mut() = Some(zero);
                             Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
                                 roots, post, messages,
                             ))
@@ -2833,46 +2901,44 @@ impl ProcessKernel {
                 };
                 let priority = priority && self.state().is_priority_alias(&alias);
                 #[cfg(feature = "beam")]
-                let receive_vm = self.vm_registries.clone();
-                let Some(encode_fenced) = self.resident_encode_fenced(pid) else {
-                    return SelectedSignalFoldService::Retry;
+                let outcome = match self.publish_resident_alias_signal_fold_with_marker_scan(
+                    pid, request, priority, from,
+                ) {
+                    Ok(priority_insert_count_units) => ResidentSignalFoldSliceOutcome::Installed {
+                        retirement_incident: false,
+                        priority_insert_count_units: priority_insert_count_units.unwrap_or(0),
+                    },
+                    Err(()) => ResidentSignalFoldSliceOutcome::Retry,
                 };
-                let outcome = match self.with_resident_mut(pid, |process| {
-                    #[cfg(feature = "beam")]
-                    let routes =
-                        prepare_selected_receive_trace_routes(receive_vm.as_deref(), process)?;
-                    if encode_fenced || process.resident_signal_fold_has_owned_source(request) {
-                        #[cfg(not(feature = "beam"))]
-                        let routes = Vec::new();
-                        process.defer_alias_signal_fold_message(request, priority, from, routes)?;
-                        return Ok::<Option<u64>, ()>(None);
-                    }
-                    let (bookmark, priority_insert_count_units) =
-                        process.publish_resident_alias_signal_fold(request, priority)?;
-                    #[cfg(feature = "beam")]
-                    if !routes.is_empty() {
-                        process.install_selected_receive_trace_holder(
-                            dreamvm_process::SelectedPendingReceiveTrace {
-                                bookmark,
+                #[cfg(not(feature = "beam"))]
+                let outcome = {
+                    let Some(encode_fenced) = self.resident_encode_fenced(pid) else {
+                        return SelectedSignalFoldService::Retry;
+                    };
+                    match self.with_resident_mut(pid, |process| {
+                        if encode_fenced || process.resident_signal_fold_has_owned_source(request) {
+                            process.defer_alias_signal_fold_message(
+                                request,
+                                priority,
                                 from,
-                                routes,
-                                message_source: None,
-                                batch_prepared: false,
-                            },
-                        );
-                    }
-                    #[cfg(not(feature = "beam"))]
-                    let _ = bookmark;
-                    Ok::<Option<u64>, ()>(Some(priority_insert_count_units))
-                }) {
-                    Some(Ok(priority_insert_count_units)) => {
-                        ResidentSignalFoldSliceOutcome::Installed {
-                            retirement_incident: false,
-                            priority_insert_count_units: priority_insert_count_units.unwrap_or(0),
+                                Vec::new(),
+                            )?;
+                            return Ok::<Option<u64>, ()>(None);
                         }
+                        let (_, priority_insert_count_units) =
+                            process.publish_resident_alias_signal_fold(request, priority)?;
+                        Ok::<Option<u64>, ()>(Some(priority_insert_count_units))
+                    }) {
+                        Some(Ok(priority_insert_count_units)) => {
+                            ResidentSignalFoldSliceOutcome::Installed {
+                                retirement_incident: false,
+                                priority_insert_count_units: priority_insert_count_units
+                                    .unwrap_or(0),
+                            }
+                        }
+                        Some(Err(())) => ResidentSignalFoldSliceOutcome::Retry,
+                        None => ResidentSignalFoldSliceOutcome::Absent,
                     }
-                    Some(Err(())) => ResidentSignalFoldSliceOutcome::Retry,
-                    None => ResidentSignalFoldSliceOutcome::Absent,
                 };
                 match outcome {
                     ResidentSignalFoldSliceOutcome::Absent

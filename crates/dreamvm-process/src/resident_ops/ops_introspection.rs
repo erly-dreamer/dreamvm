@@ -182,7 +182,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             let process = process?;
             let inbox_mbuf_words = process
                 .inbox
-                .effective_mbuf_words(process.flags.message_queue_data_off_heap);
+                .effective_mbuf_words();
             gc_info.mbuf_size = gc_info.mbuf_size.max(inbox_mbuf_words);
             Some(ResidentExecutionSnapshot {
                 reductions: process.reductions,

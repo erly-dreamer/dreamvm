@@ -122,6 +122,9 @@ fn private_signal_fold_stays_before_an_unfetched_priority_suffix() {
         from: dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
         msg: crate::signal_queue::ResidentSignalRoot::unpublished(proof.small(1).unwrap()),
         token: ResidentInboxMsgToken::Undefined,
+        message_data: crate::signal_queue::ResidentSignalMessageData::empty(
+            crate::inbox::InboxMessageDataMode::OnHeap,
+        ),
         priority: true,
     });
     inbox.fetch_normalized_receive_prefix();
@@ -139,6 +142,7 @@ fn private_signal_fold_stays_before_an_unfetched_priority_suffix() {
         reservation,
         proof.small(1).unwrap(),
         ResidentInboxMsgToken::Undefined,
+        None,
     );
     assert_eq!(current(&inbox), Some(1));
     let selected = inbox.current_beam_receive_candidate().unwrap().unwrap();

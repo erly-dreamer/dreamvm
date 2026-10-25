@@ -3659,6 +3659,9 @@ pub(super) struct IncomingOwnedMessageCopy {
     pub(super) allocation: Option<super::RegionSetIncomingMessageAllocation>,
     pub(super) payload: Option<(usize, usize)>,
     pub(super) observe_heap_after_commit: bool,
+    /// A retiring literal source must be copied at every selected locus.
+    /// Equality here is the exact immutable backing identity, never payload.
+    pub(super) retiring_fragment: Option<UniqueFragmentIdentity>,
 }
 
 /// Qualified immutable object origin, without callable code or tracing roots.
@@ -4588,6 +4591,7 @@ impl PreparedOwnedTermImportBatch {
             allocation,
             payload,
             observe_heap_after_commit: false,
+            retiring_fragment: None,
         });
         self
     }
@@ -6242,6 +6246,13 @@ pub struct ResidentLiteralArea {
     inner: Arc<ResidentLiteralAreaInner>,
 }
 
+/// A CLA field role qualified by its original process allocation visitor.
+/// Private map starts remain internal copy selections, never owned BEAM terms.
+pub(in crate::execution_word) enum LiteralAreaCopySelection {
+    Public(ResolvedFragmentRoot),
+    PrivateMapNode(ResolvedFragmentRoot),
+}
+
 struct ResidentLiteralAreaInner {
     fragment: SharedImmutableFragment,
     roots: Box<[ResolvedFragmentRoot]>,
@@ -6320,6 +6331,116 @@ impl ResidentLiteralAreaAdmission {
 }
 
 impl ResidentLiteralArea {
+    /// Count one checked selection's public values through the same
+    /// source-qualified sharing calculation used by module literal admission.
+    /// Private HAMT node words are accounted by the typed map-node visitor at
+    /// the process binding, which owns their PublicValue and PrivateMapLink roles.
+    pub(in crate::execution_word) fn internal_public_semantic_words(
+        &self,
+        roots: &[ResolvedFragmentRoot],
+    ) -> Result<Option<u64>, super::persistent_map_store::PersistentMapRejection> {
+        if roots.is_empty() {
+            return Ok(Some(0));
+        }
+        if let [root] = roots
+            && let Some(index) = self.root_index(*root)
+        {
+            return Ok(self.root_semantic_words(index));
+        }
+        let mut selected = Vec::new();
+        selected.try_reserve_exact(roots.len()).map_err(|_| {
+            super::persistent_map_store::PersistentMapRejection::Storage {
+                stage: "retired literal public size roots",
+            }
+        })?;
+        for &coordinate in roots {
+            let root = self.select_internal_root(coordinate).ok_or(
+                super::persistent_map_store::PersistentMapRejection::InvalidFragmentProjection,
+            )?;
+            selected.push(PersistentRoot::from_module_literal_fragment(root));
+        }
+        let forest =
+            super::persistent_map_store::PersistentSemanticForest::from_module_literal_roots(
+                selected,
+                &[],
+            )?;
+        super::persistent_map_store::module_literal_area_words(&forest)
+    }
+
+    /// Prepare one exact selected-area source cohort for the original unread
+    /// Message copy. Public values and typed private map links share the same
+    /// Fragment graph and one destination alias memo.
+    pub(in crate::execution_word) fn prepare_retired_message_copy(
+        &self,
+        selections: &[LiteralAreaCopySelection],
+    ) -> Result<
+        PreparedOwnedTermImportBatch,
+        OwnedTermImportBatchPreparationRejection<core::convert::Infallible>,
+    > {
+        if selections.is_empty() {
+            return Err(OwnedTermImportBatchPreparationRejection::Empty);
+        }
+        if !self.is_retiring() || self.outstanding_admissions() != 0 {
+            return Err(OwnedTermImportBatchPreparationRejection::InvalidSharedRoot);
+        }
+        let mut roots = Vec::new();
+        let mut roles = Vec::new();
+        roots
+            .try_reserve_exact(selections.len())
+            .map_err(|_| OwnedTermImportBatchPreparationRejection::Storage)?;
+        roles
+            .try_reserve_exact(selections.len())
+            .map_err(|_| OwnedTermImportBatchPreparationRejection::Storage)?;
+        if roots.capacity() != selections.len() || roles.capacity() != selections.len() {
+            return Err(OwnedTermImportBatchPreparationRejection::Storage);
+        }
+        let backing = self.inner.fragment.backing.fragment_storage();
+        for selection in selections {
+            let (root, private) = match selection {
+                LiteralAreaCopySelection::Public(root) => (*root, false),
+                LiteralAreaCopySelection::PrivateMapNode(root) => (*root, true),
+            };
+            if root.segment_offset().0 != self.inner.segment
+                || backing.resolve_location(root.root_location()) != Some(root)
+                || backing
+                    .is_private_map_allocation(root)
+                    .map_err(|_| OwnedTermImportBatchPreparationRejection::InvalidSharedRoot)?
+                    != private
+            {
+                return Err(OwnedTermImportBatchPreparationRejection::InvalidSharedRoot);
+            }
+            roles.push(PreparedOwnedTermImportRole::SharedRoot {
+                source: 0,
+                root: roots.len(),
+            });
+            roots.push(root);
+        }
+        let mut shared = Vec::new();
+        shared
+            .try_reserve_exact(1)
+            .map_err(|_| OwnedTermImportBatchPreparationRejection::Storage)?;
+        if shared.capacity() != 1 {
+            return Err(OwnedTermImportBatchPreparationRejection::Storage);
+        }
+        shared.push(PreparedSharedOwnedTermImport {
+            source: PreparedSharedOwnedTermImportSource::Fragment {
+                fragment: self.inner.fragment.clone(),
+                roots: roots.into_boxed_slice(),
+                persistent_value_source: None,
+            },
+        });
+        Ok(PreparedOwnedTermImportBatch {
+            incoming_message_copy: Some(IncomingOwnedMessageCopy {
+                allocation: Some(super::RegionSetIncomingMessageAllocation::new(0)),
+                payload: None,
+                observe_heap_after_commit: false,
+                retiring_fragment: Some(self.fragment_identity()),
+            }),
+            roles: roles.into_boxed_slice(),
+            shared: shared.into_boxed_slice(),
+        })
+    }
+
     /// Prepare one source area from roots published out of the same Fragment.
     ///
     /// The supplied semantic quantity is the complete original area size
@@ -6599,11 +6720,8 @@ impl ResidentLiteralArea {
             ExternalKind::Cons => FragmentRootShape::Cons,
         };
         let offset = WordOffset::new(reference.word_offset()).ok()?;
-        let location = FragmentRootLocation::from_region_set_detach(
-            shape,
-            self.inner.segment,
-            offset,
-        );
+        let location =
+            FragmentRootLocation::from_region_set_detach(shape, self.inner.segment, offset);
         self.fragment_storage().resolve_location(location)
     }
 

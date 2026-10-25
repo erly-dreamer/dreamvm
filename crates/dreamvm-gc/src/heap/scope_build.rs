@@ -1907,13 +1907,13 @@ pub struct ProcessRegionTermBuilder<'heap, 'roots> {
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-enum PreparedBuildRefEvents<'a> {
+enum PreparedBuildRefEvents<'reserve, 'events> {
     Message {
-        reserve_fragment_slot: &'a mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
-        ref_events: Option<&'a mut dyn FnMut([u32; 3])>,
+        reserve_fragment_slot: &'reserve mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
+        ref_events: Option<&'events mut dyn FnMut([u32; 3])>,
         first_tuple_child: bool,
     },
-    TuplePayload(&'a mut dyn FnMut([u32; 3])),
+    TuplePayload(&'events mut dyn FnMut([u32; 3])),
 }
 
 /// Refusal before a rootless PID result publishes.
@@ -2780,7 +2780,7 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
             ProcessRegionPostCollection<'roots>,
             &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
         )>,
-        ref_events: Option<PreparedBuildRefEvents<'_>>,
+        ref_events: Option<PreparedBuildRefEvents<'_, '_>>,
     ) -> Result<ProcessRegionTermBuildCommit, RegionSetTermBuildRejection> {
         let Self {
             mut heap,
@@ -3035,7 +3035,7 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
 
     fn install_inner(
         self,
-        ref_events: Option<PreparedBuildRefEvents<'_>>,
+        ref_events: Option<PreparedBuildRefEvents<'_, '_>>,
     ) -> Result<ProcessRegionTermBuildCommit, RegionSetFragmentInstallFailure> {
         let Self {
             mut heap,
@@ -3331,15 +3331,37 @@ pub struct ProcessGraphCopyCommitLoan<'a> {
 }
 
 impl ProcessGraphCopyCommitLoan<'_> {
+    /// Whether the prepared result owns attached Fragment allocations.
+    #[doc(hidden)]
+    pub fn requires_fragment_slot(&self) -> bool {
+        self.term.requires_fragment_slot()
+    }
+
     /// Commit and account the staged receiver graph without allocating.
     /// # Errors
     /// Returns original publication refusal before writing any destination word.
     pub fn commit(self) -> Result<ProcessBuiltTerm, RegionSetTermBuildRejection> {
-        let commit = self.term.commit()?;
-        *self.committed_allocation_words = self
-            .committed_allocation_words
+        self.commit_with_fragment_slot(|| Ok(()))
+    }
+
+    /// Admit exact Fragment custody before committing the copied tail.
+    /// Heap placements skip the callback.
+    /// # Errors
+    /// Returns reservation or term publication refusal before the first write.
+    #[doc(hidden)]
+    pub fn commit_with_fragment_slot(
+        self,
+        reserve_fragment_slot: impl FnOnce() -> Result<(), RegionSetTermBuildRejection>,
+    ) -> Result<ProcessBuiltTerm, RegionSetTermBuildRejection> {
+        let Self {
+            term,
+            committed_allocation_words,
+            binary_vheap_policy,
+        } = self;
+        let commit = term.commit_with_fragment_slot(reserve_fragment_slot)?;
+        *committed_allocation_words = committed_allocation_words
             .saturating_add(u64::try_from(commit.allocation_words).unwrap_or(u64::MAX));
-        *self.binary_vheap_policy = self.binary_vheap_policy.with_imported_usage(
+        *binary_vheap_policy = binary_vheap_policy.with_imported_usage(
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
         );

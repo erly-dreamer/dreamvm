@@ -948,8 +948,12 @@ pub(super) struct SameOwnerInboxArrivalSlot {
     ordinal: u64,
     pub(super) payload: Option<ExecutionWord>,
     installed: bool,
+    /// Mode captured when this accepted arrival reserved its root slot.
+    pub(super) data_mode: InboxMessageDataMode,
     /// Words of the copied message that arrived as an attached fragment.
-    fragment_words: u32,
+    pub(super) fragment_words: u32,
+    /// Exact attached source returned by the incoming copy commit.
+    pub(super) fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
 }
 
 impl SameOwnerInboxArrivalSlot {
@@ -962,6 +966,7 @@ pub(super) struct SameOwnerArrivalSlotReservation {
     arrival: SameOwnerInboxArrival,
     ordinal: u64,
     append_slot: bool,
+    data_mode: InboxMessageDataMode,
 }
 
 /// Lexical mutable reborrow of one preadmitted receiver-local root slot.
@@ -975,10 +980,28 @@ pub struct PreparedSameOwnerInboxArrival<'inbox> {
     payload: &'inbox mut ExecutionWord,
     installed: &'inbox mut bool,
     fragment_words: &'inbox mut u32,
+    fragment_span: &'inbox mut Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+    data_mode: InboxMessageDataMode,
+    queued_fragment_words: &'inbox mut u32,
+    queued_on_heap_fragment_words: &'inbox mut u32,
+    matched_fragments: &'inbox mut Vec<InboxFragmentSpan>,
+    queued_fragment_spans: usize,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl PreparedSameOwnerInboxArrival<'_> {
+    /// Reserve matched-fragment custody when the prepared copy selects it.
+    ///
+    /// # Errors
+    /// Returns storage or count refusal before the receiver heap commits.
+    #[doc(hidden)]
+    pub fn try_reserve_fragment_slot(&mut self) -> Result<(), ()> {
+        let additional = self.queued_fragment_spans.checked_add(1).ok_or(())?;
+        self.matched_fragments
+            .try_reserve(additional)
+            .map_err(|_| ())
+    }
+
     /// Consume exactly one opaque committed payload into its original root.
     ///
     /// Arity refusal retains the complete result without allocation or writes.
@@ -995,13 +1018,25 @@ impl PreparedSameOwnerInboxArrival<'_> {
             return Err(built);
         }
         let fragment_words = u32::try_from(built.fragment_words()).unwrap_or(u32::MAX);
-        let cohort = built.into_cohort()?;
+        let (cohort, fragment_span) = built.into_cohort_and_fragment_span()?;
         let value = cohort
             .into_values()
             .next()
             .expect("one copied payload has one output");
         value.publish_into(self.payload);
         *self.fragment_words = fragment_words;
+        assert_eq!(
+            fragment_span.is_some(),
+            fragment_words != 0,
+            "one same-owner attached message retains its exact Fragment span"
+        );
+        *self.fragment_span = fragment_span;
+        *self.queued_fragment_words = self.queued_fragment_words.saturating_add(fragment_words);
+        if self.data_mode == InboxMessageDataMode::OnHeap {
+            *self.queued_on_heap_fragment_words = self
+                .queued_on_heap_fragment_words
+                .saturating_add(fragment_words);
+        }
         *self.installed = true;
         Ok(())
     }
@@ -2739,9 +2774,9 @@ impl GuardedResidentStagedPublication<'_> {
     /// Whether installation may publish priority-message marker work.
     #[doc(hidden)]
     pub fn requires_priority_marker_count_storage(&self) -> bool {
-        self.publication
-            .as_ref()
-            .is_some_and(PrevalidatedResidentStagedPublication::requires_priority_marker_count_storage)
+        self.publication.as_ref().is_some_and(
+            PrevalidatedResidentStagedPublication::requires_priority_marker_count_storage,
+        )
     }
 
     /// Install an already copied receiver-local message without moving roots.
@@ -2771,23 +2806,38 @@ impl GuardedResidentStagedPublication<'_> {
         lease: &SchedulerTermLease,
         atoms: &dreamvm_atom_table::AtomTable,
     ) -> Result<SchedulerResidentInboxPostcommitPublication, ()> {
+        let needs_marker_scan = self.publication.as_ref().is_some_and(
+            PrevalidatedResidentStagedPublication::requires_priority_marker_count_storage,
+        );
         let Some(PrevalidatedResidentStagedPublication::Message(message)) =
-            self.publication.as_ref()
+            self.publication.as_mut()
         else {
             return Err(());
         };
         if !matches!(message.source, ResidentStagedMessageSource::SameOwner(_))
             || !matches!(message.token, ResidentInboxMsgToken::Nil)
-            || heap.with_term_ref(message.payload, |_| ()).is_err()
         {
+            return Err(());
+        }
+        let payload = message.payload;
+        let inspected = heap.with_term_ref(payload, |term| {
+            if needs_marker_scan {
+                term.visit_internal_refs(|reference| {
+                    message.observe_priority_marker_reference(reference);
+                })
+            } else {
+                Ok(())
+            }
+        });
+        if !matches!(inspected, Ok(Ok(()))) {
             return Err(());
         }
         let PrevalidatedResidentStagedPublication::Message(message) = self.take_publication()
         else {
             unreachable!("the qualified publication remains the original message");
         };
-        // The canonical SameOwner installer neither imports nor moves roots.
-        // Refusing admission here cannot manufacture a root inventory.
+        // SameOwner installation reuses the original root. Priority work scans
+        // that exact value before the publication consumes its source.
         Ok(message
             .install_for_scheduler_terminal(
                 heap,
@@ -3520,7 +3570,10 @@ impl ArrivalIngress {
 }
 
 impl Inbox {
-    fn prepare_same_owner_arrival_slot(&mut self) -> Option<SameOwnerArrivalSlotReservation> {
+    fn prepare_same_owner_arrival_slot(
+        &mut self,
+        data_mode: InboxMessageDataMode,
+    ) -> Option<SameOwnerArrivalSlotReservation> {
         let ordinal = self.same_owner_next_ordinal;
         ordinal.checked_add(1)?;
         let vacant = self
@@ -3546,6 +3599,7 @@ impl Inbox {
             },
             ordinal,
             append_slot,
+            data_mode,
         })
     }
 
@@ -3558,6 +3612,7 @@ impl Inbox {
             arrival,
             ordinal,
             append_slot,
+            data_mode,
         } = reservation;
         assert_eq!(ordinal, self.same_owner_next_ordinal);
         self.same_owner_next_ordinal = ordinal
@@ -3570,7 +3625,9 @@ impl Inbox {
                 ordinal,
                 payload: Some(placeholder),
                 installed: false,
+                data_mode,
                 fragment_words: 0,
+                fragment_span: None,
             });
         } else {
             let row = &mut self.same_owner_arrivals[arrival.slot];
@@ -3579,7 +3636,9 @@ impl Inbox {
             row.ordinal = ordinal;
             row.payload = Some(placeholder);
             row.installed = false;
+            row.data_mode = data_mode;
             row.fragment_words = 0;
+            row.fragment_span = None;
         }
         arrival
     }
@@ -3597,9 +3656,10 @@ impl Inbox {
         placeholder: ExecutionWord,
         priority: bool,
         from: dreamvm_resources::SelectedMessageFrom,
+        data_mode: InboxMessageDataMode,
     ) -> Option<(SameOwnerInboxArrival, PreparedResidentMessageBatch)> {
         let batch = PreparedOwnedBatch::try_with_capacity(1).ok()?;
-        let reservation = self.prepare_same_owner_arrival_slot()?;
+        let reservation = self.prepare_same_owner_arrival_slot(data_mode)?;
         let arrival = reservation.arrival.clone();
         Some((
             self.commit_same_owner_arrival_slot(reservation, placeholder),
@@ -3628,9 +3688,10 @@ impl Inbox {
         placeholder: ExecutionWord,
         priority: bool,
         from: dreamvm_resources::SelectedMessageFrom,
+        data_mode: InboxMessageDataMode,
     ) -> Option<(SameOwnerInboxArrival, crate::PreparedOwnerLocalArrivalBatch)> {
         let mut batch = PreparedOwnedBatch::try_with_capacity(1).ok()?;
-        let reservation = self.prepare_same_owner_arrival_slot()?;
+        let reservation = self.prepare_same_owner_arrival_slot(data_mode)?;
         let entry = StagedEntry::ResidentMessage(ResidentStagedMessage {
             source: ResidentStagedMessageSource::SameOwner(reservation.arrival.clone()),
             token: ResidentStagedSeqTrace::Reset,
@@ -3660,7 +3721,15 @@ impl Inbox {
         if !self.owns_same_owner_arrival(arrival) {
             return None;
         }
-        let slot = self.same_owner_arrivals.get_mut(arrival.slot)?;
+        let queued_fragment_spans = self.literal_area_fragment_span_counts().0;
+        let Inbox {
+            same_owner_arrivals,
+            matched_fragments,
+            queued_fragment_words,
+            queued_on_heap_fragment_words,
+            ..
+        } = self;
+        let slot = same_owner_arrivals.get_mut(arrival.slot)?;
         if slot.generation != arrival.generation || slot.installed {
             return None;
         }
@@ -3668,6 +3737,12 @@ impl Inbox {
             payload: slot.payload.as_mut()?,
             installed: &mut slot.installed,
             fragment_words: &mut slot.fragment_words,
+            fragment_span: &mut slot.fragment_span,
+            data_mode: slot.data_mode,
+            queued_fragment_words,
+            queued_on_heap_fragment_words,
+            matched_fragments,
+            queued_fragment_spans,
             _thread_bound: core::marker::PhantomData,
         })
     }
@@ -3712,11 +3787,22 @@ impl Inbox {
     }
 
     /// Fragment words recorded by the copy that filled this arrival slot.
-    pub(super) fn same_owner_arrival_fragment_words(&self, arrival: &SameOwnerInboxArrival) -> u32 {
-        self.same_owner_arrivals
-            .get(arrival.slot)
-            .filter(|slot| slot.generation == arrival.generation && slot.installed)
-            .map_or(0, |slot| slot.fragment_words)
+    pub(super) fn take_same_owner_arrival_fragment_state(
+        &mut self,
+        arrival: &SameOwnerInboxArrival,
+    ) -> (
+        InboxMessageDataMode,
+        u32,
+        Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+    ) {
+        assert!(self.owns_same_owner_arrival(arrival));
+        let slot = self
+            .same_owner_arrivals
+            .get_mut(arrival.slot)
+            .expect("the selected same-owner row remains installed");
+        assert_eq!(slot.generation, arrival.generation);
+        assert!(slot.installed && slot.payload.is_some());
+        (slot.data_mode, slot.fragment_words, slot.fragment_span.take())
     }
 
     pub(super) fn same_owner_arrival_fragment_words_at(&self, slot: usize) -> u32 {
@@ -3728,15 +3814,21 @@ impl Inbox {
 
     pub(super) fn retire_same_owner_arrival(&mut self, arrival: SameOwnerInboxArrival) {
         assert!(self.owns_same_owner_arrival(&arrival));
-        let slot = self
-            .same_owner_arrivals
-            .get_mut(arrival.slot)
-            .expect("a copied publication retains its original receiver root slot");
-        assert_eq!(slot.generation, arrival.generation);
-        assert!(slot.installed && slot.payload.is_some());
-        slot.payload = None;
-        slot.installed = false;
-        slot.fragment_words = 0;
+        let (fragment_words, data_mode) = {
+            let slot = self
+                .same_owner_arrivals
+                .get_mut(arrival.slot)
+                .expect("a copied publication retains its original receiver root slot");
+            assert_eq!(slot.generation, arrival.generation);
+            assert!(slot.installed && slot.payload.is_some());
+            let metadata = (slot.fragment_words, slot.data_mode);
+            slot.payload = None;
+            slot.installed = false;
+            slot.fragment_words = 0;
+            slot.fragment_span = None;
+            metadata
+        };
+        self.remove_queued_fragment_words(fragment_words, data_mode);
     }
 }
 

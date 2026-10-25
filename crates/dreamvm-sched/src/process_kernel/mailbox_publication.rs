@@ -1335,9 +1335,7 @@ where
         Ok(roots)
     }
 
-    fn reserve_fragment_slot(
-        &self,
-    ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    fn reserve_fragment_slot(&self) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
         let result = if let Some(mut retained_zero_roots) = self.retained_zero_roots.take() {
             let result = retained_zero_roots.try_reserve_next_inbox_fragment_slot();
             self.retained_zero_roots.set(Some(retained_zero_roots));
@@ -1985,10 +1983,7 @@ where
     let mut reserve_fragment_slot = || root_admission.reserve_fragment_slot();
     let commit = prepared
         .with_incoming_message_allocation(incoming_message_allocation)
-        .install_message_with_fragment_slot_and_ref_events(
-            &mut reserve_fragment_slot,
-            ref_events,
-        )
+        .install_message_with_fragment_slot_and_ref_events(&mut reserve_fragment_slot, ref_events)
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
     let fragment_words = built.fragment_words();

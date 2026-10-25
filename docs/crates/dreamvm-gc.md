@@ -1263,6 +1263,16 @@ cursor. Allocation refusal returns its separate partial-scan receipt. The
 post-unread GC-need check runs only after the full frozen message prefix; its
 maximum-work decision precedes the first-hit reference scan and exception
 clearing.
+The original queued carrier retains its committed on-heap or off-heap birth
+mode even when it initially has no attached Fragment. Selected-area copies
+append their prepared Fragment components to that carrier under one precommit
+size check. A carrier receiving its first component reserves matched-fragment
+custody before the owner commits. Alias and deferred signals retain their
+separate payload and label root categories until actual message conversion.
+GC-need visits only eligible on-heap queued carriers and charges
+each original or appended hfrag separately; collector retention uses its
+separate source for queued off-heap custody. The joined runtime and collector
+remap path still requires integrated qualification.
 
 Read-only process-info observation admits the same complete root inventory,
 original Inbox range and queue mode. It subtracts only exclusive binary words

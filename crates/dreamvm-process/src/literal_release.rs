@@ -518,21 +518,16 @@ mod tests {
             built.publish_into(&mut root);
             scope.detach_owned_term(lease, root).unwrap()
         });
-        let mutation = ResidentPersistentTermStoreVersion::new(
-            lease.fragment_publication_domain(),
-        )
-        .put(OwnedTerm::portable_small(1).unwrap(), value)
-        .unwrap();
+        let mutation = ResidentPersistentTermStoreVersion::new(lease.fragment_publication_domain())
+            .put(OwnedTerm::portable_small(1).unwrap(), value)
+            .unwrap();
         mutation
             .candidate_literal_area()
             .expect("the Fragment-backed binding has one prepared publication area")
             .clone()
     }
 
-    fn publish_area(
-        queue: &Arc<RuntimeLiteralReleaseQueue>,
-        area: ResidentLiteralArea,
-    ) {
+    fn publish_area(queue: &Arc<RuntimeLiteralReleaseQueue>, area: ResidentLiteralArea) {
         let mut publisher = queue
             .reserve_publisher(area, RuntimeLiteralReleaseKind::PersistentTerm)
             .unwrap();
@@ -606,7 +601,7 @@ mod tests {
         table.remove_process_halted(&expected[1]);
         assert!(matches!(
             queue
-                .with_next_target(
+                .with_next_target::<()>(
                     || Ok(Vec::new()),
                     |_, _, _, _, _| panic!("a dead captured target is not republished"),
                 )
@@ -615,7 +610,7 @@ mod tests {
         ));
         assert!(matches!(
             queue
-                .with_next_target(
+                .with_next_target::<()>(
                     || Ok(Vec::new()),
                     |_, _, _, _, _| panic!("an incomplete accepted receipt is not retried"),
                 )
@@ -624,7 +619,7 @@ mod tests {
         ));
         accepted_receipt.take().unwrap().complete();
         let completed = queue
-            .with_next_target(
+            .with_next_target::<()>(
                 || Ok(Vec::new()),
                 |_, _, _, _, _| panic!("a completed source has no target attempt"),
             )
@@ -634,6 +629,7 @@ mod tests {
         };
         assert!(area.same_source(&original));
         drop(area);
+        table.remove_process_halted(&expected[0]);
         queue.finish_after_runtime_close().unwrap();
     }
 
@@ -662,7 +658,7 @@ mod tests {
         assert!(matches!(accepted, RuntimeLiteralReleaseFanout::Target(())));
         assert!(matches!(
             queue
-                .with_next_target(
+                .with_next_target::<()>(
                     || Ok(Vec::new()),
                     |_, _, _, _, _| panic!("an accepted target is not invoked twice"),
                 )
@@ -672,12 +668,15 @@ mod tests {
 
         table.remove_process_halted(&target);
         let completed = queue
-            .with_next_target(
+            .with_next_target::<()>(
                 || Ok(Vec::new()),
                 |_, _, _, _, _| panic!("the exact dead route completes without delivery"),
             )
             .unwrap();
-        assert!(matches!(completed, RuntimeLiteralReleaseFanout::Complete(_)));
+        assert!(matches!(
+            completed,
+            RuntimeLiteralReleaseFanout::Complete(_)
+        ));
         queue.finish_after_runtime_close().unwrap();
     }
 
@@ -695,7 +694,7 @@ mod tests {
 
         assert!(matches!(
             queue
-                .with_next_target(
+                .with_next_target::<()>(
                     || Ok(targets),
                     |_, _, _, _, _| panic!("the captured dead cell is not delivered"),
                 )
@@ -704,7 +703,7 @@ mod tests {
         ));
         assert!(matches!(
             queue
-                .with_next_target(
+                .with_next_target::<()>(
                     || Ok(Vec::new()),
                     |_, _, _, _, _| panic!("a dead target is not attempted again"),
                 )

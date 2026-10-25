@@ -17,6 +17,7 @@ pub struct DeferredMessagePublicationReservation {
     id: u64,
     message_count: usize,
     priority: bool,
+    data_mode: InboxMessageDataMode,
     priority_marker_scan: Option<InboxPriorityMessageMarkerScan>,
 }
 
@@ -88,6 +89,7 @@ pub(crate) struct DeferredArrivalPublication {
     final_state: InboxPublicationSnapshot,
     marker: Box<Signal>,
     priority: bool,
+    data_mode: InboxMessageDataMode,
 }
 
 /// Allocation-complete conversion of one selected signal-fold placeholder.
@@ -100,6 +102,7 @@ pub struct ResidentSignalFoldPublicationReservation {
     generation: core::num::NonZeroU64,
     monitor_down: Option<ResidentMonitorDownMessageBox>,
     priority: bool,
+    data_mode: InboxMessageDataMode,
     priority_marker_scan: Option<InboxPriorityMessageMarkerScan>,
     root_count: usize,
 }
@@ -777,6 +780,7 @@ pub(super) struct ResidentInboxPublicationCredit {
     pub(super) reservation: InboxPublicationReservation,
     pub(super) after_counts: u64,
     pub(super) final_state: InboxPublicationSnapshot,
+    pub(super) data_mode: InboxMessageDataMode,
     pub(super) priority_marker_scan: Option<InboxPriorityMessageMarkerScan>,
 }
 
@@ -873,9 +877,16 @@ pub struct PreparedOwnerLocalAliasSignal<'inbox> {
     inbox: &'inbox mut Inbox,
     credit: ResidentSignalPublicationCredit,
     target: PreparedSignalTarget,
+    data_mode: InboxMessageDataMode,
 }
 
 impl PreparedOwnerLocalAliasSignal<'_> {
+    /// Reserve future matched-fragment custody for a copied alias payload.
+    #[doc(hidden)]
+    pub fn try_reserve_fragment_slot(&mut self) -> Result<(), ()> {
+        self.inbox.try_reserve_next_matched_fragment_slot()
+    }
+
     /// Install one copied payload and publish the original ordered alias signal.
     ///
     /// # Errors
@@ -889,28 +900,41 @@ impl PreparedOwnerLocalAliasSignal<'_> {
         if built.cohort_len() != Some(1) {
             return Err(built);
         }
+        let fragment_words = u32::try_from(built.fragment_words()).unwrap_or(u32::MAX);
+        let (cohort, fragment_span) = built.into_cohort_and_fragment_span()?;
         let Self {
             inbox,
             mut credit,
             target,
+            data_mode,
         } = self;
         let mut root = dreamvm_term::execution_word_proof().non_value();
-        built
-            .into_cohort()
-            .expect("one copied alias payload")
+        cohort
             .into_values()
             .next()
             .expect("one copied output")
             .publish_into(&mut root);
-        let signal = target.install([root, dreamvm_term::execution_word_proof().non_value()]);
-        credit.reservation.arm_postcommit();
-        let (incident, priority_insert_count_units) = inbox.publish_scheduler_resident_inbox_postcommit(
-            SchedulerResidentInboxPostcommitPublication {
-                kind: SchedulerResidentInboxPostcommitKind::Signal { credit, signal },
-                retirement_incident: false,
-                _thread_bound: std::marker::PhantomData,
-            },
+        assert_eq!(
+            fragment_span.is_some(),
+            fragment_words != 0,
+            "one alias signal retains its exact attached Fragment source"
         );
+        let mut signal = target.install([root, dreamvm_term::execution_word_proof().non_value()]);
+        let Signal::AliasMsg { message_data, .. } = &mut signal else {
+            unreachable!("one owner-local alias preparation installs its alias signal")
+        };
+        message_data.data_mode = data_mode;
+        message_data.fragment_words = fragment_words;
+        message_data.fragment_span = fragment_span;
+        credit.reservation.arm_postcommit();
+        let (incident, priority_insert_count_units) = inbox
+            .publish_scheduler_resident_inbox_postcommit(
+                SchedulerResidentInboxPostcommitPublication {
+                    kind: SchedulerResidentInboxPostcommitKind::Signal { credit, signal },
+                    retirement_incident: false,
+                    _thread_bound: std::marker::PhantomData,
+                },
+            );
         assert_eq!(priority_insert_count_units, 0);
         assert!(!incident, "a lexical alias copy retires no imported source");
         Ok(())
@@ -1714,9 +1738,7 @@ impl PrevalidatedResidentInboxPublication {
                                 .with_incoming_message_allocation(incoming_message_allocation)
                                 .install_import_batch_with_fragment_slot_and_ref_events(
                                     &mut reserve_fragment_slot,
-                                    priority.then_some(
-                                        &mut ref_event as &mut dyn FnMut([u32; 3]),
-                                    ),
+                                    priority.then_some(&mut ref_event as &mut dyn FnMut([u32; 3])),
                                 )
                         };
                         match guarded_install {
@@ -1779,6 +1801,7 @@ impl PrevalidatedResidentInboxPublication {
         };
         credit.priority_marker_scan = marker_scan;
         let publication_epoch = credit.reservation.epoch;
+        let data_mode = credit.data_mode;
         credit.reservation.arm_postcommit();
         Ok(SchedulerResidentInboxPostcommitPublication {
             kind: SchedulerResidentInboxPostcommitKind::Message {
@@ -1787,6 +1810,7 @@ impl PrevalidatedResidentInboxPublication {
                     term: payload,
                     token,
                     publication_epoch: Some(publication_epoch),
+                    data_mode,
                     fragment_words: u32::try_from(fragment_words).unwrap_or(u32::MAX),
                     fragment_span,
                 },
@@ -1897,6 +1921,7 @@ impl<Parts: ResidentBuiltTermParts> PrevalidatedResidentBuiltTermPublication<Par
             "a built-term publication cannot consume monitor-DOWN reservation authority"
         );
         let publication_epoch = credit.reservation.epoch;
+        let data_mode = credit.data_mode;
         credit.reservation.arm_postcommit();
         Ok(SchedulerResidentInboxPostcommitPublication {
             kind: SchedulerResidentInboxPostcommitKind::Message {
@@ -1905,6 +1930,7 @@ impl<Parts: ResidentBuiltTermParts> PrevalidatedResidentBuiltTermPublication<Par
                     term: output,
                     token: ResidentInboxMsgToken::Undefined,
                     publication_epoch: Some(publication_epoch),
+                    data_mode,
                     fragment_words: 0,
                     fragment_span: None,
                 },
@@ -2516,6 +2542,9 @@ impl Inbox {
         };
         *metadata = Some(DeferredSignalMessage {
             priority: publication.priority,
+            message_data: crate::signal_queue::ResidentSignalMessageData::empty(
+                publication.data_mode,
+            ),
             token: DeferredSignalToken::Owned {
                 purpose,
                 monitor_down: None,
@@ -2615,6 +2644,9 @@ impl Inbox {
         }
         let converted = publication.is_some();
         let priority = publication.is_some_and(|message| message.priority);
+        let data_mode = publication.map_or(InboxMessageDataMode::OnHeap, |message| {
+            message.message_data.data_mode
+        });
         let root_count =
             publication.map_or(message_count, |message| message.token.final_root_count());
         let after_counts = self
@@ -2715,6 +2747,7 @@ impl Inbox {
             id,
             message_count,
             priority,
+            data_mode,
             priority_marker_scan: priority.then(|| self.prepare_priority_message_marker_scan()),
         })
     }
@@ -2789,10 +2822,22 @@ impl Inbox {
             unreachable!()
         };
         let publication = publication.take();
-        let (token, epoch) = publication
-            .map_or((ResidentInboxMsgToken::Undefined, None), |message| {
-                (message.token.finish(label), Some(message.epoch))
-            });
+        let (token, epoch, message_data) = publication.map_or_else(
+            || {
+                (
+                    ResidentInboxMsgToken::Undefined,
+                    None,
+                    crate::signal_queue::ResidentSignalMessageData::empty(reservation.data_mode),
+                )
+            },
+            |message| {
+                (
+                    message.token.finish(label),
+                    Some(message.epoch),
+                    message.message_data,
+                )
+            },
+        );
         let bookmark = epoch.map(|epoch| SelectedInboxMessageBookmark {
             priority: reservation.priority,
             epoch,
@@ -2801,8 +2846,9 @@ impl Inbox {
             term: messages[0],
             token,
             publication_epoch: epoch,
-            fragment_words: 0,
-            fragment_span: None,
+            data_mode: message_data.data_mode,
+            fragment_words: message_data.fragment_words,
+            fragment_span: message_data.fragment_span,
         };
         if reservation.priority {
             let inner = reservation.index < self.receive_inner_end;
@@ -2862,6 +2908,7 @@ impl Inbox {
             .take()
             .map(|scan| self.commit_priority_message_marker_scan(scan))
             .unwrap_or(0);
+        self.add_queued_fragment_words(message_data.fragment_words, message_data.data_mode);
         assert_eq!(
             reservation.priority,
             priority_insert_count_units != 0,
@@ -3016,6 +3063,7 @@ impl Inbox {
         reservation: ResidentSignalFoldPublicationReservation,
         id: u64,
         token: DeferredSignalToken,
+        message_data: Option<crate::signal_queue::ResidentSignalMessageData>,
     ) {
         reservation
             .reservation
@@ -3057,6 +3105,9 @@ impl Inbox {
             id,
             publication: Some(DeferredSignalMessage {
                 priority: reservation.priority,
+                message_data: message_data.unwrap_or_else(|| {
+                    crate::signal_queue::ResidentSignalMessageData::empty(reservation.data_mode)
+                }),
                 token,
                 epoch: reservation.reservation.epoch,
             }),
@@ -3078,6 +3129,7 @@ impl Inbox {
         mut reservation: ResidentSignalFoldPublicationReservation,
         term: ExecutionWord,
         token: ResidentInboxMsgToken,
+        message_data: Option<crate::signal_queue::ResidentSignalMessageData>,
     ) -> u64 {
         assert_eq!(
             reservation.root_count,
@@ -3095,6 +3147,9 @@ impl Inbox {
                     .map(|_| reservation.final_state),
             )
             .expect("one signal-fold terminal retains its inbox reservation");
+        let message_data = message_data.unwrap_or_else(|| {
+            crate::signal_queue::ResidentSignalMessageData::empty(reservation.data_mode)
+        });
         let entry = InboxEntry::Message {
             term,
             token: match reservation.monitor_down {
@@ -3104,8 +3159,9 @@ impl Inbox {
                 None => token,
             },
             publication_epoch: Some(reservation.reservation.epoch),
-            fragment_words: 0,
-            fragment_span: None,
+            data_mode: message_data.data_mode,
+            fragment_words: message_data.fragment_words,
+            fragment_span: message_data.fragment_span,
         };
         let Some(InboxEntry::Signal(placeholder)) = self.entries.get(reservation.index) else {
             unreachable!("one signal-fold terminal retains its exact marker")
@@ -3144,6 +3200,7 @@ impl Inbox {
             priority_insert_count_units != 0,
             "priority publication owns its one marker scan and insertion unit"
         );
+        self.add_queued_fragment_words(message_data.fragment_words, message_data.data_mode);
         let final_state = reservation.final_state;
         reservation.reservation.finish();
         self.save_ptr = final_state.save_ptr;
@@ -3234,7 +3291,23 @@ impl Inbox {
         priority: bool,
         root_count: usize,
     ) -> Result<InboxMessageInsertionReservation, InboxMessageInsertionReservationRejection> {
-        self.reserve_message_insertion_with_monitor(token, None, priority, root_count)
+        self.reserve_message_insertion_with_mode(
+            token,
+            priority,
+            root_count,
+            InboxMessageDataMode::OnHeap,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn reserve_message_insertion_with_mode(
+        &mut self,
+        token: InboxMessageTokenPurpose,
+        priority: bool,
+        root_count: usize,
+        data_mode: InboxMessageDataMode,
+    ) -> Result<InboxMessageInsertionReservation, InboxMessageInsertionReservationRejection> {
+        self.reserve_message_insertion_with_monitor(token, None, priority, root_count, data_mode)
     }
 
     /// Reserve one reset-token message root directly in its final Inbox lane.
@@ -3248,9 +3321,14 @@ impl Inbox {
         &mut self,
         placeholder: ExecutionWord,
         priority: bool,
+        data_mode: InboxMessageDataMode,
     ) -> Result<PreparedOwnerLocalDirectMessage, InboxMessageInsertionReservationRejection> {
-        let reservation =
-            self.reserve_message_insertion(InboxMessageTokenPurpose::Reset, priority, 1)?;
+        let reservation = self.reserve_message_insertion_with_mode(
+            InboxMessageTokenPurpose::Reset,
+            priority,
+            1,
+            data_mode,
+        )?;
         Ok(PreparedOwnerLocalDirectMessage {
             reservation,
             payload: placeholder,
@@ -3297,6 +3375,7 @@ impl Inbox {
         &mut self,
         priority: bool,
         root_count: usize,
+        data_mode: InboxMessageDataMode,
     ) -> Result<ResidentInboxPublicationCredit, MessageCreditReservationRejection> {
         let after = self
             .message_counts
@@ -3322,6 +3401,7 @@ impl Inbox {
             reservation: reservation.seal(snapshot),
             after_counts: after.0,
             final_state,
+            data_mode,
             priority_marker_scan: priority.then(|| self.prepare_priority_message_marker_scan()),
         })
     }
@@ -3338,6 +3418,7 @@ impl Inbox {
         alias: Ref,
         from: dreamvm_resources::SelectedMessageFrom,
         priority: bool,
+        data_mode: InboxMessageDataMode,
     ) -> Result<PreparedOwnerLocalAliasSignal<'_>, ()> {
         let credit = self.reserve_signal_credit().map_err(|_| ())?;
         self.validate_resident_signal_credit(&credit)
@@ -3355,6 +3436,7 @@ impl Inbox {
             inbox: self,
             credit,
             target,
+            data_mode,
         })
     }
 
@@ -3377,9 +3459,33 @@ impl Inbox {
         priority: bool,
         root_count: usize,
     ) -> Result<InboxMessageInsertionReservation, InboxMessageInsertionReservationRejection> {
+        self.reserve_monitor_down_message_insertion_with_mode(
+            monitor_ref,
+            token,
+            priority,
+            root_count,
+            InboxMessageDataMode::OnHeap,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn reserve_monitor_down_message_insertion_with_mode(
+        &mut self,
+        monitor_ref: Ref,
+        token: InboxMessageTokenPurpose,
+        priority: bool,
+        root_count: usize,
+        data_mode: InboxMessageDataMode,
+    ) -> Result<InboxMessageInsertionReservation, InboxMessageInsertionReservationRejection> {
         let monitor_down = ResidentMonitorDownMessageBox::try_new(monitor_ref)
             .map_err(InboxMessageInsertionReservationRejection::Allocation)?;
-        self.reserve_message_insertion_with_monitor(token, Some(monitor_down), priority, root_count)
+        self.reserve_message_insertion_with_monitor(
+            token,
+            Some(monitor_down),
+            priority,
+            root_count,
+            data_mode,
+        )
     }
 
     fn reserve_message_insertion_with_monitor(
@@ -3388,13 +3494,14 @@ impl Inbox {
         monitor_down: Option<ResidentMonitorDownMessageBox>,
         priority: bool,
         root_count: usize,
+        data_mode: InboxMessageDataMode,
     ) -> Result<InboxMessageInsertionReservation, InboxMessageInsertionReservationRejection> {
         let expected_roots = 1 + usize::from(matches!(token, InboxMessageTokenPurpose::Install(_)));
         if root_count != expected_roots {
             return Err(InboxMessageInsertionReservationRejection::RootArity);
         }
         let credit = self
-            .reserve_message_credit(priority, root_count)
+            .reserve_message_credit(priority, root_count, data_mode)
             .map_err(|rejection| match rejection {
                 MessageCreditReservationRejection::Reservation(rejection) => {
                     InboxMessageInsertionReservationRejection::Reservation(rejection)
@@ -3574,6 +3681,7 @@ impl Inbox {
             term,
             token,
             publication_epoch: Some(credit.reservation.epoch),
+            data_mode: credit.data_mode,
             fragment_words,
             fragment_span,
         };
@@ -3592,9 +3700,7 @@ impl Inbox {
             priority_insert_count_units != 0,
             "priority publication owns its one marker scan and insertion unit"
         );
-        self.queued_on_heap_fragment_words = self
-            .queued_on_heap_fragment_words
-            .saturating_add(fragment_words);
+        self.add_queued_fragment_words(fragment_words, credit.data_mode);
         let final_state = credit.final_state;
         credit.reservation.finish();
         self.save_ptr = final_state.save_ptr;
@@ -3620,6 +3726,7 @@ impl Inbox {
         &mut self,
         placeholder: ExecutionWord,
         message: ResidentStagedMessage,
+        data_mode: InboxMessageDataMode,
     ) -> Result<PreparedResidentInboxPublication, ResidentInboxPublicationPreparationError> {
         let placeholder = if let ResidentStagedMessageSource::SameOwner(arrival) = &message.source {
             let Some(payload) = self.same_owner_arrival_payload(arrival) else {
@@ -3630,7 +3737,7 @@ impl Inbox {
             placeholder
         };
         let roots = message.root_count();
-        let credit = match self.reserve_message_credit(message.priority, roots) {
+        let credit = match self.reserve_message_credit(message.priority, roots, data_mode) {
             Ok(credit) => credit,
             Err(MessageCreditReservationRejection::Reservation(rejection)) => {
                 return Err(ResidentInboxPublicationPreparationError::Reservation {
@@ -3679,6 +3786,7 @@ impl Inbox {
         &mut self,
         placeholder: ExecutionWord,
         recipe: Recipe,
+        data_mode: InboxMessageDataMode,
         into_prepared: impl FnOnce(
             Recipe,
         ) -> Result<
@@ -3687,27 +3795,31 @@ impl Inbox {
         >,
     ) -> Result<PrevalidatedResidentBuiltTermPublication<Parts>, PreparationFailure<Recipe>> {
         let output = placeholder;
-        let reservation =
-            match self.reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1) {
-                Ok(reservation) => reservation,
-                Err(
-                    InboxMessageInsertionReservationRejection::Allocation(_)
-                    | InboxMessageInsertionReservationRejection::Reservation(
-                        ResidentInboxPublicationReservationRejection::Busy,
-                    ),
-                ) => {
-                    return Err(PreparationFailure::Retry(recipe));
-                }
-                Err(
-                    InboxMessageInsertionReservationRejection::RootArity
-                    | InboxMessageInsertionReservationRejection::CounterOverflow
-                    | InboxMessageInsertionReservationRejection::Reservation(
-                        ResidentInboxPublicationReservationRejection::EpochExhausted,
-                    ),
-                ) => {
-                    return Err(PreparationFailure::Fatal(recipe));
-                }
-            };
+        let reservation = match self.reserve_message_insertion_with_mode(
+            InboxMessageTokenPurpose::Preserve,
+            false,
+            1,
+            data_mode,
+        ) {
+            Ok(reservation) => reservation,
+            Err(
+                InboxMessageInsertionReservationRejection::Allocation(_)
+                | InboxMessageInsertionReservationRejection::Reservation(
+                    ResidentInboxPublicationReservationRejection::Busy,
+                ),
+            ) => {
+                return Err(PreparationFailure::Retry(recipe));
+            }
+            Err(
+                InboxMessageInsertionReservationRejection::RootArity
+                | InboxMessageInsertionReservationRejection::CounterOverflow
+                | InboxMessageInsertionReservationRejection::Reservation(
+                    ResidentInboxPublicationReservationRejection::EpochExhausted,
+                ),
+            ) => {
+                return Err(PreparationFailure::Fatal(recipe));
+            }
+        };
         let (roots, plan, parts) = match into_prepared(recipe) {
             Ok(parts) => parts,
             Err(failure) => {
@@ -3729,11 +3841,12 @@ impl Inbox {
         &mut self,
         placeholder: ExecutionWord,
         recipe: ResidentSystemTaskReplyRecipe,
+        data_mode: InboxMessageDataMode,
     ) -> Result<
         PrevalidatedResidentSystemTaskReplyPublication,
         PreparationFailure<ResidentSystemTaskReplyRecipe>,
     > {
-        self.prepare_resident_built_term_publication(placeholder, recipe, |recipe| {
+        self.prepare_resident_built_term_publication(placeholder, recipe, data_mode, |recipe| {
             let (request_id, plan, tag, result) = recipe.into_prepared_parts()?;
             Ok((
                 request_id,
@@ -3747,9 +3860,10 @@ impl Inbox {
         &mut self,
         placeholder: ExecutionWord,
         recipe: ResidentExitTraceRecipe,
+        data_mode: InboxMessageDataMode,
     ) -> Result<PrevalidatedResidentExitTracePublication, PreparationFailure<ResidentExitTraceRecipe>>
     {
-        self.prepare_resident_built_term_publication(placeholder, recipe, |recipe| {
+        self.prepare_resident_built_term_publication(placeholder, recipe, data_mode, |recipe| {
             let (reason, plan, tracee, timestamp) = recipe.into_prepared_parts()?;
             Ok((reason, plan, ResidentExitTraceParts { tracee, timestamp }))
         })
@@ -3763,9 +3877,10 @@ impl Inbox {
         &mut self,
         placeholder: ExecutionWord,
         recipe: ResidentCallTraceRecipe,
+        data_mode: InboxMessageDataMode,
     ) -> Result<PrevalidatedResidentCallTracePublication, PreparationFailure<ResidentCallTraceRecipe>>
     {
-        self.prepare_resident_built_term_publication(placeholder, recipe, |recipe| {
+        self.prepare_resident_built_term_publication(placeholder, recipe, data_mode, |recipe| {
             let (roots, plan, tracee, timestamp, shape) = recipe.into_prepared_parts()?;
             Ok((
                 roots,
@@ -3787,11 +3902,12 @@ impl Inbox {
         &mut self,
         placeholder: ExecutionWord,
         recipe: ResidentSeqTraceReceiveRecipe,
+        data_mode: InboxMessageDataMode,
     ) -> Result<
         PrevalidatedResidentSeqTraceReceivePublication,
         PreparationFailure<ResidentSeqTraceReceiveRecipe>,
     > {
-        self.prepare_resident_built_term_publication(placeholder, recipe, |recipe| {
+        self.prepare_resident_built_term_publication(placeholder, recipe, data_mode, |recipe| {
             let generation = recipe.generation.clone();
             let (roots, plan, last_count, serial, sender, receiver, timestamp) =
                 recipe.into_prepared_parts()?;
@@ -3818,9 +3934,10 @@ impl Inbox {
         &mut self,
         placeholder: ExecutionWord,
         recipe: ResidentSendTraceRecipe,
+        data_mode: InboxMessageDataMode,
     ) -> Result<PrevalidatedResidentSendTracePublication, PreparationFailure<ResidentSendTraceRecipe>>
     {
-        self.prepare_resident_built_term_publication(placeholder, recipe, |recipe| {
+        self.prepare_resident_built_term_publication(placeholder, recipe, data_mode, |recipe| {
             let (roots, plan, tracee, target, operation, timestamp) =
                 recipe.into_prepared_parts()?;
             Ok((
@@ -3844,11 +3961,12 @@ impl Inbox {
         &mut self,
         placeholder: ExecutionWord,
         recipe: ResidentSeqTraceSendRecipe,
+        data_mode: InboxMessageDataMode,
     ) -> Result<
         PrevalidatedResidentSeqTraceSendPublication,
         PreparationFailure<ResidentSeqTraceSendRecipe>,
     > {
-        self.prepare_resident_built_term_publication(placeholder, recipe, |recipe| {
+        self.prepare_resident_built_term_publication(placeholder, recipe, data_mode, |recipe| {
             let generation = recipe.generation.clone();
             let (roots, plan, last_count, serial, sender, receiver, timestamp) =
                 recipe.into_prepared_parts()?;
@@ -3961,12 +4079,16 @@ impl Inbox {
         &mut self,
         placeholder: ExecutionWord,
         entry: StagedEntry,
+        data_mode: InboxMessageDataMode,
     ) -> Result<PrevalidatedResidentStagedPublication, ResidentStagedPublicationPreparationFailure>
     {
         match entry {
             StagedEntry::ResidentMessage(message) => {
-                let prepared = match self.prepare_resident_message_publication(placeholder, message)
-                {
+                let prepared = match self.prepare_resident_message_publication(
+                    placeholder,
+                    message,
+                    data_mode,
+                ) {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         return Err(ResidentStagedPublicationPreparationFailure::Fatal(
@@ -3988,27 +4110,27 @@ impl Inbox {
                 ))
             }
             StagedEntry::ResidentSystemTaskReply(recipe) => self
-                .prepare_resident_system_task_reply_publication(placeholder, recipe)
+                .prepare_resident_system_task_reply_publication(placeholder, recipe, data_mode)
                 .map(PrevalidatedResidentStagedPublication::SystemTaskReply)
                 .map_err(|failure| failure.map_entry(StagedEntry::ResidentSystemTaskReply)),
             StagedEntry::ResidentCallTrace(recipe) => self
-                .prepare_resident_call_trace_publication(placeholder, recipe)
+                .prepare_resident_call_trace_publication(placeholder, recipe, data_mode)
                 .map(PrevalidatedResidentStagedPublication::CallTrace)
                 .map_err(|failure| failure.map_entry(StagedEntry::ResidentCallTrace)),
             StagedEntry::ResidentSendTrace(recipe) => self
-                .prepare_resident_send_trace_publication(placeholder, recipe)
+                .prepare_resident_send_trace_publication(placeholder, recipe, data_mode)
                 .map(PrevalidatedResidentStagedPublication::SendTrace)
                 .map_err(|failure| failure.map_entry(StagedEntry::ResidentSendTrace)),
             StagedEntry::ResidentSeqTraceSend(recipe) => self
-                .prepare_resident_seq_trace_send_publication(placeholder, recipe)
+                .prepare_resident_seq_trace_send_publication(placeholder, recipe, data_mode)
                 .map(PrevalidatedResidentStagedPublication::SeqTraceSend)
                 .map_err(|failure| failure.map_entry(StagedEntry::ResidentSeqTraceSend)),
             StagedEntry::ResidentExitTrace(recipe) => self
-                .prepare_resident_exit_trace_publication(placeholder, recipe)
+                .prepare_resident_exit_trace_publication(placeholder, recipe, data_mode)
                 .map(PrevalidatedResidentStagedPublication::ExitTrace)
                 .map_err(|failure| failure.map_entry(StagedEntry::ResidentExitTrace)),
             StagedEntry::ResidentSeqTraceReceive(recipe) => self
-                .prepare_resident_seq_trace_receive_publication(placeholder, recipe)
+                .prepare_resident_seq_trace_receive_publication(placeholder, recipe, data_mode)
                 .map(PrevalidatedResidentStagedPublication::SeqTraceReceive)
                 .map_err(|failure| failure.map_entry(StagedEntry::ResidentSeqTraceReceive)),
             StagedEntry::ResidentSystemTaskRequest { signal, failure } => {
@@ -4236,8 +4358,18 @@ impl Inbox {
                 same_owner_arrival,
             } => {
                 if let Some(arrival) = same_owner_arrival {
-                    if let InboxEntry::Message { fragment_words, .. } = &mut entry {
-                        *fragment_words = self.same_owner_arrival_fragment_words(&arrival);
+                    if let InboxEntry::Message {
+                        data_mode,
+                        fragment_words,
+                        fragment_span,
+                        ..
+                    } = &mut entry
+                    {
+                        let (source_mode, source_words, source_span) =
+                            self.take_same_owner_arrival_fragment_state(&arrival);
+                        *data_mode = source_mode;
+                        *fragment_words = source_words;
+                        *fragment_span = source_span;
                     }
                     self.retire_same_owner_arrival(arrival);
                 }
@@ -4256,9 +4388,13 @@ impl Inbox {
                 {
                     token.admit_seq_trace_destination(service);
                 }
-                let fragment_words = match &entry {
-                    InboxEntry::Message { fragment_words, .. } => *fragment_words,
-                    _ => 0,
+                let (fragment_words, data_mode) = match &entry {
+                    InboxEntry::Message {
+                        fragment_words,
+                        data_mode,
+                        ..
+                    } => (*fragment_words, *data_mode),
+                    _ => (0, InboxMessageDataMode::OnHeap),
                 };
                 if priority {
                     self.priority_messages.push_back(entry);
@@ -4274,9 +4410,7 @@ impl Inbox {
                     priority_insert_count_units != 0,
                     "postcommit priority publication owns its one marker scan and insertion unit"
                 );
-                self.queued_on_heap_fragment_words = self
-                    .queued_on_heap_fragment_words
-                    .saturating_add(fragment_words);
+                self.add_queued_fragment_words(fragment_words, data_mode);
                 let final_state = credit.final_state;
                 credit.reservation.finish();
                 final_state
@@ -4404,12 +4538,13 @@ impl Inbox {
         &mut self,
         placeholder: ExecutionWord,
         mut front: GuardedResidentStagedFront<'drain>,
+        data_mode: InboxMessageDataMode,
     ) -> ResidentStagedFrontPreparation<'drain> {
         let entry = front
             .entry
             .take()
             .expect("an active staged-front claim retains one entry");
-        match self.prepare_selected_staged_publication(placeholder, entry) {
+        match self.prepare_selected_staged_publication(placeholder, entry, data_mode) {
             Ok(publication) => {
                 ResidentStagedFrontPreparation::Prepared(GuardedResidentStagedPublication {
                     front: Some(front),

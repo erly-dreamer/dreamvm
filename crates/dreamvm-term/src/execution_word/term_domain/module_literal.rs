@@ -26,12 +26,16 @@ use crate::{BinaryBuilder, BuildError, BuildFlags};
 
 use super::super::AtomResolver;
 use super::super::fragment_lifecycle::{
-    ModuleLiteralImportPreparationRejection, ModuleLiteralManifestEntry, ResidentLiteralArea,
-    PreparedSharedModuleLiteralImport,
+    ModuleLiteralImportPreparationRejection, ModuleLiteralManifestEntry,
+    PreparedSharedModuleLiteralImport, ResidentLiteralArea,
+};
+use super::super::hamt_layout::{
+    HamtLayoutRejection, HamtRouteLayout, HamtRouteNode, build_hamt_route_layout,
 };
 use super::super::persistent_map::{PersistentRoot, PortableImmediate};
 use super::super::persistent_map_store::{
-    CanonicalSmall, ExactMapKeySemanticSource, ModuleLiteralMapRepresentation,
+    CanonicalFragmentMapSchedule, CanonicalSmall, ExactMapKeySemanticSource,
+    ModuleLiteralFragmentMapBuildPlan, ModuleLiteralMapRepresentation, PERSISTENT_FLAT_MAP_LIMIT,
     PersistentMapRejection, PersistentMapStore, PersistentNestedStoreEdge,
     PersistentSemanticForest, PersistentSemanticForestRoot, PreparedSemanticObject,
     SemanticObjectHeader, SemanticScalar, SemanticValue, copy_semantic_binary,
@@ -1749,7 +1753,14 @@ enum NodeSource<'image> {
         index: usize,
         tail: &'image EtfTerm,
     },
-    Map(&'image [(EtfTerm, EtfTerm)]),
+    Map {
+        source: usize,
+        pairs: &'image [(EtfTerm, EtfTerm)],
+    },
+    MapKeys {
+        pairs: &'image [(EtfTerm, EtfTerm)],
+        map_plan: Option<usize>,
+    },
     NativeRecord {
         record: &'image NativeRecord,
         definition: FragmentStorageWord,
@@ -1788,7 +1799,22 @@ enum NodeSource<'image> {
 struct PlannedNode<'image> {
     source: NodeSource<'image>,
     offset: usize,
+    map_plan: Option<usize>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModuleLiteralMapBuildMode {
+    ScratchFlat,
+    Final,
+}
+
+struct ModuleLiteralMapPlan {
+    route: ModuleLiteralFragmentMapBuildPlan,
+    hamt: Option<ModuleHamtLayout>,
+}
+
+type ModuleHamtLayout = HamtRouteLayout;
+type ModuleHamtNode = HamtRouteNode;
 
 struct ModuleLiteralPlanner<'image, 'lease, Resolve> {
     lease: &'lease SchedulerTermLease,
@@ -1801,6 +1827,10 @@ struct ModuleLiteralPlanner<'image, 'lease, Resolve> {
     roles: Vec<RootRole>,
     manifest: Vec<ModuleLiteralManifestEntry>,
     internal_root_by_locus: HashMap<InternalRootLocus, usize>,
+    map_build_mode: ModuleLiteralMapBuildMode,
+    map_source_loci: Vec<(usize, usize)>,
+    map_plan_by_source: HashMap<usize, usize>,
+    map_plans: Vec<ModuleLiteralMapPlan>,
 }
 
 impl<'image, 'lease, Resolve> ModuleLiteralPlanner<'image, 'lease, Resolve>
@@ -1819,6 +1849,10 @@ where
             roles: Vec::new(),
             manifest: Vec::new(),
             internal_root_by_locus: HashMap::new(),
+            map_build_mode: ModuleLiteralMapBuildMode::ScratchFlat,
+            map_source_loci: Vec::new(),
+            map_plan_by_source: HashMap::new(),
+            map_plans: Vec::new(),
         }
     }
 
@@ -2052,7 +2086,10 @@ where
                 index,
                 tail,
             }),
-            Source::Etf(EtfTerm::Map(pairs)) => self.add_node(NodeSource::Map(pairs)),
+            Source::Etf(map @ EtfTerm::Map(pairs)) => self.add_node(NodeSource::Map {
+                source: core::ptr::from_ref(map) as usize,
+                pairs,
+            }),
             Source::Etf(EtfTerm::NativeRecord(record)) => {
                 let mut fields = Vec::new();
                 Self::reserve_vec(&mut fields, record.fields.len())?;
@@ -2307,25 +2344,118 @@ where
         &mut self,
         source: NodeSource<'image>,
     ) -> Result<PlannedValue<'image>, ModuleLiteralActivationRejection<Resolve::Error>> {
-        let (shape, span) = node_shape_span(&source)?;
+        let map_source = match &source {
+            NodeSource::Map { source, .. } => Some(*source),
+            _ => None,
+        };
+        let map_plan = match (self.map_build_mode, map_source) {
+            (ModuleLiteralMapBuildMode::ScratchFlat, _) => None,
+            (ModuleLiteralMapBuildMode::Final, Some(source)) => Some(
+                self.map_plan_by_source
+                    .get(&source)
+                    .copied()
+                    .ok_or(ModuleLiteralActivationRejection::MapSemantics)?,
+            ),
+            (ModuleLiteralMapBuildMode::Final, None) => None,
+        };
+        let (shape, span, root_offset) = match (&source, map_plan) {
+            (NodeSource::Map { .. }, Some(plan_index)) => {
+                let plan = self
+                    .map_plans
+                    .get(plan_index)
+                    .ok_or(ModuleLiteralActivationRejection::MapSemantics)?;
+                match &plan.hamt {
+                    Some(hamt) => (
+                        FragmentObjectShape::HamtMap,
+                        hamt.physical_words,
+                        hamt.head_offset,
+                    ),
+                    None => {
+                        let (_, span) = node_shape_span(&source)?;
+                        (FragmentObjectShape::FlatMap, span, 0)
+                    }
+                }
+            }
+            _ => {
+                let (shape, span) = node_shape_span(&source)?;
+                (shape, span, 0)
+            }
+        };
         let offset = self.words.len();
         Self::reserve_vec(&mut self.words, span)?;
+        let end = offset
+            .checked_add(span)
+            .ok_or(ModuleLiteralActivationRejection::Capacity)?;
         self.words
-            .resize(offset + span, execution_word_proof().fragment_nil());
-        Self::reserve_vec(&mut self.starts, 1)?;
-        let word_offset = WordOffset::new(
-            u64::try_from(offset).map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
-        )
-        .map_err(|_| ModuleLiteralActivationRejection::Capacity)?;
-        self.starts
-            .push(execution_word_proof().fragment_object_start(word_offset, shape));
+            .resize(end, execution_word_proof().fragment_nil());
+        if let (NodeSource::Map { .. }, Some(plan_index)) = (&source, map_plan) {
+            if let Some(hamt) = self
+                .map_plans
+                .get(plan_index)
+                .and_then(|plan| plan.hamt.as_ref())
+            {
+                Self::reserve_vec(&mut self.starts, hamt.starts.len())?;
+                for start in &hamt.starts {
+                    let absolute = offset
+                        .checked_add(start.offset)
+                        .ok_or(ModuleLiteralActivationRejection::Capacity)?;
+                    let word_offset = WordOffset::new(
+                        u64::try_from(absolute)
+                            .map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
+                    )
+                    .map_err(|_| ModuleLiteralActivationRejection::Capacity)?;
+                    self.starts.push(if start.private {
+                        super::super::FragmentObjectStart::private_map_from_region_set_detach(
+                            word_offset,
+                            start.shape,
+                        )
+                    } else {
+                        execution_word_proof().fragment_object_start(word_offset, start.shape)
+                    });
+                }
+            } else {
+                Self::reserve_vec(&mut self.starts, 1)?;
+                let word_offset = WordOffset::new(
+                    u64::try_from(offset)
+                        .map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
+                )
+                .map_err(|_| ModuleLiteralActivationRejection::Capacity)?;
+                self.starts
+                    .push(execution_word_proof().fragment_object_start(word_offset, shape));
+            }
+        } else {
+            Self::reserve_vec(&mut self.starts, 1)?;
+            let word_offset = WordOffset::new(
+                u64::try_from(offset).map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
+            )
+            .map_err(|_| ModuleLiteralActivationRejection::Capacity)?;
+            self.starts
+                .push(execution_word_proof().fragment_object_start(word_offset, shape));
+        }
+        if let (ModuleLiteralMapBuildMode::ScratchFlat, Some(source)) =
+            (self.map_build_mode, map_source)
+        {
+            Self::reserve_vec(&mut self.map_source_loci, 1)?;
+            self.map_source_loci.push((source, offset));
+        }
         Self::reserve_vec(&mut self.nodes, 1)?;
-        self.nodes.push(PlannedNode { source, offset });
+        self.nodes.push(PlannedNode {
+            source,
+            offset,
+            map_plan,
+        });
+        let root_offset = offset
+            .checked_add(root_offset)
+            .ok_or(ModuleLiteralActivationRejection::Capacity)?;
         let kind = if shape == FragmentObjectShape::Cons {
             FragmentReferenceKind::Cons
         } else {
             FragmentReferenceKind::Boxed
         };
+        let word_offset = WordOffset::new(
+            u64::try_from(root_offset).map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
+        )
+        .map_err(|_| ModuleLiteralActivationRejection::Capacity)?;
         let word = execution_word_proof().fragment_local(kind, segment_id(), word_offset);
         Ok(PlannedValue::Node { word })
     }
@@ -2335,6 +2465,7 @@ where
         while index < self.nodes.len() {
             let source = core::mem::replace(&mut self.nodes[index].source, NodeSource::Done);
             let offset = self.nodes[index].offset;
+            let map_plan = self.nodes[index].map_plan;
             match source {
                 NodeSource::Tuple(elements) => {
                     self.header(offset, ObjectKind::Tuple, elements.len())?;
@@ -2359,18 +2490,37 @@ where
                         self.field_word(Source::Etf(tail))?
                     };
                 }
-                NodeSource::Map(pairs) => {
-                    self.header(
-                        offset,
-                        ObjectKind::HamtMap,
-                        pairs
-                            .len()
-                            .checked_mul(2)
-                            .ok_or(ModuleLiteralActivationRejection::Capacity)?,
-                    )?;
-                    for (pair, (key, value)) in pairs.iter().enumerate() {
-                        self.words[offset + 1 + pair * 2] = self.map_field(Source::Etf(key))?;
-                        self.words[offset + 2 + pair * 2] = self.map_field(Source::Etf(value))?;
+                NodeSource::Map { pairs, .. } => match map_plan {
+                    Some(plan_index)
+                        if self
+                            .map_plans
+                            .get(plan_index)
+                            .is_some_and(|plan| plan.hamt.is_some()) =>
+                    {
+                        let mut layout = self
+                            .map_plans
+                            .get_mut(plan_index)
+                            .and_then(|plan| plan.hamt.take())
+                            .ok_or(ModuleLiteralActivationRejection::MapSemantics)?;
+                        let result = self.encode_hamt_map(offset, pairs, &layout);
+                        self.map_plans[plan_index].hamt = Some(layout);
+                        result?;
+                    }
+                    _ => self.encode_flat_map(offset, pairs, map_plan)?,
+                },
+                NodeSource::MapKeys { pairs, map_plan } => {
+                    self.header(offset, ObjectKind::Tuple, pairs.len())?;
+                    for field in 0..pairs.len() {
+                        let pair = map_plan
+                            .and_then(|plan| self.map_plans.get(plan))
+                            .and_then(|plan| plan.route.loader_order.get(field))
+                            .copied()
+                            .unwrap_or(field);
+                        let key = &pairs
+                            .get(pair)
+                            .ok_or(ModuleLiteralActivationRejection::MapSemantics)?
+                            .0;
+                        self.words[offset + 1 + field] = self.map_field(Source::Etf(key))?;
                     }
                 }
                 NodeSource::NativeRecord {
@@ -2455,6 +2605,155 @@ where
             }
             index += 1;
         }
+        Ok(())
+    }
+
+    fn encode_flat_map(
+        &mut self,
+        offset: usize,
+        pairs: &'image [(EtfTerm, EtfTerm)],
+        map_plan: Option<usize>,
+    ) -> Result<(), ModuleLiteralActivationRejection<Resolve::Error>> {
+        let fields = pairs
+            .len()
+            .checked_add(2)
+            .ok_or(ModuleLiteralActivationRejection::Capacity)?;
+        self.header(offset, ObjectKind::FlatMap, fields)?;
+        self.words[offset + 1] = FragmentStorageWord::from_region_set_scalar(
+            u64::try_from(pairs.len()).map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
+        );
+        if pairs.is_empty() {
+            self.words[offset + 2] = execution_word_proof().fragment_empty_tuple();
+        } else {
+            let keys = self.add_node(NodeSource::MapKeys { pairs, map_plan })?;
+            let PlannedValue::Node { word } = keys else {
+                return Err(ModuleLiteralActivationRejection::MapSemantics);
+            };
+            self.words[offset + 2] = word;
+        }
+        for field in 0..pairs.len() {
+            let pair = map_plan
+                .and_then(|plan| self.map_plans.get(plan))
+                .and_then(|plan| plan.route.loader_order.get(field))
+                .copied()
+                .unwrap_or(field);
+            let value = &pairs
+                .get(pair)
+                .ok_or(ModuleLiteralActivationRejection::MapSemantics)?
+                .1;
+            self.words[offset + 3 + field] = self.map_field(Source::Etf(value))?;
+        }
+        Ok(())
+    }
+
+    fn encode_hamt_map(
+        &mut self,
+        base: usize,
+        pairs: &'image [(EtfTerm, EtfTerm)],
+        layout: &ModuleHamtLayout,
+    ) -> Result<(), ModuleLiteralActivationRejection<Resolve::Error>> {
+        for child in &layout.children {
+            self.encode_hamt_node(base, pairs, child)?;
+        }
+        let head = base
+            .checked_add(layout.head_offset)
+            .ok_or(ModuleLiteralActivationRejection::Capacity)?;
+        let fields = layout
+            .children
+            .len()
+            .checked_add(2)
+            .ok_or(ModuleLiteralActivationRejection::Capacity)?;
+        self.header(head, ObjectKind::HamtMap, fields)?;
+        self.words[head + 1] = execution_word_proof()
+            .fragment_small(i64::from(layout.bitmap))
+            .map_err(ModuleLiteralActivationRejection::Word)?;
+        self.words[head + 2] = execution_word_proof()
+            .fragment_small(
+                i64::try_from(pairs.len())
+                    .map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
+            )
+            .map_err(ModuleLiteralActivationRejection::Word)?;
+        for (index, child) in layout.children.iter().enumerate() {
+            self.words[head + 3 + index] = module_hamt_node_word(base, child)?;
+        }
+        Ok(())
+    }
+
+    fn encode_hamt_node(
+        &mut self,
+        base: usize,
+        pairs: &'image [(EtfTerm, EtfTerm)],
+        node: &ModuleHamtNode,
+    ) -> Result<(), ModuleLiteralActivationRejection<Resolve::Error>> {
+        match node {
+            ModuleHamtNode::Leaf { pair, offset } => {
+                self.encode_hamt_leaf(base, pairs, *pair, *offset)
+            }
+            ModuleHamtNode::Bitmap {
+                bitmap,
+                children,
+                offset,
+            } => {
+                for child in children {
+                    self.encode_hamt_node(base, pairs, child)?;
+                }
+                let start = base
+                    .checked_add(*offset)
+                    .ok_or(ModuleLiteralActivationRejection::Capacity)?;
+                self.header(
+                    start,
+                    ObjectKind::HamtMap,
+                    children
+                        .len()
+                        .checked_add(1)
+                        .ok_or(ModuleLiteralActivationRejection::Capacity)?,
+                )?;
+                self.words[start + 1] = execution_word_proof()
+                    .fragment_small(i64::from(*bitmap))
+                    .map_err(ModuleLiteralActivationRejection::Word)?;
+                for (index, child) in children.iter().enumerate() {
+                    self.words[start + 2 + index] = module_hamt_node_word(base, child)?;
+                }
+                Ok(())
+            }
+            ModuleHamtNode::Collision {
+                pairs: leaves,
+                offset,
+            } => {
+                for leaf in leaves {
+                    self.encode_hamt_leaf(base, pairs, leaf.pair, leaf.offset)?;
+                }
+                let start = base
+                    .checked_add(*offset)
+                    .ok_or(ModuleLiteralActivationRejection::Capacity)?;
+                self.header(start, ObjectKind::Tuple, leaves.len())?;
+                for (index, leaf) in leaves.iter().enumerate() {
+                    let leaf_node = ModuleHamtNode::Leaf {
+                        pair: leaf.pair,
+                        offset: leaf.offset,
+                    };
+                    self.words[start + 1 + index] = module_hamt_node_word(base, &leaf_node)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn encode_hamt_leaf(
+        &mut self,
+        base: usize,
+        pairs: &'image [(EtfTerm, EtfTerm)],
+        pair: usize,
+        offset: usize,
+    ) -> Result<(), ModuleLiteralActivationRejection<Resolve::Error>> {
+        let (key, value) = pairs
+            .get(pair)
+            .ok_or(ModuleLiteralActivationRejection::MapSemantics)?;
+        let start = base
+            .checked_add(offset)
+            .ok_or(ModuleLiteralActivationRejection::Capacity)?;
+        self.words[start] = self.map_field(Source::Etf(key))?;
+        self.words[start + 1] = self.map_field(Source::Etf(value))?;
         Ok(())
     }
 
@@ -2725,19 +3024,11 @@ where
         Ok(())
     }
 
-    fn finish(
-        mut self,
+    fn plan_image(
+        &mut self,
         inputs: &[ModuleLiteralInput<'image>],
         definitions: &'image [EtfTerm],
-        activation: ModuleLiteralActivationIdentity,
-    ) -> Result<ActivatedModuleLiteralCohort, ModuleLiteralActivationRejection<Resolve::Error>>
-    {
-        let qualification = Arc::new(());
-        self.resolve_atoms(inputs)?;
-        let mut definition_inputs = Vec::new();
-        Self::reserve_vec(&mut definition_inputs, definitions.len())?;
-        definition_inputs.extend(definitions.iter().map(ModuleLiteralInput::etf));
-        self.resolve_atoms(&definition_inputs)?;
+    ) -> Result<(usize, usize), ModuleLiteralActivationRejection<Resolve::Error>> {
         Self::reserve_vec(&mut self.roles, inputs.len())?;
         for input in inputs {
             match input.storage {
@@ -2753,6 +3044,129 @@ where
         }
         let public_root_count = self.roots.len();
         self.encode_nodes()?;
+        Ok((image_role_count, public_root_count))
+    }
+
+    fn build_fragment(
+        &mut self,
+    ) -> Result<super::super::LocalFragmentBuilding, ModuleLiteralActivationRejection<Resolve::Error>>
+    {
+        let published_words = WordCount::new(
+            u64::try_from(self.words.len())
+                .map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
+        )
+        .map_err(|_| ModuleLiteralActivationRejection::Capacity)?;
+        let manifest = exact_boxed(core::mem::take(&mut self.manifest))?;
+        let roots = exact_vec(core::mem::take(&mut self.roots))?;
+        let words = core::mem::take(&mut self.words);
+        let starts = core::mem::take(&mut self.starts);
+        let segment = execution_word_proof().structural_fragment_segment(
+            segment_id(),
+            published_words,
+            words,
+            starts,
+        );
+        let mut segments = empty_exact_vec(1)?;
+        segments.push(segment);
+        let candidate = execution_word_proof().fragment_storage_seal_candidate(segments, roots);
+        let (proof, _) = candidate
+            .seal()
+            .map_err(|error| ModuleLiteralActivationRejection::Structural(error.reason()))?
+            .into_parts();
+        self.lease
+            .build_module_literal_fragment(proof, manifest)
+            .map_err(ModuleLiteralActivationRejection::Fragment)
+    }
+
+    fn prepare_map_plans(
+        &mut self,
+        building: &super::super::LocalFragmentBuilding,
+        schedule: &CanonicalFragmentMapSchedule,
+    ) -> Result<(), ModuleLiteralActivationRejection<Resolve::Error>> {
+        for index in 0..self.map_source_loci.len() {
+            let (source, offset) = self.map_source_loci[index];
+            if self.map_plan_by_source.contains_key(&source) {
+                continue;
+            }
+            let location = execution_word_proof().fragment_root_location(
+                FragmentRootShape::Boxed,
+                segment_id(),
+                WordOffset::new(
+                    u64::try_from(offset)
+                        .map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
+                )
+                .map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
+            );
+            let map = building
+                .module_literal_storage()
+                .resolve_location(location)
+                .ok_or(ModuleLiteralActivationRejection::MapSemantics)?;
+            let route = schedule
+                .module_literal_build_plan(building, map)
+                .map_err(|rejection| match rejection {
+                    PersistentMapRejection::Storage { .. }
+                    | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
+                        ModuleLiteralActivationRejection::Allocation
+                    }
+                    _ => ModuleLiteralActivationRejection::MapSemantics,
+                })?;
+            let hamt = if route.pair_hashes.len() > PERSISTENT_FLAT_MAP_LIMIT {
+                Some(module_hamt_layout(&route)?)
+            } else {
+                None
+            };
+            let plan_index = self.map_plans.len();
+            Self::reserve_vec(&mut self.map_plans, 1)?;
+            self.map_plan_by_source
+                .try_reserve(1)
+                .map_err(|_| ModuleLiteralActivationRejection::Allocation)?;
+            if self.map_plan_by_source.insert(source, plan_index).is_some() {
+                return Err(ModuleLiteralActivationRejection::MapSemantics);
+            }
+            self.map_plans.push(ModuleLiteralMapPlan { route, hamt });
+        }
+        Ok(())
+    }
+
+    fn reset_graph(&mut self) {
+        self.nodes.clear();
+        self.words.clear();
+        self.starts.clear();
+        self.roots.clear();
+        self.roles.clear();
+        self.manifest.clear();
+        self.internal_root_by_locus.clear();
+        self.map_source_loci.clear();
+        self.map_build_mode = ModuleLiteralMapBuildMode::Final;
+    }
+
+    fn finish(
+        mut self,
+        inputs: &[ModuleLiteralInput<'image>],
+        definitions: &'image [EtfTerm],
+        activation: ModuleLiteralActivationIdentity,
+    ) -> Result<ActivatedModuleLiteralCohort, ModuleLiteralActivationRejection<Resolve::Error>>
+    {
+        let qualification = Arc::new(());
+        self.resolve_atoms(inputs)?;
+        let mut definition_inputs = Vec::new();
+        Self::reserve_vec(&mut definition_inputs, definitions.len())?;
+        definition_inputs.extend(definitions.iter().map(ModuleLiteralInput::etf));
+        self.resolve_atoms(&definition_inputs)?;
+        let (image_role_count, public_root_count) = self.plan_image(inputs, definitions)?;
+        let (image_role_count, public_root_count) = if self.map_source_loci.is_empty() {
+            self.map_build_mode = ModuleLiteralMapBuildMode::Final;
+            (image_role_count, public_root_count)
+        } else {
+            let scratch = self.build_fragment()?;
+            let schedule = prepare_module_literal_fragment_map_schedule(&scratch)
+                .map_err(|_| ModuleLiteralActivationRejection::MapSemantics)?;
+            self.prepare_map_plans(&scratch, &schedule)?;
+            drop(schedule);
+            drop(scratch);
+            self.reset_graph();
+            self.plan_image(inputs, definitions)?
+        };
         if self.roots.is_empty() {
             debug_assert!(self.manifest.is_empty());
             let mut roles = empty_exact_vec(self.roles.len())?;
@@ -2783,30 +3197,7 @@ where
                 }),
             });
         }
-        let published_words = WordCount::new(
-            u64::try_from(self.words.len())
-                .map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
-        )
-        .map_err(|_| ModuleLiteralActivationRejection::Capacity)?;
-        let manifest = exact_boxed(self.manifest)?;
-        let roots = exact_vec(self.roots)?;
-        let segment = execution_word_proof().structural_fragment_segment(
-            segment_id(),
-            published_words,
-            self.words,
-            self.starts,
-        );
-        let mut segments = empty_exact_vec(1)?;
-        segments.push(segment);
-        let candidate = execution_word_proof().fragment_storage_seal_candidate(segments, roots);
-        let (proof, _) = candidate
-            .seal()
-            .map_err(|error| ModuleLiteralActivationRejection::Structural(error.reason()))?
-            .into_parts();
-        let building = self
-            .lease
-            .build_module_literal_fragment(proof, manifest)
-            .map_err(ModuleLiteralActivationRejection::Fragment)?;
+        let building = self.build_fragment()?;
         let schedule = prepare_module_literal_fragment_map_schedule(&building)
             .map_err(|_| ModuleLiteralActivationRejection::MapSemantics)?;
         let requires_lineage = schedule.requires_module_literal_lineage();
@@ -2920,25 +3311,24 @@ where
             })?;
         let area_words = super::super::persistent_map_store::module_literal_area_words(&semantic)
             .map_err(|rejection| match rejection {
-                PersistentMapRejection::Storage { .. }
-                | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
-                    ModuleLiteralActivationRejection::Allocation
-                }
-                _ => ModuleLiteralActivationRejection::MapSemantics,
-            })?;
+            PersistentMapRejection::Storage { .. }
+            | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
+                ModuleLiteralActivationRejection::Allocation
+            }
+            _ => ModuleLiteralActivationRejection::MapSemantics,
+        })?;
         let per_root_words = if area_words.is_some() {
             let mut words = empty_exact_vec(roots.len())?;
             for index in 0..roots.len() {
-                let root_words = super::super::persistent_map_store::module_literal_root_words(
-                    &semantic, index,
-                )
-                .map_err(|rejection| match rejection {
-                    PersistentMapRejection::Storage { .. }
-                    | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
-                        ModuleLiteralActivationRejection::Allocation
-                    }
-                    _ => ModuleLiteralActivationRejection::MapSemantics,
-                })?;
+                let root_words =
+                    super::super::persistent_map_store::module_literal_root_words(&semantic, index)
+                        .map_err(|rejection| match rejection {
+                            PersistentMapRejection::Storage { .. }
+                            | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
+                                ModuleLiteralActivationRejection::Allocation
+                            }
+                            _ => ModuleLiteralActivationRejection::MapSemantics,
+                        })?;
                 let Some(root_words) = root_words else {
                     return Err(ModuleLiteralActivationRejection::MapSemantics);
                 };
@@ -2960,11 +3350,11 @@ where
                     per_root_words,
                 )
                 .map_err(|rejection| match rejection {
-                        super::super::ResidentLiteralAreaBuildRejection::Allocation => {
-                            ModuleLiteralActivationRejection::Allocation
-                        }
-                        _ => ModuleLiteralActivationRejection::MapSemantics,
-                    })?,
+                    super::super::ResidentLiteralAreaBuildRejection::Allocation => {
+                        ModuleLiteralActivationRejection::Allocation
+                    }
+                    _ => ModuleLiteralActivationRejection::MapSemantics,
+                })?,
             )
         } else {
             None
@@ -3001,13 +3391,10 @@ fn node_shape_span<Error>(
     let result = match source {
         NodeSource::Tuple(elements) => (FragmentObjectShape::Tuple, elements.len().checked_add(1)),
         NodeSource::ListCell { .. } => (FragmentObjectShape::Cons, Some(2)),
-        NodeSource::Map(pairs) => (
-            FragmentObjectShape::HamtMap,
-            pairs
-                .len()
-                .checked_mul(2)
-                .and_then(|fields| fields.checked_add(1)),
-        ),
+        NodeSource::Map { pairs, .. } => (FragmentObjectShape::FlatMap, pairs.len().checked_add(3)),
+        NodeSource::MapKeys { pairs, .. } => {
+            (FragmentObjectShape::Tuple, pairs.len().checked_add(1))
+        }
         NodeSource::NativeRecord { record, .. } => (
             FragmentObjectShape::NativeRecord,
             record.fields.len().checked_add(2),
@@ -3058,6 +3445,44 @@ fn node_shape_span<Error>(
         .1
         .map(|span| (result.0, span))
         .ok_or(ModuleLiteralActivationRejection::Capacity)
+}
+
+fn module_hamt_layout<Error>(
+    route: &ModuleLiteralFragmentMapBuildPlan,
+) -> Result<ModuleHamtLayout, ModuleLiteralActivationRejection<Error>> {
+    if route.pair_hashes.len() <= PERSISTENT_FLAT_MAP_LIMIT
+        || route.semantic_order.len() != route.pair_hashes.len()
+        || route.loader_order.len() != route.pair_hashes.len()
+    {
+        return Err(ModuleLiteralActivationRejection::MapSemantics);
+    }
+    build_hamt_route_layout(&route.pair_hashes, &route.semantic_order).map_err(|rejection| {
+        match rejection {
+            HamtLayoutRejection::Allocation => ModuleLiteralActivationRejection::Allocation,
+            HamtLayoutRejection::Capacity => ModuleLiteralActivationRejection::Capacity,
+            HamtLayoutRejection::InvalidInput => ModuleLiteralActivationRejection::MapSemantics,
+        }
+    })
+}
+
+fn module_hamt_node_word<Error>(
+    base: usize,
+    node: &ModuleHamtNode,
+) -> Result<FragmentStorageWord, ModuleLiteralActivationRejection<Error>> {
+    let (relative, kind) = match node {
+        ModuleHamtNode::Leaf { offset, .. } => (*offset, FragmentReferenceKind::Cons),
+        ModuleHamtNode::Bitmap { offset, .. } | ModuleHamtNode::Collision { offset, .. } => {
+            (*offset, FragmentReferenceKind::Boxed)
+        }
+    };
+    let offset = base
+        .checked_add(relative)
+        .ok_or(ModuleLiteralActivationRejection::Capacity)?;
+    let offset = WordOffset::new(
+        u64::try_from(offset).map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
+    )
+    .map_err(|_| ModuleLiteralActivationRejection::Capacity)?;
+    Ok(execution_word_proof().fragment_local(kind, segment_id(), offset))
 }
 
 fn identity_shape(kind: ObjectKind) -> FragmentObjectShape {

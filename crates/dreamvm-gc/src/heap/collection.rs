@@ -10,12 +10,57 @@ use dreamvm_alloc::OriginAllocator;
 /// commit. The message ordinal also supplies literal-release scan order.
 #[doc(hidden)]
 pub struct ProcessRegionQueuedFragment<'roots> {
+    /// Root category owned by this carrier before message conversion.
+    pub kind: ProcessRegionQueuedFragmentKind,
+    /// Exact receipt borrowed from the original queued carrier.
     pub source: Option<&'roots mut dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+    /// Original semantic size, including allocations no longer reachable.
     pub fragment_words: usize,
+    /// Original message position used before collection for literal scans.
     pub message_ordinal: Option<dreamvm_term::RegionSetLiteralMessageOrdinal>,
+    /// Payload category ordinal, rebound to the sealed global root range.
     pub payload_root_ordinal: usize,
+    /// Optional label category ordinal, rebound alongside the payload.
     pub label_root_ordinal: Option<usize>,
-    pub labels_visited_after: usize,
+    /// Storage mode fixed by the message's original publication.
+    pub off_heap: bool,
+}
+
+/// The original root owner of a queued fragment receipt.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessRegionQueuedFragmentKind {
+    /// A published message with an original lane ordinal.
+    Message,
+    /// A resident alias payload awaiting signal-order validation.
+    AliasSignal,
+    /// A converted signal whose payload lives in its deferred builder.
+    DeferredSignal,
+}
+
+/// Mutable carrier metadata lent only to unread literal-release copying.
+///
+/// Empty span seats remain present so a literal-only message can acquire its
+/// first attached fragment through the original publication owner.
+#[doc(hidden)]
+pub struct ProcessRegionLiteralMessageCarrier<'roots> {
+    /// Payload category ordinal, rebound to the sealed global root range.
+    pub payload_root_ordinal: usize,
+    /// Original attached-fragment receipt slot in this message carrier.
+    pub source: &'roots mut Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+    /// Original attached semantic extent in the same carrier.
+    pub fragment_words: &'roots mut u32,
+    /// Committed carrier mode, independent of later process-flag changes.
+    pub off_heap: bool,
+}
+
+/// Unique loans of the Inbox's actual committed fragment aggregates.
+#[doc(hidden)]
+pub struct ProcessRegionLiteralMessageFragmentAccounting<'roots> {
+    /// Attached semantic words in every queued message.
+    pub queued_words: &'roots mut u32,
+    /// Attached semantic words in queued on-heap-mode messages.
+    pub queued_on_heap_words: &'roots mut u32,
 }
 
 /// Exact process policy supplied at the original collection boundary.
@@ -831,6 +876,7 @@ impl ProcessTermScope<'_> {
         area: &dreamvm_term::ResidentLiteralArea,
         already_scanned: Option<dreamvm_term::RegionSetLiteralMessageProgress>,
         budget: Option<dreamvm_term::RegionSetLiteralMessageBudget>,
+        mut reserve_fragment_slot: impl FnMut() -> Result<(), RegionSetTermBuildRejection>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<
@@ -856,6 +902,7 @@ impl ProcessTermScope<'_> {
             area,
             already_scanned,
             budget,
+            &mut reserve_fragment_slot,
             build,
         )
     }
@@ -872,6 +919,7 @@ impl ProcessTermScope<'_> {
         area: &dreamvm_term::ResidentLiteralArea,
         already_scanned: Option<dreamvm_term::RegionSetLiteralMessageProgress>,
         budget: Option<dreamvm_term::RegionSetLiteralMessageBudget>,
+        mut reserve_fragment_slot: impl FnMut() -> Result<(), RegionSetTermBuildRejection>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<
@@ -897,6 +945,7 @@ impl ProcessTermScope<'_> {
             area,
             already_scanned,
             budget,
+            &mut reserve_fragment_slot,
             build,
         )
     }
@@ -912,6 +961,7 @@ impl ProcessTermScope<'_> {
         area: &dreamvm_term::ResidentLiteralArea,
         already_scanned: Option<dreamvm_term::RegionSetLiteralMessageProgress>,
         budget: Option<dreamvm_term::RegionSetLiteralMessageBudget>,
+        mut reserve_fragment_slot: impl FnMut() -> Result<(), RegionSetTermBuildRejection>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<
@@ -938,7 +988,7 @@ impl ProcessTermScope<'_> {
             .map_err(ProcessRegionCollectionFailure::TermDomain)?;
         let mut admission =
             ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
-        let (mut roots, post, messages) =
+        let (mut roots, mut post, messages) =
             build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
         drop(admission);
         let mut words = Vec::new();
@@ -954,6 +1004,8 @@ impl ProcessTermScope<'_> {
                 lease,
                 &mut words,
                 &messages,
+                &mut post,
+                &mut reserve_fragment_slot,
                 already_scanned,
                 budget,
                 &mut binary_base,
@@ -1295,43 +1347,98 @@ pub struct ProcessRegionPostCollection<'roots> {
     message_send_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
     message_receive_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
     queued_fragments: Option<AllocatorVec<ProcessRegionQueuedFragment<'roots>, OriginAllocator>>,
-    retain_queued_fragments: bool,
+    literal_message_carriers:
+        Option<AllocatorVec<ProcessRegionLiteralMessageCarrier<'roots>, OriginAllocator>>,
+    literal_message_fragment_accounting:
+        Option<ProcessRegionLiteralMessageFragmentAccounting<'roots>>,
 }
 
-impl dreamvm_term::RegionSetLiteralAreaGcNeedRootSource for ProcessRegionPostCollection<'_> {
-    fn span_count(&self, span: dreamvm_term::RegionSetLiteralAreaGcNeedRootSpan) -> Option<usize> {
-        (span == dreamvm_term::RegionSetLiteralAreaGcNeedRootSpan::MbufFragment).then(|| {
-            if self.retain_queued_fragments {
-                self.queued_fragments
-                    .as_ref()
-                    .map_or(0, |roots| roots.len())
-            } else {
-                0
-            }
-        })
+impl dreamvm_term::RegionSetLiteralMessageCarrierSource for ProcessRegionPostCollection<'_> {
+    fn carrier(
+        &self,
+        payload_root: usize,
+    ) -> Option<(
+        Option<&dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+        usize,
+    )> {
+        let carriers = self.literal_message_carriers.as_ref()?;
+        let index = carriers
+            .binary_search_by_key(&payload_root, |carrier| carrier.payload_root_ordinal)
+            .ok()?;
+        let carrier = &carriers[index];
+        Some((carrier.source.as_ref(), *carrier.fragment_words as usize))
     }
 
-    fn inspect_span(
-        &self,
-        _span: dreamvm_term::RegionSetLiteralAreaGcNeedRootSpan,
-        _ordinal: usize,
-        _is_area_reference: &mut dyn FnMut(ExecutionWord) -> bool,
-    ) -> Option<u64> {
-        None
-    }
-
-    fn fragment_span(
-        &self,
-        span: dreamvm_term::RegionSetLiteralAreaGcNeedRootSpan,
-        ordinal: usize,
-    ) -> Option<(&dreamvm_term::RegionSetLiteralAreaFragmentSpan, usize)> {
-        if !self.retain_queued_fragments
-            || span != dreamvm_term::RegionSetLiteralAreaGcNeedRootSpan::MbufFragment
-        {
-            return None;
+    fn prepare_copy_words(
+        &mut self,
+        payload_root: usize,
+        added_words: usize,
+    ) -> Result<usize, RegionSetTermBuildRejection> {
+        let carriers = self
+            .literal_message_carriers
+            .as_ref()
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let index = carriers
+            .binary_search_by_key(&payload_root, |carrier| carrier.payload_root_ordinal)
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let carrier = &carriers[index];
+        let accounting = self
+            .literal_message_fragment_accounting
+            .as_ref()
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let added =
+            u32::try_from(added_words).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let total = carrier
+            .fragment_words
+            .checked_add(added)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        accounting
+            .queued_words
+            .checked_add(added)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if !carrier.off_heap {
+            accounting
+                .queued_on_heap_words
+                .checked_add(added)
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
         }
-        let fragment = self.queued_fragments.as_ref()?.get(ordinal)?;
-        Some((fragment.source.as_deref()?, fragment.fragment_words))
+        Ok(total as usize)
+    }
+
+    fn publish_copy(
+        &mut self,
+        payload_root: usize,
+        combined: dreamvm_term::RegionSetLiteralAreaFragmentSpan,
+        total_words: usize,
+    ) {
+        let carriers = self
+            .literal_message_carriers
+            .as_mut()
+            .expect("CLA retains its original message-carrier loans");
+        let index = carriers
+            .binary_search_by_key(&payload_root, |carrier| carrier.payload_root_ordinal)
+            .expect("a committed copy retains its original payload root");
+        let carrier = &mut carriers[index];
+        let total = u32::try_from(total_words).expect("copy preparation checked its carrier bound");
+        let added = total
+            .checked_sub(*carrier.fragment_words)
+            .expect("an appended fragment extends its original carrier");
+        let accounting = self
+            .literal_message_fragment_accounting
+            .as_mut()
+            .expect("CLA retains its original Inbox fragment accounting");
+        *accounting.queued_words = accounting
+            .queued_words
+            .checked_add(added)
+            .expect("copy preparation checked the queued-fragment bound");
+        if !carrier.off_heap {
+            *accounting.queued_on_heap_words = accounting
+                .queued_on_heap_words
+                .checked_add(added)
+                .expect("copy preparation checked the on-heap fragment bound");
+        }
+        *carrier.source = Some(combined);
+        *carrier.fragment_words = total;
     }
 }
 
@@ -1478,74 +1585,94 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             message_send_semantic_pair: None,
             message_receive_semantic_pair: None,
             queued_fragments: None,
-            retain_queued_fragments: false,
+            literal_message_carriers: None,
+            literal_message_fragment_accounting: None,
         }
     }
 
     /// Retain the inventory's existing Fragment loans without allocating
     /// another list. Off-heap queued fragments preserve their whole allocation
     /// cohorts; on-heap and matched fragments follow actual incorporation.
+    ///
+    /// # Panics
+    /// Panics on duplicate admission or ordinals outside their sealed ranges.
     #[doc(hidden)]
     #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each sealed root category keeps its original carrier identity"
+    )]
     pub fn with_queued_fragments(
         mut self,
         mut fragments: AllocatorVec<ProcessRegionQueuedFragment<'roots>, OriginAllocator>,
-        retain: bool,
         payload_roots: core::ops::Range<usize>,
         label_roots: core::ops::Range<usize>,
+        alias_payload_roots: core::ops::Range<usize>,
+        alias_label_roots: core::ops::Range<usize>,
+        deferred_roots: core::ops::Range<usize>,
+        signal_label_roots: core::ops::Range<usize>,
     ) -> Self {
         assert!(self.queued_fragments.is_none());
+        fragments.retain(|fragment| {
+            fragment.off_heap || fragment.kind != ProcessRegionQueuedFragmentKind::Message
+        });
         for fragment in &mut fragments {
+            let (payload_roots, label_roots) = match fragment.kind {
+                ProcessRegionQueuedFragmentKind::Message => (&payload_roots, &label_roots),
+                ProcessRegionQueuedFragmentKind::AliasSignal => {
+                    (&alias_payload_roots, &alias_label_roots)
+                }
+                ProcessRegionQueuedFragmentKind::DeferredSignal => {
+                    (&deferred_roots, &signal_label_roots)
+                }
+            };
             assert!(fragment.payload_root_ordinal < payload_roots.len());
             fragment.payload_root_ordinal += payload_roots.start;
             if let Some(label) = &mut fragment.label_root_ordinal {
                 assert!(*label < label_roots.len());
                 *label += label_roots.start;
             }
-            assert!(fragment.labels_visited_after <= label_roots.len());
-            fragment.labels_visited_after += label_roots.start;
         }
         // Literal scans already used message order. Collection and its remap
         // use the same loan vector in root order, without a second index.
         fragments.sort_unstable_by_key(|fragment| fragment.payload_root_ordinal);
         self.queued_fragments = Some(fragments);
-        self.retain_queued_fragments = retain;
         self
     }
 
-    fn is_retained_fragment_root(&self, ordinal: usize) -> bool {
-        if !self.retain_queued_fragments {
-            return false;
+    /// Move the already admitted CLA carrier loans and aggregate counters
+    /// into their original copy operation without allocating another list.
+    ///
+    /// # Panics
+    /// Panics on duplicate custody or a payload outside the sealed category.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_literal_message_carriers(
+        mut self,
+        mut carriers: AllocatorVec<ProcessRegionLiteralMessageCarrier<'roots>, OriginAllocator>,
+        accounting: ProcessRegionLiteralMessageFragmentAccounting<'roots>,
+        payload_roots: core::ops::Range<usize>,
+    ) -> Self {
+        assert!(self.literal_message_carriers.is_none());
+        assert!(self.literal_message_fragment_accounting.is_none());
+        for carrier in &mut carriers {
+            assert!(carrier.payload_root_ordinal < payload_roots.len());
+            carrier.payload_root_ordinal += payload_roots.start;
         }
-        let Some(fragments) = &self.queued_fragments else {
-            return false;
-        };
-        if fragments
-            .binary_search_by_key(&ordinal, |fragment| fragment.payload_root_ordinal)
-            .is_ok()
-        {
-            return true;
-        }
-        // Label counts are monotonic in payload order even when a message
-        // has no label. Confirm the candidate's actual label, since an
-        // intervening Heap message may account for the count increase.
-        let index = fragments.partition_point(|fragment| fragment.labels_visited_after <= ordinal);
-        fragments
-            .get(index)
-            .is_some_and(|fragment| fragment.label_root_ordinal == Some(ordinal))
+        carriers.sort_unstable_by_key(|carrier| carrier.payload_root_ordinal);
+        self.literal_message_carriers = Some(carriers);
+        self.literal_message_fragment_accounting = Some(accounting);
+        self
     }
 
     fn publish_retained_fragment_spans(
         &mut self,
         spans: Box<[dreamvm_term::RegionSetLiteralAreaFragmentSpan]>,
     ) {
-        let expected = if self.retain_queued_fragments {
-            self.queued_fragments
-                .as_ref()
-                .map_or(0, |roots| roots.len())
-        } else {
-            0
-        };
+        let expected = self
+            .queued_fragments
+            .as_ref()
+            .map_or(0, |roots| roots.len());
         assert_eq!(spans.len(), expected);
         if expected == 0 {
             return;
@@ -1611,7 +1738,8 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             message_send_semantic_pair: None,
             message_receive_semantic_pair: None,
             queued_fragments: None,
-            retain_queued_fragments: false,
+            literal_message_carriers: None,
+            literal_message_fragment_accounting: None,
         }
     }
 

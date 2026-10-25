@@ -1295,6 +1295,7 @@ type FragmentCopyReuse<'a, 'source> = (
     &'a LiveB5Source<'source>,
     &'a crate::vm_identity::VmIdentityDomain,
     Option<(&'a [FragmentHeapCopySource], &'a [FragmentCopyPlan])>,
+    Option<crate::execution_word::UniqueFragmentIdentity>,
 );
 
 impl FragmentCopyPlan {
@@ -1373,6 +1374,7 @@ impl FragmentCopyPlan {
             previous,
             None,
             None,
+            None,
         )
     }
 
@@ -1391,6 +1393,7 @@ impl FragmentCopyPlan {
         previous: Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
         ref_event_root: Option<ResolvedFragmentRoot>,
         ref_events: Option<&mut dyn FnMut([u32; 3])>,
+        retiring_fragment: Option<crate::execution_word::UniqueFragmentIdentity>,
     ) -> Result<Self, FragmentHeapCopyRejection> {
         Self::prepare_with_map_mode(
             source,
@@ -1402,7 +1405,7 @@ impl FragmentCopyPlan {
             } else {
                 FragmentCopyMapMode::Canonical
             },
-            Some((resident, vm, previous)),
+            Some((resident, vm, previous, retiring_fragment)),
             None,
             None,
             ref_event_root,
@@ -1441,7 +1444,7 @@ impl FragmentCopyPlan {
             first_descriptor_slot,
             copy_faults,
             FragmentCopyMapMode::DirectOnly,
-            Some((resident, vm, previous)),
+            Some((resident, vm, previous, None)),
             Some(charge),
             resident_miss,
             None,
@@ -1460,11 +1463,7 @@ impl FragmentCopyPlan {
         first_descriptor_slot: usize,
         copy_faults: &FragmentHeapCopyFaultSelector,
         map_mode: FragmentCopyMapMode,
-        reuse: Option<(
-            &LiveB5Source<'_>,
-            &crate::vm_identity::VmIdentityDomain,
-            Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
-        )>,
+        reuse: Option<FragmentCopyReuse<'_, '_>>,
         mut charge: Option<&mut dyn FnMut(usize)>,
         resident_miss: Option<ResolvedFragmentRoot>,
         ref_event_root: Option<ResolvedFragmentRoot>,
@@ -1510,11 +1509,7 @@ impl FragmentCopyPlan {
         first_descriptor_slot: usize,
         copy_faults: &FragmentHeapCopyFaultSelector,
         map_mode: FragmentCopyMapMode,
-        reuse: Option<(
-            &LiveB5Source<'_>,
-            &crate::vm_identity::VmIdentityDomain,
-            Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
-        )>,
+        reuse: Option<FragmentCopyReuse<'_, '_>>,
         earlier_layouts: Option<(&[FragmentHeapCopySource], &[UnsealedFragmentCopyLayout])>,
         mut charge: Option<&mut dyn FnMut(usize)>,
         discovery: FragmentCopyDiscovery,
@@ -2262,7 +2257,7 @@ impl FragmentCopyPlan {
                                 // Only charged carrier loci in the same immutable
                                 // backing qualify a prior plan's debit.
                                 let previous_debit = reuse
-                                    .and_then(|(_, _, previous)| previous)
+                                    .and_then(|(_, _, previous, _)| previous)
                                     .is_some_and(|(sources, plans)| {
                                         sources.iter().zip(plans).any(|(previous_source, plan)| {
                                             previous_source.fragment_identity()
@@ -2781,11 +2776,7 @@ impl FragmentCopyPlan {
         source: &FragmentHeapCopySource,
         copy_faults: &FragmentHeapCopyFaultSelector,
         map_mode: FragmentCopyMapMode,
-        reuse: Option<(
-            &LiveB5Source<'_>,
-            &crate::vm_identity::VmIdentityDomain,
-            Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
-        )>,
+        reuse: Option<FragmentCopyReuse<'_, '_>>,
         charge: &mut Option<&mut dyn FnMut(usize)>,
         resident_miss: Option<ResolvedFragmentRoot>,
         ref_event_root: Option<ResolvedFragmentRoot>,
@@ -2870,7 +2861,7 @@ impl FragmentCopyPlan {
     ) -> Result<FragmentCopyDiscovery, FragmentHeapCopyRejection> {
         source
             .prepare_persistent_literal_borrowing(
-                reuse.and_then(|(_, _, previous)| previous.map(|(sources, _)| sources)),
+                reuse.and_then(|(_, _, previous, _)| previous.map(|(sources, _)| sources)),
             )
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         // Capture once for all private graph-control owners. Nested payloads
@@ -2999,11 +2990,7 @@ impl FragmentCopyPlan {
         stack: &mut PlanVec<VisitFrame>,
         copy_faults: &FragmentHeapCopyFaultSelector,
         map_mode: FragmentCopyMapMode,
-        reuse: Option<(
-            &LiveB5Source<'_>,
-            &crate::vm_identity::VmIdentityDomain,
-            Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
-        )>,
+        reuse: Option<FragmentCopyReuse<'_, '_>>,
         charge: &mut Option<&mut dyn FnMut(usize)>,
         resident_miss: Option<ResolvedFragmentRoot>,
         prior_origin: Option<DiscoveredFragmentOrigin>,
@@ -3115,9 +3102,11 @@ impl FragmentCopyPlan {
         // collection rewrites or removes that origin with the object.
         // Detached sources still take the complete discovery path below.
         if (source.borrowed_literal_source_origin().is_some() || capture_map.is_some())
-            && let Some((resident, vm, previous)) = reuse
+            && let Some((resident, vm, previous, retiring_fragment)) = reuse
         {
-            let resident_coordinate = if resident_miss == Some(frame.root) {
+            let force_copy =
+                retiring_fragment.is_some_and(|selected| source.fragment_identity() == selected);
+            let resident_coordinate = if resident_miss == Some(frame.root) || force_copy {
                 None
             } else {
                 resident.lookup_literal_origin_charging(vm, source, frame.root, |work| {
@@ -3633,7 +3622,7 @@ impl FragmentCopyPlan {
             magic_by_locus,
             ..
         } = discovery;
-        if let Some((resident, vm, previous)) = reuse {
+        if let Some((resident, vm, previous, retiring_fragment)) = reuse {
             for root in discovered.iter() {
                 if let Some(coordinate) = origin_results.get(&FragmentLocus::from(*root)) {
                     if let Some(coordinate) = coordinate {
@@ -3644,7 +3633,9 @@ impl FragmentCopyPlan {
                     }
                     continue;
                 }
-                let resident_coordinate = if resident_miss == Some(*root) {
+                let force_copy = retiring_fragment
+                    .is_some_and(|selected| source.fragment_identity() == selected);
+                let resident_coordinate = if resident_miss == Some(*root) || force_copy {
                     None
                 } else {
                     resident.lookup_literal_origin_charging(vm, source, *root, |work| {
@@ -5481,7 +5472,7 @@ impl RegionSetOwner {
             discoveries.push(FragmentCopyPlan::open_discovery(
                 source,
                 mode(source),
-                Some((resident, &vm, None)),
+                Some((resident, &vm, None, None)),
             )?);
         }
         let mut work = PlanVec::new_in(allocator.clone());
@@ -5604,7 +5595,7 @@ impl RegionSetOwner {
                 &mut work,
                 faults,
                 mode(&sources[source]),
-                Some((resident, &vm, None)),
+                Some((resident, &vm, None, None)),
                 &mut charge,
                 None,
                 origin,
@@ -5681,7 +5672,7 @@ impl RegionSetOwner {
                 discoveries.push(FragmentCopyPlan::open_discovery(
                     &sources[index],
                     mode(&sources[index]),
-                    Some((resident, &vm, None)),
+                    Some((resident, &vm, None, None)),
                 )?);
             }
             for (_, key, value) in rows.iter().rev() {
@@ -5728,7 +5719,7 @@ impl RegionSetOwner {
             FragmentCopyPlan::finish_discovery(
                 source,
                 mode(source),
-                Some((resident, &vm, None)),
+                Some((resident, &vm, None, None)),
                 &mut charge,
                 discovery,
                 None,
@@ -5748,7 +5739,7 @@ impl RegionSetOwner {
                 descriptor,
                 faults,
                 mode(&sources[index]),
-                Some((resident, &vm, None)),
+                Some((resident, &vm, None, None)),
                 Some((&sources[..index], &layouts)),
                 None,
                 discovery,

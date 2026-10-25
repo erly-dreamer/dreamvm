@@ -527,6 +527,7 @@ type LiteralAreaFragmentRoot<'roots> = dreamvm_gc::ProcessRegionQueuedFragment<'
 
 struct LiteralAreaFragmentRoots<'roots> {
     mbuf: AllocatorVec<LiteralAreaFragmentRoot<'roots>, OriginAllocator>,
+    on_heap_count: usize,
 }
 
 impl<'roots> LiteralAreaFragmentRoots<'roots> {
@@ -534,40 +535,31 @@ impl<'roots> LiteralAreaFragmentRoots<'roots> {
         let mut mbuf = AllocatorVec::new_in(capture_allocator());
         mbuf.try_reserve_exact(mbuf_count)
             .map_err(|_| RootInventoryAdmissionError::Allocation)?;
-        Ok(Self { mbuf })
+        Ok(Self {
+            mbuf,
+            on_heap_count: 0,
+        })
     }
 
-    fn retain(
-        &mut self,
-        phase: RegionSetLiteralAreaGcNeedRootSpan,
-        message_ordinal: Option<RegionSetLiteralMessageOrdinal>,
-        source: Option<&'roots mut RegionSetLiteralAreaFragmentSpan>,
-        fragment_words: usize,
-        payload_root_ordinal: Option<usize>,
-        label_root_ordinal: Option<usize>,
-        labels_visited_after: usize,
-    ) {
-        match phase {
-            RegionSetLiteralAreaGcNeedRootSpan::MbufFragment => {}
-            RegionSetLiteralAreaGcNeedRootSpan::MatchedMessageFragment => return,
-            _ => unreachable!("Inbox exposes only its two fragment custody phases"),
-        }
-        let root = LiteralAreaFragmentRoot {
-            source,
-            fragment_words,
-            message_ordinal,
-            payload_root_ordinal: payload_root_ordinal
-                .expect("a queued Fragment follows its original payload root"),
-            label_root_ordinal,
-            labels_visited_after,
-        };
+    fn retain(&mut self, root: LiteralAreaFragmentRoot<'roots>) {
+        self.on_heap_count += usize::from(
+            root.kind == dreamvm_gc::ProcessRegionQueuedFragmentKind::Message && !root.off_heap,
+        );
+        assert!(
+            self.mbuf.len() < self.mbuf.capacity(),
+            "fragment seats are preadmitted"
+        );
         self.mbuf.push(root);
     }
 
     fn finish(&mut self) {
         self.mbuf.sort_unstable_by_key(|root| {
-            root.message_ordinal
-                .expect("queued fragment retains its original message ordinal")
+            (
+                root.kind != dreamvm_gc::ProcessRegionQueuedFragmentKind::Message || root.off_heap,
+                root.kind as u8,
+                root.message_ordinal,
+                root.payload_root_ordinal,
+            )
         });
     }
 }
@@ -642,6 +634,12 @@ impl RootZeroCategorySet {
 impl RetainedZeroRoots<'_> {
     pub(crate) fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()> {
         self.process.complete.try_reserve_matched_fragment_slot()
+    }
+
+    pub(crate) fn try_reserve_literal_release_fragment_slot(&mut self) -> Result<(), ()> {
+        self.process
+            .complete
+            .try_reserve_literal_release_matched_fragment_slot()
     }
 
     fn categories(&self) -> RootZeroCategorySet {
@@ -2359,7 +2357,9 @@ pub(crate) struct RootInventory<'roots> {
     argument_register_count: Option<usize>,
     stack_semantic_words: usize,
     literal_area_fragment_roots: LiteralAreaFragmentRoots<'roots>,
-    retain_queued_fragments: bool,
+    literal_message_carriers: Option<
+        AllocatorVec<dreamvm_gc::ProcessRegionLiteralMessageCarrier<'roots>, OriginAllocator>,
+    >,
     #[cfg(feature = "test-observability")]
     report: RootReport,
 }
@@ -2372,7 +2372,7 @@ impl RegionSetLiteralAreaGcNeedRootSource for RootInventory<'_> {
             | RegionSetLiteralAreaGcNeedRootSpan::Dictionary => Some(1),
             RegionSetLiteralAreaGcNeedRootSpan::AbandonedHeap => Some(0),
             RegionSetLiteralAreaGcNeedRootSpan::MbufFragment => {
-                Some(self.literal_area_fragment_roots.mbuf.len())
+                Some(self.literal_area_fragment_roots.on_heap_count)
             }
             RegionSetLiteralAreaGcNeedRootSpan::MatchedMessageFragment => {
                 Some(self._zero_roots.process.complete.matched_fragment_count())
@@ -2450,6 +2450,9 @@ impl RegionSetLiteralAreaGcNeedRootSource for RootInventory<'_> {
     ) -> Option<(&RegionSetLiteralAreaFragmentSpan, usize)> {
         let root = match span {
             RegionSetLiteralAreaGcNeedRootSpan::MbufFragment => {
+                if ordinal >= self.literal_area_fragment_roots.on_heap_count {
+                    return None;
+                }
                 self.literal_area_fragment_roots.mbuf.get(ordinal)?
             }
             RegionSetLiteralAreaGcNeedRootSpan::MatchedMessageFragment => {
@@ -3110,6 +3113,14 @@ fn drive_resident_signal_fold_slice<'roots>(
 }
 
 impl<'roots> RustHostRootInventory<'roots> {
+    /// Lend complete message carrier seats only for unread literal copying.
+    pub(crate) fn admit_literal_messages(
+        self,
+        admission: &mut ProcessRegionRootAdmission<'_>,
+    ) -> Result<RootInventory<'roots>, RootInventoryAdmissionError> {
+        RootInventory::admit_with_literal_messages(self.scope, self.plan, admission, true)
+    }
+
     pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
         Self { scope, plan }
     }
@@ -3675,6 +3686,14 @@ pub(crate) struct RunningResidentOwnedSendPreparationFailure {
 }
 
 impl<'roots> RunningRootInventory<'roots> {
+    /// Lend complete message carrier seats only for unread literal copying.
+    pub(crate) fn admit_literal_messages(
+        self,
+        admission: &mut ProcessRegionRootAdmission<'_>,
+    ) -> Result<RootInventory<'roots>, RootInventoryAdmissionError> {
+        RootInventory::admit_with_literal_messages(self.scope, self.plan, admission, true)
+    }
+
     pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
         Self { scope, plan }
     }
@@ -6167,13 +6186,30 @@ impl<'roots> RootInventory<'roots> {
         plan: RootCountPlan,
         admission: &mut ProcessRegionRootAdmission<'_>,
     ) -> Result<Self, RootInventoryAdmissionError> {
+        Self::admit_with_literal_messages(scope, plan, admission, false)
+    }
+
+    fn admit_with_literal_messages(
+        scope: RootScope<'roots>,
+        plan: RootCountPlan,
+        admission: &mut ProcessRegionRootAdmission<'_>,
+        capture_message_carriers: bool,
+    ) -> Result<Self, RootInventoryAdmissionError> {
         let (lifecycle, x_extent, y_extent) = scope.metadata();
         let argument_register_count = scope.argument_register_prefix();
         let stack_semantic_words = scope.otp_stack_scan_words();
-        let retain_queued_fragments = scope.process.process.flags.message_queue_data_off_heap;
         let (mbuf_fragment_count, matched_fragment_count) =
             scope.process.process.literal_area_fragment_span_counts();
         let mut literal_area_fragment_roots = LiteralAreaFragmentRoots::new(mbuf_fragment_count)?;
+        let mut literal_message_carriers = if capture_message_carriers {
+            let mut carriers = AllocatorVec::new_in(capture_allocator());
+            carriers
+                .try_reserve_exact(plan.inbox_roots)
+                .map_err(|_| RootInventoryAdmissionError::Allocation)?;
+            Some(carriers)
+        } else {
+            None
+        };
         let mut seal = RootCategorySeal::new(plan)?;
         let mut sink = ExecutionWordAdmissionSink {
             seal: &mut seal,
@@ -6181,14 +6217,23 @@ impl<'roots> RootInventory<'roots> {
             ordinals: [0; RootCategory::COUNT],
             error: None,
         };
-        let zero_roots = visit_scope::<false>(scope, &mut sink, &mut literal_area_fragment_roots);
+        let zero_roots = visit_scope::<false>(
+            scope,
+            &mut sink,
+            &mut literal_area_fragment_roots,
+            &mut literal_message_carriers,
+        );
         if let Some(error) = sink.error {
             return Err(error);
         }
         literal_area_fragment_roots.finish();
         assert_eq!(
             literal_area_fragment_roots.mbuf.len(),
-            mbuf_fragment_count,
+            if capture_message_carriers {
+                0
+            } else {
+                mbuf_fragment_count
+            },
             "the exact queued-fragment census matches its mutable custody walk"
         );
         assert_eq!(
@@ -6208,7 +6253,7 @@ impl<'roots> RootInventory<'roots> {
             argument_register_count,
             stack_semantic_words,
             literal_area_fragment_roots,
-            retain_queued_fragments,
+            literal_message_carriers,
             #[cfg(feature = "test-observability")]
             report,
         })
@@ -6383,7 +6428,7 @@ impl<'roots> RootInventory<'roots> {
             argument_register_count: _,
             stack_semantic_words: _,
             literal_area_fragment_roots,
-            retain_queued_fragments,
+            literal_message_carriers,
             #[cfg(feature = "test-observability")]
                 report: _,
         } = self;
@@ -6467,12 +6512,29 @@ impl<'roots> RootInventory<'roots> {
         );
         let payload_range = ranges.ranges[RootCategory::InboxMessage.index()];
         let label_range = ranges.ranges[RootCategory::InboxSeqTraceLabel.index()];
+        let alias_payload_range = ranges.ranges[RootCategory::InboxSignalAliasMessage.index()];
+        let alias_label_range = ranges.ranges[RootCategory::InboxSignalAliasSeqTraceLabel.index()];
+        let deferred_range = ranges.ranges[RootCategory::DeferredMessage.index()];
+        let signal_label_range = ranges.ranges[RootCategory::InboxSignalSeqTraceLabel.index()];
         post_collection = post_collection.with_queued_fragments(
             literal_area_fragment_roots.mbuf,
-            retain_queued_fragments,
             payload_range.start..payload_range.start + payload_range.len,
             label_range.start..label_range.start + label_range.len,
+            alias_payload_range.start..alias_payload_range.start + alias_payload_range.len,
+            alias_label_range.start..alias_label_range.start + alias_label_range.len,
+            deferred_range.start..deferred_range.start + deferred_range.len,
+            signal_label_range.start..signal_label_range.start + signal_label_range.len,
         );
+        if let Some(carriers) = literal_message_carriers {
+            post_collection = post_collection.with_literal_message_carriers(
+                carriers,
+                _zero_roots
+                    .process
+                    .complete
+                    .take_literal_message_fragment_accounting(),
+                payload_range.start..payload_range.start + payload_range.len,
+            );
+        }
         (adapter.into_rootset(), _zero_roots, post_collection)
     }
 }
@@ -6481,6 +6543,9 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
     scope: RootScope<'roots>,
     sink: &mut impl RootSink<'roots, RootWord>,
     literal_area_fragment_roots: &mut LiteralAreaFragmentRoots<'roots>,
+    literal_message_carriers: &mut Option<
+        AllocatorVec<dreamvm_gc::ProcessRegionLiteralMessageCarrier<'roots>, OriginAllocator>,
+    >,
 ) -> RetainedZeroRoots<'roots> {
     let RootScope {
         process,
@@ -6571,7 +6636,12 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
         ExecutionRoots::RustHost { native_owner } => ExecutionZeroRoots::RustHost(native_owner),
     };
 
-    let process = visit_process(process, sink, literal_area_fragment_roots);
+    let process = visit_process(
+        process,
+        sink,
+        literal_area_fragment_roots,
+        literal_message_carriers,
+    );
     RetainedZeroRoots {
         process,
         execution,
@@ -6829,29 +6899,16 @@ fn visit_process<'roots>(
     process: ProcessRootScope<'roots>,
     sink: &mut impl RootSink<'roots, RootWord>,
     literal_area_fragment_roots: &mut LiteralAreaFragmentRoots<'roots>,
+    literal_message_carriers: &mut Option<
+        AllocatorVec<dreamvm_gc::ProcessRegionLiteralMessageCarrier<'roots>, OriginAllocator>,
+    >,
 ) -> ProcessZeroRoots<'roots> {
     let mut send_pair = None;
     let mut receive_pair = None;
-    let payload_count = core::cell::Cell::new(0_usize);
-    let label_count = core::cell::Cell::new(0_usize);
-    let payload_ordinal = core::cell::Cell::new(None);
-    let label_ordinal = core::cell::Cell::new(None);
     let complete = process
         .process
-        .visit_execution_roots_with_message_trace_pairs_and_fragment_spans_mut(
+        .visit_execution_roots_with_message_trace_pairs_and_literal_message_carriers_mut(
             |kind, slot| {
-                match kind {
-                    ProcessExecutionRootKind::InboxMessage => {
-                        payload_ordinal.set(Some(payload_count.get()));
-                        payload_count.set(payload_count.get() + 1);
-                        label_ordinal.set(None);
-                    }
-                    ProcessExecutionRootKind::InboxSeqTraceLabel => {
-                        label_ordinal.set(Some(label_count.get()));
-                        label_count.set(label_count.get() + 1);
-                    }
-                    _ => {}
-                }
                 let category = match kind {
                     ProcessExecutionRootKind::ProcessDictionaryBucket => {
                         RootCategory::ProcessDictionaryBucket
@@ -6931,16 +6988,86 @@ fn visit_process<'roots>(
                     generation, left, right, start, len, workspace,
                 ));
             },
-            |phase, message_ordinal, source, fragment_words| {
-                literal_area_fragment_roots.retain(
-                    phase,
-                    message_ordinal,
-                    source,
-                    fragment_words,
-                    payload_ordinal.get(),
-                    label_ordinal.get(),
-                    label_count.get(),
-                );
+            |carrier| {
+                use dreamvm_gc::ProcessRegionQueuedFragmentKind as Kind;
+                use dreamvm_process::InboxLiteralMessageCarrier as Carrier;
+                match carrier {
+                    Carrier::Message {
+                        ordinal,
+                        payload_root_index,
+                        label_root_index,
+                        fragment_span,
+                        fragment_words,
+                        data_mode,
+                        ..
+                    } => {
+                        if let Some(carriers) = literal_message_carriers.as_mut() {
+                            assert!(
+                                carriers.len() < carriers.capacity(),
+                                "CLA carrier seats are preadmitted"
+                            );
+                            carriers.push(dreamvm_gc::ProcessRegionLiteralMessageCarrier {
+                                payload_root_ordinal: payload_root_index,
+                                source: fragment_span,
+                                fragment_words,
+                                off_heap: data_mode.is_off_heap(),
+                            });
+                        } else if *fragment_words != 0 || fragment_span.is_some() {
+                            literal_area_fragment_roots.retain(LiteralAreaFragmentRoot {
+                                kind: Kind::Message,
+                                source: fragment_span.as_mut(),
+                                fragment_words: *fragment_words as usize,
+                                message_ordinal: Some(ordinal),
+                                payload_root_ordinal: payload_root_index,
+                                label_root_ordinal: label_root_index,
+                                off_heap: data_mode.is_off_heap(),
+                            });
+                        }
+                    }
+                    Carrier::AliasSignal {
+                        payload_root_index,
+                        label_root_index,
+                        fragment_span,
+                        fragment_words,
+                        data_mode,
+                        ..
+                    } => {
+                        if *fragment_words != 0 || fragment_span.is_some() {
+                            literal_area_fragment_roots.retain(LiteralAreaFragmentRoot {
+                                kind: Kind::AliasSignal,
+                                source: fragment_span.as_mut(),
+                                fragment_words: *fragment_words as usize,
+                                message_ordinal: None,
+                                payload_root_ordinal: payload_root_index,
+                                label_root_ordinal: label_root_index,
+                                off_heap: data_mode.is_off_heap(),
+                            });
+                        }
+                    }
+                    Carrier::DeferredSignal {
+                        payload_root_index,
+                        label_root_index,
+                        fragment_span,
+                        fragment_words,
+                        data_mode,
+                        ..
+                    } => {
+                        if *fragment_words != 0 || fragment_span.is_some() {
+                            literal_area_fragment_roots.retain(LiteralAreaFragmentRoot {
+                                kind: Kind::DeferredSignal,
+                                source: fragment_span.as_mut(),
+                                fragment_words: *fragment_words as usize,
+                                message_ordinal: None,
+                                payload_root_ordinal: payload_root_index.expect(
+                                    "a deferred fragment retains its original builder payload",
+                                ),
+                                label_root_ordinal: label_root_index,
+                                off_heap: data_mode.is_off_heap(),
+                            });
+                        }
+                    }
+                    Carrier::MatchedFragment { .. } => {}
+                }
             },
         );
     ProcessZeroRoots {

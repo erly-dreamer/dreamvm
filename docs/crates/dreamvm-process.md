@@ -450,12 +450,15 @@ Ordinary GC enforces `min_heap_size`; Hibernate may compact below it. Semantic
 young/old limits, binary-vheap policy and physical requested bytes are distinct.
 
 Inbox fragment accounting distinguishes consumed fragments awaiting absorption
-and queued on-heap fragments; `mbuf_words()` reports both. Off-heap collection
-preserves queued fragment counts. GC desire follows received-fragment pressure,
-virtual-binary pressure or explicit request. Observations exclude exclusively
-unread semantic words in off-heap mode even after physical incorporation;
-on-heap observations keep words visible but exclude Inbox-exclusive Fragment
-BinRef credit. Physical capacity plus actual Fragment extent counts once.
+and queued on-heap fragments; `mbuf_words()` reports both. Each queued message
+retains the storage mode selected when it was published, so changing the
+process mode affects later messages without reclassifying unread ones. A
+collection absorbs received fragments and queued on-heap fragments while
+preserving queued off-heap fragments. GC desire follows received-fragment
+pressure, virtual-binary pressure or explicit request. Heap observations
+include on-heap unread payloads and exclude off-heap unread payloads, even after
+physical incorporation; they also exclude Inbox-exclusive Fragment BinRef
+credit. Physical capacity plus actual Fragment extent counts once.
 Current safe heap observation sums published core/buffer/cold-vector extents
 and retained payload allocations; it is not coallocated-header geometry,
 allocator usable size or a VM-wide total.

@@ -197,6 +197,8 @@ pub use inbox::{
 pub use inbox::{Inbox, StagedEntry, StagedSignal};
 #[doc(hidden)]
 pub use inbox::{InboxFragmentRootAuthority, InboxRootKind};
+#[doc(hidden)]
+pub use inbox::{InboxLiteralMessageCarrier, InboxMessageDataMode};
 
 #[doc(hidden)]
 pub use inbox::{

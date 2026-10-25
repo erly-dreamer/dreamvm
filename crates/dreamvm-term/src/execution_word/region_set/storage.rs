@@ -66,7 +66,7 @@ use map_allocation::{
     DirectHamtBuildEntry, DirectHamtPointChange, DirectHamtPointTerminal, DirectMapAllocationField,
     DirectMapAllocationKind, DirectMapAllocationLink, DirectMapAllocationView,
     LiteralAreaMapAllocationField, LiteralAreaMapAllocationView, build_direct_hamt,
-    build_direct_hamt_point_change, direct_hamt_physical_words, direct_hamt_point_route,
+    build_direct_hamt_point_change, direct_hamt_point_route, prepare_direct_hamt_route,
 };
 mod lexical_semantic;
 mod literal_area_object;
@@ -75,6 +75,7 @@ mod literal_area_scan;
 pub use literal_area_scan::{
     RegionSetLiteralAreaFragmentScan, RegionSetLiteralAreaFragmentSpan, RegionSetLiteralAreaGcNeed,
     RegionSetLiteralAreaGcNeedRootSource, RegionSetLiteralAreaGcNeedRootSpan,
+    RegionSetLiteralMessageCarrierSource,
 };
 mod map_update;
 mod message_map_copy;
@@ -205,7 +206,7 @@ use super::super::fragment_lifecycle::{
     DetachedInlineTerm, DetachedModuleLiteralOrigin, DetachedTerm, DetachedTermStorage,
     FragmentHeapCopyAdmissionFailure, FragmentHeapCopyAdmissionRejection, FragmentHeapCopySource,
     FragmentHeapCopyTransferFailure, FragmentHeapCopyTransferRejection, FragmentHeapCopyTransit,
-    ImmutableLiteralSourceOrigin, IncomingOwnedMessageCopy, OwnedTerm,
+    ImmutableLiteralSourceOrigin, IncomingOwnedMessageCopy, LiteralAreaCopySelection, OwnedTerm,
     OwnedTermImportBatchPreparationRejection, PreparedOwnedTerm, PreparedOwnedTermCohort,
     PreparedOwnedTermImportBatch, PreparedOwnedTermImportRole, PreparedOwnedTermStorage,
     PreparedSharedModuleLiteralImport, PreparedSharedOwnedTermImport,

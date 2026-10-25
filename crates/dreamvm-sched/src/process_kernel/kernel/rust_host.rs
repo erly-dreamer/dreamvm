@@ -683,16 +683,25 @@ impl ProcessKernel {
                 if priority && process.try_prepare_signal_count_units().is_err() {
                     return Err(ResidentMailboxPublicationFailure::RootInventory);
                 }
+                let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
+                    process.flags.message_queue_data_off_heap,
+                );
                 let mut reservation = match monitor_down {
-                    Some(reference) => process.inbox.reserve_monitor_down_message_insertion(
-                        reference,
+                    Some(reference) => process
+                        .inbox
+                        .reserve_monitor_down_message_insertion_with_mode(
+                            reference,
+                            token,
+                            priority,
+                            output.len(),
+                            data_mode,
+                        ),
+                    None => process.inbox.reserve_message_insertion_with_mode(
                         token,
                         priority,
                         output.len(),
+                        data_mode,
                     ),
-                    None => process
-                        .inbox
-                        .reserve_message_insertion(token, priority, output.len()),
                 }
                 .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
                 let receive_trace = from.and_then(|from| {
@@ -728,8 +737,8 @@ impl ProcessKernel {
                     let mut observe_reference = |reference| {
                         reservation.observe_priority_marker_reference(reference);
                     };
-                    let ref_events = priority
-                        .then_some(&mut observe_reference as &mut dyn FnMut([u32; 3]));
+                    let ref_events =
+                        priority.then_some(&mut observe_reference as &mut dyn FnMut([u32; 3]));
                     install_selected_mailbox_payload(
                         &mut heap_scope,
                         term_lease,
@@ -751,14 +760,12 @@ impl ProcessKernel {
                         return Err(error);
                     }
                 };
-                let marker_units = process
-                    .inbox
-                    .publish_reserved_messages_with_fragment_span(
-                        reservation,
-                        output,
-                        installed.fragment_words,
-                        installed.fragment_span,
-                    );
+                let marker_units = process.inbox.publish_reserved_messages_with_fragment_span(
+                    reservation,
+                    output,
+                    installed.fragment_words,
+                    installed.fragment_span,
+                );
                 process.add_signal_count_units(marker_units);
                 let retirement_incident = installed.retirement_incident;
                 if let Some(receive_trace) = receive_trace {
@@ -3262,21 +3269,27 @@ impl ProcessKernel {
                         process, authorities, native_owner.reborrow(),
                     );
                     let inventory = RustHostRootInventory::new(scope, plan);
-                    let mut zero_roots = None;
+                    let zero_roots = std::cell::RefCell::new(None::<crate::root_inventory::RetainedZeroRoots<'_>>);
                     let unread = heap.copy_retired_literal_area_messages(
                         term_lease,
                         &source,
                         scan.partial,
                         scan.budget,
+                        || {
+                            zero_roots.borrow_mut().as_mut()
+                                .expect("CLA retains the original Inbox reservation authority")
+                                .try_reserve_literal_release_fragment_slot()
+                                .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)
+                        },
                         |admission| {
-                            let inventory = inventory.admit(admission)?;
+                            let inventory = inventory.admit_literal_messages(admission)?;
                             let messages = inventory.qualify_retired_literal_message_roots(
                                 &mut messages,
                                 scan.frontier,
                                 scan.cursors,
                             )?;
                             let (roots, zero, post) = inventory.into_process_region_collection_parts();
-                            zero_roots = Some(zero);
+                            *zero_roots.borrow_mut() = Some(zero);
                             Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
                                 roots, post, messages,
                             ))

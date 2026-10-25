@@ -25,6 +25,7 @@ enum PreparedResidentGraphCopy {
         stage: PreparedSingleTupleTail,
         words: BuildVec<ObjectStorageWord>,
         outputs: Box<[ExecutionWord]>,
+        fragment_span: Option<RegionSetLiteralAreaFragmentSpan>,
     },
 }
 
@@ -45,6 +46,31 @@ enum ResidentGraphCopyPurpose {
 }
 
 impl RegionSetGraphCopyCommitLoan<'_> {
+    /// Whether this prepared copy retains an exact attached Fragment span.
+    #[doc(hidden)]
+    pub fn requires_fragment_slot(&self) -> bool {
+        match &self.prepared {
+            PreparedResidentGraphCopy::Graph { stage, .. } => stage.fragment_span.is_some(),
+            PreparedResidentGraphCopy::ScalarTuple { fragment_span, .. } => {
+                fragment_span.is_some()
+            }
+        }
+    }
+
+    /// Reserve matched-fragment custody before committing the prepared tail.
+    /// Heap placement skips the callback; refusal leaves the destination
+    /// unchanged and drops the unpublished stage.
+    #[doc(hidden)]
+    pub fn commit_with_fragment_slot(
+        self,
+        reserve_fragment_slot: impl FnOnce() -> Result<(), RegionSetTermBuildRejection>,
+    ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
+        if self.requires_fragment_slot() {
+            reserve_fragment_slot()?;
+        }
+        self.commit()
+    }
+
     /// Consume the original staged tail inside guarded arrival admission.
     /// This operation allocates no storage.
     /// # Errors
@@ -62,11 +88,13 @@ impl RegionSetGraphCopyCommitLoan<'_> {
                 stage,
                 words,
                 outputs,
+                fragment_span,
             } => {
                 let mut commit =
                     self.destination
                         .commit_single_tuple_tail(stage, words, self.binary_base);
                 commit.cohort_outputs = Some(outputs);
+                commit.fragment_span = fragment_span;
                 commit
             }
         })
@@ -632,14 +660,33 @@ impl RegionSetOwner {
                 words,
                 outputs,
             } => {
-                // An off-heap queue never receives its message on the heap.
-                let without_fit = match purpose {
+                let placement = match purpose {
                     ResidentGraphCopyPurpose::Ordinary => HeapObjectPlacement::Heap,
-                    ResidentGraphCopyPurpose::Message(_) => HeapObjectPlacement::Fragment,
+                    ResidentGraphCopyPurpose::Message(allocation) => {
+                        allocation.map_or(HeapObjectPlacement::Fragment, |allocation| {
+                            allocation.placement(Some(words.len()))
+                        })
+                    }
                 };
-                stage.placement = incoming_message_allocation.map_or(without_fit, |allocation| {
-                    allocation.placement(Some(words.len()))
-                });
+                stage.placement = placement;
+                let fragment_span = if placement == HeapObjectPlacement::Fragment {
+                    let target = LiveB5Source::open_region_set_detach(self)
+                        .map_err(map_term_build_relocation_rejection)?;
+                    let cold_loci = finish_exact_build_box(
+                        BuildVec::new_in(capture_allocator()),
+                        0,
+                    )
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    Some(RegionSetLiteralAreaFragmentSpan::from_committed_tail(
+                        target.marker().generation(),
+                        target.core.layout_generation,
+                        stage.descriptor.young_len,
+                        stage.end,
+                        cold_loci,
+                    )?)
+                } else {
+                    None
+                };
                 return Ok(callback(Some(RegionSetGraphCopyCommitLoan {
                     destination: self,
                     _source: source_owner,
@@ -648,6 +695,7 @@ impl RegionSetOwner {
                         stage,
                         words,
                         outputs,
+                        fragment_span,
                     },
                     binary_base,
                 })));
@@ -1069,6 +1117,34 @@ impl RegionSetOwner {
         )?;
         if let Some(stage) = &mut stage {
             stage.placement = placement;
+            if placement != HeapObjectPlacement::Fragment {
+                stage.fragment_span = None;
+            } else if stage.fragment_span.is_none()
+                && (stage.young_end > stage.descriptor.young_len || !stage.records.is_empty())
+            {
+                let mut cold_loci = BuildVec::new_in(capture_allocator());
+                cold_loci
+                    .try_reserve_exact(stage.records.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                if !has_exact_build_capacity(&cold_loci, stage.records.len()) {
+                    return Err(RegionSetTermBuildRejection::Allocation);
+                }
+                cold_loci.extend(
+                    stage
+                        .records
+                        .iter()
+                        .map(|(record, _, slot)| (record.index, slot.generation)),
+                );
+                let cold_loci = finish_exact_build_box(cold_loci, stage.records.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                stage.fragment_span = Some(RegionSetLiteralAreaFragmentSpan::from_committed_tail(
+                    target.marker().generation(),
+                    target.core.layout_generation,
+                    stage.descriptor.young_len,
+                    stage.young_end,
+                    cold_loci,
+                )?);
+            }
         }
         Ok(callback(stage.map(|stage| RegionSetGraphCopyCommitLoan {
             destination: self,

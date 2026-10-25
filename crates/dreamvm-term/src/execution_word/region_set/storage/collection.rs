@@ -3158,7 +3158,7 @@ pub(super) fn initialize_collected_literal_area_descriptors(
     Ok(())
 }
 
-fn visit_direct_public_values(
+pub(super) fn visit_direct_public_values(
     source: &LiveB5Source<'_>,
     space: DirectSpace,
     start: usize,

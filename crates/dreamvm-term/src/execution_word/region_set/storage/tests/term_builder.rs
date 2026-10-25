@@ -194,6 +194,52 @@ fn four_word_owner(domain: &Domain) -> RegionSetOwner {
 }
 
 #[test]
+fn fragment_span_append_keeps_hfrag_boundaries_when_cold_slots_reuse_lower_indices() {
+    let domain = Domain::new();
+    let owner = four_word_owner(&domain);
+    let source = LiveB5Source::open(&owner).unwrap();
+    let generation = source.marker().generation();
+    let layout_generation = source.core.layout_generation;
+    let mut original_cold = BuildVec::new_in(capture_allocator());
+    original_cold.push((8, DescriptorSlotGeneration::INITIAL));
+    // These synthetic coordinates test the prepared receipt's ordering law.
+    // The source validation and relocation paths have separate owner tests.
+    let original = RegionSetLiteralAreaFragmentSpan::from_committed_tail(
+        generation,
+        layout_generation,
+        2,
+        4,
+        original_cold.into_boxed_slice(),
+    )
+    .unwrap();
+    let mut appended_cold = BuildVec::new_in(capture_allocator());
+    appended_cold.push((3, DescriptorSlotGeneration::INITIAL));
+    let appended = RegionSetLiteralAreaFragmentSpan::from_committed_tail(
+        generation,
+        layout_generation,
+        6,
+        8,
+        appended_cold.into_boxed_slice(),
+    )
+    .unwrap();
+    let combined = original.prepare_append(&appended).unwrap();
+    assert_eq!(combined.component_count(), 2);
+    assert_eq!(
+        combined.direct_ranges().collect::<Vec<_>>(),
+        [(2, 4), (6, 8)]
+    );
+    assert_eq!(
+        combined
+            .cold_loci()
+            .iter()
+            .map(|(index, _)| *index)
+            .collect::<Vec<_>>(),
+        [8, 3]
+    );
+    owner.close();
+}
+
+#[test]
 fn moving_message_fragment_reserves_cold_custody_before_commit() {
     for allocation in [None, Some(RegionSetIncomingMessageAllocation::new(64))] {
         let domain = Domain::new();

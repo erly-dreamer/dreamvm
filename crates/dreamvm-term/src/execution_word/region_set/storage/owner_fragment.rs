@@ -1272,6 +1272,7 @@ impl RegionSetOwner {
             import_faults,
             reserve_fragment_slot,
             None,
+            None,
             false,
         )
     }
@@ -1292,6 +1293,12 @@ impl RegionSetOwner {
         import_faults: &OwnedTermImportBatchFaultSelector,
         mut reserve_fragment_slot: Option<
             &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
+        >,
+        mut prepare_fragment_span: Option<
+            &mut dyn FnMut(
+                &RegionSetLiteralAreaFragmentSpan,
+                usize,
+            ) -> Result<(), RegionSetTermBuildRejection>,
         >,
         mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
         first_tuple_child: bool,
@@ -1437,10 +1444,23 @@ impl RegionSetOwner {
         let fragment_span = match self
             .prepare_import_fragment_span(&prepared)
             .and_then(|span| {
-                if span.is_some()
-                    && let Some(reserve) = reserve_fragment_slot.as_deref_mut()
-                {
-                    reserve().map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                if let Some(fragment_span) = span.as_ref() {
+                    if let Some(prepare) = prepare_fragment_span.as_deref_mut() {
+                        let imported_words = match &prepared {
+                            PreparedFragmentCopy::Replacement(copy) => {
+                                copy.imported_allocation_words
+                            }
+                            PreparedFragmentCopy::DirectGraphAppend(copy) => {
+                                copy.imported_allocation_words
+                            }
+                            PreparedFragmentCopy::EmptyMapAppend(_) => 0,
+                        };
+                        prepare(fragment_span, imported_words)
+                            .map_err(map_term_build_fragment_rejection)?;
+                    }
+                    if let Some(reserve) = reserve_fragment_slot.as_deref_mut() {
+                        reserve().map_err(map_term_build_fragment_rejection)?;
+                    }
                 }
                 Ok(span)
             }) {
@@ -2416,6 +2436,7 @@ impl RegionSetOwner {
                     allocation: plan.message_purpose.allocation(),
                     payload: None,
                     observe_heap_after_commit: false,
+                    retiring_fragment: None,
                 })
             }
             _ => None,
@@ -2509,8 +2530,9 @@ impl RegionSetOwner {
                     } else {
                         None
                     },
+                    incoming_message_copy.and_then(|message| message.retiring_fragment),
                 )?;
-                if let Some(message) = incoming_message_copy {
+                if incoming_message_copy.is_some() {
                     let expanded = plan.expand_direct_message_occurrences(
                         fragment,
                         next_direct,

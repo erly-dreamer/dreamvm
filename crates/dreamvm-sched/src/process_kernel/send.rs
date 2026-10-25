@@ -906,17 +906,21 @@ pub(crate) fn commit_owner_local_alias_copy(
                         !peer.flags.message_queue_data_off_heap,
                         stack_words,
                     );
+                    let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
+                        peer.flags.message_queue_data_off_heap,
+                    );
                     if !ready {
                         return (false, false);
                     }
                     let accepted = peer
                         .with_empty_owner_local_arrival_frontier(|peer| {
-                            let prepared = peer
+                            let mut prepared = peer
                                 .inbox
                                 .prepare_owner_local_alias_signal(
                                     alias.clone(),
                                     dreamvm_resources::SelectedMessageFrom::Process(sender.clone()),
                                     priority,
+                                    data_mode,
                                 )
                                 .ok()?;
                             target
@@ -927,7 +931,13 @@ pub(crate) fn commit_owner_local_alias_copy(
                                     incoming,
                                     |copy| {
                                         let copy = copy?;
-                                        let built = copy.commit().ok()?;
+                                        let built = copy
+                                            .commit_with_fragment_slot(|| {
+                                                prepared.try_reserve_fragment_slot().map_err(|_| {
+                                                    dreamvm_term::RegionSetTermBuildRejection::Allocation
+                                                })
+                                            })
+                                            .ok()?;
                                         published = true;
                                         published_action = Some(action);
                                         if prepared.publish(built).is_err() {
@@ -1026,11 +1036,14 @@ fn try_dispatcher_self_send(
         }
     }
     let placeholder = source.nil();
+    let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
+        process.flags.message_queue_data_off_heap,
+    );
     let accepted = source
         .with_term_ref(message, |term| {
             let mut prepared = process
                 .inbox
-                .prepare_owner_local_direct_message(placeholder, priority)
+                .prepare_owner_local_direct_message(placeholder, priority, data_mode)
                 .ok()?;
             if priority
                 && term
@@ -1143,6 +1156,9 @@ pub(crate) fn commit_owner_local_send_copy(
                     target.nil(),
                     priority,
                     dreamvm_resources::SelectedMessageFrom::Process(sender.clone()),
+                    dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
+                        peer.flags.message_queue_data_off_heap,
+                    ),
                 ) else {
                     return (false, false);
                 };
@@ -1160,12 +1176,16 @@ pub(crate) fn commit_owner_local_send_copy(
                                 batch,
                                 &mut storage,
                                 |inbox| {
-                                    let Some(slot) =
+                                    let Some(mut slot) =
                                         inbox.prepare_same_owner_arrival_install(&locator)
                                     else {
                                         return false;
                                     };
-                                    let Ok(built) = copy.commit() else {
+                                    let Ok(built) = copy.commit_with_fragment_slot(|| {
+                                        slot.try_reserve_fragment_slot().map_err(|_| {
+                                            dreamvm_term::RegionSetTermBuildRejection::Allocation
+                                        })
+                                    }) else {
                                         return false;
                                     };
                                     if slot.install(built).is_err() {
@@ -1281,13 +1301,17 @@ pub(crate) fn try_commit_owner_local_direct_message(
     if priority && process.try_prepare_signal_count_units().is_err() {
         return OwnerLocalDirectMessageAttempt::Ineligible;
     }
-    let mut prepared = match process
-        .inbox
-        .prepare_owner_local_direct_message(placeholder, priority)
-    {
-        Ok(prepared) => prepared,
-        Err(_) => return OwnerLocalDirectMessageAttempt::Ineligible,
-    };
+    let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
+        process.flags.message_queue_data_off_heap,
+    );
+    let mut prepared =
+        match process
+            .inbox
+            .prepare_owner_local_direct_message(placeholder, priority, data_mode)
+        {
+            Ok(prepared) => prepared,
+            Err(_) => return OwnerLocalDirectMessageAttempt::Ineligible,
+        };
     if priority {
         let observed = source.with_term_ref(message, |term| {
             term.visit_internal_refs(|reference| {
@@ -1324,7 +1348,11 @@ pub(crate) fn try_commit_owner_local_direct_message(
     let completes_without_trace = receive_trace.is_none();
     match target.with_prepared_resident_message_copy(source, lease, &[message], incoming, |copy| {
         let copy = copy?;
-        let Ok(built) = copy.commit() else {
+        let Ok(built) = copy.commit_with_fragment_slot(|| {
+            process
+                .try_reserve_next_inbox_fragment_slot()
+                .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)
+        }) else {
             return None;
         };
         // The copied root is committed and the send is now accepted. If

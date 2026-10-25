@@ -525,6 +525,7 @@ fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
         (false, true, false),
         (true, false, false),
         (false, false, true),
+        (true, false, true),
     ] {
         let mut bifs = dreamvm_bif_erlang::BifTable::new();
         bifs.extend_process_bif_resolver();
@@ -679,7 +680,7 @@ fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
                                 );
                                 assert_eq!(trace.routes.len(), 1);
                             }
-                            if priority {
+                            if priority && !older_arrival {
                                 let charge = process
                                     .take_signal_count_reductions()
                                     .expect("priority insertion records its OTP work");
@@ -733,6 +734,20 @@ fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
                 retirement_incident: false
             }
         ));
+        if priority && older_arrival {
+            scheduler
+                .kernel
+                .with_resident(&receiver, |process| {
+                    let charge = process
+                        .take_signal_count_reductions()
+                        .expect("staged priority insertion records its OTP work");
+                    assert_eq!(
+                        charge.visible_reductions, 1,
+                        "the unmatched staged priority insertion pays its base unit"
+                    );
+                })
+                .unwrap();
+        }
         assert_eq!(
             scheduler.kernel.with_resident(&receiver, |process| {
                 (process.inbox.message_len(), process.has_staged_arrival())

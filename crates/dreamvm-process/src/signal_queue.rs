@@ -20,7 +20,7 @@ use dreamvm_term::ExecutionWord;
 
 use dreamvm_term::{AtomIndex, Pid, Port, Ref};
 
-use crate::inbox::{ResidentInboxMsgToken, ResidentSeqTraceToken};
+use crate::inbox::{InboxMessageDataMode, ResidentInboxMsgToken, ResidentSeqTraceToken};
 
 use crate::signals::ExitReason;
 
@@ -68,6 +68,31 @@ impl ResidentSignalRoot {
 
     pub(crate) fn word(&self) -> ExecutionWord {
         self.word
+    }
+}
+
+/// Captured storage facts for an alias message carried by a typed signal.
+///
+/// The mode and optional Fragment receipt travel with the original alias
+/// signal until it either becomes an Inbox message or is retired.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct ResidentSignalMessageData {
+    pub(crate) data_mode: InboxMessageDataMode,
+    pub(crate) fragment_words: u32,
+    pub(crate) fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+}
+
+impl ResidentSignalMessageData {
+    /// Prepare a signal-carried message before its exact copy placement is
+    /// known.
+    #[doc(hidden)]
+    pub const fn empty(data_mode: InboxMessageDataMode) -> Self {
+        Self {
+            data_mode,
+            fragment_words: 0,
+            fragment_span: None,
+        }
     }
 }
 
@@ -637,6 +662,8 @@ pub enum Signal {
 
         /// Resident three-state token installed beside the payload.
         token: ResidentInboxMsgToken,
+        /// Exact message storage facts retained through alias conversion.
+        message_data: ResidentSignalMessageData,
         /// EEP-76 priority-alias delivery. `true` only when the `[priority]`
         /// option was passed AND the alias resolved to an active *priority
         /// alias* at send time (a priority alias loses its priority flag only by
@@ -928,6 +955,7 @@ impl Signal {
                 from,
                 msg,
                 token,
+                message_data,
                 priority,
             } => {
                 let _: &Ref = alias;
@@ -936,6 +964,7 @@ impl Signal {
                 let _: &ResidentSignalRoot = msg;
 
                 let _: &ResidentInboxMsgToken = token;
+                let _: &ResidentSignalMessageData = message_data;
                 let _: &bool = priority;
             }
             Self::DeferredMessage { id, publication } => {
@@ -1150,6 +1179,24 @@ impl Signal {
             | Self::ResidentSignalFold { .. } => {}
         }
     }
+
+    /// Borrow an alias message's exact attachment and birth mode.
+    pub(crate) fn alias_message_data_mut(
+        &mut self,
+    ) -> Option<(
+        &mut Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+        &mut u32,
+        InboxMessageDataMode,
+    )> {
+        let Self::AliasMsg { message_data, .. } = self else {
+            return None;
+        };
+        Some((
+            &mut message_data.fragment_span,
+            &mut message_data.fragment_words,
+            message_data.data_mode,
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1256,6 +1303,24 @@ pub(crate) fn pending_fatal_exit_over<'a>(
                         return true;
                     }
                 }
+
+    /// Borrow an alias message's exact attachment and birth mode.
+    pub(crate) fn alias_message_data_mut(
+        &mut self,
+    ) -> Option<(
+        &mut Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+        &mut u32,
+        InboxMessageDataMode,
+    )> {
+        let Self::AliasMsg { message_data, .. } = self else {
+            return None;
+        };
+        Some((
+            &mut message_data.fragment_span,
+            &mut message_data.fragment_words,
+            message_data.data_mode,
+        ))
+    }
             }
         }
     }

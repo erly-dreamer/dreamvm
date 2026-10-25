@@ -2592,6 +2592,14 @@ pub(super) struct CanonicalFragmentMapSchedule {
     report: CanonicalFragmentMapScheduleReport,
 }
 
+/// Canonical pair routing prepared from one sealed module-literal Flat map.
+/// Pair ordinals name the physical key/value positions in that scratch map.
+pub(super) struct ModuleLiteralFragmentMapBuildPlan {
+    pub(super) pair_hashes: Vec<u64>,
+    pub(super) semantic_order: Vec<usize>,
+    pub(super) loader_order: Vec<usize>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ModuleLiteralMapRepresentation {
     Flat {
@@ -2751,6 +2759,84 @@ impl CanonicalFragmentMapSchedule {
 
     pub(super) fn requires_module_literal_lineage(&self) -> bool {
         !self.maps.is_empty()
+    }
+
+    pub(super) fn module_literal_build_plan(
+        &self,
+        building: &LocalFragmentBuilding,
+        map: ResolvedFragmentRoot,
+    ) -> Result<ModuleLiteralFragmentMapBuildPlan, PersistentMapRejection> {
+        if !self.belongs_to(building.module_literal_identity()) {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let map_index = self
+            .map_index(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let order = self
+            .order(map_index)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let backing = building.module_literal_storage();
+        let projection = backing.structural_map_projection(map)?;
+        if projection.pair_count() != order.pair_count {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+
+        let mut pair_hashes = Vec::new();
+        pair_hashes
+            .try_reserve_exact(order.pair_count)
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "module literal map route hashes",
+            })?;
+        let mut cursor = projection.cursor()?;
+        for _ in 0..order.pair_count {
+            let key = cursor
+                .next_pair(backing)?
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                .0;
+            let semantic_source =
+                FragmentMapSemanticSource::new(building, self, &[], FragmentPlanRoot::Word(key))?;
+            let hash = super::otp_internal_hash::otp_internal_hash_source(
+                &semantic_source,
+                semantic_source.root_value()?,
+            )?;
+            pair_hashes.push(hash);
+        }
+        if cursor.next_pair(backing)?.is_some() {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+
+        let end = order
+            .order_start
+            .checked_add(order.pair_count)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let semantic = self
+            .pair_indices
+            .get(order.order_start..end)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let loader = self
+            .loader_pair_indices
+            .get(order.order_start..end)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let mut semantic_order = Vec::new();
+        semantic_order
+            .try_reserve_exact(semantic.len())
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "module literal semantic pair order",
+            })?;
+        semantic_order.extend_from_slice(semantic);
+        let mut loader_order = Vec::new();
+        loader_order.try_reserve_exact(loader.len()).map_err(|_| {
+            PersistentMapRejection::Storage {
+                stage: "module literal loader pair order",
+            }
+        })?;
+        loader_order.extend_from_slice(loader);
+
+        Ok(ModuleLiteralFragmentMapBuildPlan {
+            pair_hashes,
+            semantic_order,
+            loader_order,
+        })
     }
 
     pub(super) fn compact_module_literal_lineage(
@@ -18082,7 +18168,7 @@ enum PersistentMapBulkCohortPolicy {
     },
 }
 
-const PERSISTENT_FLAT_MAP_LIMIT: usize = 32;
+pub(super) const PERSISTENT_FLAT_MAP_LIMIT: usize = 32;
 
 impl PersistentMapOrderLineage {
     fn empty() -> Self {
@@ -18159,26 +18245,15 @@ impl PersistentMapStore {
             return Ok(pairs * 2 + if pairs == 0 { 3 } else { 4 });
         }
         let mut routes = Vec::new();
-        let mut keys = Vec::new();
-        keys.try_reserve_exact(self.map.len())
+        routes
+            .try_reserve_exact(self.map.len())
             .map_err(|_| PersistentMapRejection::Storage {
-                stage: "copied map key roots",
+                stage: "copied map routes",
             })?;
-        keys.extend(self.map.iter().map(|entry| entry.key()));
-        let mut workspace = PersistentSemanticWorkspace::default();
-        workspace.prepare_nested_maps(&keys, None)?;
-        for entry in self.map.iter() {
-            routes
-                .try_reserve(1)
-                .map_err(|_| PersistentMapRejection::Storage {
-                    stage: "copied map routes",
-                })?;
-            let source = workspace.prepared_source(entry.key())?;
-            let digest =
-                super::otp_internal_hash::otp_internal_hash_source(&source, source.root_value()?)?;
-            routes.push(MapKeyHash64::from_raw(digest));
-        }
-        workspace.finish_nested_operation()?;
+        // Entries retain the route hash validated when this immutable Store
+        // was built. Reusing it preserves the exact graph's route and avoids
+        // rebuilding semantic workspaces for many roots in one Fragment.
+        routes.extend(self.map.iter().map(|entry| entry.hash()));
         for route in additional {
             routes
                 .try_reserve(1)

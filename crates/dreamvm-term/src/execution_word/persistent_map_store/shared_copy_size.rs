@@ -174,6 +174,7 @@ fn literal_area_words(
             return Ok(None);
         }
         let mut hamt_entries_to_push = None;
+        let mut flat_map_children = None;
         let (own_words, fields) = if matches!(
             resolved.shape(),
             FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
@@ -223,28 +224,18 @@ fn literal_area_words(
         } else if resolved.shape() == FragmentObjectShape::FlatMap {
             let map = backing.structural_map_projection(resolved)?;
             let pair_count = map.pair_count();
-            if pair_count > 32 {
-                let store = forest
-                    .borrowed_fragment_map_store(root, resolved)?
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                (
-                    store.flat_copy_hamt_words(std::iter::empty())?,
-                    pair_count
-                        .checked_mul(2)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?,
-                )
-            } else {
-                let own_words = (pair_count as u64)
-                    .checked_mul(2)
-                    .and_then(|words| words.checked_add(if pair_count == 0 { 3 } else { 4 }))
-                    .ok_or(PersistentMapRejection::CounterOverflow)?;
-                (
-                    own_words,
-                    pair_count
-                        .checked_mul(2)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?,
-                )
+            let values = map
+                .flat_values()
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            if values.len() != pair_count {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
             }
+            flat_map_children = Some((map.flat_keys_tuple(), values));
+            let head_words = u64::try_from(pair_count)
+                .ok()
+                .and_then(|count| count.checked_add(3))
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            (head_words, 0)
         } else if resolved.shape() == FragmentObjectShape::HamtMap {
             let store = forest
                 .borrowed_fragment_map_store(root, resolved)?
@@ -285,10 +276,19 @@ fn literal_area_words(
                 stage: "persistent literal size identities",
             })?;
         visits.insert((identity, resolved), Visit::Active);
+        let flat_children = if let Some((keys_tuple, values)) = flat_map_children {
+            values
+                .len()
+                .checked_add(usize::from(keys_tuple.is_some()))
+                .ok_or(PersistentMapRejection::CounterOverflow)?
+        } else {
+            0
+        };
         pending
             .try_reserve(
                 fields
-                    .checked_add(1)
+                    .checked_add(flat_children)
+                    .and_then(|children| children.checked_add(1))
                     .ok_or(PersistentMapRejection::CounterOverflow)?,
             )
             .map_err(|_| PersistentMapRejection::Storage {
@@ -313,21 +313,41 @@ fn literal_area_words(
             }
         }
         let backing = source.backing()?;
-        for index in (0..fields).rev() {
-            let field = *backing
-                .object_fields(resolved)?
-                .get(index)
-                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-            match field.decode()? {
-                DecodedFragmentStorageWord::Local(reference) => {
-                    pending.push(Work::Object(root, backing.resolve_reference(reference)?));
+        if let Some((keys_tuple, values)) = flat_map_children {
+            for field in values.iter().rev().copied() {
+                match field.decode()? {
+                    DecodedFragmentStorageWord::Local(reference) => {
+                        pending.push(Work::Object(root, backing.resolve_reference(reference)?));
+                    }
+                    DecodedFragmentStorageWord::Small(_)
+                    | DecodedFragmentStorageWord::Atom(_)
+                    | DecodedFragmentStorageWord::EmptyTuple
+                    | DecodedFragmentStorageWord::Nil => {}
+                    DecodedFragmentStorageWord::Header(_) => {
+                        return Err(PersistentMapRejection::InvalidFragmentWord);
+                    }
                 }
-                DecodedFragmentStorageWord::Small(_)
-                | DecodedFragmentStorageWord::Atom(_)
-                | DecodedFragmentStorageWord::EmptyTuple
-                | DecodedFragmentStorageWord::Nil => {}
-                DecodedFragmentStorageWord::Header(_) => {
-                    return Err(PersistentMapRejection::InvalidFragmentWord);
+            }
+            if let Some(keys_tuple) = keys_tuple {
+                pending.push(Work::Object(root, keys_tuple));
+            }
+        } else {
+            for index in (0..fields).rev() {
+                let field = *backing
+                    .object_fields(resolved)?
+                    .get(index)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                match field.decode()? {
+                    DecodedFragmentStorageWord::Local(reference) => {
+                        pending.push(Work::Object(root, backing.resolve_reference(reference)?));
+                    }
+                    DecodedFragmentStorageWord::Small(_)
+                    | DecodedFragmentStorageWord::Atom(_)
+                    | DecodedFragmentStorageWord::EmptyTuple
+                    | DecodedFragmentStorageWord::Nil => {}
+                    DecodedFragmentStorageWord::Header(_) => {
+                        return Err(PersistentMapRejection::InvalidFragmentWord);
+                    }
                 }
             }
         }

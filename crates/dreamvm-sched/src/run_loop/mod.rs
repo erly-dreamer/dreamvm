@@ -11643,8 +11643,7 @@ impl Scheduler {
                                 }
                                 Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Completed(commit)) => {
                                     active_kernel.process_mut().take_gc_request();
-                                    let off_heap = active_kernel.process().flags.message_queue_data_off_heap;
-                                    active_kernel.process_mut().inbox.collection_completed(off_heap);
+                                    active_kernel.process_mut().inbox.collection_completed();
                                     #[cfg(feature = "test-observability")]
                                     committed_root_report
                                         .expect("a committed collection retains its verified report")

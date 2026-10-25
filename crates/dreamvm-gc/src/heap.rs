@@ -53,8 +53,10 @@ mod scope_dictionary;
 pub use collection::{
     ProcessRegionCollectionAdmission, ProcessRegionCollectionAdmissionStage,
     ProcessRegionCollectionFailure, ProcessRegionCollectionOutcome, ProcessRegionCollectionRequest,
-    ProcessRegionDeferredCollection, ProcessRegionMaxHeapAdmission, ProcessRegionMaxHeapPolicy,
-    ProcessRegionPostCollection, ProcessRegionQueuedFragment, ProcessRegionRootAdmission,
+    ProcessRegionDeferredCollection, ProcessRegionLiteralMessageCarrier,
+    ProcessRegionLiteralMessageFragmentAccounting, ProcessRegionMaxHeapAdmission,
+    ProcessRegionMaxHeapPolicy, ProcessRegionPostCollection, ProcessRegionQueuedFragment,
+    ProcessRegionQueuedFragmentKind, ProcessRegionRootAdmission,
     ProcessRegionYieldingMapSnapshotPostCollection,
     ProcessRegionYieldingSemanticPairPostCollection,
 };

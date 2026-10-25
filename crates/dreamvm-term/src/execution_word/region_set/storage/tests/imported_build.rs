@@ -5484,6 +5484,429 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
     owner.close();
 }
 
+struct ClaTestCarrier {
+    span: Option<RegionSetLiteralAreaFragmentSpan>,
+    words: usize,
+}
+
+struct ClaTestCarriers(Vec<ClaTestCarrier>);
+
+impl RegionSetLiteralMessageCarrierSource for ClaTestCarriers {
+    fn carrier(
+        &self,
+        payload_root: usize,
+    ) -> Option<(Option<&RegionSetLiteralAreaFragmentSpan>, usize)> {
+        let carrier = self.0.get(payload_root)?;
+        Some((carrier.span.as_ref(), carrier.words))
+    }
+
+    fn prepare_copy_words(
+        &mut self,
+        payload_root: usize,
+        added_words: usize,
+    ) -> Result<usize, RegionSetTermBuildRejection> {
+        self.0
+            .get(payload_root)
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?
+            .words
+            .checked_add(added_words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)
+    }
+
+    fn publish_copy(
+        &mut self,
+        payload_root: usize,
+        combined: RegionSetLiteralAreaFragmentSpan,
+        total_words: usize,
+    ) {
+        let carrier = &mut self.0[payload_root];
+        carrier.span = Some(combined);
+        carrier.words = total_words;
+    }
+}
+
+fn cla_literal_fixture(
+    domain: &Domain,
+    message_count: usize,
+) -> (
+    RegionSetOwner,
+    Vec<ExecutionWord>,
+    crate::ResidentPersistentTermRelease,
+) {
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let value = fragments
+        .sealed_tuple(&[7])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let key = || OwnedTerm::portable_small(1).unwrap();
+    let version =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(key(), value)
+            .unwrap()
+            .into_version()
+            .unwrap();
+    let lookups = (0..message_count)
+        .map(|_| version.lookup(key()).unwrap().unwrap())
+        .collect();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        lookups,
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let roots = imported.exported_roots.into_vec();
+    let (_, release) = version.erase(key()).unwrap().into_parts();
+    let release = release.unwrap();
+    release.retire();
+    assert_eq!(
+        owner.contains_retired_persistent_literal_references(&domain.lease, &roots, &release),
+        Ok(true)
+    );
+    (owner, roots, release)
+}
+
+#[test]
+fn cla_spanless_copy_reserves_first_fragment_before_owner_swap() {
+    let domain = Domain::new();
+    let (mut owner, mut roots, release) = cla_literal_fixture(&domain, 1);
+    let original_root = roots[0];
+    let original_owner = owner_projection_state(&owner);
+    let mut carriers = ClaTestCarriers(vec![ClaTestCarrier {
+        span: None,
+        words: 0,
+    }]);
+    let messages = [RegionSetLiteralMessageRoots::new(
+        RegionSetLiteralMessageLane::Ordinary,
+        RegionSetLiteralMessageOrdinal::new(1, 0),
+        0,
+        None,
+        0,
+    )];
+    let mut vheap = RegionSetFragmentInstallVHeapBase::default();
+    let mut reservations = 0;
+    let refusal = match owner.copy_retired_literal_area_messages(
+        &domain.lease,
+        &mut roots,
+        &messages,
+        &mut carriers,
+        || {
+            reservations += 1;
+            Err(RegionSetTermBuildRejection::Allocation)
+        },
+        None,
+        None,
+        &mut vheap,
+        release.area().unwrap(),
+    ) {
+        Ok(_) => panic!("the first fragment seat must refuse before owner publication"),
+        Err(failure) => failure,
+    };
+    assert_eq!(reservations, 1);
+    assert_eq!(owner_projection_state(&owner), original_owner);
+    assert_eq!(roots, [original_root]);
+    assert!(carriers.0[0].span.is_none());
+    assert_eq!(carriers.0[0].words, 0);
+    assert_eq!(refusal.message_progress.len(), 1);
+    assert!(refusal.message_progress[0].scan_committed);
+    assert!(!refusal.message_progress[0].copy_committed);
+
+    let copy = owner
+        .copy_retired_literal_area_messages(
+            &domain.lease,
+            &mut roots,
+            &messages,
+            &mut carriers,
+            || {
+                reservations += 1;
+                Ok(())
+            },
+            None,
+            None,
+            &mut vheap,
+            release.area().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(reservations, 2);
+    assert!(copy.message_progress[0].copy_committed);
+    assert_ne!(roots[0], original_root);
+    let span = carriers.0[0].span.as_ref().unwrap();
+    assert!(carriers.0[0].words > 0);
+    let source = LiveB5Source::open(&owner).unwrap();
+    literal_area_scan::visit_fragment_allocations(
+        &source,
+        span,
+        |_| RegionSetTermBuildRejection::OwnerStorageInvariant,
+        |_| Ok(()),
+    )
+    .unwrap();
+    owner
+        .with_owner_term_ref(roots[0], |term| {
+            assert_eq!(term.tuple_arity().unwrap(), Some(1));
+            assert_eq!(
+                term.with_tuple_element(0, |value| value.as_small())
+                    .unwrap(),
+                Some(Some(7))
+            );
+        })
+        .unwrap();
+    owner.close();
+}
+
+#[test]
+fn cla_second_copy_refusal_keeps_first_message_and_its_fragment() {
+    let domain = Domain::new();
+    let (mut owner, mut roots, release) = cla_literal_fixture(&domain, 2);
+    let original_second = roots[1];
+    let mut carriers = ClaTestCarriers(vec![
+        ClaTestCarrier {
+            span: None,
+            words: 0,
+        },
+        ClaTestCarrier {
+            span: None,
+            words: 0,
+        },
+    ]);
+    let messages = [
+        RegionSetLiteralMessageRoots::new(
+            RegionSetLiteralMessageLane::Ordinary,
+            RegionSetLiteralMessageOrdinal::new(1, 0),
+            0,
+            None,
+            0,
+        ),
+        RegionSetLiteralMessageRoots::new(
+            RegionSetLiteralMessageLane::Ordinary,
+            RegionSetLiteralMessageOrdinal::new(2, 0),
+            1,
+            None,
+            0,
+        ),
+    ];
+    let mut reservations = 0;
+    let mut vheap = RegionSetFragmentInstallVHeapBase::default();
+    let refusal = match owner.copy_retired_literal_area_messages(
+        &domain.lease,
+        &mut roots,
+        &messages,
+        &mut carriers,
+        || {
+            reservations += 1;
+            if reservations == 1 {
+                Ok(())
+            } else {
+                Err(RegionSetTermBuildRejection::Allocation)
+            }
+        },
+        None,
+        None,
+        &mut vheap,
+        release.area().unwrap(),
+    ) {
+        Ok(_) => panic!("the second message seat must refuse before its copy"),
+        Err(failure) => failure,
+    };
+    assert_eq!(reservations, 2);
+    assert_eq!(refusal.message_progress.len(), 2);
+    assert!(refusal.message_progress[0].copy_committed);
+    assert!(!refusal.message_progress[1].copy_committed);
+    assert_ne!(roots[0], original_second);
+    assert_eq!(roots[1], original_second);
+    assert!(carriers.0[0].span.is_some());
+    assert!(carriers.0[0].words > 0);
+    assert!(carriers.0[1].span.is_none());
+    assert_eq!(carriers.0[1].words, 0);
+    owner.close();
+}
+
+#[test]
+fn cla_copies_selected_area_edges_in_unreachable_attached_allocations() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let value = fragments
+        .sealed_tuple(&[7])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let key = || OwnedTerm::portable_small(1).unwrap();
+    let version =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(key(), value)
+            .unwrap()
+            .into_version()
+            .unwrap();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let published = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![version.lookup(key()).unwrap().unwrap()],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let published = sender
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            published,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    let shell_plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let literal = builder.existing(roots.get(0).unwrap())?;
+        let shell = builder.tuple(&[literal])?;
+        builder.select_result(shell)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+    )
+    .unwrap();
+    let shell = sender
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([published]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            shell_plan,
+        )
+        .unwrap()
+        .exported_root;
+    let detached = sender
+        .detach_fragment_root_batch(&domain.lease, &[shell])
+        .unwrap();
+    let shell = detached
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    sender.close();
+
+    // Only the immediate payload remains a process root. The second imported
+    // output is garbage, but its original attached hfrag still belongs to the
+    // unread Message and contains the selected area reference.
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![OwnedTerm::portable_small(99).unwrap(), shell],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap()
+    .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(0)));
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let roots = imported.exported_roots;
+    let payload = roots[0];
+    let garbage = roots[1];
+    let original_words = imported.report.imported_allocation_words;
+    let span = imported
+        .fragment_span
+        .expect("the shell arrived in one hfrag");
+    let (_, release) = version.erase(key()).unwrap().into_parts();
+    let release = release.unwrap();
+    release.retire();
+    let area = release.area().unwrap();
+    let source = LiveB5Source::open(&owner).unwrap();
+    let DecodedExecutionWord::Direct(reference) = garbage.decode().unwrap() else {
+        panic!("the attached shell has one direct tuple allocation")
+    };
+    let (space, start, _) = source
+        .direct_coordinate(reference, RelocationWordLocation::Root(1))
+        .unwrap();
+    let original_child = source
+        .word(space, start + 1)
+        .unwrap()
+        .decode_execution()
+        .unwrap();
+    let DecodedExecutionWord::External(reference) = original_child.decode().unwrap() else {
+        panic!("the garbage shell retains the source area binding")
+    };
+    let (_, bound_area) = source
+        .literal_area_binding(
+            reference,
+            RelocationWordLocation::Direct {
+                space,
+                index: start + 1,
+            },
+        )
+        .unwrap();
+    assert!(bound_area.same_source(area));
+    let mut roots = vec![payload];
+    let mut carriers = ClaTestCarriers(vec![ClaTestCarrier {
+        span: Some(span),
+        words: original_words,
+    }]);
+    let messages = [RegionSetLiteralMessageRoots::new(
+        RegionSetLiteralMessageLane::Ordinary,
+        RegionSetLiteralMessageOrdinal::new(1, 0),
+        0,
+        None,
+        original_words,
+    )];
+    let mut reservations = 0;
+    let mut vheap = RegionSetFragmentInstallVHeapBase::default();
+    let copied = owner
+        .copy_retired_literal_area_messages(
+            &domain.lease,
+            &mut roots,
+            &messages,
+            &mut carriers,
+            || {
+                reservations += 1;
+                Ok(())
+            },
+            None,
+            None,
+            &mut vheap,
+            area,
+        )
+        .unwrap();
+    assert_eq!(reservations, 0, "the original carrier already has a span");
+    assert_eq!(roots, [payload]);
+    assert!(copied.message_progress[0].copy_committed);
+    assert!(copied.message_progress[0].literal_semantic_words > 0);
+    assert!(carriers.0[0].words > original_words);
+    assert_eq!(carriers.0[0].span.as_ref().unwrap().component_count(), 2);
+    let source = LiveB5Source::open(&owner).unwrap();
+    let copied_child = source
+        .word(space, start + 1)
+        .unwrap()
+        .decode_execution()
+        .unwrap();
+    assert_ne!(copied_child, original_child);
+    owner
+        .with_owner_term_ref(copied_child, |term| {
+            assert_eq!(term.tuple_arity().unwrap(), Some(1));
+            assert_eq!(
+                term.with_tuple_element(0, |value| value.as_small())
+                    .unwrap(),
+                Some(Some(7))
+            );
+        })
+        .unwrap();
+    owner.close();
+}
+
 #[test]
 fn nested_message_binary_keeps_its_original_literal_lease_role() {
     use crate::ResidentPersistentTermStoreVersion;

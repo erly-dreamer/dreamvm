@@ -482,6 +482,7 @@ pub(super) struct FragmentStructuralMapProjection<'backing> {
 enum FragmentStructuralMapFields<'backing> {
     Flat {
         root: ResolvedFragmentRoot,
+        keys_tuple: Option<ResolvedFragmentRoot>,
         keys: &'backing [FragmentStorageWord],
         values: &'backing [FragmentStorageWord],
     },
@@ -678,6 +679,20 @@ impl<'backing> FragmentStructuralMapProjection<'backing> {
         match self.fields {
             FragmentStructuralMapFields::Flat { keys, .. } => keys.len(),
             FragmentStructuralMapFields::Hamt { pair_count, .. } => pair_count,
+        }
+    }
+
+    pub(super) const fn flat_keys_tuple(self) -> Option<ResolvedFragmentRoot> {
+        match self.fields {
+            FragmentStructuralMapFields::Flat { keys_tuple, .. } => keys_tuple,
+            FragmentStructuralMapFields::Hamt { .. } => None,
+        }
+    }
+
+    pub(super) const fn flat_values(self) -> Option<&'backing [FragmentStorageWord]> {
+        match self.fields {
+            FragmentStructuralMapFields::Flat { values, .. } => Some(values),
+            FragmentStructuralMapFields::Hamt { .. } => None,
         }
     }
 
@@ -2593,11 +2608,11 @@ impl FragmentBackingV1 {
             if values.len() != count {
                 return Err(FragmentProjectionRejection::MalformedObject);
             }
-            let keys = if count == 0 {
+            let (keys_tuple, keys) = if count == 0 {
                 if *keys_word != FragmentStorageWord::empty_tuple() {
                     return Err(FragmentProjectionRejection::MalformedObject);
                 }
-                &[][..]
+                (None, &[][..])
             } else {
                 let reference = match keys_word.decode() {
                     Ok(DecodedFragmentStorageWord::Local(reference))
@@ -2608,19 +2623,22 @@ impl FragmentBackingV1 {
                     _ => return Err(FragmentProjectionRejection::MalformedObject),
                 };
                 let tuple = self.resolve_reference(reference)?;
-                if tuple.shape() != FragmentObjectShape::Tuple {
+                if tuple.shape() != FragmentObjectShape::Tuple
+                    || self.is_private_map_allocation(tuple)?
+                {
                     return Err(FragmentProjectionRejection::MalformedObject);
                 }
                 let keys = self.object_fields(tuple)?;
                 if keys.len() != count {
                     return Err(FragmentProjectionRejection::MalformedObject);
                 }
-                keys
+                (Some(tuple), keys)
             };
             return Ok(FragmentStructuralMapProjection {
                 backing: self,
                 fields: FragmentStructuralMapFields::Flat {
                     root: resolved,
+                    keys_tuple,
                     keys,
                     values,
                 },
@@ -5694,9 +5712,17 @@ mod tests {
         candidate: FragmentStorageSealCandidate,
         expected: StructuralFragmentSealRejection,
     ) -> StructuralFragmentSealError {
+        assert_rejection_case(candidate, expected, "")
+    }
+
+    fn assert_rejection_case(
+        candidate: FragmentStorageSealCandidate,
+        expected: StructuralFragmentSealRejection,
+        case: &str,
+    ) -> StructuralFragmentSealError {
         let (candidate, weak) = with_drop_probe(candidate);
         let error = candidate.seal().unwrap_err();
-        assert_eq!(error.reason(), expected);
+        assert_eq!(error.reason(), expected, "{case}");
         assert_eq!(error.report().seal_attempts, 1);
         assert_eq!(error.report().seal_successes, 0);
         assert_eq!(error.report().seal_rejections, 1);
@@ -6091,9 +6117,17 @@ mod tests {
         );
         assert_rejection(odd, StructuralFragmentSealRejection::MalformedWord);
 
-        for (kind, shape) in [
-            (ObjectKind::FlatMap, FragmentObjectShape::HamtMap),
-            (ObjectKind::HamtMap, FragmentObjectShape::FlatMap),
+        for (kind, shape, expected) in [
+            (
+                ObjectKind::FlatMap,
+                FragmentObjectShape::HamtMap,
+                StructuralFragmentSealRejection::MalformedWord,
+            ),
+            (
+                ObjectKind::HamtMap,
+                FragmentObjectShape::FlatMap,
+                StructuralFragmentSealRejection::UnsupportedObjectKind,
+            ),
         ] {
             let (words, starts) = match kind {
                 ObjectKind::FlatMap => (
@@ -6115,7 +6149,10 @@ mod tests {
                     ],
                     vec![
                         object(&proof, 0, shape),
-                        object(&proof, 4, FragmentObjectShape::Cons),
+                        FragmentObjectStart::private_map_allocation(
+                            offset(4),
+                            FragmentObjectShape::Cons,
+                        ),
                     ],
                 ),
                 _ => unreachable!(),
@@ -6125,9 +6162,10 @@ mod tests {
                 vec![segment(&proof, 1, words, starts, 0)],
                 vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
             );
-            assert_rejection(
+            assert_rejection_case(
                 mismatched,
-                StructuralFragmentSealRejection::UnsupportedObjectKind,
+                expected,
+                &format!("header kind {kind:?}, declared shape {shape:?}"),
             );
         }
     }

@@ -4234,6 +4234,11 @@ pub struct DeferredMessageEntry {
     builder: Box<dyn DeferredMessageBuilder>,
     receive_trace: Option<DeferredReceiveTracePurpose>,
     monitor_flush: Option<DeferredMonitorMessagePurpose>,
+    /// Offset of the resident payload within this builder's root sequence.
+    /// Present only for a deferred resident alias message, whose first
+    /// original root is the message payload and whose live trace label remains
+    /// in the placeholder token.
+    resident_payload_root_offset: Option<usize>,
 }
 
 impl DeferredMessageEntry {
@@ -4242,6 +4247,7 @@ impl DeferredMessageEntry {
             builder,
             receive_trace: None,
             monitor_flush: None,
+            resident_payload_root_offset: None,
         }
     }
 
@@ -4274,6 +4280,10 @@ impl DeferredMessageEntry {
     #[doc(hidden)]
     pub fn term_root_count(&self) -> usize {
         self.builder.term_root_count()
+    }
+
+    fn resident_payload_root_offset(&self) -> Option<usize> {
+        self.resident_payload_root_offset
     }
 }
 
@@ -5691,7 +5701,7 @@ impl ProcessAdmission {
         let inbox_mbuf_words = self
             .process
             .inbox
-            .effective_mbuf_words(self.process.flags.message_queue_data_off_heap);
+            .effective_mbuf_words();
         obs.gc_info.mbuf_size = obs.gc_info.mbuf_size.max(inbox_mbuf_words);
         obs.total_heap_size = obs
             .heap_size
@@ -5884,6 +5894,24 @@ pub struct ProcessSelectedExecutionRootCensus<'roots> {
     inbox_visited: bool,
 }
 
+fn deferred_message_payload_root_index(
+    rare: &ProcessRareState,
+    deferred_id: u64,
+) -> Option<usize> {
+    let mut root_ordinal = 0usize;
+    for (&candidate_id, entry) in &rare.deferred_message_builders {
+        if candidate_id == deferred_id {
+            let payload_offset = entry.resident_payload_root_offset()?;
+            if payload_offset >= entry.term_root_count() {
+                return None;
+            }
+            return root_ordinal.checked_add(payload_offset);
+        }
+        root_ordinal = root_ordinal.checked_add(entry.term_root_count())?;
+    }
+    None
+}
+
 impl<'roots> ProcessSelectedExecutionRootCensus<'roots> {
     /// Retain the selected process-holder proof while testing this slice.
     #[doc(hidden)]
@@ -5903,6 +5931,16 @@ impl<'roots> ProcessSelectedExecutionRootCensus<'roots> {
             .try_reserve_matched_fragment_slot()
     }
 
+    /// Reserve another matched-message slot for a successful literal-release
+    /// graft. This advances only this census's temporary capacity frontier.
+    #[doc(hidden)]
+    pub fn try_reserve_literal_release_matched_fragment_slot(&mut self) -> Result<(), ()> {
+        self.inbox
+            .as_mut()
+            .expect("literal release retains the original Inbox census")
+            .try_reserve_literal_release_matched_fragment_slot()
+    }
+
     /// Borrow one matched fragment in OTP scan order.
     #[doc(hidden)]
     pub fn matched_fragment_span(
@@ -5919,6 +5957,17 @@ impl<'roots> ProcessSelectedExecutionRootCensus<'roots> {
             Some(inbox) => inbox.matched_fragment_count(),
             None => 0,
         }
+    }
+
+    /// Borrow the queued-fragment totals for the selected literal-copy batch.
+    #[doc(hidden)]
+    pub fn take_literal_message_fragment_accounting(
+        &mut self,
+    ) -> dreamvm_gc::ProcessRegionLiteralMessageFragmentAccounting<'roots> {
+        self.inbox
+            .as_mut()
+            .expect("the selected Inbox root walk retains its accounting owner")
+            .take_literal_message_fragment_accounting()
     }
 }
 
@@ -6241,11 +6290,7 @@ impl Process {
     /// max-heap check without exposing inbox entries or execution words.
     #[doc(hidden)]
     pub fn selected_mailbox_root_words(&self) -> usize {
-        if self.flags.message_queue_data_off_heap {
-            0
-        } else {
-            self.inbox.resident_root_counts().0
-        }
+        self.inbox.resident_on_heap_payload_root_count()
     }
 
     fn selected_process_info_status(&self, observed: &ProcessStatus) -> SelectedProcessInfoStatus {
@@ -6350,7 +6395,7 @@ impl Process {
         let status = self.selected_process_info_status(observed_status);
         let inbox_mbuf_words = self
             .inbox
-            .effective_mbuf_words(self.flags.message_queue_data_off_heap);
+            .effective_mbuf_words();
         let observed_mbuf_words = heap.young_len.saturating_sub(heap.young_contiguous_len);
         let mbuf_words = observed_mbuf_words.max(inbox_mbuf_words);
         let memory_fragment_words = observed_mbuf_words
@@ -6825,8 +6870,11 @@ impl Process {
         if self.try_attach_staged_down_tag(&mut front).is_err() {
             return crate::ResidentStagedFrontPreparation::Retry(front);
         }
+        let data_mode = crate::InboxMessageDataMode::from_off_heap(
+            self.flags.message_queue_data_off_heap,
+        );
         self.inbox
-            .prepare_selected_guarded_staged_publication(placeholder, front)
+            .prepare_selected_guarded_staged_publication(placeholder, front, data_mode)
     }
 
     fn try_attach_staged_down_tag(
@@ -6860,8 +6908,11 @@ impl Process {
         placeholder: ExecutionWord,
         message: ResidentStagedMessage,
     ) -> Result<PreparedResidentInboxPublication, ResidentInboxPublicationPreparationError> {
+        let data_mode = crate::InboxMessageDataMode::from_off_heap(
+            self.flags.message_queue_data_off_heap,
+        );
         self.inbox
-            .prepare_resident_message_publication(placeholder, message)
+            .prepare_resident_message_publication(placeholder, message, data_mode)
     }
 
     /// Reserve one exact resident signal publication and its inert role slots.
@@ -7885,6 +7936,7 @@ impl Process {
                         builder,
                         receive_trace: trace,
                         monitor_flush: None,
+                        resident_payload_root_offset: None,
                     }
                 )
                 .is_none()
@@ -8253,23 +8305,36 @@ impl Process {
         let ResidentSignalFoldSource::Resident(signal) = holder.signal else {
             unreachable!("owned signal publication uses its deferred builder")
         };
-        let token = self.take_converted_signal_token(signal);
+        let (token, message_data) = self.take_converted_signal_token(signal);
         self.inbox
-            .publish_resident_signal_fold(reservation, message, token)
+            .publish_resident_signal_fold(reservation, message, token, message_data)
     }
 
-    fn take_converted_signal_token(&mut self, signal: Signal) -> ResidentInboxMsgToken {
+    fn take_converted_signal_token(
+        &mut self,
+        signal: Signal,
+    ) -> (
+        ResidentInboxMsgToken,
+        Option<crate::signal_queue::ResidentSignalMessageData>,
+    ) {
         match signal {
             Signal::Exit { trace_token, .. } => {
-                trace_token.map_or(ResidentInboxMsgToken::Nil, ResidentInboxMsgToken::Token)
+                (
+                    trace_token.map_or(ResidentInboxMsgToken::Nil, ResidentInboxMsgToken::Token),
+                    None,
+                )
             }
-            Signal::PortExit { .. } => ResidentInboxMsgToken::Nil,
+            Signal::PortExit { .. } => (ResidentInboxMsgToken::Nil, None),
             Signal::Down { ref_id, .. } => {
                 self.rare_mut().selected_monitor_tags.remove(&ref_id);
-                ResidentInboxMsgToken::Undefined
+                (ResidentInboxMsgToken::Undefined, None)
             }
-            Signal::TimeOffsetChange { .. } => ResidentInboxMsgToken::Undefined,
-            Signal::AliasMsg { token, .. } => token,
+            Signal::TimeOffsetChange { .. } => (ResidentInboxMsgToken::Undefined, None),
+            Signal::AliasMsg {
+                token,
+                message_data,
+                ..
+            } => (token, Some(message_data)),
             _ => unreachable!("only a converting signal reserves message publication"),
         }
     }
@@ -8342,6 +8407,11 @@ impl Process {
             });
         })?;
         let monitor_flush = DeferredMonitorMessagePurpose::from_snapshot(&snapshot);
+        let resident_payload_root_offset = matches!(
+            &snapshot,
+            ResidentSignalFoldSnapshot::AliasMessage { .. }
+        )
+        .then_some(0);
         let builder: Box<dyn dreamvm_error::DeferredMessageBuilder> =
             Box::new(DeferredSignalMessageBuilder {
                 recipe: DeferredMessageRecipe::Signal(snapshot),
@@ -8363,7 +8433,7 @@ impl Process {
         let ResidentSignalFoldSource::Resident(signal) = holder.signal else {
             unreachable!("owned signal publication uses its deferred builder")
         };
-        let token = self.take_converted_signal_token(signal);
+        let (token, message_data) = self.take_converted_signal_token(signal);
         let rare = self.rare_mut();
         rare.next_deferred_message_id = next;
         assert!(
@@ -8374,6 +8444,7 @@ impl Process {
                         builder,
                         receive_trace: trace,
                         monitor_flush,
+                        resident_payload_root_offset,
                     }
                 )
                 .is_none()
@@ -8382,6 +8453,7 @@ impl Process {
             publication,
             id,
             crate::inbox::DeferredSignalToken::Resident(token),
+            message_data,
         );
         Ok(())
     }
@@ -8453,6 +8525,7 @@ impl Process {
                         builder,
                         receive_trace: trace,
                         monitor_flush,
+                        resident_payload_root_offset: None,
                     }
                 )
                 .is_none()
@@ -8464,6 +8537,7 @@ impl Process {
                 purpose,
                 monitor_down: None,
             },
+            None,
         );
         Ok(())
     }
@@ -8608,19 +8682,19 @@ impl Process {
             &'roots mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
         ),
     ) -> ProcessSelectedExecutionRootCensus<'roots> {
-        self.visit_execution_roots_with_message_trace_pairs_and_fragment_spans_mut(
+        self.visit_execution_roots_with_message_trace_pairs_and_literal_message_carriers_mut(
             visit,
             retain_pair,
-            |_, _, _, _| {},
+            |_| {},
         )
     }
 
-    /// Visit process roots while exposing the exact attached-fragment
-    /// custody nodes owned by its inbox. The callback borrows those existing
-    /// receipts for literal scanning or collection relocation.
+    /// Visit process execution roots and every Inbox message carrier in one
+    /// pass. The message callback receives the exact full span slot, semantic
+    /// size seat and committed storage mode even for an empty carrier.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub fn visit_execution_roots_with_message_trace_pairs_and_fragment_spans_mut<'roots>(
+    pub fn visit_execution_roots_with_message_trace_pairs_and_literal_message_carriers_mut<'roots>(
         &'roots mut self,
         mut visit: impl FnMut(ProcessExecutionRootKind, &'roots mut ExecutionWord),
         mut retain_pair: impl FnMut(
@@ -8632,12 +8706,7 @@ impl Process {
             usize,
             &'roots mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
         ),
-        mut visit_fragment: impl FnMut(
-            dreamvm_term::RegionSetLiteralAreaGcNeedRootSpan,
-            Option<dreamvm_term::RegionSetLiteralMessageOrdinal>,
-            Option<&'roots mut dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
-            usize,
-        ),
+        mut visit_carrier: impl FnMut(crate::inbox::InboxLiteralMessageCarrier<'roots>),
     ) -> ProcessSelectedExecutionRootCensus<'roots> {
         let expected = self.execution_root_counts();
         let inbox = &mut self.inbox;
@@ -8652,14 +8721,44 @@ impl Process {
             );
             visited.increment(ProcessExecutionRootKind::ActiveSeqTraceLabel);
         }
-        let inbox_authority = inbox.visit_roots_and_fragment_spans_mut(
+        let inbox_authority = inbox.visit_roots_and_literal_message_carriers_mut(
             |kind, slot| {
                 let kind = process_inbox_root_kind(kind);
                 visit(kind, slot);
                 visited.increment(kind);
             },
-            |span, ordinal, fragment, words| {
-                visit_fragment(span, ordinal, fragment, words);
+            |carrier| match carrier {
+                crate::InboxLiteralMessageCarrier::DeferredSignal {
+                    signal_ordinal,
+                    deferred_id,
+                    fragment_span,
+                    fragment_words,
+                    data_mode,
+                    label_root_index,
+                    ..
+                } => {
+                    let has_fragment_source =
+                        *fragment_words != 0 || fragment_span.is_some();
+                    let payload_root_index = has_fragment_source.then(|| {
+                        rare.as_deref()
+                            .and_then(|rare| {
+                                deferred_message_payload_root_index(rare, deferred_id)
+                            })
+                            .expect(
+                                "an attached deferred alias source retains its exact resident payload root",
+                            )
+                    });
+                    visit_carrier(crate::InboxLiteralMessageCarrier::DeferredSignal {
+                        signal_ordinal,
+                        deferred_id,
+                        payload_root_index,
+                        label_root_index,
+                        fragment_span,
+                        fragment_words,
+                        data_mode,
+                    });
+                }
+                carrier => visit_carrier(carrier),
             },
         );
         if let Some(rare) = rare.as_deref_mut() {
@@ -8948,6 +9047,7 @@ impl Process {
             }
             let pending_work_limits =
                 (!opts.pending_work_limits.is_empty()).then_some(opts.pending_work_limits);
+            let message_queue_data_off_heap = opts.message_queue_data_off_heap.unwrap_or(false);
             let initial_heap = opts.min_heap_size.unwrap_or(defaults.min_heap_size);
             // Per-spawn `fullsweep_after` takes precedence over the VM-wide default.
             //
@@ -9024,7 +9124,7 @@ impl Process {
                         .max_heap_size_include_shared_binaries
                         .unwrap_or(defaults.max_heap_size_include_shared_binaries),
                     // Per-spawn message_queue_data: off_heap if explicitly requested.
-                    message_queue_data_off_heap: opts.message_queue_data_off_heap.unwrap_or(false),
+                    message_queue_data_off_heap,
                     // Per-spawn async_dist: OTP's `SPO_ASYNC_DIST` spawn flag. The
                     // VM-wide default is `false` (`+pad false`), so an absent opt
                     // leaves the child unflagged.
@@ -14624,6 +14724,9 @@ mod migration_tests {
             from: dreamvm_resources::SelectedMessageFrom::Process(process.pid.clone()),
             msg: ResidentSignalRoot::unpublished(word),
             token: ResidentInboxMsgToken::Undefined,
+            message_data: crate::signal_queue::ResidentSignalMessageData::empty(
+                crate::inbox::InboxMessageDataMode::OnHeap,
+            ),
             priority: true,
         });
         assert!(
@@ -14662,6 +14765,9 @@ mod migration_tests {
             from: dreamvm_resources::SelectedMessageFrom::Process(foreign),
             msg: ResidentSignalRoot::unpublished(word),
             token: ResidentInboxMsgToken::Undefined,
+            message_data: crate::signal_queue::ResidentSignalMessageData::empty(
+                crate::inbox::InboxMessageDataMode::OnHeap,
+            ),
             priority: true,
         });
         foreign_process.inbox.fetch_normalized_receive_prefix();

@@ -203,6 +203,19 @@ Complete projection, hashing, point updates, collection, detach/import and
 release consumers before removing the legacy resident map paths or ordinary
 Minor's conservative Old traversal. This implementation is not yet qualified.
 
+Module literal preparation now emits the selected node format. Complete its
+compound-map-key area census and actual runtime qualification before treating
+the producer boundary as closed. Unread literal release scans whole attached
+allocations, including unreachable fields and typed area/private-map links;
+combined behavior and refusal qualification remain required. New copy fragments
+must stay with their original message through precommit capacity admission.
+Preserve and remap queued off-heap and signal-held cohorts across collection,
+while actual on-heap or matched-fragment incorporation clears their receipts.
+Coordinate-preserving growth keeps its layout generation; relocating collection
+advances it and publishes refreshed receipts in the same commit. The GC-need
+scan's process fragments and the collector's retained queued fragments have
+different source contracts. Ordered queue-mode conversion remains unfinished.
+
 The dictionary resource cut now uses one move-only bucket-root owner for
 native and interpreted processes. `put/2` builds heap-owned key/value tuples
 and collision conses, and the real bucket vector length supplies the scan

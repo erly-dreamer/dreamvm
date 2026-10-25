@@ -577,13 +577,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .map_err(|_| Failure::TerminalInstall)?;
             output.push(heap_scope.non_value());
             let mut output = output.into_boxed_slice();
+            let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
+                self.process().flags.message_queue_data_off_heap,
+            );
             let reservation = self
                 .process_mut()
                 .inbox
-                .reserve_message_insertion(
+                .reserve_message_insertion_with_mode(
                     dreamvm_process::InboxMessageTokenPurpose::Preserve,
                     false,
                     1,
+                    data_mode,
                 )
                 .map_err(|_| Failure::TerminalInstall)?;
             let mut pins = Vec::new();

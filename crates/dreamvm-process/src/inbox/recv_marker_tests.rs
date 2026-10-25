@@ -70,7 +70,9 @@ fn priority_publication_counts_each_new_receive_marker_once() {
     inbox.push_test_message(proof.nil());
 
     let reference = [10, 20, 30];
-    let token = inbox.reserve_recv_marker().expect("the queued message admits a marker");
+    let token = inbox
+        .reserve_recv_marker()
+        .expect("the queued message admits a marker");
     inbox.bind_recv_marker(token, Some(reference));
 
     let mut reservation = inbox
@@ -89,7 +91,12 @@ fn priority_publication_counts_each_new_receive_marker_once() {
         .unwrap()
         .slots
         .iter()
-        .find(|slot| slot.state == (RecvMarkerState::Bound { ref_words: reference }))
+        .find(|slot| {
+            slot.state
+                == (RecvMarkerState::Bound {
+                    ref_words: reference,
+                })
+        })
         .unwrap();
     assert!(marker.in_priority_queue);
 
@@ -108,7 +115,12 @@ fn priority_publication_counts_each_new_receive_marker_once() {
         .unwrap()
         .slots
         .iter()
-        .find(|slot| slot.state == (RecvMarkerState::Bound { ref_words: reference }))
+        .find(|slot| {
+            slot.state
+                == (RecvMarkerState::Bound {
+                    ref_words: reference,
+                })
+        })
         .unwrap();
     assert!(marker.in_priority_queue);
 }
@@ -273,7 +285,11 @@ fn publish_required_marker(inbox: &mut Inbox, reference: Ref) {
         Signal::ImplicitReceiveMarker { reference },
     )));
     let publication = inbox
-        .prepare_selected_staged_publication(dreamvm_term::execution_word_proof().nil(), entry)
+        .prepare_selected_staged_publication(
+            dreamvm_term::execution_word_proof().nil(),
+            entry,
+            InboxMessageDataMode::OnHeap,
+        )
         .unwrap_or_else(|_| panic!("the rootless marker reserves its actual publication"));
     let PrevalidatedResidentStagedPublication::Identity(publication) = publication else {
         panic!("the implicit marker retains one identity signal");
@@ -332,6 +348,95 @@ fn required_recv_markers_reserve_empty_and_refuse_protected_capacity() {
 }
 
 #[test]
+fn literal_carrier_projection_keeps_alias_and_deferred_signal_root_roles_separate() {
+    let proof = dreamvm_term::execution_word_proof();
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let mut inbox = Inbox::new();
+    let off_heap = InboxMessageDataMode::OffHeap;
+
+    inbox.push_signal(Signal::DeferredMessage {
+        id: 17,
+        publication: Some(DeferredSignalMessage {
+            priority: false,
+            token: DeferredSignalToken::Resident(ResidentInboxMsgToken::Token(
+                ResidentSeqTraceToken::fixture(proof.small(21).unwrap(), 0, 0),
+            )),
+            epoch: core::num::NonZeroU64::new(1).unwrap(),
+            message_data: crate::signal_queue::ResidentSignalMessageData::empty(off_heap),
+        }),
+    });
+    inbox.push_signal(Signal::AliasMsg {
+        alias: domain.mint_ref([22, 0, 0]).unwrap(),
+        from: dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+        msg: crate::signal_queue::ResidentSignalRoot::unpublished(proof.small(23).unwrap()),
+        token: ResidentInboxMsgToken::Token(ResidentSeqTraceToken::fixture(
+            proof.small(24).unwrap(),
+            0,
+            0,
+        )),
+        message_data: crate::signal_queue::ResidentSignalMessageData::empty(off_heap),
+        priority: false,
+    });
+
+    let mut deferred = None;
+    let mut alias = None;
+    let authority = inbox.visit_roots_and_literal_message_carriers_mut(
+        |_, _| {},
+        |carrier| match carrier {
+            InboxLiteralMessageCarrier::DeferredSignal {
+                signal_ordinal,
+                deferred_id,
+                payload_root_index,
+                label_root_index,
+                data_mode,
+                fragment_words,
+                fragment_span,
+            } => {
+                deferred = Some((
+                    signal_ordinal,
+                    deferred_id,
+                    payload_root_index,
+                    label_root_index,
+                    data_mode,
+                    *fragment_words,
+                    fragment_span.is_some(),
+                ));
+            }
+            InboxLiteralMessageCarrier::AliasSignal {
+                signal_ordinal,
+                payload_root_index,
+                label_root_index,
+                data_mode,
+                fragment_words,
+                fragment_span,
+            } => {
+                alias = Some((
+                    signal_ordinal,
+                    payload_root_index,
+                    label_root_index,
+                    data_mode,
+                    *fragment_words,
+                    fragment_span.is_some(),
+                ));
+            }
+            _ => {}
+        },
+    );
+    drop(authority);
+
+    assert_eq!(
+        deferred,
+        Some((0, 17, None, Some(0), off_heap, 0, false)),
+        "the deferred token label keeps the generic signal-label category"
+    );
+    assert_eq!(
+        alias,
+        Some((1, 0, Some(0), off_heap, 0, false)),
+        "the alias payload and label use their own root categories"
+    );
+}
+
+#[test]
 fn required_recv_marker_leaves_later_alias_at_exact_boundary_visible() {
     let proof = dreamvm_term::execution_word_proof();
     let domain = dreamvm_term::VmIdentityDomain::new();
@@ -344,6 +449,9 @@ fn required_recv_marker_leaves_later_alias_at_exact_boundary_visible() {
         from: dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
         msg: crate::signal_queue::ResidentSignalRoot::unpublished(alias_value),
         token: ResidentInboxMsgToken::Undefined,
+        message_data: crate::signal_queue::ResidentSignalMessageData::empty(
+            crate::inbox::InboxMessageDataMode::OnHeap,
+        ),
         priority: false,
     });
     publish_message(&mut inbox, proof.small(30).unwrap());
@@ -366,7 +474,12 @@ fn required_recv_marker_leaves_later_alias_at_exact_boundary_visible() {
     let reservation = inbox
         .reserve_resident_signal_fold_publication(generation, false, 1, None)
         .unwrap();
-    inbox.publish_resident_signal_fold(reservation, alias_value, ResidentInboxMsgToken::Undefined);
+    inbox.publish_resident_signal_fold(
+        reservation,
+        alias_value,
+        ResidentInboxMsgToken::Undefined,
+        None,
+    );
     assert!(
         !inbox.has_private_receive_candidate(),
         "SaveEnd does not fetch its later suffix"
@@ -401,6 +514,9 @@ fn required_recv_marker_preserves_priority_alias_suffix_and_save_first_terminal(
         from: dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
         msg: crate::signal_queue::ResidentSignalRoot::unpublished(proof.small(value).unwrap()),
         token: ResidentInboxMsgToken::Undefined,
+        message_data: crate::signal_queue::ResidentSignalMessageData::empty(
+            crate::inbox::InboxMessageDataMode::OnHeap,
+        ),
         priority,
     };
     inbox.push_signal(alias(10, true));
@@ -419,6 +535,7 @@ fn required_recv_marker_preserves_priority_alias_suffix_and_save_first_terminal(
         reservation,
         proof.small(10).unwrap(),
         ResidentInboxMsgToken::Undefined,
+        None,
     );
     apply_next_required_marker(&mut inbox);
     // The marker's handler return promotes its recorded prefix, before any
@@ -438,6 +555,7 @@ fn required_recv_marker_preserves_priority_alias_suffix_and_save_first_terminal(
         reservation,
         proof.small(30).unwrap(),
         ResidentInboxMsgToken::Undefined,
+        None,
     );
     inbox.fetch_normalized_receive_prefix();
     // The helper may rescan an unmatched priority prefix. Neither that prefix

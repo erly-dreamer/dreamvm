@@ -489,6 +489,9 @@ impl PreparedOneRootSignal {
                     PreparedScalarMessageToken::Preserve => ResidentInboxMsgToken::Undefined,
                     PreparedScalarMessageToken::Reset => ResidentInboxMsgToken::Nil,
                 },
+                message_data: crate::signal_queue::ResidentSignalMessageData::empty(
+                    crate::inbox::InboxMessageDataMode::OnHeap,
+                ),
                 priority,
             },
         }
@@ -543,6 +546,9 @@ impl PreparedTwoRootSignal {
                     label: second,
                     metadata,
                 }),
+                message_data: crate::signal_queue::ResidentSignalMessageData::empty(
+                    crate::inbox::InboxMessageDataMode::OnHeap,
+                ),
                 priority,
             },
         }

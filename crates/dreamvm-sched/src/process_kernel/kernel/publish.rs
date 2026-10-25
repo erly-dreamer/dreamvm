@@ -1654,30 +1654,36 @@ impl ProcessKernel {
                         }
                         output.push(heap_scope.non_value());
                         let mut output = output.into_boxed_slice();
-                        let reservation =
-                            match resident.process_mut().inbox.reserve_message_insertion(
+                        let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
+                            resident.process().flags.message_queue_data_off_heap,
+                        );
+                        let reservation = match resident
+                            .process_mut()
+                            .inbox
+                            .reserve_message_insertion_with_mode(
                                 dreamvm_process::InboxMessageTokenPurpose::Preserve,
                                 false,
                                 1,
+                                data_mode,
                             ) {
-                                Ok(reservation) => reservation,
-                                Err(failure) => {
-                                    let retry = matches!(
-                                        &failure,
-                                        ReservationFailure::Allocation(_)
-                                            | ReservationFailure::Reservation(EpochFailure::Busy)
-                                    );
-                                    let failure = ResidentMailboxPublicationFailure::Reservation;
-                                    return if retry {
-                                        Transaction::Retry { failure }
-                                    } else {
-                                        Transaction::Fatal {
-                                            failure,
-                                            retirement_incident: false,
-                                        }
-                                    };
-                                }
-                            };
+                            Ok(reservation) => reservation,
+                            Err(failure) => {
+                                let retry = matches!(
+                                    &failure,
+                                    ReservationFailure::Allocation(_)
+                                        | ReservationFailure::Reservation(EpochFailure::Busy)
+                                );
+                                let failure = ResidentMailboxPublicationFailure::Reservation;
+                                return if retry {
+                                    Transaction::Retry { failure }
+                                } else {
+                                    Transaction::Fatal {
+                                        failure,
+                                        retirement_incident: false,
+                                    }
+                                };
+                            }
+                        };
                         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                         let root_plan = RootCountPlan::running(
                             resident.process(),
@@ -1777,10 +1783,14 @@ impl ProcessKernel {
                         }
                         output.push(heap_scope.non_value());
                         let mut output = output.into_boxed_slice();
-                        let reservation = match process.inbox.reserve_message_insertion(
+                        let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
+                            process.flags.message_queue_data_off_heap,
+                        );
+                        let reservation = match process.inbox.reserve_message_insertion_with_mode(
                             dreamvm_process::InboxMessageTokenPurpose::Preserve,
                             false,
                             1,
+                            data_mode,
                         ) {
                             Ok(reservation) => reservation,
                             Err(failure) => {
@@ -2282,16 +2292,23 @@ impl ProcessKernel {
                 }
                 output.resize(output_arity, heap_scope.non_value());
                 let mut output = output.into_boxed_slice();
-                let reservation = match resident.process_mut().inbox.reserve_message_insertion(
-                    trace.as_ref().map_or(
-                        dreamvm_process::InboxMessageTokenPurpose::Preserve,
-                        |(_, metadata)| {
-                            dreamvm_process::InboxMessageTokenPurpose::Install(metadata.clone())
-                        },
-                    ),
-                    false,
-                    output_arity,
-                ) {
+                let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
+                    resident.process().flags.message_queue_data_off_heap,
+                );
+                let reservation = match resident
+                    .process_mut()
+                    .inbox
+                    .reserve_message_insertion_with_mode(
+                        trace.as_ref().map_or(
+                            dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                            |(_, metadata)| {
+                                dreamvm_process::InboxMessageTokenPurpose::Install(metadata.clone())
+                            },
+                        ),
+                        false,
+                        output_arity,
+                        data_mode,
+                    ) {
                     Ok(reservation) => reservation,
                     Err(_) => return Transaction::Retry,
                 };
@@ -2716,21 +2733,29 @@ impl ProcessKernel {
                         {
                             return Err(ResidentMailboxPublicationFailure::RootInventory);
                         }
+                        let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
+                            resident.process().flags.message_queue_data_off_heap,
+                        );
                         let mut reservation = match monitor_down {
                             Some(reference) => resident
                                 .process_mut()
                                 .inbox
-                                .reserve_monitor_down_message_insertion(
+                                .reserve_monitor_down_message_insertion_with_mode(
                                     reference,
                                     token,
                                     priority,
                                     output.len(),
+                                    data_mode,
                                 ),
-                            None => resident.process_mut().inbox.reserve_message_insertion(
-                                token,
-                                priority,
-                                output.len(),
-                            ),
+                            None => resident
+                                .process_mut()
+                                .inbox
+                                .reserve_message_insertion_with_mode(
+                                    token,
+                                    priority,
+                                    output.len(),
+                                    data_mode,
+                                ),
                         }
                         .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
                         let receive_trace = from.and_then(|from| {
@@ -2776,9 +2801,8 @@ impl ProcessKernel {
                             let mut observe_reference = |reference| {
                                 reservation.observe_priority_marker_reference(reference);
                             };
-                            let ref_events = priority.then_some(
-                                &mut observe_reference as &mut dyn FnMut([u32; 3]),
-                            );
+                            let ref_events = priority
+                                .then_some(&mut observe_reference as &mut dyn FnMut([u32; 3]));
                             match payload {
                                 SelectedMailboxPayload::Owned(message) => {
                                     install_selected_owned_mailbox_message(
@@ -2863,9 +2887,7 @@ impl ProcessKernel {
                                 installed.fragment_words,
                                 installed.fragment_span,
                             );
-                        resident
-                            .process_mut()
-                            .add_signal_count_units(marker_units);
+                        resident.process_mut().add_signal_count_units(marker_units);
                         let retirement_incident = installed.retirement_incident;
                         if let Some(receive_trace) = receive_trace {
                             resident
@@ -2911,19 +2933,24 @@ impl ProcessKernel {
                         if priority && process.try_prepare_signal_count_units().is_err() {
                             return Err(ResidentMailboxPublicationFailure::RootInventory);
                         }
+                        let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
+                            process.flags.message_queue_data_off_heap,
+                        );
                         let mut reservation = match monitor_down {
-                            Some(reference) => {
-                                process.inbox.reserve_monitor_down_message_insertion(
+                            Some(reference) => process
+                                .inbox
+                                .reserve_monitor_down_message_insertion_with_mode(
                                     reference,
                                     token,
                                     priority,
                                     output.len(),
-                                )
-                            }
-                            None => process.inbox.reserve_message_insertion(
+                                    data_mode,
+                                ),
+                            None => process.inbox.reserve_message_insertion_with_mode(
                                 token,
                                 priority,
                                 output.len(),
+                                data_mode,
                             ),
                         }
                         .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
@@ -2955,9 +2982,8 @@ impl ProcessKernel {
                             let mut observe_reference = |reference| {
                                 reservation.observe_priority_marker_reference(reference);
                             };
-                            let ref_events = priority.then_some(
-                                &mut observe_reference as &mut dyn FnMut([u32; 3]),
-                            );
+                            let ref_events = priority
+                                .then_some(&mut observe_reference as &mut dyn FnMut([u32; 3]));
                             match payload {
                                 SelectedMailboxPayload::Owned(message) => {
                                     install_selected_owned_mailbox_message(
@@ -3032,9 +3058,8 @@ impl ProcessKernel {
                                 return Err(error);
                             }
                         };
-                        let marker_units = process
-                            .inbox
-                            .publish_reserved_messages_with_fragment_span(
+                        let marker_units =
+                            process.inbox.publish_reserved_messages_with_fragment_span(
                                 reservation,
                                 output,
                                 installed.fragment_words,

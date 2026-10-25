@@ -1913,8 +1913,9 @@ impl RegionSetOwner {
                     } else {
                         None
                     },
+                    None,
                 )?;
-                if let Some(message) = incoming_message_copy {
+                if incoming_message_copy.is_some() {
                     if !plan.expand_direct_message_occurrences(
                         fragment,
                         next_direct,
@@ -2874,6 +2875,7 @@ impl RegionSetOwner {
                 binary_vheap_base,
                 &faults,
                 reserve_fragment_slot,
+                None,
                 ref_events,
                 first_tuple_child,
             ) {
@@ -4018,6 +4020,7 @@ impl RegionSetOwner {
             OwnedTermImportBatchFaultSelector::default(),
             None,
             None,
+            None,
         )
     }
 
@@ -4042,6 +4045,7 @@ impl RegionSetOwner {
             OwnedTermImportBatchFaultSelector::default(),
             Some(&mut reserve_fragment_slot),
             None,
+            None,
         )
     }
 
@@ -4064,7 +4068,35 @@ impl RegionSetOwner {
             binary_vheap_base,
             OwnedTermImportBatchFaultSelector::default(),
             Some(&mut reserve_fragment_slot),
+            None,
             Some(ref_event),
+        )
+    }
+
+    /// Prepare a replacement carrier receipt before a CLA Fragment copy swaps
+    /// the resident owner. The callback may allocate a flat append receipt;
+    /// its refusal leaves both the owner and original Inbox carrier intact.
+    #[doc(hidden)]
+    pub fn install_prepared_same_vm_owned_term_import_batch_with_fragment_span_preparation(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        prepared: PreparedOwnedTermImportBatch,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        mut prepare_span: impl FnMut(
+            &RegionSetLiteralAreaFragmentSpan,
+            usize,
+        ) -> Result<(), RegionSetTermBuildRejection>,
+    ) -> Result<RegionSetOwnedTermCohortInstallCommit, RegionSetFragmentInstallFailure> {
+        self.install_prepared_same_vm_owned_term_import_batch_inner(
+            lease,
+            existing_roots,
+            prepared,
+            binary_vheap_base,
+            OwnedTermImportBatchFaultSelector::default(),
+            None,
+            Some(&mut prepare_span),
+            None,
         )
     }
 
@@ -4085,6 +4117,7 @@ impl RegionSetOwner {
             OwnedTermImportBatchFaultSelector::selected(fault),
             None,
             None,
+            None,
         )
     }
 
@@ -4100,6 +4133,12 @@ impl RegionSetOwner {
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         faults: OwnedTermImportBatchFaultSelector,
         reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
+        prepare_fragment_span: Option<
+            &mut dyn FnMut(
+                &RegionSetLiteralAreaFragmentSpan,
+                usize,
+            ) -> Result<(), RegionSetTermBuildRejection>,
+        >,
         mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
     ) -> Result<RegionSetOwnedTermCohortInstallCommit, RegionSetFragmentInstallFailure> {
         fn reject_pretransit_sources(
@@ -4318,6 +4357,7 @@ impl RegionSetOwner {
                 binary_vheap_base,
                 &faults,
                 reserve_fragment_slot,
+                prepare_fragment_span,
                 ref_events,
                 false,
             ) {

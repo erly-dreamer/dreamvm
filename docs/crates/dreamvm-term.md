@@ -326,7 +326,18 @@ safe rewritten prefix publishes complete roots before another fallible edge;
 a later refusal retains that prefix and its import accounting. Residual checks
 inspect actual roots and allocated fields, including garbage, while skipping
 immutable-origin bodies. Origin metadata alone cannot establish completion.
-An unread Fragment Hamt can retain a token to an older resident MapOrigin.
+For a retiring literal area, the original Message copy scans every allocation
+in its attached Fragment receipt as well as the payload and label roots. The
+checked field roles distinguish public values from private HAMT links. One
+source-qualified copy cohort preserves aliases, and its new Fragment extent is
+prepared and attached to the same Message carrier before the owner swap. The
+carrier receipt keeps each appended hfrag boundary and exact cold-slot
+generation, including reused lower slot indices. GC-need charges those
+components in order and stops at the first matching component. Combined
+mailbox, collection-remap and runtime qualification remains required before
+this selected area release is accepted as complete.
+The separate persistent-term unread path can retain an unread Fragment Hamt
+token to an older resident MapOrigin.
 The literal-copy walk follows that token without filtering by age, then may
 rewrite the old origin's child to the new Fragment copy. Minor currently keeps
 and traces old MapOrigin records implicitly; this edge means physical Old
