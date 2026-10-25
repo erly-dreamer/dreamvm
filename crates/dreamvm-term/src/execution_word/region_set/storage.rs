@@ -71,6 +71,7 @@ use map_allocation::{
 };
 mod lexical_semantic;
 mod literal_area_object;
+use literal_area_object::LiteralAreaObjectView;
 mod literal_area_scan;
 pub use literal_area_scan::{
     RegionSetLiteralAreaFragmentScan, RegionSetLiteralAreaFragmentSpan, RegionSetLiteralAreaGcNeed,
@@ -86,6 +87,12 @@ mod owner_read;
 mod owner_term_build;
 mod physical;
 mod portable_hash;
+mod process_dictionary;
+pub use process_dictionary::{
+    ResidentProcessDictionary, ResidentProcessDictionaryCandidate,
+    ResidentProcessDictionaryCandidateRejection, ResidentProcessDictionaryEntry,
+    ResidentProcessDictionaryReadError,
+};
 use physical::{ColdRecord, RegionSetCore};
 mod segment;
 mod semantic_pair;
@@ -103,6 +110,7 @@ use collection::{
 };
 use detach::{
     advance_detach_hybrid_materializer, detach_binary_mode, detach_direct_plan,
+    detach_private_map_plan,
     detach_hybrid_generation, detach_region_set_root_batch, detach_vec_payload_bytes,
     encode_detached_execution_word_with_occurrence, next_detach_manifest_id,
     prepare_detach_hybrid_materializer, qualify_detach_flat_map_heads,
@@ -1748,7 +1756,7 @@ struct HamtDescriptorObservation {
     binary_lease_census_scratch: PersistentMapCensusScratchReport,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ResidentMapOriginOverlayObservation {
     overlay_arc_edges: usize,
     lineage_arc_edges: usize,
@@ -6908,6 +6916,7 @@ struct MultiFragmentHeapCopySuccess {
     retirement_incident: Option<B5RetirementIncident>,
     imported_allocation_words: usize,
     placed_in_fragment: bool,
+    fragment_span: Option<RegionSetLiteralAreaFragmentSpan>,
     heap_observation_workspace: Option<collection::B5HeapObservationWorkspace>,
 }
 
@@ -7115,6 +7124,8 @@ struct B5CollectionPlan {
 struct LiteralReleaseSelection {
     area: ResidentLiteralArea,
     cold: Vec<u8>,
+    // Candidate validation only. The release commit does not settle binary
+    // vheap policy credit; that remains with the next ordinary Full GC.
     binary_vheap: B5BinaryVHeapScan,
 }
 
@@ -13201,6 +13212,7 @@ impl RegionSetOwner {
                 TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
                 | TermBuildNode::TupleUpdate { .. }
+                | TermBuildNode::FlatMap { .. }
                 | TermBuildNode::BinaryView { .. } => {}
             }
         }
@@ -14250,6 +14262,11 @@ impl RegionSetOwner {
                 descriptor.validate()?;
                 Ok(ResidentDescriptorView::NativeRecord(descriptor))
             }
+            DescriptorRecordKind::ResidentLiteralArea => Err(
+                B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
+                    kind: observed_kind,
+                },
+            ),
         }
     }
 
@@ -16042,6 +16059,34 @@ fn initialize_relocated_descriptors(
         let destination_placement = collection.map_or(source_slot.placement, |collection| {
             source_slot.placement.after_collection(collection.mode)
         });
+        if source_plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+            let source_area = source_record.literal_area();
+            let destination_plan = draft.plan.records[destination_index];
+            if destination_plan.kind != DescriptorRecordKind::ResidentLiteralArea {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            faults.check(RelocationFaultPoint::AfterDescriptorPayloadClone(
+                destination_index + 1,
+            ))?;
+            write_resident_descriptor_record_at(
+                draft.core_mut(),
+                destination_plan,
+                ColdRecord::LiteralArea(source_area.clone()),
+            )?;
+            faults.check(RelocationFaultPoint::AfterDescriptorRecord(
+                destination_index + 1,
+            ))?;
+            initialize_relocated_descriptor_slot(
+                draft,
+                destination_index,
+                destination_generation,
+                destination_age,
+                destination_placement,
+                destination_plan,
+                faults,
+            )?;
+            continue;
+        }
         if source_plan.kind == DescriptorRecordKind::HamtMap {
             // SAFETY: the validated source plan selects this complete detached
             // store edge for the duration of the source borrow.
@@ -16333,6 +16378,9 @@ fn initialize_relocated_descriptors(
                 ResidentDescriptorInput::NativeRecord(ResidentNativeRecordDescriptor {
                     children: ResidentChildren::new(children),
                 })
+            }
+            DescriptorRecordKind::ResidentLiteralArea => {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
             }
             DescriptorRecordKind::Vacant => {
                 return Err(B5RelocationRejection::CandidateReachabilityMismatch);
@@ -19708,6 +19756,8 @@ struct RegionSetDetachDescriptorPlan {
 
 fn detach_descriptor_plan(
     source: &LiveB5Source<'_>,
+    reference: ExternalReference,
+    location: RelocationWordLocation,
     slot_index: usize,
     slot_generation: DescriptorSlotGeneration,
     manifest_lease_count: &mut usize,
@@ -19929,6 +19979,56 @@ fn detach_descriptor_plan(
         DescriptorRecordKind::ResidentMatchContext => Err(
             RegionSetFragmentDetachRejection::UnsupportedFamily(TermFamily::MatchContext),
         ),
+        DescriptorRecordKind::ResidentLiteralArea => {
+            let view = LiteralAreaObjectView::at(source, reference, location)
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            let shape = view.shape();
+            let span = view.physical_words();
+            let field_count = match shape {
+                FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {
+                    let kind = LiteralAreaMapAllocationView::public_value_kind(
+                        source, reference, location,
+                    )
+                    .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                    let _ = LiteralAreaMapAllocationView::at(
+                        source, reference, kind, location,
+                    )
+                    .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                    match kind {
+                        DirectMapAllocationKind::FlatMap { pair_count } => pair_count
+                            .checked_add(1)
+                            .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                        DirectMapAllocationKind::HamtHead { bitmap, .. } => {
+                            bitmap.count_ones() as usize
+                        }
+                        _ => return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
+                    }
+                }
+                FragmentObjectShape::Cons => 2,
+                FragmentObjectShape::Tuple | FragmentObjectShape::NativeRecord => span
+                    .checked_sub(1)
+                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
+                FragmentObjectShape::Fun => span
+                    .checked_sub(1 + FRAGMENT_FUN_METADATA_WORDS)
+                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
+                FragmentObjectShape::Float
+                | FragmentObjectShape::BigInt
+                | FragmentObjectShape::Ref
+                | FragmentObjectShape::Port
+                | FragmentObjectShape::Pid
+                | FragmentObjectShape::Binary
+                | FragmentObjectShape::BitBinary
+                | FragmentObjectShape::Resource
+                | FragmentObjectShape::MagicRef => 0,
+            };
+            Ok(RegionSetDetachDescriptorPlan {
+                shape,
+                fragment_span: span,
+                manifest: None,
+                field_count,
+            })
+        }
     }
 }
 
@@ -20016,7 +20116,15 @@ fn trace_region_set_detach_source(
                 }
                 continue;
             }
-            let plan = source_view.original_plan(selection, &mut manifest_lease_count)?;
+            let plan = match selection {
+                RegionSetDetachSelection::PrivateMap(link) => {
+                    let RegionSetDetachSource::Resident(source) = source_view else {
+                        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                    };
+                    detach_private_map_plan(source, link)?
+                }
+                _ => source_view.original_plan(selection, &mut manifest_lease_count)?,
+            };
             reserve_detach_vec(
                 &mut nodes,
                 1,
@@ -20153,6 +20261,8 @@ fn trace_region_set_detach_source(
                 } else {
                     detach_descriptor_plan(
                         source,
+                        reference,
+                        location,
                         slot_index,
                         slot.generation,
                         &mut manifest_lease_count,
@@ -20260,10 +20370,9 @@ fn trace_region_set_detach_source(
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
 
                 for child_index in (0..nodes[ordinal].field_count).rev() {
-                    let (child, child_location) = nodes[ordinal].field_word(source, child_index)?;
-                    // Fully decoded immediate leaves need no traversal seat. Keep
-                    // malformed and owning words on the original LIFO path.
-                    if is_immediate_execution_word(child) {
+                    let (child, child_location) =
+                        source_view.field(&nodes[ordinal], child_index)?;
+                    if matches!(child, RegionSetDetachSelection::Resident(word) if is_immediate_execution_word(word)) {
                         continue;
                     }
                     reserve_detach_vec(
@@ -20273,7 +20382,7 @@ fn trace_region_set_detach_source(
                         RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
                     )?;
                     work.push((
-                        RegionSetDetachSelection::Resident(child),
+                        child,
                         child_location,
                         Some(ordinal),
                     ));
@@ -20402,8 +20511,9 @@ fn trace_region_set_detach_source(
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
 
                 for child_index in (0..nodes[ordinal].field_count).rev() {
-                    let (child, child_location) = nodes[ordinal].field_word(source, child_index)?;
-                    if is_immediate_execution_word(child) {
+                    let (child, child_location) =
+                        source_view.field(&nodes[ordinal], child_index)?;
+                    if matches!(child, RegionSetDetachSelection::Resident(word) if is_immediate_execution_word(word)) {
                         continue;
                     }
                     reserve_detach_vec(
@@ -20413,7 +20523,7 @@ fn trace_region_set_detach_source(
                         RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
                     )?;
                     work.push((
-                        RegionSetDetachSelection::Resident(child),
+                        child,
                         child_location,
                         Some(ordinal),
                     ));
@@ -20710,11 +20820,16 @@ fn seal_region_set_detach_borrowed_source(
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
     for (node_ordinal, node) in nodes.iter().enumerate() {
         debug_assert_eq!(node.offset.get(), words.len() as u64);
-        starts.push(FragmentObjectStart::from_region_set_detach(
-            node.offset,
-            node.shape,
-        ));
-        if !matches!(node.selection, RegionSetDetachSelection::Resident(_)) {
+        let start = if matches!(node.selection, RegionSetDetachSelection::PrivateMap(_)) {
+            FragmentObjectStart::private_map_from_region_set_detach(node.offset, node.shape)
+        } else {
+            FragmentObjectStart::from_region_set_detach(node.offset, node.shape)
+        };
+        starts.push(start);
+        if matches!(
+            node.selection,
+            RegionSetDetachSelection::Fragment { .. } | RegionSetDetachSelection::Store(_)
+        ) {
             source_view.write_original(
                 node_ordinal,
                 &nodes,
@@ -20727,6 +20842,34 @@ fn seal_region_set_detach_borrowed_source(
             continue;
         }
         let source = resident.ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+        if write_detached_literal_area_fun_or_native(
+            source,
+            source_view,
+            &nodes,
+            &index,
+            segment,
+            literal_bindings.as_ref(),
+            copy_literals,
+            node_ordinal,
+            node,
+            &mut words,
+        )? {
+            continue;
+        }
+        if let Some(kind) = resident_detach_map_kind(source, node)? {
+            write_detached_map_node(
+                source,
+                &nodes,
+                &index,
+                segment,
+                literal_bindings.as_ref(),
+                node_ordinal,
+                node,
+                kind,
+                &mut words,
+            )?;
+            continue;
+        }
         match node.shape {
             FragmentObjectShape::Cons | FragmentObjectShape::Tuple => {
                 if node.shape == FragmentObjectShape::Tuple {
@@ -20740,13 +20883,13 @@ fn seal_region_set_detach_borrowed_source(
                     );
                 }
                 for field in 0..node.field_count {
-                    let (stored, location) = node.field_word(source, field)?;
-                    words.push(encode_detached_execution_word_with_occurrence(
-                        source,
+                    let (selection, location) = source_view.field(node, field)?;
+                    words.push(detach::encode_detached_selection_with_occurrence(
+                        source_view,
                         &nodes,
                         &index,
                         segment,
-                        stored,
+                        selection,
                         location,
                         literal_bindings
                             .as_ref()
@@ -20755,38 +20898,7 @@ fn seal_region_set_detach_borrowed_source(
                 }
             }
             FragmentObjectShape::FlatMap => {
-                let pair_count = node
-                    .field_count
-                    .checked_sub(1)
-                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                words.push(
-                    FragmentStorageWord::from_region_set_header(
-                        ObjectKind::FlatMap,
-                        u64::try_from(pair_count)
-                            .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?
-                            .checked_add(2)
-                            .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
-                    )
-                    .map_err(RegionSetFragmentDetachRejection::Word)?,
-                );
-                words.push(FragmentStorageWord::from_region_set_scalar(
-                    u64::try_from(pair_count)
-                        .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
-                ));
-                for field in 0..node.field_count {
-                    let (stored, location) = node.field_word(source, field)?;
-                    words.push(encode_detached_execution_word_with_occurrence(
-                        source,
-                        &nodes,
-                        &index,
-                        segment,
-                        stored,
-                        location,
-                        literal_bindings
-                            .as_ref()
-                            .and_then(|bindings| bindings.child(node_ordinal, field)),
-                    )?);
-                }
+                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
             }
             FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
                 let (space, start) = node.direct_coordinate()?;
@@ -21326,7 +21438,10 @@ fn seal_region_set_detach_borrowed_source(
             .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
     }
     for (node_ordinal, node) in nodes.iter().enumerate() {
-        let entry = if !matches!(node.selection, RegionSetDetachSelection::Resident(_)) {
+        let entry = if matches!(
+            node.selection,
+            RegionSetDetachSelection::Fragment { .. } | RegionSetDetachSelection::Store(_)
+        ) {
             let Some(entry) = source_view.original_manifest(node, segment)? else {
                 continue;
             };
@@ -21801,6 +21916,294 @@ fn seal_region_set_detach_borrowed_source(
     })
 }
 
+fn resident_detach_map_kind(
+    source: &LiveB5Source<'_>,
+    node: &RegionSetDetachNode,
+) -> Result<Option<DirectMapAllocationKind>, RegionSetFragmentDetachRejection> {
+    let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+    match node.selection {
+        RegionSetDetachSelection::PrivateMap(link) => {
+            let kind = match link {
+                DirectMapAllocationLink::Process { space, start, kind } => {
+                    let view = DirectMapAllocationView::at(source, space, start)
+                        .map_err(|_| invalid())?
+                        .filter(|view| view.is_private() && view.kind() == kind)
+                        .ok_or_else(invalid)?;
+                    let _ = view;
+                    kind
+                }
+                DirectMapAllocationLink::LiteralArea {
+                    reference,
+                    generation,
+                    kind,
+                } => {
+                    if !matches!(
+                        kind,
+                        DirectMapAllocationKind::Bitmap { .. }
+                            | DirectMapAllocationKind::Leaf
+                            | DirectMapAllocationKind::Collision { .. }
+                    ) {
+                        return Err(invalid());
+                    }
+                    let view = LiteralAreaMapAllocationView::at(
+                        source,
+                        reference,
+                        kind,
+                        RelocationWordLocation::Root(0),
+                    )
+                    .map_err(|_| invalid())?;
+                    if view.generation() != generation {
+                        return Err(invalid());
+                    }
+                    kind
+                }
+            };
+            Ok(Some(kind))
+        }
+        RegionSetDetachSelection::Resident(word) => {
+            if let RegionSetDetachCoordinate::Direct { space, index } = node.coordinate
+                && let Some(view) = DirectMapAllocationView::at(source, space, index)
+                    .map_err(|_| invalid())?
+            {
+                if view.is_private() {
+                    return Err(invalid());
+                }
+                return Ok(Some(view.kind()));
+            }
+            let RegionSetDetachCoordinate::Descriptor {
+                slot_index,
+                slot_generation,
+                ..
+            } = node.coordinate
+            else {
+                return Ok(None);
+            };
+            let DecodedExecutionWord::External(reference) =
+                word.decode().map_err(|_| invalid())?
+            else {
+                return Ok(None);
+            };
+            let (slot, plan, _) = source.record_pointer(slot_index).map_err(|_| invalid())?;
+            if slot.generation != slot_generation {
+                return Err(invalid());
+            }
+            if plan.kind != DescriptorRecordKind::ResidentLiteralArea {
+                return Ok(None);
+            }
+            LiteralAreaMapAllocationView::public_root_kind(
+                source,
+                reference,
+                RelocationWordLocation::Root(0),
+            )
+            .map_err(|_| invalid())
+        }
+        _ => Ok(None),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one typed node writer retains the cohort memo and literal occurrence table"
+)]
+fn write_detached_map_node(
+    source: &LiveB5Source<'_>,
+    nodes: &[RegionSetDetachNode],
+    index: &DetachMap<RegionSetDetachCoordinate, usize>,
+    segment: SegmentId,
+    bindings: Option<&persistent_literal_copy::PersistentLiteralBindings>,
+    node_ordinal: usize,
+    node: &RegionSetDetachNode,
+    kind: DirectMapAllocationKind,
+    words: &mut BuildVec<FragmentStorageWord>,
+) -> Result<(), RegionSetFragmentDetachRejection> {
+    let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+    let (header_kind, header_payload, scalar_prefix, field_count) = match kind {
+        DirectMapAllocationKind::FlatMap { pair_count } => (
+            ObjectKind::FlatMap,
+            pair_count
+                .checked_add(2)
+                .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+            [Some(u64::try_from(pair_count).map_err(|_| {
+                RegionSetFragmentDetachRejection::Capacity
+            })?), None],
+            pair_count
+                .checked_add(1)
+                .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+        ),
+        DirectMapAllocationKind::HamtHead { bitmap, map_size } => (
+            ObjectKind::HamtMap,
+            (bitmap.count_ones() as usize)
+                .checked_add(2)
+                .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+            [
+                Some(u64::from(bitmap)),
+                Some(
+                    u64::try_from(map_size)
+                        .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                ),
+            ],
+            bitmap.count_ones() as usize,
+        ),
+        DirectMapAllocationKind::Bitmap { bitmap } => (
+            ObjectKind::HamtMap,
+            (bitmap.count_ones() as usize)
+                .checked_add(1)
+                .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+            [Some(u64::from(bitmap)), None],
+            bitmap.count_ones() as usize,
+        ),
+        DirectMapAllocationKind::Leaf => (ObjectKind::Tuple, 0, [None, None], 2),
+        DirectMapAllocationKind::Collision { entry_count } => {
+            (ObjectKind::Tuple, entry_count, [None, None], entry_count)
+        }
+    };
+    if node.field_count != field_count {
+        return Err(invalid());
+    }
+    if kind == DirectMapAllocationKind::Leaf {
+        if node.shape != FragmentObjectShape::Cons {
+            return Err(invalid());
+        }
+    } else {
+        let payload = u64::try_from(header_payload)
+            .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?;
+        words.push(
+            FragmentStorageWord::from_region_set_header(header_kind, payload)
+                .map_err(RegionSetFragmentDetachRejection::Word)?,
+        );
+    }
+    for scalar in scalar_prefix.into_iter().flatten() {
+        words.push(FragmentStorageWord::from_region_set_scalar(scalar));
+    }
+    for field in 0..node.field_count {
+        let (selection, location) =
+            RegionSetDetachSource::Resident(source).field(node, field)?;
+        let occurrence = bindings.and_then(|bindings| bindings.child(node_ordinal, field));
+        words.push(detach::encode_detached_selection_with_occurrence(
+            RegionSetDetachSource::Resident(source),
+            nodes,
+            index,
+            segment,
+            selection,
+            location,
+            occurrence,
+        )?);
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "area callable records use the existing source, memo, and publication owners"
+)]
+fn write_detached_literal_area_fun_or_native(
+    source: &LiveB5Source<'_>,
+    source_view: RegionSetDetachSource<'_, '_>,
+    nodes: &[RegionSetDetachNode],
+    index: &DetachMap<RegionSetDetachCoordinate, usize>,
+    segment: SegmentId,
+    bindings: Option<&persistent_literal_copy::PersistentLiteralBindings>,
+    copy_literals: bool,
+    node_ordinal: usize,
+    node: &RegionSetDetachNode,
+    words: &mut BuildVec<FragmentStorageWord>,
+) -> Result<bool, RegionSetFragmentDetachRejection> {
+    let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+    let RegionSetDetachCoordinate::Descriptor {
+        slot_index,
+        slot_generation,
+        ..
+    } = node.coordinate
+    else {
+        return Ok(false);
+    };
+    let RegionSetDetachSelection::Resident(word) = node.selection else {
+        return Ok(false);
+    };
+    let DecodedExecutionWord::External(reference) = word.decode().map_err(|_| invalid())? else {
+        return Ok(false);
+    };
+    let (slot, plan, _) = source.record_pointer(slot_index).map_err(|_| invalid())?;
+    if slot.generation != slot_generation || plan.kind != DescriptorRecordKind::ResidentLiteralArea
+    {
+        return Ok(false);
+    }
+    if !matches!(node.shape, FragmentObjectShape::Fun | FragmentObjectShape::NativeRecord) {
+        return Ok(false);
+    }
+    let (_, area) = source
+        .literal_area_binding(reference, RelocationWordLocation::Root(0))
+        .map_err(|_| invalid())?;
+    let root = area
+        .resolve_external_root(reference)
+        .ok_or_else(invalid)?;
+    let owner = area.select_internal_root(root).ok_or_else(invalid)?;
+    let (backing, projected) = owner.projection().map_err(|_| invalid())?;
+    if projected != root {
+        return Err(invalid());
+    }
+    match node.shape {
+        FragmentObjectShape::Fun => {
+            let fun = backing.fun_projection(root).map_err(|_| invalid())?;
+            if fun.env.len() != node.field_count {
+                return Err(invalid());
+            }
+            let payload = node
+                .field_count
+                .checked_add(FRAGMENT_FUN_METADATA_WORDS)
+                .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+            words.push(
+                FragmentStorageWord::from_region_set_header(
+                    ObjectKind::Fun,
+                    u64::try_from(payload)
+                        .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                )
+                .map_err(RegionSetFragmentDetachRejection::Word)?,
+            );
+            words.push(FragmentStorageWord::from_region_set_scalar(
+                if copy_literals {
+                    fun.carrier.literal_copy()
+                } else {
+                    fun.carrier
+                }
+                .fragment_tag(),
+            ));
+            words.extend_from_slice(&fun.metadata[1..]);
+        }
+        FragmentObjectShape::NativeRecord => {
+            let projection = backing.native_record_projection(root).map_err(|_| invalid())?;
+            if projection.physical_children.len() != node.field_count {
+                return Err(invalid());
+            }
+            let header = *LiteralAreaObjectView::at(
+                source,
+                reference,
+                RelocationWordLocation::Root(0),
+            )
+            .map_err(|_| invalid())?
+            .words()
+            .first()
+            .ok_or_else(invalid)?;
+            words.push(header);
+        }
+        _ => return Ok(false),
+    }
+    for field in 0..node.field_count {
+        let (selection, location) = source_view.field(node, field)?;
+        let occurrence = bindings.and_then(|bindings| bindings.child(node_ordinal, field));
+        words.push(detach::encode_detached_selection_with_occurrence(
+            source_view,
+            nodes,
+            index,
+            segment,
+            selection,
+            location,
+            occurrence,
+        )?);
+    }
+    Ok(true)
+}
+
 /// Normalize actual inherited literals through the same pair detach transaction.
 /// The caller keeps both original roles until its final kernel handoff settles.
 pub(in crate::execution_word) fn copy_persistent_binding_original_roots(
@@ -22231,21 +22634,28 @@ fn extend_b5_reachability(
                 }
             }
             DecodedExecutionWord::External(reference) => {
-                if reference.kind() != ExternalKind::Boxed {
-                    return Err(B5RelocationRejection::ExternalShapeMismatch { location });
-                }
-                if reference.word_offset() != 0 {
-                    return Err(B5RelocationRejection::ExternalOffsetNotRoot {
-                        location,
-                        offset: reference.word_offset(),
-                    });
-                }
                 let index = usize::try_from(reference.owner_slot() - 1)
                     .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
                 if index >= source.descriptor.cold_len {
                     return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
                 }
                 let (slot, plan, record) = source.record_pointer(index)?;
+                if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+                    // The exact source-qualified object start is the root.
+                    // Its immutable children stay in the area and are never
+                    // process-heap work for this collector.
+                    source.literal_area_binding(reference, location)?;
+                } else {
+                    if reference.kind() != ExternalKind::Boxed {
+                        return Err(B5RelocationRejection::ExternalShapeMismatch { location });
+                    }
+                    if reference.word_offset() != 0 {
+                        return Err(B5RelocationRejection::ExternalOffsetNotRoot {
+                            location,
+                            offset: reference.word_offset(),
+                        });
+                    }
+                }
                 match plan.kind {
                     DescriptorRecordKind::Vacant => {
                         return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
@@ -22482,6 +22892,11 @@ fn extend_b5_reachability(
                                 ),
                             )?;
                         }
+                    }
+                    DescriptorRecordKind::ResidentLiteralArea => {
+                        // The binding was source-qualified before its mark;
+                        // no area-local child is a process-heap root here.
+                        continue;
                     }
                 }
             }
@@ -22723,6 +23138,7 @@ fn reachable_cold_heap_words(
                             .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
                     )
                 }
+                DescriptorRecordKind::ResidentLiteralArea => Some(0),
                 DescriptorRecordKind::ResidentBinaryLease => {
                     // SAFETY: the qualified slot kind and checked record extent
                     // select the original concrete lease in this source loan.
@@ -22875,6 +23291,9 @@ fn b5_trace_traversal_bound(
                 descriptor.validate()?;
                 descriptor.children.len()
             }
+            // An area binding has no process-owned child fields. Its object
+            // graph remains under the immutable Fragment owner.
+            DescriptorRecordKind::ResidentLiteralArea => 0,
         };
         bound = bound
             .checked_add(children)

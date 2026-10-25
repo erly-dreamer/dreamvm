@@ -1393,6 +1393,35 @@ impl PrevalidatedResidentInboxPublication {
         SchedulerResidentInboxPostcommitPublication,
         ResidentInboxPublicationInstallFailure<InventoryError>,
     > {
+        self.install_for_scheduler_terminal_with_fragment_slot(
+            heap,
+            lease,
+            incoming_message_allocation,
+            atoms,
+            admit,
+            || Ok(()),
+        )
+    }
+
+    /// Install an owned message while preadmitting matched-fragment custody
+    /// only when its prepared copy selects Fragment placement.
+    pub fn install_for_scheduler_terminal_with_fragment_slot<'roots, InventoryError>(
+        self,
+        heap: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        incoming_message_allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
+        atoms: &dreamvm_atom_table::AtomTable,
+        admit: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+        mut reserve_fragment_slot_callback: impl FnMut() -> Result<
+            (),
+            dreamvm_term::RegionSetTermBuildRejection,
+        >,
+    ) -> Result<
+        SchedulerResidentInboxPostcommitPublication,
+        ResidentInboxPublicationInstallFailure<InventoryError>,
+    > {
         let Self {
             mut credit,
             source,
@@ -1405,6 +1434,14 @@ impl PrevalidatedResidentInboxPublication {
         let same_owner_arrival = match &source {
             ResidentStagedMessageSource::SameOwner(arrival) => Some(arrival.clone()),
             _ => None,
+        };
+        let fragment_slot_reservation_refused = std::cell::Cell::new(false);
+        let mut reserve_fragment_slot = || match reserve_fragment_slot_callback() {
+            Ok(()) => Ok(()),
+            Err(rejection) => {
+                fragment_slot_reservation_refused.set(true);
+                Err(rejection)
+            }
         };
         let mut fragment_words = 0usize;
         let mut fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan> = None;
@@ -1469,13 +1506,15 @@ impl PrevalidatedResidentInboxPublication {
                 let owner_nil = heap.nil();
                 let mut outputs = [owner_nil; 2];
                 let root_count = 1 + usize::from(token.live_label().is_some());
-                let commit = match heap.try_install_nonmoving_incoming_message_batch(
-                    lease,
-                    &mut roles,
-                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-                    incoming_message_allocation,
-                    &mut outputs[..root_count],
-                ) {
+                let commit = match heap
+                    .try_install_nonmoving_incoming_message_batch_with_fragment_slot(
+                        lease,
+                        &mut roles,
+                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                        incoming_message_allocation,
+                        &mut outputs[..root_count],
+                        &mut reserve_fragment_slot,
+                    ) {
                     Ok(Ok(Some(commit))) => commit,
                     Ok(Ok(None)) => {
                         let installer = match heap.prepare_guarded_owned_term_import_batch_install(
@@ -1533,12 +1572,51 @@ impl PrevalidatedResidentInboxPublication {
                         return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
                     }
                 };
-                        installer
+                        match installer
                             .with_incoming_message_allocation(incoming_message_allocation)
-                            .install_import_batch()
-                            .map_err(ResidentInboxPublicationInstallFailure::Install)?
+                            .install_import_batch_with_fragment_slot(&mut reserve_fragment_slot)
+                        {
+                            Ok(commit) => commit,
+                            Err(failure) => {
+                                if fragment_slot_reservation_refused.get()
+                                    && !failure.retirement_incident
+                                {
+                                    if let Some(roles) = roles.take() {
+                                        return Err(
+                                            ResidentInboxPublicationInstallFailure::RetryMessage {
+                                                failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                                                message: restore_prevalidated_message(
+                                                    credit,
+                                                    ResidentStagedMessageSource::Owned(roles),
+                                                    token,
+                                                    priority,
+                                                    from,
+                                                ),
+                                            },
+                                        );
+                                    }
+                                }
+                                return Err(ResidentInboxPublicationInstallFailure::Install(
+                                    failure,
+                                ));
+                            }
+                        }
                     }
                     Ok(Err(failure)) => {
+                        if fragment_slot_reservation_refused.get() && !failure.retirement_incident {
+                            if let Some(roles) = roles.take() {
+                                return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                                    failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                                    message: restore_prevalidated_message(
+                                        credit,
+                                        ResidentStagedMessageSource::Owned(roles),
+                                        token,
+                                        priority,
+                                        from,
+                                    ),
+                                });
+                            }
+                        }
                         return Err(ResidentInboxPublicationInstallFailure::Install(failure));
                     }
                     Err(_) => {

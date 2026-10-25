@@ -1259,6 +1259,8 @@ pub(crate) struct InstalledRunningResidentInboxPublication<'roots> {
 
 #[cfg(feature = "beam")]
 pub(crate) trait ResidentInboxRootInventory<'roots> {
+    fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()>;
+
     fn admit(
         self,
         admission: &mut dreamvm_gc::ProcessRegionRootAdmission<'_>,
@@ -1267,6 +1269,10 @@ pub(crate) trait ResidentInboxRootInventory<'roots> {
 
 #[cfg(feature = "beam")]
 impl<'roots> ResidentInboxRootInventory<'roots> for RunningRootInventory<'roots> {
+    fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()> {
+        RunningRootInventory::try_reserve_next_inbox_fragment_slot(self)
+    }
+
     fn admit(
         self,
         admission: &mut dreamvm_gc::ProcessRegionRootAdmission<'_>,
@@ -1277,6 +1283,10 @@ impl<'roots> ResidentInboxRootInventory<'roots> for RunningRootInventory<'roots>
 
 #[cfg(feature = "beam")]
 impl<'roots> ResidentInboxRootInventory<'roots> for RustHostRootInventory<'roots> {
+    fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()> {
+        RustHostRootInventory::try_reserve_next_inbox_fragment_slot(self)
+    }
+
     fn admit(
         self,
         admission: &mut dreamvm_gc::ProcessRegionRootAdmission<'_>,
@@ -1342,7 +1352,32 @@ where
     I: ResidentInboxRootInventory<'roots>,
 {
     let (publication, system_task_failure) = publication.into_selected_system_task_install_parts();
-    let mut retained_zero_roots = None;
+    let retained_zero_roots = std::cell::Cell::new(None);
+    let inventory_cell = std::cell::Cell::new(Some(inventory));
+    let admit = |admission| {
+        let inventory = inventory_cell
+            .take()
+            .expect("one resident inbox installation admits roots at most once");
+        let inventory = inventory.admit(admission)?;
+        let (roots, zero_roots) = inventory.into_process_region_install_parts();
+        retained_zero_roots.set(Some(zero_roots));
+        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+    };
+    let reserve_fragment_slot = || {
+        let result = if let Some(mut zero_roots) = retained_zero_roots.take() {
+            let result = zero_roots.try_reserve_next_inbox_fragment_slot();
+            retained_zero_roots.set(Some(zero_roots));
+            result
+        } else {
+            let mut inventory = inventory_cell
+                .take()
+                .expect("Fragment placement retains an inbox reservation authority");
+            let result = inventory.try_reserve_next_inbox_fragment_slot();
+            inventory_cell.set(Some(inventory));
+            result
+        };
+        result.map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)
+    };
     macro_rules! install {
         ($publication:expr $(, $incoming:expr)?) => {
             $publication.install_for_scheduler_terminal(
@@ -1350,18 +1385,25 @@ where
                 term_lease,
                 $($incoming,)?
                 atom_table,
-                |admission| {
-                    let inventory = inventory.admit(admission)?;
-                    let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                    retained_zero_roots = Some(zero_roots);
-                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-                },
+                admit,
+            )
+        };
+    }
+    macro_rules! install_message {
+        ($publication:expr, $incoming:expr) => {
+            $publication.install_for_scheduler_terminal_with_fragment_slot(
+                heap_scope,
+                term_lease,
+                $incoming,
+                atom_table,
+                admit,
+                reserve_fragment_slot,
             )
         };
     }
     let installed = match publication {
         PrevalidatedResidentStagedPublication::Message(publication) => {
-            install!(publication, incoming_message_allocation)
+            install_message!(publication, incoming_message_allocation)
         }
         PrevalidatedResidentStagedPublication::Signal(publication) => install!(publication),
         PrevalidatedResidentStagedPublication::Identity(publication) => install!(publication),
@@ -1379,6 +1421,8 @@ where
             unreachable!("the selected request fallback separates before installation")
         }
     };
+    drop(inventory_cell);
+    let retained_zero_roots = retained_zero_roots.take();
     let postcommit = match installed {
         Ok(postcommit) => postcommit,
         Err(failure) => return Err((failure, system_task_failure)),
@@ -1425,7 +1469,33 @@ pub(crate) fn install_native_selected_resident_inbox_publication<'roots, 'owner>
     .then(|| heap_scope.incoming_message_allocation(!process.flags.message_queue_data_off_heap, 0))
     .flatten();
     let (publication, system_task_failure) = publication.into_selected_system_task_install_parts();
-    let mut retained_zero_roots = None;
+    let retained_zero_roots = std::cell::Cell::new(None);
+    let process_cell = std::cell::Cell::new(Some(process));
+    let admit = |admission| {
+        let process = process_cell
+            .take()
+            .expect("one native inbox installation admits roots at most once");
+        let (roots, zero) =
+            admit_native_selected_process_roots(process, state, store, holder, admission)
+                .map_err(|_| ())?;
+        retained_zero_roots.set(Some(zero));
+        Ok::<_, ()>(roots)
+    };
+    let reserve_fragment_slot = || {
+        let result = if let Some(mut zero_roots) = retained_zero_roots.take() {
+            let result = zero_roots.try_reserve_next_inbox_fragment_slot();
+            retained_zero_roots.set(Some(zero_roots));
+            result
+        } else {
+            let mut process = process_cell
+                .take()
+                .expect("Fragment placement retains an inbox reservation authority");
+            let result = process.try_reserve_next_inbox_fragment_slot();
+            process_cell.set(Some(process));
+            result
+        };
+        result.map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)
+    };
     macro_rules! install {
         ($publication:expr $(, $incoming:expr)?) => {
             $publication.install_for_scheduler_terminal(
@@ -1433,20 +1503,25 @@ pub(crate) fn install_native_selected_resident_inbox_publication<'roots, 'owner>
                 term_lease,
                 $($incoming,)?
                 atom_table,
-                |admission| {
-                    let (roots, zero) = admit_native_selected_process_roots(
-                        process, state, store, holder, admission,
-                    )
-                    .map_err(|_| ())?;
-                    retained_zero_roots = Some(zero);
-                    Ok::<_, ()>(roots)
-                },
+                admit,
+            )
+        };
+    }
+    macro_rules! install_message {
+        ($publication:expr, $incoming:expr) => {
+            $publication.install_for_scheduler_terminal_with_fragment_slot(
+                heap_scope,
+                term_lease,
+                $incoming,
+                atom_table,
+                admit,
+                reserve_fragment_slot,
             )
         };
     }
     let installed = match publication {
         PrevalidatedResidentStagedPublication::Message(publication) => {
-            install!(publication, incoming_message_allocation)
+            install_message!(publication, incoming_message_allocation)
         }
         PrevalidatedResidentStagedPublication::Signal(publication) => install!(publication),
         PrevalidatedResidentStagedPublication::Identity(publication) => install!(publication),
@@ -1464,6 +1539,8 @@ pub(crate) fn install_native_selected_resident_inbox_publication<'roots, 'owner>
             unreachable!("the selected system task fallback separates before installation")
         }
     };
+    drop(process_cell);
+    let retained_zero_roots = retained_zero_roots.take();
     let postcommit = match installed {
         Ok(postcommit) => postcommit,
         Err(failure) => return Err((failure, system_task_failure)),

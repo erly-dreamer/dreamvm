@@ -2663,8 +2663,16 @@ impl ProcessKernel {
                     complete_selected_introspect_snapshot(&mut snapshot, &heap_scope, &parsed, port_table, state)
                         .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
+                    let empty_dictionary = dreamvm_term::ResidentProcessDictionary::default();
+                    let process_dictionary = process
+                        .native_process_dictionary()
+                        .unwrap_or(&empty_dictionary);
                     let dictionary = dreamvm_interp::prepare_process_dictionary_introspection(
-                        process.native_process_dictionary(), &mut heap_scope, &parsed, &mut pins, snapshot.sensitive,
+                        process_dictionary,
+                        &mut heap_scope,
+                        &parsed,
+                        &mut pins,
+                        snapshot.sensitive,
                     ).map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
                     let execution = dreamvm_interp::SelectedIntrospectExecutionSnapshot {
                         debugger_plan: None,

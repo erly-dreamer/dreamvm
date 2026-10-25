@@ -71,6 +71,8 @@ mod observability;
 mod rootset;
 mod stats;
 
+#[doc(hidden)]
+pub use heap::literal_area_gc_need_check_reductions;
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub use heap::test_arm_process_region_term_build_retirement_incident;

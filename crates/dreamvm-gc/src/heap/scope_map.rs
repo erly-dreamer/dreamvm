@@ -1285,6 +1285,7 @@ impl ProcessTermScope<'_> {
         Ok(Some((
             ProcessBuiltTerm {
                 fragment_words: 0,
+                fragment_span: None,
                 cohort_outputs: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,

@@ -108,8 +108,7 @@ define_root_categories! {
     NativeIntegerX => (MutableSlots, "native_integer_x"),
     NativeIntegerY => (MutableSlots, "native_integer_y"),
     NativeIntegerParent => (MutableSlots, "native_integer_parent"),
-    ProcessDictionaryKey => (MutableSlots, "process_dictionary_key"),
-    ProcessDictionaryValue => (MutableSlots, "process_dictionary_value"),
+    ProcessDictionaryBucket => (MutableSlots, "process_dictionary_bucket"),
     CaughtStacktrace => (MutableSlots, "caught_stacktrace"),
     CaughtCatchValue => (MutableSlots, "caught_catch_value"),
     Exception => (MutableSlots, "exception"),
@@ -637,6 +636,10 @@ impl RootZeroCategorySet {
 }
 
 impl RetainedZeroRoots<'_> {
+    pub(crate) fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()> {
+        self.process.complete.try_reserve_matched_fragment_slot()
+    }
+
     fn categories(&self) -> RootZeroCategorySet {
         let mut categories = RootZeroCategorySet::empty();
 
@@ -730,6 +733,10 @@ pub(crate) struct RootScope<'roots> {
 }
 
 impl<'roots> RootScope<'roots> {
+    fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()> {
+        self.process.process.try_reserve_next_inbox_fragment_slot()
+    }
+
     pub(crate) fn split_running(
         process: &'roots mut Process,
         task: &'roots mut TaskGcRootParts<'_>,
@@ -836,9 +843,7 @@ impl<'roots> RootScope<'roots> {
 
     fn argument_register_prefix(&self) -> Option<usize> {
         match &self.execution {
-            ExecutionRoots::Running { interp, .. } => {
-                interp.saved_otp_argument_register_count()
-            }
+            ExecutionRoots::Running { interp, .. } => interp.saved_otp_argument_register_count(),
             ExecutionRoots::Hibernate0 { continuation, .. }
             | ExecutionRoots::Hibernate3 { continuation, .. } => Some(continuation.live_x()),
             ExecutionRoots::Taskless { .. } | ExecutionRoots::RustHost { .. } => Some(0),
@@ -961,18 +966,6 @@ pub(crate) enum UpdateRecordTermBuildRootMapRejection {
     /// A logical register lies outside this exact suspended root extent.
     RegisterOutOfRange,
     /// Exact ordinal scratch or coordinate arithmetic was refused.
-    Allocation,
-    /// The term owner rejected the derived complete-inventory ordinals.
-    Map(TermBuildRootMapRejection),
-}
-
-/// Why process-dictionary coordinates could not become one exact local-root
-/// cohort inside the complete running inventory.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ProcessDictionaryTermBuildRootMapRejection {
-    /// One entry coordinate exceeds the dictionary represented by this plan.
-    CoordinateOutOfRange,
-    /// Exact ordinal scratch or category arithmetic was refused.
     Allocation,
     /// The term owner rejected the derived complete-inventory ordinals.
     Map(TermBuildRootMapRejection),
@@ -1539,56 +1532,6 @@ impl RootCountPlan {
         .map_err(UpdateRecordTermBuildRootMapRejection::Map)
     }
 
-    /// Derive the exact process-dictionary roots selected by one BIF result.
-    ///
-    /// Keys and values occupy separate category-major ranges even though the
-    /// interpreter stores each entry as an adjacent pair. Translating the
-    /// logical entry coordinates here keeps raw words and root slots private
-    /// to the one complete running inventory.
-    pub(crate) fn process_dictionary_term_build_root_map(
-        self,
-        roots: &[dreamvm_interp::ProcessDictionaryBuildRoot],
-    ) -> Result<TermBuildRootMap, ProcessDictionaryTermBuildRootMapRejection> {
-        let available_keys = self.counts.get(RootCategory::ProcessDictionaryKey);
-        let available_values = self.counts.get(RootCategory::ProcessDictionaryValue);
-        let key_start = self
-            .category_start(RootCategory::ProcessDictionaryKey)
-            .ok_or(ProcessDictionaryTermBuildRootMapRejection::Allocation)?;
-        let value_start = self
-            .category_start(RootCategory::ProcessDictionaryValue)
-            .ok_or(ProcessDictionaryTermBuildRootMapRejection::Allocation)?;
-        let mut ordinals = Vec::new();
-        ordinals
-            .try_reserve_exact(roots.len())
-            .map_err(|_| ProcessDictionaryTermBuildRootMapRejection::Allocation)?;
-        if ordinals.capacity() != roots.len() {
-            return Err(ProcessDictionaryTermBuildRootMapRejection::Allocation);
-        }
-        for root in roots {
-            let (start, available, index) = match *root {
-                dreamvm_interp::ProcessDictionaryBuildRoot::Key(index) => {
-                    (key_start, available_keys, index)
-                }
-                dreamvm_interp::ProcessDictionaryBuildRoot::Value(index) => {
-                    (value_start, available_values, index)
-                }
-            };
-            if index >= available {
-                return Err(ProcessDictionaryTermBuildRootMapRejection::CoordinateOutOfRange);
-            }
-            ordinals.push(
-                start
-                    .checked_add(index)
-                    .ok_or(ProcessDictionaryTermBuildRootMapRejection::Allocation)?,
-            );
-        }
-        TermBuildRootMap::from_complete_inventory_ordinals(
-            self.capacity(),
-            ordinals.into_boxed_slice(),
-        )
-        .map_err(ProcessDictionaryTermBuildRootMapRejection::Map)
-    }
-
     /// Map the active ETS holder's qualified fixed cons operands. The active
     /// holder precedes parked fold holders in the canonical root visitor.
     pub(crate) fn resident_ets_term_build_root_map(
@@ -1852,12 +1795,8 @@ impl RootCountPlan {
                 RootCategory::NativeIntegerParent,
             ),
             (
-                InterpreterExecutionRootRole::ProcessDictionaryKey,
-                RootCategory::ProcessDictionaryKey,
-            ),
-            (
-                InterpreterExecutionRootRole::ProcessDictionaryValue,
-                RootCategory::ProcessDictionaryValue,
+                InterpreterExecutionRootRole::ProcessDictionaryBucket,
+                RootCategory::ProcessDictionaryBucket,
             ),
             (
                 InterpreterExecutionRootRole::CaughtStacktrace,
@@ -1977,12 +1916,8 @@ impl RootCountPlan {
                 .expect("selected inbox root count overflowed");
             for (kind, category) in [
                 (
-                    ProcessExecutionRootKind::ProcessDictionaryKey,
-                    RootCategory::ProcessDictionaryKey,
-                ),
-                (
-                    ProcessExecutionRootKind::ProcessDictionaryValue,
-                    RootCategory::ProcessDictionaryValue,
+                    ProcessExecutionRootKind::ProcessDictionaryBucket,
+                    RootCategory::ProcessDictionaryBucket,
                 ),
                 (
                     ProcessExecutionRootKind::ActiveSeqTraceLabel,
@@ -2487,29 +2422,8 @@ impl RegionSetLiteralAreaGcNeedRootSource for RootInventory<'_> {
             }
             RegionSetLiteralAreaGcNeedRootSpan::AbandonedHeap => Some(0),
             RegionSetLiteralAreaGcNeedRootSpan::Dictionary => {
-                let keys = self.ranges.ranges[RootCategory::ProcessDictionaryKey.index()];
-                let values = self.ranges.ranges[RootCategory::ProcessDictionaryValue.index()];
-                if keys.len != values.len {
-                    return None;
-                }
-                let semantic_words = keys.len.checked_mul(2)?;
-                for ordinal in 0..keys.len {
-                    let key = self
-                        .adapter
-                        .roots
-                        .copied_word(keys.start.checked_add(ordinal)?)?;
-                    if is_area_reference(key) {
-                        break;
-                    }
-                    let value = self
-                        .adapter
-                        .roots
-                        .copied_word(values.start.checked_add(ordinal)?)?;
-                    if is_area_reference(value) {
-                        break;
-                    }
-                }
-                u64::try_from(semantic_words).ok()
+                let buckets = self.ranges.ranges[RootCategory::ProcessDictionaryBucket.index()];
+                checked_words(buckets.start, buckets.len, buckets.len, is_area_reference)
             }
             RegionSetLiteralAreaGcNeedRootSpan::ArgumentRegisters => {
                 let count = self.argument_register_count?;
@@ -3155,6 +3069,10 @@ impl<'roots> RustHostRootInventory<'roots> {
         RootInventory::admit(self.scope, self.plan, admission)
     }
 
+    pub(crate) fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()> {
+        self.scope.try_reserve_next_inbox_fragment_slot()
+    }
+
     /// Drive one retained host-owned deferred-message placeholder.
     pub(crate) fn drive_deferred_message_slice(
         self,
@@ -3707,6 +3625,10 @@ pub(crate) struct RunningResidentOwnedSendPreparationFailure {
 impl<'roots> RunningRootInventory<'roots> {
     pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
         Self { scope, plan }
+    }
+
+    pub(crate) fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()> {
+        self.scope.try_reserve_next_inbox_fragment_slot()
     }
 
     /// Install one retained map point miss under the complete inventory.
@@ -6196,12 +6118,9 @@ impl<'roots> RootInventory<'roots> {
         let (lifecycle, x_extent, y_extent) = scope.metadata();
         let argument_register_count = scope.argument_register_prefix();
         let stack_semantic_words = scope.otp_stack_scan_words();
-        let (mbuf_fragment_count, matched_fragment_count) = scope
-            .process
-            .process
-            .literal_area_fragment_span_counts();
-        let mut literal_area_fragment_roots =
-            LiteralAreaFragmentRoots::new(mbuf_fragment_count)?;
+        let (mbuf_fragment_count, matched_fragment_count) =
+            scope.process.process.literal_area_fragment_span_counts();
+        let mut literal_area_fragment_roots = LiteralAreaFragmentRoots::new(mbuf_fragment_count)?;
         let mut seal = RootCategorySeal::new(plan)?;
         let mut sink = ExecutionWordAdmissionSink {
             seal: &mut seal,
@@ -6209,11 +6128,7 @@ impl<'roots> RootInventory<'roots> {
             ordinals: [0; RootCategory::COUNT],
             error: None,
         };
-        let zero_roots = visit_scope::<false>(
-            scope,
-            &mut sink,
-            &mut literal_area_fragment_roots,
-        );
+        let zero_roots = visit_scope::<false>(scope, &mut sink, &mut literal_area_fragment_roots);
         if let Some(error) = sink.error {
             return Err(error);
         }
@@ -6298,7 +6213,7 @@ impl<'roots> RootInventory<'roots> {
             Option<usize>,
             usize,
         )],
-        frontier: [dreamvm_term::RegionSetLiteralMessageOrdinal; 3],
+        frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
         cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
     ) -> Result<Vec<dreamvm_term::RegionSetLiteralMessageRoots>, RootInventoryAdmissionError> {
         rows.sort_unstable_by_key(|row| {
@@ -6324,7 +6239,8 @@ impl<'roots> RootInventory<'roots> {
                     dreamvm_term::RegionSetLiteralMessageLane::Priority => 1,
                     dreamvm_term::RegionSetLiteralMessageLane::Ordinary => 2,
                 };
-                row.1 < frontier[lane] && cursors[lane].is_none_or(|cursor| row.1 > cursor)
+                frontier[lane].is_some_and(|cutoff| row.1.sequence() <= cutoff.sequence())
+                    && cursors[lane].is_none_or(|cursor| row.1 > cursor)
             })
             .count();
         let mut selected = Vec::new();
@@ -6337,7 +6253,7 @@ impl<'roots> RootInventory<'roots> {
                 dreamvm_term::RegionSetLiteralMessageLane::Priority => 1,
                 dreamvm_term::RegionSetLiteralMessageLane::Ordinary => 2,
             };
-            if row.1 < frontier[lane_index]
+            if frontier[lane_index].is_some_and(|cutoff| row.1.sequence() <= cutoff.sequence())
                 && cursors[lane_index].is_none_or(|cursor| row.1 > cursor)
             {
                 selected.push(dreamvm_term::RegionSetLiteralMessageRoots::new(
@@ -6391,20 +6307,6 @@ impl<'roots> RootInventory<'roots> {
         let (mut roots, zero_roots, refresh) = self.into_process_region_collection_parts();
         roots.retain_post_rewrite(refresh);
         (roots, zero_roots)
-    }
-
-    /// Consume the admitted inventory and lend the exact matched-fragment
-    /// Vec authority to one incoming-message precommit callback.
-    pub(crate) fn into_process_region_install_parts_with_fragment_slot_authority(
-        self,
-    ) -> (
-        Rootset<'roots>,
-        RetainedZeroRoots<'roots>,
-        dreamvm_process::InboxFragmentRootAuthority<'roots>,
-    ) {
-        let (roots, mut zero_roots) = self.into_process_region_install_parts();
-        let authority = zero_roots.process.complete.take_fragment_slot_authority();
-        (roots, zero_roots, authority)
     }
 
     /// Consume one admitted inventory for selected RegionSet collection.
@@ -6698,12 +6600,7 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 InterpreterExecutionRootRole::NativeIntegerParent => {
                     RootCategory::NativeIntegerParent
                 }
-                InterpreterExecutionRootRole::ProcessDictionaryKey => {
-                    RootCategory::ProcessDictionaryKey
-                }
-                InterpreterExecutionRootRole::ProcessDictionaryValue => {
-                    RootCategory::ProcessDictionaryValue
-                }
+                InterpreterExecutionRootRole::ProcessDictionaryBucket => { RootCategory::ProcessDictionaryBucket }
                 InterpreterExecutionRootRole::CaughtStacktrace => RootCategory::CaughtStacktrace,
                 InterpreterExecutionRootRole::CaughtCatchValue => RootCategory::CaughtCatchValue,
                 InterpreterExecutionRootRole::Exception => RootCategory::Exception,
@@ -6875,12 +6772,7 @@ fn visit_process<'roots>(
         .visit_execution_roots_with_message_trace_pairs_and_fragment_spans_mut(
             |kind, slot| {
                 let category = match kind {
-                    ProcessExecutionRootKind::ProcessDictionaryKey => {
-                        RootCategory::ProcessDictionaryKey
-                    }
-                    ProcessExecutionRootKind::ProcessDictionaryValue => {
-                        RootCategory::ProcessDictionaryValue
-                    }
+                    ProcessExecutionRootKind::ProcessDictionaryBucket => { RootCategory::ProcessDictionaryBucket }
                     ProcessExecutionRootKind::ActiveSeqTraceLabel => {
                         RootCategory::ActiveSeqTraceLabel
                     }
@@ -6957,12 +6849,7 @@ fn visit_process<'roots>(
                 ));
             },
             |phase, message_ordinal, source, fragment_words| {
-                literal_area_fragment_roots.retain(
-                    phase,
-                    message_ordinal,
-                    source,
-                    fragment_words,
-                );
+                literal_area_fragment_roots.retain(phase, message_ordinal, source, fragment_words);
             },
         );
     ProcessZeroRoots {
@@ -7266,9 +7153,7 @@ mod selected_tests {
         plan.counts.set_slot_count(RootCategory::XRegister, 2);
         plan.counts.set_slot_count(RootCategory::YStack, 1);
         plan.counts
-            .set_slot_count(RootCategory::ProcessDictionaryKey, 1);
-        plan.counts
-            .set_slot_count(RootCategory::ProcessDictionaryValue, 1);
+            .set_slot_count(RootCategory::ProcessDictionaryBucket, 2);
         plan.counts
             .set_slot_count(RootCategory::CaughtStacktrace, 1);
         plan.counts.set_slot_count(RootCategory::Exception, 3);

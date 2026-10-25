@@ -195,6 +195,22 @@ exception preserving Minor. Reuse safe initialized buffers and typed cold
 records. Retired raw kernels and historical ADR exceptions grant no
 permission for new unsafe code.
 
+The active ownership cut uses safe heap-owned Flat/HAMT nodes, actual Flat
+keys tuples, typed private map links and canonical node-format Fragment
+transport. Qualified immutable literals share one published area; ordinary
+transport copies reachable allocations with one cohort-wide allocation memo.
+Complete projection, hashing, point updates, collection, detach/import and
+release consumers before removing the legacy resident map paths or ordinary
+Minor's conservative Old traversal. This implementation is not yet qualified.
+
+The literal-release scan also exposes a dictionary resource gap. Current
+`put/2` stores key/value words in a Rust pair vector without the heap-owned
+tuples and collision cells allocated by OTP's `erl_process_dict.c`. Its root
+count cannot supply OTP's history-dependent bucket-array scan extent. Resolve
+the actual dictionary owner, heap allocation, native/BEAM transfer and root
+consumers together; synthetic charges or a mirrored bucket counter would
+leave that producer gap intact.
+
 ## Startup and local costs
 
 The measured Stored archive remains selected. Embedded archive digests are

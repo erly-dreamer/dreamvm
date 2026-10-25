@@ -640,7 +640,7 @@ pub(super) enum StagedSignalKind {
     LiteralRelease {
         area: dreamvm_term::ResidentLiteralArea,
         kind: crate::RuntimeLiteralReleaseKind,
-        frontier: Option<[dreamvm_term::RegionSetLiteralMessageOrdinal; 3]>,
+        frontier: Option<[Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3]>,
         completion: crate::LiteralReleaseCompletionReceipt,
     },
 
@@ -772,7 +772,8 @@ impl StagedSignalKind {
             } => {
                 let _: &dreamvm_term::ResidentLiteralArea = area;
                 let _: &crate::RuntimeLiteralReleaseKind = kind;
-                let _: &Option<[dreamvm_term::RegionSetLiteralMessageOrdinal; 3]> = frontier;
+                let _: &Option<[Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3]> =
+                    frontier;
                 let _: &crate::LiteralReleaseCompletionReceipt = completion;
             }
 
@@ -907,14 +908,12 @@ impl StagedSignal {
                 kind,
                 frontier,
                 completion,
-            } => {
-                ResidentStagedSignal::Identity(Signal::LiteralRelease {
-                    area,
-                    kind,
-                    frontier,
-                    completion,
-                })
-            }
+            } => ResidentStagedSignal::Identity(Signal::LiteralRelease {
+                area,
+                kind,
+                frontier,
+                completion,
+            }),
             StagedSignalKind::IntrospectRequest {
                 items,
                 reply,
@@ -1066,14 +1065,12 @@ impl StagedSignal {
                 kind,
                 frontier,
                 completion,
-            } => {
-                StagedSignalKind::LiteralRelease {
-                    area,
-                    kind,
-                    frontier,
-                    completion,
-                }
-            }
+            } => StagedSignalKind::LiteralRelease {
+                area,
+                kind,
+                frontier,
+                completion,
+            },
             Signal::IntrospectRequest {
                 items,
                 reply,

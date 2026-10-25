@@ -3,6 +3,11 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::execution_word::fragment_lifecycle::{
+    B5ExternalIdentityHandoff, JoinedFragmentBinaryProjection,
+};
+use crate::execution_word::structural_fragment::FragmentNumericProjection;
+use crate::vm_identity::LocalIdentityMaterialization;
 
 /// Reserve OLD for the selected Young tail at moving allocation boundaries.
 /// In-place Minor callers pass the retained Young extent when Old already
@@ -1040,6 +1045,13 @@ impl RegionSetOwner {
             faults,
             &mut work,
         )?;
+        initialize_collected_literal_area_descriptors(
+            &mut draft,
+            &source,
+            &collection,
+            faults,
+            &mut work,
+        )?;
 
         draft.validate_before_publication(descriptor_for_layout)?;
         faults.check(RelocationFaultPoint::BeforeCandidateValidation)?;
@@ -2018,6 +2030,15 @@ fn new_b5_reachability_trace(
 #[derive(Default)]
 pub(super) struct LiteralAreaForwarding {
     entries: Vec<LiteralAreaForwardingEntry>,
+    binary_carriers: Vec<LiteralAreaBinaryCarrier>,
+    cold_base: usize,
+}
+
+#[derive(Clone, Copy)]
+struct LiteralAreaBinaryCarrier {
+    root: ResolvedFragmentRoot,
+    window: ExternalReference,
+    slot: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2027,13 +2048,18 @@ pub(super) enum LiteralAreaAllocationKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LiteralAreaDestination {
+    Direct { space: DirectSpace, start: usize },
+    Cold { slot: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LiteralAreaForwardingEntry {
     binding_slot: u32,
     generation: DescriptorSlotGeneration,
     word_offset: u64,
     kind: LiteralAreaAllocationKind,
-    destination_space: DirectSpace,
-    destination_start: usize,
+    destination: LiteralAreaDestination,
     physical_words: usize,
 }
 
@@ -2054,12 +2080,8 @@ impl LiteralAreaForwardingEntry {
         self.kind
     }
 
-    pub(super) const fn destination_space(self) -> DirectSpace {
-        self.destination_space
-    }
-
-    pub(super) const fn destination_start(self) -> usize {
-        self.destination_start
+    pub(super) const fn destination(self) -> LiteralAreaDestination {
+        self.destination
     }
 
     pub(super) const fn physical_words(self) -> usize {
@@ -2068,6 +2090,22 @@ impl LiteralAreaForwardingEntry {
 }
 
 impl LiteralAreaForwarding {
+    fn binary_carrier_slot(&self, root: ResolvedFragmentRoot) -> Option<usize> {
+        self.binary_carriers
+            .iter()
+            .find(|entry| entry.root == root)
+            .map(|entry| entry.slot)
+    }
+
+    fn next_cold_slot(&self) -> Result<usize, B5RelocationRejection> {
+        self.entries
+            .iter()
+            .filter(|entry| matches!(entry.destination, LiteralAreaDestination::Cold { .. }))
+            .count()
+            .checked_add(self.cold_base)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)
+    }
+
     fn len(&self) -> usize {
         self.entries.len()
     }
@@ -2076,7 +2114,7 @@ impl LiteralAreaForwarding {
         self.entries.get(index).copied()
     }
 
-    pub(super) fn insert(
+    pub(super) fn insert_direct(
         &mut self,
         binding_slot: u32,
         generation: DescriptorSlotGeneration,
@@ -2099,12 +2137,16 @@ impl LiteralAreaForwarding {
         {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
-        if let Some(existing) = self.entries.iter().find(|entry| {
-            entry.word_offset == word_offset && entry.kind == kind
-        }) {
-            return if existing.destination_space == destination_space
-                && existing.destination_start == destination_start
-            {
+        if let Some(existing) = self
+            .entries
+            .iter()
+            .find(|entry| entry.word_offset == word_offset && entry.kind == kind)
+        {
+            return if existing.destination
+                == (LiteralAreaDestination::Direct {
+                    space: destination_space,
+                    start: destination_start,
+                }) {
                 Ok(())
             } else {
                 Err(B5RelocationRejection::CandidateReachabilityMismatch)
@@ -2114,14 +2156,16 @@ impl LiteralAreaForwarding {
             .checked_add(physical_words)
             .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
         if self.entries.iter().any(|entry| {
-            if entry.destination_space != destination_space {
+            let LiteralAreaDestination::Direct { space, start } = entry.destination else {
+                return false;
+            };
+            if space != destination_space {
                 return false;
             }
-            entry
-                .destination_start
+            start
                 .checked_add(entry.physical_words)
                 .is_none_or(|existing_end| {
-                    destination_start < existing_end && entry.destination_start < destination_end
+                    destination_start < existing_end && start < destination_end
                 })
         }) {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
@@ -2134,8 +2178,50 @@ impl LiteralAreaForwarding {
             generation,
             word_offset,
             kind,
-            destination_space,
-            destination_start,
+            destination: LiteralAreaDestination::Direct {
+                space: destination_space,
+                start: destination_start,
+            },
+            physical_words,
+        });
+        Ok(())
+    }
+
+    pub(super) fn insert_cold(
+        &mut self,
+        binding_slot: u32,
+        generation: DescriptorSlotGeneration,
+        word_offset: u64,
+        shape: FragmentObjectShape,
+        physical_words: usize,
+        slot: usize,
+    ) -> Result<(), B5RelocationRejection> {
+        if binding_slot == 0 || physical_words == 0 {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.word_offset == word_offset)
+        {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.destination == LiteralAreaDestination::Cold { slot })
+        {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        self.entries
+            .try_reserve(1)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        self.entries.push(LiteralAreaForwardingEntry {
+            binding_slot,
+            generation,
+            word_offset,
+            kind: LiteralAreaAllocationKind::Ordinary(shape),
+            destination: LiteralAreaDestination::Cold { slot },
             physical_words,
         });
         Ok(())
@@ -2150,10 +2236,11 @@ impl LiteralAreaForwarding {
     ) -> Option<(DirectSpace, usize)> {
         self.entries
             .iter()
-            .find(|entry| {
-                entry.word_offset == word_offset && entry.kind == kind
+            .find(|entry| entry.word_offset == word_offset && entry.kind == kind)
+            .and_then(|entry| match entry.destination {
+                LiteralAreaDestination::Direct { space, start } => Some((space, start)),
+                LiteralAreaDestination::Cold { .. } => None,
             })
-            .map(|entry| (entry.destination_space, entry.destination_start))
     }
 
     fn get_public(
@@ -2180,7 +2267,7 @@ impl LiteralAreaForwarding {
     fn words_in(&self, space: DirectSpace) -> Result<usize, B5RelocationRejection> {
         self.entries
             .iter()
-            .filter(|entry| entry.destination_space == space)
+            .filter(|entry| matches!(entry.destination, LiteralAreaDestination::Direct { space: entry_space, .. } if entry_space == space))
             .try_fold(0_usize, |words, entry| {
                 words
                     .checked_add(entry.physical_words)
@@ -2190,8 +2277,15 @@ impl LiteralAreaForwarding {
 
     fn start_metadata(&self, space: DirectSpace, index: usize) -> Option<DirectStartMetadata> {
         self.entries.iter().find_map(|entry| {
-            let local = index.checked_sub(entry.destination_start)?;
-            if entry.destination_space != space || local >= entry.physical_words {
+            let LiteralAreaDestination::Direct {
+                space: entry_space,
+                start,
+            } = entry.destination
+            else {
+                return None;
+            };
+            let local = index.checked_sub(start)?;
+            if entry_space != space || local >= entry.physical_words {
                 return None;
             }
             let shape = if local == 0 {
@@ -2279,33 +2373,104 @@ fn enqueue_public_literal_area_value(
             forwarding,
         );
     }
-    match view.shape() {
-        FragmentObjectShape::Cons | FragmentObjectShape::Tuple => {}
-        _ => return Err(B5RelocationRejection::PrivateDescriptorEscaped { location }),
+    let cold_kind = literal_area_cold_record_kind(view.shape());
+    if cold_kind.is_none()
+        && !matches!(
+            view.shape(),
+            FragmentObjectShape::Cons
+                | FragmentObjectShape::Tuple
+                | FragmentObjectShape::Binary
+                | FragmentObjectShape::BitBinary
+        )
+    {
+        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
     }
-    if forwarding
-        .get(
+    if let Some(existing) = forwarding.get_public(
+        reference.owner_slot(),
+        slot.generation,
+        reference.word_offset(),
+    ) {
+        return if existing.kind() == LiteralAreaAllocationKind::Ordinary(view.shape()) {
+            Ok(())
+        } else {
+            Err(B5RelocationRejection::CandidateReachabilityMismatch)
+        };
+    }
+    if cold_kind.is_some() {
+        let destination_slot = forwarding.next_cold_slot()?;
+        forwarding.insert_cold(
+            reference.owner_slot(),
+            slot.generation,
+            reference.word_offset(),
+            view.shape(),
+            view.physical_words(),
+            destination_slot,
+        )
+    } else {
+        let physical_words = if matches!(
+            view.shape(),
+            FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+        ) {
+            literal_area_binary_physical_words(area, reference, location)?
+        } else {
+            view.physical_words()
+        };
+        let destination_start = direct_words
+            .checked_add(forwarding.words_in(destination_space)?)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        forwarding.insert_direct(
             reference.owner_slot(),
             slot.generation,
             reference.word_offset(),
             LiteralAreaAllocationKind::Ordinary(view.shape()),
+            physical_words,
+            destination_space,
+            destination_start,
         )
-        .is_some()
-    {
-        return Ok(());
     }
-    let destination_start = direct_words
-        .checked_add(forwarding.words_in(destination_space)?)
-        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-    forwarding.insert(
-        reference.owner_slot(),
-        slot.generation,
-        reference.word_offset(),
-        LiteralAreaAllocationKind::Ordinary(view.shape()),
-        view.physical_words(),
-        destination_space,
-        destination_start,
-    )
+}
+
+fn literal_area_binary_physical_words(
+    area: &ResidentLiteralArea,
+    reference: ExternalReference,
+    location: RelocationWordLocation,
+) -> Result<usize, B5RelocationRejection> {
+    let root = area
+        .resolve_external_root(reference)
+        .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+    let owner = area
+        .select_internal_root(root)
+        .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+    match owner
+        .joined_binary_projection(root)
+        .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
+    {
+        JoinedFragmentBinaryProjection::Inline { data, .. } => data
+            .len()
+            .checked_add(3)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded),
+        JoinedFragmentBinaryProjection::Leased { .. } => Ok(6),
+    }
+}
+
+fn literal_area_cold_record_kind(shape: FragmentObjectShape) -> Option<DescriptorRecordKind> {
+    Some(match shape {
+        FragmentObjectShape::Float => DescriptorRecordKind::ResidentFloat,
+        FragmentObjectShape::BigInt => DescriptorRecordKind::ResidentBigInt,
+        FragmentObjectShape::Ref => DescriptorRecordKind::ResidentRef,
+        FragmentObjectShape::Port => DescriptorRecordKind::ResidentPort,
+        FragmentObjectShape::Pid => DescriptorRecordKind::ResidentPid,
+        FragmentObjectShape::Fun => DescriptorRecordKind::ResidentFun,
+        FragmentObjectShape::NativeRecord => DescriptorRecordKind::ResidentNativeRecord,
+        FragmentObjectShape::Resource => DescriptorRecordKind::ResidentResource,
+        FragmentObjectShape::MagicRef => DescriptorRecordKind::ResidentMagicRef,
+        FragmentObjectShape::Cons
+        | FragmentObjectShape::Tuple
+        | FragmentObjectShape::FlatMap
+        | FragmentObjectShape::HamtMap
+        | FragmentObjectShape::Binary
+        | FragmentObjectShape::BitBinary => return None,
+    })
 }
 
 fn enqueue_private_literal_map_link(
@@ -2375,7 +2540,7 @@ fn enqueue_literal_map_allocation(
     let destination_start = direct_words
         .checked_add(forwarding.words_in(destination_space)?)
         .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-    forwarding.insert(
+    forwarding.insert_direct(
         reference.owner_slot(),
         slot.generation,
         reference.word_offset(),
@@ -2433,7 +2598,33 @@ pub(super) fn initialize_collected_literal_area_allocations(
     work: &mut B5RelocationWork,
 ) -> Result<(), B5RelocationRejection> {
     for entry in collection.literal_area_forwarding.iter() {
+        let LiteralAreaDestination::Direct {
+            space: destination_space,
+            start: destination_start,
+        } = entry.destination()
+        else {
+            continue;
+        };
         let reference = literal_map_reference(entry)?;
+        if matches!(
+            entry.kind(),
+            LiteralAreaAllocationKind::Ordinary(
+                FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+            )
+        ) {
+            write_collected_literal_area_binary(
+                draft,
+                source,
+                collection,
+                reference,
+                destination_space,
+                destination_start,
+                entry.physical_words(),
+                faults,
+                work,
+            )?;
+            continue;
+        }
         let location = RelocationWordLocation::Root(0);
         let map = match entry.kind() {
             LiteralAreaAllocationKind::Map(kind) => Some(LiteralAreaMapAllocationView::at(
@@ -2517,13 +2708,12 @@ pub(super) fn initialize_collected_literal_area_allocations(
             } else {
                 ObjectStorageWord::from_raw(word.raw())
             };
-            let destination_index = entry
-                .destination_start()
+            let destination_index = destination_start
                 .checked_add(index)
                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
             write_relocated_direct_word(
                 draft,
-                entry.destination_space(),
+                destination_space,
                 destination_index,
                 rewritten,
                 faults,
@@ -2541,6 +2731,429 @@ pub(super) fn initialize_collected_literal_area_allocations(
                     .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
             }
         }
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the binary writer keeps source, destination, and fault authority explicit"
+)]
+fn write_collected_literal_area_binary(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    collection: &B5CollectionPlan,
+    reference: ExternalReference,
+    destination_space: DirectSpace,
+    destination_start: usize,
+    physical_words: usize,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+) -> Result<(), B5RelocationRejection> {
+    let location = RelocationWordLocation::Root(0);
+    let release = collection
+        .literal_release
+        .as_ref()
+        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+    let view = literal_area_object::LiteralAreaObjectView::at(source, reference, location)?;
+    if !matches!(
+        view.shape(),
+        FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+    ) {
+        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+    }
+    let root = release
+        .area
+        .resolve_external_root(reference)
+        .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+    let owner = release
+        .area
+        .select_internal_root(root)
+        .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+    let projection = owner
+        .joined_binary_projection(root)
+        .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+    let mut words = Vec::new();
+    words
+        .try_reserve_exact(physical_words)
+        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+    if !has_exact_capacity(&words, physical_words) {
+        return Err(B5RelocationRejection::TraversalAllocationFailure);
+    }
+    match projection {
+        JoinedFragmentBinaryProjection::Inline {
+            kind,
+            bit_len,
+            data,
+        } => {
+            let payload = u64::try_from(
+                data.len()
+                    .checked_add(2)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
+            )
+            .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?;
+            words.push(
+                ObjectStorageWord::header(kind, payload)
+                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?,
+            );
+            words.push(ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE));
+            words.push(ObjectStorageWord::from_raw(bit_len));
+            words.extend(
+                data.iter()
+                    .map(|word| ObjectStorageWord::from_raw(word.scalar_payload_bits())),
+            );
+        }
+        JoinedFragmentBinaryProjection::Leased {
+            kind,
+            bit_len,
+            bit_start,
+            carrier,
+            ..
+        } => {
+            let slot = collection
+                .literal_area_forwarding
+                .binary_carrier_slot(carrier)
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+            let one_based = u32::try_from(slot + 1)
+                .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?;
+            let lease_word = ExecutionWord::external(ExternalKind::Boxed, one_based, 0)
+                .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?;
+            let generation = collection
+                .cold
+                .destination_generations
+                .get(slot)
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+            words.extend([
+                ObjectStorageWord::header(kind, 5)
+                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?,
+                ObjectStorageWord::from_raw(BINARY_WINDOW_LEASED),
+                ObjectStorageWord::from_raw(bit_len),
+                ObjectStorageWord::from_raw(bit_start),
+                ObjectStorageWord::execution(lease_word),
+                ObjectStorageWord::from_raw(generation.get()),
+            ]);
+        }
+    }
+    if words.len() != physical_words {
+        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+    }
+    for (index, word) in words.into_iter().enumerate() {
+        let destination_index = destination_start
+            .checked_add(index)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        write_relocated_direct_word(draft, destination_space, destination_index, word, faults)?;
+    }
+    work.interior_words_rewritten = work
+        .interior_words_rewritten
+        .checked_add(physical_words - 1)
+        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+    Ok(())
+}
+
+fn rewrite_literal_area_descriptor_children(
+    view: &literal_area_object::LiteralAreaObjectView<'_>,
+    fields: &[FragmentStorageWord],
+    source: &LiveB5Source<'_>,
+    draft: &B5Draft,
+    collection: &B5CollectionPlan,
+    destination_slot: usize,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+) -> Result<Box<[ExecutionWord]>, B5RelocationRejection> {
+    let one_based_slot = NonZeroU32::new(
+        u32::try_from(destination_slot + 1)
+            .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
+    )
+    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+    let mut children = Vec::new();
+    children
+        .try_reserve_exact(fields.len())
+        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+    if !has_exact_capacity(&children, fields.len()) {
+        return Err(B5RelocationRejection::TraversalAllocationFailure);
+    }
+    for (index, field) in fields.iter().copied().enumerate() {
+        let location = RelocationWordLocation::DescriptorChild {
+            one_based_slot,
+            index,
+        };
+        let value = view.execution_value(field, location)?;
+        children.push(source.rewrite_collected_execution_word(
+            value,
+            location,
+            draft.core(),
+            collection,
+            work,
+        )?);
+        work.interior_words_rewritten = work
+            .interior_words_rewritten
+            .checked_add(1)
+            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+        faults.check(RelocationFaultPoint::AfterDescriptorChildRewrite {
+            one_based_slot: usize::try_from(one_based_slot.get())
+                .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
+            completed: index + 1,
+        })?;
+    }
+    finish_exact_box(children, fields.len())
+        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)
+}
+
+pub(super) fn initialize_collected_literal_area_descriptors(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    collection: &B5CollectionPlan,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+) -> Result<(), B5RelocationRejection> {
+    let Some(release) = &collection.literal_release else {
+        return Ok(());
+    };
+    for entry in collection.literal_area_forwarding.iter() {
+        let LiteralAreaDestination::Cold { slot } = entry.destination() else {
+            continue;
+        };
+        let location = RelocationWordLocation::Root(0);
+        let reference = literal_map_reference(entry)?;
+        let view = literal_area_object::LiteralAreaObjectView::at(source, reference, location)?;
+        let root = release
+            .area
+            .resolve_external_root(reference)
+            .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+        if view.shape() != root.shape() || view.generation() != entry.generation() {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+        }
+        let owner = release
+            .area
+            .select_internal_root(root)
+            .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+        let (backing, projected) = owner
+            .projection()
+            .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+        if projected != root {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+        }
+        faults.check(RelocationFaultPoint::BeforeDescriptorAllocation(slot + 1))?;
+        let record = match view.shape() {
+            FragmentObjectShape::Float => {
+                let FragmentNumericProjection::FloatBits(bits) =
+                    backing.numeric_projection(root).map_err(|_| {
+                        B5RelocationRejection::PrivateDescriptorEscaped { location }
+                    })?
+                else {
+                    return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                };
+                ResidentDescriptorInput::Float(
+                    ResidentFloatDescriptor::new(f64::from_bits(bits)).map_err(|_| {
+                        B5RelocationRejection::PrivateDescriptorEscaped { location }
+                    })?,
+                )
+            }
+            FragmentObjectShape::BigInt => {
+                let FragmentNumericProjection::BigInt { sign, limbs } = backing
+                    .numeric_projection(root)
+                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
+                else {
+                    return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                };
+                let mut copied = Vec::new();
+                copied
+                    .try_reserve_exact(limbs.len())
+                    .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+                if !has_exact_capacity(&copied, limbs.len()) {
+                    return Err(B5RelocationRejection::TraversalAllocationFailure);
+                }
+                copied.extend(limbs.iter());
+                let sign = match sign {
+                    FragmentBigIntSign::Positive => ResidentBigIntSign::Positive,
+                    FragmentBigIntSign::Negative => ResidentBigIntSign::Negative,
+                };
+                ResidentDescriptorInput::BigInt(
+                    ResidentBigIntDescriptor::new(
+                        sign,
+                        finish_exact_box(copied, limbs.len())
+                            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?,
+                    )
+                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?,
+                )
+            }
+            FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid => {
+                let identity = match owner
+                    .clone_external_identity_for_portable(root)
+                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
+                {
+                    Some(B5ExternalIdentityHandoff::Ref(identity)) => {
+                        LocalIdentityMaterialization::Ref(identity)
+                    }
+                    Some(B5ExternalIdentityHandoff::Port(identity)) => {
+                        LocalIdentityMaterialization::Port(identity)
+                    }
+                    Some(B5ExternalIdentityHandoff::Pid(identity)) => {
+                        LocalIdentityMaterialization::Pid(identity)
+                    }
+                    None => backing
+                        .identity_projection(root)
+                        .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
+                        .materialize(owner.vm()),
+                };
+                match (view.shape(), identity) {
+                    (FragmentObjectShape::Ref, LocalIdentityMaterialization::Ref(identity)) => {
+                        ResidentDescriptorInput::Ref(ResidentRefDescriptor { identity })
+                    }
+                    (FragmentObjectShape::Port, LocalIdentityMaterialization::Port(identity)) => {
+                        ResidentDescriptorInput::Port(ResidentPortDescriptor { identity })
+                    }
+                    (FragmentObjectShape::Pid, LocalIdentityMaterialization::Pid(identity)) => {
+                        ResidentDescriptorInput::Pid(ResidentPidDescriptor { identity })
+                    }
+                    _ => return Err(B5RelocationRejection::PrivateDescriptorEscaped { location }),
+                }
+            }
+            FragmentObjectShape::Fun => {
+                let projection = backing
+                    .fun_projection(root)
+                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+                let creator = match projection
+                    .creator
+                    .map(|payload| payload.materialize(owner.vm()))
+                {
+                    Some(LocalIdentityMaterialization::Pid(pid)) => Some(pid),
+                    None => None,
+                    _ => return Err(B5RelocationRejection::PrivateDescriptorEscaped { location }),
+                };
+                let children = rewrite_literal_area_descriptor_children(
+                    &view,
+                    projection.env,
+                    source,
+                    draft,
+                    collection,
+                    slot,
+                    faults,
+                    work,
+                )?;
+                ResidentDescriptorInput::Fun(ResidentFunDescriptor {
+                    module: projection.module,
+                    function: projection.function,
+                    creator,
+                    children: ResidentChildren::new(children),
+                    new_uniq: projection.new_uniq,
+                    arity: projection.arity,
+                    fun_label: projection.fun_label,
+                    index: projection.index,
+                    old_index: projection.old_index,
+                    old_uniq: projection.old_uniq,
+                    carrier: projection.carrier,
+                })
+            }
+            FragmentObjectShape::NativeRecord => {
+                let projection = backing
+                    .native_record_projection(root)
+                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+                let children = rewrite_literal_area_descriptor_children(
+                    &view,
+                    projection.physical_children,
+                    source,
+                    draft,
+                    collection,
+                    slot,
+                    faults,
+                    work,
+                )?;
+                ResidentDescriptorInput::NativeRecord(ResidentNativeRecordDescriptor {
+                    children: ResidentChildren::new(children),
+                })
+            }
+            FragmentObjectShape::Resource => {
+                let identity = owner
+                    .joined_resource_identity(root)
+                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+                ResidentDescriptorInput::Resource(ContainedResourceDescriptor::new(
+                    identity.clone_resource(),
+                ))
+            }
+            FragmentObjectShape::MagicRef => {
+                let projection = owner
+                    .joined_magic_projection(root)
+                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+                ResidentDescriptorInput::MagicRef(ContainedMagicRefDescriptor::new(
+                    projection.identity.clone(),
+                    projection.payload.clone(),
+                ))
+            }
+            _ => return Err(B5RelocationRejection::PrivateDescriptorEscaped { location }),
+        };
+        faults.check(RelocationFaultPoint::AfterDescriptorPayloadClone(slot + 1))?;
+        let plan = write_resident_descriptor_record(draft, slot, record)?;
+        faults.check(RelocationFaultPoint::AfterDescriptorRecord(slot + 1))?;
+        initialize_relocated_descriptor_slot(
+            draft,
+            slot,
+            collection.cold.destination_generations[slot],
+            HeapObjectAge::Old,
+            HeapObjectPlacement::Heap,
+            plan,
+            faults,
+        )?;
+    }
+    for carrier in &collection.literal_area_forwarding.binary_carriers {
+        let location = RelocationWordLocation::Root(0);
+        let view =
+            literal_area_object::LiteralAreaObjectView::at(source, carrier.window, location)?;
+        if !matches!(
+            view.shape(),
+            FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+        ) {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+        }
+        let root = release
+            .area
+            .resolve_external_root(carrier.window)
+            .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+        let fragment = release
+            .area
+            .select_internal_root(root)
+            .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+        let JoinedFragmentBinaryProjection::Leased {
+            carrier: actual,
+            owner,
+            ..
+        } = fragment
+            .joined_binary_projection(root)
+            .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
+        else {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+        };
+        if actual != carrier.root {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        owner
+            .validate()
+            .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+        faults.check(RelocationFaultPoint::BeforeDescriptorAllocation(
+            carrier.slot + 1,
+        ))?;
+        let record = ResidentDescriptorInput::BinaryLease(
+            ResidentBinaryLeaseDescriptor::from_validated_owner(
+                BinaryLeaseGeneration::Old,
+                owner.clone_exact(),
+            ),
+        );
+        faults.check(RelocationFaultPoint::AfterDescriptorPayloadClone(
+            carrier.slot + 1,
+        ))?;
+        let plan = write_resident_descriptor_record(draft, carrier.slot, record)?;
+        faults.check(RelocationFaultPoint::AfterDescriptorRecord(
+            carrier.slot + 1,
+        ))?;
+        initialize_relocated_descriptor_slot(
+            draft,
+            carrier.slot,
+            collection.cold.destination_generations[carrier.slot],
+            HeapObjectAge::Old,
+            HeapObjectPlacement::Heap,
+            plan,
+            faults,
+        )?;
     }
     Ok(())
 }
@@ -3291,25 +3904,30 @@ impl B5CollectionPlan {
         ) else {
             return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
         };
-        let kind = match entry.kind() {
-            LiteralAreaAllocationKind::Map(kind) => direct_kind_for_map_allocation(kind),
-            LiteralAreaAllocationKind::Ordinary(FragmentObjectShape::Cons) => DirectKind::Cons,
-            LiteralAreaAllocationKind::Ordinary(_) => DirectKind::Boxed,
+        let rewritten = match entry.destination() {
+            LiteralAreaDestination::Direct { space, start } => {
+                let kind = match entry.kind() {
+                    LiteralAreaAllocationKind::Map(kind) => direct_kind_for_map_allocation(kind),
+                    LiteralAreaAllocationKind::Ordinary(FragmentObjectShape::Cons) => {
+                        DirectKind::Cons
+                    }
+                    LiteralAreaAllocationKind::Ordinary(_) => DirectKind::Boxed,
+                };
+                work.direct_references_rewritten = work
+                    .direct_references_rewritten
+                    .checked_add(1)
+                    .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                ExecutionWord::direct(destination_direct_pointer(destination, space, start)?, kind)
+            }
+            LiteralAreaDestination::Cold { slot } => {
+                let one_based = u32::try_from(slot + 1)
+                    .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?;
+                ExecutionWord::external(ExternalKind::Boxed, one_based, 0)
+            }
         };
-        work.direct_references_rewritten = work
-            .direct_references_rewritten
-            .checked_add(1)
-            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
-        ExecutionWord::direct(
-            destination_direct_pointer(
-                destination,
-                entry.destination_space(),
-                entry.destination_start(),
-            )?,
-            kind,
-        )
-        .map(Some)
-        .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })
+        rewritten
+            .map(Some)
+            .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })
     }
 
     fn prepare_literal_area_forwarding(
@@ -3330,6 +3948,7 @@ impl B5CollectionPlan {
             collected_direct_destination(self.mode, HeapObjectAge::Survivor, true);
         let direct_words = self.direct_words_in(destination_space)?;
         let forwarding = &mut self.literal_area_forwarding;
+        forwarding.cold_base = self.cold.record_kinds.len();
 
         for (ordinal, word) in roots.iter().copied().enumerate() {
             let location = RelocationWordLocation::Root(ordinal);
@@ -3498,7 +4117,14 @@ impl B5CollectionPlan {
                     )?;
                     if view.generation() != entry.generation()
                         || view.shape() != shape
-                        || view.physical_words() != entry.physical_words()
+                        || (if matches!(
+                            shape,
+                            FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+                        ) {
+                            literal_area_binary_physical_words(released, reference, location)?
+                        } else {
+                            view.physical_words()
+                        }) != entry.physical_words()
                     {
                         return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
                     }
@@ -3517,6 +4143,121 @@ impl B5CollectionPlan {
                 }
             }
             cursor += 1;
+        }
+        for entry in forwarding.iter() {
+            let LiteralAreaDestination::Cold { slot } = entry.destination() else {
+                continue;
+            };
+            if slot != self.cold.record_kinds.len() {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            let LiteralAreaAllocationKind::Ordinary(shape) = entry.kind() else {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            };
+            let kind = literal_area_cold_record_kind(shape)
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+            let source_slot = usize::try_from(entry.binding_slot() - 1)
+                .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?;
+            let generation = if slot < source.descriptor.cold_len {
+                source.slot(slot)?.generation.successor().map_err(|_| {
+                    B5RelocationRejection::DescriptorSlotGenerationExhausted {
+                        source_slot,
+                        destination_slot: slot,
+                    }
+                })?
+            } else {
+                DescriptorSlotGeneration::INITIAL
+            };
+            self.cold
+                .record_kinds
+                .try_reserve(1)
+                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+            self.cold
+                .destination_generations
+                .try_reserve(1)
+                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+            self.cold.record_kinds.push(kind);
+            self.cold.destination_generations.push(generation);
+        }
+        for ordinal in 0..forwarding.len() {
+            let entry = forwarding
+                .entry(ordinal)
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+            if !matches!(
+                entry.kind(),
+                LiteralAreaAllocationKind::Ordinary(
+                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+                )
+            ) {
+                continue;
+            }
+            let reference = literal_map_reference(entry)?;
+            let location = RelocationWordLocation::Root(0);
+            let root = released
+                .resolve_external_root(reference)
+                .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+            let owner = released
+                .select_internal_root(root)
+                .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+            let JoinedFragmentBinaryProjection::Leased {
+                carrier,
+                owner: lease,
+                ..
+            } = owner
+                .joined_binary_projection(root)
+                .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
+            else {
+                continue;
+            };
+            if forwarding.binary_carrier_slot(carrier).is_some() {
+                continue;
+            }
+            lease
+                .validate()
+                .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+            let slot = self.cold.record_kinds.len();
+            let generation = if slot < source.descriptor.cold_len {
+                source.slot(slot)?.generation.successor().map_err(|_| {
+                    B5RelocationRejection::DescriptorSlotGenerationExhausted {
+                        source_slot: usize::try_from(entry.binding_slot() - 1)
+                            .unwrap_or(usize::MAX),
+                        destination_slot: slot,
+                    }
+                })?
+            } else {
+                DescriptorSlotGeneration::INITIAL
+            };
+            self.cold
+                .record_kinds
+                .try_reserve(1)
+                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+            self.cold
+                .destination_generations
+                .try_reserve(1)
+                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+            forwarding
+                .binary_carriers
+                .try_reserve(1)
+                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+            self.cold
+                .record_kinds
+                .push(DescriptorRecordKind::ResidentBinaryLease);
+            self.cold.destination_generations.push(generation);
+            forwarding.binary_carriers.push(LiteralAreaBinaryCarrier {
+                root: carrier,
+                window: reference,
+                slot,
+            });
+            let release = self
+                .literal_release
+                .as_mut()
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+            fold_binary_lease_charge(
+                BinaryLeaseGeneration::Old,
+                lease.retained_byte_charge() / BEAM_WORD_BYTES,
+                1,
+                &mut release.binary_vheap,
+            )?;
         }
         Ok(())
     }

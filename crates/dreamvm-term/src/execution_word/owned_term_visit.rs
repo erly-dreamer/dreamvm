@@ -14,8 +14,14 @@ use super::persistent_map_store::{
     PersistentMapSnapshotRole, PersistentMapSnapshotSelection, PersistentMapStore,
     PersistentNestedStoreEdge,
 };
-use super::structural_fragment::{FragmentBigIntSign, FragmentObjectShape, ResolvedFragmentRoot};
-use super::{DecodedFragmentStorageWord, FragmentStorageWord, OwnedTerm, PortableImmediate};
+use super::structural_fragment::{
+    FragmentBackingV1, FragmentBigIntSign, FragmentObjectShape, FragmentProjectionRejection,
+    ResolvedFragmentRoot,
+};
+use super::{
+    DecodedFragmentStorageWord, FragmentReferenceKind, FragmentStorageWord, ObjectKind, OwnedTerm,
+    PortableImmediate,
+};
 
 /// One serialization-complete semantic event from a consumed [`OwnedTerm`].
 ///
@@ -60,7 +66,7 @@ pub enum OwnedTermVisitEvent {
     },
     /// Begin one cons cell. Exactly two child values follow.
     BeginCons,
-    /// Begin one map in canonical BEAM key order.
+    /// Begin one map. Key/value pairs follow in source map iteration order.
     BeginMap {
         /// Exact key/value pair count.
         pair_count: usize,
@@ -704,6 +710,210 @@ enum PortableNode {
     Store(Arc<PersistentMapStore>),
 }
 
+#[derive(Clone, Copy)]
+enum FragmentHamtFrameKind {
+    Head,
+    Bitmap,
+    Collision,
+    Leaf,
+}
+
+#[derive(Clone, Copy)]
+struct FragmentHamtFrame {
+    root: ResolvedFragmentRoot,
+    kind: FragmentHamtFrameKind,
+    next: usize,
+}
+
+/// Semantic iteration over sealed typed HAMT nodes. Private links remain
+/// private throughout traversal; only leaf key and value fields become terms.
+struct FragmentHamtPairs {
+    frames: [Option<FragmentHamtFrame>; 18],
+    depth: usize,
+    pair_count: usize,
+    emitted: usize,
+}
+
+impl FragmentHamtPairs {
+    fn new(
+        backing: &FragmentBackingV1,
+        head: ResolvedFragmentRoot,
+    ) -> Result<Self, FragmentProjectionRejection> {
+        if head.shape() != FragmentObjectShape::HamtMap
+            || backing.is_private_map_allocation(head)?
+        {
+            return Err(FragmentProjectionRejection::MalformedObject);
+        }
+        let words = backing.detach_object_words(head)?;
+        let Some(DecodedFragmentStorageWord::Header(header)) =
+            words.first().and_then(|word| word.decode().ok())
+        else {
+            return Err(FragmentProjectionRejection::MalformedObject);
+        };
+        let bitmap = words
+            .get(1)
+            .and_then(|word| u16::try_from(word.scalar_payload_bits()).ok())
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        let pair_count = words
+            .get(2)
+            .and_then(|word| usize::try_from(word.scalar_payload_bits()).ok())
+            .ok_or(FragmentProjectionRejection::MalformedObject)?;
+        if header.kind() != ObjectKind::HamtMap
+            || pair_count == 0
+            || usize::try_from(header.payload_words()).ok() != Some(words.len() - 1)
+            || words.len() != bitmap.count_ones() as usize + 3
+        {
+            return Err(FragmentProjectionRejection::MalformedObject);
+        }
+        let mut frames = [None; 18];
+        frames[0] = Some(FragmentHamtFrame {
+            root: head,
+            kind: FragmentHamtFrameKind::Head,
+            next: 3,
+        });
+        Ok(Self {
+            frames,
+            depth: 1,
+            pair_count,
+            emitted: 0,
+        })
+    }
+
+    fn pair_count(&self) -> usize {
+        self.pair_count
+    }
+
+    fn next_pair(
+        &mut self,
+        backing: &FragmentBackingV1,
+    ) -> Result<Option<(FragmentStorageWord, FragmentStorageWord)>, FragmentProjectionRejection>
+    {
+        while self.depth != 0 {
+            let frame = self.frames[self.depth - 1]
+                .as_mut()
+                .ok_or(FragmentProjectionRejection::MalformedObject)?;
+            let words = backing.detach_object_words(frame.root)?;
+            if matches!(frame.kind, FragmentHamtFrameKind::Leaf) {
+                self.depth -= 1;
+                self.frames[self.depth] = None;
+                if words.len() != 2 || self.emitted >= self.pair_count {
+                    return Err(FragmentProjectionRejection::MalformedObject);
+                }
+                for word in words {
+                    match word
+                        .decode()
+                        .map_err(|_| FragmentProjectionRejection::MalformedObject)?
+                    {
+                        DecodedFragmentStorageWord::Small(_)
+                        | DecodedFragmentStorageWord::Atom(_)
+                        | DecodedFragmentStorageWord::Nil
+                        | DecodedFragmentStorageWord::EmptyTuple => {}
+                        DecodedFragmentStorageWord::Local(reference) => {
+                            let value = backing.resolve_reference(reference)?;
+                            if backing.is_private_map_allocation(value)? {
+                                return Err(FragmentProjectionRejection::MalformedObject);
+                            }
+                        }
+                        DecodedFragmentStorageWord::Header(_) => {
+                            return Err(FragmentProjectionRejection::MalformedObject);
+                        }
+                    }
+                }
+                self.emitted += 1;
+                return Ok(Some((words[0], words[1])));
+            }
+            if frame.next == words.len() {
+                self.depth -= 1;
+                self.frames[self.depth] = None;
+                continue;
+            }
+            let word = *words
+                .get(frame.next)
+                .ok_or(FragmentProjectionRejection::MalformedObject)?;
+            frame.next += 1;
+            let DecodedFragmentStorageWord::Local(reference) = word
+                .decode()
+                .map_err(|_| FragmentProjectionRejection::MalformedObject)?
+            else {
+                return Err(FragmentProjectionRejection::MalformedObject);
+            };
+            let child = backing.resolve_reference(reference)?;
+            if !backing.is_private_map_allocation(child)? {
+                return Err(FragmentProjectionRejection::MalformedObject);
+            }
+            let child_words = backing.detach_object_words(child)?;
+            let kind = match child.shape() {
+                FragmentObjectShape::Cons if reference.kind() == FragmentReferenceKind::Cons => {
+                    if child_words.len() != 2 {
+                        return Err(FragmentProjectionRejection::MalformedObject);
+                    }
+                    FragmentHamtFrameKind::Leaf
+                }
+                FragmentObjectShape::Tuple if reference.kind() == FragmentReferenceKind::Boxed => {
+                    let Some(DecodedFragmentStorageWord::Header(header)) =
+                        child_words.first().and_then(|word| word.decode().ok())
+                    else {
+                        return Err(FragmentProjectionRejection::MalformedObject);
+                    };
+                    if header.kind() != ObjectKind::Tuple
+                        || child_words.len() < 3
+                        || usize::try_from(header.payload_words()).ok()
+                            != Some(child_words.len() - 1)
+                    {
+                        return Err(FragmentProjectionRejection::MalformedObject);
+                    }
+                    FragmentHamtFrameKind::Collision
+                }
+                FragmentObjectShape::HamtMap
+                    if reference.kind() == FragmentReferenceKind::Boxed =>
+                {
+                    let Some(DecodedFragmentStorageWord::Header(header)) =
+                        child_words.first().and_then(|word| word.decode().ok())
+                    else {
+                        return Err(FragmentProjectionRejection::MalformedObject);
+                    };
+                    let bitmap = child_words
+                        .get(1)
+                        .and_then(|word| u16::try_from(word.scalar_payload_bits()).ok())
+                        .ok_or(FragmentProjectionRejection::MalformedObject)?;
+                    if header.kind() != ObjectKind::HamtMap
+                        || usize::try_from(header.payload_words()).ok()
+                            != Some(child_words.len() - 1)
+                        || child_words.len() != bitmap.count_ones() as usize + 2
+                    {
+                        return Err(FragmentProjectionRejection::MalformedObject);
+                    }
+                    FragmentHamtFrameKind::Bitmap
+                }
+                _ => return Err(FragmentProjectionRejection::MalformedObject),
+            };
+            if matches!(frame.kind, FragmentHamtFrameKind::Collision)
+                && !matches!(kind, FragmentHamtFrameKind::Leaf)
+            {
+                return Err(FragmentProjectionRejection::MalformedObject);
+            }
+            if self.depth == self.frames.len() {
+                return Err(FragmentProjectionRejection::MalformedObject);
+            }
+            self.frames[self.depth] = Some(FragmentHamtFrame {
+                root: child,
+                kind,
+                next: match kind {
+                    FragmentHamtFrameKind::Head => 3,
+                    FragmentHamtFrameKind::Bitmap => 2,
+                    FragmentHamtFrameKind::Collision => 1,
+                    FragmentHamtFrameKind::Leaf => 0,
+                },
+            });
+            self.depth += 1;
+        }
+        if self.emitted != self.pair_count {
+            return Err(FragmentProjectionRejection::MalformedObject);
+        }
+        Ok(None)
+    }
+}
+
 enum VisitWork {
     Node(PortableNode),
     End,
@@ -722,6 +932,10 @@ enum BoundedVisitWork {
         resolved: ResolvedFragmentRoot,
         next: usize,
         count: usize,
+    },
+    FragmentHamtPairs {
+        owner: SharedFragmentRoot,
+        cursor: FragmentHamtPairs,
     },
     StoreMapPairs {
         store: Arc<PersistentMapStore>,
@@ -859,6 +1073,12 @@ fn node_from_word<VisitorError>(
         DecodedFragmentStorageWord::Nil => Ok(PortableNode::Inline(PortableImmediate::nil())),
         DecodedFragmentStorageWord::Local(reference) => {
             let resolved = backing.resolve_reference(reference).map_err(projection)?;
+            if backing
+                .is_private_map_allocation(resolved)
+                .map_err(projection)?
+            {
+                return Err(OwnedTermVisitFailure::PrivateTerm);
+            }
             Ok(PortableNode::Fragment {
                 owner: owner.clone(),
                 resolved,
@@ -994,19 +1214,35 @@ fn select_owned_term_role(
                     }
                 }
                 OwnedTermRolePathStep::MapKey(index) | OwnedTermRolePathStep::MapValue(index) => {
-                    if resolved.shape() != FragmentObjectShape::FlatMap {
-                        return Err(if resolved.shape() == FragmentObjectShape::HamtMap {
-                            OwnedTermRoleSelectionRejection::CrossBacking
-                        } else {
-                            OwnedTermRoleSelectionRejection::InvalidPath
-                        });
-                    }
-                    let map = backing
-                        .structural_map_projection(resolved)
-                        .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?;
-                    let (key, value) = map
-                        .pair(index)
-                        .ok_or(OwnedTermRoleSelectionRejection::InvalidPath)?;
+                    let (key, value) = match resolved.shape() {
+                        FragmentObjectShape::FlatMap => backing
+                            .structural_map_projection(resolved)
+                            .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?
+                            .pair(index)
+                            .ok_or(OwnedTermRoleSelectionRejection::InvalidPath)?,
+                        FragmentObjectShape::HamtMap => {
+                            if owner
+                                .clone_persistent_map_for_portable(resolved)
+                                .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?
+                                .is_some()
+                            {
+                                return Err(OwnedTermRoleSelectionRejection::CrossBacking);
+                            }
+                            let mut cursor = FragmentHamtPairs::new(backing, resolved)
+                                .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?;
+                            if index >= cursor.pair_count() {
+                                return Err(OwnedTermRoleSelectionRejection::InvalidPath);
+                            }
+                            let mut pair = None;
+                            for _ in 0..=index {
+                                pair = cursor
+                                    .next_pair(backing)
+                                    .map_err(|_| OwnedTermRoleSelectionRejection::Projection)?;
+                            }
+                            pair.ok_or(OwnedTermRoleSelectionRejection::Projection)?
+                        }
+                        _ => return Err(OwnedTermRoleSelectionRejection::InvalidPath),
+                    };
                     match step {
                         OwnedTermRolePathStep::MapKey(_) => key,
                         OwnedTermRolePathStep::MapValue(_) => value,
@@ -1868,14 +2104,15 @@ impl OwnedTermVisitCursor {
                                     .push(BoundedVisitWork::Node(PortableNode::Store(store)));
                                 work_charged += 1;
                             } else {
-                                let count = match backing.structural_map_projection(resolved) {
-                                    Ok(map) => map.pair_count(),
+                                let cursor = match FragmentHamtPairs::new(backing, resolved) {
+                                    Ok(cursor) => cursor,
                                     Err(_) => fail!(
                                         OwnedTermVisitCursorRejection::Projection,
                                         work_charged
                                     ),
                                 };
-                                let additional = 1 + usize::from(count != 0);
+                                let count = cursor.pair_count();
+                                let additional = 2;
                                 require_slots!(
                                     self.work.len() + additional,
                                     BoundedVisitWork::Node(PortableNode::Fragment {
@@ -1885,14 +2122,8 @@ impl OwnedTermVisitCursor {
                                     work_charged
                                 );
                                 self.work.push(BoundedVisitWork::End);
-                                if count != 0 {
-                                    self.work.push(BoundedVisitWork::FragmentMapPairs {
-                                        owner,
-                                        resolved,
-                                        next: 0,
-                                        count,
-                                    });
-                                }
+                                self.work
+                                    .push(BoundedVisitWork::FragmentHamtPairs { owner, cursor });
                                 emit!(
                                     OwnedTermBoundedVisitEvent::BeginMap { pair_count: count },
                                     work_charged
@@ -2015,6 +2246,44 @@ impl OwnedTermVisitCursor {
                             next: next + 1,
                             count,
                         });
+                    }
+                    self.work.push(BoundedVisitWork::Node(value));
+                    self.work.push(BoundedVisitWork::Node(key));
+                    work_charged += 1;
+                }
+                BoundedVisitWork::FragmentHamtPairs { owner, mut cursor } => {
+                    let has_more = cursor.emitted + 1 < cursor.pair_count();
+                    require_slots!(
+                        self.work.len() + 2 + usize::from(has_more),
+                        BoundedVisitWork::FragmentHamtPairs {
+                            owner: owner.clone(),
+                            cursor,
+                        },
+                        work_charged
+                    );
+                    let (backing, _) = match owner.projection() {
+                        Ok(value) => value,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    let Some((key, value)) = (match cursor.next_pair(backing) {
+                        Ok(pair) => pair,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    }) else {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    };
+                    let key = match node_from_word::<()>(&owner, backing, key) {
+                        Ok(node) => node,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    let value = match node_from_word::<()>(&owner, backing, value) {
+                        Ok(node) => node,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    if has_more {
+                        self.work
+                            .push(BoundedVisitWork::FragmentHamtPairs { owner, cursor });
+                    } else if !matches!(cursor.next_pair(backing), Ok(None)) {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
                     }
                     self.work.push(BoundedVisitWork::Node(value));
                     self.work.push(BoundedVisitWork::Node(key));
@@ -2698,19 +2967,27 @@ impl OwnedTerm {
                             {
                                 work.push(VisitWork::Node(PortableNode::Store(store)));
                             } else {
-                                let map = backing
-                                    .structural_map_projection(resolved)
+                                let mut cursor = FragmentHamtPairs::new(backing, resolved)
                                     .map_err(projection)?;
-                                emit(
-                                    visitor,
-                                    OwnedTermVisitEvent::BeginMap {
-                                        pair_count: map.pair_count(),
-                                    },
-                                )?;
+                                let count = cursor.pair_count();
+                                let mut pairs = Vec::new();
+                                pairs
+                                    .try_reserve_exact(count)
+                                    .map_err(|_| OwnedTermVisitFailure::Storage)?;
+                                for _ in 0..count {
+                                    pairs.push(
+                                        cursor
+                                            .next_pair(backing)
+                                            .map_err(projection)?
+                                            .ok_or(OwnedTermVisitFailure::Projection)?,
+                                    );
+                                }
+                                if !matches!(cursor.next_pair(backing), Ok(None)) {
+                                    return Err(OwnedTermVisitFailure::Projection);
+                                }
+                                emit(visitor, OwnedTermVisitEvent::BeginMap { pair_count: count })?;
                                 work.push(VisitWork::End);
-                                for index in (0..map.pair_count()).rev() {
-                                    let (key, value) =
-                                        map.pair(index).ok_or(OwnedTermVisitFailure::Projection)?;
+                                for (key, value) in pairs.into_iter().rev() {
                                     work.push(VisitWork::Node(node_from_word(
                                         &owner, backing, value,
                                     )?));

@@ -23,6 +23,13 @@ impl<'area> LiteralAreaObjectView<'area> {
         let root = area
             .resolve_external_root(reference)
             .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+        if area
+            .fragment_storage()
+            .is_private_map_allocation(root)
+            .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
+        {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+        }
         let words = area
             .object_words(root)
             .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;

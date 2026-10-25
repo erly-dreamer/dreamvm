@@ -353,6 +353,20 @@ pub(super) fn detach_direct_plan(
             binary_window: None,
         }),
         DirectStartShape::Boxed => {
+            if let Some(view) = DirectMapAllocationView::at(source, space, index)
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+                && !view.is_private()
+                && let DirectMapAllocationKind::HamtHead { bitmap, .. } = view.kind()
+            {
+                let child_count = bitmap.count_ones() as usize;
+                return Ok(RegionSetDetachDirectPlan {
+                    shape: FragmentObjectShape::HamtMap,
+                    source_span: view.end() - index,
+                    fragment_span: view.end() - index,
+                    field_count: child_count,
+                    binary_window: None,
+                });
+            }
             let header = match source
                 .word(space, index)
                 .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
@@ -417,6 +431,77 @@ pub(super) fn detach_direct_plan(
             Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
         }
     }
+}
+
+pub(super) fn detach_private_map_plan(
+    source: &LiveB5Source<'_>,
+    link: DirectMapAllocationLink,
+) -> Result<RegionSetDetachDescriptorPlan, RegionSetFragmentDetachRejection> {
+    let kind = match link {
+        DirectMapAllocationLink::Process { space, start, kind } => {
+            let view = DirectMapAllocationView::at(source, space, start)
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+                .filter(|view| view.is_private() && view.kind() == kind)
+                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            let physical_words = view.end() - start;
+            detach_private_map_shape(kind, physical_words)
+        }
+        DirectMapAllocationLink::LiteralArea {
+            reference,
+            generation,
+            kind,
+        } => {
+            let view = LiteralAreaMapAllocationView::at(
+                source,
+                reference,
+                kind,
+                RelocationWordLocation::Root(0),
+            )
+            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            if view.generation() != generation {
+                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+            }
+            detach_private_map_shape(kind, view.physical_words())
+        }
+    }?;
+    Ok(kind)
+}
+
+fn detach_private_map_shape(
+    kind: DirectMapAllocationKind,
+    physical_words: usize,
+) -> Result<RegionSetDetachDescriptorPlan, RegionSetFragmentDetachRejection> {
+    let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+    let (shape, expected_span, field_count) = match kind {
+        DirectMapAllocationKind::Bitmap { bitmap } => {
+            let count = bitmap.count_ones() as usize;
+            (
+                FragmentObjectShape::HamtMap,
+                count.checked_add(2).ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                count,
+            )
+        }
+        DirectMapAllocationKind::Leaf => (FragmentObjectShape::Cons, 2, 2),
+        DirectMapAllocationKind::Collision { entry_count } => (
+            FragmentObjectShape::Tuple,
+            entry_count
+                .checked_add(1)
+                .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+            entry_count,
+        ),
+        DirectMapAllocationKind::FlatMap { .. } | DirectMapAllocationKind::HamtHead { .. } => {
+            return Err(invalid());
+        }
+    };
+    if physical_words != expected_span {
+        return Err(invalid());
+    }
+    Ok(RegionSetDetachDescriptorPlan {
+        shape,
+        fragment_span: expected_span,
+        manifest: None,
+        field_count,
+    })
 }
 
 pub(super) fn direct_flat_map_shape(
@@ -510,6 +595,9 @@ pub(super) fn encode_detached_selection(
                     .map_err(RegionSetFragmentDetachRejection::Word)
             }
             RegionSetDetachSelection::Immediate(word) => Ok(word),
+            RegionSetDetachSelection::PrivateMap(_) => {
+                Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
+            }
             _ => Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
         };
     };
@@ -742,13 +830,22 @@ fn detach_hybrid_postorder(
 
 pub(super) fn refresh_detach_traversal_after_collection(
     owner: &RegionSetOwner,
+    roots: &[ExecutionWord],
+    replacements: &[RegionSetDetachHybridReplacement],
     traversal: &mut RegionSetDetachTraversal,
 ) -> Result<(), RegionSetFragmentDetachRejection> {
     let source = LiveB5Source::open_region_set_detach(owner)
         .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+    let has_private_map_nodes = traversal
+        .nodes
+        .iter()
+        .any(|node| matches!(node.selection, RegionSetDetachSelection::PrivateMap(_)));
     traversal.index.clear();
     traversal.binary_carriers.clear();
     for (ordinal, node) in traversal.nodes.iter_mut().enumerate() {
+        if matches!(node.selection, RegionSetDetachSelection::PrivateMap(_)) {
+            continue;
+        }
         let decoded = node
             .selection
             .resident_word()?
@@ -818,6 +915,19 @@ pub(super) fn refresh_detach_traversal_after_collection(
         {
             return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
         }
+    }
+    if has_private_map_nodes {
+        let allocator = traversal.index.allocator().clone();
+        let refreshed = super::trace_region_set_detach_cohort_with_hybrid_replacements(
+            allocator,
+            &source,
+            roots,
+            RegionSetFragmentDetachFaultSelector::default(),
+            traversal.copy_literals,
+            Some((traversal, replacements)),
+        )?;
+        *traversal = refreshed;
+        return Ok(());
     }
     for node in &traversal.nodes {
         if let Some(RegionSetDetachBinaryMode::Alias {

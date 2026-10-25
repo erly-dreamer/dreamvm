@@ -1410,11 +1410,20 @@ impl ProcessKernel {
     ) -> Result<OwnedTerm, crate::spawn_child::ChildAdmissionError> {
         use crate::spawn_child::ChildAdmissionError as Error;
         fn detach(
-            dictionary: &[(dreamvm_term::ExecutionWord, dreamvm_term::ExecutionWord)],
+            dictionary: &dreamvm_term::ResidentProcessDictionary,
             heap: &mut dreamvm_gc::ProcessTermScope<'_>,
             term_lease: &dreamvm_term::SchedulerTermLease,
         ) -> Result<OwnedTerm, Error> {
-            for &(key, value) in dictionary {
+            let mut pairs = Vec::new();
+            pairs
+                .try_reserve_exact(dictionary.len())
+                .map_err(|_| Error::StartupMetadata)?;
+            heap.visit_process_dictionary_pairs(dictionary, |_, key, value| {
+                pairs.push((key, value));
+                Ok::<_, core::convert::Infallible>(())
+            })
+            .map_err(|_| Error::StartupMetadata)?;
+            for (key, value) in pairs {
                 let matches = heap
                     .with_term_ref(key, |term| term.atom_name_is("$ancestors"))
                     .map_err(|_| Error::StartupMetadata)?
@@ -1455,11 +1464,12 @@ impl ProcessKernel {
                 .ok_or(Error::RequesterGone)?;
             let result = lease
                 .with_rust_host_gc_scope(key, |process, mut heap, _store| {
-                    detach(
-                        process.native_process_dictionary(),
-                        &mut heap,
-                        state.term_domain_lease(),
-                    )
+                    match process.native_process_dictionary() {
+                        Some(dictionary) => {
+                            detach(dictionary, &mut heap, state.term_domain_lease())
+                        }
+                        None => Ok(OwnedTerm::portable_nil()),
+                    }
                 })
                 .map_err(|_| Error::StartupMetadata)?;
             lease.restore_origin().map_err(|_| Error::RequesterGone)?;
@@ -1497,11 +1507,12 @@ impl ProcessKernel {
                 .ok_or(Error::RequesterGone)?;
             let result = lease
                 .with_native_selected_action_gc_scope(|process, mut heap, _store, _action| {
-                    detach(
-                        process.native_process_dictionary(),
-                        &mut heap,
-                        state.term_domain_lease(),
-                    )
+                    match process.native_process_dictionary() {
+                        Some(dictionary) => {
+                            detach(dictionary, &mut heap, state.term_domain_lease())
+                        }
+                        None => Ok(OwnedTerm::portable_nil()),
+                    }
                 })
                 .map_err(|_| Error::StartupMetadata)?;
             lease.restore_origin().map_err(|_| Error::RequesterGone)?;

@@ -2794,6 +2794,27 @@ fn deferred_signal_conversion_preserves_count_token_roots_and_later_control() {
                 metadata: trace_metadata(),
             })),
         );
+        let deferred_epoch = inbox
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                InboxEntry::Signal(signal) => match signal.as_ref() {
+                    Signal::DeferredMessage {
+                        publication: Some(message),
+                        ..
+                    } => Some((message.priority, message.epoch.get())),
+                    _ => None,
+                },
+                InboxEntry::Message { .. } => None,
+            })
+            .expect("the accepted deferred publication retains its original epoch");
+        let frozen_frontier = inbox.literal_release_message_frontier();
+        let lane = if deferred_epoch.0 { 1 } else { 2 };
+        assert_eq!(
+            frozen_frontier[lane].map(|ordinal| ordinal.sequence()),
+            Some(deferred_epoch.1),
+            "a pending builder remains in the original accepted message prefix"
+        );
         assert_eq!(inbox.message_len(), 2 + usize::from(priority));
         assert_eq!(inbox.deferred_message_count, 1);
         assert_eq!(inbox.resident_root_counts(), (1 + usize::from(priority), 0));
@@ -2805,6 +2826,16 @@ fn deferred_signal_conversion_preserves_count_token_roots_and_later_control() {
             "only the original token label is a signal root"
         );
         publish_reserved_message(&mut inbox, 20, priority);
+        assert_eq!(
+            frozen_frontier[lane].map(|ordinal| ordinal.sequence()),
+            Some(deferred_epoch.1),
+            "the captured cutoff stays fixed after a later same-lane arrival"
+        );
+        assert!(
+            inbox.literal_release_message_frontier()[lane]
+                .is_some_and(|ordinal| ordinal.sequence() > deferred_epoch.1),
+            "a later same-lane arrival advances only the live frontier"
+        );
         inbox.push_signal(Signal::link(from));
         let (index, signal) = inbox
             .take_next_queued_signal(false)

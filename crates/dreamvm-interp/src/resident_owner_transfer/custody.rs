@@ -376,7 +376,7 @@ pub(crate) struct ProcessImplOwnerFlight {
     bif_table: Option<Arc<dreamvm_bif_erlang::BifTable>>,
     module_table: Option<Arc<ModuleDispatchTable>>,
     code_load_epoch: Option<Arc<CodeLoadEpoch>>,
-    pdict: Vec<(ProcessWord, ProcessWord)>,
+    pdict: dreamvm_term::ResidentProcessDictionary,
     resident_persistent_term:
         crate::resident_owner_transfer::Flight<Option<ResidentPersistentTermHolder>>,
     next_resident_persistent_term_generation: core::num::NonZeroU64,

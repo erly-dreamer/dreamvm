@@ -135,7 +135,8 @@ use dreamvm_process::{DebugFuture, LocalPidKey, ProcessServices, ResidentOps};
 use dreamvm_term::{
     ActivatedModuleLiteralSelection, ActivatedModuleLiteralSemanticCapability,
     ActivatedModuleLiteralTermRef, BinaryBuilder, BuiltTerm, CanonicalMapBuildBudget,
-    ExecutionWord, LexicalFconvF64, LexicalFunctionArityArgument, LexicalTermClass,
+    DecodedExecutionWord, ExecutionWord, LexicalFconvF64, LexicalFunctionArityArgument,
+    LexicalTermClass,
     ModuleLiteralValueBatchPreparationRejection, OwnedBinaryBytes, OwnedBitstringBytes, OwnedTerm,
     PreparedGetMapElementsSelectionBatch, PreparedLexicalSemanticOperandRef,
     PreparedLexicalSemanticPurpose, PreparedLexicalSemanticResult,
@@ -146,11 +147,13 @@ use dreamvm_term::{
     PreparedMapUpdateResidentSemanticRootNeed, PreparedMapUpdateSemanticPlanReceipt,
     PreparedMapUpdateSemanticPlanRejection, PreparedMapUpdateSourceKind,
     PreparedModuleLiteralValueBatch, PreparedResidentBinaryMatchSource,
-    PreparedResidentBinaryMatchValue, PreparedTermBuildPlan, RegionSetExactImmediate,
+    PreparedResidentBinaryMatchValue, PreparedTermBuildCohortPlan, PreparedTermBuildPlan,
+    RegionSetExactImmediate,
     RegionSetExactProbe, RegionSetFunMetadata, RegionSetListItem, RegionSetListVisit,
     RegionSetPinnedTerm, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-    RegionSetTermRef, RegionSetWritableAppendMode, ResidentBinaryMatchFlags, SchedulerTermLease,
-    TermBuilder,
+    RegionSetTermRef, RegionSetWritableAppendMode, ResidentBinaryMatchFlags,
+    ResidentProcessDictionary, ResidentProcessDictionaryCandidate,
+    ResidentProcessDictionaryEntry, SchedulerTermLease, TermBuilder,
 };
 use dreamvm_term::{AtomIndex, BifRef, Pid};
 use erly_symbols::Atom;
@@ -2594,10 +2597,8 @@ pub enum InterpreterExecutionRootRole {
     NativeIntegerY,
     /// Sealed native parent Y0 retained across a real yield.
     NativeIntegerParent,
-    /// Process-dictionary key.
-    ProcessDictionaryKey,
-    /// Process-dictionary value.
-    ProcessDictionaryValue,
+    /// One actual process-dictionary bucket root.
+    ProcessDictionaryBucket,
     /// Most recently caught stacktrace.
     CaughtStacktrace,
     /// Prebuilt result consumed only by a selected `catch_end` handler.
@@ -3649,102 +3650,25 @@ impl ProcessDictionaryOperation {
     }
 }
 
-/// One dictionary coordinate selected as a semantic result-build root.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProcessDictionaryBuildRoot {
-    Key(usize),
-    Value(usize),
-}
-
-#[derive(Clone, Copy, Debug)]
-enum ProcessDictionaryResultShape {
-    Undefined,
-    Existing,
-    Pairs(usize),
-    Keys(usize),
-}
-
-impl ProcessDictionaryResultShape {
-    fn prepare_plan(
-        self,
-        local_root_count: usize,
-    ) -> Result<PreparedTermBuildPlan, ResidentStatelessBifFailure> {
-        PreparedTermBuildPlan::build(local_root_count, move |builder, roots| {
-            let result = match self {
-                Self::Undefined => builder.atom(Atom::known("undefined"))?,
-                Self::Existing => builder.existing(
-                    roots
-                        .get(0)
-                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                )?,
-                Self::Pairs(pair_count) => {
-                    let mut list = builder.nil()?;
-                    for pair in (0..pair_count).rev() {
-                        let key = builder.existing(
-                            roots
-                                .get(pair * 2)
-                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                        )?;
-                        let value = builder.existing(
-                            roots
-                                .get(pair * 2 + 1)
-                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                        )?;
-                        let entry = builder.tuple(&[key, value])?;
-                        list = builder.cons(entry, list)?;
-                    }
-                    list
-                }
-                Self::Keys(key_count) => {
-                    let mut list = builder.nil()?;
-                    for key in (0..key_count).rev() {
-                        let key = builder.existing(
-                            roots
-                                .get(key)
-                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                        )?;
-                        list = builder.cons(key, list)?;
-                    }
-                    list
-                }
-            };
-            builder.select_result(result)
-        })
-        .map_err(|rejection| match rejection {
-            RegionSetTermBuildRejection::Allocation => {
-                ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation
-            }
-            _ => ResidentStatelessBifFailure::TerminalInstall,
-        })
-    }
-}
-
 /// Prepared semantic result for one process-dictionary holder.
 #[doc(hidden)]
 #[must_use = "a prepared process-dictionary result must publish exactly once"]
 pub struct PreparedResidentProcessDictionary {
     target: PreparedResidentProcessDictionaryTarget,
     plan: PreparedTermBuildPlan,
-    roots: Box<[ProcessDictionaryBuildRoot]>,
+    pins: Vec<RegionSetPinnedTerm>,
 }
 
 impl PreparedResidentProcessDictionary {
-    /// Exact dictionary roots used by the semantic result build.
-    #[must_use]
-    pub fn roots(&self) -> &[ProcessDictionaryBuildRoot] {
-        &self.roots
-    }
-
-    /// Consume the prepared semantic plan while preserving its commit credit.
+    /// Consume the semantic plan, exact source pins and mutation credit.
     pub fn into_parts(
         self,
     ) -> (
         PreparedResidentProcessDictionaryTarget,
         PreparedTermBuildPlan,
-        Box<[ProcessDictionaryBuildRoot]>,
+        Vec<RegionSetPinnedTerm>,
     ) {
-        (self.target, self.plan, self.roots)
+        (self.target, self.plan, self.pins)
     }
 }
 
@@ -3755,7 +3679,11 @@ pub struct PreparedResidentProcessDictionaryTarget {
     generation: core::num::NonZeroU64,
     bif: BifRef,
     operation: ProcessDictionaryOperation,
-    matched: Option<usize>,
+    matched: Option<(usize, usize)>,
+    candidate: Option<ResidentProcessDictionaryCandidate>,
+    immediate_replace: bool,
+    unlink_position: Option<usize>,
+    new_route: Option<(usize, usize)>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -3992,14 +3920,13 @@ impl ResidentSelectValResultPartition<'_> {
 impl InterpreterExecutionRootRole {
     /// Every role in exact ordinal order.
     #[doc(hidden)]
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 32] = [
         Self::XRegister,
         Self::YStack,
         Self::NativeIntegerX,
         Self::NativeIntegerY,
         Self::NativeIntegerParent,
-        Self::ProcessDictionaryKey,
-        Self::ProcessDictionaryValue,
+        Self::ProcessDictionaryBucket,
         Self::CaughtStacktrace,
         Self::CaughtCatchValue,
         Self::Exception,
@@ -4605,7 +4532,7 @@ pub struct ProcessImpl {
     /// exists between process construction and first dispatch.
     pub code_load_epoch: Option<Arc<CodeLoadEpoch>>,
 
-    pdict: Vec<(ProcessWord, ProcessWord)>,
+    pdict: dreamvm_term::ResidentProcessDictionary,
     /// One table-owned selected persistent-term transaction at the current call.
     resident_persistent_term: Option<ResidentPersistentTermHolder>,
 
@@ -6605,7 +6532,7 @@ impl ProcessImpl {
 
             pending_dynamic_apply_ready_result: None,
             pending_module_activation_retry: None,
-            pdict: Vec::new(),
+            pdict: dreamvm_term::ResidentProcessDictionary::default(),
 
             resident_persistent_term: None,
 
@@ -7117,10 +7044,9 @@ impl ProcessImpl {
                 }
             }
         }
-        for (key, value) in &mut self.pdict {
-            visit(InterpreterExecutionRootRole::ProcessDictionaryKey, key);
-            visit(InterpreterExecutionRootRole::ProcessDictionaryValue, value);
-        }
+        self.pdict.visit_roots_mut(|bucket| {
+            visit(InterpreterExecutionRootRole::ProcessDictionaryBucket, bucket);
+        });
 
         if let Some(source) = self.resident_introspect_source.as_mut() {
             visit(
@@ -7699,8 +7625,8 @@ impl ProcessImpl {
                 bank.live_y.count_ones() as usize;
             counts[InterpreterExecutionRootRole::NativeIntegerParent as usize] += parents;
         });
-        counts[InterpreterExecutionRootRole::ProcessDictionaryKey as usize] = self.pdict.len();
-        counts[InterpreterExecutionRootRole::ProcessDictionaryValue as usize] = self.pdict.len();
+        counts[InterpreterExecutionRootRole::ProcessDictionaryBucket as usize] =
+            self.pdict.used_slots();
 
         {
             counts[InterpreterExecutionRootRole::ResidentIntrospectSource as usize] =

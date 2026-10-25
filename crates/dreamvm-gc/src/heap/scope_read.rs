@@ -669,6 +669,7 @@ impl ProcessTermScope<'_> {
         self.unpack_built_tuple_into(built, &mut words)?;
         Ok(words.map(|word| ProcessBuiltTerm {
             fragment_words: 0,
+            fragment_span: None,
             cohort_outputs: None,
             word,
             _thread_bound: core::marker::PhantomData,

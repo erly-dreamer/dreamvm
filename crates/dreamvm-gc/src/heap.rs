@@ -47,6 +47,7 @@ use crate::rootset::Rootset;
 use crate::stats::GcStats;
 
 mod collection;
+mod scope_dictionary;
 mod fence;
 mod literal_area_scan;
 pub use literal_area_scan::literal_area_gc_need_check_reductions;

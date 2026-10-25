@@ -1020,6 +1020,7 @@ const fn inbox_signal_root_kind(kind: SignalExecutionRootKind) -> InboxRootKind 
 #[doc(hidden)]
 pub struct InboxFragmentRootAuthority<'inbox> {
     matched_fragments: &'inbox mut Vec<InboxFragmentSpan>,
+    queued_fragment_spans: usize,
 }
 
 impl InboxFragmentRootAuthority<'_> {
@@ -1030,7 +1031,10 @@ impl InboxFragmentRootAuthority<'_> {
     /// Reserve custody for one incoming Fragment before its publication.
     #[doc(hidden)]
     pub fn try_reserve_matched_fragment_slot(&mut self) -> Result<(), ()> {
-        self.matched_fragments.try_reserve(1).map_err(|_| ())
+        let additional = self.queued_fragment_spans.checked_add(1).ok_or(())?;
+        self.matched_fragments
+            .try_reserve(additional)
+            .map_err(|_| ())
     }
 
     /// Borrow one matched fragment in OTP scan order.
@@ -1039,7 +1043,10 @@ impl InboxFragmentRootAuthority<'_> {
         &self,
         ordinal: usize,
     ) -> Option<(&dreamvm_term::RegionSetLiteralAreaFragmentSpan, usize)> {
-        let index = self.matched_fragments.len().checked_sub(ordinal.checked_add(1)?)?;
+        let index = self
+            .matched_fragments
+            .len()
+            .checked_sub(ordinal.checked_add(1)?)?;
         let fragment = self.matched_fragments.get(index)?;
         Some((&fragment.source, fragment.semantic_words))
     }
@@ -2128,42 +2135,60 @@ impl Inbox {
         (payloads, labels)
     }
 
-    /// Capture the exclusive end of each message lane at signal publication.
+    /// Capture the last accepted publication in each message lane.
     ///
     /// The release signal keeps this fixed snapshot while it waits in the
     /// Inbox, so messages published later cannot join its unread prefix. The
-    /// ordinal spaces follow each lane's append order, including deferred
-    /// message parts.
+    /// sequence is the original Inbox publication epoch. Comparing sequences
+    /// includes every deferred part materialized from the same accepted
+    /// publication without manufacturing a one-past epoch at exhaustion.
     #[doc(hidden)]
     pub fn literal_release_message_frontier(
         &self,
-    ) -> [dreamvm_term::RegionSetLiteralMessageOrdinal; 3] {
+    ) -> [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3] {
         use dreamvm_term::{RegionSetLiteralMessageLane as Lane, RegionSetLiteralMessageOrdinal};
 
-        let mut latest = [None; 3];
+        let mut latest: [Option<RegionSetLiteralMessageOrdinal>; 3] = [None; 3];
         self.visit_message_root_cohorts(|lane, ordinal, _, _, _| {
             let lane = match lane {
                 Lane::SameOwner => 0,
                 Lane::Priority => 1,
                 Lane::Ordinary => 2,
             };
-            latest[lane] = Some(
-                latest[lane].map_or(ordinal, |prior: RegionSetLiteralMessageOrdinal| {
-                    prior.max(ordinal)
-                }),
-            );
+            let sequence = ordinal.sequence();
+            if latest[lane].is_none_or(|prior| sequence > prior.sequence()) {
+                latest[lane] = Some(RegionSetLiteralMessageOrdinal::new(sequence, 0));
+            }
         });
-        let after_latest = |ordinal: RegionSetLiteralMessageOrdinal| {
-            ordinal.part().checked_add(1).map_or_else(
-                || RegionSetLiteralMessageOrdinal::new(ordinal.sequence().saturating_add(1), 0),
-                |part| RegionSetLiteralMessageOrdinal::new(ordinal.sequence(), part),
-            )
-        };
-        [
-            RegionSetLiteralMessageOrdinal::new(self.same_owner_next_ordinal, 0),
-            latest[1].map_or(RegionSetLiteralMessageOrdinal::new(0, 0), after_latest),
-            latest[2].map_or(RegionSetLiteralMessageOrdinal::new(0, 0), after_latest),
-        ]
+        // Same-owner slots receive their ordinal before their payload reaches
+        // this visitor. Freeze the last slot already reserved at this signal
+        // publication point so an in-flight completion stays in the prefix.
+        if let Some(sequence) = self.same_owner_next_ordinal.checked_sub(1) {
+            latest[0] = Some(RegionSetLiteralMessageOrdinal::new(sequence, 0));
+        }
+
+        // A publication-converted deferred signal already owns a message in
+        // its original lane and epoch while its resident builder is pending.
+        // Include that epoch now so later materialization cannot fall outside
+        // the original release prefix.
+        for entry in &self.entries {
+            let InboxEntry::Signal(signal) = entry else {
+                continue;
+            };
+            let Signal::DeferredMessage {
+                publication: Some(message),
+                ..
+            } = signal.as_ref()
+            else {
+                continue;
+            };
+            let lane = if message.priority { 1 } else { 2 };
+            let sequence = message.epoch.get();
+            if latest[lane].is_none_or(|prior| sequence > prior.sequence()) {
+                latest[lane] = Some(RegionSetLiteralMessageOrdinal::new(sequence, 0));
+            }
+        }
+        latest
     }
 
     /// Visit exact message root coordinates and semantic attached extents in
@@ -2186,7 +2211,7 @@ impl Inbox {
             if arrival.payload.is_some() {
                 visit(
                     dreamvm_term::RegionSetLiteralMessageLane::SameOwner,
-                    dreamvm_term::RegionSetLiteralMessageOrdinal::new(arrival.ordinal, 0),
+                    dreamvm_term::RegionSetLiteralMessageOrdinal::new(arrival.ordinal(), 0),
                     payloads,
                     None,
                     usize::try_from(self.same_owner_arrival_fragment_words_at(slot_index))
@@ -3236,6 +3261,7 @@ impl Inbox {
             usize,
         ),
     ) -> InboxFragmentRootAuthority<'roots> {
+        let queued_fragment_spans = self.literal_area_fragment_span_counts().0;
         let mut expected_signal_roots = 0usize;
         self.resident_signal_root_counts(|_| {
             expected_signal_roots = expected_signal_roots
@@ -3247,6 +3273,7 @@ impl Inbox {
             publication_identity,
             entries,
             same_owner_arrivals,
+            same_owner_next_ordinal,
             priority_messages,
             save_ptr,
             priority_save_ptr,
@@ -3267,6 +3294,7 @@ impl Inbox {
         let _: &mut Option<crate::SeqTraceResetGeneration> = seq_trace_generation;
         let _: &mut InboxPublicationIdentity = publication_identity;
         let _: &mut VecDeque<InboxEntry> = entries;
+        let _: &mut u64 = same_owner_next_ordinal;
         let _: &mut VecDeque<InboxEntry> = priority_messages;
         let _: &mut usize = save_ptr;
         let _: &mut usize = priority_save_ptr;
@@ -3360,7 +3388,24 @@ impl Inbox {
             visited_roots,
             "resident inbox root census drifted from the complete execution-word visitor"
         );
-        InboxFragmentRootAuthority { matched_fragments }
+        InboxFragmentRootAuthority {
+            matched_fragments,
+            queued_fragment_spans,
+        }
+    }
+
+    /// Reserve matched-fragment custody for one incoming message whose exact
+    /// destination placement has already selected Fragment storage.
+    #[doc(hidden)]
+    pub(crate) fn try_reserve_next_matched_fragment_slot(&mut self) -> Result<(), ()> {
+        let additional = self
+            .literal_area_fragment_span_counts()
+            .0
+            .checked_add(1)
+            .ok_or(())?;
+        self.matched_fragments
+            .try_reserve(additional)
+            .map_err(|_| ())
     }
 
     /// Count exact queued and matched attached-fragment holders before a
@@ -3719,6 +3764,30 @@ impl Inbox {
                 Some(*sig)
             }
             InboxEntry::Message { .. } => unreachable!("position matched a Signal"),
+        }
+    }
+
+    /// Whether the next selected non-message signal opens the OTP raw-count
+    /// receipt. The owner uses this read-only probe to admit the cold receipt
+    /// before removing the signal or committing its effect.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn next_signal_needs_otp_count_receipt(&self, encode_fenced: bool) -> bool {
+        self.first_signal_from_floor(encode_fenced)
+            .is_some_and(|signal| signal.otp_selected_outer_count_units() != 0)
+    }
+
+    /// Return the exact queued system-task kind for preadmitting its existing
+    /// task holder before the ordered signal is removed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn next_signal_selected_system_task_kind(
+        &self,
+        encode_fenced: bool,
+    ) -> Option<crate::SystemTaskKind> {
+        match self.first_signal_from_floor(encode_fenced)? {
+            Signal::SystemTask { kind, .. } => Some(kind.clone()),
+            _ => None,
         }
     }
 

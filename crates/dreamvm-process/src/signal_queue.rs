@@ -463,7 +463,7 @@ pub enum Signal {
         kind: crate::RuntimeLiteralReleaseKind,
         /// Exact message prefixes that precede this signal in the receiver.
         /// The Inbox fills this once at signal publication.
-        frontier: Option<[dreamvm_term::RegionSetLiteralMessageOrdinal; 3]>,
+        frontier: Option<[Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3]>,
         /// Move-only acknowledgement completed after copy or postheap close.
         completion: crate::LiteralReleaseCompletionReceipt,
     },
@@ -673,6 +673,28 @@ pub(crate) enum SignalExecutionRootKind {
 }
 
 impl Signal {
+    /// The common OTP signal-handler outer unit for this selected source.
+    /// A zero result marks a DREAM-only transport with no OTP signal debit.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn otp_selected_outer_count_units(&self) -> u64 {
+        match self {
+            Self::Exit { .. }
+            | Self::Monitor { .. }
+            | Self::Demonitor { .. }
+            | Self::Link { .. }
+            | Self::Unlink { .. }
+            | Self::UnlinkAck { .. }
+            | Self::SystemTask { .. }
+            | Self::ProcessFlagRequest { .. }
+            | Self::ProcessBooleanQuery {
+                query: crate::ProcessBooleanQuery::Alive,
+                ..
+            } => 1,
+            _ => 0,
+        }
+    }
+
     /// Create a link signal without inherited process tracing.
     #[must_use]
     pub fn link(from: Pid) -> Self {
@@ -789,10 +811,13 @@ impl Signal {
             Self::LiteralRelease {
                 area,
                 kind,
+                frontier,
                 completion,
             } => {
                 let _: &dreamvm_term::ResidentLiteralArea = area;
                 let _: &crate::RuntimeLiteralReleaseKind = kind;
+                let _: &Option<[Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3]> =
+                    frontier;
                 let _: &crate::LiteralReleaseCompletionReceipt = completion;
             }
             Self::SelectedTraceChange { request } => {

@@ -222,7 +222,7 @@ pub struct SelectedIntrospectDictionarySnapshot {
 /// pinned in the original heap, including allocation refusal.
 #[doc(hidden)]
 pub fn prepare_process_dictionary_introspection(
-    dictionary_words: &[(ExecutionWord, ExecutionWord)],
+    source: &ResidentProcessDictionary,
     scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     parsed: &SelectedIntrospectParsedRequest,
     pins: &mut Vec<dreamvm_term::RegionSetPinnedTerm>,
@@ -234,6 +234,22 @@ pub fn prepare_process_dictionary_introspection(
     let wants_label = parsed.keys.iter().any(
         |key| matches!(key, SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "label"),
     );
+    let wants_lookup = parsed
+        .keys
+        .iter()
+        .any(|key| matches!(key, SelectedIntrospectParsedKey::DictionaryLookup { .. }));
+    let mut dictionary_words = Vec::new();
+    if (!sensitive && (wants_dictionary || wants_lookup)) || wants_label {
+        dictionary_words
+            .try_reserve_exact(source.len())
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        scope
+            .visit_process_dictionary_pairs(source, |_, key, value| {
+                dictionary_words.push((key, value));
+                Ok::<(), core::convert::Infallible>(())
+            })
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+    }
     let mut dictionary = Vec::new();
     let mut label_pin = None;
     if (!sensitive && wants_dictionary) || wants_label {
@@ -242,7 +258,7 @@ pub fn prepare_process_dictionary_introspection(
                 .try_reserve_exact(dictionary_words.len())
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         }
-        for (key, value) in dictionary_words {
+        for (key, value) in &dictionary_words {
             let is_label = wants_label
                 && scope
                     .with_term_ref(*key, |key| key.as_atom())
@@ -298,7 +314,7 @@ pub fn prepare_process_dictionary_introspection(
             let lookup = pins
                 .get(*key_pin)
                 .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-            for (candidate, value) in dictionary_words {
+            for (candidate, value) in &dictionary_words {
                 let equal = scope
                     .with_pinned_term_ref_pair(lookup, *candidate, |lookup, candidate| {
                         lookup.exact_equal(&candidate)

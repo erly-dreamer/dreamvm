@@ -335,7 +335,12 @@ impl RegionSetOwner {
             return Ok(0);
         }
         let work_charged = session.root_count();
-        refresh_detach_traversal_after_collection(self, &mut session.traversal)?;
+        refresh_detach_traversal_after_collection(
+            self,
+            &session.roots,
+            &session.hybrid.replacements,
+            &mut session.traversal,
+        )?;
         if let Some(current) = &mut session.hybrid.current {
             let source = [session
                 .traversal
@@ -1228,6 +1233,32 @@ impl RegionSetOwner {
         reason = "all sources must retire on rejection and the typed failure returns exact owner authority"
     )]
     pub(super) fn install_multi_fragment_copy_with_output(
+        self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        transits: Vec<FragmentHeapCopyTransit>,
+        output_plan: MultiFragmentOutputPlan,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        import_faults: &OwnedTermImportBatchFaultSelector,
+    ) -> Result<MultiFragmentHeapCopySuccess, MultiFragmentHeapCopyFailure> {
+        self.install_multi_fragment_copy_with_output_with_fragment_slot(
+            lease,
+            existing_roots,
+            transits,
+            output_plan,
+            binary_vheap_base,
+            import_faults,
+            None,
+        )
+    }
+
+    #[allow(
+        clippy::unnecessary_fold,
+        clippy::result_large_err,
+        clippy::too_many_arguments,
+        reason = "source retirement and precommit fragment custody join the same import transaction"
+    )]
+    pub(super) fn install_multi_fragment_copy_with_output_with_fragment_slot(
         mut self,
         lease: &SchedulerTermLease,
         existing_roots: Box<[ExecutionWord]>,
@@ -1235,6 +1266,9 @@ impl RegionSetOwner {
         mut output_plan: MultiFragmentOutputPlan,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         import_faults: &OwnedTermImportBatchFaultSelector,
+        mut reserve_fragment_slot: Option<
+            &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
+        >,
     ) -> Result<MultiFragmentHeapCopySuccess, MultiFragmentHeapCopyFailure> {
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.fragment_copy_attempts += 1);
@@ -1364,6 +1398,28 @@ impl RegionSetOwner {
                     .then_some(B5RetirementIncident::FragmentSource),
             });
         }
+        let fragment_span = match self
+            .prepare_import_fragment_span(&prepared)
+            .and_then(|span| {
+                if span.is_some()
+                    && let Some(reserve) = reserve_fragment_slot.as_deref_mut()
+                {
+                    reserve().map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                }
+                Ok(span)
+            }) {
+            Ok(span) => span,
+            Err(rejection) => {
+                drop(prepared);
+                let retirement_incident = Self::retire_fragment_copy_sources(sources);
+                return Err(MultiFragmentHeapCopyFailure {
+                    owner: self,
+                    rejection,
+                    retirement_incident: retirement_incident
+                        .then_some(B5RetirementIncident::FragmentSource),
+                });
+            }
+        };
         #[cfg(test)]
         if copy_faults.panics_on_source_retirement() {
             arm_fragment_heap_copy_retire_panic_for_test();
@@ -1416,8 +1472,85 @@ impl RegionSetOwner {
             replacement_old_binary_words,
             retirement_incident: retirement_incident.or(source_incident),
             placed_in_fragment,
+            fragment_span,
             heap_observation_workspace,
         })
+    }
+
+    fn prepare_import_fragment_span(
+        &self,
+        prepared: &PreparedFragmentCopy,
+    ) -> Result<Option<RegionSetLiteralAreaFragmentSpan>, FragmentHeapCopyRejection> {
+        let mut cold_loci = BuildVec::new_in(capture_allocator());
+        let (generation, layout_generation, direct_start, direct_end) = match prepared {
+            PreparedFragmentCopy::Replacement(prepared) => {
+                if prepared.placement != HeapObjectPlacement::Fragment
+                    || prepared.imported_allocation_words == 0
+                {
+                    return Ok(None);
+                }
+                let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
+                let candidate = LiveB5Source::open(&prepared.candidate)
+                    .map_err(map_fragment_relocation_rejection)?;
+                let count = candidate
+                    .descriptor
+                    .cold_len
+                    .checked_sub(source.descriptor.cold_len)
+                    .ok_or(FragmentHeapCopyRejection::Destination)?;
+                cold_loci
+                    .try_reserve_exact(count)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                for index in source.descriptor.cold_len..candidate.descriptor.cold_len {
+                    let (slot, _, _) = candidate
+                        .record_pointer(index)
+                        .map_err(map_fragment_relocation_rejection)?;
+                    cold_loci.push((index, slot.generation));
+                }
+                (
+                    candidate.marker().generation(),
+                    candidate.core.layout_generation,
+                    source.descriptor.young_len,
+                    candidate.descriptor.young_len,
+                )
+            }
+            PreparedFragmentCopy::DirectGraphAppend(prepared) => {
+                if prepared.tail.placement != HeapObjectPlacement::Fragment
+                    || prepared.imported_allocation_words == 0
+                {
+                    return Ok(None);
+                }
+                let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
+                cold_loci
+                    .try_reserve_exact(prepared.tail.records.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                cold_loci.extend(
+                    prepared
+                        .tail
+                        .records
+                        .iter()
+                        .map(|(record, _, slot)| (record.index, slot.generation)),
+                );
+                (
+                    source.marker().generation(),
+                    source.core.layout_generation,
+                    prepared.tail.descriptor.young_len,
+                    prepared.tail.young_end,
+                )
+            }
+            PreparedFragmentCopy::EmptyMapAppend(_) => return Ok(None),
+        };
+        let count = cold_loci.len();
+        let cold_loci = finish_exact_build_box(cold_loci, count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        RegionSetLiteralAreaFragmentSpan::from_committed_tail(
+            generation,
+            layout_generation,
+            direct_start,
+            direct_end,
+            cold_loci,
+        )
+        .map(Some)
+        .map_err(|_| FragmentHeapCopyRejection::Allocation)
     }
 
     #[allow(

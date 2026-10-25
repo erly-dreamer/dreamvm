@@ -1625,6 +1625,7 @@ impl ProcessKernel {
         request_id: dreamvm_process::ResidentSignalRoot,
         kind: SystemTaskKind,
         allow_completion: bool,
+        signal_outer_count_units: u64,
     ) -> SelectedSystemTaskService {
         // Fold later GC signals without changing the collection already
         // retained by this exact task. Continue folding so fatal signals behind
@@ -1642,6 +1643,9 @@ impl ProcessKernel {
                     kind,
                     defer_collection,
                 );
+                // This queued carrier is the OTP RPC route. Its callback
+                // reports one reduction before the task's later GC/code work.
+                process.add_signal_count_units(4 + signal_outer_count_units);
             })
             .is_some();
         if !accepted {

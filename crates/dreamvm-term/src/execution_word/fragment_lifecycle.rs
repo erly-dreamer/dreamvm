@@ -4284,7 +4284,12 @@ impl OwnedTerm {
         Ok(prepared)
     }
 
-    pub(super) fn prepare_same_vm_process_import_batch_borrowed<ResolveError>(
+    /// Prepare borrowed sources while their original owner retains retry custody.
+    ///
+    /// # Errors
+    /// Returns source qualification, atom resolution or allocation refusal.
+    #[doc(hidden)]
+    pub fn prepare_same_vm_process_import_batch_borrowed<ResolveError>(
         terms: &[Self],
         mut resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<PreparedOwnedTermImportBatch, OwnedTermImportBatchPreparationRejection<ResolveError>>
@@ -6254,8 +6259,9 @@ struct ResidentLiteralAreaAdmissionState {
     outstanding: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum ResidentLiteralAreaPublicationState {
+    #[default]
     Prepared,
     Live,
     Retiring,
@@ -6300,8 +6306,6 @@ impl ResidentLiteralAreaAdmission {
         &self.area
     }
 
-    /// Consume the in-flight claim after the resident binding is published.
-    #[must_use]
     /// Release the transient admission after the destination holder and
     /// publication boundary have either committed or fully rolled back.
     ///

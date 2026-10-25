@@ -14222,10 +14222,8 @@ impl ReservedProcess {
         native_type: &'static str,
     ) -> Result<(), ()> {
         let native_parent = parent.as_ref().map(|(pid, _, _)| pid.clone());
-        let process = stored_process_mut(&mut self.process);
+        let (process, heap) = (&mut self.process.process, &mut self.process.heap);
         process.prepare_native_process_dictionary()?;
-        let mut dictionary = Vec::new();
-        dictionary.try_reserve_exact(2).map_err(|_| ())?;
         let mut owned = Vec::new();
         let parent_identity = if let Some((pid, name, ancestors)) = parent {
             owned.try_reserve_exact(1).map_err(|_| ())?;
@@ -14234,6 +14232,55 @@ impl ReservedProcess {
         } else {
             None
         };
+        let proof = dreamvm_term::execution_word_proof();
+        let ancestors_atom = atom_table.intern("$ancestors").map_err(|_| ())?;
+        let initial_call_atom = atom_table.intern("$initial_call").map_err(|_| ())?;
+        let ancestors_key = proof.atom(ancestors_atom.index()).map_err(|_| ())?;
+        let initial_call_key = proof.atom(initial_call_atom.index()).map_err(|_| ())?;
+        let (ancestors_hash, initial_call_hash) = heap.with_term_scope(|mut scope| {
+            Ok::<_, ()>((
+                scope
+                    .process_dictionary_key_hash(ancestors_key)
+                    .map_err(|_| ())?,
+                scope
+                    .process_dictionary_key_hash(initial_call_key)
+                    .map_err(|_| ())?,
+            ))
+        })?;
+        const INITIAL_SLOTS: usize = 8;
+        let ancestors_bucket = dreamvm_term::ResidentProcessDictionary::index_for_slots(
+            INITIAL_SLOTS,
+            ancestors_hash,
+        )
+        .ok_or(())?;
+        let initial_call_bucket = dreamvm_term::ResidentProcessDictionary::index_for_slots(
+            INITIAL_SLOTS,
+            initial_call_hash,
+        )
+        .ok_or(())?;
+        let mut changed_buckets = Vec::new();
+        changed_buckets.try_reserve_exact(2).map_err(|_| ())?;
+        if ancestors_bucket == initial_call_bucket {
+            changed_buckets.push(ancestors_bucket);
+        } else if ancestors_bucket < initial_call_bucket {
+            changed_buckets.extend([ancestors_bucket, initial_call_bucket]);
+        } else {
+            changed_buckets.extend([initial_call_bucket, ancestors_bucket]);
+        }
+        let mut candidate = {
+            let dictionary = process.native_process_dictionary_mut().ok_or(())?;
+            if dictionary.used_slots() != 0 || !dictionary.is_empty() {
+                return Err(());
+            }
+            dictionary
+                .prepare_candidate(proof.nil(), INITIAL_SLOTS, 2, &changed_buckets)
+                .map_err(|_| ())?
+        };
+        let mut bucket_roots = Vec::new();
+        bucket_roots
+            .try_reserve_exact(changed_buckets.len())
+            .map_err(|_| ())?;
+        bucket_roots.resize(changed_buckets.len(), proof.nil());
         let plan = dreamvm_term::PreparedTermBuildPlan::build(owned.len(), |builder, roots| {
             let ancestors = if let Some((pid, name)) = parent_identity {
                 let parent = if let Some(name) = name {
@@ -14256,11 +14303,21 @@ impl ReservedProcess {
             let function = builder.atom(erly_symbols::Atom::known(native_type))?;
             let arity = builder.small(0)?;
             let initial = builder.tuple(&[module, function, arity])?;
-            let result = builder.tuple(&[key_ancestors, ancestors, key_initial, initial])?;
+            let ancestors_entry = builder.tuple(&[key_ancestors, ancestors])?;
+            let initial_call_entry = builder.tuple(&[key_initial, initial])?;
+            let result = if ancestors_bucket == initial_call_bucket {
+                let tail = builder.cons(initial_call_entry, builder.nil()?)?;
+                let collision = builder.cons(ancestors_entry, tail)?;
+                builder.tuple(&[collision])?
+            } else if ancestors_bucket < initial_call_bucket {
+                builder.tuple(&[ancestors_entry, initial_call_entry])?
+            } else {
+                builder.tuple(&[initial_call_entry, ancestors_entry])?
+            };
             builder.select_result(result)
         })
         .map_err(|_| ())?;
-        let fields = self.process.heap.with_term_scope(|mut scope| {
+        heap.with_term_scope(|mut scope| {
             let commit = scope
                 .prepare_same_vm_owned_term_term_build(
                     term_lease,
@@ -14278,16 +14335,22 @@ impl ReservedProcess {
             if incident {
                 return Err(());
             }
-            let mut fields = [scope.nil(); 4];
             scope
-                .unpack_built_tuple_into(built, &mut fields)
-                .map_err(|_| ())?;
-            Ok(fields)
+                .unpack_built_tuple_into(built, &mut bucket_roots)
+                .map_err(|_| ())
         })?;
-        dictionary.push((fields[0], fields[1]));
-        dictionary.push((fields[2], fields[3]));
-        let process = stored_process_mut(&mut self.process);
-        process.restore_native_process_dictionary(dictionary);
+        for (ordinal, root) in bucket_roots.into_iter().enumerate() {
+            candidate
+                .publish_changed_root(ordinal, root)
+                .map_err(|_| ())?;
+        }
+        candidate
+            .commit(
+                process
+                    .native_process_dictionary_mut()
+                    .expect("native dictionary storage remains preadmitted"),
+            )
+            .map_err(|_| ())?;
         process.parent = native_parent;
         Ok(())
     }

@@ -684,7 +684,7 @@ impl ProcessKernel {
             | Ok(Step::Empty)
             | Ok(Step::Waiting)
             | Ok(Step::DeadTarget)
-            | Ok(Step::Target(Attempt::Accepted(LiteralReleaseTargetAttempt::Accepted))) => {}
+            | Ok(Step::Target(LiteralReleaseTargetAttempt::Accepted)) => {}
             Ok(Step::Complete(area)) => {
                 if let Err(incident) =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(area)))
@@ -692,16 +692,13 @@ impl ProcessKernel {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
             }
-            Ok(Step::Target(Attempt::Accepted(LiteralReleaseTargetAttempt::Incident(
-                incident,
-            ))))
-            | Ok(Step::Target(Attempt::Retry(LiteralReleaseTargetAttempt::Incident(incident)))) => {
+            Ok(Step::Target(LiteralReleaseTargetAttempt::Incident(incident))) => {
                 crate::host_attachment::retire_panic_contained(incident);
             }
-            Ok(Step::Target(Attempt::Retry(LiteralReleaseTargetAttempt::Retry(carrier)))) => {
+            Ok(Step::Target(LiteralReleaseTargetAttempt::Retry(carrier))) => {
                 drop(carrier);
             }
-            Ok(Step::Target(Attempt::Retry(LiteralReleaseTargetAttempt::Delivery(delivery)))) => {
+            Ok(Step::Target(LiteralReleaseTargetAttempt::Delivery(delivery))) => {
                 if let Some(incident) = retire_selected_send_values(delivery) {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
@@ -1424,10 +1421,7 @@ impl ProcessKernel {
                     _ => unreachable!(),
                 };
                 let _ = lease.restore_origin();
-                if matches!(
-                    &outcome,
-                    ResidentSignalFoldSliceOutcome::Installed { .. }
-                ) {
+                if matches!(&outcome, ResidentSignalFoldSliceOutcome::Installed { .. }) {
                     self.with_resident_mut(pid, |process| process.add_signal_count_units(1));
                 }
                 outcome
@@ -1667,10 +1661,7 @@ impl ProcessKernel {
         );
         lease.finish_parked();
         let outcome = result.unwrap_or(ResidentSignalFoldSliceOutcome::Retry);
-        if matches!(
-            &outcome,
-            ResidentSignalFoldSliceOutcome::Installed { .. }
-        ) {
+        if matches!(&outcome, ResidentSignalFoldSliceOutcome::Installed { .. }) {
             self.with_resident_mut(pid, |process| process.add_signal_count_units(1));
         }
         outcome
@@ -3663,10 +3654,50 @@ impl ProcessKernel {
                 Some(Ok(prepared)) => prepared,
                 Some(Err(())) | None => break,
             };
+            let needs_signal_count_receipt = self
+                .with_resident(pid, |process| {
+                    process
+                        .inbox
+                        .next_signal_needs_otp_count_receipt(encode_fenced)
+                })
+                .unwrap_or(false);
+            if needs_signal_count_receipt
+                && self
+                    .with_resident_mut(pid, Process::try_prepare_signal_count_units)
+                    .is_none_or(|result| result.is_err())
+            {
+                // The source still occupies its original inbox slot. Retry
+                // admission before removal or any externally visible effect.
+                break;
+            }
+            let selected_system_task_kind = self
+                .with_resident(pid, |process| {
+                    process
+                        .inbox
+                        .next_signal_selected_system_task_kind(encode_fenced)
+                })
+                .flatten();
+            if let Some(kind) = &selected_system_task_kind
+                && self
+                    .with_resident_mut(pid, |process| {
+                        process.try_reserve_selected_taskless_system_task(kind)
+                    })
+                    .is_none_or(|result| result.is_err())
+            {
+                // Keep the original RPC signal in its slot until its pending
+                // task destination has exact capacity.
+                break;
+            }
             let signal = self
                 .with_resident_mut(pid, |process| process.next_signal(encode_fenced))
                 .flatten();
             let Some(signal) = signal else { break };
+            let signal_outer_count_units = signal.otp_selected_outer_count_units();
+            debug_assert_eq!(
+                signal_outer_count_units != 0,
+                needs_signal_count_receipt,
+                "the preadmitted signal source remains at the original front"
+            );
             progressed = true;
             #[cfg(feature = "beam")]
             if let Some(progress) = service_progress.as_deref_mut() {
@@ -3682,7 +3713,9 @@ impl ProcessKernel {
                     );
                     // handle_exit_signal contributes its entry and terminating
                     // exit units, followed by the incoming-signal arm unit.
-                    self.with_resident_mut(pid, |process| process.add_signal_count_units(3));
+                    self.with_resident_mut(pid, |process| {
+                        process.add_signal_count_units(signal_outer_count_units + 2)
+                    });
                     self.retain_selected_signal_exit_for_scheduler(&resident_pid, reason);
                     break;
                 }
@@ -3706,7 +3739,7 @@ impl ProcessKernel {
                         process.record_incoming_monitor(ref_id, by, registered_name);
                         // OTP's monitor arm adds two units before the common
                         // incoming-signal arm unit.
-                        process.add_signal_count_units(3);
+                        process.add_signal_count_units(signal_outer_count_units + 2);
                     });
                 }
                 Signal::Demonitor { ref_id } => {
@@ -3715,7 +3748,9 @@ impl ProcessKernel {
                         // A process demonitor adds one arm unit, one more when
                         // it also removes the matching target monitor, and the
                         // common incoming-signal arm unit.
-                        process.add_signal_count_units(if removed { 3 } else { 2 });
+                        process.add_signal_count_units(
+                            signal_outer_count_units + 1 + if removed { 1 } else { 0 },
+                        );
                     });
                 }
                 Signal::Link { from, .. } => {
@@ -3736,8 +3771,7 @@ impl ProcessKernel {
                     };
                     self.with_resident_mut(pid, |process| {
                         process.rare_mut().links.insert(from);
-                        // The ordinary link arm has only the common unit.
-                        process.add_signal_count_units(1);
+                        process.add_signal_count_units(signal_outer_count_units);
                     });
                     #[cfg(feature = "beam")]
                     {
@@ -3848,9 +3882,7 @@ impl ProcessKernel {
                                 .is_some_and(|rare| rare.links_unlinking.contains_key(&from))
                         })
                         .unwrap_or(false);
-                    let distributed = from
-                        .local_parts(self.state().identity_domain())
-                        .is_none();
+                    let distributed = from.local_parts(self.state().identity_domain()).is_none();
                     let mut unlinked = false;
                     if !unlinking_back {
                         self.with_resident_mut(pid, |process| {
@@ -3865,7 +3897,7 @@ impl ProcessKernel {
                     // local unlink adds four only for that removal. Both
                     // paths also receive the common arm unit.
                     self.with_resident_mut(pid, |process| {
-                        let units = 1
+                        let units = signal_outer_count_units
                             + if distributed {
                                 1 + if unlinked { 8 } else { 0 }
                             } else if unlinked {
@@ -3901,33 +3933,34 @@ impl ProcessKernel {
                     }
                 }
                 Signal::UnlinkAck { from, id } => {
-                    let distributed = from
-                        .local_parts(self.state().identity_domain())
-                        .is_none();
-                    let matched = self.with_resident_mut(pid, |process| {
-                        let pending_id = process
-                            .rare_opt()
-                            .and_then(|rare| rare.links_unlinking.get(&from).copied());
-                        if pending_id == Some(id) {
-                            let rare = process.rare_mut();
-                            rare.links.remove(&from);
-                            rare.links_unlinking.remove(&from);
-                            rare.priority_links.remove(&from);
-                            true
-                        } else {
-                            false
-                        }
-                    }).unwrap_or(false);
+                    let distributed = from.local_parts(self.state().identity_domain()).is_none();
+                    let matched = self
+                        .with_resident_mut(pid, |process| {
+                            let pending_id = process
+                                .rare_opt()
+                                .and_then(|rare| rare.links_unlinking.get(&from).copied());
+                            if pending_id == Some(id) {
+                                let rare = process.rare_mut();
+                                rare.links.remove(&from);
+                                rare.links_unlinking.remove(&from);
+                                rare.priority_links.remove(&from);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
                     // A matching ordinary acknowledgement adds four units;
                     // a distributed match adds eight. Every accepted
                     // acknowledgement gets the outer unit.
                     self.with_resident_mut(pid, |process| {
                         process.add_signal_count_units(
-                            1 + if matched {
-                                if distributed { 8 } else { 4 }
-                            } else {
-                                0
-                            },
+                            signal_outer_count_units
+                                + if matched {
+                                    if distributed { 8 } else { 4 }
+                                } else {
+                                    0
+                                },
                         );
                     });
                 }
@@ -3943,6 +3976,7 @@ impl ProcessKernel {
                         request_id,
                         kind,
                         allow_selected_system_task_service,
+                        signal_outer_count_units,
                     ) {
                         SelectedSystemTaskService::Completed => {}
                         SelectedSystemTaskService::Retry => break,
@@ -4033,7 +4067,7 @@ impl ProcessKernel {
                     save_calls,
                     mut reply,
                 } => {
-                    let mut signal_units = 1;
+                    let mut signal_units = signal_outer_count_units;
                     if let Some(depth) = save_calls {
                         let previous = self
                             .with_rescheduled_resident_mut(pid, |process| {
@@ -4078,7 +4112,7 @@ impl ProcessKernel {
                     let value = match query {
                         dreamvm_process::ProcessBooleanQuery::Alive => {
                             self.with_resident_mut(pid, |process| {
-                                process.add_signal_count_units(1);
+                                process.add_signal_count_units(signal_outer_count_units);
                             });
                             true
                         }

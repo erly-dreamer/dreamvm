@@ -184,9 +184,8 @@ impl RuntimeLiteralReleaseQueue {
             .and_then(|count| count.checked_add(1))
             .expect("literal release queue capacity does not overflow");
         if required > state.pending.capacity() {
-            state
-                .pending
-                .try_reserve(required - state.pending.len())?;
+            let additional = required - state.pending.len();
+            state.pending.try_reserve(additional)?;
         }
         state.reserved += 1;
         Ok(RuntimeLiteralReleaseReservation {
@@ -236,10 +235,14 @@ impl RuntimeLiteralReleaseQueue {
             let targets = snapshot()?;
             let mut prepared = Vec::new();
             prepared.try_reserve_exact(targets.len())?;
-            prepared.extend(targets.into_iter().map(|captured| PendingLiteralAreaTarget {
-                captured,
-                completion: Arc::new(AtomicBool::new(false)),
-            }));
+            prepared.extend(
+                targets
+                    .into_iter()
+                    .map(|captured| PendingLiteralAreaTarget {
+                        captured,
+                        completion: Arc::new(AtomicBool::new(false)),
+                    }),
+            );
             release.targets = Some(prepared);
         }
 
@@ -269,56 +272,57 @@ impl RuntimeLiteralReleaseQueue {
         let kind = release.kind;
         let completion = Arc::clone(&target.completion);
         let mut state = Some(state);
-        let mut committed = false;
-        let mut accept = || {
-            assert!(!committed, "one literal target advances once");
-            let state = state
-                .as_mut()
-                .expect("the release source remains at the queue front");
-            state
-                .pending
-                .front_mut()
-                .expect("the release source remains at the queue front")
-                .next_target += 1;
-            committed = true;
-            drop(state.take());
+        let attempt = {
+            let mut accept = || {
+                let mut guard = state.take().expect("one literal target advances once");
+                guard
+                    .pending
+                    .front_mut()
+                    .expect("the release source remains at the queue front")
+                    .next_target += 1;
+                drop(guard);
+            };
+            publish(
+                &captured,
+                area,
+                kind,
+                LiteralReleaseCompletionReceipt::new(completion),
+                &mut accept,
+            )
         };
-        let attempt = publish(
-            &captured,
-            area,
-            kind,
-            LiteralReleaseCompletionReceipt::new(completion),
-            &mut accept,
-        );
-        match &attempt {
-            RuntimeLiteralReleaseAttempt::Accepted(_) => assert!(
-                committed,
-                "an accepted literal target advances in its publication tail"
-            ),
-            RuntimeLiteralReleaseAttempt::Retry(_) | RuntimeLiteralReleaseAttempt::Dead => {
+        let result = match attempt {
+            RuntimeLiteralReleaseAttempt::Accepted(result) => {
                 assert!(
-                    !committed,
-                    "a refused or dead literal target does not publish ingress"
+                    state.is_none(),
+                    "an accepted literal target advances in its publication tail"
                 );
+                result
             }
-        }
-        if let RuntimeLiteralReleaseAttempt::Dead = attempt {
-            assert!(!committed, "a dead target cannot accept its delivery");
-            let state = state
-                .as_mut()
-                .expect("a dead target has not accepted a delivery");
-            let release = state
-                .pending
-                .front_mut()
-                .expect("the original source remains first");
-            release.targets.as_mut().unwrap()[release.next_target]
-                .completion
-                .store(true, Ordering::Release);
-            release.next_target += 1;
-            drop(state.take());
-        }
+            RuntimeLiteralReleaseAttempt::Retry(result) => {
+                assert!(
+                    state.is_some(),
+                    "a refused literal target does not publish ingress"
+                );
+                result
+            }
+            RuntimeLiteralReleaseAttempt::Dead => {
+                assert!(captured.is_dead(), "the exact captured target is Dead");
+                let mut guard = state
+                    .take()
+                    .expect("a dead target has not accepted delivery");
+                let release = guard
+                    .pending
+                    .front_mut()
+                    .expect("the original source remains first");
+                release.targets.as_mut().unwrap()[release.next_target]
+                    .completion
+                    .store(true, Ordering::Release);
+                release.next_target += 1;
+                return Ok(RuntimeLiteralReleaseFanout::DeadTarget);
+            }
+        };
         drop(state);
-        Ok(RuntimeLiteralReleaseFanout::Target(attempt))
+        Ok(RuntimeLiteralReleaseFanout::Target(result))
     }
 
     /// Finish queue ownership after every scheduler heap and ingress is Dead.
@@ -350,12 +354,14 @@ impl RuntimeLiteralReleaseQueue {
         };
         let mut first = None;
         for release in releases {
-            if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(release.area)
-            })) {
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(release.area)))
+            {
                 if first.is_none() {
                     first = Some(incident);
-                } else if let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident))) {
+                } else if let Err(nested) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                {
                     std::mem::forget(nested);
                 }
             }
@@ -413,7 +419,9 @@ impl RuntimeLiteralPublisherGuard {
     /// Borrow the immutable area retained by this publisher.
     #[must_use]
     pub fn area(&self) -> &ResidentLiteralArea {
-        self.area.as_ref().expect("a live publisher retains its area")
+        self.area
+            .as_ref()
+            .expect("a live publisher retains its area")
     }
 
     /// Acquire a source-specific admission claim while the area is Live.
@@ -438,6 +446,7 @@ impl RuntimeLiteralPublisherGuard {
 
     /// Cancel an unpublished candidate without creating runtime release work.
     pub fn cancel_unpublished(mut self) {
+        assert!(!self.published, "a published literal area must withdraw");
         if let Some(area) = self.area.take() {
             area.close_admission();
         }

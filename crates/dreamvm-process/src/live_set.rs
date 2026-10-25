@@ -20,6 +20,7 @@ use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard, Weak};
 use dreamvm_term::{Pid, VmIdentityDomain};
 
 use crate::inbox::ArrivalIngress;
+use crate::pid_directory::ResolvedPidRoute;
 
 /// Shard count for the node-global live-pid set.
 ///
@@ -2572,10 +2573,7 @@ impl LiveSet {
                 let Ok(decoded) = cell.decode(&state) else {
                     continue;
                 };
-                if matches!(
-                    decoded.phase,
-                    ArrivalPhase::Reserved | ArrivalPhase::Dead
-                ) {
+                if matches!(decoded.phase, ArrivalPhase::Reserved | ArrivalPhase::Dead) {
                     continue;
                 }
                 let pid = self

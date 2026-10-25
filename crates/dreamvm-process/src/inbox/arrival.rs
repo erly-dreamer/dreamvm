@@ -952,6 +952,12 @@ pub(super) struct SameOwnerInboxArrivalSlot {
     fragment_words: u32,
 }
 
+impl SameOwnerInboxArrivalSlot {
+    pub(super) const fn ordinal(&self) -> u64 {
+        self.ordinal
+    }
+}
+
 pub(super) struct SameOwnerArrivalSlotReservation {
     arrival: SameOwnerInboxArrival,
     ordinal: u64,

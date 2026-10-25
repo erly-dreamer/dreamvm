@@ -47,6 +47,8 @@ use crate::inbox::Inbox;
 
 use crate::inbox::ResidentRootlessStagedFrontPreparation;
 
+use crate::literal_release::{LiteralReleaseCompletionReceipt, RuntimeLiteralReleaseKind};
+
 use crate::inbox::{
     PreparedResidentInboxPublication, PreparedResidentSignalPublication,
     PreparedSchedulerResidentInboxPostcommitPublication, ResidentInboxMsgToken,
@@ -1202,7 +1204,7 @@ pub struct PendingPersistentLiteralRelease {
     pub(crate) public_predecessors: usize,
     /// Frozen source-lane boundaries captured when this original signal is
     /// admitted into the system-task FIFO.
-    pub(crate) unread_frontier: [dreamvm_term::RegionSetLiteralMessageOrdinal; 3],
+    pub(crate) unread_frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
     /// Next source-lane ordinal whose literal edges remain to be copied.
     pub(crate) unread_cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
     /// Number of original messages whose semantic scan has committed.
@@ -1222,7 +1224,7 @@ pub struct PendingPersistentLiteralRelease {
 #[doc(hidden)]
 pub struct PersistentLiteralReleaseScanState {
     /// Frozen lane boundaries, in SameOwner/Priority/Ordinary order.
-    pub frontier: [dreamvm_term::RegionSetLiteralMessageOrdinal; 3],
+    pub frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
     /// Lane-local cursors already committed by the source owner.
     pub cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
     /// A scan-only message whose copy must resume without rescanning.
@@ -4633,7 +4635,7 @@ impl ResidentSignalFoldHolder {
     }
 }
 
-type NativeDictionaryStorage = Box<[Vec<(ExecutionWord, ExecutionWord)>; 1]>;
+type NativeDictionaryStorage = Box<[dreamvm_term::ResidentProcessDictionary; 1]>;
 
 /// The cold half of a process's state, allocated on first use.
 ///
@@ -5687,10 +5689,8 @@ pub enum ProcessExecutionRootKind {
     ResidentSignalFold,
     /// Sole message root retained by one selected native mailbox await.
     ResidentMailboxAwaitMessage,
-    /// Original dictionary key parked while a native home executes.
-    ProcessDictionaryKey,
-    /// Original dictionary value parked while a native home executes.
-    ProcessDictionaryValue,
+    /// Actual bucket roots owned by the native process dictionary.
+    ProcessDictionaryBucket,
     /// Resident primitive seats and descendants for an accepted send trace.
     SelectedSendTrace,
     /// Resident primitive seats and descendants for a visible receive trace.
@@ -5698,7 +5698,7 @@ pub enum ProcessExecutionRootKind {
 }
 
 impl ProcessExecutionRootKind {
-    const COUNT: usize = 24;
+    const COUNT: usize = 23;
 
     const fn ordinal(self) -> usize {
         match self {
@@ -5722,10 +5722,9 @@ impl ProcessExecutionRootKind {
             Self::ResidentNativeMailboxDetach => 17,
             Self::ResidentSignalFold => 18,
             Self::ResidentMailboxAwaitMessage => 19,
-            Self::ProcessDictionaryKey => 20,
-            Self::ProcessDictionaryValue => 21,
-            Self::SelectedSendTrace => 22,
-            Self::SelectedReceiveTrace => 23,
+            Self::ProcessDictionaryBucket => 20,
+            Self::SelectedSendTrace => 21,
+            Self::SelectedReceiveTrace => 22,
         }
     }
 }
@@ -5828,16 +5827,6 @@ impl<'roots> ProcessSelectedExecutionRootCensus<'roots> {
         if let Some(inbox) = &self.inbox {
             inbox.retain();
         }
-    }
-
-    /// Move the matched-fragment reservation authority out after root sealing.
-    #[doc(hidden)]
-    pub fn take_fragment_slot_authority(
-        &mut self,
-    ) -> crate::InboxFragmentRootAuthority<'roots> {
-        self.inbox
-            .take()
-            .expect("the inbox traversal retains its matched-fragment authority")
     }
 
     /// Reserve the matched-fragment slot for one prepared incoming Fragment.
@@ -6885,12 +6874,14 @@ impl Process {
                     ),
                 );
             }
-            let dictionary = rare
+            let dictionary_buckets = rare
                 .parked_process_dictionary
                 .as_ref()
-                .map_or(0, |slot| slot[0].len());
-            counts.set(ProcessExecutionRootKind::ProcessDictionaryKey, dictionary);
-            counts.set(ProcessExecutionRootKind::ProcessDictionaryValue, dictionary);
+                .map_or(0, |slot| slot[0].used_slots());
+            counts.set(
+                ProcessExecutionRootKind::ProcessDictionaryBucket,
+                dictionary_buckets,
+            );
             let deferred = rare
                 .deferred_message_builders
                 .values()
@@ -6979,7 +6970,7 @@ impl Process {
             if slot.capacity() != 1 {
                 return Err(());
             }
-            slot.push(Vec::new());
+            slot.push(dreamvm_term::ResidentProcessDictionary::default());
             rare.parked_process_dictionary = Some(
                 slot.into_boxed_slice()
                     .try_into()
@@ -6991,15 +6982,28 @@ impl Process {
 
     /// Borrow the dictionary parked under this process's original heap roots.
     #[doc(hidden)]
-    pub fn native_process_dictionary(&self) -> &[(ExecutionWord, ExecutionWord)] {
+    pub fn native_process_dictionary(
+        &self,
+    ) -> Option<&dreamvm_term::ResidentProcessDictionary> {
         self.rare_opt()
             .and_then(|rare| rare.parked_process_dictionary.as_ref())
-            .map_or(&[], |slot| slot[0].as_slice())
+            .map(|slot| &slot[0])
+    }
+
+    /// Mutably lend the original native dictionary owner for one prepared
+    /// bucket-array publication.
+    #[doc(hidden)]
+    pub fn native_process_dictionary_mut(
+        &mut self,
+    ) -> Option<&mut dreamvm_term::ResidentProcessDictionary> {
+        self.rare_opt_mut()
+            .and_then(|rare| rare.parked_process_dictionary.as_mut())
+            .map(|slot| &mut slot[0])
     }
 
     /// Move the rooted dictionary into the same heap's interpreter.
     #[doc(hidden)]
-    pub fn take_native_process_dictionary(&mut self) -> Vec<(ExecutionWord, ExecutionWord)> {
+    pub fn take_native_process_dictionary(&mut self) -> dreamvm_term::ResidentProcessDictionary {
         let slot = self
             .rare_opt_mut()
             .and_then(|rare| rare.parked_process_dictionary.as_mut())
@@ -7011,14 +7015,14 @@ impl Process {
     #[doc(hidden)]
     pub fn restore_native_process_dictionary(
         &mut self,
-        dictionary: Vec<(ExecutionWord, ExecutionWord)>,
+        dictionary: dreamvm_term::ResidentProcessDictionary,
     ) {
         let slot = self
             .rare_opt_mut()
             .and_then(|rare| rare.parked_process_dictionary.as_mut())
             .expect("native dictionary storage is preadmitted");
         assert!(
-            slot[0].is_empty(),
+            slot[0].used_slots() == 0,
             "only the original interpreter owns the active dictionary"
         );
         slot[0] = dictionary;
@@ -8410,18 +8414,18 @@ impl Process {
         &mut self,
         request: ResidentSignalFoldRequest,
     ) -> Result<ResidentSignalFoldSource, ()> {
-        let count_outer_signal_unit = self
-            .resident_signal_fold_snapshot(request)
-            .is_ok_and(|snapshot| {
-                matches!(
-                    snapshot,
-                    ResidentSignalFoldSnapshot::TimeOffsetChange { .. }
-                        | ResidentSignalFoldSnapshot::Down { .. }
-                        | ResidentSignalFoldSnapshot::Exit { .. }
-                        | ResidentSignalFoldSnapshot::PortExit { .. }
-                        | ResidentSignalFoldSnapshot::AliasMessage { .. }
-                )
-            });
+        let count_outer_signal_unit =
+            self.resident_signal_fold_snapshot(request)
+                .is_ok_and(|snapshot| {
+                    matches!(
+                        snapshot,
+                        ResidentSignalFoldSnapshot::TimeOffsetChange { .. }
+                            | ResidentSignalFoldSnapshot::Down { .. }
+                            | ResidentSignalFoldSnapshot::Exit { .. }
+                            | ResidentSignalFoldSnapshot::PortExit { .. }
+                            | ResidentSignalFoldSnapshot::AliasMessage { .. }
+                    )
+                });
         let rare = self.rare.as_deref_mut().ok_or(())?;
         if rare
             .resident_signal_fold
@@ -8479,6 +8483,13 @@ impl Process {
         self.rare_mut().seq_trace_counter_generation = prepared.token.metadata.generation_stamp();
         self.rare_mut().seq_trace_clock = prepared.clock;
         self.flags.seq_trace_token = Some(prepared.token);
+    }
+
+    /// Reserve one future matched-fragment slot after the exact term import
+    /// has selected Fragment placement and before its roots are published.
+    #[doc(hidden)]
+    pub fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()> {
+        self.inbox.try_reserve_next_matched_fragment_slot()
     }
 
     /// Visit every process-owned execution-word holder selected in this slice.
@@ -8591,12 +8602,10 @@ impl Process {
                 }
             }
             if let Some(dictionary) = rare.parked_process_dictionary.as_mut() {
-                for (key, value) in &mut dictionary[0] {
-                    visit(ProcessExecutionRootKind::ProcessDictionaryKey, key);
-                    visited.increment(ProcessExecutionRootKind::ProcessDictionaryKey);
-                    visit(ProcessExecutionRootKind::ProcessDictionaryValue, value);
-                    visited.increment(ProcessExecutionRootKind::ProcessDictionaryValue);
-                }
+                dictionary[0].visit_roots_mut(|bucket| {
+                    visit(ProcessExecutionRootKind::ProcessDictionaryBucket, bucket);
+                    visited.increment(ProcessExecutionRootKind::ProcessDictionaryBucket);
+                });
             }
             for builder in rare.deferred_message_builders.values_mut() {
                 builder.visit_execution_word_roots_mut(&mut |slot| {
@@ -9118,8 +9127,41 @@ impl Process {
     #[doc(hidden)]
     pub fn add_signal_count_units(&mut self, units: u64) {
         if units != 0 {
-            let rare = self.rare_mut();
+            let rare = self
+                .rare_opt_mut()
+                .expect("OTP signal-count storage was admitted before its effect");
             rare.signal_count_units = rare.signal_count_units.saturating_add(units);
+        }
+    }
+
+    /// Admit cold signal-count storage before the selected signal is removed
+    /// or its target effect commits.
+    #[doc(hidden)]
+    pub fn try_prepare_signal_count_units(
+        &mut self,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if self.rare.is_none() {
+            self.rare = Some(ProcessRareStateBox::try_new(self.identity_domain.clone())?);
+        }
+        Ok(())
+    }
+
+    /// Reserve the existing pending-task destination before removing its
+    /// queued OTP system-task signal.
+    #[doc(hidden)]
+    pub fn try_reserve_selected_taskless_system_task(
+        &mut self,
+        kind: &crate::SystemTaskKind,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.try_prepare_signal_count_units()?;
+        let rare = self
+            .rare_opt_mut()
+            .expect("system-task admission prepared the cold process state");
+        match kind {
+            crate::SystemTaskKind::GarbageCollect { .. } => rare.pending_system_gc.try_reserve(1),
+            crate::SystemTaskKind::CheckProcessCode { .. } => {
+                rare.pending_system_code_checks.try_reserve(1)
+            }
         }
     }
 
@@ -9130,9 +9172,7 @@ impl Process {
         let raw_units = self
             .rare_opt_mut()
             .map_or(0, |rare| std::mem::take(&mut rare.signal_count_units));
-        (raw_units != 0).then(|| {
-            u32::try_from(raw_units / 4 + 1).unwrap_or(u32::MAX)
-        })
+        (raw_units != 0).then(|| u32::try_from(raw_units / 4 + 1).unwrap_or(u32::MAX))
     }
 
     #[doc(hidden)]
@@ -15125,57 +15165,53 @@ mod migration_tests {
     }
 
     #[test]
-    fn parked_native_dictionary_moves_original_storage_and_relocates_both_roles() {
+    fn parked_native_dictionary_moves_its_bucket_owner_and_relocates_roots() {
         let mut fixture = process_admission();
         let proof = dreamvm_term::execution_word_proof();
         let process = fixture.0.process_mut();
         process.prepare_native_process_dictionary().unwrap();
-        let mut dictionary = Vec::with_capacity(3);
-        dictionary.push((proof.small(41).unwrap(), proof.small(42).unwrap()));
-        let original = dictionary.as_ptr();
-        let capacity = dictionary.capacity();
+        let mut dictionary = dreamvm_term::ResidentProcessDictionary::default();
+        let mut candidate = dictionary
+            .prepare_candidate(proof.nil(), 8, 1, &[3])
+            .unwrap();
+        candidate
+            .publish_changed_root(0, proof.small(42).unwrap())
+            .unwrap();
+        candidate.commit(&mut dictionary).unwrap();
         process.restore_native_process_dictionary(dictionary);
         let counts = process.execution_root_counts();
         assert_eq!(
-            counts.get(ProcessExecutionRootKind::ProcessDictionaryKey),
-            1
-        );
-        assert_eq!(
-            counts.get(ProcessExecutionRootKind::ProcessDictionaryValue),
-            1
+            counts.get(ProcessExecutionRootKind::ProcessDictionaryBucket),
+            8
         );
         let mut visited = Vec::new();
         process
             .visit_execution_roots_mut(|role, slot| {
                 visited.push(role);
-                if role == ProcessExecutionRootKind::ProcessDictionaryValue {
+                if role == ProcessExecutionRootKind::ProcessDictionaryBucket {
                     *slot = proof.small(43).unwrap();
                 }
             })
             .retain_selected();
         assert_eq!(
             visited,
-            vec![
-                ProcessExecutionRootKind::ProcessDictionaryKey,
-                ProcessExecutionRootKind::ProcessDictionaryValue
-            ]
+            vec![ProcessExecutionRootKind::ProcessDictionaryBucket; 8]
         );
         let dictionary = process.take_native_process_dictionary();
-        assert_eq!(dictionary.as_ptr(), original);
-        assert_eq!(dictionary.capacity(), capacity);
-        assert_eq!(dictionary[0].1, proof.small(43).unwrap());
+        assert_eq!(dictionary.used_slots(), 8);
+        assert_eq!(dictionary.bucket_root(3), Some(proof.small(43).unwrap()));
         assert_eq!(
             process
                 .execution_root_counts()
-                .get(ProcessExecutionRootKind::ProcessDictionaryKey),
+                .get(ProcessExecutionRootKind::ProcessDictionaryBucket),
             0
         );
         process.restore_native_process_dictionary(dictionary);
         assert_eq!(
             process
                 .execution_root_counts()
-                .get(ProcessExecutionRootKind::ProcessDictionaryValue),
-            1
+                .get(ProcessExecutionRootKind::ProcessDictionaryBucket),
+            8
         );
     }
 

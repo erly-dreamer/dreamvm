@@ -16,6 +16,9 @@ pub enum ResidentNativeMailboxTakeFailure {
     /// A live trace label required a cold receiver state allocation which
     /// could not be prepared before source removal.
     ColdState(std::collections::TryReserveError),
+    /// The native dictionary's bucket roots did not match its checked term
+    /// graph while its original heap remained available.
+    Dictionary,
     /// The retained rootless candidate no longer names the mailbox front.
     StaleCandidate,
     /// The resident candidate could not be lent as a valid selected term.
@@ -2515,8 +2518,10 @@ pub(super) fn take_native_mailbox_message_owned_from(
         None => {
             let (candidate, detach, live_token) = match mode {
                 NativeMailboxTakeMode::Metadata => {
-                    let dictionary = process.native_process_dictionary();
-                    if dictionary.is_empty() {
+                    let Some(dictionary) = process
+                        .native_process_dictionary()
+                        .filter(|dictionary| !dictionary.is_empty())
+                    else {
                         return Ok(Some(NativeMailboxTaken::Metadata(
                             ResidentNativeSysMetadata {
                                 parent: process.parent.clone(),
@@ -2533,9 +2538,13 @@ pub(super) fn take_native_mailbox_message_owned_from(
                                 .expect("a resident dictionary extent fits its root inventory"),
                         )
                         .map_err(ResidentNativeMailboxTakeFailure::ColdState)?;
-                    for &(key, value) in dictionary {
-                        roots.extend([key, value]);
-                    }
+                    heap.with_current_scope(|scope| {
+                        scope.visit_process_dictionary_pairs(dictionary, |_, key, value| {
+                            roots.extend([key, value]);
+                            Ok::<_, core::convert::Infallible>(())
+                        })
+                    })
+                    .map_err(|_| ResidentNativeMailboxTakeFailure::Dictionary)?;
                     let detach = heap
                         .start_owned_term_cohort_detach(lease, &roots)
                         .map_err(ResidentNativeMailboxTakeFailure::Detach)?;

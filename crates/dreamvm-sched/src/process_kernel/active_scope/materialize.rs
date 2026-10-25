@@ -3358,56 +3358,48 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             task.interp
                 .prepare_resident_process_dictionary(target, &terms)?
         };
-        let pins = task
-            .interp
-            .pin_resident_process_dictionary_result(target, &prepared, heap_scope)?;
         let atom_table = self.context.state.arc_atom_table();
-        let (prepared_target, plan, roots) = prepared.into_parts();
-        let mut plan = Some(plan);
-        let mut tail_pending = None;
-        if let Some(pins) = pins {
-            match heap_scope
-                .try_term_tail_build(
-                    self.context.state.term_domain_lease(),
-                    plan.take().expect("the dictionary plan is consumed once"),
-                    pins,
-                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                )
-                .map_err(|failure| match failure {
-                    dreamvm_gc::ProcessRegionTermTailBuildFailure::Unprepared {
-                        failure:
-                            PreparationFailure::Pins(
-                                dreamvm_term::RegionSetPinnedTermBatchRejection::Allocation,
-                            ),
-                        ..
-                    } => ResidentStatelessBifFailure::RootInventory,
-                    dreamvm_gc::ProcessRegionTermTailBuildFailure::Unprepared {
-                        failure:
-                            PreparationFailure::Plan(
-                                dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
-                            ),
-                        ..
-                    }
-                    | dreamvm_gc::ProcessRegionTermTailBuildFailure::Refused {
-                        rejection: dreamvm_term::RegionSetTermBuildRejection::Allocation,
-                        ..
-                    } => ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation,
-                    _ => ResidentStatelessBifFailure::TerminalInstall,
-                })? {
-                dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => {
-                    task.interp
-                        .charge_resident_process_dictionary_bif(target, heap_scope, table)?;
-                    return task.interp.finish_resident_process_dictionary(
-                        target,
-                        prepared_target,
-                        built,
-                    );
+        let (prepared_target, plan, pins) = prepared.into_parts();
+        let pending = match heap_scope
+            .try_term_tail_build(
+                self.context.state.term_domain_lease(),
+                plan,
+                pins,
+                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+            )
+            .map_err(|failure| match failure {
+                dreamvm_gc::ProcessRegionTermTailBuildFailure::Unprepared {
+                    failure:
+                        PreparationFailure::Pins(
+                            dreamvm_term::RegionSetPinnedTermBatchRejection::Allocation,
+                        ),
+                    ..
+                } => ResidentStatelessBifFailure::RootInventory,
+                dreamvm_gc::ProcessRegionTermTailBuildFailure::Unprepared {
+                    failure:
+                        PreparationFailure::Plan(
+                            dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                        ),
+                    ..
                 }
-                dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => {
-                    tail_pending = Some(pending);
-                }
+                | dreamvm_gc::ProcessRegionTermTailBuildFailure::Refused {
+                    rejection: dreamvm_term::RegionSetTermBuildRejection::Allocation,
+                    ..
+                } => ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation,
+                _ => ResidentStatelessBifFailure::TerminalInstall,
+            })? {
+            dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => {
+                task.interp
+                    .charge_resident_process_dictionary_bif(target, heap_scope, table)?;
+                return task.interp.finish_resident_process_dictionary(
+                    target,
+                    prepared_target,
+                    built,
+                    heap_scope,
+                );
             }
-        }
+            dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => pending,
+        };
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let root_plan = RootCountPlan::running(
             self.process(),
@@ -3416,9 +3408,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             y_extent,
             task.parked_apply_task(),
         );
-        let root_map = root_plan
-            .process_dictionary_term_build_root_map(&roots)
-            .map_err(|_| ResidentStatelessBifFailure::RootInventory)?;
         let built = self
             .with_running_root_inventory(
                 task,
@@ -3427,71 +3416,30 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 root_plan,
                 |term_lease, inventory| {
                     let mut retained_zero_roots = None;
-                    let prepared = if let Some(pending) = tail_pending.take() {
-                        heap_scope
-                            .prepare_term_tail_build_with_inventory(
-                                term_lease,
-                                pending,
-                                |admission| {
-                                    let inventory = inventory.admit(admission)?;
-                                    let (roots, zero_roots) =
-                                        inventory.into_process_region_install_parts();
-                                    retained_zero_roots = Some(zero_roots);
-                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
-                                        roots,
-                                    )
-                                },
-                            )
-                            .map_err(|(_, failure)| match failure {
-                                dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(
-                                    PreparationFailure::Inventory(_)
-                                    | PreparationFailure::RootScratchAllocationFailure,
-                                ) => ResidentStatelessBifFailure::RootInventory,
-                                dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(
-                                    PreparationFailure::Plan(
-                                        dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
-                                    ),
-                                )
-                                | dreamvm_gc::ProcessRegionTermTailInventoryFailure::Build(
-                                    dreamvm_term::RegionSetTermBuildRejection::Allocation,
-                                ) => ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation,
-                                _ => ResidentStatelessBifFailure::TerminalInstall,
-                            })
-                    } else {
-                        heap_scope
-                            .prepare_term_build(
-                                term_lease,
-                                plan.take()
-                                    .expect("a compound dictionary result retains its plan"),
-                                root_map,
-                                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                                |admission| {
-                                    let inventory = inventory.admit(admission)?;
-                                    let (roots, zero_roots) =
-                                        inventory.into_process_region_install_parts();
-                                    retained_zero_roots = Some(zero_roots);
-                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
-                                        roots,
-                                    )
-                                },
-                            )
-                            .map_err(|failure| match failure {
+                    let prepared = heap_scope
+                        .prepare_term_tail_build_with_inventory(term_lease, pending, |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                        })
+                        .map_err(|(_, failure)| match failure {
+                            dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(
                                 PreparationFailure::Inventory(_)
-                                | PreparationFailure::RootScratchAllocationFailure => {
-                                    ResidentStatelessBifFailure::RootInventory
-                                }
+                                | PreparationFailure::RootScratchAllocationFailure,
+                            ) => ResidentStatelessBifFailure::RootInventory,
+                            dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(
                                 PreparationFailure::Plan(
                                     dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
-                                ) => ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation,
-                                PreparationFailure::Plan(_)
-                                | PreparationFailure::TermDomain(_)
-                                | PreparationFailure::Pins(_) => {
-                                    ResidentStatelessBifFailure::TerminalInstall
-                                }
-                            })
-                    }?;
+                                ),
+                            )
+                            | dreamvm_gc::ProcessRegionTermTailInventoryFailure::Build(
+                                dreamvm_term::RegionSetTermBuildRejection::Allocation,
+                            ) => ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation,
+                            _ => ResidentStatelessBifFailure::TerminalInstall,
+                        })?;
                     let retained_zero_roots = retained_zero_roots
-                        .expect("a process-dictionary result admitted its complete inventory");
+                        .expect("a process-dictionary build admitted its complete inventory");
                     let commit = prepared.build().map_err(|rejection| match rejection {
                         dreamvm_term::RegionSetTermBuildRejection::Allocation => {
                             ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation
@@ -3507,7 +3455,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task.interp
             .charge_resident_process_dictionary_bif(target, heap_scope, table)?;
         task.interp
-            .finish_resident_process_dictionary(target, prepared_target, built)
+            .finish_resident_process_dictionary(target, prepared_target, built, heap_scope)
     }
 
     /// Install and compare one exact resident `select_val` cohort.

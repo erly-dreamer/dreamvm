@@ -127,10 +127,8 @@ impl<'roots, 'owner> NativeSelectedZeroRoots<'roots, 'owner> {
         self.census.retain_selected();
     }
 
-    pub(crate) fn take_fragment_slot_authority(
-        &mut self,
-    ) -> dreamvm_process::InboxFragmentRootAuthority<'roots> {
-        self.census.take_fragment_slot_authority()
+    pub(crate) fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()> {
+        self.census.try_reserve_matched_fragment_slot()
     }
 }
 

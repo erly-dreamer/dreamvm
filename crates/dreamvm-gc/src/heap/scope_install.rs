@@ -565,8 +565,9 @@ impl ProcessTermScope<'_> {
     /// Holder admission and exact root scratch complete while `owned` remains
     /// in caller-owned storage. A temporary holder or scratch-allocation
     /// failure can therefore restore the same move-only values at the stable
-    /// producer front. Batch qualification consumes the sources only after
-    /// those retryable steps, so its failures remain one-way source failures.
+    /// producer front. Borrowed batch qualification retains those originals
+    /// through copy planning and fragment-slot admission. The caller retires
+    /// them only after successful publication.
     #[doc(hidden)]
     pub fn prepare_guarded_owned_term_import_batch_install<
         'heap,
@@ -618,9 +619,9 @@ impl ProcessTermScope<'_> {
         }
         let root_words = exact_root_scratch(roots.len(), roots.iter()).ok_or(ProcessRegionOwnedTermImportBatchInstallPreparationFailure::RootScratchAllocationFailure)?;
 
-        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch_borrowed(
             owned
-                .take()
+                .as_deref()
                 .expect("a guarded import batch remains owned until admission"),
             resolve_atom,
         )
@@ -1006,6 +1007,21 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
     pub fn install_import_batch(
         self,
     ) -> Result<ProcessRegionOwnedTermCohortInstallCommit, RegionSetFragmentInstallFailure> {
+        self.install_import_batch_with_fragment_slot(|| Ok(()))
+    }
+
+    /// Reserve attached-fragment custody after planning and before heap commit.
+    ///
+    /// The callback runs only for a nonempty Fragment placement. Refusal leaves
+    /// the original heap, complete roots and output slots unchanged.
+    ///
+    /// # Errors
+    /// Returns source, allocation, reservation or destination refusal.
+    #[doc(hidden)]
+    pub fn install_import_batch_with_fragment_slot(
+        self,
+        reserve_fragment_slot: impl FnMut() -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<ProcessRegionOwnedTermCohortInstallCommit, RegionSetFragmentInstallFailure> {
         let Self {
             mut inner,
             prepared,
@@ -1016,11 +1032,12 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
             .heap
             .region
             .owner_mut()
-            .install_prepared_same_vm_owned_term_import_batch(
+            .install_prepared_same_vm_owned_term_import_batch_with_fragment_slot(
                 inner.lease,
                 inner.root_words,
                 prepared,
                 base,
+                reserve_fragment_slot,
             )?;
         let fragment_words = if commit.report.placed_in_fragment {
             commit.report.imported_allocation_words
@@ -1189,6 +1206,7 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
         Ok((
             ProcessBuiltTerm {
                 fragment_words: 0,
+                fragment_span: None,
                 cohort_outputs: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,

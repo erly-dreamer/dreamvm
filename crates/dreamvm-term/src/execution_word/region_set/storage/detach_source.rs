@@ -16,6 +16,7 @@ pub(super) enum RegionSetDetachSource<'source, 'owner> {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum RegionSetDetachSelection {
     Resident(ExecutionWord),
+    PrivateMap(DirectMapAllocationLink),
     Immediate(FragmentStorageWord),
     Fragment {
         identity: UniqueFragmentIdentity,
@@ -155,6 +156,49 @@ impl<'source, 'owner> RegionSetDetachSource<'source, 'owner> {
                     }
                 }
             }
+            (Self::Resident(source), RegionSetDetachSelection::PrivateMap(link)) => {
+                let coordinate = match link {
+                    DirectMapAllocationLink::Process { space, start, kind } => {
+                        let view = DirectMapAllocationView::at(source, space, start)
+                            .map_err(|_| invalid())?
+                            .ok_or_else(invalid)?;
+                        if !view.is_private() || view.kind() != kind {
+                            return Err(invalid());
+                        }
+                        RegionSetDetachCoordinate::Direct { space, index: start }
+                    }
+                    DirectMapAllocationLink::LiteralArea {
+                        reference,
+                        generation,
+                        kind,
+                    } => {
+                        if !matches!(
+                            kind,
+                            DirectMapAllocationKind::Bitmap { .. }
+                                | DirectMapAllocationKind::Leaf
+                                | DirectMapAllocationKind::Collision { .. }
+                        ) {
+                            return Err(invalid());
+                        }
+                        let (slot, _) = source
+                            .literal_area_binding(reference, location)
+                            .map_err(|_| invalid())?;
+                        let view = LiteralAreaMapAllocationView::at(
+                            source, reference, kind, location,
+                        )
+                        .map_err(|_| invalid())?;
+                        if slot.generation != generation || view.generation() != generation {
+                            return Err(invalid());
+                        }
+                        RegionSetDetachCoordinate::descriptor(
+                            usize::try_from(reference.owner_slot() - 1).map_err(|_| invalid())?,
+                            generation,
+                            reference,
+                        )
+                    }
+                };
+                Ok(Some(coordinate))
+            }
             (Self::Original(_), RegionSetDetachSelection::Immediate(word)) => {
                 match word.decode().map_err(|_| invalid())? {
                     DecodedFragmentStorageWord::Small(_)
@@ -222,8 +266,10 @@ impl RegionSetDetachSource<'_, '_> {
         }
         match (self, node.selection) {
             (Self::Resident(source), RegionSetDetachSelection::Resident(_)) => {
-                let (word, location) = node.field_word(source, index)?;
-                Ok((RegionSetDetachSelection::Resident(word), location))
+                resident_detach_field(source, node, index)
+            }
+            (Self::Resident(source), RegionSetDetachSelection::PrivateMap(link)) => {
+                private_map_detach_field(source, link, index)
             }
             (
                 Self::Original(forest),
@@ -289,9 +335,190 @@ impl RegionSetDetachSource<'_, '_> {
                 Ok(inherited_literal || edge.is_literal_copy_root(object))
             }
             (Self::Original(_), RegionSetDetachSelection::Store(_)) => Ok(false),
+            (Self::Resident(_), RegionSetDetachSelection::PrivateMap(_)) => Ok(false),
             _ => Err(invalid()),
         }
     }
+}
+
+fn resident_detach_field(
+    source: &LiveB5Source<'_>,
+    node: &RegionSetDetachNode,
+    index: usize,
+) -> Result<
+    (RegionSetDetachSelection, RelocationWordLocation),
+    RegionSetFragmentDetachRejection,
+> {
+    let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+    if let RegionSetDetachCoordinate::Direct { space, index: start } = node.coordinate
+        && let Some(view) = DirectMapAllocationView::at(source, space, start)
+            .map_err(|_| invalid())?
+    {
+        let field = view
+            .field_at(start.checked_add(index).ok_or(RegionSetFragmentDetachRejection::Capacity)?)
+            .map_err(|_| invalid())?
+            .ok_or_else(invalid)?;
+        return direct_detach_field(field);
+    }
+    if let RegionSetDetachCoordinate::Descriptor {
+        slot_index,
+        slot_generation,
+        ..
+    } = node.coordinate
+        && let RegionSetDetachSelection::Resident(word) = node.selection
+        && let Ok(DecodedExecutionWord::External(reference)) = word.decode()
+    {
+        let (slot, plan, _) = source.record_pointer(slot_index).map_err(|_| invalid())?;
+        if slot.generation != slot_generation {
+            return Err(invalid());
+        }
+        if plan.kind == DescriptorRecordKind::ResidentLiteralArea
+            && let Some(kind) = LiteralAreaMapAllocationView::public_root_kind(
+                source,
+                reference,
+                RelocationWordLocation::Root(0),
+            )
+            .map_err(|_| invalid())?
+        {
+            let view = LiteralAreaMapAllocationView::at(
+                source,
+                reference,
+                kind,
+                RelocationWordLocation::Root(0),
+            )
+            .map_err(|_| invalid())?;
+            let field = view
+                .field_at(index, RelocationWordLocation::Root(0))
+                .map_err(|_| invalid())?
+                .ok_or_else(invalid)?;
+            return literal_area_detach_field(source, field);
+        }
+        if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+            let view = LiteralAreaObjectView::at(
+                source,
+                reference,
+                RelocationWordLocation::Root(0),
+            )
+            .map_err(|_| invalid())?;
+            let physical_index = match view.shape() {
+                FragmentObjectShape::Cons => index,
+                FragmentObjectShape::Tuple | FragmentObjectShape::NativeRecord => index + 1,
+                FragmentObjectShape::Fun => index
+                    .checked_add(1 + FRAGMENT_FUN_METADATA_WORDS)
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                _ => return Err(invalid()),
+            };
+            let value = view
+                .public_value_at(physical_index, RelocationWordLocation::Root(0))
+                .map_err(|_| invalid())?
+                .ok_or_else(invalid)?;
+            return Ok((
+                RegionSetDetachSelection::Resident(value),
+                RelocationWordLocation::Root(0),
+            ));
+        }
+    }
+    let (word, location) = node.field_word(source, index)?;
+    Ok((RegionSetDetachSelection::Resident(word), location))
+}
+
+fn private_map_detach_field(
+    source: &LiveB5Source<'_>,
+    link: DirectMapAllocationLink,
+    index: usize,
+) -> Result<
+    (RegionSetDetachSelection, RelocationWordLocation),
+    RegionSetFragmentDetachRejection,
+> {
+    match link {
+        DirectMapAllocationLink::Process { space, start, kind } => {
+            let view = DirectMapAllocationView::at(source, space, start)
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+                .filter(|view| view.is_private() && view.kind() == kind)
+                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            let field_index = start
+                .checked_add(index)
+                .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+            let field = view
+                .field_at(field_index)
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            direct_detach_field(field)
+        }
+        DirectMapAllocationLink::LiteralArea {
+            reference,
+            generation,
+            kind,
+        } => {
+            if !matches!(
+                kind,
+                DirectMapAllocationKind::Bitmap { .. }
+                    | DirectMapAllocationKind::Leaf
+                    | DirectMapAllocationKind::Collision { .. }
+            ) {
+                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+            }
+            let view = LiteralAreaMapAllocationView::at(
+                source,
+                reference,
+                kind,
+                RelocationWordLocation::Root(0),
+            )
+            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            if view.generation() != generation {
+                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+            }
+            let field = view
+                .field_at(index, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            literal_area_detach_field(source, field)
+        }
+    }
+}
+
+fn direct_detach_field(
+    field: DirectMapAllocationField,
+) -> Result<
+    (RegionSetDetachSelection, RelocationWordLocation),
+    RegionSetFragmentDetachRejection,
+> {
+    Ok(match field {
+        DirectMapAllocationField::PublicValue { location, value } => {
+            (RegionSetDetachSelection::Resident(value), location)
+        }
+        DirectMapAllocationField::PrivateMapLink { location, target } => {
+            (RegionSetDetachSelection::PrivateMap(target), location)
+        }
+    })
+}
+
+fn literal_area_detach_field(
+    source: &LiveB5Source<'_>,
+    field: LiteralAreaMapAllocationField,
+) -> Result<
+    (RegionSetDetachSelection, RelocationWordLocation),
+    RegionSetFragmentDetachRejection,
+> {
+    Ok(match field {
+        LiteralAreaMapAllocationField::PublicValue { value } => (
+            RegionSetDetachSelection::Resident(value),
+            RelocationWordLocation::Root(0),
+        ),
+        LiteralAreaMapAllocationField::PrivateMapLink { reference, kind } => {
+            let (slot, _) = source
+                .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            (
+                RegionSetDetachSelection::PrivateMap(DirectMapAllocationLink::LiteralArea {
+                    reference,
+                    generation: slot.generation,
+                    kind,
+                }),
+                RelocationWordLocation::Root(0),
+            )
+        }
+    })
 }
 
 impl RegionSetDetachSource<'_, '_> {

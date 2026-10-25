@@ -2,6 +2,219 @@
 
 use crate::*;
 
+#[derive(Clone, Copy)]
+struct DictionaryNextEntry {
+    bucket: usize,
+    tuple_pin: Option<usize>,
+}
+
+enum DictionaryResultRecipe {
+    Undefined,
+    Existing(usize),
+    Pairs(Vec<(usize, usize)>),
+    Tuples(Vec<usize>),
+    Keys(Vec<usize>),
+}
+
+#[derive(Clone, Copy)]
+enum DictionaryBucketShortcut {
+    Insert {
+        bucket: usize,
+        old_root: Option<usize>,
+        old_count: usize,
+    },
+    Replace {
+        bucket: usize,
+        tail: Option<usize>,
+    },
+    Erase {
+        bucket: usize,
+        root: Option<usize>,
+    },
+}
+
+impl DictionaryBucketShortcut {
+    fn bucket(self) -> usize {
+        match self {
+            Self::Insert { bucket, .. }
+            | Self::Replace { bucket, .. }
+            | Self::Erase { bucket, .. } => bucket,
+        }
+    }
+}
+
+fn pin_dictionary_word(
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    pins: &mut Vec<RegionSetPinnedTerm>,
+    word: ExecutionWord,
+) -> Result<usize, ResidentStatelessBifFailure> {
+    pins.try_reserve(1)
+        .map_err(|_| ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation)?;
+    let pin = terms
+        .with_current_scope(|scope| scope.with_term_ref(word, |term| term.pin()))
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+    let index = pins.len();
+    pins.push(pin);
+    Ok(index)
+}
+
+fn mark_dictionary_bucket(
+    changed: &mut Vec<usize>,
+    bucket: usize,
+) -> Result<(), ResidentStatelessBifFailure> {
+    if !changed.contains(&bucket) {
+        changed
+            .try_reserve(1)
+            .map_err(|_| ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation)?;
+        changed.push(bucket);
+    }
+    Ok(())
+}
+
+fn dictionary_build_plan(
+    pin_count: usize,
+    changed_buckets: Vec<usize>,
+    next_entries: Vec<DictionaryNextEntry>,
+    new_key_value: Option<(usize, usize)>,
+    shortcut: Option<DictionaryBucketShortcut>,
+    result: DictionaryResultRecipe,
+) -> Result<PreparedTermBuildPlan, ResidentStatelessBifFailure> {
+    PreparedTermBuildCohortPlan::build(pin_count, move |builder, roots| {
+        let existing = |builder: &mut TermBuilder<'_>, index| {
+            builder.existing(
+                roots
+                    .get(index)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )
+        };
+        let new_tuple = if let Some((key, value)) = new_key_value {
+            let key = existing(builder, key)?;
+            let value = existing(builder, value)?;
+            Some(builder.tuple(&[key, value])?)
+        } else {
+            None
+        };
+        let mut outputs = Vec::new();
+        outputs
+            .try_reserve_exact(changed_buckets.len() + 1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for &bucket in &changed_buckets {
+            if let Some(shortcut) = shortcut
+                && shortcut.bucket() == bucket
+            {
+                let root = match shortcut {
+                    DictionaryBucketShortcut::Insert {
+                        old_root: None,
+                        old_count: 0,
+                        ..
+                    }
+                    | DictionaryBucketShortcut::Replace { tail: None, .. } => {
+                        new_tuple.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                    }
+                    DictionaryBucketShortcut::Insert {
+                        old_root: Some(pin),
+                        old_count: 1,
+                        ..
+                    } => {
+                        let tuple =
+                            new_tuple.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let old = existing(builder, pin)?;
+                        let nil = builder.nil()?;
+                        let tail = builder.cons(old, nil)?;
+                        builder.cons(tuple, tail)?
+                    }
+                    DictionaryBucketShortcut::Insert {
+                        old_root: Some(pin),
+                        old_count,
+                        ..
+                    } if old_count > 1 => {
+                        let tuple =
+                            new_tuple.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let old = existing(builder, pin)?;
+                        builder.cons(tuple, old)?
+                    }
+                    DictionaryBucketShortcut::Replace {
+                        tail: Some(pin), ..
+                    } => {
+                        let tuple =
+                            new_tuple.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let tail = existing(builder, pin)?;
+                        builder.cons(tuple, tail)?
+                    }
+                    DictionaryBucketShortcut::Erase { root: Some(pin), .. } => {
+                        existing(builder, pin)?
+                    }
+                    DictionaryBucketShortcut::Erase { root: None, .. } => builder.nil()?,
+                    _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+                };
+                outputs.push(root);
+                continue;
+            }
+            let count = next_entries
+                .iter()
+                .filter(|entry| entry.bucket == bucket)
+                .count();
+            let mut root = builder.nil()?;
+            for entry in next_entries
+                .iter()
+                .rev()
+                .filter(|entry| entry.bucket == bucket)
+            {
+                let tuple = match entry.tuple_pin {
+                    Some(index) => existing(builder, index)?,
+                    None => new_tuple.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                };
+                root = if count == 1 {
+                    tuple
+                } else {
+                    builder.cons(tuple, root)?
+                };
+            }
+            outputs.push(root);
+        }
+        let result = match result {
+            DictionaryResultRecipe::Undefined => builder.atom(Atom::known("undefined"))?,
+            DictionaryResultRecipe::Existing(index) => existing(builder, index)?,
+            DictionaryResultRecipe::Pairs(pairs) => {
+                let mut list = builder.nil()?;
+                for (key, value) in pairs.into_iter().rev() {
+                    let key = existing(builder, key)?;
+                    let value = existing(builder, value)?;
+                    let tuple = builder.tuple(&[key, value])?;
+                    list = builder.cons(tuple, list)?;
+                }
+                list
+            }
+            DictionaryResultRecipe::Tuples(tuples) => {
+                let mut list = builder.nil()?;
+                for tuple in tuples.into_iter().rev() {
+                    let tuple = existing(builder, tuple)?;
+                    list = builder.cons(tuple, list)?;
+                }
+                list
+            }
+            DictionaryResultRecipe::Keys(keys) => {
+                let mut list = builder.nil()?;
+                for key in keys.into_iter().rev() {
+                    let key = existing(builder, key)?;
+                    list = builder.cons(key, list)?;
+                }
+                list
+            }
+        };
+        outputs.push(result);
+        builder.select_cohort_results(&outputs)
+    })
+    .map(PreparedTermBuildCohortPlan::into_transaction_plan)
+    .map_err(|rejection| match rejection {
+        RegionSetTermBuildRejection::Allocation => {
+            ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation
+        }
+        _ => ResidentStatelessBifFailure::TerminalInstall,
+    })
+}
+
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
 impl ProcessImpl {
@@ -9,38 +222,34 @@ impl ProcessImpl {
     // Process-dictionary operations
     // -----------------------------------------------------------------------
 
-    /// Borrow dictionary roles while the caller holds this interpreter's heap.
+    /// Borrow the original dictionary owner while the caller holds this heap.
     #[doc(hidden)]
-    pub fn process_dictionary_for_home(&self) -> &[(ExecutionWord, ExecutionWord)] {
+    pub fn process_dictionary_for_home(&self) -> &ResidentProcessDictionary {
         &self.pdict
     }
 
     /// Move this process's dictionary into its original native home.
     ///
-    /// The caller keeps every key and value in the complete root inventory of
-    /// this same heap while the dictionary is detached. The vector transfers
-    /// custody directly; it creates no copied values or independent term owner.
+    /// The caller visits its actual bucket roots in this same heap while the
+    /// owner is detached. Custody moves without copying private tuples or
+    /// collision cells.
     #[doc(hidden)]
-    pub fn take_process_dictionary_for_home(&mut self) -> Vec<(ExecutionWord, ExecutionWord)> {
+    pub fn take_process_dictionary_for_home(&mut self) -> ResidentProcessDictionary {
         core::mem::take(&mut self.pdict)
     }
 
     /// Install the dictionary retained by this process's original native home.
     ///
-    /// Every word must still belong to this same original heap, including any
-    /// relocation applied by collection while the native home holds its roots.
-    /// The caller moves the complete vector under that heap's exclusive lease.
+    /// Every bucket root must still belong to this original heap, including
+    /// relocation applied while the native home holds its roots.
     ///
     /// # Panics
     ///
     /// Panics if this interpreter already owns a dictionary.
     #[doc(hidden)]
-    pub fn install_process_dictionary_for_home(
-        &mut self,
-        dictionary: Vec<(ExecutionWord, ExecutionWord)>,
-    ) {
+    pub fn install_process_dictionary_for_home(&mut self, dictionary: ResidentProcessDictionary) {
         assert!(
-            self.pdict.is_empty(),
+            self.pdict.used_slots() == 0,
             "a home handoff installs into an empty dictionary"
         );
         self.pdict = dictionary;
@@ -111,7 +320,7 @@ impl ProcessImpl {
         target: PreparedResidentStatelessBifTarget,
         terms: &dreamvm_process::ProcessTermContext<'_>,
     ) -> Result<PreparedResidentProcessDictionary, ResidentStatelessBifFailure> {
-        let (bif, operation, argument0) = {
+        let (bif, operation, argument0, argument1) = {
             let holder = self
                 .gates
                 .resident_stateless_bif()
@@ -126,156 +335,461 @@ impl ProcessImpl {
             {
                 return Err(ResidentStatelessBifFailure::StaleRequest);
             }
-            (bif, operation, holder.arguments.first().copied())
+            (
+                bif,
+                operation,
+                holder.arguments.first().copied(),
+                holder.arguments.get(1).copied(),
+            )
         };
-        let mut matched = None;
-        let mut roots = Vec::new();
-        let shape = match operation {
-            ProcessDictionaryOperation::GetAll | ProcessDictionaryOperation::EraseAll => {
-                let root_count = self
-                    .pdict
-                    .len()
-                    .checked_mul(2)
-                    .ok_or(ResidentStatelessBifFailure::HolderAllocation)?;
-                roots
-                    .try_reserve_exact(root_count)
-                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-                if roots.capacity() != root_count {
-                    return Err(ResidentStatelessBifFailure::HolderAllocation);
-                }
-                for index in 0..self.pdict.len() {
-                    roots.push(ProcessDictionaryBuildRoot::Key(index));
-                    roots.push(ProcessDictionaryBuildRoot::Value(index));
-                }
-                ProcessDictionaryResultShape::Pairs(self.pdict.len())
-            }
+
+        let point_operation = matches!(
+            operation,
             ProcessDictionaryOperation::Get
-            | ProcessDictionaryOperation::Put
-            | ProcessDictionaryOperation::Erase => {
-                let sought = argument0.ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-                for (index, (key, _)) in self.pdict.iter().enumerate() {
-                    if Self::process_dictionary_exact_equal(terms, *key, sought)? {
-                        matched = Some(index);
-                        break;
-                    }
-                }
-                match matched {
-                    Some(index) => {
-                        roots
-                            .try_reserve_exact(1)
-                            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-                        if roots.capacity() != 1 {
-                            return Err(ResidentStatelessBifFailure::HolderAllocation);
+                | ProcessDictionaryOperation::Put
+                | ProcessDictionaryOperation::Erase
+        );
+        let argument_hash = if point_operation
+            && (self.pdict.used_slots() != 0 || operation == ProcessDictionaryOperation::Put)
+        {
+            let sought = argument0.ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            Some(
+                terms
+                    .with_current_scope(|scope| scope.process_dictionary_key_hash(sought))
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+            )
+        } else {
+            None
+        };
+        let selected_bucket = argument_hash.and_then(|hash| self.pdict.bucket_index(hash));
+        let mut entries = Vec::new();
+        if point_operation {
+            if let Some(bucket) = selected_bucket {
+                terms
+                    .with_current_scope(|scope| {
+                        scope.visit_process_dictionary_bucket_entries(
+                            &self.pdict,
+                            bucket,
+                            |entry| {
+                                entries.try_reserve(1).map_err(|_| {
+                                    ResidentStatelessBifFailure::HolderAllocation
+                                })?;
+                                entries.push(entry);
+                                Ok(())
+                            },
+                        )
+                    })
+                    .map_err(|error| match error {
+                        dreamvm_term::ResidentProcessDictionaryReadError::Malformed => {
+                            ResidentStatelessBifFailure::TerminalInstall
                         }
-                        roots.push(ProcessDictionaryBuildRoot::Value(index));
-                        ProcessDictionaryResultShape::Existing
-                    }
-                    None => {
-                        if operation == ProcessDictionaryOperation::Put {
-                            self.pdict
-                                .try_reserve(1)
-                                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-                        }
-                        ProcessDictionaryResultShape::Undefined
-                    }
+                        dreamvm_term::ResidentProcessDictionaryReadError::Visit(error) => error,
+                    })?;
+            }
+        } else {
+            entries
+                .try_reserve_exact(self.pdict.len())
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            terms
+                .with_current_scope(|scope| {
+                    scope.visit_process_dictionary_entries(&self.pdict, |entry| {
+                        entries.push(entry);
+                        Ok::<(), core::convert::Infallible>(())
+                    })
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        }
+
+        let mut matched = if point_operation {
+            let sought = argument0.ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let mut found = None;
+            for (index, entry) in entries.iter().enumerate() {
+                if Self::process_dictionary_exact_equal(terms, entry.key, sought)? {
+                    found = Some(index);
+                    break;
                 }
+            }
+            found
+        } else {
+            None
+        };
+
+        let mut pins = Vec::new();
+        let result = match operation {
+            ProcessDictionaryOperation::GetAll => {
+                let mut pairs = Vec::new();
+                pairs
+                    .try_reserve_exact(entries.len())
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                for entry in &entries {
+                    let key = pin_dictionary_word(terms, &mut pins, entry.key)?;
+                    let value = pin_dictionary_word(terms, &mut pins, entry.value)?;
+                    pairs.push((key, value));
+                }
+                DictionaryResultRecipe::Pairs(pairs)
+            }
+            ProcessDictionaryOperation::EraseAll => {
+                let mut tuples = Vec::new();
+                tuples
+                    .try_reserve_exact(entries.len())
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                for entry in &entries {
+                    tuples.push(pin_dictionary_word(terms, &mut pins, entry.tuple)?);
+                }
+                DictionaryResultRecipe::Tuples(tuples)
             }
             ProcessDictionaryOperation::GetKeys => {
-                roots
-                    .try_reserve_exact(self.pdict.len())
+                let mut keys = Vec::new();
+                keys.try_reserve_exact(entries.len())
                     .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-                if roots.capacity() != self.pdict.len() {
-                    return Err(ResidentStatelessBifFailure::HolderAllocation);
+                for entry in &entries {
+                    keys.push(pin_dictionary_word(terms, &mut pins, entry.key)?);
                 }
-                roots.extend((0..self.pdict.len()).map(ProcessDictionaryBuildRoot::Key));
-                ProcessDictionaryResultShape::Keys(self.pdict.len())
+                DictionaryResultRecipe::Keys(keys)
             }
             ProcessDictionaryOperation::GetKeysForValue => {
                 let sought = argument0.ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-                roots
-                    .try_reserve_exact(self.pdict.len())
+                let mut keys = Vec::new();
+                keys.try_reserve_exact(entries.len())
                     .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-                if roots.capacity() != self.pdict.len() {
-                    return Err(ResidentStatelessBifFailure::HolderAllocation);
-                }
-                for (index, (_, value)) in self.pdict.iter().enumerate() {
-                    if Self::process_dictionary_exact_equal(terms, *value, sought)? {
-                        roots.push(ProcessDictionaryBuildRoot::Key(index));
+                for entry in &entries {
+                    if Self::process_dictionary_exact_equal(terms, entry.value, sought)? {
+                        keys.push(pin_dictionary_word(terms, &mut pins, entry.key)?);
                     }
                 }
-                ProcessDictionaryResultShape::Keys(roots.len())
+                DictionaryResultRecipe::Keys(keys)
             }
+            ProcessDictionaryOperation::Get
+            | ProcessDictionaryOperation::Put
+            | ProcessDictionaryOperation::Erase => match matched {
+                Some(index) => DictionaryResultRecipe::Existing(pin_dictionary_word(
+                    terms,
+                    &mut pins,
+                    entries
+                        .get(index)
+                        .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+                        .value,
+                )?),
+                None => DictionaryResultRecipe::Undefined,
+            },
         };
-        let plan = shape.prepare_plan(roots.len())?;
+
+        let mut candidate = None;
+        let mut changed_buckets = Vec::new();
+        let mut next_entries = Vec::new();
+        let mut new_key_value = None;
+        let mut shortcut = None;
+        let mut unlink_position = None;
+        let mut immediate_replace = false;
+        let mut new_route = None;
+        if operation == ProcessDictionaryOperation::EraseAll {
+            if self.pdict.used_slots() != 0 {
+                let nil = terms.with_current_scope(|scope| scope.nil());
+                candidate = Some(
+                    self.pdict
+                        .prepare_candidate(nil, 0, 0, &[])
+                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?,
+                );
+            }
+        } else if matches!(
+            operation,
+            ProcessDictionaryOperation::Put | ProcessDictionaryOperation::Erase
+        ) {
+            let old_slots = self.pdict.used_slots();
+            let put_value = if operation == ProcessDictionaryOperation::Put {
+                Some(argument1.ok_or(ResidentStatelessBifFailure::StaleRequest)?)
+            } else {
+                None
+            };
+            immediate_replace = matched.is_some()
+                && put_value.is_some_and(|word| {
+                    matches!(
+                        word.decode(),
+                        Ok(DecodedExecutionWord::Small(_)
+                            | DecodedExecutionWord::Atom(_)
+                            | DecodedExecutionWord::EmptyTuple
+                            | DecodedExecutionWord::Nil)
+                    )
+                });
+            let changes_graph = operation == ProcessDictionaryOperation::Put && !immediate_replace
+                || operation == ProcessDictionaryOperation::Erase && matched.is_some();
+            if changes_graph {
+                let next_count = match operation {
+                    ProcessDictionaryOperation::Put if matched.is_none() => self
+                        .pdict
+                        .len()
+                        .checked_add(1)
+                        .ok_or(ResidentStatelessBifFailure::HolderAllocation)?,
+                    ProcessDictionaryOperation::Erase => self.pdict.len() - 1,
+                    _ => self.pdict.len(),
+                };
+                let next_slots = match operation {
+                    ProcessDictionaryOperation::Put if old_slots == 0 => 8,
+                    ProcessDictionaryOperation::Put
+                        if matched.is_none() && next_count >= old_slots =>
+                    {
+                        let steps = ((old_slots / 4) & 15).max(1);
+                        if ResidentProcessDictionary::MAX_USED_SLOTS.saturating_sub(steps)
+                            <= old_slots
+                        {
+                            old_slots
+                        } else {
+                            old_slots
+                                .checked_add(steps)
+                                .ok_or(ResidentStatelessBifFailure::HolderAllocation)?
+                        }
+                    }
+                    ProcessDictionaryOperation::Erase
+                        if old_slots > 8 && old_slots / 2 > next_count =>
+                    {
+                        old_slots - ((old_slots * 3) / 10).min(old_slots - 8)
+                    }
+                    _ => old_slots,
+                };
+                if next_slots != old_slots {
+                    let selected = matched.map(|index| {
+                        let entry = entries[index];
+                        (entry.bucket, entry.position)
+                    });
+                    entries.clear();
+                    entries
+                        .try_reserve_exact(self.pdict.len())
+                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                    terms
+                        .with_current_scope(|scope| {
+                            scope.visit_process_dictionary_entries(&self.pdict, |entry| {
+                                entries.push(entry);
+                                Ok::<(), core::convert::Infallible>(())
+                            })
+                        })
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    matched = selected.and_then(|(bucket, position)| {
+                        entries
+                            .iter()
+                            .position(|entry| entry.bucket == bucket && entry.position == position)
+                    });
+                    if selected.is_some() && matched.is_none() {
+                        return Err(ResidentStatelessBifFailure::StaleRequest);
+                    }
+                }
+                let mut hashes = Vec::new();
+                if next_slots != old_slots {
+                    hashes
+                        .try_reserve_exact(entries.len())
+                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                    for entry in &entries {
+                        let hash = terms
+                            .with_current_scope(|scope| {
+                                scope.process_dictionary_key_hash(entry.key)
+                            })
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        if self.pdict.bucket_index(hash) != Some(entry.bucket) {
+                            return Err(ResidentStatelessBifFailure::TerminalInstall);
+                        }
+                        hashes.push(hash);
+                    }
+                }
+                let new_hash = if operation == ProcessDictionaryOperation::Put {
+                    Some(argument_hash.ok_or(ResidentStatelessBifFailure::StaleRequest)?)
+                } else {
+                    None
+                };
+                if let Some(index) = matched {
+                    let old_bucket = entries[index].bucket;
+                    if old_bucket < next_slots {
+                        mark_dictionary_bucket(&mut changed_buckets, old_bucket)?;
+                    }
+                }
+                for (index, entry) in entries.iter().enumerate() {
+                    if matched == Some(index) {
+                        continue;
+                    }
+                    let target_bucket = if next_slots == old_slots {
+                        entry.bucket
+                    } else {
+                        ResidentProcessDictionary::index_for_slots(next_slots, hashes[index])
+                            .ok_or(ResidentStatelessBifFailure::TerminalInstall)?
+                    };
+                    if entry.bucket != target_bucket {
+                        if entry.bucket < next_slots {
+                            mark_dictionary_bucket(&mut changed_buckets, entry.bucket)?;
+                        }
+                        mark_dictionary_bucket(&mut changed_buckets, target_bucket)?;
+                    }
+                }
+                if let Some(hash) = new_hash {
+                    let target_bucket =
+                        ResidentProcessDictionary::index_for_slots(next_slots, hash)
+                            .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+                    new_route = Some((next_slots, target_bucket));
+                    if let Some(index) = matched
+                        && target_bucket != entries[index].bucket
+                    {
+                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                    }
+                    mark_dictionary_bucket(&mut changed_buckets, target_bucket)?;
+                    if matched.is_none() && next_slots == old_slots {
+                        let old_count = entries
+                            .iter()
+                            .filter(|entry| entry.bucket == target_bucket)
+                            .count();
+                        let old_root = if old_count == 0 {
+                            None
+                        } else {
+                            Some(pin_dictionary_word(
+                                terms,
+                                &mut pins,
+                                self.pdict
+                                    .bucket_root(target_bucket)
+                                    .ok_or(ResidentStatelessBifFailure::TerminalInstall)?,
+                            )?)
+                        };
+                        shortcut = Some(DictionaryBucketShortcut::Insert {
+                            bucket: target_bucket,
+                            old_root,
+                            old_count,
+                        });
+                    }
+                    let key = pin_dictionary_word(
+                        terms,
+                        &mut pins,
+                        argument0.ok_or(ResidentStatelessBifFailure::StaleRequest)?,
+                    )?;
+                    let value = pin_dictionary_word(
+                        terms,
+                        &mut pins,
+                        put_value.ok_or(ResidentStatelessBifFailure::StaleRequest)?,
+                    )?;
+                    new_key_value = Some((key, value));
+                    next_entries
+                        .try_reserve(1)
+                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                    next_entries.push(DictionaryNextEntry {
+                        bucket: target_bucket,
+                        tuple_pin: None,
+                    });
+                }
+                if next_slots == old_slots
+                    && let Some(index) = matched
+                {
+                    let selected = entries[index];
+                    let old_count = entries
+                        .iter()
+                        .filter(|entry| entry.bucket == selected.bucket)
+                        .count();
+                    let head = entries
+                        .iter()
+                        .find(|entry| entry.bucket == selected.bucket)
+                        .is_some_and(|entry| entry.ordinal == index);
+                    shortcut = Some(match operation {
+                        ProcessDictionaryOperation::Put if selected.cell.is_none() => {
+                            DictionaryBucketShortcut::Replace {
+                                bucket: selected.bucket,
+                                tail: None,
+                            }
+                        }
+                        ProcessDictionaryOperation::Put => {
+                            let tail = if head {
+                                selected.tail
+                            } else {
+                                unlink_position = Some(selected.position);
+                                self.pdict.bucket_root(selected.bucket)
+                            }
+                            .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+                            let tail = pin_dictionary_word(terms, &mut pins, tail)?;
+                            DictionaryBucketShortcut::Replace {
+                                bucket: selected.bucket,
+                                tail: Some(tail),
+                            }
+                        }
+                        ProcessDictionaryOperation::Erase => {
+                            let remaining = old_count - 1;
+                            let root = if remaining == 0 {
+                                None
+                            } else if remaining == 1 {
+                                Some(
+                                    entries
+                                        .iter()
+                                        .find(|entry| {
+                                            entry.bucket == selected.bucket
+                                                && entry.ordinal != index
+                                        })
+                                        .ok_or(ResidentStatelessBifFailure::TerminalInstall)?
+                                        .tuple,
+                                )
+                            } else if head {
+                                selected.tail
+                            } else {
+                                unlink_position = Some(selected.position);
+                                self.pdict.bucket_root(selected.bucket)
+                            };
+                            let root = root
+                                .map(|word| pin_dictionary_word(terms, &mut pins, word))
+                                .transpose()?;
+                            DictionaryBucketShortcut::Erase {
+                                bucket: selected.bucket,
+                                root,
+                            }
+                        }
+                        _ => return Err(ResidentStatelessBifFailure::TerminalInstall),
+                    });
+                }
+                for (index, entry) in entries.iter().enumerate() {
+                    if matched == Some(index) {
+                        continue;
+                    }
+                    let target_bucket = if next_slots == old_slots {
+                        entry.bucket
+                    } else {
+                        ResidentProcessDictionary::index_for_slots(next_slots, hashes[index])
+                            .ok_or(ResidentStatelessBifFailure::TerminalInstall)?
+                    };
+                    if changed_buckets.contains(&target_bucket)
+                        && shortcut.is_none_or(|shortcut| shortcut.bucket() != target_bucket)
+                    {
+                        let tuple_pin = pin_dictionary_word(terms, &mut pins, entry.tuple)?;
+                        next_entries
+                            .try_reserve(1)
+                            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                        next_entries.push(DictionaryNextEntry {
+                            bucket: target_bucket,
+                            tuple_pin: Some(tuple_pin),
+                        });
+                    }
+                }
+                changed_buckets.sort_unstable();
+                let nil = terms.with_current_scope(|scope| scope.nil());
+                candidate = Some(
+                    self.pdict
+                        .prepare_candidate(nil, next_slots, next_count, &changed_buckets)
+                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?,
+                );
+            }
+        }
+
+        let plan = dictionary_build_plan(
+            pins.len(),
+            changed_buckets,
+            next_entries,
+            new_key_value,
+            shortcut,
+            result,
+        )?;
         Ok(PreparedResidentProcessDictionary {
             target: PreparedResidentProcessDictionaryTarget {
                 generation: target.generation,
                 bif,
                 operation,
-                matched,
+                matched: matched.map(|index| (entries[index].bucket, entries[index].position)),
+                candidate,
+                immediate_replace,
+                unlink_position,
+                new_route,
                 _thread_bound: core::marker::PhantomData,
             },
             plan,
-            roots: roots.into_boxed_slice(),
+            pins,
         })
-    }
-
-    /// Pin a nonmoving dictionary result under its exact pending call.
-    #[doc(hidden)]
-    pub fn pin_resident_process_dictionary_result(
-        &self,
-        target: PreparedResidentStatelessBifTarget,
-        prepared: &PreparedResidentProcessDictionary,
-        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-    ) -> Result<Option<Vec<RegionSetPinnedTerm>>, ResidentStatelessBifFailure> {
-        let credit = &prepared.target;
-        let holder = self
-            .gates
-            .resident_stateless_bif()
-            .as_ref()
-            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        if holder.generation != target.generation
-            || credit.generation != target.generation
-            || holder.target
-                != (ResidentBifTarget::ProcessDictionary {
-                    bif: credit.bif,
-                    operation: credit.operation,
-                })
-            || holder.terminal.is_some()
-        {
-            return Err(ResidentStatelessBifFailure::StaleRequest);
-        }
-        if !matches!(
-            credit.operation,
-            ProcessDictionaryOperation::Get
-                | ProcessDictionaryOperation::Put
-                | ProcessDictionaryOperation::Erase
-        ) {
-            return Ok(None);
-        }
-        let mut pins = Vec::new();
-        if let Some(index) = credit.matched {
-            if prepared.roots.as_ref() != [ProcessDictionaryBuildRoot::Value(index)] {
-                return Err(ResidentStatelessBifFailure::StaleRequest);
-            }
-            let word = self
-                .pdict
-                .get(index)
-                .ok_or(ResidentStatelessBifFailure::StaleRequest)?
-                .1;
-            pins.try_reserve_exact(1)
-                .map_err(|_| ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation)?;
-            let pin = scope
-                .with_term_ref(word, |value| {
-                    dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
-                })
-                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-            pins.push(pin);
-        } else if !prepared.roots.is_empty() {
-            return Err(ResidentStatelessBifFailure::StaleRequest);
-        }
-        Ok(Some(pins))
     }
 
     /// Commit one prepared dictionary mutation and arm the generic terminal.
@@ -286,8 +800,9 @@ impl ProcessImpl {
     pub fn finish_resident_process_dictionary(
         &mut self,
         target: PreparedResidentStatelessBifTarget,
-        prepared: PreparedResidentProcessDictionaryTarget,
+        mut prepared: PreparedResidentProcessDictionaryTarget,
         result: dreamvm_gc::ProcessBuiltTerm,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let Self { pdict, gates, .. } = self;
         let holder = gates
@@ -302,9 +817,18 @@ impl ProcessImpl {
                     operation: prepared.operation,
                 })
             || holder.terminal.is_some()
-            || prepared.matched.is_some_and(|index| index >= pdict.len())
+            || prepared
+                .matched
+                .is_some_and(|(bucket, _)| bucket >= pdict.used_slots())
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let expected_outputs = prepared
+            .candidate
+            .as_ref()
+            .map_or(1, |candidate| candidate.changed_bucket_count() + 1);
+        if result.cohort_len() != Some(expected_outputs) {
+            return Err(ResidentStatelessBifFailure::TerminalInstall);
         }
         let key = holder.arguments.first().copied();
         let value = holder.arguments.get(1).copied();
@@ -313,33 +837,115 @@ impl ProcessImpl {
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        if prepared.operation == ProcessDictionaryOperation::Put
-            && prepared.matched.is_none()
-            && pdict.len() >= pdict.capacity()
+        if let Some((slots, bucket)) = prepared.new_route {
+            let hash = scope
+                .process_dictionary_key_hash(key.expect("validated put key"))
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            if ResidentProcessDictionary::index_for_slots(slots, hash) != Some(bucket) {
+                return Err(ResidentStatelessBifFailure::StaleRequest);
+            }
+        }
+        if matches!(
+            prepared.operation,
+            ProcessDictionaryOperation::Put | ProcessDictionaryOperation::Erase
+        ) && let Some((bucket, position)) = prepared.matched
         {
-            return Err(ResidentStatelessBifFailure::StaleRequest);
-        }
-        match prepared.operation {
-            ProcessDictionaryOperation::Put => {
-                let key = key.expect("validated put key");
-                let value = value.expect("validated put value");
-                match prepared.matched {
-                    Some(index) => pdict[index].1 = value,
-                    None => pdict.push((key, value)),
-                }
+            let key = key.ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let hash = scope
+                .process_dictionary_key_hash(key)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            if pdict.bucket_index(hash) != Some(bucket) {
+                return Err(ResidentStatelessBifFailure::StaleRequest);
             }
-            ProcessDictionaryOperation::Erase => {
-                if let Some(index) = prepared.matched {
-                    pdict.remove(index);
-                }
+            let mut selected_key = None;
+            scope
+                .visit_process_dictionary_bucket_entries(pdict, bucket, |entry| {
+                    if entry.position == position {
+                        selected_key = Some(entry.key);
+                    }
+                    Ok::<(), core::convert::Infallible>(())
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            let selected_key =
+                selected_key.ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let equal = scope
+                .with_term_ref_pair(
+                    key,
+                    selected_key,
+                    |left, right| left.exact_equal(&right),
+                )
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            if !equal {
+                return Err(ResidentStatelessBifFailure::StaleRequest);
             }
-            ProcessDictionaryOperation::EraseAll => pdict.clear(),
-            ProcessDictionaryOperation::GetAll
-            | ProcessDictionaryOperation::Get
-            | ProcessDictionaryOperation::GetKeys
-            | ProcessDictionaryOperation::GetKeysForValue => {}
         }
-        result.publish_into(&mut holder.result);
+        let cohort = result
+            .into_cohort()
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let mut outputs = cohort.into_values();
+        if prepared.immediate_replace {
+            let public = outputs
+                .next()
+                .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+            if outputs.next().is_some() {
+                return Err(ResidentStatelessBifFailure::TerminalInstall);
+            }
+            let (bucket, position) = prepared
+                .matched
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            scope
+                .replace_process_dictionary_immediate(
+                    pdict,
+                    bucket,
+                    position,
+                    value.expect("validated put value"),
+                )
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            public.publish_into(&mut holder.result);
+            holder.terminal = Some(ResidentStatelessBifTerminal::Return);
+            return Ok(());
+        }
+        if let Some(candidate) = prepared.candidate.as_mut() {
+            for ordinal in 0..candidate.changed_bucket_count() {
+                let mut root = scope.nil();
+                outputs
+                    .next()
+                    .ok_or(ResidentStatelessBifFailure::TerminalInstall)?
+                    .publish_into(&mut root);
+                candidate
+                    .publish_changed_root(ordinal, root)
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            }
+        }
+        let public = outputs
+            .next()
+            .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+        if outputs.next().is_some() {
+            return Err(ResidentStatelessBifFailure::TerminalInstall);
+        }
+        if let Some(candidate) = prepared.candidate.as_ref() {
+            candidate
+                .ready_for(pdict)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        }
+        if let Some(position) = prepared.unlink_position {
+            let (bucket, selected_position) = prepared
+                .matched
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            if position != selected_position {
+                return Err(ResidentStatelessBifFailure::StaleRequest);
+            }
+            scope
+                .unlink_process_dictionary_cell(pdict, bucket, position)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        }
+        if let Some(candidate) = prepared.candidate {
+            candidate
+                .commit(pdict)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        }
+        public.publish_into(&mut holder.result);
         holder.terminal = Some(ResidentStatelessBifTerminal::Return);
         Ok(())
     }
