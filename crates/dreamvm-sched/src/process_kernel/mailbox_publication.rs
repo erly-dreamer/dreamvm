@@ -1743,6 +1743,10 @@ pub(crate) fn recover_running_resident_inbox_front<InventoryError>(
 /// The output word remains private until the caller consumes its opaque inbox
 /// reservation after this function returns.
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the transaction keeps destination admission, source owner, and publication outputs explicit"
+)]
 pub(crate) fn install_selected_owned_mailbox_message<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -1792,6 +1796,10 @@ where
 
 /// Import one owned message and its sequence-token label atomically.
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the atomic payload-label transaction keeps both source and output roles explicit"
+)]
 pub(crate) fn install_selected_owned_mailbox_pair<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -1844,6 +1852,10 @@ where
 
 /// Build one native message recipe under the destination's complete roots.
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the transaction keeps destination admission, build plan, and publication outputs explicit"
+)]
 pub(crate) fn install_selected_built_mailbox_message<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -1912,6 +1924,10 @@ where
 /// enter fixed destination slots before the caller publishes its mailbox
 /// reservation, so no payload can become visible without its exact label.
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the atomic payload-label build keeps the complete destination and output roles explicit"
+)]
 pub(crate) fn install_selected_built_mailbox_pair<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -2048,6 +2064,10 @@ where
 
 /// Install one mailbox payload under any complete selected resident inventory.
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the selected payload dispatcher passes the same explicit destination and publication boundary to each variant"
+)]
 pub(crate) fn install_selected_mailbox_payload<'roots, I>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -2132,12 +2152,9 @@ pub(crate) enum SelectedDeviceApplyInstallFailure {
 }
 
 #[cfg(feature = "beam")]
-#[cfg_attr(
-    test,
-    allow(
-        clippy::too_many_arguments,
-        reason = "fault injection adds one argument to the complete production install boundary"
-    )
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the device transaction retains its guarded source, reservation, destination admission, and publication output explicitly"
 )]
 pub(crate) fn install_selected_device_apply_mailbox_message<'roots>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,

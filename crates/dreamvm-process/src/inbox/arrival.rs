@@ -1001,6 +1001,10 @@ impl PreparedSameOwnerInboxArrival<'_> {
     /// # Errors
     /// Returns storage or count refusal before the receiver heap commits.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "every reservation refusal takes the same allocation-free retry path"
+    )]
     pub fn try_reserve_fragment_slot(&mut self, fragment_words: usize) -> Result<(), ()> {
         if fragment_words == 0 || self.prepared_fragment_words.is_some() {
             return Err(());

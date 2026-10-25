@@ -382,7 +382,7 @@ fn literal_carrier_projection_keeps_alias_and_deferred_signal_root_roles_separat
 
     let mut deferred = None;
     let mut alias = None;
-    let authority = inbox.visit_roots_and_literal_message_carriers_mut(
+    inbox.visit_roots_and_literal_message_carriers_mut(
         |_, _| {},
         |carrier| match carrier {
             InboxLiteralMessageCarrier::DeferredSignal {
@@ -424,8 +424,6 @@ fn literal_carrier_projection_keeps_alias_and_deferred_signal_root_roles_separat
             _ => {}
         },
     );
-    drop(authority);
-
     assert_eq!(
         deferred,
         Some((0, 17, None, Some(0), off_heap, 0, false)),

@@ -1131,6 +1131,10 @@ pub enum MessageQueueDataConversionWork {
 /// One scheduler-visible action at the retained ordered conversion marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the Copy step carries its bounded scan cursor and exact candidate inline without allocation"
+)]
 pub enum MessageQueueDataConversionStep {
     /// One already-OffHeap or already-attached source row advanced.
     Advanced,
@@ -1374,7 +1378,7 @@ impl PendingPersistentLiteralRelease {
                 let scanned_units = (item.scanned_fragment_words / 128) as u64;
                 added_units = added_units.saturating_add(scanned_units);
                 self.unread_slice_messages = self.unread_slice_messages.saturating_add(1);
-                if self.unread_slice_messages % 25 == 0 {
+                if self.unread_slice_messages.is_multiple_of(25) {
                     added_units = added_units.saturating_add(1);
                 }
             }
@@ -6026,6 +6030,10 @@ impl<'roots> ProcessSelectedExecutionRootCensus<'roots> {
 
     /// Reserve the matched-fragment slot for one prepared incoming Fragment.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the wrapper preserves the census's allocation-free retry result"
+    )]
     pub fn try_reserve_matched_fragment_slot(&mut self) -> Result<(), ()> {
         self.inbox
             .as_mut()
@@ -6036,6 +6044,10 @@ impl<'roots> ProcessSelectedExecutionRootCensus<'roots> {
     /// Reserve another matched-message slot for a successful literal-release
     /// graft. This advances only this census's temporary capacity frontier.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the wrapper preserves the release census's allocation-free retry result"
+    )]
     pub fn try_reserve_literal_release_matched_fragment_slot(&mut self) -> Result<(), ()> {
         self.inbox
             .as_mut()
@@ -8802,6 +8814,10 @@ impl Process {
     /// [`Self::take_discarded_resident_signal_fold`]. Callers supply only the
     /// additional units earned by the concrete OTP handler branch.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "a stale fold selection takes the existing no-source retry path"
+    )]
     pub fn take_discarded_resident_signal_fold_with_additional_units(
         &mut self,
         request: ResidentSignalFoldRequest,
@@ -8849,6 +8865,10 @@ impl Process {
     /// Reserve one future matched-fragment slot after the exact term import
     /// has selected Fragment placement and before its roots are published.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "capacity refusal leaves the ordered fold and Inbox source retryable"
+    )]
     pub fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()> {
         let pending_fragment_spans = self.pending_signal_fold_fragment_span_count();
         self.inbox
@@ -12067,6 +12087,10 @@ impl Process {
     /// requested mode. A failed admission leaves both the flag and Inbox
     /// unchanged.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "all admission failures preserve the same requested-mode retry boundary"
+    )]
     pub fn prepare_message_queue_data_conversion(
         &mut self,
     ) -> Result<PreparedMessageQueueDataConversion, ()> {
@@ -13035,19 +13059,19 @@ impl Process {
                 budget.absolute_raw_limit = budget.absolute_raw_limit.max(budget.current_raw_limit);
             }
         }
-        if request.unread_slice_raw_limit.is_none() {
-            if let Some(budget) = rare.signal_invocation {
-                let minimum = 4 * OTP_SIGNAL_CONTEXT_REDS / 6;
-                let remaining = budget
-                    .current_raw_limit
-                    .saturating_sub(rare.signal_count_units)
-                    .saturating_add(1);
-                request.unread_slice_raw_limit = Some(if has_following_entry {
-                    minimum
-                } else {
-                    remaining.max(minimum)
-                });
-            }
+        if request.unread_slice_raw_limit.is_none()
+            && let Some(budget) = rare.signal_invocation
+        {
+            let minimum = 4 * OTP_SIGNAL_CONTEXT_REDS / 6;
+            let remaining = budget
+                .current_raw_limit
+                .saturating_sub(rare.signal_count_units)
+                .saturating_add(1);
+            request.unread_slice_raw_limit = Some(if has_following_entry {
+                minimum
+            } else {
+                remaining.max(minimum)
+            });
         }
     }
 

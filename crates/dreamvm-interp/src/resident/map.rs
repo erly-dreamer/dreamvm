@@ -4887,6 +4887,10 @@ impl ProcessImpl {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the join keeps exact update, term context, lease, source, role, receipt, candidate and root-prefix qualifications explicit"
+    )]
     fn ensure_direct_hamt_candidate_root(
         &mut self,
         update_generation: u64,

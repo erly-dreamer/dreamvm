@@ -4778,7 +4778,7 @@ fn selected_pdict_put_preparation_retains_bucket_owner_until_commit() {
         let proof = dreamvm_term::execution_word_proof();
         let key_word = proof.small(key).unwrap();
         let hash = heap
-            .with_term_scope(|scope| scope.process_dictionary_key_hash(key_word))
+            .with_term_scope(|mut scope| scope.process_dictionary_key_hash(key_word))
             .expect("seed key hashes in the original heap");
         let bucket = dreamvm_term::ResidentProcessDictionary::index_for_slots(8, hash).unwrap();
         let mut candidate = process
@@ -5000,6 +5000,7 @@ fn map_update_failure_test_holder(
         pair_scratch: vec![0; pair_count].into_boxed_slice(),
         selections: Vec::new(),
         semantic_plan: None,
+        direct_hamt_candidates: None,
         source_kind: None,
         candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
         resident_candidate_root: None,

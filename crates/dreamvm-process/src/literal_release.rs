@@ -75,6 +75,9 @@ impl LiteralReleaseCompletionReceipt {
     }
 
     /// Acknowledge after the target copied its references or its heap became Dead.
+    ///
+    /// # Panics
+    /// Panics if this receipt's completion was already acknowledged.
     pub fn complete(mut self) {
         let cell = self
             .completed
@@ -172,6 +175,12 @@ impl RuntimeLiteralReleaseQueue {
     }
 
     /// Reserve an empty source slot while its area is still being prepared.
+    ///
+    /// # Errors
+    /// Returns allocation refusal without reserving queue capacity.
+    ///
+    /// # Panics
+    /// Panics if the queue is closed or its reservation count overflows.
     pub fn reserve_slot(
         self: &Arc<Self>,
     ) -> Result<RuntimeLiteralReleaseReservation, std::collections::TryReserveError> {
@@ -213,6 +222,13 @@ impl RuntimeLiteralReleaseQueue {
     /// route and publish the target but must not take a code-server or table
     /// loan. Its `accepted` callback advances the cursor in the exact ingress
     /// publication tail and releases the queue lock before follow-up effects.
+    ///
+    /// # Errors
+    /// Returns allocation refusal while capturing or storing the target snapshot.
+    ///
+    /// # Panics
+    /// Panics if the pending source or its installed target snapshot violates
+    /// the queue's retained-frontier invariant.
     pub fn with_next_target<R>(
         &self,
         snapshot: impl FnOnce() -> Result<Vec<LiteralReleaseTarget>, std::collections::TryReserveError>,
@@ -417,6 +433,9 @@ impl Drop for RuntimeLiteralReleaseReservation {
 
 impl RuntimeLiteralPublisherGuard {
     /// Borrow the immutable area retained by this publisher.
+    ///
+    /// # Panics
+    /// Panics if the publisher no longer retains its source area.
     #[must_use]
     pub fn area(&self) -> &ResidentLiteralArea {
         self.area
@@ -425,6 +444,10 @@ impl RuntimeLiteralPublisherGuard {
     }
 
     /// Acquire a source-specific admission claim while the area is Live.
+    ///
+    /// # Errors
+    /// Returns the area's admission refusal if withdrawal has begun or the
+    /// source cannot accept another reader.
     pub fn try_admit(
         &self,
     ) -> Result<ResidentLiteralAreaAdmission, dreamvm_term::ResidentLiteralAreaAdmissionRejection>
@@ -433,6 +456,10 @@ impl RuntimeLiteralPublisherGuard {
     }
 
     /// Mark the reserved source borrowable at its actual publication point.
+    ///
+    /// # Panics
+    /// Panics if this publisher is published twice or its source is no longer
+    /// in the prepared state.
     pub fn publish(&mut self) {
         assert!(!self.published, "a literal publisher publishes once");
         self.area()
@@ -445,6 +472,9 @@ impl RuntimeLiteralPublisherGuard {
     pub fn withdraw(self) {}
 
     /// Cancel an unpublished candidate without creating runtime release work.
+    ///
+    /// # Panics
+    /// Panics if the candidate was already published.
     pub fn cancel_unpublished(mut self) {
         assert!(!self.published, "a published literal area must withdraw");
         if let Some(area) = self.area.take() {

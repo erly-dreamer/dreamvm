@@ -133,7 +133,7 @@ fn fused_owned_build_publishes_inherited_cohort_after_atomic_refusal() {
         .unwrap_err();
     assert_eq!(
         refusal.rejection,
-        RegionSetFragmentInstallRejection::AllocationFailure
+        RegionSetFragmentInstallRejection::PreparationPanicked
     );
     assert_eq!(owner_projection_state(&owner), before);
     let recoverable = retry_plan

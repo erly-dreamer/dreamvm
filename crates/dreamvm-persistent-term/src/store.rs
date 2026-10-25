@@ -258,11 +258,6 @@ impl PersistentTermTable {
         }
     }
 
-    #[cfg(test)]
-    fn test_release_queue(&self) -> Option<std::sync::Arc<RuntimeLiteralReleaseQueue>> {
-        self.read().release_queue.clone()
-    }
-
     fn read(&self) -> RwLockReadGuard<'_, PersistentTermState> {
         self.current
             .read()
@@ -599,6 +594,7 @@ impl Drop for PersistentTermTable {
 #[cfg(test)]
 mod tests {
     use dreamvm_term::VmIdentityRuntimeOwner;
+    use std::collections::VecDeque;
     use std::sync::{Arc, Barrier, mpsc};
 
     use super::*;

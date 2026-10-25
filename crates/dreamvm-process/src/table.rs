@@ -7618,6 +7618,10 @@ pub enum PreparedDirectPidDeliveryRoute {
 
 /// Result of resolving one exact target from a literal-release snapshot.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the ready route retains its exact generation and prepared ingress inline without another allocation"
+)]
 pub enum PreparedLiteralReleaseRoute {
     /// The original generation remains live and owns this prepared route.
     Ready(PreparedResidentDeliveryRoute),

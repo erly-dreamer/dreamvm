@@ -745,6 +745,10 @@ pub(crate) struct PendingSystemTaskGc {
     pub(crate) phase: Option<PendingSelectedGcPhase>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the literal release continuation carries its original admitted resources inline across GC retries"
+)]
 pub(crate) enum PendingSystemTaskGcPurpose {
     Requests,
     LiteralRelease {

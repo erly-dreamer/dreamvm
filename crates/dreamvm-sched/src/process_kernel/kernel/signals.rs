@@ -38,6 +38,10 @@ enum MessageQueueDataConversionCopyOutcome {
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "NeedsInventory returns the exact prepared conversion to its original growth consumer without allocation"
+)]
 enum MessageQueueDataConversionCopyFailure {
     Retry,
     NeedsInventory(dreamvm_gc::PreparedProcessSameOwnerMessageConversion),
@@ -61,6 +65,10 @@ impl From<dreamvm_process::InboxMessageConversionPrepareError>
 
 impl ProcessKernel {
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "inventory growth returns the original prepared conversion through the same move-only retry result"
+    )]
     fn copy_message_queue_data_conversion_candidate(
         &mut self,
         pid: &DreamPid,
@@ -83,7 +91,7 @@ impl ProcessKernel {
             let payload = carrier.source_payload();
             let label = carrier.source_label();
             let copy = heap_scope.with_prepared_same_owner_message_conversion(
-                &term_lease,
+                term_lease,
                 payload,
                 label,
                 |attempt| match attempt {
@@ -3291,7 +3299,7 @@ impl ProcessKernel {
         #[cfg(feature = "beam")]
         {
             let mut budget_yield = false;
-            return self.drain_native_process_signals_with_service_budget(
+            self.drain_native_process_signals_with_service_budget(
                 resident_pid,
                 allow_selected_system_task_service,
                 service_progress,
@@ -3299,7 +3307,7 @@ impl ProcessKernel {
                 deliveries,
                 None,
                 &mut budget_yield,
-            );
+            )
         }
         #[cfg(not(feature = "beam"))]
         {
@@ -3310,6 +3318,10 @@ impl ProcessKernel {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the signal service boundary keeps policy, destinations, and the invocation budget explicit"
+    )]
     fn drain_native_process_signals_with_service_budget(
         &mut self,
         resident_pid: &DreamPid,

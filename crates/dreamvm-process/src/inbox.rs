@@ -1409,6 +1409,10 @@ impl<'inbox> InboxFragmentRootAuthority<'inbox> {
 
     /// Reserve custody for one incoming Fragment before its publication.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "overflow and allocation refusal both leave the original census retryable"
+    )]
     pub fn try_reserve_matched_fragment_slot(&mut self) -> Result<(), ()> {
         let additional = self.queued_fragment_spans.checked_add(1).ok_or(())?;
         self.ensure_fragment_state()?;
@@ -1428,6 +1432,10 @@ impl<'inbox> InboxFragmentRootAuthority<'inbox> {
     /// vector capacity is secured, so a refusal leaves the original frontier
     /// usable on retry.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "overflow and allocation refusal both leave the release census retryable"
+    )]
     pub fn try_reserve_literal_release_matched_fragment_slot(&mut self) -> Result<(), ()> {
         let additional = self.queued_fragment_spans.checked_add(1).ok_or(())?;
         self.ensure_fragment_state()?;
@@ -1741,6 +1749,10 @@ impl Inbox {
     /// Preadmit fragment accounting for a collection that captures Inbox
     /// message carriers. Ordinary root walks do not materialize this owner.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the only refusal is fallible state admission, which callers retry unchanged"
+    )]
     pub fn try_reserve_literal_message_fragment_state(&mut self) -> Result<(), ()> {
         let (queued, matched) = self.literal_area_fragment_span_counts();
         assert!(
@@ -3622,10 +3634,12 @@ impl Inbox {
         let mut result = None;
         self.visit_message_root_cohorts_with_data_mode(
             |lane, ordinal, payload, label, _, mode, installed| {
-                if lane == candidate.lane && ordinal == candidate.ordinal {
-                    if mode == InboxMessageDataMode::OnHeap && installed {
-                        result = Some((payload, label));
-                    }
+                if lane == candidate.lane
+                    && ordinal == candidate.ordinal
+                    && mode == InboxMessageDataMode::OnHeap
+                    && installed
+                {
+                    result = Some((payload, label));
                 }
             },
         );

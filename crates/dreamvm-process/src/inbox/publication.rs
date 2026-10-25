@@ -903,6 +903,10 @@ pub struct PreparedOwnerLocalAliasSignal<'inbox> {
 impl PreparedOwnerLocalAliasSignal<'_> {
     /// Reserve future matched-fragment custody for a copied alias payload.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "every reservation refusal takes the same allocation-free retry path"
+    )]
     pub fn try_reserve_fragment_slot(&mut self, fragment_words: usize) -> Result<(), ()> {
         if fragment_words == 0 || self.prepared_fragment_words.is_some() {
             return Err(());
@@ -1047,6 +1051,10 @@ impl PrevalidatedResidentInboxPublication {
 
 /// Installed inbox payload owned only by the scheduler's mandatory terminal.
 #[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the scheduler terminal owns the original message or signal inline without another allocation"
+)]
 pub(super) enum SchedulerResidentInboxPostcommitKind {
     Message {
         entry: InboxEntry,
@@ -1569,6 +1577,17 @@ impl PrevalidatedResidentInboxPublication {
 
     /// Install an owned message while preadmitting matched-fragment custody
     /// only when its prepared copy selects Fragment placement.
+    ///
+    /// # Errors
+    /// Returns the exact message and temporary blocker for retry, or a
+    /// preparation/install failure when the staged source cannot be accepted.
+    ///
+    /// # Panics
+    /// Panics if a prevalidated inventory refusal no longer retains its source.
+    #[allow(
+        clippy::result_large_err,
+        reason = "retry failures carry the original move-only staged source without allocating"
+    )]
     pub fn install_for_scheduler_terminal_with_fragment_slot<'roots, InventoryError>(
         self,
         heap: &mut ProcessTermScope<'_>,
@@ -1814,21 +1833,21 @@ impl PrevalidatedResidentInboxPublication {
                             Err(failure) => {
                                 if fragment_slot_reservation_refused.get()
                                     && !failure.retirement_incident
+                                    && let Some(roles) = roles.take()
                                 {
-                                    if let Some(roles) = roles.take() {
-                                        return Err(
-                                            ResidentInboxPublicationInstallFailure::RetryMessage {
-                                                failure: ResidentInboxPublicationRetry::RootScratchAllocation,
-                                                message: restore_prevalidated_message(
-                                                    credit,
-                                                    ResidentStagedMessageSource::Owned(roles),
-                                                    token,
-                                                    priority,
-                                                    from,
-                                                ),
-                                            },
-                                        );
-                                    }
+                                    return Err(
+                                        ResidentInboxPublicationInstallFailure::RetryMessage {
+                                            failure:
+                                                ResidentInboxPublicationRetry::RootScratchAllocation,
+                                            message: restore_prevalidated_message(
+                                                credit,
+                                                ResidentStagedMessageSource::Owned(roles),
+                                                token,
+                                                priority,
+                                                from,
+                                            ),
+                                        },
+                                    );
                                 }
                                 return Err(ResidentInboxPublicationInstallFailure::Install(
                                     failure,
@@ -1837,19 +1856,20 @@ impl PrevalidatedResidentInboxPublication {
                         }
                     }
                     Ok(Err(failure)) => {
-                        if fragment_slot_reservation_refused.get() && !failure.retirement_incident {
-                            if let Some(roles) = roles.take() {
-                                return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
-                                    failure: ResidentInboxPublicationRetry::RootScratchAllocation,
-                                    message: restore_prevalidated_message(
-                                        credit,
-                                        ResidentStagedMessageSource::Owned(roles),
-                                        token,
-                                        priority,
-                                        from,
-                                    ),
-                                });
-                            }
+                        if fragment_slot_reservation_refused.get()
+                            && !failure.retirement_incident
+                            && let Some(roles) = roles.take()
+                        {
+                            return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                                failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                                message: restore_prevalidated_message(
+                                    credit,
+                                    ResidentStagedMessageSource::Owned(roles),
+                                    token,
+                                    priority,
+                                    from,
+                                ),
+                            });
                         }
                         return Err(ResidentInboxPublicationInstallFailure::Install(failure));
                     }

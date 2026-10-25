@@ -1222,6 +1222,10 @@ fn live_persistent_literal_signal_source(
     (version, area, publisher)
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "the test exercises the production retry carrier that retains the move-only source"
+)]
 #[test]
 fn borrowed_literal_signal_claims_survive_close_until_each_inbox_append() {
     use dreamvm_term::{OwnedTerm, OwnedTermCohort};

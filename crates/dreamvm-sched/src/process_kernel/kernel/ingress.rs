@@ -3177,7 +3177,7 @@ mod self_signal_drain_tests {
                 let payload = heap.nil();
                 let built = heap
                     .with_prepared_same_owner_message_conversion(
-                        &term_lease,
+                        term_lease,
                         payload,
                         None,
                         |attempt| match attempt {

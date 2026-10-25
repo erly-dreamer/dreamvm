@@ -679,11 +679,27 @@ impl RegionSetOwner {
                 *source_slot = tail;
                 Ok(RegionSetResidentListCell::Cons)
             }
+            DecodedExecutionWord::External(reference) if reference.kind() == ExternalKind::Cons => {
+                let term = RegionSetTermRef {
+                    owner: self,
+                    word: *source_slot,
+                    source: Some(&source),
+                    _thread_bound: PhantomData,
+                };
+                let (head, tail) = term
+                    .with_cons(|head, tail| (head.word, tail.word))?
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                validate(head)?;
+                validate(tail)?;
+                *head_slot = head;
+                *source_slot = tail;
+                Ok(RegionSetResidentListCell::Cons)
+            }
             _ => Ok(RegionSetResidentListCell::Improper),
         }
     }
 
-    /// Atomically copy one direct tuple element into an unpublished resident
+    /// Atomically copy one tuple element into an unpublished resident
     /// slot without exposing its word.
     #[doc(hidden)]
     pub fn project_owner_tuple_element_into(
@@ -714,7 +730,13 @@ impl RegionSetOwner {
                 source
                     .validate_external(reference, RelocationWordLocation::Root(0))
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                return Ok(false);
+                return RegionSetTermRef {
+                    owner: self,
+                    word: tuple,
+                    source: Some(&source),
+                    _thread_bound: PhantomData,
+                }
+                .project_tuple_element_into(index, output_slot);
             }
             _ => unreachable!("immediate tuple projection returns before opening its source"),
         };

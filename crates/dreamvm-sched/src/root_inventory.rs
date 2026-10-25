@@ -2831,26 +2831,29 @@ fn install_message_queue_data_conversion(
     };
     // The short carrier loan reserves its actual attachment seat and counters,
     // then ends before the complete inventory borrows those same root slots.
-    let Some(mut carrier) = process.prepare_message_queue_data_conversion_candidate(candidate)
-    else {
-        return Ok(None);
+    let prepared = {
+        let Some(mut carrier) = process.prepare_message_queue_data_conversion_candidate(candidate)
+        else {
+            return Ok(None);
+        };
+        match carrier
+            .prepare_copy_commit(pending.fragment_words(), pending.requires_fragment_slot())
+        {
+            Ok(prepared) => prepared,
+            Err(dreamvm_process::InboxMessageConversionPrepareError::StaleSource) => {
+                return Ok(None);
+            }
+            Err(dreamvm_process::InboxMessageConversionPrepareError::Allocation) => {
+                return Err(RegionSetTermBuildRejection::Allocation);
+            }
+            Err(dreamvm_process::InboxMessageConversionPrepareError::CapacityOverflow) => {
+                return Err(RegionSetTermBuildRejection::Capacity);
+            }
+            Err(dreamvm_process::InboxMessageConversionPrepareError::InvalidFragmentSpan) => {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+        }
     };
-    let prepared = match carrier
-        .prepare_copy_commit(pending.fragment_words(), pending.requires_fragment_slot())
-    {
-        Ok(prepared) => prepared,
-        Err(dreamvm_process::InboxMessageConversionPrepareError::StaleSource) => return Ok(None),
-        Err(dreamvm_process::InboxMessageConversionPrepareError::Allocation) => {
-            return Err(RegionSetTermBuildRejection::Allocation);
-        }
-        Err(dreamvm_process::InboxMessageConversionPrepareError::CapacityOverflow) => {
-            return Err(RegionSetTermBuildRejection::Capacity);
-        }
-        Err(dreamvm_process::InboxMessageConversionPrepareError::InvalidFragmentSpan) => {
-            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-        }
-    };
-    drop(carrier);
     let mut retained_zero_roots = None;
     let installed = heap_scope.install_prepared_same_owner_message_conversion_with_inventory(
         term_lease,

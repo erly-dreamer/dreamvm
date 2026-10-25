@@ -102,6 +102,109 @@ fn literal_area_classification_uses_the_public_value_semantics() {
 }
 
 #[test]
+fn literal_area_list_and_tuple_slots_keep_children_and_refusals_atomic() {
+    let domain = Domain::new();
+    let literal = EtfTerm::List {
+        elements: vec![
+            EtfTerm::Tuple(vec![EtfTerm::SmallInteger(42), EtfTerm::SmallInteger(17)]),
+            EtfTerm::SmallInteger(7),
+        ],
+        tail: Box::new(EtfTerm::Binary(vec![0x73])),
+    };
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    cohort.enable_literal_area_admission_for_test();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let commit = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let original = commit.exported_roots[0];
+    let DecodedExecutionWord::External(reference) = original.decode().unwrap() else {
+        panic!("the list source must retain its area binding")
+    };
+    LiveB5Source::open(&owner)
+        .unwrap()
+        .literal_area_binding(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    let mut cursor = original;
+    let mut tuple = ExecutionWord::nil();
+    assert_eq!(
+        owner.project_owner_list_cell_into(&mut cursor, &mut tuple),
+        Ok(RegionSetResidentListCell::Cons)
+    );
+    assert_eq!(
+        owner.owner_lexical_class(tuple),
+        Ok(Ok(LexicalTermClass::Tuple { arity: 2 }))
+    );
+    let mut output = original;
+    for (index, expected) in [(0, 42), (1, 17)] {
+        assert_eq!(
+            owner.project_owner_tuple_element_into(tuple, index, &mut output),
+            Ok(true)
+        );
+        assert_eq!(output, ExecutionWord::small(expected).unwrap());
+    }
+    let before = output;
+    assert_eq!(
+        owner.project_owner_tuple_element_into(tuple, 2, &mut output),
+        Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds { index: 2, arity: 2 })
+    );
+    assert_eq!(output, before);
+    assert_eq!(
+        owner.project_owner_tuple_element_into(cursor, 0, &mut output),
+        Ok(false)
+    );
+    assert_eq!(output, before);
+    assert_eq!(
+        owner.project_owner_list_cell_into(&mut cursor, &mut output),
+        Ok(RegionSetResidentListCell::Cons)
+    );
+    assert_eq!(output, ExecutionWord::small(7).unwrap());
+    assert_eq!(
+        owner.owner_lexical_class(cursor),
+        Ok(Ok(LexicalTermClass::Binary { bit_len: 8 }))
+    );
+    let missing_slot = LiveB5Source::open(&owner).unwrap().descriptor.cold_len + 1;
+    let missing = external_word(u32::try_from(missing_slot).unwrap());
+    for mut source in [cursor, tuple, ExecutionWord::nil(), missing] {
+        let before = (source, output);
+        let result = owner.project_owner_list_cell_into(&mut source, &mut output);
+        if before.0 == missing {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(
+                result,
+                Ok(if before.0 == ExecutionWord::nil() {
+                    RegionSetResidentListCell::Nil
+                } else {
+                    RegionSetResidentListCell::Improper
+                })
+            );
+        }
+        assert_eq!((source, output), before);
+    }
+    let before = output;
+    assert!(
+        owner
+            .project_owner_tuple_element_into(missing, 0, &mut output)
+            .is_err()
+    );
+    assert_eq!(output, before);
+    owner.close();
+}
+
+#[test]
 fn lexical_numeric_and_callable_projections_are_scalar_and_otp_compatible() {
     let domain = Domain::new();
     let mut overflow_limbs = vec![0_u64; 17];
