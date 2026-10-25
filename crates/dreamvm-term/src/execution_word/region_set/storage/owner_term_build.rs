@@ -333,7 +333,8 @@ impl RegionSetOwner {
     /// epoch-qualified window in a fitting vacant tail when it is unique or its
     /// copy-on-write replacement is prepared; otherwise the complete owner
     /// relocates before descriptor mutation. Existing windows retain their
-    /// prior epoch and extent. Stale and pinned sources copy.
+    /// prior epoch and extent. Other direct and literal-area sources seed an
+    /// independent writer, relocating only when its owner-local tails do not fit.
     #[doc(hidden)]
     pub fn install_active_writable_append(
         &mut self,
@@ -358,10 +359,11 @@ impl RegionSetOwner {
         }
     }
 
-    /// Try only the exact current writer's nonmoving B5 append transaction.
-    /// Shared binary backing may use a prepared copy-on-write replacement
-    /// without relocating the B5 roots. A capacity or qualification miss
-    /// returns the unchanged local roots and tail.
+    /// Try one owner-local append without complete-root relocation.
+    /// A current writer keeps its epoch-qualified path. Other valid binary
+    /// sources seed an independent writer when the direct and cold tails fit.
+    /// A capacity or qualification miss returns the unchanged local roots
+    /// and tail for the complete-root installer.
     ///
     /// # Errors
     ///

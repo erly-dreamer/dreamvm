@@ -497,13 +497,13 @@ impl ProcessKernel {
         .unwrap_or(false)
     }
 
-    /// Whether one public system-task request awaits the resident's exact FIFO
+    /// Whether selected system-task work awaits the resident's exact FIFO
     /// ingress fold.
     #[cfg(any(feature = "beam", test))]
-    pub(crate) fn resident_has_staged_system_task_request(&self, pid: &DreamPid) -> bool {
+    pub(crate) fn resident_has_staged_system_task_work(&self, pid: &DreamPid) -> bool {
         self.with_resident(
             pid,
-            dreamvm_process::Process::has_staged_arrival_system_task_request,
+            dreamvm_process::Process::has_staged_arrival_system_task_work,
         )
         .unwrap_or(false)
     }

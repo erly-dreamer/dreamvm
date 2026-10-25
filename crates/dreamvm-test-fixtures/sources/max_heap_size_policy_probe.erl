@@ -28,6 +28,7 @@
          persistent_literal_copy_origins/0, persistent_qualified_binary_origins/0,
          persistent_unread_release/0, persistent_unread_target/2,
          persistent_unread_bare_release/0, persistent_unread_bare_target/1,
+         persistent_release_dependency_target/2,
          persistent_unread_nested_release/0, persistent_unread_nested_target/2,
          persistent_map_head_origins/0, persistent_map_version_release/0]).
 
@@ -1316,6 +1317,14 @@ persistent_unread_bare_info(T)->{garbage_collection_info,I}=process_info(T,garba
 %% Otherwise copying between the two requests can leave that snapshot stale.
 persistent_unread_bare_wait(T,M,D)->{memory,N}=process_info(T,memory),I=persistent_unread_bare_info(T),case N>=M of true->I;false->true=erlang:monotonic_time(millisecond)<D,erlang:yield(),persistent_unread_bare_wait(T,M,D)end.
 persistent_unread_bare_events(T,R,A,D)->receive {trace,T,X,_}->persistent_unread_bare_events(T,R,[X|A],D);{trace_delivered,T,R}->lists:reverse(A) after 5000->error(trace)end.
+
+%% A real CallExt holder followed by a visible send. The scheduler regression
+%% captures its original persistent-term generation before a separate binding
+%% retires, then checks that its result precedes only the release's service.
+persistent_release_dependency_target(Parent, LookupKey) ->
+    Value = persistent_term:get(LookupKey),
+    Parent ! {release_dependency_after_get, self(), Value},
+    receive stop -> ok end.
 
 %% Nested BinRef occurrences retain payload bytes but get distinct carriers.
 persistent_unread_nested_literal() -> {module_literal, kept}.

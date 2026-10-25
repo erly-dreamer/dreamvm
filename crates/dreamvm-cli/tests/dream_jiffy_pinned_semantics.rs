@@ -132,6 +132,36 @@ catch_error(Bin) ->
 show(Tag, Value) -> io:format("~s|~0p~n", [Tag, Value]).
 "##;
 
+const LARGE_LITERAL_MAP: &str = r##"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {large_map, Map} = large_literal(),
+    Expected = maps:from_list([
+        {<<"k", (integer_to_binary(I))/binary>>, I}
+        || I <- lists:seq(0, 39)
+    ]),
+    Encoded = iolist_to_binary(jiffy:encode(Map)),
+    Decoded = jiffy:decode(Encoded, [return_maps]),
+    io:format("literal_size|~B~n", [map_size(Map)]),
+    io:format("literal_content|~p~n", [Map =:= Expected]),
+    io:format("roundtrip|~p~n", [Decoded =:= Expected]),
+    io:format("encoded|~p~n", [byte_size(Encoded) > 0]),
+    ok.
+
+large_literal() ->
+    {large_map,
+     #{<<"k0">> => 0, <<"k1">> => 1, <<"k2">> => 2, <<"k3">> => 3,
+      <<"k4">> => 4, <<"k5">> => 5, <<"k6">> => 6, <<"k7">> => 7,
+      <<"k8">> => 8, <<"k9">> => 9, <<"k10">> => 10, <<"k11">> => 11,
+      <<"k12">> => 12, <<"k13">> => 13, <<"k14">> => 14, <<"k15">> => 15,
+      <<"k16">> => 16, <<"k17">> => 17, <<"k18">> => 18, <<"k19">> => 19,
+      <<"k20">> => 20, <<"k21">> => 21, <<"k22">> => 22, <<"k23">> => 23,
+      <<"k24">> => 24, <<"k25">> => 25, <<"k26">> => 26, <<"k27">> => 27,
+      <<"k28">> => 28, <<"k29">> => 29, <<"k30">> => 30, <<"k31">> => 31,
+      <<"k32">> => 32, <<"k33">> => 33, <<"k34">> => 34, <<"k35">> => 35,
+      <<"k36">> => 36, <<"k37">> => 37, <<"k38">> => 38, <<"k39">> => 39}}.
+"##;
+
 /// `return_trailer` wraps in `has_trailer`, out-of-range numbers raise
 /// `{range, Text}` only for an otherwise valid document, error positions match
 /// the NIF, and nesting depth is not capped.
@@ -152,6 +182,22 @@ fn decode_follows_jiffy_for_options_errors_and_depth() {
         "bad_escape|{error,{4,invalid_string}}",
         "big|[123456789012345678901234567890,9223372036854775807,0]",
         "deep_roundtrip|true",
+    ];
+    assert_eq!(lines, expected);
+}
+
+/// A module's literal map exercises Jiffy's exact-key snapshot path above the
+/// small-map representation, then checks a real encode/decode consumer pair.
+#[test]
+fn jiffy_roundtrips_a_large_literal_map() {
+    let Some(lines) = run_battery("jiffy_large_literal_map", LARGE_LITERAL_MAP) else {
+        return;
+    };
+    let expected = [
+        "literal_size|40",
+        "literal_content|true",
+        "roundtrip|true",
+        "encoded|true",
     ];
     assert_eq!(lines, expected);
 }

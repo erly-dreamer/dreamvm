@@ -204,6 +204,15 @@ Structural Fragment HAMT heads and bitmap nodes store their bitmaps as raw
 scalar words; heads store the pair count the same way. Their child links
 retain private map allocation roles.
 
+Direct and literal-area HAMT snapshots preserve Representation order with one
+resumable typed-link cursor. ExactKey snapshots retain source-free leaf
+checkpoints and admitted key roles for sorting, then project values on demand
+and retain admitted value roles in the snapshot root inventory. The yielding
+lexical comparator orders those keys. Each selected key or value is requalified
+from the current public map root, so collection can move the owner between
+steps without retaining HAMT coordinates or private links. Literal-area roots
+use their actual word offset; private HAMT links never become public map roots.
+
 Flat replacement and removal receipts retain canonical membership ordinals.
 The stopped writer resolves the selected source key to its physical slot
 before indexing values. Insertion positions and promotion hashes retain
@@ -252,6 +261,13 @@ copy-on-write whenever backing is shared, even if capacity fits. A projected
 slice retains the pinned immutable backing charge and cannot continue the
 source writer. Borrowed literal leases cannot admit active or pinned writer
 epochs. Final inline results retain no active writer epoch.
+
+Append can seed a fresh writer from an immutable literal-area binary without
+changing its source. A checked empty tail returns the exact qualified source
+without allocating or charging a copy. A nonempty or private append copies
+the exact visible bits into its new writer, trying the existing direct and
+cold tail before complete-root growth. Match contexts do not enter this
+literal-area path.
 
 Opaque match-context aliases share one checked cursor, as OTP requires.
 Ordinary binaries report position zero and are not contexts. Evaluation and

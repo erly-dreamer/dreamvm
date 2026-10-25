@@ -3297,7 +3297,8 @@ enum PreparedResidentDeliveryBatch {
 
 impl PreparedResidentDeliveryBatch {
     fn into_owner_local(self) -> crate::PreparedOwnerLocalArrivalBatch {
-        let (batch, messages, signals, high_priority_signals, system_task_requests) = match self {
+        let (batch, messages, signals, high_priority_signals, staged_system_task_work) = match self
+        {
             Self::Message(prepared) => {
                 let monitors = prepared.monitor_prefix_len();
                 (
@@ -3313,7 +3314,7 @@ impl PreparedResidentDeliveryBatch {
             Self::Signal(prepared) => {
                 let signals = 1 + prepared.monitor_prefix_len();
                 let high_priority = usize::from(prepared.is_high_priority());
-                let system_task = usize::from(prepared.is_system_task_request());
+                let staged_system_task_work = usize::from(prepared.is_staged_system_task_work());
                 (
                     prepared
                         .try_into_batch()
@@ -3321,7 +3322,7 @@ impl PreparedResidentDeliveryBatch {
                     0,
                     signals,
                     high_priority,
-                    system_task,
+                    staged_system_task_work,
                 )
             }
             Self::SystemTaskReply(prepared) => (
@@ -3384,7 +3385,7 @@ impl PreparedResidentDeliveryBatch {
             messages,
             signals,
             high_priority_signals,
-            system_task_requests,
+            staged_system_task_work,
         )
     }
 }

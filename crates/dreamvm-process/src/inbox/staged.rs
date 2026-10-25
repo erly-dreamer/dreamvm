@@ -300,6 +300,26 @@ impl StagedEntry {
         }
     }
 
+    /// Whether this entry retains selected system-task work.
+    ///
+    /// Literal release uses the signal entry shape, but its owner still needs
+    /// to fold it before resuming a retained semantic service.
+    pub(super) fn is_staged_system_task_work(&self) -> bool {
+        match self {
+            Self::ResidentSystemTaskRequest { .. } => true,
+            Self::Signal(signal) => {
+                matches!(&signal.0, StagedSignalKind::LiteralRelease { .. })
+            }
+            Self::ResidentMessage(_)
+            | Self::ResidentSystemTaskReply(_)
+            | Self::ResidentCallTrace(_)
+            | Self::ResidentSendTrace(_)
+            | Self::ResidentSeqTraceSend(_)
+            | Self::ResidentExitTrace(_)
+            | Self::ResidentSeqTraceReceive(_) => false,
+        }
+    }
+
     /// Whether this selected stable entry is one direct untrappable kill.
     pub(super) fn is_high_priority_signal(&self) -> bool {
         match self {

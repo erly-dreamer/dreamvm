@@ -145,6 +145,12 @@ capacity before accepting the source. Accepted/observed frontiers and the
 move-only drain claim own work; wake callbacks, notices and executor permits
 are prompts. Publication makes data visible before waking the owner.
 
+Staged literal release and public system-task requests share the existing
+system-work census. It remains visible through a borrowed or restored arrival
+front and retires when that exact FIFO entry commits. This lets the scheduler
+fold system work behind a retained Service without treating it as a
+high-priority signal or reordering the staged prefix.
+
 A guarded front remains live through root admission, heap installation and
 infallible inbox publication. Retry restores the same front and source. A
 permanent failure seals admission and retires that source and its suffix

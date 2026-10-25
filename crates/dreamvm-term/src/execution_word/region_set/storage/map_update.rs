@@ -469,6 +469,155 @@ impl PreparedMapUpdateFlatSnapshotEntry {
     }
 }
 
+impl PreparedMapUpdateDirectHamtSnapshot {
+    fn next_heap_compare(
+        &mut self,
+    ) -> Result<Option<PreparedMapUpdateDirectHamtCompare>, PreparedMapUpdateSemanticPlanRejection>
+    {
+        loop {
+            let mut sort = match core::mem::replace(
+                &mut self.phase,
+                PreparedMapUpdateDirectHamtSnapshotPhase::Ready,
+            ) {
+                PreparedMapUpdateDirectHamtSnapshotPhase::Sort(sort) => sort,
+                phase => {
+                    self.phase = phase;
+                    return Ok(None);
+                }
+            };
+            if let Some(compare) = sort.compare {
+                self.phase = PreparedMapUpdateDirectHamtSnapshotPhase::Sort(sort);
+                return Ok(Some(compare));
+            }
+            if let Some(mut sift) = sort.sift {
+                let left = sift
+                    .root
+                    .checked_mul(2)
+                    .and_then(|index| index.checked_add(1))
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                if left >= sift.end {
+                    sort.sift = None;
+                    self.phase = PreparedMapUpdateDirectHamtSnapshotPhase::Sort(sort);
+                    continue;
+                }
+                if let Some(child) = sift.selected_child {
+                    sort.compare = Some(PreparedMapUpdateDirectHamtCompare::CompareParent {
+                        child,
+                        root: sift.root,
+                        end: sift.end,
+                    });
+                } else {
+                    let right = left
+                        .checked_add(1)
+                        .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                    if right < sift.end {
+                        sort.compare = Some(PreparedMapUpdateDirectHamtCompare::ChooseChild {
+                            left,
+                            right,
+                            root: sift.root,
+                            end: sift.end,
+                        });
+                    } else {
+                        sift.selected_child = Some(left);
+                        sort.sift = Some(sift);
+                    }
+                }
+                let compare = sort.compare;
+                self.phase = PreparedMapUpdateDirectHamtSnapshotPhase::Sort(sort);
+                if compare.is_some() {
+                    return Ok(compare);
+                }
+                continue;
+            }
+            match sort.phase {
+                PreparedMapUpdateDirectHamtHeapSortPhase::Build => {
+                    if sort.next_parent != 0 {
+                        sort.next_parent -= 1;
+                        sort.sift = Some(PreparedMapUpdateDirectHamtSift {
+                            root: sort.next_parent,
+                            end: sort.end,
+                            selected_child: None,
+                        });
+                    } else {
+                        sort.phase = PreparedMapUpdateDirectHamtHeapSortPhase::Extract;
+                        sort.end = self.entries.len();
+                    }
+                }
+                PreparedMapUpdateDirectHamtHeapSortPhase::Extract => {
+                    if sort.end <= 1 {
+                        return Ok(None);
+                    }
+                    sort.end -= 1;
+                    self.entries.swap(0, sort.end);
+                    sort.sift = Some(PreparedMapUpdateDirectHamtSift {
+                        root: 0,
+                        end: sort.end,
+                        selected_child: None,
+                    });
+                }
+            }
+            self.phase = PreparedMapUpdateDirectHamtSnapshotPhase::Sort(sort);
+        }
+    }
+
+    fn finish_heap_compare(
+        &mut self,
+        order: Ordering,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        let mut sort = match core::mem::replace(
+            &mut self.phase,
+            PreparedMapUpdateDirectHamtSnapshotPhase::Ready,
+        ) {
+            PreparedMapUpdateDirectHamtSnapshotPhase::Sort(sort) => sort,
+            phase => {
+                self.phase = phase;
+                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+            }
+        };
+        let compare = sort
+            .compare
+            .take()
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+        match compare {
+            PreparedMapUpdateDirectHamtCompare::ChooseChild {
+                left,
+                right,
+                root,
+                end,
+            } => {
+                let sift = sort
+                    .sift
+                    .as_mut()
+                    .filter(|sift| sift.root == root && sift.end == end)
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                sift.selected_child = Some(if order == Ordering::Greater {
+                    left
+                } else {
+                    right
+                });
+            }
+            PreparedMapUpdateDirectHamtCompare::CompareParent { child, root, end } => {
+                let sift = sort
+                    .sift
+                    .as_mut()
+                    .filter(|sift| {
+                        sift.root == root && sift.end == end && sift.selected_child == Some(child)
+                    })
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                if order == Ordering::Greater {
+                    self.entries.swap(root, child);
+                    sift.root = child;
+                    sift.selected_child = None;
+                } else {
+                    sort.sift = None;
+                }
+            }
+        }
+        self.phase = PreparedMapUpdateDirectHamtSnapshotPhase::Sort(sort);
+        Ok(())
+    }
+}
+
 impl PreparedMapUpdateHybridScheduleState {
     pub(super) const fn entries_are_projectable(self) -> bool {
         matches!(
@@ -506,6 +655,14 @@ impl core::fmt::Debug for PreparedMapUpdateResidentSemanticRootNeed {
                         pair,
                         ..
                     } => ("snapshot-entry", parent_role.saturating_add(pair)),
+                    PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+                        parent_role,
+                        pair,
+                        ..
+                    } => (
+                        "direct-hamt-snapshot-entry",
+                        parent_role.saturating_add(pair),
+                    ),
                     PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry {
                         parent_role,
                         pair,
@@ -663,6 +820,31 @@ impl PreparedMapUpdateResidentSemanticRootNeed {
                         && left_version.same_action_receipt(right_version)
                 }
                 (
+                    PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+                        parent_role: left_parent,
+                        pair: left_pair,
+                        pair_count: left_count,
+                        order: left_order,
+                        checkpoint: left_checkpoint,
+                        side: left_side,
+                    },
+                    PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+                        parent_role: right_parent,
+                        pair: right_pair,
+                        pair_count: right_count,
+                        order: right_order,
+                        checkpoint: right_checkpoint,
+                        side: right_side,
+                    },
+                ) => {
+                    left_parent == right_parent
+                        && left_pair == right_pair
+                        && left_count == right_count
+                        && left_order == right_order
+                        && left_checkpoint == right_checkpoint
+                        && left_side == right_side
+                }
+                (
                     PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry {
                         parent_role: left_parent,
                         pair: left_pair,
@@ -730,6 +912,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             resident_roles: Vec::new(),
             pending_resident_identity_capacity: false,
             flat_snapshot_entry: None,
+            direct_hamt_snapshot: None,
             hybrid_schedules: Vec::new(),
             cancellation_bindings: Vec::new(),
             hybrid_schedule_indices: HashMap::new(),
@@ -766,6 +949,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         self.resident_roles.clear();
         self.pending_resident_identity_capacity = false;
         self.flat_snapshot_entry = None;
+        self.direct_hamt_snapshot = None;
         self.hybrid_schedules.clear();
         self.hybrid_schedule_indices.clear();
         self.pending_hybrid_schedule = None;
@@ -801,6 +985,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             && self.resident_roles.is_empty()
             && !self.pending_resident_identity_capacity
             && self.flat_snapshot_entry.is_none()
+            && self.direct_hamt_snapshot.is_none()
             && self.hybrid_schedules.is_empty()
             && self.hybrid_schedule_indices.is_empty()
             && self.pending_hybrid_schedule.is_none()
@@ -823,6 +1008,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         self.resident_roles.clear();
         self.pending_resident_identity_capacity = false;
         self.flat_snapshot_entry = None;
+        self.direct_hamt_snapshot = None;
         self.hybrid_schedules.clear();
         self.hybrid_schedule_indices.clear();
         self.pending_hybrid_schedule = None;
@@ -841,6 +1027,18 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         match target {
             PreparedMapUpdateSemanticTaskTarget::Main => Some(&self.semantic),
             PreparedMapUpdateSemanticTaskTarget::Snapshot => None,
+            PreparedMapUpdateSemanticTaskTarget::DirectHamtOrder(parent_role) => self
+                .direct_hamt_snapshot
+                .as_ref()
+                .filter(|snapshot| {
+                    snapshot.parent_role == parent_role
+                        && snapshot.order == PreparedResidentMapSnapshotOrder::ExactKey
+                        && matches!(
+                            &snapshot.phase,
+                            PreparedMapUpdateDirectHamtSnapshotPhase::Sort(_)
+                        )
+                })
+                .map(|_| &self.semantic),
             PreparedMapUpdateSemanticTaskTarget::HybridOrder(parent_role) => self
                 .hybrid_schedule_indices
                 .get(&parent_role)
@@ -860,6 +1058,17 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         match target {
             PreparedMapUpdateSemanticTaskTarget::Main => Some(&mut self.semantic),
             PreparedMapUpdateSemanticTaskTarget::Snapshot => None,
+            PreparedMapUpdateSemanticTaskTarget::DirectHamtOrder(parent_role) => {
+                let active = self.direct_hamt_snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.parent_role == parent_role
+                        && snapshot.order == PreparedResidentMapSnapshotOrder::ExactKey
+                        && matches!(
+                            &snapshot.phase,
+                            PreparedMapUpdateDirectHamtSnapshotPhase::Sort(_)
+                        )
+                });
+                active.then_some(&mut self.semantic)
+            }
             PreparedMapUpdateSemanticTaskTarget::HybridOrder(parent_role) => {
                 let index = self.hybrid_schedule_indices.get(&parent_role).copied()?;
                 self.hybrid_schedules
@@ -990,6 +1199,25 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     pub fn try_reserve_pending_hybrid_schedule_capacity(
         &mut self,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        if self.pending_hybrid_schedule.is_none() {
+            if let Some(snapshot) = self.direct_hamt_snapshot.as_mut().filter(|snapshot| {
+                snapshot.order == PreparedResidentMapSnapshotOrder::ExactKey
+                    && matches!(
+                        &snapshot.phase,
+                        PreparedMapUpdateDirectHamtSnapshotPhase::Discover
+                    )
+                    && snapshot.entries.capacity() < snapshot.pair_count
+            }) {
+                snapshot
+                    .entries
+                    .try_reserve_exact(snapshot.pair_count)
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
+                if snapshot.entries.capacity() < snapshot.pair_count {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::Allocation);
+                }
+                return Ok(());
+            }
+        }
         let pending = self
             .pending_hybrid_schedule
             .as_ref()
@@ -1265,6 +1493,123 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 }
             }
         }
+        if let Some(snapshot) = self.direct_hamt_snapshot.as_ref() {
+            let valid = roots
+                .word(snapshot.parent_role)
+                .and_then(|word| LiveRegionSemanticSource::new(owner, word).ok())
+                .and_then(|source| {
+                    let SemanticValue::Object(object) = source.root_value().ok()? else {
+                        return None;
+                    };
+                    source.direct_hamt_root(object).ok().flatten()
+                })
+                .is_some_and(|(_, pair_count)| pair_count == snapshot.pair_count);
+            if !valid {
+                return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+            }
+            match snapshot.order {
+                PreparedResidentMapSnapshotOrder::Representation => {
+                    if !snapshot.entries.is_empty()
+                        || snapshot.discovered > snapshot.pair_count
+                        || snapshot.representation_position.is_some_and(|position| {
+                            position >= snapshot.pair_count || position >= snapshot.discovered
+                        })
+                        || snapshot.representation_position.is_some()
+                            != snapshot.representation_entry.is_some()
+                    {
+                        return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                    }
+                    if let Some(entry) = snapshot.representation_entry {
+                        for role in [entry.key_role, entry.value_role].into_iter().flatten() {
+                            if roots.word(role).is_none() {
+                                return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
+                            }
+                        }
+                    }
+                }
+                PreparedResidentMapSnapshotOrder::ExactKey => {
+                    let pending_key = self.pending_resident_root.as_ref().and_then(|need| {
+                        match &need.locus {
+                            PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+                                parent_role,
+                                pair,
+                                pair_count,
+                                order,
+                                checkpoint,
+                                side: PreparedMapUpdateHybridEntrySide::Key,
+                            } if *parent_role == snapshot.parent_role
+                                && *pair_count == snapshot.pair_count
+                                && *order == snapshot.order
+                                && snapshot
+                                    .entries
+                                    .get(*pair)
+                                    .is_some_and(|entry| entry.checkpoint == *checkpoint) =>
+                            {
+                                Some(*pair)
+                            }
+                            _ => None,
+                        }
+                    });
+                    let discovering = matches!(
+                        &snapshot.phase,
+                        PreparedMapUpdateDirectHamtSnapshotPhase::Discover
+                    );
+                    if snapshot.entries.len() != snapshot.discovered
+                        || snapshot.discovered > snapshot.pair_count
+                        || snapshot.entries.iter().enumerate().any(|(index, entry)| {
+                            entry.key_role.map_or_else(
+                                || !discovering || pending_key != Some(index),
+                                |role| roots.word(role).is_none(),
+                            ) || entry
+                                .value_role
+                                .is_some_and(|role| roots.word(role).is_none())
+                        })
+                        || matches!(
+                            &snapshot.phase,
+                            PreparedMapUpdateDirectHamtSnapshotPhase::Ready
+                        ) && snapshot.entries.len() != snapshot.pair_count
+                    {
+                        return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                    }
+                }
+            }
+            if let Some(PreparedMapUpdateResidentSemanticRootNeed {
+                locus:
+                    PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+                        parent_role,
+                        pair,
+                        pair_count,
+                        order,
+                        checkpoint,
+                        ..
+                    },
+                ..
+            }) = self.pending_resident_root.as_ref()
+            {
+                let selected = match order {
+                    PreparedResidentMapSnapshotOrder::Representation => (*parent_role
+                        == snapshot.parent_role
+                        && *pair_count == snapshot.pair_count
+                        && *order == snapshot.order)
+                        .then_some(snapshot.representation_entry)
+                        .flatten()
+                        .filter(|entry| entry.checkpoint == *checkpoint),
+                    PreparedResidentMapSnapshotOrder::ExactKey => snapshot
+                        .entries
+                        .get(*pair)
+                        .filter(|entry| {
+                            *parent_role == snapshot.parent_role
+                                && *pair_count == snapshot.pair_count
+                                && *order == snapshot.order
+                                && entry.checkpoint == *checkpoint
+                        })
+                        .copied(),
+                };
+                if selected.is_none() {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                }
+            }
+        }
         for schedule in &mut self.hybrid_schedules {
             Self::refresh_hybrid_schedule_after_collection(owner, roots, schedule)?;
             if let Some(operation) = schedule.order_semantic.operation.as_mut() {
@@ -1317,6 +1662,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         } else if self.resident_roles.is_empty()
             && self.routed_lookup.is_none()
             && self.flat_snapshot_entry.is_none()
+            && self.direct_hamt_snapshot.is_none()
             && self.hybrid_schedules.is_empty()
             && self.pending_hybrid_schedule.is_none()
         {
@@ -1382,6 +1728,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         has_more: bool,
     ) -> Result<PreparedResidentMapSnapshotProgress, PreparedMapUpdateSemanticPlanRejection> {
         if pair >= pair_count
+            || self.direct_hamt_snapshot.is_some()
             || !self.hybrid_schedules.is_empty()
             || !self.hybrid_schedule_indices.is_empty()
             || self.pending_hybrid_schedule.is_some()
@@ -1461,6 +1808,766 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             },
             has_more,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn step_direct_hamt_snapshot<'owner>(
+        &mut self,
+        owner: &'owner RegionSetOwner,
+        roots: PreparedMapUpdateResidentRootSet<'_>,
+        update_generation: u64,
+        authority: PreparedLexicalSemanticAuthority<'_, '_>,
+        parent_role: usize,
+        root: DirectHamtNodeRef,
+        pair_count: usize,
+        position: usize,
+        direction: RegionSetPersistentMapSnapshotDirection,
+        role: RegionSetPersistentMapSnapshotRole,
+        order: PreparedResidentMapSnapshotOrder,
+        work_budget: usize,
+        open_source: &mut Option<LiveB5Source<'owner>>,
+        wire_identity: &mut Option<(Atom, u32)>,
+    ) -> Result<PreparedResidentMapSnapshotProgress, PreparedMapUpdateSemanticPlanRejection> {
+        if pair_count == 0 || position > pair_count || work_budget == 0 {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        }
+        if position == pair_count {
+            let snapshot = self
+                .direct_hamt_snapshot
+                .as_mut()
+                .filter(|snapshot| {
+                    snapshot.parent_role == parent_role
+                        && snapshot.pair_count == pair_count
+                        && snapshot.order == order
+                        && snapshot.direction == direction
+                        && snapshot.discovered == pair_count
+                })
+                .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+            let entry_complete = match order {
+                PreparedResidentMapSnapshotOrder::Representation => {
+                    if snapshot.representation_position != Some(pair_count - 1) {
+                        false
+                    } else {
+                        snapshot
+                            .representation_entry
+                            .is_some_and(|entry| match role {
+                                RegionSetPersistentMapSnapshotRole::Association => {
+                                    entry.key_role.is_some() && entry.value_role.is_some()
+                                }
+                                RegionSetPersistentMapSnapshotRole::Key => entry.key_role.is_some(),
+                                RegionSetPersistentMapSnapshotRole::Value => {
+                                    entry.value_role.is_some()
+                                }
+                            })
+                    }
+                }
+                PreparedResidentMapSnapshotOrder::ExactKey => {
+                    snapshot.entries.len() == pair_count
+                        && matches!(
+                            &snapshot.phase,
+                            PreparedMapUpdateDirectHamtSnapshotPhase::Ready
+                        )
+                }
+            };
+            if !entry_complete {
+                return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+            }
+            let source = open_source
+                .as_ref()
+                .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+            if snapshot
+                .cursor
+                .next_pair_with_checkpoint(source, root)
+                .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?
+                .is_some()
+            {
+                return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+            }
+            let work_charged = snapshot.cursor.take_internal_bitmap_work().max(1);
+            return Ok(PreparedResidentMapSnapshotProgress::End { work_charged });
+        }
+        if self.direct_hamt_snapshot.is_none() {
+            if self.flat_snapshot_entry.is_some()
+                || !self.hybrid_schedules.is_empty()
+                || !self.hybrid_schedule_indices.is_empty()
+                || self.pending_hybrid_schedule.is_some()
+                || !self.semantic.is_clear()
+            {
+                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+            }
+            let cursor = match (order, direction) {
+                (
+                    PreparedResidentMapSnapshotOrder::Representation,
+                    RegionSetPersistentMapSnapshotDirection::Reverse,
+                ) => DirectHamtPairCursor::new_reverse(pair_count),
+                _ => DirectHamtPairCursor::new(pair_count),
+            };
+            self.direct_hamt_snapshot = Some(PreparedMapUpdateDirectHamtSnapshot {
+                parent_role,
+                pair_count,
+                order,
+                direction,
+                cursor,
+                discovered: 0,
+                entries: Vec::new(),
+                representation_position: None,
+                representation_entry: None,
+                phase: PreparedMapUpdateDirectHamtSnapshotPhase::Discover,
+            });
+        }
+        {
+            let snapshot = self
+                .direct_hamt_snapshot
+                .as_ref()
+                .filter(|snapshot| {
+                    snapshot.parent_role == parent_role
+                        && snapshot.pair_count == pair_count
+                        && snapshot.order == order
+                        && snapshot.direction == direction
+                })
+                .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+            if order == PreparedResidentMapSnapshotOrder::ExactKey
+                && !matches!(
+                    &snapshot.phase,
+                    PreparedMapUpdateDirectHamtSnapshotPhase::Ready
+                )
+                && position != 0
+            {
+                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+            }
+            if order == PreparedResidentMapSnapshotOrder::ExactKey
+                && matches!(
+                    &snapshot.phase,
+                    PreparedMapUpdateDirectHamtSnapshotPhase::Discover
+                )
+                && snapshot.entries.capacity() < pair_count
+            {
+                return Ok(PreparedResidentMapSnapshotProgress::NeedScheduleCapacity {
+                    work_charged: 0,
+                });
+            }
+        }
+
+        let mut work_charged = 0_usize;
+        loop {
+            let phase = match &self
+                .direct_hamt_snapshot
+                .as_ref()
+                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
+                .phase
+            {
+                PreparedMapUpdateDirectHamtSnapshotPhase::Discover => {
+                    PreparedMapUpdateDirectHamtSnapshotPhaseTag::Discover
+                }
+                PreparedMapUpdateDirectHamtSnapshotPhase::Sort(_) => {
+                    PreparedMapUpdateDirectHamtSnapshotPhaseTag::Sort
+                }
+                PreparedMapUpdateDirectHamtSnapshotPhase::Ready => {
+                    PreparedMapUpdateDirectHamtSnapshotPhaseTag::Ready
+                }
+            };
+            match phase {
+                PreparedMapUpdateDirectHamtSnapshotPhaseTag::Discover => {
+                    if order == PreparedResidentMapSnapshotOrder::Representation {
+                        let existing = self
+                            .direct_hamt_snapshot
+                            .as_ref()
+                            .and_then(|snapshot| snapshot.representation_position);
+                        match existing {
+                            Some(current) if current == position => {}
+                            Some(current) if current.checked_add(1) == Some(position) => {
+                                let snapshot = self
+                                    .direct_hamt_snapshot
+                                    .as_mut()
+                                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                                snapshot.representation_position = None;
+                                snapshot.representation_entry = None;
+                            }
+                            Some(_) => {
+                                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                            }
+                            None => {
+                                if self
+                                    .direct_hamt_snapshot
+                                    .as_ref()
+                                    .is_none_or(|snapshot| snapshot.discovered != position)
+                                {
+                                    return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                                }
+                                let (pair, checkpoint) = self
+                                    .direct_hamt_snapshot
+                                    .as_mut()
+                                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
+                                    .cursor
+                                    .next_pair_with_checkpoint(
+                                        open_source.as_ref().ok_or(
+                                            PreparedMapUpdateSemanticPlanRejection::SourceChanged,
+                                        )?,
+                                        root,
+                                    )
+                                    .map_err(|_| {
+                                        PreparedMapUpdateSemanticPlanRejection::SourceChanged
+                                    })?
+                                    .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+                                let snapshot = self
+                                    .direct_hamt_snapshot
+                                    .as_mut()
+                                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                                snapshot.discovered = snapshot
+                                    .discovered
+                                    .checked_add(1)
+                                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                                snapshot.representation_position = Some(position);
+                                snapshot.representation_entry =
+                                    Some(PreparedMapUpdateDirectHamtSnapshotEntry {
+                                        checkpoint,
+                                        key_role: None,
+                                        value_role: None,
+                                    });
+                                let _ = pair;
+                                let route_work = snapshot.cursor.take_internal_bitmap_work();
+                                work_charged = work_charged
+                                    .checked_add(route_work.max(1))
+                                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                            }
+                        }
+                        let snapshot = self
+                            .direct_hamt_snapshot
+                            .as_ref()
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                        let entry = snapshot
+                            .representation_entry
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                        let needed_side = match role {
+                            RegionSetPersistentMapSnapshotRole::Association
+                                if entry.key_role.is_none() =>
+                            {
+                                Some(PreparedMapUpdateHybridEntrySide::Key)
+                            }
+                            RegionSetPersistentMapSnapshotRole::Association
+                                if entry.value_role.is_none() =>
+                            {
+                                Some(PreparedMapUpdateHybridEntrySide::Value)
+                            }
+                            RegionSetPersistentMapSnapshotRole::Key if entry.key_role.is_none() => {
+                                Some(PreparedMapUpdateHybridEntrySide::Key)
+                            }
+                            RegionSetPersistentMapSnapshotRole::Value
+                                if entry.value_role.is_none() =>
+                            {
+                                Some(PreparedMapUpdateHybridEntrySide::Value)
+                            }
+                            _ => None,
+                        };
+                        if let Some(side) = needed_side {
+                            let need = PreparedMapUpdateResidentSemanticRootNeed {
+                                update_generation,
+                                source_role: parent_role,
+                                locus: PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+                                    parent_role,
+                                    pair: position,
+                                    pair_count,
+                                    order,
+                                    checkpoint: entry.checkpoint,
+                                    side,
+                                },
+                            };
+                            match self.pending_resident_root.as_ref() {
+                                None => self.pending_resident_root = Some(need.clone()),
+                                Some(pending) if pending.matches(&need) => {}
+                                Some(_) => {
+                                    return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                                }
+                            }
+                            return Ok(
+                                PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
+                                    work_charged,
+                                    need,
+                                },
+                            );
+                        }
+                        return Ok(PreparedResidentMapSnapshotProgress::Ready {
+                            work_charged,
+                            entry: PreparedResidentMapSnapshotEntry {
+                                checkpoint: None,
+                                key_role: entry.key_role,
+                                value_role: entry.value_role,
+                            },
+                            has_more: position + 1 < pair_count,
+                        });
+                    }
+
+                    let discovered = self
+                        .direct_hamt_snapshot
+                        .as_ref()
+                        .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
+                        .discovered;
+                    if discovered < pair_count {
+                        if self
+                            .direct_hamt_snapshot
+                            .as_ref()
+                            .is_none_or(|snapshot| snapshot.entries.capacity() < pair_count)
+                        {
+                            return Ok(PreparedResidentMapSnapshotProgress::NeedScheduleCapacity {
+                                work_charged,
+                            });
+                        }
+                        let last_entry = self
+                            .direct_hamt_snapshot
+                            .as_ref()
+                            .and_then(|snapshot| snapshot.entries.last())
+                            .copied();
+                        if let Some(entry) = last_entry.filter(|_| discovered != 0) {
+                            if entry.key_role.is_none() {
+                                let pair = discovered - 1;
+                                let need = PreparedMapUpdateResidentSemanticRootNeed {
+                                    update_generation,
+                                    source_role: parent_role,
+                                    locus: PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+                                        parent_role,
+                                        pair,
+                                        pair_count,
+                                        order,
+                                        checkpoint: entry.checkpoint,
+                                        side: PreparedMapUpdateHybridEntrySide::Key,
+                                    },
+                                };
+                                match self.pending_resident_root.as_ref() {
+                                    None => self.pending_resident_root = Some(need.clone()),
+                                    Some(pending) if pending.matches(&need) => {}
+                                    Some(_) => {
+                                        return Err(
+                                            PreparedMapUpdateSemanticPlanRejection::Candidate,
+                                        );
+                                    }
+                                }
+                                return Ok(
+                                    PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
+                                        work_charged,
+                                        need,
+                                    },
+                                );
+                            }
+                        }
+                        let (pair, checkpoint) = self
+                            .direct_hamt_snapshot
+                            .as_mut()
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
+                            .cursor
+                            .next_pair_with_checkpoint(
+                                open_source
+                                    .as_ref()
+                                    .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?,
+                                root,
+                            )
+                            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+                        let _ = pair;
+                        let snapshot = self
+                            .direct_hamt_snapshot
+                            .as_mut()
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                        if snapshot.entries.len() != discovered {
+                            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                        }
+                        snapshot
+                            .entries
+                            .push(PreparedMapUpdateDirectHamtSnapshotEntry {
+                                checkpoint,
+                                key_role: None,
+                                value_role: None,
+                            });
+                        snapshot.discovered = snapshot
+                            .discovered
+                            .checked_add(1)
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                        work_charged = work_charged
+                            .checked_add(snapshot.cursor.take_internal_bitmap_work().max(1))
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                        let need = PreparedMapUpdateResidentSemanticRootNeed {
+                            update_generation,
+                            source_role: parent_role,
+                            locus: PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+                                parent_role,
+                                pair: discovered,
+                                pair_count,
+                                order,
+                                checkpoint,
+                                side: PreparedMapUpdateHybridEntrySide::Key,
+                            },
+                        };
+                        match self.pending_resident_root.as_ref() {
+                            None => self.pending_resident_root = Some(need.clone()),
+                            Some(pending) if pending.matches(&need) => {}
+                            Some(_) => {
+                                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                            }
+                        }
+                        return Ok(
+                            PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
+                                work_charged,
+                                need,
+                            },
+                        );
+                    }
+
+                    let extra = self
+                        .direct_hamt_snapshot
+                        .as_mut()
+                        .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
+                        .cursor
+                        .next_pair_with_checkpoint(
+                            open_source
+                                .as_ref()
+                                .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?,
+                            root,
+                        )
+                        .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+                    if extra.is_some() {
+                        return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                    }
+                    let snapshot = self
+                        .direct_hamt_snapshot
+                        .as_mut()
+                        .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                    work_charged = work_charged
+                        .checked_add(snapshot.cursor.take_internal_bitmap_work().max(1))
+                        .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                    snapshot.phase = PreparedMapUpdateDirectHamtSnapshotPhase::Sort(
+                        PreparedMapUpdateDirectHamtHeapSort {
+                            phase: PreparedMapUpdateDirectHamtHeapSortPhase::Build,
+                            next_parent: pair_count / 2,
+                            end: pair_count,
+                            sift: None,
+                            compare: None,
+                        },
+                    );
+                    continue;
+                }
+                PreparedMapUpdateDirectHamtSnapshotPhaseTag::Sort => {
+                    if let Some((required_tasks, required_seen)) =
+                        self.semantic.pending_pair_capacity()
+                    {
+                        return Ok(PreparedResidentMapSnapshotProgress::NeedPairCapacity {
+                            work_charged,
+                            required_tasks,
+                            required_seen,
+                        });
+                    }
+                    let compare = self
+                        .direct_hamt_snapshot
+                        .as_mut()
+                        .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
+                        .next_heap_compare()?;
+                    let Some(compare) = compare else {
+                        if matches!(
+                            self.direct_hamt_snapshot
+                                .as_ref()
+                                .map(|snapshot| &snapshot.phase),
+                            Some(PreparedMapUpdateDirectHamtSnapshotPhase::Ready)
+                        ) {
+                            continue;
+                        }
+                        return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                    };
+                    let (left, right) = match compare {
+                        PreparedMapUpdateDirectHamtCompare::ChooseChild { left, right, .. } => {
+                            (left, right)
+                        }
+                        PreparedMapUpdateDirectHamtCompare::CompareParent {
+                            child, root, ..
+                        } => (child, root),
+                    };
+                    let (left_role, right_role) = {
+                        let snapshot = self
+                            .direct_hamt_snapshot
+                            .as_ref()
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                        let left_role = snapshot
+                            .entries
+                            .get(left)
+                            .and_then(|entry| entry.key_role)
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                        let right_role = snapshot
+                            .entries
+                            .get(right)
+                            .and_then(|entry| entry.key_role)
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                        (left_role, right_role)
+                    };
+                    if self.semantic.is_clear() {
+                        if self.semantic.pair_tasks.capacity() == 0 {
+                            self.semantic.pending_pair_capacity = Some((1, 0));
+                            return Ok(PreparedResidentMapSnapshotProgress::NeedPairCapacity {
+                                work_charged,
+                                required_tasks: 1,
+                                required_seen: 0,
+                            });
+                        }
+                        let identity = match authority {
+                            PreparedLexicalSemanticAuthority::Activated(capability) => {
+                                owner.lexical_root_scan_identity(capability.vm())
+                            }
+                            PreparedLexicalSemanticAuthority::Resident(lease) => {
+                                owner.root_scan_identity(lease)
+                            }
+                        }
+                        .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+                        self.semantic.operation = Some(PreparedLexicalSemanticOperation {
+                            identity,
+                            qualification: authority.retain_qualification(),
+                            purpose: PreparedLexicalSemanticPurpose::TotalOrder,
+                        });
+                        self.semantic
+                            .pair_tasks
+                            .push(PreparedLexicalSemanticPairTask::Values {
+                                left: PreparedLexicalSemanticValueLocus::RootedRole(left_role),
+                                right: PreparedLexicalSemanticValueLocus::RootedRole(right_role),
+                                relation: PreparedLexicalSemanticRelation::TotalOrder,
+                            });
+                    } else if !self.semantic.operation.as_ref().is_some_and(|operation| {
+                        operation.purpose == PreparedLexicalSemanticPurpose::TotalOrder
+                            && operation.qualification.matches_authority(authority)
+                    }) {
+                        return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                    }
+                    let target = PreparedMapUpdateSemanticTaskTarget::DirectHamtOrder(parent_role);
+                    match self.preflight_rooted_pair_child_in_source(
+                        owner,
+                        roots,
+                        update_generation,
+                        authority,
+                        target,
+                        false,
+                        open_source,
+                        wire_identity,
+                        None,
+                    )? {
+                        PreparedRootedSemanticChildPreflight::Ready => {}
+                        PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule => {
+                            work_charged = work_charged
+                                .checked_add(1)
+                                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                            if work_charged >= work_budget {
+                                return Ok(PreparedResidentMapSnapshotProgress::Pending {
+                                    work_charged,
+                                });
+                            }
+                            continue;
+                        }
+                        PreparedRootedSemanticChildPreflight::NeedPairCapacity {
+                            required_tasks,
+                            required_seen,
+                        } => {
+                            return Ok(PreparedResidentMapSnapshotProgress::NeedPairCapacity {
+                                work_charged,
+                                required_tasks,
+                                required_seen,
+                            });
+                        }
+                        PreparedRootedSemanticChildPreflight::NeedHybridScheduleCapacity => {
+                            return Ok(PreparedResidentMapSnapshotProgress::NeedScheduleCapacity {
+                                work_charged,
+                            });
+                        }
+                        PreparedRootedSemanticChildPreflight::NeedBindingCapacity(family) => {
+                            return Ok(PreparedResidentMapSnapshotProgress::NeedBindingCapacity {
+                                work_charged,
+                                family,
+                            });
+                        }
+                        PreparedRootedSemanticChildPreflight::NeedResidentRoot(need) => {
+                            return Ok(
+                                PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
+                                    work_charged,
+                                    need,
+                                },
+                            );
+                        }
+                        PreparedRootedSemanticChildPreflight::NeedResidentRootPair(_) => {
+                            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                        }
+                    }
+                    if open_source.is_none() {
+                        *open_source =
+                            Some(LiveB5Source::open_region_set_detach(owner).map_err(|_| {
+                                PreparedMapUpdateSemanticPlanRejection::SourceChanged
+                            })?);
+                    }
+                    let source = open_source
+                        .as_ref()
+                        .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+                    if wire_identity.is_none() {
+                        *wire_identity =
+                            Some(source.marker().current_vm_wire_identity().map_err(|_| {
+                                PreparedMapUpdateSemanticPlanRejection::SourceChanged
+                            })?);
+                    }
+                    let opened = (
+                        source,
+                        wire_identity
+                            .as_ref()
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?,
+                    );
+                    let mut semantic = core::mem::take(&mut self.semantic);
+                    let mut failure_work_charged = 0_usize;
+                    let progress = (|| {
+                        let left_source = RootedLiveRegionSemanticSource::from_open_source(
+                            owner,
+                            opened,
+                            roots,
+                            parent_role,
+                            &self.resident_identities,
+                            &self.hybrid_schedules,
+                            &self.hybrid_schedule_indices,
+                        )
+                        .map_err(map_map_update_plan_rejection)?;
+                        let right_source = RootedLiveRegionSemanticSource::from_open_source(
+                            owner,
+                            opened,
+                            roots,
+                            parent_role,
+                            &self.resident_identities,
+                            &self.hybrid_schedules,
+                            &self.hybrid_schedule_indices,
+                        )
+                        .map_err(map_map_update_plan_rejection)?;
+                        owner
+                            .start_or_resume_lexical_semantic_sources_inner(
+                                &mut semantic,
+                                authority,
+                                PreparedLexicalSemanticPurpose::TotalOrder,
+                                PreparedLexicalSemanticSource::RootedResident(left_source),
+                                PreparedLexicalSemanticSource::RootedResident(right_source),
+                                1,
+                                &mut failure_work_charged,
+                                None,
+                            )
+                            .map_err(|rejection| match rejection {
+                                PreparedLexicalSemanticWorkspaceRejection::PublicationChanged => {
+                                    PreparedMapUpdateSemanticPlanRejection::SourceChanged
+                                }
+                                PreparedLexicalSemanticWorkspaceRejection::Allocation => {
+                                    PreparedMapUpdateSemanticPlanRejection::Allocation
+                                }
+                                PreparedLexicalSemanticWorkspaceRejection::WorkspaceCapacityMismatch => {
+                                    PreparedMapUpdateSemanticPlanRejection::Candidate
+                                }
+                                _ => PreparedMapUpdateSemanticPlanRejection::Candidate,
+                            })
+                    })();
+                    self.semantic = semantic;
+                    match progress? {
+                        PreparedLexicalSemanticWorkspaceProgress::Pending { .. } => {
+                            work_charged = work_charged
+                                .checked_add(1)
+                                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                        }
+                        PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                            required_tasks,
+                            required_seen,
+                            ..
+                        } => {
+                            return Ok(PreparedResidentMapSnapshotProgress::NeedPairCapacity {
+                                work_charged,
+                                required_tasks,
+                                required_seen,
+                            });
+                        }
+                        PreparedLexicalSemanticWorkspaceProgress::Ready {
+                            result: PreparedLexicalSemanticResult::Ordering(order),
+                            ..
+                        } => {
+                            work_charged = work_charged
+                                .checked_add(1)
+                                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                            if order == Ordering::Equal {
+                                return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                            }
+                            self.direct_hamt_snapshot
+                                .as_mut()
+                                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
+                                .finish_heap_compare(order)?;
+                        }
+                        PreparedLexicalSemanticWorkspaceProgress::Ready { .. } => {
+                            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                        }
+                    }
+                    if work_charged >= work_budget {
+                        return Ok(PreparedResidentMapSnapshotProgress::Pending { work_charged });
+                    }
+                }
+                PreparedMapUpdateDirectHamtSnapshotPhaseTag::Ready => {
+                    let selected = match direction {
+                        RegionSetPersistentMapSnapshotDirection::Forward => position,
+                        RegionSetPersistentMapSnapshotDirection::Reverse => {
+                            pair_count - position - 1
+                        }
+                    };
+                    let entry = self
+                        .direct_hamt_snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.entries.get(selected))
+                        .copied()
+                        .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                    let needed_side = match role {
+                        RegionSetPersistentMapSnapshotRole::Association
+                            if entry.value_role.is_none() =>
+                        {
+                            Some(PreparedMapUpdateHybridEntrySide::Value)
+                        }
+                        RegionSetPersistentMapSnapshotRole::Value if entry.value_role.is_none() => {
+                            Some(PreparedMapUpdateHybridEntrySide::Value)
+                        }
+                        _ => None,
+                    };
+                    if let Some(side) = needed_side {
+                        let need = PreparedMapUpdateResidentSemanticRootNeed {
+                            update_generation,
+                            source_role: parent_role,
+                            locus: PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+                                parent_role,
+                                pair: selected,
+                                pair_count,
+                                order,
+                                checkpoint: entry.checkpoint,
+                                side,
+                            },
+                        };
+                        match self.pending_resident_root.as_ref() {
+                            None => self.pending_resident_root = Some(need.clone()),
+                            Some(pending) if pending.matches(&need) => {}
+                            Some(_) => {
+                                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                            }
+                        }
+                        return Ok(
+                            PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
+                                work_charged,
+                                need,
+                            },
+                        );
+                    }
+                    if role != RegionSetPersistentMapSnapshotRole::Value && entry.key_role.is_none()
+                    {
+                        return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                    }
+                    return Ok(PreparedResidentMapSnapshotProgress::Ready {
+                        work_charged,
+                        entry: PreparedResidentMapSnapshotEntry {
+                            checkpoint: None,
+                            key_role: if role == RegionSetPersistentMapSnapshotRole::Value {
+                                None
+                            } else {
+                                entry.key_role
+                            },
+                            value_role: entry.value_role,
+                        },
+                        has_more: position + 1 < pair_count,
+                    });
+                }
+            }
+        }
     }
 
     #[cfg_attr(
@@ -3007,6 +4114,52 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             self.pending_resident_role = Some(child_role);
             return Ok(());
         }
+        if let PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+            parent_role,
+            pair,
+            pair_count,
+            order,
+            checkpoint,
+            side,
+        } = &need.locus
+        {
+            let snapshot = self
+                .direct_hamt_snapshot
+                .as_mut()
+                .filter(|snapshot| {
+                    snapshot.parent_role == *parent_role
+                        && snapshot.pair_count == *pair_count
+                        && snapshot.order == *order
+                })
+                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+            let entry = match order {
+                PreparedResidentMapSnapshotOrder::Representation => {
+                    if snapshot.representation_position != Some(*pair) {
+                        return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                    }
+                    snapshot
+                        .representation_entry
+                        .as_mut()
+                        .filter(|entry| entry.checkpoint == *checkpoint)
+                        .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
+                }
+                PreparedResidentMapSnapshotOrder::ExactKey => snapshot
+                    .entries
+                    .get_mut(*pair)
+                    .filter(|entry| entry.checkpoint == *checkpoint)
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?,
+            };
+            let role = match side {
+                PreparedMapUpdateHybridEntrySide::Key => &mut entry.key_role,
+                PreparedMapUpdateHybridEntrySide::Value => &mut entry.value_role,
+            };
+            if role.is_some() {
+                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+            }
+            *role = Some(child_role);
+            self.pending_resident_role = Some(child_role);
+            return Ok(());
+        }
         if let PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry {
             parent_role,
             pair,
@@ -3120,6 +4273,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             }
             PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate { .. }
             | PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry { .. }
+            | PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry { .. }
             | PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry { .. }
             | PreparedMapUpdateResidentSemanticRootLocus::FlatEntry { .. } => {
                 return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
@@ -3169,7 +4323,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         {
             return false;
         }
-        let Some(schedule) = self
+        if let Some(schedule) = self
             .hybrid_schedule_indices
             .get(&parent_role)
             .and_then(|index| self.hybrid_schedules.get(*index))
@@ -3179,30 +4333,47 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     && schedule.mode == PreparedMapUpdateHybridScheduleMode::UnorderedHash
                     && schedule.state == PreparedMapUpdateHybridScheduleState::ReadyUnordered
             })
-        else {
-            return false;
-        };
-        let pair = match direction {
-            RegionSetPersistentMapSnapshotDirection::Forward => position,
-            RegionSetPersistentMapSnapshotDirection::Reverse => {
-                let Some(pair) = position
-                    .checked_add(1)
-                    .and_then(|visited| schedule.entries.len().checked_sub(visited))
-                else {
-                    return false;
-                };
-                pair
-            }
-        };
-        schedule.entries.get(pair).is_some_and(|selected| {
-            matches!(
-                selected.checkpoint,
-                PreparedMapUpdateHybridEntryCheckpoint::Overlay(_)
-            ) && entry.checkpoint == Some(selected.checkpoint)
-                && entry.key_role == Some(semantic_root_count)
-                && selected.key_role == entry.key_role
-                && selected.value_role == entry.value_role
-        })
+        {
+            let pair = match direction {
+                RegionSetPersistentMapSnapshotDirection::Forward => position,
+                RegionSetPersistentMapSnapshotDirection::Reverse => {
+                    let Some(pair) = position
+                        .checked_add(1)
+                        .and_then(|visited| schedule.entries.len().checked_sub(visited))
+                    else {
+                        return false;
+                    };
+                    pair
+                }
+            };
+            return schedule.entries.get(pair).is_some_and(|selected| {
+                matches!(
+                    selected.checkpoint,
+                    PreparedMapUpdateHybridEntryCheckpoint::Overlay(_)
+                ) && entry.checkpoint == Some(selected.checkpoint)
+                    && entry.key_role == Some(semantic_root_count)
+                    && selected.key_role == entry.key_role
+                    && selected.value_role == entry.value_role
+            });
+        }
+        self.direct_hamt_snapshot
+            .as_ref()
+            .filter(|snapshot| {
+                snapshot.parent_role == parent_role
+                    && snapshot.order == PreparedResidentMapSnapshotOrder::Representation
+                    && snapshot.direction == direction
+            })
+            .and_then(|snapshot| {
+                snapshot
+                    .representation_entry
+                    .filter(|_| snapshot.representation_position == Some(position))
+            })
+            .is_some_and(|selected| {
+                entry.checkpoint.is_none()
+                    && entry.key_role == Some(semantic_root_count)
+                    && selected.key_role == entry.key_role
+                    && selected.value_role == entry.value_role
+            })
     }
 
     /// Complete the prevalidated scalar-key retirement after result publication.
@@ -3227,15 +4398,32 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             entry,
             semantic_root_count,
         ));
-        let schedule_index = self.hybrid_schedule_indices[&parent_role];
-        let schedule = &mut self.hybrid_schedules[schedule_index];
-        let pair = match direction {
-            RegionSetPersistentMapSnapshotDirection::Forward => position,
-            RegionSetPersistentMapSnapshotDirection::Reverse => {
-                schedule.entries.len() - position - 1
-            }
-        };
-        schedule.entries[pair].key_role = None;
+        if let Some(schedule_index) = self.hybrid_schedule_indices.get(&parent_role).copied() {
+            let schedule = &mut self.hybrid_schedules[schedule_index];
+            let pair = match direction {
+                RegionSetPersistentMapSnapshotDirection::Forward => position,
+                RegionSetPersistentMapSnapshotDirection::Reverse => {
+                    schedule.entries.len() - position - 1
+                }
+            };
+            schedule.entries[pair].key_role = None;
+        } else {
+            let snapshot = self
+                .direct_hamt_snapshot
+                .as_mut()
+                .filter(|snapshot| {
+                    snapshot.parent_role == parent_role
+                        && snapshot.order == PreparedResidentMapSnapshotOrder::Representation
+                        && snapshot.direction == direction
+                        && snapshot.representation_position == Some(position)
+                })
+                .expect("the validated Direct HAMT key remains selected");
+            let selected = snapshot
+                .representation_entry
+                .as_mut()
+                .expect("the validated Direct HAMT entry remains selected");
+            assert_eq!(selected.key_role.take(), Some(semantic_root_count));
+        }
     }
 
     /// Select a bounded source-free overlay-key prefix. Physical qualification
@@ -3424,6 +4612,50 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             *role = Some(to);
             return true;
         }
+        if let Some(PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+            parent_role,
+            pair,
+            pair_count,
+            order,
+            checkpoint,
+            side,
+        }) = self.pending_resident_root.as_ref().map(|need| &need.locus)
+        {
+            let Some(snapshot) = self.direct_hamt_snapshot.as_mut().filter(|snapshot| {
+                snapshot.parent_role == *parent_role
+                    && snapshot.pair_count == *pair_count
+                    && snapshot.order == *order
+            }) else {
+                return false;
+            };
+            let entry = match order {
+                PreparedResidentMapSnapshotOrder::Representation => {
+                    if snapshot.representation_position != Some(*pair) {
+                        return false;
+                    }
+                    snapshot
+                        .representation_entry
+                        .as_mut()
+                        .filter(|entry| entry.checkpoint == *checkpoint)
+                }
+                PreparedResidentMapSnapshotOrder::ExactKey => snapshot
+                    .entries
+                    .get_mut(*pair)
+                    .filter(|entry| entry.checkpoint == *checkpoint),
+            };
+            let Some(entry) = entry else {
+                return false;
+            };
+            let role = match side {
+                PreparedMapUpdateHybridEntrySide::Key => &mut entry.key_role,
+                PreparedMapUpdateHybridEntrySide::Value => &mut entry.value_role,
+            };
+            if *role != Some(from) {
+                return false;
+            }
+            *role = Some(to);
+            return true;
+        }
         let (target, hybrid_entry) =
             match self.pending_resident_root.as_ref().map(|need| &need.locus) {
                 Some(PreparedMapUpdateResidentSemanticRootLocus::HybridEntry {
@@ -3469,6 +4701,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 Some(
                     PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate { .. }
                     | PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry { .. }
+                    | PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry { .. }
                     | PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry { .. }
                     | PreparedMapUpdateResidentSemanticRootLocus::FlatEntry { .. },
                 ) => (PreparedMapUpdateSemanticTaskTarget::Main, None),

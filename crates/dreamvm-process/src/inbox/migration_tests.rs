@@ -93,7 +93,7 @@ fn owner_local_same_owner_arrival_prepares_its_final_fifo_batch_first() {
             batch.messages,
             batch.signals,
             batch.high_priority_signals,
-            batch.system_task_requests,
+            batch.staged_system_task_work,
         ),
         (1, 0, 0, 0)
     );
@@ -190,11 +190,11 @@ fn owner_local_identity_batch(from: dreamvm_term::Pid) -> PreparedOwnerLocalArri
     let prepared = PreparedResidentSignalBatch::try_identity(link_signal(from))
         .expect("one owner-local identity signal prepares");
     let high_priority = usize::from(prepared.is_high_priority());
-    let system_task = usize::from(prepared.is_system_task_request());
+    let staged_system_task_work = usize::from(prepared.is_staged_system_task_work());
     let batch = prepared
         .try_into_batch()
         .unwrap_or_else(|_| panic!("one prepared local signal retains its exact slot"));
-    PreparedOwnerLocalArrivalBatch::from_batch(batch, 0, 1, high_priority, system_task)
+    PreparedOwnerLocalArrivalBatch::from_batch(batch, 0, 1, high_priority, staged_system_task_work)
 }
 
 #[test]
@@ -587,6 +587,103 @@ fn dropping_an_unconsumed_arrival_notice_terminally_retires_its_batch() {
     assert_eq!((state.accepted, state.observed), (1, 1));
     assert_eq!(state.retained_len(), 0);
     assert!(matches!(state.wake, ArrivalWakeState::Terminal(1)));
+}
+
+#[test]
+fn arrival_owner_tracks_literal_release_work_without_reordering() {
+    let atoms = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
+    let table = crate::ProcessTable::new(atoms);
+    let (_version, area, _publisher) = live_persistent_literal_signal_source(&table);
+    let (_directory, ingress, route, _generation_claim) = arrival_route_fixture();
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let first = domain.mint_pid(45, 0).expect("first signal sender");
+    let last = domain.mint_pid(46, 0).expect("last signal sender");
+
+    let enqueue = |signal| {
+        ingress
+            .begin_prepared_resident_signal_commit(
+                PreparedResidentSignalBatch::try_identity(signal).expect("the signal is rootless"),
+            )
+            .unwrap_or_else(|_| panic!("the live ingress admits its signal"))
+            .commit()
+    };
+    let wake = enqueue(link_signal(first.clone())).expect("the first signal claims the wake");
+    assert!(!ingress.has_staged_system_task_work());
+    assert!(
+        enqueue(Signal::LiteralRelease {
+            area: area.clone(),
+            kind: crate::RuntimeLiteralReleaseKind::PersistentTerm,
+            frontier: None,
+            completion: crate::LiteralReleaseCompletionReceipt::new(std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            )),
+        })
+        .is_none()
+    );
+    assert!(ingress.has_staged_system_task_work());
+    assert!(enqueue(link_signal(last.clone())).is_none());
+
+    let owner = wake
+        .into_notice(
+            route.clone(),
+            PreparedArrivalOwnerAction::new(route),
+            PreparedArrivalOwnerClaimStorage::try_new().expect("owner claim storage"),
+        )
+        .and_then(ArrivalWakeNotice::into_owner_claim)
+        .map(ArrivalOwnerClaim::from)
+        .expect("the exact route claims its staged FIFO");
+    assert!(owner.has_staged_system_task_work());
+
+    let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+    let front = drain.claim_front().expect("the ordinary prefix is first");
+    assert!(ingress.has_staged_system_task_work());
+    let owner = front.restore_and_take_owner_claim();
+    drop(drain);
+    assert!(owner.has_staged_system_task_work());
+
+    let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+    let mut front = drain
+        .claim_front()
+        .expect("the restored prefix remains first");
+    let prefix = front.take_rootless_identity_after_prevalidation();
+    assert!(matches!(&prefix, Signal::Link { from, .. } if from == &first));
+    let owner = front.commit_and_take_owner_claim();
+    drop(prefix);
+    assert!(owner.has_staged_system_task_work());
+    assert_eq!(owner.pending_signal_len(), 2);
+
+    let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+    let front = drain
+        .claim_front()
+        .expect("the literal release remains at its FIFO slot");
+    assert!(ingress.has_staged_system_task_work());
+    let owner = front.restore_and_take_owner_claim();
+    drop(drain);
+    assert!(owner.has_staged_system_task_work());
+
+    let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+    let mut front = drain
+        .claim_front()
+        .expect("the restored release remains before its suffix");
+    let release = front.take_rootless_identity_after_prevalidation();
+    assert!(matches!(&release, Signal::LiteralRelease { .. }));
+    let owner = front.commit_and_take_owner_claim();
+    drop(release);
+    assert!(!owner.has_staged_system_task_work());
+    assert_eq!(owner.pending_signal_len(), 1);
+
+    let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+    let mut front = drain
+        .claim_front()
+        .expect("the ordinary suffix remains after release");
+    let suffix = front.take_rootless_identity_after_prevalidation();
+    assert!(matches!(&suffix, Signal::Link { from, .. } if from == &last));
+    let owner = front.commit_and_take_owner_claim();
+    drop(suffix);
+    assert!(!owner.has_staged_system_task_work());
+    assert_eq!(owner.pending_signal_len(), 0);
+    let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+    assert!(drain.claim_front().is_none());
 }
 
 #[test]

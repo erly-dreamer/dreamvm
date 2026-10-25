@@ -57,6 +57,12 @@ its owner acknowledgment. Active BEAM scopes lend this cell to `ResidentOps`,
 so the interpreter checks an action without a scheduler callback per
 instruction.
 
+An accepted literal release enters the parked system-task service before its
+unread scan freezes the source. Its retained Inbox continuation blocks the
+ordinary signal fold until that service completes the semantic check. The
+original persistent-term generation, public predecessors, complete roots and
+fatal-signal guards still determine when the service may advance.
+
 Successful stateless result construction refreshes the running owner's
 allocation-pressure occupancy from its committed contiguous young stock.
 Tail fits and complete-root growth share this publication boundary. The

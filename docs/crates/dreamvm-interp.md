@@ -306,6 +306,13 @@ selected message. Priority messages from one completed cohort enter their
 priority lane together. Self introspection completes OTP's required signal
 flush without removing or reselecting its original receive candidate.
 
+A successful instruction that stops for signal service or a GC/system-task
+yield records the active MFA's argument prefix alongside its IP and reduction
+counter. Parked literal-release inspection uses that semantic prefix within
+the complete physical root inventory. An exact persistent-term holder awaited
+by a release may finish its original continuation; the retained prefix stays
+armed and the postlude stops before the following instruction.
+
 Foreign process-info uses the real loaded `erts_internal:await_result/1`
 helper. Its return authorizes the current save cursor rather than restoring an
 obsolete outer candidate. Other native introspection and liveness purposes

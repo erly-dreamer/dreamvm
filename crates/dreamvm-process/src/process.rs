@@ -6387,13 +6387,13 @@ impl Process {
             .is_some_and(crate::ArrivalOwnerClaim::has_staged_high_priority_signal)
     }
 
-    /// Observe whether a claimed arrival contains a resident system task.
+    /// Observe whether a claimed arrival contains selected system-task work.
     #[doc(hidden)]
     #[must_use]
-    pub fn has_staged_arrival_system_task_request(&self) -> bool {
+    pub fn has_staged_arrival_system_task_work(&self) -> bool {
         self.arrival_owner
             .as_ref()
-            .is_some_and(crate::ArrivalOwnerClaim::has_staged_resident_system_task_request)
+            .is_some_and(crate::ArrivalOwnerClaim::has_staged_system_task_work)
     }
 
     /// Count the resident mailbox root words charged beside selected heap use.

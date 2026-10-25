@@ -50,7 +50,7 @@ fn map_internal_ref_walk_rejection(
     }
 }
 
-fn literal_area_object_view<'source>(
+pub(super) fn literal_area_object_view<'source>(
     owner: &RegionSetOwner,
     source: &'source LiveB5Source<'_>,
     reference: ExternalReference,
@@ -80,7 +80,7 @@ fn literal_area_binary_match_kind(view: &LiteralAreaObjectView<'_>) -> Option<Ob
     }
 }
 
-fn literal_area_binary_match_bit_len(
+pub(super) fn literal_area_binary_match_bit_len(
     view: &LiteralAreaObjectView<'_>,
 ) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
     let Some(expected_kind) = literal_area_binary_match_kind(view) else {
@@ -1881,6 +1881,19 @@ impl<'owner> RegionSetTermRef<'owner> {
                             arity: usize::try_from(header.payload_words())
                                 .map_err(|_| PersistentMapRejection::CounterOverflow)?,
                         },
+                        ObjectKind::HamtMap => {
+                            let view = DirectMapAllocationView::at(source, space, start)
+                                .map_err(|_| invalid())?
+                                .ok_or_else(invalid)?;
+                            let DirectMapAllocationKind::HamtHead { map_size, .. } = view.kind()
+                            else {
+                                return Err(invalid());
+                            };
+                            if view.is_private() {
+                                return Err(invalid());
+                            }
+                            LexicalTermClass::Map { pairs: map_size }
+                        }
                         ObjectKind::FlatMap => {
                             let pair_count = usize::try_from(header.payload_words())
                                 .ok()
@@ -5378,9 +5391,12 @@ impl<'owner> RegionSetTermRef<'owner> {
                 return Ok(PreparedResidentMapIterationSelection::Flat);
             };
             source
-                .validate_external(reference, RelocationWordLocation::Root(0))
+                .validate_external(
+                    reference,
+                    RelocationWordLocation::Root(reference.word_offset() as usize),
+                )
                 .map_err(|_| malformed())?;
-            if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
+            if reference.kind() != ExternalKind::Boxed {
                 return Err(malformed());
             }
             let slot = NonZeroU32::new(reference.owner_slot()).ok_or_else(malformed)?;
@@ -5388,11 +5404,37 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .owner
                 .descriptor_reference_in_source(slot, Some(source))
                 .map_err(|_| malformed())?;
-            if qualified.kind == DescriptorRecordKind::ResidentFlatMap {
-                return Ok(PreparedResidentMapIterationSelection::Flat);
-            }
-            if qualified.kind != DescriptorRecordKind::HamtMap {
-                return Err(malformed());
+            match qualified.kind {
+                DescriptorRecordKind::ResidentLiteralArea => {
+                    let kind = LiteralAreaMapAllocationView::public_root_kind(
+                        source,
+                        reference,
+                        RelocationWordLocation::Root(reference.word_offset() as usize),
+                    )
+                    .map_err(|_| malformed())?;
+                    if matches!(
+                        kind,
+                        Some(
+                            DirectMapAllocationKind::FlatMap { .. }
+                                | DirectMapAllocationKind::HamtHead { .. }
+                        )
+                    ) {
+                        return Ok(PreparedResidentMapIterationSelection::Flat);
+                    }
+                    return Err(malformed());
+                }
+                DescriptorRecordKind::ResidentFlatMap => {
+                    if reference.word_offset() != 0 {
+                        return Err(malformed());
+                    }
+                    return Ok(PreparedResidentMapIterationSelection::Flat);
+                }
+                DescriptorRecordKind::HamtMap => {
+                    if reference.word_offset() != 0 {
+                        return Err(malformed());
+                    }
+                }
+                _ => return Err(malformed()),
             }
             let descriptor = self
                 .owner

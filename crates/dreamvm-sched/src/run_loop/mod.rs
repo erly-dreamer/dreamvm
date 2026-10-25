@@ -6903,14 +6903,15 @@ impl Scheduler {
                     }
 
                     let service_retry_pending = active_kernel.has_pending_resident_service();
-                    let literal_dependency_can_run = task
+                    let literal_dependency_generation = task
                         .interp
                         .resident_persistent_term_generation()
-                        .is_some_and(|generation| {
+                        .filter(|generation| {
                             active_kernel
                                 .process()
-                                .persistent_literal_release_waits_for(generation)
+                                .persistent_literal_release_waits_for(*generation)
                         });
+                    let literal_dependency_can_run = literal_dependency_generation.is_some();
                     let retained_load_binary_barrier =
                         task.interp.has_retained_load_binary_signal_barrier()
                             || active_kernel
@@ -6932,9 +6933,15 @@ impl Scheduler {
                     // unpaid source. Finish one admission attempt before an
                     // ordinary suspension can acknowledge that intermediate
                     // state. Retained source/provider phases end the deferral;
-                    // terminal controls keep their original precedence.
+                    // terminal controls keep their original precedence. An
+                    // accepted literal release can wait for this exact
+                    // persistent-term holder to publish its result. Let that
+                    // one original instruction run while its prefix marker
+                    // stays installed; its postlude returns to signal service.
                     if !retained_load_binary_barrier
-                        && (terminal_signal_pending || !active_kernel.required_inbox_prefix_ready())
+                        && (terminal_signal_pending
+                            || (!literal_dependency_can_run
+                                && !active_kernel.required_inbox_prefix_ready()))
                         && (!gc_source_frozen || terminal_signal_pending)
                         && (terminal_signal_pending
                             || active_kernel.has_required_inbox_prefix()
@@ -8306,6 +8313,16 @@ impl Scheduler {
                                         // capabilities, so constructing it outside this
                                         // callback would let the lexical workspace borrow
                                         // escape its one scheduler slot.
+                                        // Recheck the exact holder against the current resident
+                                        // immediately before its callback loan. Earlier signal
+                                        // service may have changed either side of this relation.
+                                        let literal_dependency_generation = interp
+                                            .resident_persistent_term_generation()
+                                            .filter(|generation| {
+                                                active_kernel
+                                                    .process()
+                                                    .persistent_literal_release_waits_for(*generation)
+                                            });
                                         let (resident_context, hosts, fibers, send_vm, pending, slot_requests) =
                                             active_kernel.fitting_send_callback_parts();
                                         let mut fitting_effect = crate::process_kernel::SelectedFittingEffects::new(
@@ -8567,7 +8584,8 @@ impl Scheduler {
                                                     )
                                                     .with_slot_steps(resuming_slot
                                                         .as_ref()
-                                                        .map_or(0, |state| state.4));
+                                                        .map_or(0, |state| state.4))
+                                                        .with_persistent_term_release_dependency(literal_dependency_generation);
                                                     #[cfg(all(feature = "beam", feature = "test-observability"))]
                                                     crate::effect_counters::record_dispatcher_run();
                                                     match run_dispatcher_with_native_term_entry(
@@ -8610,7 +8628,8 @@ impl Scheduler {
                                             )
                                             .with_slot_steps(resuming_slot
                                                 .as_ref()
-                                                .map_or(0, |state| state.4));
+                                                .map_or(0, |state| state.4))
+                                                .with_persistent_term_release_dependency(literal_dependency_generation);
                                             #[cfg(all(feature = "beam", feature = "test-observability"))]
                                             crate::effect_counters::record_dispatcher_run();
                                             match run_dispatcher_with_lazy_native_term_workspace(
@@ -14828,6 +14847,292 @@ mod suspended_signal_service_tests {
             std::task::Poll::Ready(true)
         );
         assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Hibernated));
+    }
+
+    #[test]
+    fn persistent_term_holder_finishes_before_literal_release_prefix_and_send() {
+        on_beam_stack(|| {
+            let mut sched = new_scheduler();
+            let parent = park_receiver(&mut sched, "literal_release_parent");
+            let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "max_heap_size_policy_probe",
+            ))
+            .expect("parse committed persistent-term fixture");
+            let module = dreamvm_ir::lower(&beam, sched.env.bifs.bif_table.as_ref())
+                .expect("lower committed persistent-term fixture");
+            let module = sched.activate_portable_module(Arc::new(module)).unwrap();
+            let entry = sched
+                .prepare_selected_direct_entry(
+                    sched.atom_table()
+                        .intern("persistent_release_dependency_target")
+                        .unwrap(),
+                    &[
+                        erly_etf::Term::Pid(parent.to_erly()),
+                        erly_etf::Term::SmallInteger(92),
+                    ],
+                )
+                .unwrap();
+            let table = Arc::clone(&sched.env.persistent_term_table);
+            table
+                .put(
+                    OwnedTerm::portable_small(92).unwrap(),
+                    OwnedTerm::portable_small(23).unwrap(),
+                )
+                .unwrap();
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.small(7)?;
+                let tuple = builder.tuple(&[value])?;
+                builder.select_result(tuple)
+            })
+            .unwrap();
+            let (retired_value, incident) =
+                dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    sched.kernel.state().term_domain_lease(),
+                    Vec::new(),
+                    plan,
+                    |atom: erly_symbols::Atom| sched.atom_table().intern(atom.as_str()),
+                )
+                .unwrap_or_else(|_| panic!("the retired binding builds its value"));
+            assert!(!incident);
+            table
+                .put(OwnedTerm::portable_small(91).unwrap(), retired_value)
+                .unwrap();
+
+            let target = sched.spawn_activated_module(module, entry, SpawnOpts::default());
+            assert_eq!(
+                sched
+                    .test_with_resident_mut_rescheduled(&parent, |process| {
+                        let hold = process
+                            .prepare_selected_suspend_hold(target.clone())
+                            .expect("the parent admits its suspension hold");
+                        let count = process.commit_selected_suspend_hold(hold);
+                        process.status = ProcessStatus::Suspended;
+                        count
+                    })
+                    .expect("the parent remains a BEAM resident"),
+                1
+            );
+            let mut captured = None;
+            drive_until(&mut sched, |sched| {
+                captured = sched
+                    .kernel
+                    .with_beam_task(&target, |task| {
+                        task.interp.resident_persistent_term_generation()
+                    })
+                    .flatten();
+                captured.is_some()
+            });
+            let generation = captured.expect("the real CallExt retains its generation");
+            assert_eq!(
+                sched.test_with_resident(&parent, |process| process.inbox.message_len()),
+                Some(0),
+                "the following send has not run"
+            );
+            assert!(table.erase(OwnedTerm::portable_small(91).unwrap()).unwrap());
+            let queue = Arc::clone(&sched.env.literal_release_queue);
+            assert!(queue.has_releases());
+            let targets = sched
+                .kernel
+                .state()
+                .try_snapshot_literal_release_targets()
+                .unwrap();
+            assert!(targets.iter().any(|captured| captured.pid() == &target));
+            let mut staged = false;
+            for _ in 0..targets.len() {
+                assert!(queue.has_releases(), "the original source remains queued");
+                sched.kernel.drive_persistent_literal_releases();
+                let _ = sched.kernel.drain_selected_resident_staging(&target, None);
+                staged = sched
+                    .kernel
+                    .with_resident(&target, |process| {
+                        process.inbox.signal_iter().any(|signal| {
+                            matches!(signal, Signal::LiteralRelease { .. })
+                        })
+                    })
+                    .unwrap_or(false);
+                if staged {
+                    break;
+                }
+            }
+            assert!(staged, "the real holder receives its captured release");
+            let _ = sched.kernel.drain_selected_signals_with_progress(
+                &target,
+                &mut sched.io.port_table,
+                &sched.env.socket_delivery_registry,
+                &mut false,
+            );
+            drive_until(&mut sched, |sched| {
+                sched
+                    .kernel
+                    .with_resident(&target, |process| {
+                        process.persistent_literal_release_waits_for(generation)
+                    })
+                    .unwrap_or(false)
+            });
+            assert_eq!(
+                sched
+                    .kernel
+                    .with_beam_task(&target, |task| {
+                        task.interp.resident_persistent_term_generation()
+                    })
+                    .flatten(),
+                Some(generation),
+                "the dependency is the original CallExt holder"
+            );
+            assert!(
+                sched.kernel.has_required_inbox_prefix(&target),
+                "the accepted release owns the required Inbox prefix"
+            );
+            assert_eq!(
+                sched.test_with_resident(&parent, |process| process.inbox.message_len()),
+                Some(0)
+            );
+
+            let mut observed_postlude_stop = false;
+            let mut observed_send = false;
+            for _ in 0..OBSERVATION_BUDGET {
+                sched.drain_resident_signal_wakeups();
+                let holder = sched
+                    .kernel
+                    .with_beam_task(&target, |task| {
+                        task.interp.resident_persistent_term_generation()
+                    })
+                    .flatten();
+                let release_pending = sched
+                    .kernel
+                    .with_resident(&target, |process| {
+                        process.has_pending_persistent_literal_release()
+                    })
+                    .unwrap_or(false);
+                let prefix_pending = sched.kernel.has_required_inbox_prefix(&target);
+                let messages = sched
+                    .test_with_resident(&parent, |process| process.inbox.message_len())
+                    .unwrap_or(0);
+                if release_pending || prefix_pending {
+                    assert_eq!(messages, 0, "user send ran before release service");
+                }
+                if holder.is_none() && release_pending && messages == 0 {
+                    observed_postlude_stop = true;
+                }
+                if messages != 0 {
+                    assert_eq!(messages, 1, "the original send executes once");
+                    assert!(holder.is_none(), "the original result has committed");
+                    assert!(!release_pending && !prefix_pending);
+                    observed_send = true;
+                    break;
+                }
+                match sched.run_one() {
+                    RunResult::Exception(pid, error) if pid == target => {
+                        panic!("persistent-term holder failed: {error:?}");
+                    }
+                    RunResult::Exited(pid, reason, _) if pid == target => {
+                        panic!("holder exited before the following send: {reason:?}");
+                    }
+                    RunResult::Drained => sched.park_for_io_public(1),
+                    _ => {}
+                }
+            }
+            assert!(observed_postlude_stop, "the postlude stops before the next opcode");
+            assert!(observed_send, "the original following send becomes visible");
+            let sent = take_mailbox(&mut sched, &parent).expect("the original send arrives");
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(sent).unwrap(),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(Atom::known("release_dependency_after_get")),
+                    erly_etf::Term::Pid(target.to_erly()),
+                    erly_etf::Term::SmallInteger(23),
+                ])
+            );
+            assert!(take_mailbox(&mut sched, &parent).is_none());
+            drive_until(&mut sched, |_| !queue.has_releases());
+            assert_eq!(
+                sched.kernel.with_resident(&target, |process| {
+                    process.has_pending_selected_system_tasks() || process.has_pending_signals()
+                }),
+                Some(false),
+                "the exact release and its Inbox continuation settle"
+            );
+        });
+    }
+
+    #[test]
+    fn parked_literal_release_continuation_enters_original_service() {
+        on_beam_stack(|| {
+            let mut sched = new_scheduler();
+            let target = park_receiver(&mut sched, "parked_literal_release_target");
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.small(7)?;
+                let tuple = builder.tuple(&[value])?;
+                builder.select_result(tuple)
+            })
+            .unwrap();
+            let (value, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                sched.kernel.state().term_domain_lease(),
+                Vec::new(),
+                plan,
+                |atom: erly_symbols::Atom| sched.atom_table().intern(atom.as_str()),
+            )
+            .unwrap_or_else(|_| panic!("the release fixture builds its original value"));
+            assert!(!incident);
+            let table = Arc::clone(&sched.env.persistent_term_table);
+            let key = || OwnedTerm::portable_small(1).unwrap();
+            table.put(key(), value).unwrap();
+            assert!(table.erase(key()).unwrap());
+            let queue = Arc::clone(&sched.env.literal_release_queue);
+            assert!(queue.has_releases());
+
+            // Isolate the post-admission scheduler boundary from ingress
+            // classification: this real release reaches its retained marker.
+            let targets = sched
+                .kernel
+                .state()
+                .try_snapshot_literal_release_targets()
+                .unwrap();
+            assert!(targets.iter().any(|captured| captured.pid() == &target));
+            let mut staged = false;
+            for _ in 0..targets.len() {
+                assert!(queue.has_releases(), "the original source remains queued");
+                sched.kernel.drive_persistent_literal_releases();
+                let _ = sched.kernel.drain_selected_resident_staging(&target, None);
+                staged = sched
+                    .kernel
+                    .with_resident(&target, |process| {
+                        process.inbox.signal_iter().any(|signal| {
+                            matches!(signal, Signal::LiteralRelease { .. })
+                        })
+                    })
+                    .unwrap_or(false);
+                if staged {
+                    break;
+                }
+            }
+            assert!(staged, "the captured target receives its original release");
+            let _ = sched.kernel.drain_selected_signals_with_progress(
+                &target,
+                &mut sched.io.port_table,
+                &sched.env.socket_delivery_registry,
+                &mut false,
+            );
+            assert!(sched
+                .kernel
+                .with_resident(&target, |process| {
+                    process.has_pending_persistent_literal_release()
+                        && process.has_pending_signals()
+                })
+                .unwrap_or(false));
+            assert!(!sched.kernel.gc_source_is_frozen(&target));
+
+            drive_until(&mut sched, |_| !queue.has_releases());
+            assert_eq!(
+                sched.kernel.with_resident(&target, |process| {
+                    process.has_pending_selected_system_tasks()
+                        || process.has_pending_signals()
+                }),
+                Some(false),
+                "the original release and its Inbox continuation both settle"
+            );
+            assert_eq!(status_of(&sched, &target), Some(ProcessStatus::Waiting));
+        });
     }
 
     /// The production `erts_internal:request_system_task` route against a

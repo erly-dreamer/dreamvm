@@ -41,10 +41,12 @@ These costs affect same-pid Rust calls and native fallback as well as ordinary
 BEAM execution. The performance plan owns their priority and selection.
 
 Typed decoding retains nested native values and failed sources through the
-existing immutable owner. Native monitored requests share one mailbox and
-preserve cancellation without silently deleting queued replies. Adopt those
-contracts in the first-class interop design and public learning path as their
-real consumers land; they are not current capabilities merely because planned.
+existing immutable owner. Native monitored requests use the resident
+monitor-alias transaction and finite mailbox cleanup across the supported
+homes and serialized service callbacks. Their contracts and public learning
+path are integrated. Complete mixed-load, resource, scaling and performance
+qualification remains part of acceptance; these implemented boundaries do not
+need another decoding or request authority.
 
 ## Broader native execution
 

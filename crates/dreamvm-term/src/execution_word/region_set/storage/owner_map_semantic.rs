@@ -1627,15 +1627,18 @@ impl RegionSetOwner {
                     )
                 })?);
             }
-            let pair_count = LiveRegionSemanticSource::from_open_source(
+            let semantic = LiveRegionSemanticSource::from_open_source(
                 self,
                 open_source
                     .as_ref()
                     .expect("the map snapshot opened its source"),
                 source,
             )
-            .and_then(|semantic| semantic.flat_map_root_pair_count())
             .map_err(|rejection| {
+                workspace.clear();
+                fail(map_map_update_plan_rejection(rejection), work_charged)
+            })?;
+            let pair_count = semantic.flat_map_root_pair_count().map_err(|rejection| {
                 workspace.clear();
                 let rejection =
                     if matches!(rejection, PersistentMapRejection::SemanticContract { .. }) {
@@ -1676,6 +1679,54 @@ impl RegionSetOwner {
                     });
             }
             if workspace.flat_snapshot_entry.is_some() {
+                workspace.clear();
+                return Err(fail(
+                    PreparedMapUpdateSemanticPlanRejection::SourceChanged,
+                    work_charged,
+                ));
+            }
+
+            let direct_hamt = match semantic.root_value().map_err(|rejection| {
+                workspace.clear();
+                fail(map_map_update_plan_rejection(rejection), work_charged)
+            })? {
+                SemanticValue::Object(object) => {
+                    semantic.direct_hamt_root(object).map_err(|rejection| {
+                        workspace.clear();
+                        fail(map_map_update_plan_rejection(rejection), work_charged)
+                    })?
+                }
+                SemanticValue::Scalar(_) => None,
+            };
+            if let Some((root, pair_count)) = direct_hamt {
+                let authority = match capability {
+                    Some(capability) => PreparedLexicalSemanticAuthority::Activated(capability),
+                    None => PreparedLexicalSemanticAuthority::Resident(lease),
+                };
+                let mut wire_identity = None;
+                return workspace
+                    .step_direct_hamt_snapshot(
+                        self,
+                        roots,
+                        snapshot_generation,
+                        authority,
+                        source_role,
+                        root,
+                        pair_count,
+                        position,
+                        direction,
+                        role,
+                        order,
+                        work_budget,
+                        &mut open_source,
+                        &mut wire_identity,
+                    )
+                    .map_err(|rejection| {
+                        workspace.clear();
+                        fail(rejection, work_charged)
+                    });
+            }
+            if workspace.direct_hamt_snapshot.is_some() {
                 workspace.clear();
                 return Err(fail(
                     PreparedMapUpdateSemanticPlanRejection::SourceChanged,
@@ -4407,6 +4458,7 @@ impl RegionSetOwner {
             PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate { .. }
                 | PreparedMapUpdateResidentSemanticRootLocus::HybridEntry { .. }
                 | PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry { .. }
+                | PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry { .. }
         ) {
             ExecutionWord::nil()
         } else {
@@ -4640,6 +4692,45 @@ impl RegionSetOwner {
                     semantic.resident_loader_field_word(map, field)
                 };
                 word.map_err(map_map_update_plan_rejection)?
+            }
+            PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+                parent_role,
+                pair,
+                pair_count,
+                checkpoint,
+                side,
+                ..
+            } => {
+                if *parent_role != source_role || *pair >= *pair_count {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
+                }
+                let live = open_source.as_ref().ok_or_else(|| {
+                    map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
+                })?;
+                let semantic = LiveRegionSemanticSource::from_open_source(self, live, source)
+                    .map_err(map_map_update_plan_rejection)?;
+                let SemanticValue::Object(object) = semantic
+                    .root_value()
+                    .map_err(map_map_update_plan_rejection)?
+                else {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                };
+                let Some((root, observed_count)) = semantic
+                    .direct_hamt_root(object)
+                    .map_err(map_map_update_plan_rejection)?
+                else {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                };
+                if observed_count != *pair_count {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                }
+                let pair = checkpoint
+                    .pair(live, root, observed_count)
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+                match side {
+                    PreparedMapUpdateHybridEntrySide::Key => pair[0],
+                    PreparedMapUpdateHybridEntrySide::Value => pair[1],
+                }
             }
         };
         *placeholder = word;

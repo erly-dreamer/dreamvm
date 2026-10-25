@@ -69,8 +69,8 @@ mod persistent_literal_copy;
 pub use inline_exact::{RegionSetInlineMapKey, RegionSetInlineMapQuery};
 mod map_allocation;
 use map_allocation::{
-    DirectHamtBuildEntry, DirectHamtNodeRef, DirectHamtPairCursor, DirectHamtPointChange,
-    DirectHamtPointRoute, DirectHamtPointTerminal, DirectMapAllocationField,
+    DirectHamtBuildEntry, DirectHamtLeafCheckpoint, DirectHamtNodeRef, DirectHamtPairCursor,
+    DirectHamtPointChange, DirectHamtPointRoute, DirectHamtPointTerminal, DirectMapAllocationField,
     DirectMapAllocationKind, DirectMapAllocationLink, DirectMapAllocationView,
     LiteralAreaMapAllocationField, LiteralAreaMapAllocationView, build_direct_hamt,
     build_direct_hamt_point_change, direct_hamt_point_route, direct_hamt_point_route_from_node,
@@ -5064,6 +5064,7 @@ pub struct PreparedMapUpdateCandidateSemanticWorkspaceIn<C: PinCustody> {
     resident_roles: Vec<usize>,
     pending_resident_identity_capacity: bool,
     flat_snapshot_entry: Option<PreparedMapUpdateFlatSnapshotEntry>,
+    direct_hamt_snapshot: Option<PreparedMapUpdateDirectHamtSnapshot>,
     hybrid_schedules: Vec<PreparedMapUpdateHybridScheduleIn<C>>,
     cancellation_bindings: Vec<PersistentSemanticPlanBindingSession>,
     hybrid_schedule_indices: HashMap<usize, usize>,
@@ -5348,6 +5349,7 @@ enum PreparedMapUpdateSemanticTaskTarget {
     Main,
     HybridOrder(usize),
     Snapshot,
+    DirectHamtOrder(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -5396,6 +5398,75 @@ struct PreparedMapUpdateFlatSnapshotEntry {
     order: PreparedResidentMapSnapshotOrder,
     key_role: Option<usize>,
     value_role: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreparedMapUpdateDirectHamtSnapshotEntry {
+    checkpoint: DirectHamtLeafCheckpoint,
+    key_role: Option<usize>,
+    value_role: Option<usize>,
+}
+
+struct PreparedMapUpdateDirectHamtSnapshot {
+    parent_role: usize,
+    pair_count: usize,
+    order: PreparedResidentMapSnapshotOrder,
+    direction: RegionSetPersistentMapSnapshotDirection,
+    cursor: DirectHamtPairCursor,
+    discovered: usize,
+    entries: Vec<PreparedMapUpdateDirectHamtSnapshotEntry>,
+    representation_position: Option<usize>,
+    representation_entry: Option<PreparedMapUpdateDirectHamtSnapshotEntry>,
+    phase: PreparedMapUpdateDirectHamtSnapshotPhase,
+}
+
+enum PreparedMapUpdateDirectHamtSnapshotPhase {
+    Discover,
+    Sort(PreparedMapUpdateDirectHamtHeapSort),
+    Ready,
+}
+
+#[derive(Clone, Copy)]
+enum PreparedMapUpdateDirectHamtSnapshotPhaseTag {
+    Discover,
+    Sort,
+    Ready,
+}
+
+struct PreparedMapUpdateDirectHamtHeapSort {
+    phase: PreparedMapUpdateDirectHamtHeapSortPhase,
+    next_parent: usize,
+    end: usize,
+    sift: Option<PreparedMapUpdateDirectHamtSift>,
+    compare: Option<PreparedMapUpdateDirectHamtCompare>,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedMapUpdateDirectHamtSift {
+    root: usize,
+    end: usize,
+    selected_child: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum PreparedMapUpdateDirectHamtHeapSortPhase {
+    Build,
+    Extract,
+}
+
+#[derive(Clone, Copy)]
+enum PreparedMapUpdateDirectHamtCompare {
+    ChooseChild {
+        left: usize,
+        right: usize,
+        root: usize,
+        end: usize,
+    },
+    CompareParent {
+        child: usize,
+        root: usize,
+        end: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5477,6 +5548,14 @@ enum PreparedMapUpdateResidentSemanticRootLocus {
         side: PreparedMapUpdateHybridEntrySide,
         checkpoint: PreparedMapUpdateHybridEntryCheckpoint,
         version: PreparedMapUpdateHybridVersion,
+    },
+    DirectHamtSnapshotEntry {
+        parent_role: usize,
+        pair: usize,
+        pair_count: usize,
+        order: PreparedResidentMapSnapshotOrder,
+        checkpoint: DirectHamtLeafCheckpoint,
+        side: PreparedMapUpdateHybridEntrySide,
     },
     FlatSnapshotEntry {
         parent_role: usize,
@@ -11760,84 +11839,222 @@ impl RegionSetOwner {
                 ));
             }
         };
-        let DecodedExecutionWord::Direct(reference) = (match source_word.decode() {
-            Ok(decoded) => decoded,
-            Err(_) => {
-                return Err(reject(
-                    existing_roots,
-                    tail,
-                    RegionSetWritableAppendRejection::NotBitstring,
-                ));
-            }
-        }) else {
-            return Err(reject(
-                existing_roots,
-                tail,
-                RegionSetWritableAppendRejection::NotBitstring,
-            ));
+        let checked_empty_tail = tail_bits == 0 && mode == RegionSetWritableAppendMode::Checked;
+        let map_projection_rejection = |rejection| match rejection {
+            RegionSetTermProjectionRejection::Allocation => RegionSetTermBuildRejection::Allocation,
+            _ => RegionSetTermBuildRejection::OwnerStorageInvariant,
         };
-        let (space, source_index, direct_kind) = match source
-            .direct_coordinate(reference, RelocationWordLocation::Root(source_root_ordinal))
+        let (space, source_index, window, area_source, source_bit_len) = match source_word.decode()
         {
-            Ok(locus) => locus,
-            Err(rejection) => {
-                return Err(reject(
-                    existing_roots,
-                    tail,
-                    RegionSetWritableAppendRejection::Build(map_term_build_relocation_rejection(
-                        rejection,
-                    )),
-                ));
-            }
-        };
-        if direct_kind != DirectKind::Boxed {
-            return Err(reject(
-                existing_roots,
-                tail,
-                RegionSetWritableAppendRejection::NotBitstring,
-            ));
-        }
-        let header = match source.word(space, source_index) {
-            Ok(word) => match word.decode_control() {
-                Ok(ObjectStorageControl::Header(header)) => header,
-                Ok(_) | Err(_) => {
+            Ok(DecodedExecutionWord::Direct(reference)) => {
+                let (space, source_index, direct_kind) = match source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(source_root_ordinal))
+                {
+                    Ok(locus) => locus,
+                    Err(rejection) => {
+                        return Err(reject(
+                            existing_roots,
+                            tail,
+                            RegionSetWritableAppendRejection::Build(
+                                map_term_build_relocation_rejection(rejection),
+                            ),
+                        ));
+                    }
+                };
+                if direct_kind != DirectKind::Boxed {
                     return Err(reject(
                         existing_roots,
                         tail,
                         RegionSetWritableAppendRejection::NotBitstring,
                     ));
                 }
-            },
-            Err(rejection) => {
+                let header = match source.word(space, source_index) {
+                    Ok(word) => match word.decode_control() {
+                        Ok(ObjectStorageControl::Header(header)) => header,
+                        Ok(_) | Err(_) => {
+                            return Err(reject(
+                                existing_roots,
+                                tail,
+                                RegionSetWritableAppendRejection::NotBitstring,
+                            ));
+                        }
+                    },
+                    Err(rejection) => {
+                        return Err(reject(
+                            existing_roots,
+                            tail,
+                            RegionSetWritableAppendRejection::Build(
+                                map_term_build_relocation_rejection(rejection),
+                            ),
+                        ));
+                    }
+                };
+                if !matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
+                    return Err(reject(
+                        existing_roots,
+                        tail,
+                        RegionSetWritableAppendRejection::NotBitstring,
+                    ));
+                }
+                let window = match source.validate_binary_window(space, source_index, header) {
+                    Ok(window) => window,
+                    Err(rejection) => {
+                        return Err(reject(
+                            existing_roots,
+                            tail,
+                            RegionSetWritableAppendRejection::Build(
+                                map_term_build_relocation_rejection(rejection),
+                            ),
+                        ));
+                    }
+                };
+                (
+                    Some(space),
+                    Some(source_index),
+                    Some(window),
+                    None,
+                    window.bit_len,
+                )
+            }
+            Ok(DecodedExecutionWord::External(reference)) if checked_empty_tail => {
+                let view = match term_ref::literal_area_object_view(
+                    self,
+                    &source,
+                    reference,
+                    reference.kind(),
+                ) {
+                    Ok(Some(view)) => view,
+                    Ok(None) => {
+                        return Err(reject(
+                            existing_roots,
+                            tail,
+                            RegionSetWritableAppendRejection::NotBitstring,
+                        ));
+                    }
+                    Err(rejection) => {
+                        return Err(reject(
+                            existing_roots,
+                            tail,
+                            RegionSetWritableAppendRejection::Build(map_projection_rejection(
+                                rejection,
+                            )),
+                        ));
+                    }
+                };
+                match term_ref::literal_area_binary_match_bit_len(&view) {
+                    Ok(Some(_)) => {
+                        return Ok(Ok(RegionSetWritableAppendCommit {
+                            rewritten_existing_roots: None,
+                            exported_root: source_word,
+                            copied_bits: 0,
+                            replacement_young_binary_words: binary_vheap_base.young_binary_words,
+                            replacement_old_binary_words: binary_vheap_base.old_binary_words,
+                            retirement_incident: false,
+                            allocation_words: 0,
+                        }));
+                    }
+                    Ok(None) => {
+                        return Err(reject(
+                            existing_roots,
+                            tail,
+                            RegionSetWritableAppendRejection::NotBitstring,
+                        ));
+                    }
+                    Err(rejection) => {
+                        return Err(reject(
+                            existing_roots,
+                            tail,
+                            RegionSetWritableAppendRejection::Build(map_projection_rejection(
+                                rejection,
+                            )),
+                        ));
+                    }
+                }
+            }
+            Ok(DecodedExecutionWord::External(reference)) => {
+                let descriptor_kind = match (|| {
+                    source
+                        .validate_external(
+                            reference,
+                            RelocationWordLocation::Root(source_root_ordinal),
+                        )
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let slot = NonZeroU32::new(reference.owner_slot())
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    self.descriptor_reference_in_source(slot, Some(&source))
+                        .map(|qualified| qualified.kind)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                })() {
+                    Ok(kind) => kind,
+                    Err(rejection) => {
+                        return Err(reject(
+                            existing_roots,
+                            tail,
+                            RegionSetWritableAppendRejection::Build(map_projection_rejection(
+                                rejection,
+                            )),
+                        ));
+                    }
+                };
+                if descriptor_kind != DescriptorRecordKind::ResidentLiteralArea {
+                    return Err(reject(
+                        existing_roots,
+                        tail,
+                        RegionSetWritableAppendRejection::NotBitstring,
+                    ));
+                }
+                let term = RegionSetTermRef {
+                    owner: self,
+                    source: Some(&source),
+                    word: source_word,
+                    _thread_bound: PhantomData,
+                };
+                let mut qualification = None;
+                let prepared = match term
+                    .prepare_binary_match_source_with_window(&source, &mut qualification)
+                {
+                    Ok(Some(prepared)) => prepared,
+                    Ok(None) => {
+                        return Err(reject(
+                            existing_roots,
+                            tail,
+                            RegionSetWritableAppendRejection::NotBitstring,
+                        ));
+                    }
+                    Err(rejection) => {
+                        return Err(reject(
+                            existing_roots,
+                            tail,
+                            RegionSetWritableAppendRejection::Build(map_projection_rejection(
+                                rejection,
+                            )),
+                        ));
+                    }
+                };
+                let prepared = match prepared.into_owned() {
+                    Ok(prepared) => prepared,
+                    Err(rejection) => {
+                        return Err(reject(
+                            existing_roots,
+                            tail,
+                            RegionSetWritableAppendRejection::Build(map_projection_rejection(
+                                rejection,
+                            )),
+                        ));
+                    }
+                };
+                let bit_len = prepared.bit_len;
+                (None, None, None, Some(prepared), bit_len)
+            }
+            Ok(_) | Err(_) => {
                 return Err(reject(
                     existing_roots,
                     tail,
-                    RegionSetWritableAppendRejection::Build(map_term_build_relocation_rejection(
-                        rejection,
-                    )),
+                    RegionSetWritableAppendRejection::NotBitstring,
                 ));
             }
         };
-        if !matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
-            return Err(reject(
-                existing_roots,
-                tail,
-                RegionSetWritableAppendRejection::NotBitstring,
-            ));
-        }
-        let window = match source.validate_binary_window(space, source_index, header) {
-            Ok(window) => window,
-            Err(rejection) => {
-                return Err(reject(
-                    existing_roots,
-                    tail,
-                    RegionSetWritableAppendRejection::Build(map_term_build_relocation_rejection(
-                        rejection,
-                    )),
-                ));
-            }
-        };
-        let Some(result_bit_len) = window.bit_len.checked_add(tail_bits) else {
+        let Some(result_bit_len) = source_bit_len.checked_add(tail_bits) else {
             return Err(reject(
                 existing_roots,
                 tail,
@@ -11851,7 +12068,7 @@ impl RegionSetOwner {
                 RegionSetWritableAppendRejection::SystemLimit,
             ));
         }
-        if tail_bits == 0 && mode == RegionSetWritableAppendMode::Checked {
+        if checked_empty_tail {
             return Ok(Ok(RegionSetWritableAppendCommit {
                 rewritten_existing_roots: None,
                 exported_root: source_word,
@@ -11894,89 +12111,201 @@ impl RegionSetOwner {
                 }
             }
         }
-        let current = match (window.active_writable_epoch, window.lease) {
-            (Some(source_epoch), Some(source_lease)) if window.bit_start == Some(0) => {
-                let (_, record_plan, record) = match source.record_pointer(source_lease.slot_index)
-                {
-                    Ok(record) => record,
-                    Err(rejection) => {
+        let current = match window {
+            Some(window) => match (window.active_writable_epoch, window.lease) {
+                (Some(source_epoch), Some(source_lease)) if window.bit_start == Some(0) => {
+                    let (_, record_plan, record) =
+                        match source.record_pointer(source_lease.slot_index) {
+                            Ok(record) => record,
+                            Err(rejection) => {
+                                return Err(reject(
+                                    existing_roots,
+                                    tail,
+                                    RegionSetWritableAppendRejection::Build(
+                                        map_term_build_relocation_rejection(rejection),
+                                    ),
+                                ));
+                            }
+                        };
+                    if record_plan.kind != DescriptorRecordKind::ResidentBinaryLease {
+                        None
+                    } else {
+                        let descriptor = record.binary_lease();
+                        if descriptor.admits_writer_epoch(source_epoch)
+                            && descriptor.owner.accessible_bit_len() == Some(window.bit_len)
+                        {
+                            let uniquely_owned =
+                                descriptor.owner.active_writable_is_uniquely_owned();
+                            let Some(result_epoch) = source_epoch.checked_add(1) else {
+                                return Err(reject(
+                                    existing_roots,
+                                    tail,
+                                    RegionSetWritableAppendRejection::SystemLimit,
+                                ));
+                            };
+                            let prepared_growth = match descriptor
+                                .owner
+                                .prepare_active_writable_growth(&tail.bytes, tail_bits)
+                            {
+                                Ok(growth) => growth,
+                                Err(()) => {
+                                    return Err(reject(
+                                        existing_roots,
+                                        tail,
+                                        RegionSetWritableAppendRejection::Build(
+                                            RegionSetTermBuildRejection::Allocation,
+                                        ),
+                                    ));
+                                }
+                            };
+                            Some((
+                                source_lease,
+                                source_epoch,
+                                result_epoch,
+                                descriptor.generation,
+                                descriptor.retained_words(),
+                                uniquely_owned,
+                                prepared_growth,
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        if current.is_none() {
+            let mut inline_bytes = Vec::new();
+            let seeded_owner = if let Some(area_source) = area_source.as_ref() {
+                BinaryOwnerLease::try_seed_active_writable(
+                    area_source.bytes(),
+                    area_source.backing_bit_start(),
+                    source_bit_len,
+                    &tail.bytes,
+                    tail_bits,
+                    result_bit_len,
+                    match mode {
+                        RegionSetWritableAppendMode::Checked => ActiveWritableSeedCapacity::Checked,
+                        RegionSetWritableAppendMode::Private => ActiveWritableSeedCapacity::Private,
+                    },
+                )
+            } else if let Some(window) = window {
+                if let (Some(bit_start), Some(source_lease)) = (window.bit_start, window.lease) {
+                    let (_, record_plan, record) =
+                        match source.record_pointer(source_lease.slot_index) {
+                            Ok(record) => record,
+                            Err(rejection) => {
+                                return Err(reject(
+                                    existing_roots,
+                                    tail,
+                                    RegionSetWritableAppendRejection::Build(
+                                        map_term_build_relocation_rejection(rejection),
+                                    ),
+                                ));
+                            }
+                        };
+                    if record_plan.kind != DescriptorRecordKind::ResidentBinaryLease {
                         return Err(reject(
                             existing_roots,
                             tail,
                             RegionSetWritableAppendRejection::Build(
-                                map_term_build_relocation_rejection(rejection),
+                                RegionSetTermBuildRejection::OwnerStorageInvariant,
                             ),
                         ));
                     }
-                };
-                if record_plan.kind != DescriptorRecordKind::ResidentBinaryLease {
-                    None
-                } else {
                     let descriptor = record.binary_lease();
-                    if descriptor.admits_writer_epoch(source_epoch)
-                        && descriptor.owner.accessible_bit_len() == Some(window.bit_len)
-                    {
-                        let uniquely_owned = descriptor.owner.active_writable_is_uniquely_owned();
-                        let Some(result_epoch) = source_epoch.checked_add(1) else {
+                    BinaryOwnerLease::try_seed_active_writable(
+                        descriptor.owner.accessible_bytes(),
+                        bit_start,
+                        source_bit_len,
+                        &tail.bytes,
+                        tail_bits,
+                        result_bit_len,
+                        match mode {
+                            RegionSetWritableAppendMode::Checked => {
+                                ActiveWritableSeedCapacity::Checked
+                            }
+                            RegionSetWritableAppendMode::Private => {
+                                ActiveWritableSeedCapacity::Private
+                            }
+                        },
+                    )
+                } else if window.bit_start.is_none() && window.lease.is_none() {
+                    let (Some(space), Some(source_index)) = (space, source_index) else {
+                        return Err(reject(
+                            existing_roots,
+                            tail,
+                            RegionSetWritableAppendRejection::Build(
+                                RegionSetTermBuildRejection::OwnerStorageInvariant,
+                            ),
+                        ));
+                    };
+                    let byte_len = match usize::try_from(source_bit_len.div_ceil(8)) {
+                        Ok(byte_len) => byte_len,
+                        Err(_) => {
+                            return Err(reject(
+                                existing_roots,
+                                tail,
+                                RegionSetWritableAppendRejection::SystemLimit,
+                            ));
+                        }
+                    };
+                    if inline_bytes.try_reserve_exact(byte_len).is_err() {
+                        return Err(reject(
+                            existing_roots,
+                            tail,
+                            RegionSetWritableAppendRejection::Build(
+                                RegionSetTermBuildRejection::Allocation,
+                            ),
+                        ));
+                    }
+                    for data_index in 0..byte_len.div_ceil(BEAM_WORD_BYTES) {
+                        let Some(data_word_index) = source_index
+                            .checked_add(3)
+                            .and_then(|index| index.checked_add(data_index))
+                        else {
                             return Err(reject(
                                 existing_roots,
                                 tail,
                                 RegionSetWritableAppendRejection::SystemLimit,
                             ));
                         };
-                        let prepared_growth = match descriptor
-                            .owner
-                            .prepare_active_writable_growth(&tail.bytes, tail_bits)
-                        {
-                            Ok(growth) => growth,
-                            Err(()) => {
+                        let word = match source.word(space, data_word_index) {
+                            Ok(word) => word,
+                            Err(rejection) => {
                                 return Err(reject(
                                     existing_roots,
                                     tail,
                                     RegionSetWritableAppendRejection::Build(
-                                        RegionSetTermBuildRejection::Allocation,
+                                        map_term_build_relocation_rejection(rejection),
                                     ),
                                 ));
                             }
                         };
-                        Some((
-                            source_lease,
-                            source_epoch,
-                            result_epoch,
-                            descriptor.generation,
-                            descriptor.retained_words(),
-                            uniquely_owned,
-                            prepared_growth,
-                        ))
-                    } else {
-                        None
+                        let packed = word.raw().to_be_bytes();
+                        let remaining = byte_len - inline_bytes.len();
+                        inline_bytes.extend_from_slice(&packed[..remaining.min(BEAM_WORD_BYTES)]);
                     }
-                }
-            }
-            _ => None,
-        };
-        if current.is_none() {
-            if nonmoving_only {
-                return Ok(Err((existing_roots, tail)));
-            }
-            let mut inline_bytes = Vec::new();
-            let seeded_owner = if let (Some(bit_start), Some(source_lease)) =
-                (window.bit_start, window.lease)
-            {
-                let (_, record_plan, record) = match source.record_pointer(source_lease.slot_index)
-                {
-                    Ok(record) => record,
-                    Err(rejection) => {
-                        return Err(reject(
-                            existing_roots,
-                            tail,
-                            RegionSetWritableAppendRejection::Build(
-                                map_term_build_relocation_rejection(rejection),
-                            ),
-                        ));
-                    }
-                };
-                if record_plan.kind != DescriptorRecordKind::ResidentBinaryLease {
+                    debug_assert_eq!(inline_bytes.len(), byte_len);
+                    BinaryOwnerLease::try_seed_active_writable(
+                        &inline_bytes,
+                        0,
+                        source_bit_len,
+                        &tail.bytes,
+                        tail_bits,
+                        result_bit_len,
+                        match mode {
+                            RegionSetWritableAppendMode::Checked => {
+                                ActiveWritableSeedCapacity::Checked
+                            }
+                            RegionSetWritableAppendMode::Private => {
+                                ActiveWritableSeedCapacity::Private
+                            }
+                        },
+                    )
+                } else {
                     return Err(reject(
                         existing_roots,
                         tail,
@@ -11985,79 +12314,6 @@ impl RegionSetOwner {
                         ),
                     ));
                 }
-                let descriptor = record.binary_lease();
-                BinaryOwnerLease::try_seed_active_writable(
-                    descriptor.owner.accessible_bytes(),
-                    bit_start,
-                    window.bit_len,
-                    &tail.bytes,
-                    tail_bits,
-                    result_bit_len,
-                    match mode {
-                        RegionSetWritableAppendMode::Checked => ActiveWritableSeedCapacity::Checked,
-                        RegionSetWritableAppendMode::Private => ActiveWritableSeedCapacity::Private,
-                    },
-                )
-            } else if window.bit_start.is_none() && window.lease.is_none() {
-                let byte_len = match usize::try_from(window.bit_len.div_ceil(8)) {
-                    Ok(byte_len) => byte_len,
-                    Err(_) => {
-                        return Err(reject(
-                            existing_roots,
-                            tail,
-                            RegionSetWritableAppendRejection::SystemLimit,
-                        ));
-                    }
-                };
-                if inline_bytes.try_reserve_exact(byte_len).is_err() {
-                    return Err(reject(
-                        existing_roots,
-                        tail,
-                        RegionSetWritableAppendRejection::Build(
-                            RegionSetTermBuildRejection::Allocation,
-                        ),
-                    ));
-                }
-                for data_index in 0..byte_len.div_ceil(BEAM_WORD_BYTES) {
-                    let Some(data_word_index) = source_index
-                        .checked_add(3)
-                        .and_then(|index| index.checked_add(data_index))
-                    else {
-                        return Err(reject(
-                            existing_roots,
-                            tail,
-                            RegionSetWritableAppendRejection::SystemLimit,
-                        ));
-                    };
-                    let word = match source.word(space, data_word_index) {
-                        Ok(word) => word,
-                        Err(rejection) => {
-                            return Err(reject(
-                                existing_roots,
-                                tail,
-                                RegionSetWritableAppendRejection::Build(
-                                    map_term_build_relocation_rejection(rejection),
-                                ),
-                            ));
-                        }
-                    };
-                    let packed = word.raw().to_be_bytes();
-                    let remaining = byte_len - inline_bytes.len();
-                    inline_bytes.extend_from_slice(&packed[..remaining.min(BEAM_WORD_BYTES)]);
-                }
-                debug_assert_eq!(inline_bytes.len(), byte_len);
-                BinaryOwnerLease::try_seed_active_writable(
-                    &inline_bytes,
-                    0,
-                    window.bit_len,
-                    &tail.bytes,
-                    tail_bits,
-                    result_bit_len,
-                    match mode {
-                        RegionSetWritableAppendMode::Checked => ActiveWritableSeedCapacity::Checked,
-                        RegionSetWritableAppendMode::Private => ActiveWritableSeedCapacity::Private,
-                    },
-                )
             } else {
                 return Err(reject(
                     existing_roots,
@@ -12171,12 +12427,17 @@ impl RegionSetOwner {
                 return Ok(Ok(RegionSetWritableAppendCommit {
                     rewritten_existing_roots: None,
                     exported_root: commit.exported_root,
-                    copied_bits: window.bit_len,
+                    copied_bits: source_bit_len,
                     replacement_young_binary_words: commit.replacement_young_binary_words,
                     replacement_old_binary_words: commit.replacement_old_binary_words,
                     retirement_incident: false,
                     allocation_words: commit.allocation_words,
                 }));
+            }
+            // Only the complete installer may relocate when the seeded result
+            // misses the existing owner's direct or cold tail.
+            if nonmoving_only {
+                return Ok(Err((existing_roots, tail)));
             }
             let prepared = match self.prepare_term_build_candidate(
                 lease,
@@ -12219,7 +12480,7 @@ impl RegionSetOwner {
             return Ok(Ok(RegionSetWritableAppendCommit {
                 rewritten_existing_roots: Some(rewritten_existing_roots),
                 exported_root,
-                copied_bits: window.bit_len,
+                copied_bits: source_bit_len,
                 replacement_young_binary_words,
                 replacement_old_binary_words,
                 retirement_incident: retirement_incident.is_some(),
@@ -12238,6 +12499,7 @@ impl RegionSetOwner {
         else {
             unreachable!("the copying branch returns before current-writer relocation");
         };
+        let window = window.expect("a current active writer has a direct source window");
         let result_retained_words = prepared_growth
             .as_ref()
             .map_or(source_retained_words, |owner| {
@@ -12324,8 +12586,15 @@ impl RegionSetOwner {
                 .try_reserve_exact(7)
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
             words.extend([
-                ObjectStorageWord::header(header.kind(), 6)
-                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                ObjectStorageWord::header(
+                    if window.bit_len.is_multiple_of(8) {
+                        ObjectKind::Binary
+                    } else {
+                        ObjectKind::BitBinary
+                    },
+                    6,
+                )
+                .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                 ObjectStorageWord::from_raw(BINARY_WINDOW_ACTIVE_WRITABLE),
                 ObjectStorageWord::from_raw(window.bit_len),
                 ObjectStorageWord::from_raw(0),

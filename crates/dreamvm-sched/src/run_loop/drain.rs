@@ -1120,7 +1120,7 @@ impl Scheduler {
             }
             if self.kernel.resident_has_pending_service(&pid)
                 && !(self.kernel.resident_has_staged_high_priority_signal(&pid)
-                    || self.kernel.resident_has_staged_system_task_request(&pid))
+                    || self.kernel.resident_has_staged_system_task_work(&pid))
             {
                 break;
             }
@@ -1237,11 +1237,17 @@ impl Scheduler {
             {
                 return true;
             }
-            // An admitted query precedes the rest of this captured cohort.
-            // Build its reply before later fronts can change the observation.
+            // An accepted selected task may still own a slot in this captured
+            // prefix. Serve its existing scheduler authority before testing
+            // completion. A literal release retires its Inbox continuation
+            // only after its unread semantic check, and an admitted query
+            // builds its reply before later fronts change the observation.
             if self
                 .kernel
-                .with_resident(pid, |process| !process.pending_introspect_is_empty())
+                .with_resident(
+                    pid,
+                    dreamvm_process::Process::has_pending_selected_system_tasks,
+                )
                 .unwrap_or(false)
                 && (!self.service_selected_parked_system_tasks(pid, service_progress)
                     || self
@@ -1249,8 +1255,8 @@ impl Scheduler {
                         .with_resident(pid, |process| !process.pending_introspect_is_empty())
                         .unwrap_or(false))
             {
-                // One bounded service pass can complete only the first query.
-                // Every admitted successor retains this same Service.
+                // One bounded pass can complete only the first query. Every
+                // admitted successor retains this same Service.
                 return false;
             }
             if !self.kernel.complete_required_inbox_prefix(pid) {
@@ -2424,7 +2430,7 @@ impl Scheduler {
             ) && !(receive_arrival_pending
                 || self.kernel.has_required_inbox_prefix(pid)
                 || self.kernel.resident_has_staged_high_priority_signal(pid)
-                || self.kernel.resident_has_staged_system_task_request(pid))
+                || self.kernel.resident_has_staged_system_task_work(pid))
             {
                 if self.wake_lexical_semantic_service(pid) {
                     let _ = self.kernel.complete_pending_resident_service(&observed);
@@ -2804,7 +2810,17 @@ impl Scheduler {
         let limit = self.selected_signal_invocation_limit(pid);
         self.kernel
             .with_resident_mut(pid, |process| process.begin_signal_invocation(limit));
-        if self.kernel.gc_source_is_frozen(pid)
+        // The first fold admits a literal release behind its retained Inbox
+        // continuation before the unread scan freezes its source. Serve that
+        // accepted task before the continuation can make this fold yield again.
+        if (self.kernel.gc_source_is_frozen(pid)
+            || self
+                .kernel
+                .with_resident(
+                    pid,
+                    dreamvm_process::Process::has_pending_persistent_literal_release,
+                )
+                .unwrap_or(false))
             && !self.kernel.literal_release_signal_check_complete(pid)
             && !self.kernel.resident_has_staged_high_priority_signal(pid)
             && !self

@@ -9180,6 +9180,9 @@ pub struct Dispatcher<'a, 'ctx, 'term_scope> {
     /// Source instructions already dispatched in this retained scheduler slot.
     /// Updated only at a selected native-entry handoff or callback.
     slot_steps: u32,
+    /// One exact persistent-term holder may finish before a retained literal
+    /// release's signal prefix. This per-slot proof never outlives Dispatcher.
+    persistent_term_release_dependency: Option<core::num::NonZeroU64>,
     #[cfg(test)]
     test_inline_stateless_bif_invocations: usize,
     #[cfg(test)]
@@ -9458,6 +9461,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             proc_ctx,
             preemptible: true,
             slot_steps: 0,
+            persistent_term_release_dependency: None,
             #[cfg(test)]
             test_inline_stateless_bif_invocations: 0,
             #[cfg(test)]
@@ -9483,6 +9487,21 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     #[doc(hidden)]
     pub fn with_slot_steps(mut self, steps: u32) -> Self {
         self.slot_steps = steps;
+        self
+    }
+
+    /// Permit only the original persistent-term continuation whose captured
+    /// generation a literal release awaits. Its retained signal prefix stays
+    /// armed and the instruction postlude returns to owner service.
+    #[doc(hidden)]
+    pub fn with_persistent_term_release_dependency(
+        mut self,
+        generation: Option<core::num::NonZeroU64>,
+    ) -> Self {
+        debug_assert!(generation.is_none_or(|generation| {
+            self.process.resident_persistent_term_generation() == Some(generation)
+        }));
+        self.persistent_term_release_dependency = generation;
         self
     }
 
@@ -9769,13 +9788,20 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // GC and system-task requests have their existing slot-entry cleanup.
         // Required self-signal work belongs to the original resident and must
         // survive Dispatcher reentry until its Service acknowledges completion.
+        let original_persistent_term_continuation =
+            self.original_persistent_term_release_dependency();
         if let Some(ctx) = self.proc_ctx.as_deref_mut() {
             ctx.resident_ops.clear_slot_entry_one_shots();
             // A selected BIF can return directly to this Dispatcher without
             // running an instruction postlude. Its committed self signal must
             // settle before even the next instruction or native continuation.
-            if ctx.resident_ops.take_instruction_action(false)
-                == dreamvm_process::ResidentInstructionAction::DrainSignals
+            // The exact persistent-term holder is the sole exception: its
+            // original result or capacity continuation must finish first.
+            // Keep the prefix request armed so the successful instruction's
+            // postlude stops before any following user instruction.
+            if !original_persistent_term_continuation
+                && ctx.resident_ops.take_instruction_action(false)
+                    == dreamvm_process::ResidentInstructionAction::DrainSignals
             {
                 return Err(InterpError::ResidentSignalServiceBoundary);
             }
@@ -10342,7 +10368,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
 
                 let receive_candidate_active = self.process.has_active_resident_receive_candidate();
 
-                if !receive_candidate_active && let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                // Pressure and the step cap still yield before the original
+                // source. The captured persistent-term holder must replay
+                // that source before its literal-release prefix can drain.
+                if !receive_candidate_active
+                    && !self.original_persistent_term_release_dependency()
+                    && let Some(ctx) = self.proc_ctx.as_deref_mut()
+                {
                     drain_signals(ctx)?;
                 }
                 self.process.release_saved_call_refresh();
@@ -10863,21 +10895,22 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             dreamvm_process::ResidentInstructionAction::Continue,
             |ctx| ctx.resident_ops.take_instruction_action(self.preemptible),
         );
+        if action == dreamvm_process::ResidentInstructionAction::Continue {
+            return Ok(false);
+        }
+        self.process.ip = *ip;
+        self.process.fcalls = *fcalls;
+        // Either selected action switches out after this successful
+        // instruction. Publish the active MFA's argument prefix while its
+        // owner and next IP are still live for a parked literal-release scan.
+        self.record_saved_otp_mfa_context_switch(*ip);
         if action == dreamvm_process::ResidentInstructionAction::Yield {
-            self.process.ip = *ip;
-            self.process.fcalls = *fcalls;
             self.save_dispatch_module();
             return Err(InterpError::InstructionService { resume_ip: *ip });
         }
-        let self_signal_drain = action == dreamvm_process::ResidentInstructionAction::DrainSignals;
-        if self_signal_drain {
-            self.process.ip = *ip;
-            self.process.fcalls = *fcalls;
-            // The exact owner, not a transient pending-signal observation,
-            // acknowledges this obligation after its bounded prefix settles.
-            return Err(InterpError::ResidentSignalServiceBoundary);
-        }
-        Ok(false)
+        // The exact owner, not a transient pending-signal observation,
+        // acknowledges this obligation after its bounded prefix settles.
+        Err(InterpError::ResidentSignalServiceBoundary)
     }
 
     /// Save the current module into the process's `dispatch_module` field
@@ -18585,6 +18618,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         self.dispatch_direct_process_bif_retaining_call(&mut Some(call), true, fallback)
     }
 
+    fn original_persistent_term_release_dependency(&self) -> bool {
+        self.persistent_term_release_dependency
+            .is_some_and(|generation| {
+                self.process.resident_persistent_term_generation() == Some(generation)
+            })
+    }
+
     fn original_call_has_pending_controls(&self) -> bool {
         self.preemptible
             && LatencyPolicy::ALLOW_PREEMPTION
@@ -18596,6 +18636,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .proc_ctx
                 .as_ref()
                 .is_some_and(|context| context.resident_ops.exact_current_has_pending_signal())
+            && !self.original_persistent_term_release_dependency()
     }
 
     fn call_prebody_stop_due(&self) -> bool {

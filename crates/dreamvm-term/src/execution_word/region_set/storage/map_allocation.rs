@@ -415,6 +415,42 @@ pub(super) struct DirectHamtPairCursor {
     entered_internal_bitmaps: usize,
 }
 
+/// One source-free route to a public key/value leaf in a resident HAMT.
+///
+/// Bitmap ordinals fit in one byte. The last ordinal may select a member of a
+/// full-hash collision tuple, so it keeps the map's native index width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DirectHamtLeafCheckpoint {
+    path: [u8; 17],
+    depth: u8,
+    leaf_ordinal: usize,
+}
+
+impl DirectHamtLeafCheckpoint {
+    pub(super) fn pair(
+        self,
+        source: &LiveB5Source<'_>,
+        root: DirectHamtNodeRef,
+        map_size: usize,
+    ) -> Result<[ExecutionWord; 2], B5RelocationRejection> {
+        if !matches!(
+            node_kind(root),
+            DirectMapAllocationKind::HamtHead { map_size: observed, .. } if observed == map_size
+        ) {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        let mut parent = root;
+        for ordinal in self.path.iter().take(usize::from(self.depth)) {
+            parent = direct_hamt_child(source, parent, usize::from(*ordinal))?;
+        }
+        let leaf = direct_hamt_child(source, parent, self.leaf_ordinal)?;
+        if node_kind(leaf) != DirectMapAllocationKind::Leaf {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        direct_hamt_leaf_pair(source, leaf)
+    }
+}
+
 impl DirectHamtPairCursor {
     pub(super) const fn new(map_size: usize) -> Self {
         Self::with_direction(map_size, PersistentMapSnapshotDirection::Forward)
@@ -447,6 +483,35 @@ impl DirectHamtPairCursor {
         source: &LiveB5Source<'_>,
         root: DirectHamtNodeRef,
     ) -> Result<Option<[ExecutionWord; 2]>, B5RelocationRejection> {
+        self.next_pair_inner(source, root, false)
+            .map(|selected| selected.map(|(pair, _)| pair))
+    }
+
+    /// Return the next pair with a compact route that can be requalified later.
+    pub(super) fn next_pair_with_checkpoint(
+        &mut self,
+        source: &LiveB5Source<'_>,
+        root: DirectHamtNodeRef,
+    ) -> Result<Option<([ExecutionWord; 2], DirectHamtLeafCheckpoint)>, B5RelocationRejection> {
+        self.next_pair_inner(source, root, true)
+            .and_then(|selected| {
+                selected
+                    .map(|(pair, checkpoint)| {
+                        checkpoint
+                            .map(|checkpoint| (pair, checkpoint))
+                            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)
+                    })
+                    .transpose()
+            })
+    }
+
+    fn next_pair_inner(
+        &mut self,
+        source: &LiveB5Source<'_>,
+        root: DirectHamtNodeRef,
+        include_checkpoint: bool,
+    ) -> Result<Option<([ExecutionWord; 2], Option<DirectHamtLeafCheckpoint>)>, B5RelocationRejection>
+    {
         self.entered_internal_bitmaps = 0;
         if self.finished {
             return Ok(None);
@@ -502,7 +567,27 @@ impl DirectHamtPairCursor {
                         .emitted
                         .checked_add(1)
                         .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-                    return direct_hamt_leaf_pair(source, child).map(Some);
+                    let checkpoint = if include_checkpoint {
+                        let mut path = [0; 17];
+                        for (stored, ordinal) in
+                            path.iter_mut().zip(self.path.iter().take(self.depth))
+                        {
+                            *stored = u8::try_from(*ordinal).map_err(|_| {
+                                B5RelocationRejection::CandidateReachabilityMismatch
+                            })?;
+                        }
+                        Some(DirectHamtLeafCheckpoint {
+                            path,
+                            depth: u8::try_from(self.depth).map_err(|_| {
+                                B5RelocationRejection::CandidateReachabilityMismatch
+                            })?,
+                            leaf_ordinal: ordinal,
+                        })
+                    } else {
+                        None
+                    };
+                    return direct_hamt_leaf_pair(source, child)
+                        .map(|pair| Some((pair, checkpoint)));
                 }
                 DirectMapAllocationKind::Bitmap { .. }
                 | DirectMapAllocationKind::Collision { .. } => {

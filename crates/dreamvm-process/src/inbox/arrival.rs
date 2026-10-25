@@ -53,7 +53,7 @@ pub(super) struct ArrivalIngressState {
     messages: usize,
     pub(super) signals: usize,
     high_priority_signals: usize,
-    system_task_requests: usize,
+    staged_system_task_work: usize,
     closed: bool,
     pub(super) owner_transfer: bool,
     pub(super) wake: ArrivalWakeState,
@@ -70,7 +70,7 @@ impl ArrivalIngressState {
             messages: 0,
             signals: 0,
             high_priority_signals: 0,
-            system_task_requests: 0,
+            staged_system_task_work: 0,
             closed,
             owner_transfer: false,
             wake: if closed {
@@ -399,10 +399,10 @@ impl ArrivalOwnerClaim {
         self.inspect_state(|state| state.high_priority_signals != 0)
     }
 
-    /// Whether the claimed ingress retains a resident system-task request.
+    /// Whether the claimed ingress retains selected system-task work.
     #[must_use]
-    pub fn has_staged_resident_system_task_request(&self) -> bool {
-        self.inspect_state(|state| state.system_task_requests != 0)
+    pub fn has_staged_system_task_work(&self) -> bool {
+        self.inspect_state(|state| state.staged_system_task_work != 0)
     }
 
     pub(super) fn inspect_state<R>(&self, inspect: impl FnOnce(&ArrivalIngressState) -> R) -> R {
@@ -547,10 +547,10 @@ impl ArrivalOwnerClaim {
         );
         assert!(
             state
-                .system_task_requests
-                .checked_add(batch.system_task_requests)
+                .staged_system_task_work
+                .checked_add(batch.staged_system_task_work)
                 .is_some(),
-            "system-task request count overflowed"
+            "staged system-task work count overflowed"
         );
         true
     }
@@ -592,16 +592,16 @@ impl ArrivalOwnerClaim {
             .high_priority_signals
             .checked_add(batch.high_priority_signals)
             .expect("high-priority signal count overflowed");
-        let system_task_requests = state
-            .system_task_requests
-            .checked_add(batch.system_task_requests)
-            .expect("system-task request count overflowed");
+        let staged_system_task_work = state
+            .staged_system_task_work
+            .checked_add(batch.staged_system_task_work)
+            .expect("staged system-task work count overflowed");
         state.commit_prepared(batch.batch);
         state.accepted = accepted;
         state.messages = messages;
         state.signals = signals;
         state.high_priority_signals = high_priority_signals;
-        state.system_task_requests = system_task_requests;
+        state.staged_system_task_work = staged_system_task_work;
         state.assert_invariants();
         Ok(())
     }
@@ -700,7 +700,7 @@ impl ArrivalWakeClaim {
         state.messages = 0;
         state.signals = 0;
         state.high_priority_signals = 0;
-        state.system_task_requests = 0;
+        state.staged_system_task_work = 0;
         state.assert_invariants();
         self.ingress.quiesced.notify_all();
         drop(state);
@@ -783,7 +783,7 @@ impl ArrivalWakeNotice {
         state.messages = 0;
         state.signals = 0;
         state.high_priority_signals = 0;
-        state.system_task_requests = 0;
+        state.staged_system_task_work = 0;
         state.assert_invariants();
         claim.ingress.quiesced.notify_all();
         drop(state);
@@ -1186,7 +1186,7 @@ pub struct PreparedOwnerLocalArrivalBatch {
     pub(super) messages: usize,
     pub(super) signals: usize,
     pub(super) high_priority_signals: usize,
-    pub(super) system_task_requests: usize,
+    pub(super) staged_system_task_work: usize,
 }
 
 /// Exact result of one routes-disabled resident arrival attempt.
@@ -1217,7 +1217,7 @@ impl PreparedOwnerLocalArrivalBatch {
     }
 
     pub(crate) fn into_single_message(mut self) -> PreparedResidentMessageBatch {
-        assert_eq!((self.messages, self.system_task_requests), (1, 0));
+        assert_eq!((self.messages, self.staged_system_task_work), (1, 0));
         assert!(self.signals <= 1);
         let entry = self
             .batch
@@ -1240,7 +1240,7 @@ impl PreparedOwnerLocalArrivalBatch {
         messages: usize,
         signals: usize,
         high_priority_signals: usize,
-        system_task_requests: usize,
+        staged_system_task_work: usize,
     ) -> Self {
         debug_assert_eq!(messages + signals, batch.len());
         Self {
@@ -1248,7 +1248,7 @@ impl PreparedOwnerLocalArrivalBatch {
             messages,
             signals,
             high_priority_signals,
-            system_task_requests,
+            staged_system_task_work,
         }
     }
 
@@ -1808,11 +1808,10 @@ impl PreparedResidentSignalBatch {
         assert!(self.batch.is_empty());
     }
 
-    pub(crate) fn is_system_task_request(&self) -> bool {
-        matches!(
-            self.entry.as_ref(),
-            Some(StagedEntry::ResidentSystemTaskRequest { .. })
-        )
+    pub(crate) fn is_staged_system_task_work(&self) -> bool {
+        self.entry
+            .as_ref()
+            .is_some_and(StagedEntry::is_staged_system_task_work)
     }
 
     pub(crate) fn is_high_priority(&self) -> bool {
@@ -2079,7 +2078,7 @@ pub(crate) struct PreparedResidentSignalCommit<'producer> {
     producer: &'producer Arc<ArrivalIngress>,
     staged: Option<MutexGuard<'producer, ArrivalIngressState>>,
     batch: Option<PreparedOwnedBatch<StagedEntry>>,
-    system_task_request: bool,
+    staged_system_task_work: bool,
     high_priority: bool,
 }
 
@@ -2114,7 +2113,7 @@ impl PreparedResidentSignalCommit<'_> {
         };
         let signal_count = batch.len();
         let high_priority = self.high_priority;
-        let system_task_request = self.system_task_request;
+        let staged_system_task_work = self.staged_system_task_work;
         self.producer
             .commit_staged_prepared(staged, batch, |staged| {
                 staged.signals = staged
@@ -2125,11 +2124,11 @@ impl PreparedResidentSignalCommit<'_> {
                     .high_priority_signals
                     .checked_add(usize::from(high_priority))
                     .expect("high-priority signal count overflowed");
-                if system_task_request {
-                    staged.system_task_requests = staged
-                        .system_task_requests
+                if staged_system_task_work {
+                    staged.staged_system_task_work = staged
+                        .staged_system_task_work
                         .checked_add(1)
-                        .expect("system-task request count overflowed");
+                        .expect("staged system-task work count overflowed");
                 }
             })
     }
@@ -2236,7 +2235,7 @@ pub struct GuardedResidentStagedFront<'drain> {
     pub(super) entry: Option<StagedEntry>,
     is_message: bool,
     is_high_priority: bool,
-    is_system_task_request: bool,
+    is_staged_system_task_work: bool,
 }
 
 /// Prepared rootless publication which restores its claimed source on unwind.
@@ -2693,10 +2692,11 @@ impl GuardedResidentStagedFront<'_> {
                     .signals
                     .checked_sub(1)
                     .expect("one committed signal was counted in the arrival cohort");
-                if self.is_system_task_request {
-                    state.system_task_requests = state.system_task_requests.checked_sub(1).expect(
-                        "one committed system-task request was counted in the arrival cohort",
-                    );
+                if self.is_staged_system_task_work {
+                    state.staged_system_task_work =
+                        state.staged_system_task_work.checked_sub(1).expect(
+                            "one committed system-task entry was counted in the arrival cohort",
+                        );
                 }
                 if self.is_high_priority {
                     state.high_priority_signals =
@@ -3130,10 +3130,14 @@ impl GuardedResidentStagedDrain {
                             | StagedEntry::ResidentExitTrace(_)
                             | StagedEntry::ResidentSeqTraceReceive(_)
                     );
-                    let is_system_task_request =
-                        matches!(entry, StagedEntry::ResidentSystemTaskRequest { .. });
+                    let is_staged_system_task_work = entry.is_staged_system_task_work();
                     let is_high_priority = entry.is_high_priority_signal();
-                    break Some((entry, is_message, is_high_priority, is_system_task_request));
+                    break Some((
+                        entry,
+                        is_message,
+                        is_high_priority,
+                        is_staged_system_task_work,
+                    ));
                 }
                 state.batch = None;
                 if state.queue.is_empty() {
@@ -3148,7 +3152,8 @@ impl GuardedResidentStagedDrain {
                 state.batch = Some(state.queue.drain());
             }
         });
-        let Some((entry, is_message, is_high_priority, is_system_task_request)) = claimed else {
+        let Some((entry, is_message, is_high_priority, is_staged_system_task_work)) = claimed
+        else {
             owner.notify_quiesced();
             self.owner.take();
             return None;
@@ -3158,7 +3163,7 @@ impl GuardedResidentStagedDrain {
             entry: Some(entry),
             is_message,
             is_high_priority,
-            is_system_task_request,
+            is_staged_system_task_work,
         })
     }
 
@@ -3188,7 +3193,7 @@ impl GuardedResidentStagedDrain {
             state.messages = 0;
             state.signals = 0;
             state.high_priority_signals = 0;
-            state.system_task_requests = 0;
+            state.staged_system_task_work = 0;
             state.assert_invariants();
             retired
         });
@@ -3212,7 +3217,7 @@ impl GuardedResidentStagedDrain {
             state.messages = 0;
             state.signals = 0;
             state.high_priority_signals = 0;
-            state.system_task_requests = 0;
+            state.staged_system_task_work = 0;
             state.assert_invariants();
             retired
         });
@@ -3261,7 +3266,7 @@ impl Drop for GuardedResidentStagedDrain {
             state.messages = 0;
             state.signals = 0;
             state.high_priority_signals = 0;
-            state.system_task_requests = 0;
+            state.staged_system_task_work = 0;
             state.wake = ArrivalWakeState::Terminal(generation);
             state.assert_invariants();
             Some(retired)
@@ -3408,18 +3413,18 @@ impl ArrivalIngress {
             != 0
     }
 
-    /// Whether one public system-task request awaits the owner-side FIFO fold.
+    /// Whether selected system-task work awaits the owner-side FIFO fold.
     ///
-    /// The scalar does not grant priority or project the request. It only lets
+    /// The scalar does not grant priority or project the entry. It only lets
     /// the owner run the ordinary guarded drain before resuming a same-IP
     /// semantic service, matching OTP's signal-order-preserving system-task
     /// scheduling boundary.
     #[doc(hidden)]
-    pub fn has_staged_resident_system_task_request(&self) -> bool {
+    pub fn has_staged_system_task_work(&self) -> bool {
         self.staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .system_task_requests
+            .staged_system_task_work
             != 0
     }
 
@@ -3499,7 +3504,7 @@ impl ArrivalIngress {
             drop(guard);
             return Err(prepared);
         }
-        let system_task_request = prepared.is_system_task_request();
+        let staged_system_task_work = prepared.is_staged_system_task_work();
         let high_priority = prepared
             .entry
             .as_ref()
@@ -3515,7 +3520,7 @@ impl ArrivalIngress {
             producer: self,
             staged: Some(guard),
             batch: Some(batch),
-            system_task_request,
+            staged_system_task_work,
             high_priority,
         })
     }
@@ -4226,7 +4231,7 @@ mod monitor_cohort_tests {
                     state.messages,
                     state.signals,
                     state.high_priority_signals,
-                    state.system_task_requests
+                    state.staged_system_task_work
                 ),
                 (1, 1, 0, 0)
             );
@@ -4255,7 +4260,7 @@ mod monitor_cohort_tests {
                     state.messages,
                     state.signals,
                     state.high_priority_signals,
-                    state.system_task_requests
+                    state.staged_system_task_work
                 ),
                 (0, 2, 0, 0)
             );

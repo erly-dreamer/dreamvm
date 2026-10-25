@@ -9099,6 +9099,397 @@ fn flat_snapshot_reads_direct_area_and_cold_roots_across_collection() {
     }
 }
 
+fn assert_direct_hamt_snapshot_orders(
+    owner: &mut RegionSetOwner,
+    domain: &Domain,
+    capability: &crate::ActivatedModuleLiteralSemanticCapability<'_>,
+    root: &mut ExecutionWord,
+    pair_count: usize,
+    exact_pairs: &[(ExecutionWord, ExecutionWord)],
+    expect_exact_key_sort_collection: bool,
+    generation: u64,
+) {
+    let physical_pairs = resident_map_pairs(owner, *root);
+    assert_eq!(physical_pairs.len(), pair_count);
+    assert_eq!(exact_pairs.len(), pair_count);
+
+    for order in [
+        PreparedResidentMapSnapshotOrder::Representation,
+        PreparedResidentMapSnapshotOrder::ExactKey,
+    ] {
+        for direction in [
+            RegionSetPersistentMapSnapshotDirection::Forward,
+            RegionSetPersistentMapSnapshotDirection::Reverse,
+        ] {
+            for role in [
+                RegionSetPersistentMapSnapshotRole::Association,
+                RegionSetPersistentMapSnapshotRole::Key,
+                RegionSetPersistentMapSnapshotRole::Value,
+            ] {
+                let mut roots = vec![*root];
+                let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+                let mut rejected_bind = false;
+                let mut collected_pending_need = false;
+                for position in 0..pair_count {
+                    let PreparedResidentMapSnapshotProgress::Ready {
+                        entry, has_more, ..
+                    } = finish_resident_snapshot_entry_for_test(
+                        owner,
+                        &domain.lease,
+                        capability,
+                        generation,
+                        &mut workspace,
+                        &mut roots,
+                        position,
+                        direction,
+                        role,
+                        order,
+                        &mut rejected_bind,
+                        &mut collected_pending_need,
+                    )
+                    else {
+                        panic!("the Direct HAMT snapshot should select every pair");
+                    };
+                    assert_eq!(has_more, position + 1 < pair_count);
+                    assert_eq!(entry.base_checkpoint(), None);
+                    assert_eq!(
+                        entry.key_role().is_some(),
+                        role != RegionSetPersistentMapSnapshotRole::Value
+                    );
+                    assert_eq!(
+                        entry.value_role().is_some(),
+                        role != RegionSetPersistentMapSnapshotRole::Key
+                    );
+
+                    let selected = match direction {
+                        RegionSetPersistentMapSnapshotDirection::Forward => position,
+                        RegionSetPersistentMapSnapshotDirection::Reverse => {
+                            pair_count - position - 1
+                        }
+                    };
+                    let (expected_key, expected_value) = match order {
+                        PreparedResidentMapSnapshotOrder::Representation => {
+                            let pair = physical_pairs[selected];
+                            (pair.0.decode().unwrap(), pair.1.decode().unwrap())
+                        }
+                        PreparedResidentMapSnapshotOrder::ExactKey => {
+                            let pair = exact_pairs[selected];
+                            (pair.0.decode().unwrap(), pair.1.decode().unwrap())
+                        }
+                    };
+                    if let Some(key_role) = entry.key_role() {
+                        assert_eq!(roots[key_role].decode().unwrap(), expected_key);
+                    }
+                    if let Some(value_role) = entry.value_role() {
+                        assert_eq!(roots[value_role].decode().unwrap(), expected_value);
+                    }
+
+                    if position == 0
+                        && !matches!(
+                            workspace
+                                .direct_hamt_snapshot
+                                .as_ref()
+                                .map(|snapshot| snapshot.order),
+                            Some(PreparedResidentMapSnapshotOrder::ExactKey)
+                        )
+                    {
+                        owner
+                            .compact_stopped_roots(
+                                &domain.lease,
+                                RegionSetCollectionKind::Full,
+                                &mut roots,
+                            )
+                            .unwrap();
+                        owner
+                            .refresh_lexical_map_update_candidate_semantics_after_collection(
+                                &domain.lease,
+                                capability,
+                                generation,
+                                &mut workspace,
+                                &roots,
+                                &[],
+                            )
+                            .unwrap();
+                    }
+                }
+                if order == PreparedResidentMapSnapshotOrder::ExactKey
+                    && role == RegionSetPersistentMapSnapshotRole::Association
+                {
+                    let retained_roles = workspace
+                        .direct_hamt_snapshot
+                        .as_ref()
+                        .map(|snapshot| {
+                            snapshot
+                                .entries
+                                .iter()
+                                .map(|entry| (entry.key_role, entry.value_role))
+                                .collect::<Vec<_>>()
+                        })
+                        .expect("ExactKey entries retain their admitted roots");
+                    assert_eq!(retained_roles.len(), pair_count);
+                    assert!(
+                        retained_roles.iter().all(
+                            |(key_role, value_role)| key_role.is_some() && value_role.is_some()
+                        )
+                    );
+                    for role in retained_roles
+                        .iter()
+                        .flat_map(|(key, value)| [*key, *value].into_iter().flatten())
+                    {
+                        assert!(roots.get(role).is_some());
+                    }
+                    owner
+                        .compact_stopped_roots(
+                            &domain.lease,
+                            RegionSetCollectionKind::Full,
+                            &mut roots,
+                        )
+                        .unwrap();
+                    owner
+                        .refresh_lexical_map_update_candidate_semantics_after_collection(
+                            &domain.lease,
+                            capability,
+                            generation,
+                            &mut workspace,
+                            &roots,
+                            &[],
+                        )
+                        .unwrap();
+                    let refreshed_roles = workspace
+                        .direct_hamt_snapshot
+                        .as_ref()
+                        .map(|snapshot| {
+                            snapshot
+                                .entries
+                                .iter()
+                                .map(|entry| (entry.key_role, entry.value_role))
+                                .collect::<Vec<_>>()
+                        })
+                        .expect("collection refresh retains ExactKey entries");
+                    assert_eq!(refreshed_roles, retained_roles);
+                    for role in refreshed_roles
+                        .iter()
+                        .flat_map(|(key, value)| [*key, *value].into_iter().flatten())
+                    {
+                        assert!(roots.get(role).is_some());
+                    }
+                }
+                if order != PreparedResidentMapSnapshotOrder::ExactKey
+                    || expect_exact_key_sort_collection
+                {
+                    assert!(collected_pending_need);
+                }
+                assert!(rejected_bind);
+                assert!(matches!(
+                    owner
+                        .start_or_resume_resident_map_snapshot(
+                            &domain.lease,
+                            generation,
+                            &mut workspace,
+                            PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                            capability,
+                            0,
+                            pair_count,
+                            direction,
+                            role,
+                            order,
+                            1,
+                        )
+                        .unwrap(),
+                    PreparedResidentMapSnapshotProgress::End {
+                        work_charged: 1..=64
+                    }
+                ));
+                *root = roots[0];
+                workspace.clear();
+                assert!(workspace.is_clear());
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
+    let domain = Domain::new();
+    let pair_counts = [33_usize, 65];
+    let literals = pair_counts
+        .iter()
+        .map(|pair_count| {
+            EtfTerm::Tuple(vec![
+                EtfTerm::Integer(-1),
+                EtfTerm::Map(
+                    (0..*pair_count)
+                        .rev()
+                        .map(|key| {
+                            (
+                                EtfTerm::Tuple(vec![EtfTerm::SmallInteger(
+                                    u8::try_from(key).unwrap(),
+                                )]),
+                                EtfTerm::Integer(i32::try_from(1_000 + key).unwrap()),
+                            )
+                        })
+                        .collect(),
+                ),
+                EtfTerm::Integer(-2),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let inputs = literals
+        .iter()
+        .map(ModuleLiteralInput::etf)
+        .collect::<Vec<_>>();
+    let qualification = domain
+        .lease
+        .activate_module_literal_image(&inputs, module_literal_activation_identity(), |atom| {
+            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+    let capability = qualification.lexical_semantic_capability();
+    qualification
+        .resident_literal_area()
+        .expect("the module owns one immutable literal area")
+        .enable_admission()
+        .unwrap();
+
+    let direct_pair_count = 34;
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let bytes: Arc<[u8]> = Arc::from(vec![0_u8; 1]);
+    let (mut direct_owner, mut direct_root) =
+        point_validation_direct(&domain, &fragments, "small", &bytes, 1);
+    let direct_exact_pairs = (0..33)
+        .map(|key| (key as i64, key as i64))
+        .chain([(1_000, 7)])
+        .map(|(key, value)| {
+            (
+                ExecutionWord::small(key).unwrap(),
+                ExecutionWord::small(value).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let direct_physical_pairs = resident_map_pairs(&direct_owner, direct_root);
+    assert_ne!(
+        direct_physical_pairs
+            .iter()
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>(),
+        direct_exact_pairs
+            .iter()
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>(),
+        "the fixture must distinguish Representation from ExactKey order",
+    );
+    {
+        let source = LiveRegionSemanticSource::new(&direct_owner, direct_root).unwrap();
+        let SemanticValue::Object(object) = source.root_value().unwrap() else {
+            panic!("the promoted direct map has an object root");
+        };
+        assert_eq!(
+            source.direct_hamt_root(object).unwrap().unwrap().1,
+            direct_pair_count
+        );
+    }
+    direct_owner
+        .with_owner_term_ref(direct_root, |term| {
+            assert_eq!(
+                term.class().unwrap(),
+                LexicalTermClass::Map {
+                    pairs: direct_pair_count
+                }
+            );
+            assert!(matches!(
+                term.prepare_map_iteration_run([u64::MAX; 2], false)
+                    .unwrap(),
+                PreparedResidentMapIterationSelection::Flat
+            ));
+        })
+        .unwrap();
+    assert_direct_hamt_snapshot_orders(
+        &mut direct_owner,
+        &domain,
+        &capability,
+        &mut direct_root,
+        direct_pair_count,
+        &direct_exact_pairs,
+        false,
+        410,
+    );
+    direct_owner.close();
+
+    for (literal_index, pair_count) in pair_counts.into_iter().enumerate() {
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let installed = owner
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                Box::new([]),
+                prepare_module_literal_batch(&qualification, &[literal_index], &domain.lease),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let enclosing_root = installed.exported_roots[0];
+        let mut map_root = owner
+            .with_owner_term_ref(enclosing_root, |term| {
+                term.tuple_element_word(1).unwrap().unwrap()
+            })
+            .unwrap();
+        let DecodedExecutionWord::External(reference) = map_root.decode().unwrap() else {
+            panic!("the nested literal map retains its area coordinate");
+        };
+        assert!(reference.word_offset() > 0);
+        {
+            let source = LiveRegionSemanticSource::new(&owner, map_root).unwrap();
+            let SemanticValue::Object(object) = source.root_value().unwrap() else {
+                panic!("the nested literal map has an object root");
+            };
+            let (root, observed_count) = source.direct_hamt_root(object).unwrap().unwrap();
+            assert_eq!(observed_count, pair_count);
+            assert!(matches!(
+                root,
+                DirectHamtNodeRef::LiteralArea {
+                    kind: DirectMapAllocationKind::HamtHead { map_size, .. },
+                    ..
+                } if map_size == pair_count
+            ));
+        }
+        owner
+            .with_owner_term_ref(map_root, |term| {
+                assert_eq!(
+                    term.class().unwrap(),
+                    LexicalTermClass::Map { pairs: pair_count }
+                );
+                assert!(matches!(
+                    term.prepare_map_iteration_run([u64::MAX; 2], false)
+                        .unwrap(),
+                    PreparedResidentMapIterationSelection::Flat
+                ));
+            })
+            .unwrap();
+        let mut exact_pairs = resident_map_pairs(&owner, map_root);
+        exact_pairs.sort_by_key(|(key, _)| {
+            let mut ordinal = ExecutionWord::nil();
+            assert!(
+                owner
+                    .project_owner_tuple_element_into(*key, 0, &mut ordinal)
+                    .unwrap()
+            );
+            match ordinal.decode().unwrap() {
+                DecodedExecutionWord::Small(value) => value,
+                other => panic!("the literal key's tuple field is unexpected: {other:?}"),
+            }
+        });
+        assert_direct_hamt_snapshot_orders(
+            &mut owner,
+            &domain,
+            &capability,
+            &mut map_root,
+            pair_count,
+            &exact_pairs,
+            true,
+            420 + literal_index as u64,
+        );
+        owner.close();
+    }
+}
+
 #[test]
 fn literal_area_flat_snapshot_separates_representation_and_exact_key_order() {
     let domain = Domain::new();

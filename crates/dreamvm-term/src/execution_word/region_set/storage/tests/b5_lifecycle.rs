@@ -7328,8 +7328,32 @@ fn collection_refusal_precedes_fallible_planner_buffers() {
     assert_eq!(test_lifecycle().allocation_attempts, 0);
 }
 
+fn literal_area_append_expected_bytes(
+    source: &[u8],
+    source_start: u64,
+    source_bits: u64,
+    tail: &[u8],
+    tail_bits: u64,
+) -> Vec<u8> {
+    let result_bits = source_bits + tail_bits;
+    let mut result = vec![0; usize::try_from(result_bits.div_ceil(8)).unwrap()];
+    for result_bit in 0..result_bits {
+        let (bytes, source_bit) = if result_bit < source_bits {
+            (source, source_start + result_bit)
+        } else {
+            (tail, result_bit - source_bits)
+        };
+        let source_mask = 0x80_u8 >> u32::try_from(source_bit % 8).unwrap();
+        if bytes[usize::try_from(source_bit / 8).unwrap()] & source_mask != 0 {
+            let result_mask = 0x80_u8 >> u32::try_from(result_bit % 8).unwrap();
+            result[usize::try_from(result_bit / 8).unwrap()] |= result_mask;
+        }
+    }
+    result
+}
+
 #[test]
-fn literal_area_binary_match_source_retains_exact_window_after_area_retirement() {
+fn literal_area_binary_projection_and_active_append_preserve_exact_window() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let proof = execution_word_proof();
@@ -7341,6 +7365,7 @@ fn literal_area_binary_match_source_retains_exact_window_after_area_retirement()
         .collect::<Vec<_>>()
         .into();
     let carrier_pointer = carrier_bytes.as_ptr();
+    let expected_carrier_bytes = carrier_bytes.to_vec();
     let carrier_weak = Arc::downgrade(&carrier_bytes);
     let binary_source = fragments
         .fragment_domain
@@ -7355,7 +7380,7 @@ fn literal_area_binary_match_source_retains_exact_window_after_area_retirement()
     drop(carrier_bytes);
 
     // The alias object at word 5 selects an unaligned window in the carrier
-    // at word 0; the inline object at word 10 checks the bounded copy path.
+    // at word 0. Inline, empty, and tuple roots cover the other append sources.
     let alias_bit_len = 2045_u64;
     let alias_bit_start = 3_u64;
     let inline_bytes = [0x5a_u8; 64];
@@ -7381,18 +7406,27 @@ fn literal_area_binary_match_source_retains_exact_window_after_area_retirement()
     for bytes in inline_bytes.chunks_exact(8) {
         words.push(proof.fragment_bigint_limb(u64::from_be_bytes(bytes.try_into().unwrap())));
     }
+    words.extend([
+        proof.fragment_header(ObjectKind::Binary, 2).unwrap(),
+        proof.fragment_bigint_limb(BINARY_WINDOW_INLINE),
+        proof.fragment_bigint_limb(0),
+        proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+        proof.fragment_small(37).unwrap(),
+    ]);
     let structural = proof.structural_fragment_segment(
         segment,
-        WordCount::new(21).unwrap(),
+        WordCount::new(26).unwrap(),
         words,
         vec![
             proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Binary),
             proof
                 .fragment_object_start(WordOffset::new(5).unwrap(), FragmentObjectShape::BitBinary),
             proof.fragment_object_start(WordOffset::new(10).unwrap(), FragmentObjectShape::Binary),
+            proof.fragment_object_start(WordOffset::new(21).unwrap(), FragmentObjectShape::Binary),
+            proof.fragment_object_start(WordOffset::new(24).unwrap(), FragmentObjectShape::Tuple),
         ],
     );
-    let roots = [5, 10].map(|offset| {
+    let roots = [5, 10, 21, 24].map(|offset| {
         proof.fragment_root_location(
             FragmentRootShape::Boxed,
             segment,
@@ -7413,10 +7447,14 @@ fn literal_area_binary_match_source_retains_exact_window_after_area_retirement()
     drop(shared);
     let alias_root = roots.remove(0);
     let inline_root = roots.remove(0);
+    let empty_root = roots.remove(0);
+    let tuple_root = roots.remove(0);
     let semantic = PersistentSemanticForest::from_module_literal_roots(
         vec![
             PersistentRoot::from_module_literal_fragment(alias_root.clone()),
             PersistentRoot::from_module_literal_fragment(inline_root.clone()),
+            PersistentRoot::from_module_literal_fragment(empty_root.clone()),
+            PersistentRoot::from_module_literal_fragment(tuple_root.clone()),
         ],
         &[],
     )
@@ -7425,7 +7463,7 @@ fn literal_area_binary_match_source_retains_exact_window_after_area_retirement()
         crate::execution_word::persistent_map_store::module_literal_area_words(&semantic)
             .unwrap()
             .unwrap();
-    let root_words = (0..2)
+    let root_words = (0..4)
         .map(|index| {
             crate::execution_word::persistent_map_store::module_literal_root_words(&semantic, index)
                 .unwrap()
@@ -7434,29 +7472,36 @@ fn literal_area_binary_match_source_retains_exact_window_after_area_retirement()
         .collect::<Vec<_>>()
         .into_boxed_slice();
     let area = ResidentLiteralArea::from_roots(
-        vec![alias_root.clone(), inline_root.clone()],
+        vec![
+            alias_root.clone(),
+            inline_root.clone(),
+            empty_root.clone(),
+            tuple_root.clone(),
+        ],
         area_words,
         root_words,
     )
     .unwrap();
     area.enable_admission().unwrap();
     drop(semantic);
-    drop((alias_root, inline_root, roots));
+    drop((alias_root, inline_root, empty_root, tuple_root, roots));
 
-    let owner = RegionSetOwner::build(
+    let mut owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
-            young: FreshDirectInput::empty(),
+            young: direct_input_with_capacity(0, 64, DirectStartShape::Vacant),
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![Some(ResidentDescriptorInput::LiteralArea(area.clone()))]
                 .into_boxed_slice(),
             hamt_descriptors: Box::new([]),
-            descriptor_capacity: 1,
+            descriptor_capacity: 4,
         },
     )
     .unwrap();
     let alias_word = ExecutionWord::external(ExternalKind::Boxed, 1, 5).unwrap();
     let inline_word = ExecutionWord::external(ExternalKind::Boxed, 1, 10).unwrap();
+    let empty_word = ExecutionWord::external(ExternalKind::Boxed, 1, 21).unwrap();
+    let tuple_word = ExecutionWord::external(ExternalKind::Boxed, 1, 24).unwrap();
     let (alias_is_context, alias_position, alias_updated, context_source, mut alias_source) = owner
         .with_owner_term_ref(alias_word, |term| {
             (
@@ -7516,6 +7561,206 @@ fn literal_area_binary_match_source_retains_exact_window_after_area_retirement()
     };
     assert_eq!(bytes.bytes.as_slice(), &inline_bytes[..]);
 
+    let publication = owner.root_scan_identity(&domain.lease).unwrap();
+    let checked_empty = owner
+        .install_active_writable_append(
+            &domain.lease,
+            Box::new([alias_word]),
+            0,
+            OwnedBitstringBytes::try_from_vec(Vec::new(), 0).unwrap(),
+            RegionSetWritableAppendMode::Checked,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(checked_empty.exported_root, alias_word);
+    assert!(checked_empty.rewritten_existing_roots.is_none());
+    assert_eq!(checked_empty.copied_bits, 0);
+    assert_eq!(checked_empty.allocation_words, 0);
+    assert!(publication.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+
+    let alias_tail = [0xd5, 0xa0];
+    let alias_tail_bits = 11;
+    let expected_alias = literal_area_append_expected_bytes(
+        &expected_carrier_bytes,
+        alias_bit_start,
+        alias_bit_len,
+        &alias_tail,
+        alias_tail_bits,
+    );
+    let local_alias = owner
+        .try_install_nonmoving_active_writable_append(
+            &domain.lease,
+            Box::new([alias_word]),
+            0,
+            OwnedBitstringBytes::try_from_vec(alias_tail.to_vec(), alias_tail_bits).unwrap(),
+            RegionSetWritableAppendMode::Private,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .unwrap_or_else(|_| panic!("the literal-area prefix and fresh writer fit locally"));
+    assert!(local_alias.rewritten_existing_roots.is_none());
+    assert_eq!(local_alias.copied_bits, alias_bit_len);
+    assert!(publication.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+    let alias_state = active_writable_state(&owner, local_alias.exported_root);
+    assert_eq!(alias_state.5, expected_alias);
+    assert_eq!(local_alias.allocation_words, ERL_REFC_BITS_WORDS);
+    assert_eq!(
+        local_alias.replacement_young_binary_words,
+        alias_state.4 / BEAM_WORD_BYTES
+    );
+    assert_eq!(local_alias.replacement_old_binary_words, 0);
+    let unchanged_alias = owner
+        .with_owner_term_ref(alias_word, |term| {
+            let source = term.prepare_binary_match_source().unwrap().unwrap();
+            (
+                source.bit_len,
+                source.backing_bit_start(),
+                source.bytes().to_vec(),
+            )
+        })
+        .unwrap();
+    assert_eq!(unchanged_alias.0, alias_bit_len);
+    assert_eq!(unchanged_alias.1, alias_bit_start);
+    assert_eq!(unchanged_alias.2, expected_carrier_bytes);
+
+    let inline_tail = [0xa5];
+    let expected_inline =
+        literal_area_append_expected_bytes(&inline_bytes, 0, 512, &inline_tail, 8);
+    let local_inline = owner
+        .try_install_nonmoving_active_writable_append(
+            &domain.lease,
+            Box::new([inline_word]),
+            0,
+            OwnedBitstringBytes::try_from_vec(inline_tail.to_vec(), 8).unwrap(),
+            RegionSetWritableAppendMode::Checked,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .unwrap_or_else(|_| panic!("the inline literal-area prefix fits its writer tail"));
+    assert!(local_inline.rewritten_existing_roots.is_none());
+    let inline_state = active_writable_state(&owner, local_inline.exported_root);
+    assert_eq!(inline_state.5, expected_inline);
+    assert_eq!(local_inline.allocation_words, ERL_REFC_BITS_WORDS);
+    assert_eq!(
+        local_inline.replacement_young_binary_words,
+        inline_state.4 / BEAM_WORD_BYTES
+    );
+    assert_eq!(local_inline.replacement_old_binary_words, 0);
+    assert_eq!(
+        owner
+            .with_owner_term_ref(inline_word, |term| term.as_binary_bytes().unwrap())
+            .unwrap(),
+        Some(inline_bytes.to_vec())
+    );
+
+    let checked_empty_binary = owner
+        .try_install_nonmoving_active_writable_append(
+            &domain.lease,
+            Box::new([empty_word]),
+            0,
+            OwnedBitstringBytes::try_from_vec(Vec::new(), 0).unwrap(),
+            RegionSetWritableAppendMode::Checked,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .unwrap_or_else(|_| panic!("a checked empty append preserves an empty area binary"));
+    assert_eq!(checked_empty_binary.exported_root, empty_word);
+    assert_eq!(checked_empty_binary.allocation_words, 0);
+    assert_eq!(checked_empty_binary.copied_bits, 0);
+
+    let empty_tail = [0xa0];
+    let local_empty = owner
+        .try_install_nonmoving_active_writable_append(
+            &domain.lease,
+            Box::new([empty_word]),
+            0,
+            OwnedBitstringBytes::try_from_vec(empty_tail.to_vec(), 3).unwrap(),
+            RegionSetWritableAppendMode::Private,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .unwrap_or_else(|_| panic!("an empty literal-area binary seeds a fresh writer"));
+    let empty_state = owner
+        .with_owner_term_ref(local_empty.exported_root, |term| {
+            let source = term.prepare_binary_match_source().unwrap().unwrap();
+            (source.bit_len, source.bytes().to_vec())
+        })
+        .unwrap();
+    assert_eq!(empty_state, (3, empty_tail.to_vec()));
+    assert_eq!(local_empty.allocation_words, ERL_REFC_BITS_WORDS);
+
+    let failure = owner
+        .install_active_writable_append(
+            &domain.lease,
+            Box::new([tuple_word]),
+            0,
+            OwnedBitstringBytes::try_from_vec(vec![0x80], 1).unwrap(),
+            RegionSetWritableAppendMode::Checked,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .err()
+        .expect("a public tuple in a literal area remains a non-bitstring");
+    assert_eq!(failure.existing_roots.as_ref(), &[tuple_word]);
+    assert_eq!(failure.tail.bytes, vec![0x80]);
+    assert_eq!(
+        failure.rejection,
+        RegionSetWritableAppendRejection::NotBitstring
+    );
+    assert!(publication.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+
+    let mut moving_owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(0, 0, DirectStartShape::Vacant),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(ResidentDescriptorInput::LiteralArea(area.clone()))]
+                .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 4,
+        },
+    )
+    .unwrap();
+    let moving = moving_owner
+        .install_active_writable_append(
+            &domain.lease,
+            Box::new([alias_word, inline_word, empty_word, tuple_word]),
+            0,
+            OwnedBitstringBytes::try_from_vec(alias_tail.to_vec(), alias_tail_bits).unwrap(),
+            RegionSetWritableAppendMode::Private,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let moved_roots = moving
+        .rewritten_existing_roots
+        .expect("a missing direct tail uses complete-root relocation");
+    assert_eq!(moved_roots.len(), 4);
+    let moving_state = active_writable_state(&moving_owner, moving.exported_root);
+    assert_eq!(moving_state.5, expected_alias);
+    assert_eq!(moving.allocation_words, ERL_REFC_BITS_WORDS);
+    assert_eq!(
+        moving.replacement_young_binary_words,
+        moving_state.4 / BEAM_WORD_BYTES
+    );
+    assert_eq!(moving.replacement_old_binary_words, 0);
+    assert_eq!(
+        moving_owner
+            .with_owner_term_ref(moved_roots[0], |term| {
+                let source = term.prepare_binary_match_source().unwrap().unwrap();
+                (
+                    source.bit_len,
+                    source.backing_bit_start(),
+                    source.bytes().to_vec(),
+                )
+            })
+            .unwrap(),
+        (
+            alias_bit_len,
+            alias_bit_start,
+            expected_carrier_bytes.clone()
+        )
+    );
+
+    moving_owner.close();
     owner.close();
     drop(area);
     drop(fragments);
@@ -7530,4 +7775,44 @@ fn literal_area_binary_match_source_retains_exact_window_after_area_retirement()
     ));
     drop(alias_source);
     assert!(carrier_weak.upgrade().is_none());
+}
+
+#[test]
+fn active_binary_append_rejects_match_context_without_mutating_owner() {
+    let domain = Domain::new();
+    let BinaryGraphFixture { owner, roots, .. } = binary_graph_fixture(&domain);
+    let mut owner = owner;
+    let context = roots[2];
+    let position = owner
+        .with_owner_term_ref(context, |term| term.binary_match_position().unwrap())
+        .unwrap();
+    assert_eq!(position, Some(17));
+
+    let publication = owner.root_scan_identity(&domain.lease).unwrap();
+    let failure = owner
+        .install_active_writable_append(
+            &domain.lease,
+            Box::new([context]),
+            0,
+            OwnedBitstringBytes::try_from_vec(vec![0x80], 1).unwrap(),
+            RegionSetWritableAppendMode::Checked,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .err()
+        .expect("a match cursor is not an appendable binary root");
+    assert_eq!(failure.existing_roots.as_ref(), &[context]);
+    assert_eq!(failure.tail.bytes, vec![0x80]);
+    assert_eq!(failure.tail.bit_len, 1);
+    assert_eq!(
+        failure.rejection,
+        RegionSetWritableAppendRejection::NotBitstring
+    );
+    assert!(publication.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+    assert_eq!(
+        owner
+            .with_owner_term_ref(context, |term| term.binary_match_position().unwrap())
+            .unwrap(),
+        position
+    );
+    owner.close();
 }

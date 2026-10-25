@@ -6824,32 +6824,164 @@ fn finish_resident_snapshot_entry_for_test(
             )
             .unwrap()
         {
+            PreparedResidentMapSnapshotProgress::Pending { work_charged }
+                if workspace.direct_hamt_snapshot.is_some() =>
+            {
+                assert!((1..=64).contains(&work_charged));
+                let sorting_comparison =
+                    workspace
+                        .direct_hamt_snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| {
+                            snapshot.order == PreparedResidentMapSnapshotOrder::ExactKey
+                                && matches!(
+                                    &snapshot.phase,
+                                    PreparedMapUpdateDirectHamtSnapshotPhase::Sort(sort)
+                                        if sort.compare.is_some()
+                                )
+                        });
+                if !*collected_pending_need && sorting_comparison {
+                    let sort_progress = workspace
+                        .direct_hamt_snapshot
+                        .as_ref()
+                        .and_then(|snapshot| match &snapshot.phase {
+                            PreparedMapUpdateDirectHamtSnapshotPhase::Sort(sort) => Some((
+                                matches!(
+                                    sort.phase,
+                                    PreparedMapUpdateDirectHamtHeapSortPhase::Extract
+                                ),
+                                sort.next_parent,
+                                sort.end,
+                                sort.sift
+                                    .map(|sift| (sift.root, sift.end, sift.selected_child)),
+                                sort.compare.is_some(),
+                            )),
+                            _ => None,
+                        })
+                        .expect("ExactKey comparison retains its heap-sort continuation");
+                    let states = workspace
+                        .hybrid_schedules
+                        .iter()
+                        .map(|schedule| (schedule.state, schedule.entries.clone()))
+                        .collect::<Vec<_>>();
+                    let pair_tasks = workspace.semantic.pair_tasks.clone();
+                    let scalar_cursor = workspace.semantic.scalar_cursor;
+                    owner
+                        .compact_stopped_roots(lease, RegionSetCollectionKind::Full, roots)
+                        .unwrap();
+                    owner
+                        .refresh_lexical_map_update_candidate_semantics_after_collection(
+                            lease,
+                            capability,
+                            generation,
+                            workspace,
+                            roots,
+                            &[],
+                        )
+                        .unwrap();
+                    assert_eq!(workspace.semantic.pair_tasks, pair_tasks);
+                    assert_eq!(workspace.semantic.scalar_cursor, scalar_cursor);
+                    assert_eq!(
+                        workspace
+                            .hybrid_schedules
+                            .iter()
+                            .map(|schedule| (schedule.state, schedule.entries.clone()))
+                            .collect::<Vec<_>>(),
+                        states
+                    );
+                    let refreshed_sort_progress = workspace
+                        .direct_hamt_snapshot
+                        .as_ref()
+                        .and_then(|snapshot| match &snapshot.phase {
+                            PreparedMapUpdateDirectHamtSnapshotPhase::Sort(sort) => Some((
+                                matches!(
+                                    sort.phase,
+                                    PreparedMapUpdateDirectHamtHeapSortPhase::Extract
+                                ),
+                                sort.next_parent,
+                                sort.end,
+                                sort.sift
+                                    .map(|sift| (sift.root, sift.end, sift.selected_child)),
+                                sort.compare.is_some(),
+                            )),
+                            _ => None,
+                        })
+                        .expect("collection refresh preserves the heap-sort continuation");
+                    assert_eq!(refreshed_sort_progress, sort_progress);
+                    *collected_pending_need = true;
+                }
+            }
             PreparedResidentMapSnapshotProgress::Pending { work_charged: 1 } => {}
+            PreparedResidentMapSnapshotProgress::NeedPairCapacity { work_charged, .. }
+                if workspace.direct_hamt_snapshot.is_some() =>
+            {
+                assert!(work_charged <= 64);
+                workspace.try_reserve_pending_pair_capacity().unwrap()
+            }
             PreparedResidentMapSnapshotProgress::NeedPairCapacity {
                 work_charged: 0, ..
             } => workspace.try_reserve_pending_pair_capacity().unwrap(),
+            PreparedResidentMapSnapshotProgress::NeedBindingCapacity { work_charged, .. }
+                if workspace.direct_hamt_snapshot.is_some() =>
+            {
+                assert!(work_charged <= 64);
+                workspace.try_reserve_pending_binding_capacity().unwrap()
+            }
             PreparedResidentMapSnapshotProgress::NeedBindingCapacity {
                 work_charged: 0, ..
             } => workspace.try_reserve_pending_binding_capacity().unwrap(),
+            PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity { work_charged }
+                if workspace.direct_hamt_snapshot.is_some() =>
+            {
+                assert!(work_charged <= 64);
+                workspace
+                    .try_reserve_pending_resident_identity_capacity()
+                    .unwrap()
+            }
             PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity {
                 work_charged: 0,
             } => workspace
                 .try_reserve_pending_resident_identity_capacity()
                 .unwrap(),
+            PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged }
+                if workspace.direct_hamt_snapshot.is_some() =>
+            {
+                assert!(work_charged <= 64);
+                workspace
+                    .try_reserve_pending_hybrid_schedule_capacity()
+                    .unwrap()
+            }
             PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged: 0 } => {
                 workspace
                     .try_reserve_pending_hybrid_schedule_capacity()
                     .unwrap()
             }
             PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
-                work_charged: 0,
+                work_charged,
                 need,
             } => {
+                let direct_hamt_need = matches!(
+                    need.locus,
+                    PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry { .. }
+                );
+                let direct_hamt_representation_need = matches!(
+                    need.locus,
+                    PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+                        order: PreparedResidentMapSnapshotOrder::Representation,
+                        ..
+                    }
+                );
+                if direct_hamt_need {
+                    assert!(work_charged <= 64);
+                } else {
+                    assert_eq!(work_charged, 0);
+                }
                 if !*collected_pending_need
-                    && matches!(
-                        need.locus,
-                        PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry { .. }
-                    )
+                    && (direct_hamt_representation_need
+                        || matches!(
+                            need.locus,
+                            PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry { .. }
+                        ))
                 {
                     let states = workspace
                         .hybrid_schedules
@@ -6858,24 +6990,33 @@ fn finish_resident_snapshot_entry_for_test(
                         .collect::<Vec<_>>();
                     let pair_tasks = workspace.semantic.pair_tasks.clone();
                     let scalar_cursor = workspace.semantic.scalar_cursor;
-                    let old_origins = Arc::clone(
-                        &owner
-                            .map_update_hamt_descriptor(roots[need.source_role()])
-                            .unwrap()
-                            .origins,
-                    );
-                    let lineage = Arc::clone(old_origins.lineage.as_ref().unwrap());
+                    let cold_origins = if direct_hamt_need {
+                        None
+                    } else {
+                        let origins = Arc::clone(
+                            &owner
+                                .map_update_hamt_descriptor(roots[need.source_role()])
+                                .unwrap()
+                                .origins,
+                        );
+                        Some((
+                            origins.clone(),
+                            Arc::clone(origins.lineage.as_ref().unwrap()),
+                        ))
+                    };
                     owner
                         .compact_stopped_roots(lease, RegionSetCollectionKind::Full, roots)
                         .unwrap();
-                    let rewritten = owner
-                        .map_update_hamt_descriptor(roots[need.source_role()])
-                        .unwrap();
-                    assert!(!Arc::ptr_eq(&old_origins, &rewritten.origins));
-                    assert!(Arc::ptr_eq(
-                        &lineage,
-                        rewritten.origins.lineage.as_ref().unwrap(),
-                    ));
+                    if let Some((old_origins, lineage)) = cold_origins {
+                        let rewritten = owner
+                            .map_update_hamt_descriptor(roots[need.source_role()])
+                            .unwrap();
+                        assert!(!Arc::ptr_eq(&old_origins, &rewritten.origins));
+                        assert!(Arc::ptr_eq(
+                            &lineage,
+                            rewritten.origins.lineage.as_ref().unwrap(),
+                        ));
+                    }
                     owner
                         .refresh_lexical_map_update_candidate_semantics_after_collection(
                             lease,
@@ -6913,10 +7054,11 @@ fn finish_resident_snapshot_entry_for_test(
                     .unwrap();
                 let child_role = roots.len();
                 if !*check_rejected_bind
-                    && matches!(
-                        need.locus,
-                        PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry { .. }
-                    )
+                    && (direct_hamt_need
+                        || matches!(
+                            need.locus,
+                            PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry { .. }
+                        ))
                 {
                     let mut stale = need.clone();
                     stale.update_generation += 1;

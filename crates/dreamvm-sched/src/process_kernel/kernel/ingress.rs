@@ -445,7 +445,7 @@ impl ProcessKernel {
                 })
                 .unwrap_or(false)
             && !self.resident_has_staged_high_priority_signal(target)
-            && !self.resident_has_staged_system_task_request(target)
+            && !self.resident_has_staged_system_task_work(target)
         {
             self.nominate_pending_resident_service(target, 0, dreamvm_timer::now_ms())
                 .expect("an accepted signal retains its original resident service seat");
