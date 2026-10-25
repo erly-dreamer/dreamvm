@@ -3210,6 +3210,9 @@ impl ProcessKernel {
                 let source = process.ready_persistent_literal_release().unwrap().clone();
                 let phase = process.persistent_literal_release_native_phase().unwrap();
                 if phase == Phase::Major {
+                    let has_following_entry =
+                        process.persistent_literal_release_has_following_entry();
+                    process.begin_persistent_literal_release_semantic_slice(has_following_entry);
                     let Some(scan) = process.persistent_literal_release_scan_state() else {
                         return (false, None, None, false, false);
                     };
@@ -3310,16 +3313,25 @@ impl ProcessKernel {
                                     !need.clear_fvalue,
                                     "RustHost execution has no resident exception value"
                                 );
+                                if need.maximum_semantic_words > 4_000 * 512 {
+                                    process.record_persistent_literal_release_gc_need(true, 0);
+                                    true
+                                } else {
                                 let check_reductions =
                                     dreamvm_gc::literal_area_gc_need_check_reductions(
                                         need.semantic_words_scanned,
                                         dreamvm_interp::LatencyPolicy::SLOT_BUDGET as u32,
                                     );
+                                if !process.persistent_literal_release_gc_need_fits(check_reductions) {
+                                    process.defer_persistent_literal_release_gc_need();
+                                    return (false, None, None, false, false);
+                                }
                                 process.record_persistent_literal_release_gc_need(
                                     need.needs_gc,
                                     check_reductions,
                                 );
                                 need.needs_gc
+                                }
                             };
                             if needs_gc {
                                 process.request_gc(dreamvm_process::GcRequest::Major);

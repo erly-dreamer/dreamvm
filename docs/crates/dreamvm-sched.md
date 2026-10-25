@@ -167,6 +167,15 @@ completion alone do not close the allowance. A retained post-dispatch collector
 first finishes its original result and collection. Same-pid callback application moves the
 allowance with the executing Task while its original caller parks closed.
 Complete Task movement and rollback retain that scalar accounting state.
+
+A selected signal pass takes its numeric limit from an open Task's remaining
+`fcalls`; receive fetches use OTP's preferred allowance with the original
+absolute bound. Taskless and RustHost signal service has no BEAM quota. The
+Process keeps committed raw signal units and any CLA adjustment stretch across
+physical Service refusal. Only a true signal budget boundary rounds and
+publishes that combined receipt. A physical Service refusal retains the
+receipt for the same signal invocation.
+
 A native mailbox await closes at its accepted-send completion. Its earlier
 prepublication preparation and refusal remain Service, even after arming the
 mailbox-wait metadata. Physical schedule trace pairs and long-schedule timing

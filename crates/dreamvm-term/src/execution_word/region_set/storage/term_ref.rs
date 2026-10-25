@@ -153,7 +153,8 @@ fn visit_internal_refs_in_source(
                         for index in (0..2).rev() {
                             let child = source
                                 .word(space, start + index)
-                                .and_then(|word| word.decode_execution())
+                                .map_err(|_| malformed())?
+                                .decode_execution()
                                 .map_err(|_| malformed())?;
                             push_word(&mut stack, child, false)?;
                         }
@@ -161,7 +162,8 @@ fn visit_internal_refs_in_source(
                     }
                     let header = match source
                         .word(space, start)
-                        .and_then(|word| word.decode_control())
+                        .map_err(|_| malformed())?
+                        .decode_control()
                         .map_err(|_| malformed())?
                     {
                         ObjectStorageControl::Header(header) => header,
@@ -174,7 +176,8 @@ fn visit_internal_refs_in_source(
                     for index in (0..arity).rev() {
                         let child = source
                             .word(space, start + 1 + index)
-                            .and_then(|word| word.decode_execution())
+                            .map_err(|_| malformed())?
+                            .decode_execution()
                             .map_err(|_| malformed())?;
                         push_word(&mut stack, child, false)?;
                     }

@@ -1220,6 +1220,8 @@ pub struct PendingPersistentLiteralRelease {
     pub(crate) unread_partial: Option<dreamvm_term::RegionSetLiteralMessageProgress>,
     /// Result of the one post-unread OTP literal-area GC-need check.
     pub(crate) unread_gc_need: Option<bool>,
+    /// A yielded post-unread check uses OTP's stretch-yield-limit resume arm.
+    pub(crate) unread_gc_need_deferred_once: bool,
     /// Extra semantic release debit, settled after post-Major relocation.
     pub(crate) release_gc_reductions: Option<u32>,
     /// Whether the frozen unread prefix has captured this Inbox's lane ends.
@@ -4664,9 +4666,7 @@ pub struct SignalInvocationLimit {
 struct SignalInvocationBudget {
     current_raw_limit: u64,
     absolute_raw_limit: u64,
-    max_reductions: u32,
     receive_fetch: bool,
-    forced_yield: bool,
     slice_yield: bool,
 }
 
@@ -4678,28 +4678,16 @@ impl SignalInvocationBudget {
                 .saturating_mul(4)
                 .min(absolute_raw_limit),
             absolute_raw_limit,
-            max_reductions: limit.absolute_reductions,
             receive_fetch: limit.receive_fetch,
-            forced_yield: false,
             slice_yield: false,
         }
     }
-}
-
-/// A true signal-handler budget boundary, separate from a physical Service
-/// retry. Only a forced handler yield consumes the remaining virtual budget.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SignalInvocationYield {
-    pub forced: bool,
-    pub absolute_reductions: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct SignalInvocationCharge {
     pub visible_reductions: u32,
-    pub virtual_remainder: u32,
 }
 
 /// The cold half of a process's state, allocated on first use.
@@ -9269,29 +9257,34 @@ impl Process {
         &mut self,
         more_signals: bool,
         receive_save_has_message: bool,
-    ) -> Option<SignalInvocationYield> {
-        let rare = self.rare_opt_mut()?;
-        let budget = rare.signal_invocation.as_mut()?;
+    ) -> bool {
+        let Some(rare) = self.rare_opt_mut() else {
+            return false;
+        };
+        let Some(budget) = rare.signal_invocation.as_mut() else {
+            return false;
+        };
         if rare.signal_count_units == 0 {
-            return None;
-        }
-        if budget.forced_yield {
-            return Some(SignalInvocationYield {
-                forced: true,
-                absolute_reductions: budget.max_reductions,
-            });
+            return false;
         }
         if budget.slice_yield {
-            return Some(SignalInvocationYield {
-                forced: false,
-                absolute_reductions: budget.max_reductions,
-            });
+            return true;
+        }
+        if matches!(
+            rare.pending_internal_system_tasks.first(),
+            Some(PendingInternalSystemTask::LiteralRelease(request))
+                if request.unread_gc_need.is_none()
+        ) {
+            // The original CLA signal still occupies its inbox seat. A
+            // physical refusal inside that handler is not an outer budget
+            // boundary; only its own committed slice can yield.
+            return false;
         }
         if !more_signals {
-            return None;
+            return false;
         }
         if rare.signal_count_units <= budget.current_raw_limit {
-            return None;
+            return false;
         }
         if budget.receive_fetch
             && !receive_save_has_message
@@ -9301,24 +9294,9 @@ impl Process {
                 .current_raw_limit
                 .saturating_add(400)
                 .min(budget.absolute_raw_limit);
-            return None;
+            return false;
         }
-        Some(SignalInvocationYield {
-            forced: false,
-            absolute_reductions: budget.max_reductions,
-        })
-    }
-
-    /// A handler's explicit OTP yield exhausts its remaining logical
-    /// allowance virtually after publishing only the visible raw work.
-    #[doc(hidden)]
-    pub fn force_signal_invocation_yield(&mut self) {
-        if let Some(budget) = self
-            .rare_opt_mut()
-            .and_then(|rare| rare.signal_invocation.as_mut())
-        {
-            budget.forced_yield = true;
-        }
+        true
     }
 
     /// Admit cold signal-count storage before the selected signal is removed
@@ -9359,20 +9337,12 @@ impl Process {
         let rare = self.rare_opt_mut()?;
         let raw_units = std::mem::take(&mut rare.signal_count_units);
         rare.signal_adjustment_raw_units = 0;
-        let budget = rare.signal_invocation.take();
+        rare.signal_invocation = None;
         if raw_units == 0 {
             return None;
         }
         let visible_reductions = u32::try_from(raw_units / 4 + 1).unwrap_or(u32::MAX);
-        let virtual_remainder = budget
-            .filter(|budget| budget.forced_yield)
-            .map_or(0, |budget| {
-                budget.max_reductions.saturating_sub(visible_reductions)
-            });
-        Some(SignalInvocationCharge {
-            visible_reductions,
-            virtual_remainder,
-        })
+        Some(SignalInvocationCharge { visible_reductions })
     }
 
     #[doc(hidden)]
@@ -12086,6 +12056,21 @@ impl Process {
         }
     }
 
+    /// Whether the original retained CLA signal has an OTP queue successor
+    /// now, including an arrival accepted during a physical retry.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn persistent_literal_release_has_following_entry(&self) -> bool {
+        let Some(PendingInternalSystemTask::LiteralRelease(request)) = self
+            .rare_opt()
+            .and_then(|rare| rare.pending_internal_system_tasks.first())
+        else {
+            return false;
+        };
+        self.inbox
+            .literal_release_has_following_otp_entry(request.unread_frontier)
+    }
+
     /// Begin or resume one semantic CLA handler slice. The caller supplies
     /// whether the retained signal has any later OTP message-queue entry at
     /// this invocation, matching `sig->next` in the adjustment arm.
@@ -12148,6 +12133,50 @@ impl Process {
         if let Some(budget) = rare.signal_invocation.as_mut() {
             budget.slice_yield = true;
         }
+    }
+
+    /// The post-unread check's one entry unit and exact four-unit reduction
+    /// receipt must fit this handler slice before its result commits.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn persistent_literal_release_gc_need_fits(&self, check_reductions: u32) -> bool {
+        let Some(PendingInternalSystemTask::LiteralRelease(request)) = self
+            .rare_opt()
+            .and_then(|rare| rare.pending_internal_system_tasks.first())
+        else {
+            return false;
+        };
+        request.unread_gc_need_deferred_once
+            || request.unread_slice_raw_limit.is_none_or(|limit| {
+                request
+                    .unread_slice_raw_units
+                    .saturating_add(1)
+                    .saturating_add(u64::from(check_reductions).saturating_mul(4))
+                    <= limit
+            })
+    }
+
+    /// A check that cannot fit still commits OTP's one raw check unit, then
+    /// yields the same original CLA signal without publishing its result.
+    #[doc(hidden)]
+    pub fn defer_persistent_literal_release_gc_need(&mut self) {
+        let Some(rare) = self.rare_opt_mut() else {
+            panic!("deferred CLA check retains its original receipt");
+        };
+        let Some(PendingInternalSystemTask::LiteralRelease(request)) =
+            rare.pending_internal_system_tasks.first_mut()
+        else {
+            panic!("deferred CLA check retains its original request");
+        };
+        request.unread_slice_raw_units = request.unread_slice_raw_units.saturating_add(1);
+        request.unread_gc_need_deferred_once = true;
+        rare.signal_count_units = rare.signal_count_units.saturating_add(1);
+        rare.signal_adjustment_raw_units = rare.signal_adjustment_raw_units.saturating_add(1);
+        if let Some(budget) = rare.signal_invocation.as_mut() {
+            budget.current_raw_limit = budget.current_raw_limit.saturating_add(1);
+            budget.absolute_raw_limit = budget.absolute_raw_limit.max(budget.current_raw_limit);
+        }
+        self.finish_persistent_literal_release_semantic_slice();
     }
 
     /// Frozen message-lane progress for the same original release signal.
@@ -12250,6 +12279,7 @@ impl Process {
             .saturating_add(1)
             .saturating_add(check_units);
         self.extend_signal_adjustment_limit(1 + check_units);
+        self.inbox.retire_literal_release_continuation();
     }
 
     /// Native progress of the same ready request, without moving its source.
@@ -14095,6 +14125,85 @@ mod migration_tests {
         let admission = Process::new_in_term_domain(domain, pid, SpawnOpts::default(), &lease)
             .expect("the matching scheduler lease admits one process");
         (admission, lease, term_owner, runtime_owner)
+    }
+
+    #[test]
+    fn signal_invocation_without_counted_work_keeps_cold_state_absent() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        assert!(process.rare_opt().is_none());
+        process.begin_signal_invocation(Some(SignalInvocationLimit {
+            preferred_reductions: 100,
+            absolute_reductions: 100,
+            receive_fetch: true,
+        }));
+        assert!(process.rare_opt().is_none());
+        assert_eq!(process.take_signal_count_reductions(), None);
+    }
+
+    #[test]
+    fn signal_invocation_retry_retains_raw_remainder_and_original_limit() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        process.try_prepare_signal_count_units().unwrap();
+        process.begin_signal_invocation(Some(SignalInvocationLimit {
+            preferred_reductions: 2,
+            absolute_reductions: 8,
+            receive_fetch: true,
+        }));
+        process.add_signal_count_units(9);
+        assert!(!process.signal_invocation_yield(true, false));
+
+        // A physical retry has neither consumed the receipt nor opened a new
+        // allowance. Even a larger offered limit cannot replace the original.
+        process.begin_signal_invocation(Some(SignalInvocationLimit {
+            preferred_reductions: 100,
+            absolute_reductions: 100,
+            receive_fetch: true,
+        }));
+        process.add_signal_count_units(24);
+        assert!(process.signal_invocation_yield(true, false));
+        assert_eq!(
+            process.take_signal_count_reductions(),
+            Some(SignalInvocationCharge {
+                visible_reductions: 9,
+            })
+        );
+        assert_eq!(process.take_signal_count_reductions(), None);
+    }
+
+    #[test]
+    fn signal_adjustment_extends_limits_without_replacing_visible_count() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        process.try_prepare_signal_count_units().unwrap();
+        process.begin_signal_invocation(Some(SignalInvocationLimit {
+            preferred_reductions: 2,
+            absolute_reductions: 3,
+            receive_fetch: false,
+        }));
+        process.extend_signal_adjustment_limit(20);
+        process.add_signal_count_units(27);
+        assert!(!process.signal_invocation_yield(true, true));
+        process.add_signal_count_units(2);
+        assert!(process.signal_invocation_yield(true, true));
+        assert_eq!(
+            process.take_signal_count_reductions(),
+            Some(SignalInvocationCharge {
+                visible_reductions: 8,
+            })
+        );
+
+        // Taskless work keeps the same single rounding rule without creating
+        // a BEAM allowance or carrying an earlier adjustment into a new pass.
+        process.add_signal_count_units(3);
+        assert!(!process.signal_invocation_yield(true, false));
+        assert_eq!(
+            process.take_signal_count_reductions(),
+            Some(SignalInvocationCharge {
+                visible_reductions: 1,
+            })
+        );
     }
 
     fn prepared_timer_cancellation(

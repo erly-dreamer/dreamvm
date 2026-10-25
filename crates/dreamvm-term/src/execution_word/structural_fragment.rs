@@ -505,6 +505,7 @@ struct FragmentStructuralHamtFrame {
     next_child: usize,
 }
 
+#[derive(Clone, Copy)]
 enum FragmentStructuralMapCursorFields {
     Flat {
         root: ResolvedFragmentRoot,
@@ -520,6 +521,7 @@ enum FragmentStructuralMapCursorFields {
 /// The cursor keeps only source-qualified coordinates and traversal progress.
 /// A caller can retain it across bounded resumptions, then resolve the current
 /// words from the still-rooted backing without retaining heap borrows.
+#[derive(Clone, Copy)]
 pub(super) struct FragmentStructuralMapCursor {
     fields: FragmentStructuralMapCursorFields,
     pair_count: usize,
@@ -534,7 +536,8 @@ impl FragmentStructuralMapCursor {
     pub(super) fn next_pair(
         &mut self,
         backing: &FragmentBackingV1,
-    ) -> Result<Option<(FragmentStorageWord, FragmentStorageWord)>, FragmentProjectionRejection> {
+    ) -> Result<Option<(FragmentStorageWord, FragmentStorageWord)>, FragmentProjectionRejection>
+    {
         match &mut self.fields {
             FragmentStructuralMapCursorFields::Flat { root } => {
                 if self.emitted == self.pair_count {
@@ -590,8 +593,9 @@ impl FragmentStructuralMapCursor {
                     *depth -= 1;
                     continue;
                 };
-                let expected_kind = matches!(parent_kind, FragmentStructuralHamtFrameKind::Collision)
-                    .then_some(FragmentReferenceKind::Cons);
+                let expected_kind =
+                    matches!(parent_kind, FragmentStructuralHamtFrameKind::Collision)
+                        .then_some(FragmentReferenceKind::Cons);
                 let child = backing.fragment_map_child(word, expected_kind)?;
                 let role = backing.fragment_map_allocation_role(child)?;
                 match role {
@@ -2634,9 +2638,10 @@ impl FragmentBackingV1 {
         if payload.len() != child_count + 2 {
             return Err(FragmentProjectionRejection::MalformedObject);
         }
-        let pair_count = usize::try_from(fragment_small_unsigned(payload[1]).ok_or(
-            FragmentProjectionRejection::MalformedObject,
-        )?)
+        let pair_count = usize::try_from(
+            fragment_small_unsigned(payload[1])
+                .ok_or(FragmentProjectionRejection::MalformedObject)?,
+        )
         .map_err(|_| FragmentProjectionRejection::MalformedObject)?;
         if pair_count == 0 {
             return Err(FragmentProjectionRejection::MalformedObject);
@@ -2684,8 +2689,7 @@ impl FragmentBackingV1 {
                     .ok_or(FragmentProjectionRejection::MalformedObject)
             }
             FragmentStructuralHamtFrameKind::Collision => {
-                if self.fragment_map_allocation_role(node)?
-                    != FragmentMapAllocationRole::Collision
+                if self.fragment_map_allocation_role(node)? != FragmentMapAllocationRole::Collision
                 {
                     return Err(FragmentProjectionRejection::MalformedObject);
                 }
@@ -2720,7 +2724,10 @@ impl FragmentBackingV1 {
     ) -> Result<ResolvedFragmentRoot, FragmentProjectionRejection> {
         let reference = match word.decode() {
             Ok(DecodedFragmentStorageWord::Local(reference))
-                if expected_kind.is_none_or(|expected| reference.kind() == expected) => reference,
+                if expected_kind.is_none_or(|expected| reference.kind() == expected) =>
+            {
+                reference
+            }
             _ => return Err(FragmentProjectionRejection::MalformedObject),
         };
         self.resolve_reference(reference)
@@ -3987,9 +3994,7 @@ fn validate_hamt_cardinalities(
         let payload_end = object
             .start
             .checked_add(1)
-            .and_then(|start| {
-                start.checked_add(usize::try_from(header.payload_words()).ok()?)
-            })
+            .and_then(|start| start.checked_add(usize::try_from(header.payload_words()).ok()?))
             .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
         let payload = segment
             .words
@@ -4047,7 +4052,12 @@ fn sealed_hamt_pair_count(
             let mut count = 0_usize;
             for child in children {
                 count = count
-                    .checked_add(sealed_hamt_pair_count(*child, depth + 1, objects, adjacency)?)
+                    .checked_add(sealed_hamt_pair_count(
+                        *child,
+                        depth + 1,
+                        objects,
+                        adjacency,
+                    )?)
                     .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
             }
             if count == 0 {
@@ -4191,9 +4201,7 @@ fn scan_object_layout(
     if object.private_map_allocation
         && !matches!(
             object.shape,
-            FragmentObjectShape::HamtMap
-                | FragmentObjectShape::Tuple
-                | FragmentObjectShape::Cons
+            FragmentObjectShape::HamtMap | FragmentObjectShape::Tuple | FragmentObjectShape::Cons
         )
     {
         return Err(StructuralFragmentSealRejection::UnsupportedObjectKind);
@@ -4252,7 +4260,10 @@ fn scan_object_layout(
             add(&mut report.published_words_scanned, 1)?;
             let header = match header_word.decode() {
                 Ok(DecodedFragmentStorageWord::Header(header))
-                    if header.kind() == ObjectKind::HamtMap => header,
+                    if header.kind() == ObjectKind::HamtMap =>
+                {
+                    header
+                }
                 _ => return Err(StructuralFragmentSealRejection::MalformedWord),
             };
             let payload_words = usize::try_from(header.payload_words())
@@ -4267,14 +4278,15 @@ fn scan_object_layout(
             if !object.private_map_allocation
                 && fragment_persistent_map_payload(payload, start).is_ok()
             {
-                add(&mut report.published_words_scanned, usize_u64(payload_words)?)?;
+                add(
+                    &mut report.published_words_scanned,
+                    usize_u64(payload_words)?,
+                )?;
                 return Ok((start + 1, 0, span));
             }
-            let (control_words, child_count) = fragment_hamt_payload_layout(
-                payload,
-                object.private_map_allocation,
-            )
-            .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
+            let (control_words, child_count) =
+                fragment_hamt_payload_layout(payload, object.private_map_allocation)
+                    .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
             add(
                 &mut report.published_words_scanned,
                 usize_u64(control_words)?,
@@ -4590,7 +4602,9 @@ fn scan_all_fields(
                         .get(target)
                         .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
                     match object.map_allocation_role() {
-                        Some(FragmentMapAllocationRole::Head | FragmentMapAllocationRole::Bitmap) => {
+                        Some(
+                            FragmentMapAllocationRole::Head | FragmentMapAllocationRole::Bitmap,
+                        ) => {
                             if !matches!(
                                 target_object.map_allocation_role(),
                                 Some(
@@ -6123,10 +6137,7 @@ mod tests {
         ];
         let starts = vec![
             object(&proof, 0, FragmentObjectShape::HamtMap),
-            FragmentObjectStart::private_map_allocation(
-                offset(5),
-                FragmentObjectShape::HamtMap,
-            ),
+            FragmentObjectStart::private_map_allocation(offset(5), FragmentObjectShape::HamtMap),
             FragmentObjectStart::private_map_allocation(offset(8), FragmentObjectShape::Cons),
             FragmentObjectStart::private_map_allocation(offset(10), FragmentObjectShape::Cons),
         ];
@@ -6150,11 +6161,17 @@ mod tests {
         assert_eq!(projection.pair_count(), 2);
         assert_eq!(
             projection.pair(0),
-            Some((proof.fragment_small(11).unwrap(), proof.fragment_small(111).unwrap()))
+            Some((
+                proof.fragment_small(11).unwrap(),
+                proof.fragment_small(111).unwrap()
+            ))
         );
         assert_eq!(
             projection.pair(1),
-            Some((proof.fragment_small(22).unwrap(), proof.fragment_small(222).unwrap()))
+            Some((
+                proof.fragment_small(22).unwrap(),
+                proof.fragment_small(222).unwrap()
+            ))
         );
         assert_eq!(projection.pair(2), None);
         let mut cursor = projection.cursor().unwrap();

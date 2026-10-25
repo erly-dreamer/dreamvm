@@ -464,7 +464,13 @@ Retired literal areas use one accepted internal-task owner and one captured
 target generation. The release signal snapshots the visible SameOwner,
 priority and ordinary message lane ends at publication; later arrivals do not
 extend that original unread prefix, and retries retain its lane cursors. The
-typed area release operation carries OTP signal work across BEAM, Taskless and
+original Inbox signal box retains a rootless continuation until its unread
+scan and GC-need check finish. This keeps later signals ordered and lets the
+handler inspect its live queue successor on each true budget slice. Physical
+refusal preserves the current raw-count receipt and twenty-five-message
+cadence; a semantic budget yield resets only the handler slice.
+
+The typed area release operation carries OTP signal work across BEAM, Taskless and
 RustHost homes; the operation source, rather than the current execution home,
 determines that work. Each target keeps its completed Major across copy
 refusal and blocks mutable scopes while required copying remains. Unsupported

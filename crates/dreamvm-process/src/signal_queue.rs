@@ -468,6 +468,15 @@ pub enum Signal {
         completion: crate::LiteralReleaseCompletionReceipt,
     },
 
+    /// Rootless continuation at a literal-release signal's original Inbox
+    /// position while its unread-message check is sliced across owner turns.
+    ///
+    /// The pending task owns the source and completion. This marker preserves
+    /// the signal-chain successor relationship and prevents later controls
+    /// from overtaking the incomplete CLA operation.
+    #[doc(hidden)]
+    LiteralReleaseContinuation,
+
     /// Ordered liveness request for selected `erlang:is_process_alive/1`.
     ///
     /// Draining this rootless request after every older signal proves that the
@@ -710,6 +719,14 @@ impl Signal {
         }
     }
 
+    /// Whether this slot represents an OTP message or signal in the original
+    /// queue, including operations with separate raw-work accounting.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn is_otp_message_queue_entry(&self) -> bool {
+        self.otp_selected_outer_count_units() != 0 || matches!(self, Self::LiteralRelease { .. })
+    }
+
     /// Create a link signal without inherited process tracing.
     #[must_use]
     pub fn link(from: Pid) -> Self {
@@ -835,6 +852,7 @@ impl Signal {
                     frontier;
                 let _: &crate::LiteralReleaseCompletionReceipt = completion;
             }
+            Self::LiteralReleaseContinuation => {}
             Self::SelectedTraceChange { request } => {
                 let _: &crate::SelectedTraceChangeRequest = request;
             }
@@ -984,6 +1002,7 @@ impl Signal {
             | Self::ImplicitReceiveMarker { .. }
             | Self::InternalSystemTask { .. }
             | Self::LiteralRelease { .. }
+            | Self::LiteralReleaseContinuation
             | Self::GroupLeaderRequest { .. }
             | Self::SelectedTraceChange { .. }
             | Self::ProcessBooleanQuery { .. }
@@ -1111,6 +1130,7 @@ impl Signal {
             | Self::ImplicitReceiveMarker { .. }
             | Self::InternalSystemTask { .. }
             | Self::LiteralRelease { .. }
+            | Self::LiteralReleaseContinuation
             | Self::GroupLeaderRequest { .. }
             | Self::SelectedTraceChange { .. }
             | Self::ProcessBooleanQuery { .. }

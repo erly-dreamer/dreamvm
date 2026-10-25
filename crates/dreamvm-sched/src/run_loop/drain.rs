@@ -459,6 +459,7 @@ enum ParkedFoldOutcome {
 impl Scheduler {
     /// The open Task owns the logical allowance, including prior virtual
     /// work. Native homes and closed turns supply no BEAM quota.
+    #[cfg(feature = "beam")]
     fn selected_signal_invocation_limit(
         &self,
         pid: &DreamPid,
@@ -1173,7 +1174,7 @@ impl Scheduler {
                 );
                 if matches!(
                     outcome,
-                    crate::process_kernel::SelectedSignalDrainOutcome::BudgetYield(_)
+                    crate::process_kernel::SelectedSignalDrainOutcome::BudgetYield
                 ) {
                     self.settle_parked_signal_count_units(pid);
                     return false;
@@ -2732,8 +2733,7 @@ impl Scheduler {
                 if self
                     .kernel
                     .with_resident_mut(pid, |process| process.signal_invocation_yield(false, false))
-                    .flatten()
-                    .is_some()
+                    .unwrap_or(false)
                 {
                     self.settle_parked_signal_count_units(pid);
                     return ParkedFoldOutcome::BudgetYield;
@@ -2758,7 +2758,7 @@ impl Scheduler {
                 progress,
                 limit,
             );
-            if let crate::process_kernel::SelectedSignalDrainOutcome::BudgetYield(_) =
+            if let crate::process_kernel::SelectedSignalDrainOutcome::BudgetYield =
                 signal_outcome
             {
                 self.settle_parked_signal_count_units(pid);
@@ -2850,9 +2850,6 @@ impl Scheduler {
         self.kernel.with_beam_task_mut(pid, |task| {
             if task.reduction_accounting.open {
                 task.charge_published_reductions(charge.visible_reductions);
-                if charge.virtual_remainder != 0 {
-                    task.interp.bump_leave_reductions(0);
-                }
             }
         });
     }

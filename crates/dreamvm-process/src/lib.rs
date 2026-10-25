@@ -313,7 +313,7 @@ pub use process::{
 #[doc(hidden)]
 pub use process::{ProcessHeapObservation, ProcessRareState};
 #[doc(hidden)]
-pub use process::{SignalInvocationCharge, SignalInvocationLimit, SignalInvocationYield};
+pub use process::{SignalInvocationCharge, SignalInvocationLimit};
 
 #[doc(hidden)]
 pub use process::{

@@ -1256,6 +1256,13 @@ allocation report. Both success and later refusal publish the complete roots
 and postcollection holders, and settle the accepted prefix before retry. This
 preserves the original arrival-time policy credit; it does not qualify binary
 pressure timing before message consumption.
+The CLA handler can stop after a successfully copied message crosses its
+original raw-unit limit. The same Message writer publishes that prefix and
+returns a budget-yield receipt, while the process retains the next unread
+cursor. Allocation refusal returns its separate partial-scan receipt. The
+post-unread GC-need check runs only after the full frozen message prefix; its
+maximum-work decision precedes the first-hit reference scan and exception
+clearing.
 
 Read-only process-info observation admits the same complete root inventory,
 original Inbox range and queue mode. It subtracts only exclusive binary words

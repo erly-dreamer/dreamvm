@@ -622,12 +622,46 @@ impl ProcessTermScope<'_> {
         built: ProcessBuiltTerm,
         output_slots: &mut [ExecutionWord; N],
     ) -> Result<(), ProcessBuiltTupleProjectionRejection> {
-        if built.cohort_outputs.is_some() {
+        let (fragment_words, fragment_span) =
+            self.unpack_built_tuple_into_with_fragment_span(built, output_slots)?;
+        assert_eq!(
+            fragment_words, 0,
+            "attached message words require a span-aware tuple consumer"
+        );
+        assert!(
+            fragment_span.is_none(),
+            "attached fragments require a span-aware tuple consumer"
+        );
+        Ok(())
+    }
+
+    /// Atomically unpack a built tuple and retain its incoming-message
+    /// fragment custody for publication beside the selected payload.
+    #[doc(hidden)]
+    pub fn unpack_built_tuple_into_with_fragment_span<const N: usize>(
+        &mut self,
+        built: ProcessBuiltTerm,
+        output_slots: &mut [ExecutionWord; N],
+    ) -> Result<
+        (
+            usize,
+            Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+        ),
+        ProcessBuiltTupleProjectionRejection,
+    > {
+        let ProcessBuiltTerm {
+            word,
+            fragment_words,
+            fragment_span,
+            cohort_outputs,
+            ..
+        } = built;
+        if cohort_outputs.is_some() {
             return Err(ProcessBuiltTupleProjectionRejection::NotTuple);
         }
         let mut scratch = [self.nil(); N];
         self.region
-            .with_term_ref(built.word, |term| {
+            .with_term_ref(word, |term| {
                 let arity = term
                     .tuple_arity()
                     .map_err(ProcessBuiltTupleProjectionRejection::Projection)?
@@ -650,7 +684,7 @@ impl ProcessTermScope<'_> {
             })
             .map_err(ProcessBuiltTupleProjectionRejection::Source)??;
         *output_slots = scratch;
-        Ok(())
+        Ok((fragment_words, fragment_span))
     }
 
     /// Split a newly built pair into opaque publication handles.
@@ -692,11 +726,44 @@ impl ProcessTermScope<'_> {
         built: ProcessBuiltTerm,
         output_slots: &mut [ExecutionWord],
     ) -> Result<(), ProcessBuiltTupleProjectionRejection> {
-        if built.cohort_outputs.is_some() {
+        let (fragment_words, fragment_span) =
+            self.unpack_built_tuple_into_slice_with_fragment_span(built, output_slots)?;
+        assert_eq!(
+            fragment_words, 0,
+            "attached message words require a span-aware tuple consumer"
+        );
+        assert!(
+            fragment_span.is_none(),
+            "attached fragments require a span-aware tuple consumer"
+        );
+        Ok(())
+    }
+
+    /// Dynamic-slice form of [`Self::unpack_built_tuple_into_with_fragment_span`].
+    #[doc(hidden)]
+    pub fn unpack_built_tuple_into_slice_with_fragment_span(
+        &mut self,
+        built: ProcessBuiltTerm,
+        output_slots: &mut [ExecutionWord],
+    ) -> Result<
+        (
+            usize,
+            Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+        ),
+        ProcessBuiltTupleProjectionRejection,
+    > {
+        let ProcessBuiltTerm {
+            word,
+            fragment_words,
+            fragment_span,
+            cohort_outputs,
+            ..
+        } = built;
+        if cohort_outputs.is_some() {
             return Err(ProcessBuiltTupleProjectionRejection::NotTuple);
         }
         self.region
-            .with_term_ref(built.word, |term| {
+            .with_term_ref(word, |term| {
                 let arity = term
                     .tuple_arity()
                     .map_err(ProcessBuiltTupleProjectionRejection::Projection)?
@@ -717,7 +784,8 @@ impl ProcessTermScope<'_> {
                 }
                 Ok(())
             })
-            .map_err(ProcessBuiltTupleProjectionRejection::Source)?
+            .map_err(ProcessBuiltTupleProjectionRejection::Source)??;
+        Ok((fragment_words, fragment_span))
     }
 
     /// Read the sole heap's cumulative committed construction quantity.

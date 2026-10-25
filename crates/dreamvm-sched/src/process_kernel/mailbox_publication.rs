@@ -1296,6 +1296,95 @@ impl<'roots> ResidentInboxRootInventory<'roots> for RustHostRootInventory<'roots
 }
 
 #[cfg(feature = "beam")]
+struct MailboxInstallRootAdmission<'roots, I> {
+    inventory: std::cell::Cell<Option<I>>,
+    retained_zero_roots: std::cell::Cell<Option<crate::root_inventory::RetainedZeroRoots<'roots>>>,
+}
+
+#[cfg(feature = "beam")]
+impl<'roots, I> MailboxInstallRootAdmission<'roots, I>
+where
+    I: ResidentInboxRootInventory<'roots>,
+{
+    fn new(inventory: I) -> Self {
+        Self {
+            inventory: std::cell::Cell::new(Some(inventory)),
+            retained_zero_roots: std::cell::Cell::new(None),
+        }
+    }
+
+    fn admit(
+        &self,
+        admission: &mut dreamvm_gc::ProcessRegionRootAdmission<'_>,
+    ) -> Result<dreamvm_gc::Rootset<'roots>, crate::root_inventory::RootInventoryAdmissionError>
+    {
+        let inventory = self
+            .inventory
+            .take()
+            .expect("one mailbox installation admits its original inventory once");
+        let inventory = inventory.admit(admission)?;
+        let (roots, retained_zero_roots) = inventory.into_process_region_install_parts();
+        self.retained_zero_roots.set(Some(retained_zero_roots));
+        Ok(roots)
+    }
+
+    fn reserve_fragment_slot(
+        &self,
+    ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+        let result = if let Some(mut retained_zero_roots) = self.retained_zero_roots.take() {
+            let result = retained_zero_roots.try_reserve_next_inbox_fragment_slot();
+            self.retained_zero_roots.set(Some(retained_zero_roots));
+            result
+        } else {
+            let mut inventory = self
+                .inventory
+                .take()
+                .expect("Fragment placement retains its Inbox slot reservation authority");
+            let result = inventory.try_reserve_next_inbox_fragment_slot();
+            self.inventory.set(Some(inventory));
+            result
+        };
+        result.map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)
+    }
+
+    fn release_inventory(self) {
+        drop(self.retained_zero_roots.into_inner());
+        drop(self.inventory.into_inner());
+    }
+}
+
+#[cfg(feature = "beam")]
+#[derive(Debug)]
+pub(crate) struct InstalledMailboxMessage {
+    pub(crate) retirement_incident: bool,
+    pub(crate) fragment_words: u32,
+    pub(crate) fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+}
+
+#[cfg(feature = "beam")]
+impl InstalledMailboxMessage {
+    fn from_owned_import(commit: dreamvm_gc::ProcessRegionOwnedTermCohortInstallCommit) -> Self {
+        Self {
+            retirement_incident: commit.retirement_incident,
+            fragment_words: u32::try_from(commit.fragment_words).unwrap_or(u32::MAX),
+            fragment_span: commit.fragment_span,
+        }
+    }
+
+    fn from_built_result(
+        fragment_words: usize,
+        fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+        retirement_incident: bool,
+    ) -> Self {
+        Self {
+            retirement_incident,
+            fragment_words: u32::try_from(fragment_words).unwrap_or(u32::MAX),
+            fragment_span,
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
 impl InstalledRunningResidentInboxPublication<'_> {
     /// Release the completed heap transaction before its infallible process
     /// publication terminal.
@@ -1612,24 +1701,20 @@ pub(crate) fn install_selected_owned_mailbox_message<'roots, I>(
     atom_table: &AtomTable,
     message: OwnedTerm,
     output: &mut [ExecutionWord],
-) -> Result<bool, ResidentMailboxPublicationFailure>
+    ref_events: Option<&mut dyn FnMut([u32; 3])>,
+) -> Result<InstalledMailboxMessage, ResidentMailboxPublicationFailure>
 where
     I: ResidentInboxRootInventory<'roots>,
 {
     use dreamvm_gc::ProcessRegionOwnedTermImportBatchInstallPreparationFailure as PreparationFailure;
 
-    let mut retained_zero_roots = None;
+    let root_admission = MailboxInstallRootAdmission::new(inventory);
     let prepared = heap_scope.prepare_same_vm_owned_term_import_batch_install(
         term_lease,
         vec![message],
         |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
         output,
-        |admission| {
-            let inventory = inventory.admit(admission)?;
-            let (roots, zero_roots) = inventory.into_process_region_install_parts();
-            retained_zero_roots = Some(zero_roots);
-            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-        },
+        |admission| root_admission.admit(admission),
     );
     let prepared = match prepared {
         Ok(prepared) => prepared,
@@ -1644,14 +1729,15 @@ where
             | PreparationFailure::EncodeFenced,
         ) => return Err(ResidentMailboxPublicationFailure::ImportPreparation),
     };
-    let retained_zero_roots = retained_zero_roots
-        .expect("a prepared mailbox import admitted its complete destination inventory");
     let commit = prepared
         .with_incoming_message_allocation(incoming_message_allocation)
-        .install_import_batch()
+        .install_import_batch_with_fragment_slot_and_ref_events(
+            || root_admission.reserve_fragment_slot(),
+            ref_events,
+        )
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
-    drop(retained_zero_roots);
-    Ok(commit.retirement_incident)
+    root_admission.release_inventory();
+    Ok(InstalledMailboxMessage::from_owned_import(commit))
 }
 
 /// Import one owned message and its sequence-token label atomically.
@@ -1664,7 +1750,8 @@ pub(crate) fn install_selected_owned_mailbox_pair<'roots, I>(
     atom_table: &AtomTable,
     owned: Vec<OwnedTerm>,
     output: &mut [ExecutionWord],
-) -> Result<bool, ResidentMailboxPublicationFailure>
+    ref_events: Option<&mut dyn FnMut([u32; 3])>,
+) -> Result<InstalledMailboxMessage, ResidentMailboxPublicationFailure>
 where
     I: ResidentInboxRootInventory<'roots>,
 {
@@ -1673,18 +1760,13 @@ where
     if owned.len() != 2 || output.len() != 2 {
         return Err(ResidentMailboxPublicationFailure::ImportPreparation);
     }
-    let mut retained_zero_roots = None;
+    let root_admission = MailboxInstallRootAdmission::new(inventory);
     let prepared = heap_scope.prepare_same_vm_owned_term_import_batch_install(
         term_lease,
         owned,
         |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
         output,
-        |admission| {
-            let inventory = inventory.admit(admission)?;
-            let (roots, zero_roots) = inventory.into_process_region_install_parts();
-            retained_zero_roots = Some(zero_roots);
-            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-        },
+        |admission| root_admission.admit(admission),
     );
     let prepared = match prepared {
         Ok(prepared) => prepared,
@@ -1699,14 +1781,15 @@ where
             | PreparationFailure::EncodeFenced,
         ) => return Err(ResidentMailboxPublicationFailure::ImportPreparation),
     };
-    let retained_zero_roots = retained_zero_roots
-        .expect("a prepared tokenized mailbox import admitted its destination inventory");
     let commit = prepared
         .with_incoming_message_allocation(incoming_message_allocation)
-        .install_import_batch()
+        .install_import_batch_with_fragment_slot_and_ref_events(
+            || root_admission.reserve_fragment_slot(),
+            ref_events,
+        )
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
-    drop(retained_zero_roots);
-    Ok(commit.retirement_incident)
+    root_admission.release_inventory();
+    Ok(InstalledMailboxMessage::from_owned_import(commit))
 }
 
 /// Build one native message recipe under the destination's complete roots.

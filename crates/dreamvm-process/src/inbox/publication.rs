@@ -3437,6 +3437,23 @@ impl Inbox {
         reservation: InboxMessageInsertionReservation,
         roots: Box<[ExecutionWord]>,
     ) -> u64 {
+        self.publish_reserved_messages_with_fragment_span(reservation, roots, 0, None)
+    }
+
+    /// Publish one reserved message and transfer its attached Fragment source
+    /// into the same Inbox carrier as the payload and optional trace label.
+    #[doc(hidden)]
+    #[allow(
+        clippy::boxed_local,
+        reason = "the preallocated root cohort transfers into its exact Inbox entry"
+    )]
+    pub fn publish_reserved_messages_with_fragment_span(
+        &mut self,
+        reservation: InboxMessageInsertionReservation,
+        roots: Box<[ExecutionWord]>,
+        fragment_words: u32,
+        fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+    ) -> u64 {
         let InboxMessageInsertionReservation {
             credit,
             token: token_purpose,
@@ -3462,7 +3479,19 @@ impl Inbox {
             }
             None => token,
         };
-        self.publish_reserved_message_entry(credit, priority, term, token, 0, None)
+        assert_eq!(
+            fragment_span.is_some(),
+            fragment_words != 0,
+            "one nonempty attached message retains its exact Fragment span"
+        );
+        self.publish_reserved_message_entry(
+            credit,
+            priority,
+            term,
+            token,
+            fragment_words,
+            fragment_span,
+        )
     }
 
     /// Publish one inline owner-local root into its exact preadmitted lane.

@@ -1820,7 +1820,9 @@ impl Inbox {
     fn is_receive_control(signal: &Signal) -> bool {
         !matches!(
             signal,
-            Signal::DeferredMessage { .. } | Signal::ImplicitReceiveMarker { .. }
+            Signal::DeferredMessage { .. }
+                | Signal::ImplicitReceiveMarker { .. }
+                | Signal::LiteralReleaseContinuation
         )
     }
 
@@ -2037,6 +2039,7 @@ impl Inbox {
                     Signal::ImplicitReceiveMarker { .. }
                         | Signal::DeferredMessage { .. }
                         | Signal::ResidentSignalFold { .. }
+                        | Signal::LiteralReleaseContinuation
                 )
             })
     }
@@ -2228,6 +2231,80 @@ impl Inbox {
             }
         }
         latest
+    }
+
+    /// Whether the original literal-release signal has a live OTP message
+    /// queue successor for this handler slice.
+    ///
+    /// Ordinary messages following the retained slot are counted directly.
+    /// Priority and same-owner lanes use the source frontier captured when the
+    /// release signal was accepted, so later arrivals remain successors even
+    /// though their storage is separate from `entries`.
+    fn literal_release_continuation_index(&self) -> Option<usize> {
+        self.entries.iter().position(|entry| {
+            matches!(entry, InboxEntry::Signal(signal)
+                if matches!(signal.as_ref(), Signal::LiteralReleaseContinuation))
+        })
+    }
+
+    #[doc(hidden)]
+    pub(crate) fn literal_release_has_following_otp_entry(
+        &self,
+        frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+    ) -> bool {
+        use dreamvm_term::{RegionSetLiteralMessageLane as Lane, RegionSetLiteralMessageOrdinal};
+
+        let Some(anchor) = self.literal_release_continuation_index() else {
+            panic!("the pending literal-release task retains its Inbox continuation slot");
+        };
+
+        if self.entries.iter().skip(anchor + 1).any(|entry| match entry {
+            InboxEntry::Message { .. } => true,
+            InboxEntry::Signal(signal) => {
+                matches!(signal.as_ref(), Signal::DeferredMessage { .. })
+                    || signal.is_otp_message_queue_entry()
+            }
+        }) {
+            return true;
+        }
+
+        let after_frontier = |lane: usize, ordinal: RegionSetLiteralMessageOrdinal| {
+            frontier[lane].is_none_or(|cutoff| ordinal.sequence() > cutoff.sequence())
+        };
+        if self
+            .same_owner_arrivals
+            .iter()
+            .any(|arrival| after_frontier(0, RegionSetLiteralMessageOrdinal::new(arrival.ordinal(), 0)))
+        {
+            return true;
+        }
+
+        let mut priority_successor = false;
+        self.visit_message_root_cohorts(|lane, ordinal, _, _, _| {
+            if lane == Lane::Priority && after_frontier(1, ordinal) {
+                priority_successor = true;
+            }
+        });
+        priority_successor
+    }
+
+    /// Retire the continuation marker after the unread-message and semantic
+    /// GC-need check commit, before the request enters Major or Old copy.
+    #[doc(hidden)]
+    pub(crate) fn retire_literal_release_continuation(&mut self) {
+        let Some(index) = self.literal_release_continuation_index() else {
+            panic!("the completed literal-release check retains its Inbox continuation slot");
+        };
+        let entry = self.remove_entry(index);
+        assert!(
+            matches!(entry, InboxEntry::Signal(signal)
+                if matches!(signal.as_ref(), Signal::LiteralReleaseContinuation)),
+            "the literal-release continuation retains its original signal slot"
+        );
+        self.signal_count = self
+            .signal_count
+            .checked_sub(1)
+            .expect("the retained continuation remains in the signal count");
     }
 
     /// Visit exact message root coordinates and semantic attached extents in
@@ -3869,6 +3946,11 @@ impl Inbox {
         // removal shifts nothing below `i`, so that prefix is the new floor
         // (remove_entry's `i < floor` adjust does not fire -- floor <= i).
         self.signal_floor = first_signal.unwrap_or(i);
+        if matches!(self.entries.get(i), Some(InboxEntry::Signal(signal))
+            if matches!(signal.as_ref(), Signal::LiteralReleaseContinuation))
+        {
+            return None;
+        }
         match self.remove_entry(i) {
             InboxEntry::Signal(sig) => {
                 self.signal_count -= 1;
@@ -3944,6 +4026,7 @@ impl Inbox {
                 Signal::SystemTask { .. }
                     | Signal::InternalSystemTask { .. }
                     | Signal::LiteralRelease { .. }
+                    | Signal::LiteralReleaseContinuation
             )
         })
     }
@@ -3982,6 +4065,11 @@ impl Inbox {
         // further past the message it inserts when no earlier signal was skipped.
         // An earlier accepted data builder retains its physical position.
         self.signal_floor = first_signal.unwrap_or(i);
+        if matches!(self.entries.get(i), Some(InboxEntry::Signal(signal))
+            if matches!(signal.as_ref(), Signal::LiteralReleaseContinuation))
+        {
+            return None;
+        }
         match self.entries.remove(i).expect("index in-bounds") {
             InboxEntry::Signal(sig) => {
                 self.signal_count -= 1;
@@ -4382,9 +4470,37 @@ impl Inbox {
         if !self.next_signal_is_selected_internal_system_task(encode_fenced) {
             return None;
         }
-        let (index, signal) = self
-            .take_next_queued_signal(encode_fenced)
-            .expect("the internal system-task probe retains its exact signal slot");
+        let literal_release = matches!(
+            self.front_signal(encode_fenced),
+            Some(Signal::LiteralRelease { .. })
+        );
+        let (index, signal) = if literal_release {
+            self.debug_assert_signal_floor();
+            let mut first_signal = None;
+            let index = (self.signal_floor..self.entries.len()).find(|&index| {
+                match &self.entries[index] {
+                    InboxEntry::Signal(signal)
+                        if is_selected_signal_front(signal, encode_fenced) => true,
+                    InboxEntry::Signal(_) => {
+                        first_signal.get_or_insert(index);
+                        false
+                    }
+                    InboxEntry::Message { .. } => false,
+                }
+            })?;
+            self.signal_floor = first_signal.unwrap_or(index);
+            let InboxEntry::Signal(slot) = &mut self.entries[index] else {
+                unreachable!("the literal release probe retains its signal slot");
+            };
+            let signal = std::mem::replace(
+                slot.as_mut(),
+                Signal::LiteralReleaseContinuation,
+            );
+            (index, signal)
+        } else {
+            self.take_next_queued_signal(encode_fenced)
+                .expect("the internal system-task probe retains its exact signal slot")
+        };
         let task = match signal {
             Signal::InternalSystemTask { kind, reply } => {
                 crate::PendingInternalSystemTask::CodeCheck(crate::PendingInternalSystemCodeCheck {
@@ -4420,13 +4536,16 @@ impl Inbox {
                     unread_slice_open: true,
                     unread_partial: None,
                     unread_gc_need: None,
+                    unread_gc_need_deferred_once: false,
                     release_gc_reductions: None,
                     unread_started: false,
                 },
             ),
             _ => unreachable!("the internal system-task probe retains its exact variant"),
         };
-        self.discard_signal_slot(index);
+        if !literal_release {
+            self.discard_signal_slot(index);
+        }
         Some(task)
     }
 
@@ -4646,10 +4765,14 @@ impl Inbox {
         &mut self,
         wait: &dreamvm_resources::ProcessLivenessWait,
     ) -> Option<dreamvm_resources::ProcessLivenessReplyFence> {
+        let signal_end = self
+            .literal_release_continuation_index()
+            .unwrap_or(self.entries.len());
         let index = self
             .entries
             .iter()
             .enumerate()
+            .take(signal_end)
             .find_map(|(index, entry)| match entry {
                 InboxEntry::Signal(signal) => match &**signal {
                     Signal::ProcessLivenessReply { fence } if fence.matches_wait(wait) => {
@@ -4675,12 +4798,16 @@ impl Inbox {
         module: &erly_symbols::Atom,
         coordinator: &dreamvm_term::Pid,
     ) -> bool {
-        self.signal_iter().any(|signal| {
-            matches!(signal,
+        let signal_end = self
+            .literal_release_continuation_index()
+            .unwrap_or(self.entries.len());
+        self.entries[..signal_end].iter().any(|entry| {
+            matches!(entry,
+                InboxEntry::Signal(signal) if matches!(signal.as_ref(),
             Signal::InternalSystemTask {
                 kind: SystemTaskKind::CheckProcessCode { module: requested },
                 reply,
-            } if requested.atom() == module && reply.destination_pid() == coordinator)
+            } if requested.atom() == module && reply.destination_pid() == coordinator))
         })
     }
 
@@ -4691,7 +4818,10 @@ impl Inbox {
         module: &erly_symbols::Atom,
         coordinator: &dreamvm_term::Pid,
     ) -> Option<crate::PreparedResidentSignalDelivery> {
-        let index = self.entries.iter().position(|entry| match entry {
+        let signal_end = self
+            .literal_release_continuation_index()
+            .unwrap_or(self.entries.len());
+        let index = self.entries.iter().take(signal_end).position(|entry| match entry {
             InboxEntry::Signal(signal) => matches!(&**signal,
                 Signal::InternalSystemTask {
                     kind: SystemTaskKind::CheckProcessCode { module: requested },
@@ -4716,6 +4846,11 @@ impl Inbox {
         self.debug_assert_signal_floor();
         let mut index = self.signal_floor;
         while index < self.entries.len() {
+            if matches!(self.entries.get(index), Some(InboxEntry::Signal(signal))
+                if matches!(signal.as_ref(), Signal::LiteralReleaseContinuation))
+            {
+                break;
+            }
             let (matches, persistent) = match &self.entries[index] {
                 InboxEntry::Signal(signal) => match &**signal {
                     Signal::Down { ref_id, .. } => (ref_id == target_ref, false),

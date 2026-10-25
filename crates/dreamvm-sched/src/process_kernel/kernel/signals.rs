@@ -25,7 +25,7 @@ enum LiteralReleaseTargetAttempt {
 pub(crate) enum SelectedSignalDrainOutcome {
     Drained,
     Retry,
-    BudgetYield(dreamvm_process::SignalInvocationYield),
+    BudgetYield,
     Terminated,
 }
 impl ProcessKernel {
@@ -73,6 +73,9 @@ impl ProcessKernel {
                 let source = process.ready_persistent_literal_release().unwrap().clone();
                 let phase = process.persistent_literal_release_native_phase().unwrap();
                 if phase == Phase::Major {
+                    let has_following_entry =
+                        process.persistent_literal_release_has_following_entry();
+                    process.begin_persistent_literal_release_semantic_slice(has_following_entry);
                     let Some(scan) = process.persistent_literal_release_scan_state() else {
                         return (false, None, None, false, false);
                     };
@@ -175,16 +178,25 @@ impl ProcessKernel {
                                     !need.clear_fvalue,
                                     "taskless execution has no resident exception value"
                                 );
+                                if need.maximum_semantic_words > 4_000 * 512 {
+                                    process.record_persistent_literal_release_gc_need(true, 0);
+                                    true
+                                } else {
                                 let check_reductions =
                                     dreamvm_gc::literal_area_gc_need_check_reductions(
                                         need.semantic_words_scanned,
                                         dreamvm_interp::LatencyPolicy::SLOT_BUDGET as u32,
                                     );
+                                if !process.persistent_literal_release_gc_need_fits(check_reductions) {
+                                    process.defer_persistent_literal_release_gc_need();
+                                    return (false, None, None, false, false);
+                                }
                                 process.record_persistent_literal_release_gc_need(
                                     need.needs_gc,
                                     check_reductions,
                                 );
                                 need.needs_gc
+                                }
                             };
                             if needs_gc {
                                 process.request_gc(dreamvm_process::GcRequest::Major);
@@ -1162,7 +1174,7 @@ impl ProcessKernel {
             return SelectedSignalDrainOutcome::Terminated;
         }
         self.with_resident_mut(pid, |process| process.begin_signal_invocation(limit));
-        let mut budget_yield = None;
+        let mut budget_yield = false;
         self.drain_native_process_signals_with_service_budget(
             pid,
             true,
@@ -1174,8 +1186,8 @@ impl ProcessKernel {
         );
         if self.resident_has_pending_owner_exit(pid) || !self.resident_is_alive(pid) {
             SelectedSignalDrainOutcome::Terminated
-        } else if let Some(yielded) = budget_yield {
-            SelectedSignalDrainOutcome::BudgetYield(yielded)
+        } else if budget_yield {
+            SelectedSignalDrainOutcome::BudgetYield
         } else if self
             .with_resident(pid, |process| {
                 process.has_pending_signals() || process.resident_signal_fold_request().is_some()
@@ -2948,7 +2960,7 @@ impl ProcessKernel {
     ) -> bool {
         #[cfg(feature = "beam")]
         {
-            let mut budget_yield = None;
+            let mut budget_yield = false;
             return self.drain_native_process_signals_with_service_budget(
                 resident_pid,
                 allow_selected_system_task_service,
@@ -2978,7 +2990,7 @@ impl ProcessKernel {
             &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
         >,
         #[cfg(feature = "beam")] invocation_limit: Option<dreamvm_process::SignalInvocationLimit>,
-        #[cfg(feature = "beam")] budget_yield: &mut Option<dreamvm_process::SignalInvocationYield>,
+        #[cfg(feature = "beam")] budget_yield: &mut bool,
     ) -> bool {
         #[cfg(feature = "beam")]
         if self.gc_source_is_frozen(resident_pid)
@@ -3126,7 +3138,7 @@ impl ProcessKernel {
                 // during the preceding iteration. Bind the same Task limit
                 // lazily, then test the post-signal boundary before another
                 // eligible front is consumed.
-                if let Some(yielded) = self
+                if self
                     .with_resident_mut(pid, |process| {
                         process.begin_signal_invocation(invocation_limit);
                         process.signal_invocation_yield(
@@ -3134,9 +3146,9 @@ impl ProcessKernel {
                             process.inbox.has_private_receive_candidate(),
                         )
                     })
-                    .flatten()
+                    .unwrap_or(false)
                 {
-                    *budget_yield = Some(yielded);
+                    *budget_yield = true;
                     break;
                 }
             }

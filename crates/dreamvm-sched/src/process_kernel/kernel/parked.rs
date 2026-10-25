@@ -2735,6 +2735,9 @@ impl ProcessKernel {
                         if process.has_deferred_message_builders() {
                             return None;
                         }
+                        let has_following_entry =
+                            process.persistent_literal_release_has_following_entry();
+                        process.begin_persistent_literal_release_semantic_slice(has_following_entry);
                         let scan = process.persistent_literal_release_scan_state()?;
                         let source = process.ready_persistent_literal_release()?.clone();
                         let mut messages = Vec::new();
@@ -2847,23 +2850,34 @@ impl ProcessKernel {
                                 Ok(need) => need,
                                 Err(_) => return None,
                             };
-                            if need.clear_fvalue {
-                                assert!(
-                                    task.interp.clear_exception_after_literal_gc_need_check(),
-                                    "a matching fvalue root retains its resident exception holder"
-                                );
-                            }
-                            let check_reductions =
-                                dreamvm_gc::literal_area_gc_need_check_reductions(
-                                    need.semantic_words_scanned,
-                                    dreamvm_interp::LatencyPolicy::SLOT_BUDGET as u32,
-                                );
                             let process = resident.process_mut();
-                            process.record_persistent_literal_release_gc_need(
-                                need.needs_gc,
-                                check_reductions,
-                            );
-                            need.needs_gc
+                            if need.maximum_semantic_words > 4_000 * 512 {
+                                process.record_persistent_literal_release_gc_need(true, 0);
+                                true
+                            } else {
+                                let check_reductions =
+                                    dreamvm_gc::literal_area_gc_need_check_reductions(
+                                        need.semantic_words_scanned,
+                                        dreamvm_interp::LatencyPolicy::SLOT_BUDGET as u32,
+                                    );
+                                if !process
+                                    .persistent_literal_release_gc_need_fits(check_reductions)
+                                {
+                                    process.defer_persistent_literal_release_gc_need();
+                                    return None;
+                                }
+                                if need.clear_fvalue {
+                                    assert!(
+                                        task.interp.clear_exception_after_literal_gc_need_check(),
+                                        "a matching fvalue root retains its resident exception holder"
+                                    );
+                                }
+                                process.record_persistent_literal_release_gc_need(
+                                    need.needs_gc,
+                                    check_reductions,
+                                );
+                                need.needs_gc
+                            }
                         };
                         if !needs_gc {
                             let process = resident.process();

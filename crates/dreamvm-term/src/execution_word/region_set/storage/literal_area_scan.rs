@@ -151,12 +151,15 @@ impl RegionSetOwner {
     ///
     /// The receipt is source-qualified and survives fitting appends. Relocation
     /// advances the owner layout generation, making an old receipt stale.
+    /// The maximum-work pass counts checked extents without inspecting their
+    /// area references; the ordered first-hit pass enables that inspection.
     #[doc(hidden)]
     pub fn inspect_literal_area_fragment_span(
         &self,
         lease: &crate::SchedulerTermLease,
         fragment: &RegionSetLiteralAreaFragmentSpan,
         area: &crate::ResidentLiteralArea,
+        check_references: bool,
     ) -> Result<RegionSetLiteralAreaFragmentScan, RegionSetCollectionRejection> {
         self.root_scan_identity(lease)
             .map_err(RegionSetCollectionRejection::TermDomain)?;
@@ -216,7 +219,7 @@ impl RegionSetOwner {
                     object_end,
                     area,
                     &is_area_reference,
-                    !result.references_area,
+                    check_references && !result.references_area,
                 )?;
                 result.semantic_words = result
                     .semantic_words
@@ -252,7 +255,7 @@ impl RegionSetOwner {
                         .map_err(|_| RegionSetCollectionRejection::OwnerStorageInvariant)?,
                 )
                 .ok_or(RegionSetCollectionRejection::OwnerStorageInvariant)?;
-            if !result.references_area {
+            if check_references && !result.references_area {
                 result.references_area =
                     cold_allocation_contains_area_reference(&source, index, &is_area_reference)?;
             }
@@ -270,6 +273,10 @@ pub struct RegionSetLiteralAreaGcNeed {
     pub needs_gc: bool,
     /// Complete semantic words charged through the first matching span.
     pub semantic_words_scanned: u64,
+    /// OTP's precheck bound over every eligible semantic span, before the
+    /// first-hit scan stops. More than CONTEXT_REDS scan units selects the
+    /// check-GC reply without running the reference check.
+    pub maximum_semantic_words: u64,
     /// Whether the matching `fvalue(1)` should be cleared before continuing.
     pub clear_fvalue: bool,
 }
@@ -285,6 +292,7 @@ impl LiteralAreaGcNeedScan {
             receipt: RegionSetLiteralAreaGcNeed {
                 needs_gc: true,
                 semantic_words_scanned: 0,
+                maximum_semantic_words: 0,
                 clear_fvalue: false,
             },
         }
@@ -354,6 +362,14 @@ impl RegionSetOwner {
         let source = LiveB5Source::open(self).map_err(map_production_collection_rejection)?;
         let is_area_reference = |word| word_refers_to_literal_area(&source, word, area);
         let mut scan = LiteralAreaGcNeedScan::default();
+        scan.receipt.maximum_semantic_words =
+            inspect_literal_area_maximum_words(self, lease, roots, &source, area)?;
+        // OTP selects check_gc from the maximum-work estimate before touching
+        // fvalue or running the first-hit area-reference scan.
+        if scan.receipt.maximum_semantic_words > 4_000 * 512 {
+            scan.receipt.needs_gc = true;
+            return Ok(scan.finish());
+        }
 
         if !inspect_root_phase(
             roots,
@@ -381,6 +397,7 @@ impl RegionSetOwner {
             area,
             &is_area_reference,
             &mut scan,
+            true,
         )? {
             return Ok(scan.finish());
         }
@@ -394,7 +411,14 @@ impl RegionSetOwner {
         )? {
             return Ok(scan.finish());
         }
-        if !inspect_owner_heap_span(&source, HeapSpan::Old, area, &is_area_reference, &mut scan)? {
+        if !inspect_owner_heap_span(
+            &source,
+            HeapSpan::Old,
+            area,
+            &is_area_reference,
+            &mut scan,
+            true,
+        )? {
             return Ok(scan.finish());
         }
         if !inspect_root_phase(
@@ -411,7 +435,7 @@ impl RegionSetOwner {
             RegionSetLiteralAreaGcNeedRootSpan::MbufFragment,
             RegionSetLiteralAreaGcNeedRootSpan::MatchedMessageFragment,
         ] {
-            if !inspect_fragment_phase(self, lease, roots, span, area, &mut scan)? {
+            if !inspect_fragment_phase(self, lease, roots, span, area, &mut scan, true)? {
                 return Ok(scan.finish());
             }
         }
@@ -427,6 +451,62 @@ impl RegionSetOwner {
         }
         Ok(scan.finish())
     }
+}
+
+fn inspect_literal_area_maximum_words(
+    owner: &RegionSetOwner,
+    lease: &crate::SchedulerTermLease,
+    roots: &impl RegionSetLiteralAreaGcNeedRootSource,
+    source: &LiveB5Source<'_>,
+    area: &crate::ResidentLiteralArea,
+) -> Result<u64, RegionSetCollectionRejection> {
+    let no_reference = |_| false;
+    let mut scan = LiteralAreaGcNeedScan::default();
+    for span in [
+        RegionSetLiteralAreaGcNeedRootSpan::Fvalue,
+        RegionSetLiteralAreaGcNeedRootSpan::Stack,
+    ] {
+        inspect_root_phase(
+            roots,
+            span,
+            &no_reference,
+            &mut scan,
+            true,
+            span == RegionSetLiteralAreaGcNeedRootSpan::Fvalue,
+        )?;
+    }
+    inspect_owner_heap_span(
+        source,
+        HeapSpan::Young,
+        area,
+        &no_reference,
+        &mut scan,
+        false,
+    )?;
+    inspect_root_phase(
+        roots,
+        RegionSetLiteralAreaGcNeedRootSpan::AbandonedHeap,
+        &no_reference,
+        &mut scan,
+        false,
+        false,
+    )?;
+    inspect_owner_heap_span(source, HeapSpan::Old, area, &no_reference, &mut scan, false)?;
+    inspect_root_phase(
+        roots,
+        RegionSetLiteralAreaGcNeedRootSpan::Dictionary,
+        &no_reference,
+        &mut scan,
+        true,
+        false,
+    )?;
+    for span in [
+        RegionSetLiteralAreaGcNeedRootSpan::MbufFragment,
+        RegionSetLiteralAreaGcNeedRootSpan::MatchedMessageFragment,
+    ] {
+        inspect_fragment_phase(owner, lease, roots, span, area, &mut scan, false)?;
+    }
+    Ok(scan.finish().semantic_words_scanned)
 }
 
 fn word_refers_to_literal_area(
@@ -498,6 +578,7 @@ fn inspect_fragment_phase(
     span: RegionSetLiteralAreaGcNeedRootSpan,
     area: &crate::ResidentLiteralArea,
     scan: &mut LiteralAreaGcNeedScan,
+    check_references: bool,
 ) -> Result<bool, RegionSetCollectionRejection> {
     let count = roots
         .span_count(span)
@@ -506,14 +587,19 @@ fn inspect_fragment_phase(
         let (fragment, retained_words) = roots
             .fragment_span(span, ordinal)
             .ok_or(RegionSetCollectionRejection::LiteralRootSpanUnavailable { span, ordinal })?;
-        let observed = owner.inspect_literal_area_fragment_span(lease, fragment, area)?;
+        let observed =
+            owner.inspect_literal_area_fragment_span(lease, fragment, area, check_references)?;
         if observed.semantic_words
             != u64::try_from(retained_words)
                 .map_err(|_| RegionSetCollectionRejection::OwnerStorageInvariant)?
         {
             return Err(RegionSetCollectionRejection::OwnerStorageInvariant);
         }
-        if !scan.span(observed.semantic_words, observed.references_area, false)? {
+        if !scan.span(
+            observed.semantic_words,
+            check_references && observed.references_area,
+            false,
+        )? {
             return Ok(false);
         }
     }
@@ -526,6 +612,7 @@ fn inspect_owner_heap_span(
     area: &crate::ResidentLiteralArea,
     is_area_reference: &impl Fn(crate::ExecutionWord) -> bool,
     scan: &mut LiteralAreaGcNeedScan,
+    check_references: bool,
 ) -> Result<bool, RegionSetCollectionRejection> {
     let mut semantic_words = 0u64;
     let mut found = false;
@@ -567,7 +654,7 @@ fn inspect_owner_heap_span(
                 object_end,
                 area,
                 is_area_reference,
-                !found,
+                check_references && !found,
             )?;
             semantic_words = semantic_words
                 .checked_add(
@@ -606,7 +693,7 @@ fn inspect_owner_heap_span(
                     .map_err(|_| RegionSetCollectionRejection::OwnerStorageInvariant)?,
             )
             .ok_or(RegionSetCollectionRejection::OwnerStorageInvariant)?;
-        if !found {
+        if check_references && !found {
             found = cold_allocation_contains_area_reference(source, index, is_area_reference)?;
         }
     }
@@ -820,6 +907,7 @@ mod tests {
             RegionSetLiteralAreaGcNeed {
                 needs_gc: false,
                 semantic_words_scanned: 1,
+                maximum_semantic_words: 0,
                 clear_fvalue: false,
             }
         );
@@ -836,6 +924,7 @@ mod tests {
             RegionSetLiteralAreaGcNeed {
                 needs_gc: true,
                 semantic_words_scanned: 53,
+                maximum_semantic_words: 0,
                 clear_fvalue: true,
             }
         );
@@ -853,6 +942,7 @@ mod tests {
             RegionSetLiteralAreaGcNeed {
                 needs_gc: true,
                 semantic_words_scanned: 1 + 512 + 513,
+                maximum_semantic_words: 0,
                 clear_fvalue: false,
             }
         );
@@ -865,6 +955,7 @@ mod tests {
             RegionSetLiteralAreaGcNeed {
                 needs_gc: true,
                 semantic_words_scanned: 0,
+                maximum_semantic_words: 0,
                 clear_fvalue: false,
             }
         );
