@@ -1058,75 +1058,6 @@ impl HamtFragmentDomain {
         (sealed, weak)
     }
 
-    fn sealed_nested_flat_maps(&self) -> (SealedUniqueFragment, Weak<()>) {
-        let proof = execution_word_proof();
-        let segment = SegmentId::new(1).unwrap();
-        let structural = proof.structural_fragment_segment(
-            segment,
-            WordCount::new(12).unwrap(),
-            vec![
-                proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
-                proof.fragment_small(1).unwrap(),
-                proof.fragment_header(ObjectKind::FlatMap, 3).unwrap(),
-                FragmentStorageWord::from_region_set_scalar(1),
-                proof.fragment_local(
-                    FragmentReferenceKind::Boxed,
-                    segment,
-                    WordOffset::new(0).unwrap(),
-                ),
-                proof.fragment_small(10).unwrap(),
-                proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
-                proof.fragment_local(
-                    FragmentReferenceKind::Boxed,
-                    segment,
-                    WordOffset::new(2).unwrap(),
-                ),
-                proof.fragment_header(ObjectKind::FlatMap, 3).unwrap(),
-                FragmentStorageWord::from_region_set_scalar(1),
-                proof.fragment_local(
-                    FragmentReferenceKind::Boxed,
-                    segment,
-                    WordOffset::new(6).unwrap(),
-                ),
-                proof.fragment_small(30).unwrap(),
-            ],
-            vec![
-                proof
-                    .fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
-                proof.fragment_object_start(
-                    WordOffset::new(2).unwrap(),
-                    FragmentObjectShape::FlatMap,
-                ),
-                proof
-                    .fragment_object_start(WordOffset::new(6).unwrap(), FragmentObjectShape::Tuple),
-                proof.fragment_object_start(
-                    WordOffset::new(8).unwrap(),
-                    FragmentObjectShape::FlatMap,
-                ),
-            ],
-        );
-        let root = proof.fragment_root_location(
-            FragmentRootShape::Boxed,
-            segment,
-            WordOffset::new(8).unwrap(),
-        );
-        let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
-        let drop_probe = Arc::new(());
-        let weak = Arc::downgrade(&drop_probe);
-        candidate.install_drop_probe(drop_probe);
-        let (storage, _) = candidate.seal().unwrap().into_parts();
-        let sealed = self
-            .fragment_domain
-            .begin_local(
-                storage,
-                self.fragment_domain.empty_local_manifest().unwrap(),
-            )
-            .unwrap()
-            .seal()
-            .unwrap();
-        (sealed, weak)
-    }
-
     fn sealed_nested_structural_map_chain(
         &self,
         shape: FragmentObjectShape,
@@ -8674,7 +8605,6 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             };
             assert_eq!(result_root_ordinal, 1);
             assert!(!retirement_incident);
-            value = rewritten_existing_roots[0];
             message = rewritten_existing_roots[result_root_ordinal];
             let source = LiveB5Source::open(&owner).unwrap();
             let DecodedExecutionWord::Direct(reference) = message.decode().unwrap() else {
@@ -8691,11 +8621,13 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                 view.kind(),
                 DirectMapAllocationKind::HamtHead { map_size: 33, .. }
             ));
+            drop(source);
 
             // The update above promotes an ordinary resident map. Detach that
-            // exact HAMT and re-admit it as an incoming Message so its actual
-            // copied allocation carries the message fragment receipt scanned
-            // below.
+            // exact HAMT, close its sender, and install it in a fresh owner as
+            // an incoming Message. This gives the scan the actual copied
+            // allocation receipt without leaving the promoted source graph in
+            // the receiver as garbage.
             let detached = owner
                 .detach_fragment_root_batch(&domain.lease, &[message])
                 .unwrap();
@@ -8706,6 +8638,8 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                 .into_terms()
                 .next()
                 .expect("the promoted HAMT has one detached root");
+            owner.close();
+            owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
             let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
                 vec![owned],
                 |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
@@ -8715,15 +8649,11 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             let mut imported = owner
                 .install_prepared_same_vm_owned_term_import_batch(
                     &domain.lease,
-                    vec![value, message].into_boxed_slice(),
+                    Box::new([]),
                     prepared,
                     RegionSetFragmentInstallVHeapBase::default(),
                 )
                 .unwrap();
-            if let Some(roots) = imported.rewritten_existing_roots.as_ref() {
-                value = roots[0];
-                message = roots[1];
-            }
             message = imported.exported_roots[0];
             fragment_span = imported.fragment_span;
             fragment_words = if imported.report.placed_in_fragment {
@@ -8732,6 +8662,22 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                 0
             };
             drop(std::mem::take(&mut imported.literal_area_admissions));
+            let key_zero = ExecutionWord::small(0).unwrap();
+            let mut retained_value = None;
+            owner
+                .with_owner_term_ref(message, |map| {
+                    map.visit_map_entries(|key, field| {
+                        if key.word == key_zero {
+                            retained_value = Some(field.word);
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .unwrap();
+                })
+                .unwrap();
+            value = retained_value.expect("the copied HAMT retains key zero's literal value");
         }
         let mut roots = [message, value, message];
         if kind == 4 {

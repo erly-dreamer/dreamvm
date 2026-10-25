@@ -123,39 +123,6 @@ pub(in crate::execution_word) fn arm_fault(fault: PersistentMapFault) {
 }
 
 #[cfg(test)]
-impl CanonicalFragmentMapScheduleReport {
-    pub(in crate::execution_word) const fn schedule_inline_bytes(self) -> usize {
-        self.schedule_inline_bytes
-    }
-
-    pub(in crate::execution_word) const fn builder_control_inline_bytes(self) -> usize {
-        self.builder_control_inline_bytes
-    }
-
-    pub(in crate::execution_word) const fn map_count(self) -> usize {
-        self.map_count
-    }
-
-    pub(in crate::execution_word) const fn pair_count(self) -> usize {
-        self.pair_count
-    }
-
-    pub(in crate::execution_word) const fn simultaneous_peak_known_payload_bytes(self) -> u64 {
-        self.simultaneous_peak_known_payload_bytes
-    }
-
-    pub(in crate::execution_word) const fn builder_map_capacity(self) -> usize {
-        self.builder_map_capacity
-    }
-
-    pub(in crate::execution_word) const fn unavailable_axes_are_explicit(self) -> bool {
-        self.hash_table_bucket_bytes.is_none()
-            && self.allocator_header_bytes.is_none()
-            && self.rss_bytes.is_none()
-    }
-}
-
-#[cfg(test)]
 pub(super) fn exact_semantic_hash_with_limit<Source>(
     routing: &FixedMapKeyState,
     source: &Source,

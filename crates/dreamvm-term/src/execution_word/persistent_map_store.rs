@@ -2858,11 +2858,6 @@ fn compare_fragment_locus(left: ResolvedFragmentRoot, right: ResolvedFragmentRoo
 }
 
 impl CanonicalFragmentMapSchedule {
-    #[cfg(test)]
-    pub(super) fn report(&self) -> CanonicalFragmentMapScheduleReport {
-        self.report
-    }
-
     pub(super) fn belongs_to(&self, identity: UniqueFragmentIdentity) -> bool {
         self.identity == identity
     }
@@ -3384,11 +3379,6 @@ impl CanonicalFragmentMapSchedule {
 impl CanonicalFragmentMapScheduleReport {
     pub(super) const fn retained_known_payload_bytes(self) -> u64 {
         self.retained_known_payload_bytes
-    }
-
-    #[cfg(test)]
-    pub(super) const fn retained_known_allocations(self) -> u64 {
-        self.retained_known_allocations
     }
 }
 

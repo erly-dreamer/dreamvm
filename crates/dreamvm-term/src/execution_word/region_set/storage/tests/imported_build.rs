@@ -5299,6 +5299,7 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
         )
         .unwrap();
     cohort.enable_literal_area_admission_for_test();
+    let activated = domain.lease.fragment_lifecycle_snapshot_for_test();
     let fixture = binary_graph_fixture(&domain);
     let descriptor = LiveB5Source::open(&fixture.owner).unwrap().descriptor;
     let grown = match fixture.owner.grow_stopped(
@@ -5382,6 +5383,7 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
     else {
         panic!("a live empty module map keeps its exact literal-area coordinate")
     };
+    let area_record_index = usize::try_from(reference.owner_slot() - 1).unwrap();
     let (_, area) = source
         .literal_area_binding(reference, RelocationWordLocation::Root(0))
         .unwrap();
@@ -5411,8 +5413,8 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
     drop(std::mem::take(&mut commit.literal_area_admissions));
     drop(source);
     let prepared = prepare_module_literal_batch(&cohort, &[0], &domain.lease);
-    // Leave the admitted source as the final literal owner so the fault
-    // observes retirement inside the selected installation terminal.
+    // The owner binding remains the source owner when the second alias is
+    // imported, so its retirement fault is consumed at final owner teardown.
     drop(cohort);
     assert_eq!(
         domain
@@ -5422,9 +5424,9 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
         lifecycle_before.live_registrations + 1,
         "the owner binding keeps its original literal source alive"
     );
-    // Native execution checks the contained panic incident. Strict Miri
-    // checks actual final-source release without its intentionally
-    // forgotten panic payload triggering the interpreter's leak check.
+    // Native execution checks the contained panic incident at the final
+    // descriptor terminal. Strict Miri checks actual source release without
+    // its intentionally forgotten panic payload triggering the leak check.
     let faults = if cfg!(miri) {
         OwnedTermImportBatchFaultSelector::default()
     } else {
@@ -5432,7 +5434,7 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
             FragmentHeapCopyFaultPoint::PanicOnSourceRetirement,
         ))
     };
-    let next = owner
+    let mut next = owner
         .install_prepared_same_vm_module_literal_batch_inner(
             &domain.lease,
             roots,
@@ -5447,16 +5449,46 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
     // The same activated literal origin preserves its existing alias.
     assert_eq!(next.exported_roots[0], commit.exported_roots[0]);
     assert_eq!(owner_projection_state(&owner), after);
-    assert_eq!(next.retirement_incident, !cfg!(miri));
+    assert!(!next.retirement_incident);
     for root in [commit.exported_roots[0], next.exported_roots[0]] {
         owner.with_owner_term_ref(root, |_| ()).unwrap();
     }
+    assert_eq!(
+        domain
+            .lease
+            .fragment_lifecycle_snapshot_for_test()
+            .live_registrations,
+        lifecycle_before.live_registrations + 1,
+        "the resident area binding remains the final source owner"
+    );
+    drop(std::mem::take(&mut next.literal_area_admissions));
+    assert_eq!(
+        domain
+            .lease
+            .fragment_lifecycle_snapshot_for_test()
+            .live_registrations,
+        lifecycle_before.live_registrations + 1,
+        "dropping the second import guard cannot retire the resident binding"
+    );
+    // The resident binding is the final source owner. Exercise the core's
+    // actual contained record-retirement boundary before closing the empty
+    // owner shell.
+    let final_incident = owner
+        .core
+        .as_deref_mut()
+        .expect("the owner retains its core until close")
+        .retire_records();
+    assert_eq!(
+        final_incident,
+        (!cfg!(miri)).then_some(B5RetirementIncident::Descriptor(area_record_index))
+    );
     owner.close();
     let retired = domain.lease.fragment_lifecycle_snapshot_for_test();
     assert_eq!(
         retired.live_registrations,
         lifecycle_before.live_registrations
     );
+    assert_eq!(retired.retirements, activated.retirements + 1);
 }
 
 #[test]

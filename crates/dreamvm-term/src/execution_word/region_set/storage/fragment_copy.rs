@@ -1552,31 +1552,6 @@ impl FragmentCopyPlan {
         not(test),
         expect(dead_code, reason = "exercised only by the dreamvm-term tests")
     )]
-    pub(super) fn prepare(
-        source: &FragmentHeapCopySource,
-        first_direct_index: usize,
-        first_descriptor_slot: usize,
-        copy_faults: &FragmentHeapCopyFaultSelector,
-    ) -> Result<Self, FragmentHeapCopyRejection> {
-        Self::prepare_with_map_mode(
-            source,
-            first_direct_index,
-            first_descriptor_slot,
-            copy_faults,
-            FragmentCopyMapMode::Canonical,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )?
-        .ok_or(FragmentHeapCopyRejection::InvalidReference)
-    }
-
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "exercised only by the dreamvm-term tests")
-    )]
     pub(super) fn prepare_module_literal(
         source: &FragmentHeapCopySource,
         first_direct_index: usize,
@@ -5441,9 +5416,6 @@ pub(super) enum FragmentHeapCopyFaultPoint {
     AfterMagicPrepared,
     BeforeNativeRecordSourceChildrenBox,
     BeforeNativeRecordDestinationChildrenBox,
-    BeforeFlatMapSourceChildrenBox,
-    BeforeFlatMapDestinationChildrenBox,
-    AfterImportedFlatMapChild { map: usize, child: usize },
     BeforeFunSourceChildrenBox,
     BeforeFunDestinationChildrenBox,
     AfterImportedFunChild { fun: usize, child: usize },
