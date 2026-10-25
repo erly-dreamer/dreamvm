@@ -339,6 +339,8 @@ fn finish_exact_box<T>(values: Vec<T>, expected: usize) -> Result<Box<[T]>, Vec<
 // and escaping root owners remain on their original ownership routes.
 type BuildVec<T> = ControlVec<T, OriginAllocator>;
 type BuildBox<T> = ControlBox<[T], OriginAllocator>;
+type RegionSetFragmentSpanPreparer<'a> = dyn FnMut(&RegionSetLiteralAreaFragmentSpan, usize) -> Result<(), RegionSetTermBuildRejection>
+    + 'a;
 
 fn has_exact_build_capacity<T>(values: &BuildVec<T>, expected: usize) -> bool {
     #[cfg(test)]
@@ -3807,9 +3809,6 @@ pub enum TermBuildRootMapRejection {
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum TermBuildPlanPreparationRejection<ResolveError> {
-    /// Cohort outputs require existing inventoried source pins, not fused imports.
-    CohortImportedSource,
-
     /// The local root cohort and scheduler inventory map disagree.
     RootMapArity {
         /// Root count declared by the semantic plan.
@@ -4395,6 +4394,8 @@ pub struct RegionSetTermBuildCommit {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct RegionSetImportedTermBuildCommit {
+    /// Ordered transaction outputs, present only for a cohort plan.
+    pub cohort_outputs: Option<Box<[ExecutionWord]>>,
     /// Rewritten complete preexisting roots after the sole owner replacement.
     pub rewritten_existing_roots: Box<[ExecutionWord]>,
     /// Exact destination-owned enclosing result root.
@@ -7072,6 +7073,7 @@ struct MultiFragmentHeapCopySuccess {
     owner: RegionSetOwner,
     existing_roots: Box<[ExecutionWord]>,
     exported_roots: Box<[ExecutionWord]>,
+    cohort_outputs: Option<Box<[ExecutionWord]>>,
     source_root_counts: Box<[usize]>,
     imported_binary_vheap: B5BinaryVHeapScan,
     replacement_young_binary_words: usize,
@@ -11376,6 +11378,10 @@ impl RegionSetOwner {
     /// Resume the original frozen mark trace with current exact carrier loans.
     /// The source and every root must remain quiescent since first admission.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original deferred trace without allocating or changing its custody"
+    )]
     pub fn resume_deferred_collection_with_layout_and_fragments(
         &mut self,
         lease: &SchedulerTermLease,
@@ -11979,8 +11985,7 @@ impl RegionSetOwner {
                 Err(
                     TermBuildPlanPreparationRejection::RootMapArity { .. }
                     | TermBuildPlanPreparationRejection::AtomIdentity
-                    | TermBuildPlanPreparationRejection::ImmediateWord(_)
-                    | TermBuildPlanPreparationRejection::CohortImportedSource,
+                    | TermBuildPlanPreparationRejection::ImmediateWord(_),
                 ) => {
                     return Err(reject(
                         existing_roots,
@@ -14420,6 +14425,7 @@ impl RegionSetOwner {
         resolve_term_build_cohort_outputs(
             &mut plan,
             existing_roots,
+            &[],
             &source,
             draft.core(),
             source.descriptor.young_len,
@@ -17479,6 +17485,7 @@ fn map_term_build_fragment_rejection(
 fn resolve_term_build_cohort_outputs(
     plan: &mut PreparedTermBuild,
     roots: &[ExecutionWord],
+    imported_roots: &[ExecutionWord],
     source: &LiveB5Source<'_>,
     destination_base: &RegionSetCore,
     first_direct_index: usize,
@@ -17501,7 +17508,7 @@ fn resolve_term_build_cohort_outputs(
             *slot = resolve_term_build_value(
                 plan,
                 roots,
-                &[],
+                imported_roots,
                 value,
                 source,
                 destination_base,
@@ -19233,6 +19240,16 @@ fn initialize_term_build_nodes(
             }
         }
     }
+    resolve_term_build_cohort_outputs(
+        plan,
+        existing_roots,
+        imported_module_literals,
+        source,
+        draft.core(),
+        first_direct_index,
+        first_descriptor_index,
+        work,
+    )?;
     resolve_term_build_value(
         plan,
         existing_roots,
@@ -22194,22 +22211,22 @@ fn seal_region_set_detach_borrowed_source(
                         )
                         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
                         for key_or_value in [1, 0] {
-                            if key_or_value == 0 {
-                                if let Some(offset) = keys_offset {
-                                    starts.push(FragmentObjectStart::from_region_set_detach(
-                                        offset,
-                                        FragmentObjectShape::Tuple,
-                                    ));
-                                    words.push(
-                                        FragmentStorageWord::from_region_set_header(
-                                            ObjectKind::Tuple,
-                                            u64::try_from(pair_count).map_err(|_| {
-                                                RegionSetFragmentDetachRejection::Capacity
-                                            })?,
-                                        )
-                                        .map_err(RegionSetFragmentDetachRejection::Word)?,
-                                    );
-                                }
+                            if key_or_value == 0
+                                && let Some(offset) = keys_offset
+                            {
+                                starts.push(FragmentObjectStart::from_region_set_detach(
+                                    offset,
+                                    FragmentObjectShape::Tuple,
+                                ));
+                                words.push(
+                                    FragmentStorageWord::from_region_set_header(
+                                        ObjectKind::Tuple,
+                                        u64::try_from(pair_count).map_err(|_| {
+                                            RegionSetFragmentDetachRejection::Capacity
+                                        })?,
+                                    )
+                                    .map_err(RegionSetFragmentDetachRejection::Word)?,
+                                );
                             }
                             for pair in 0..pair_count {
                                 let child_index = pair * 2 + key_or_value;
@@ -23985,6 +24002,10 @@ fn trace_direct_map_fields(
 /// Mark and visit typed private map allocations without manufacturing public
 /// ExecutionWords for their starts. Public fields join the ordinary trace
 /// queue, while private links remain source-qualified work.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "private-root tracing keeps its queue, identity marks, bound, and census inputs explicit"
+)]
 fn extend_b5_private_map_roots(
     source: &LiveB5Source<'_>,
     reachability: &mut B5Reachability,

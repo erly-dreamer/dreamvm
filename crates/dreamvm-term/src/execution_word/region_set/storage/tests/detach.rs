@@ -2570,7 +2570,6 @@ fn module_literal_area_binds_all_public_roots_through_one_cold_record() {
     }
     assert!(binding_slot.is_some());
     assert_eq!(root_offsets.len(), literals.len());
-    drop(source);
     owner.close();
 }
 
@@ -2676,7 +2675,6 @@ fn literal_area_detach_fixture(
         }
         assert_eq!(offsets.len(), literal_roots);
         assert!(binding_slot.is_some());
-        drop(source);
     }
 
     let plan = PreparedTermBuildPlan::build(literal_roots, |builder, roots| {
@@ -2903,7 +2901,6 @@ fn detached_interior_area_root_reimports_while_live_and_copies_after_close() {
         .expect("the exact interior tuple is a public area object");
     assert!(area.contains_public_root(source_root));
     assert_ne!(Some(source_root), area.root_coordinate(0));
-    drop(source);
 
     let mut detach_owned_root = || {
         source_owner
@@ -2954,7 +2951,6 @@ fn detached_interior_area_root_reimports_while_live_and_copies_after_close() {
             .literal_origins
             .is_empty()
     );
-    drop(live_source);
     drop(std::mem::take(&mut live_commit.literal_area_admissions));
 
     area.close_admission();

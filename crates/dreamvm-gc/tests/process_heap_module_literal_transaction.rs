@@ -222,9 +222,9 @@ fn resident_control_non_value_and_built_tuple_partition_are_owner_bound() {
         .into_parts()
         .0;
     let mut outputs = heap.with_term_scope(|scope| [scope.nil(); 2]);
-    heap.with_term_scope(|mut scope| {
-        scope.unpack_built_tuple_into(built, &mut outputs).unwrap();
-    });
+    // Keep the admission custody with the unpacked roots through their owner-bound check.
+    let _literal_area_admissions = heap
+        .with_term_scope(|mut scope| scope.unpack_built_tuple_into(built, &mut outputs).unwrap());
     heap.with_term_scope(|mut scope| {
         scope
             .with_term_ref_pair(outputs[0], outputs[1], |left, right| {

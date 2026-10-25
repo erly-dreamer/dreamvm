@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::vm_identity::LocalIdentityMaterialization;
+use core::convert::Infallible;
 
 pub(super) fn checked_map_root_kind(
     owner: &RegionSetOwner,
@@ -38,6 +39,150 @@ pub(super) fn checked_map_root_kind(
         }
         _ => panic!("a selected map root is a checked direct or literal-area object"),
     }
+}
+
+#[test]
+fn fused_owned_build_publishes_source_free_cohort_in_order() {
+    let domain = Domain::new();
+    let plan = PreparedTermBuildCohortPlan::build(0, |builder, _| {
+        let seven = builder.small(7)?;
+        let nine = builder.small(9)?;
+        let first = builder.tuple(&[seven])?;
+        let second = builder.tuple(&[nine])?;
+        builder.select_cohort_results(&[first, second, first])
+    })
+    .unwrap()
+    .into_transaction_plan()
+    .prepare_same_vm_owned_term_term_build_recoverable(
+        Vec::new(),
+        |_| -> Result<AtomIndex, Infallible> {
+            unreachable!("the source-free cohort contains no atoms")
+        },
+    )
+    .unwrap();
+    let (plan, retained_owned, retained_plan) = plan.into_parts();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let commit = owner
+        .install_prepared_same_vm_owned_term_term_build(
+            &domain.lease,
+            Box::new([]),
+            plan,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let outputs = commit.cohort_outputs.unwrap();
+    assert_eq!(outputs.len(), 3);
+    assert_eq!(commit.exported_root, outputs[0]);
+    assert_eq!(outputs[0], outputs[2]);
+    assert_ne!(outputs[0], outputs[1]);
+    for (word, expected) in outputs[..2].iter().copied().zip([7, 9]) {
+        owner
+            .with_owner_term_ref(word, |tuple| {
+                tuple
+                    .with_tuple_element(0, |value| assert_eq!(value.as_small(), Some(expected)))
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+    }
+    drop((retained_owned, retained_plan));
+    owner.close();
+}
+
+#[test]
+fn fused_owned_build_publishes_inherited_cohort_after_atomic_refusal() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let inherited = fragments
+        .sealed_tuple(&[31])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let plan = || {
+        PreparedTermBuildCohortPlan::build(1, |builder, roots| {
+            let inherited = builder.existing(roots.first().unwrap())?;
+            let head = builder.small(47)?;
+            let list = builder.cons(head, inherited)?;
+            let pair = builder.tuple(&[inherited, list])?;
+            builder.select_cohort_results(&[list, pair, inherited, list])
+        })
+        .unwrap()
+        .into_transaction_plan()
+        .prepare_same_vm_owned_term_term_build_recoverable(
+            vec![inherited.clone()],
+            |_| -> Result<AtomIndex, Infallible> {
+                unreachable!("the inherited cohort contains no atoms")
+            },
+        )
+        .unwrap()
+    };
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let before = owner_projection_state(&owner);
+    let (prepared, retry_owned, retry_plan) = plan().into_parts();
+    let refusal = owner
+        .install_prepared_same_vm_owned_term_term_build_with_fault(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+            OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+        )
+        .unwrap_err();
+    assert_eq!(
+        refusal.rejection,
+        RegionSetFragmentInstallRejection::AllocationFailure
+    );
+    assert_eq!(owner_projection_state(&owner), before);
+    let recoverable = retry_plan
+        .prepare_same_vm_owned_term_term_build_recoverable(
+            retry_owned,
+            |_| -> Result<AtomIndex, Infallible> {
+                unreachable!("the inherited cohort contains no atoms")
+            },
+        )
+        .unwrap();
+    let (prepared, retained_owned, retained_plan) = recoverable.into_parts();
+    let commit = owner
+        .install_prepared_same_vm_owned_term_term_build(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let outputs = commit.cohort_outputs.unwrap();
+    assert_eq!(outputs.len(), 4);
+    assert_eq!(commit.exported_root, outputs[0]);
+    assert_eq!(outputs[0], outputs[3]);
+    owner
+        .with_owner_term_ref(outputs[0], |list| {
+            list.with_cons(|head, tail| {
+                assert_eq!(head.as_small(), Some(47));
+                assert_eq!(tail.word, outputs[2]);
+            })
+            .unwrap()
+            .unwrap();
+        })
+        .unwrap();
+    owner
+        .with_owner_term_ref(outputs[1], |pair| {
+            assert_eq!(pair.tuple_element_word(0).unwrap(), Some(outputs[2]));
+            assert_eq!(pair.tuple_element_word(1).unwrap(), Some(outputs[0]));
+        })
+        .unwrap();
+    owner
+        .with_owner_term_ref(outputs[2], |tuple| {
+            tuple
+                .with_tuple_element(0, |value| assert_eq!(value.as_small(), Some(31)))
+                .unwrap()
+                .unwrap();
+        })
+        .unwrap();
+    drop((retained_owned, retained_plan));
+    owner.close();
 }
 
 #[test]
@@ -1601,7 +1746,6 @@ fn module_literal_import_reuses_one_area_binding_across_transactions() {
         1,
         "the first import installs the area's only cold binding"
     );
-    drop(first_source);
 
     let second_commit = owner
         .install_prepared_same_vm_module_literal_batch(
@@ -4149,7 +4293,6 @@ fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
     {
         owner.with_term_ref(&domain.lease, root, |_| ()).unwrap();
     }
-    drop(source);
     let after = domain.lease.fragment_lifecycle_snapshot_for_test();
     assert_eq!(after.live_registrations, before.live_registrations + 1);
     drop(cohort);
@@ -4283,7 +4426,6 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
         };
     assert_root_uses_area(&first_source, first_area, first_commit.exported_roots[0]);
     assert_root_uses_area(&second_source, second_area, second_commit.exported_roots[0]);
-    drop((first_source, second_source));
     let mut roots = vec![first_commit.exported_roots[0]];
     let mut children = [ExecutionWord::nil(); 2];
     first_owner
@@ -5411,7 +5553,6 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
     assert_eq!(commit.report.imported_young_binary_words, 0);
     assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len + 1);
     drop(std::mem::take(&mut commit.literal_area_admissions));
-    drop(source);
     let prepared = prepare_module_literal_batch(&cohort, &[0], &domain.lease);
     // The owner binding remains the source owner when the second alias is
     // imported, so its retirement fault is consumed at final owner teardown.

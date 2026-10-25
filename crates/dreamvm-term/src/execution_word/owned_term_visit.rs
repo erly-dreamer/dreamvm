@@ -711,6 +711,10 @@ enum VisitWork {
     End,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "each HAMT work item keeps its fixed-depth cursor inline instead of allocating"
+)]
 enum BoundedVisitWork {
     Node(PortableNode),
     FragmentChildren {

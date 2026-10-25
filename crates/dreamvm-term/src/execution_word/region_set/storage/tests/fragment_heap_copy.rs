@@ -3679,7 +3679,6 @@ fn fragment_heap_copy_rebuilds_and_retires_ten_thousand_nested_structural_maps()
             _ => unreachable!("the structural-map cohort is exhaustive"),
         }
         assert!(!view.is_private());
-        drop(source);
 
         let descriptor = LiveB5Source::open(&success.owner).unwrap().descriptor;
         let growth = B5Growth {

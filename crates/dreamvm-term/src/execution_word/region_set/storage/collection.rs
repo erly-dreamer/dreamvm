@@ -214,6 +214,10 @@ impl RegionSetOwner {
         clippy::too_many_arguments,
         reason = "one collection accepts original attribution and physical carrier loans"
     )]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the unchanged owner and roots without allocating"
+    )]
     pub(super) fn collect_stopped_inner_with_fragments(
         self,
         lease: Option<&SchedulerTermLease>,
@@ -1322,6 +1326,10 @@ impl RegionSetOwner {
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Minor preparation binds the exact source, roots, retained carriers, and fault control"
+    )]
     fn prepare_in_place_minor_collection(
         lease: Option<&SchedulerTermLease>,
         source: &LiveB5Source<'_>,
@@ -2236,7 +2244,7 @@ fn prepare_retained_fragment_remaps(
         let original = fragments
             .retained_fragment_span(index)
             .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
-        spans.push(original.prepare_collection_remap(source, &destination, collection)?);
+        spans.push(original.prepare_collection_remap(source, destination, collection)?);
     }
     finish_exact_box(spans, count).map_err(|_| B5RelocationRejection::TraversalAllocationFailure)
 }
@@ -2528,6 +2536,10 @@ impl LiteralAreaForwarding {
         self.entries.get(index).copied()
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one forwarding entry keeps its source identity and destination coordinates explicit"
+    )]
     pub(super) fn insert_direct(
         &mut self,
         binding_slot: u32,
@@ -2725,8 +2737,6 @@ impl LiteralAreaForwarding {
                     )
                 {
                     DirectStartMetadata::private_map_allocation(shape, HeapObjectPlacement::Heap)
-                } else if local == 0 {
-                    DirectStartMetadata::heap(shape)
                 } else {
                     DirectStartMetadata::heap(shape)
                 },
@@ -2735,6 +2745,10 @@ impl LiteralAreaForwarding {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each checked public edge carries its source role and collection destination"
+)]
 fn enqueue_public_literal_area_value(
     source: &LiveB5Source<'_>,
     selected: &ResidentLiteralArea,
@@ -2887,6 +2901,10 @@ fn literal_area_cold_record_kind(shape: FragmentObjectShape) -> Option<Descripto
     })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "private map links retain the exact generation and destination context while tracing"
+)]
 fn enqueue_private_literal_map_link(
     source: &LiveB5Source<'_>,
     selected: &ResidentLiteralArea,
@@ -2918,6 +2936,10 @@ fn enqueue_private_literal_map_link(
     )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one checked map allocation carries its source identity and forwarding destination"
+)]
 fn enqueue_literal_map_allocation(
     source: &LiveB5Source<'_>,
     reference: ExternalReference,
@@ -3264,6 +3286,10 @@ fn write_collected_literal_area_binary(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "descriptor relocation keeps its exact source, destination, and fault receipts explicit"
+)]
 fn rewrite_literal_area_descriptor_children(
     view: &literal_area_object::LiteralAreaObjectView<'_>,
     fields: &[FragmentStorageWord],
@@ -3820,6 +3846,10 @@ pub(super) fn rewrite_relocated_direct_map_field(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one selected direct map rewrite applies the exact collection plan and write faults"
+)]
 pub(super) fn rewrite_collected_direct_map_allocation(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
@@ -4175,9 +4205,9 @@ fn retained_semantic_fragment_words(
     while index < source.descriptor.young_len {
         let end = direct_object_end(source, DirectSpace::Young, index)?;
         if direct_marks.get(index).copied() == Some(1)
-            && !literals
+            && literals
                 .as_ref()
-                .is_some_and(|marks| marks.object_marks(DirectSpace::Young)[index] != 0)
+                .is_none_or(|marks| marks.object_marks(DirectSpace::Young)[index] == 0)
         {
             direct_words = direct_words
                 .checked_add(direct_object_heap_words(
@@ -4756,7 +4786,6 @@ impl B5CollectionPlan {
 
     fn direct_words_in(&self, space: DirectSpace) -> Result<usize, B5RelocationRejection> {
         self.direct_plans()
-            .into_iter()
             .filter(|plan| plan.destination_space == space)
             .try_fold(0_usize, |words, plan| {
                 words
@@ -4777,6 +4806,10 @@ impl B5CollectionPlan {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one collection plan binds source reachability, roots, policy, and release inputs before publication"
+    )]
     fn prepare(
         source: &LiveB5Source<'_>,
         reachability: &B5Reachability,
@@ -4863,12 +4896,11 @@ impl B5CollectionPlan {
             .try_fold(0_usize, |offset, plan| offset.checked_add(plan.live_words))
             .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
         let mut ordinary_marks = Vec::new();
-        if !retained_fragment_starts.is_empty() || !retained_fragment_cold.is_empty() {
-            if retained_fragment_starts.len() != source.descriptor.young_len
-                || retained_fragment_cold.len() != source.descriptor.cold_len
-            {
-                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
-            }
+        if (!retained_fragment_starts.is_empty() || !retained_fragment_cold.is_empty())
+            && (retained_fragment_starts.len() != source.descriptor.young_len
+                || retained_fragment_cold.len() != source.descriptor.cold_len)
+        {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
         if !retained_fragment_starts.is_empty() {
             ordinary_marks
@@ -5172,7 +5204,6 @@ impl B5CollectionPlan {
             young_len,
             young_fragment_words: self
                 .direct_plans()
-                .into_iter()
                 .filter(|plan| plan.destination_space == DirectSpace::Young)
                 .try_fold(0_usize, |words, plan| {
                     words.checked_add(plan.fragment_words)
@@ -5379,6 +5410,10 @@ pub(super) fn collected_descriptor_generation(
 }
 
 impl DirectCollectionPlan {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one direct plan binds a source range and marks to its destination and retention policy"
+    )]
     fn prepare(
         source: &LiveB5Source<'_>,
         space: DirectSpace,

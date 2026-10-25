@@ -850,9 +850,7 @@ impl CodeServer {
         }
 
         let code_server_id = self.code_server_identity();
-        for ((module, info, source_path), generation) in
-            candidates.into_iter().zip(generations)
-        {
+        for ((module, info, source_path), generation) in candidates.into_iter().zip(generations) {
             let name = info.name.clone();
             let control = Arc::new(ModuleActivationControl::new());
             tokens.push(StagedModuleToken {
@@ -1242,11 +1240,7 @@ impl CodeServer {
         }
 
         let code_server = self.code_server_identity();
-        for (candidate, literal_publisher) in batch
-            .candidates
-            .iter_mut()
-            .zip(literal_publishers)
-        {
+        for (candidate, literal_publisher) in batch.candidates.iter_mut().zip(literal_publishers) {
             let module = ActivatedExecutionModule::bind_candidate(candidate);
             let callable = Arc::new(CallableGenerationRecord {
                 identity: CallableGenerationIdentity {

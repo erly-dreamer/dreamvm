@@ -2297,11 +2297,17 @@ impl PreparedTermBuildPlan {
             nodes.push(duplicate_node(node)?);
         }
 
-        if self.cohort_outputs.is_some() {
-            return Err(());
-        }
+        let cohort_outputs = self
+            .cohort_outputs
+            .as_ref()
+            .map(|outputs| {
+                Ok::<_, ()>(PreparedTermBuildCohortOutputs {
+                    values: exact_copy_control_box(&outputs.values)?,
+                })
+            })
+            .transpose()?;
         Ok(Self {
-            cohort_outputs: None,
+            cohort_outputs,
             values,
             nodes,
             root: self.root,
@@ -2334,18 +2340,6 @@ impl PreparedTermBuildPlan {
         mut resolve_atom: impl AtomResolver<Error = ResolveError>,
         root_binding: PreparedTermBuildRootBinding,
     ) -> Result<PreparedTermBuild, (Self, TermBuildPlanPreparationRejection<ResolveError>)> {
-        if self.cohort_outputs.is_some()
-            && !matches!(
-                &root_binding,
-                PreparedTermBuildRootBinding::ExistingScratch(_)
-                    | PreparedTermBuildRootBinding::ExistingRange(_)
-            )
-        {
-            return Err((
-                self,
-                TermBuildPlanPreparationRejection::CohortImportedSource,
-            ));
-        }
         if self.local_root_count != root_binding.len() {
             let expected = self.local_root_count;
             return Err((

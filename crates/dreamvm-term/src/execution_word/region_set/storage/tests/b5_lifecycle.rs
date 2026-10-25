@@ -2508,7 +2508,6 @@ fn b5_collection_retains_an_actually_published_literal_area() {
     assert_eq!(original_area.root_count(), 1);
     assert_eq!(original_area.root_semantic_words(0), Some(3));
     assert!(original_area.original_physical_words() > 0);
-    drop(source);
     owner
         .with_owner_term_ref(imported.exported_roots[0], |term| {
             assert_eq!(term.tuple_arity().unwrap(), Some(2));
@@ -2560,7 +2559,6 @@ fn b5_collection_retains_an_actually_published_literal_area() {
             );
         })
         .unwrap();
-    drop(source);
     collected.owner.close();
     drop(version);
 }
@@ -3368,7 +3366,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         DirectMapAllocationKind::FlatMap { pair_count: 2 }
     );
     assert!(!view.is_private());
-    drop(source);
     assert_eq!(
         resident_map_pairs(&owner, direct_map),
         vec![

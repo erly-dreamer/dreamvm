@@ -629,6 +629,11 @@ impl ProcessTermScope<'_> {
     /// # Errors
     ///
     /// Returns a typed source, shape, arity, or child-projection rejection.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the tuple carries attached Fragment words or a Fragment span.
+    /// Use the span-aware variant to return that custody with the outputs.
     pub fn unpack_built_tuple_into<const N: usize>(
         &mut self,
         built: ProcessBuiltTerm,
@@ -716,6 +721,11 @@ impl ProcessTermScope<'_> {
     /// # Errors
     ///
     /// Returns a typed source, shape, arity, or projection rejection.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pair carries attached Fragment words or a Fragment span,
+    /// which this split result cannot carry.
     pub fn split_built_pair(
         &mut self,
         built: ProcessBuiltTerm,
@@ -753,6 +763,11 @@ impl ProcessTermScope<'_> {
     /// # Errors
     ///
     /// Returns a source, tuple-shape, arity, or child-projection rejection.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the tuple carries attached Fragment words or a Fragment span.
+    /// Use the span-aware variant to return that custody with the outputs.
     pub fn unpack_built_tuple_into_slice(
         &mut self,
         built: ProcessBuiltTerm,

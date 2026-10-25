@@ -14,7 +14,7 @@ impl RegionSetOwner {
         let malformed = || RegionSetTermBuildRejection::OwnerStorageInvariant;
         let payload = if first_tuple_child {
             self.with_owner_term_ref_in(None, root, |term| {
-                if !term.tuple_arity()?.is_some_and(|arity| arity != 0) {
+                if term.tuple_arity()?.is_none_or(|arity| arity == 0) {
                     return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
                 }
                 let mut payload = ExecutionWord::nil();
@@ -149,15 +149,17 @@ impl RegionSetOwner {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one term-build commit keeps original roots and independent reservation and observation hooks"
+    )]
     fn install_prepared_term_build_inner(
         &mut self,
         lease: &SchedulerTermLease,
         existing_roots: Box<[ExecutionWord]>,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         mut plan: PreparedTermBuild,
-        mut reserve_fragment_slot: Option<
-            &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
-        >,
+        reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
         mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
         first_tuple_child: bool,
     ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
@@ -290,11 +292,11 @@ impl RegionSetOwner {
             replacement_old_binary_words,
         )?;
         if prepared.fragment_span.is_some()
-            && let Some(reserve) = reserve_fragment_slot.as_deref_mut()
+            && let Some(reserve) = reserve_fragment_slot
         {
             reserve()?;
         }
-        if let Some(visit) = ref_events.as_deref_mut() {
+        if let Some(visit) = ref_events {
             prepared.candidate.visit_prepared_payload_refs(
                 prepared.exported_root,
                 first_tuple_child,
@@ -2065,6 +2067,7 @@ impl RegionSetOwner {
         resolve_term_build_cohort_outputs(
             plan,
             roots,
+            imported_roots,
             source,
             source.core,
             descriptor.young_len,

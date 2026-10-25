@@ -196,6 +196,7 @@ dependencies = [
  "allocator-api2",
  "dreamvm-alloc",
  "dreamvm-term",
+ "triomphe",
 ]
 
 [[package]]

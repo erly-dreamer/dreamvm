@@ -74,9 +74,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             if process.pending_introspect_is_empty() {
                 return None;
             }
-            let inbox_mbuf_words = process
-                .inbox
-                .effective_mbuf_words();
+            let inbox_mbuf_words = process.inbox.effective_mbuf_words();
             gc_info.mbuf_size = gc_info.mbuf_size.max(inbox_mbuf_words);
             let reductions = process.reductions;
             let sensitive = process.flags.sensitive;

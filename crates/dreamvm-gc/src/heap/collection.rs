@@ -700,6 +700,10 @@ impl ProcessTermScope<'_> {
         clippy::type_complexity,
         reason = "the existing complete root inventory carries stable inbox descriptors"
     )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the release transaction keeps its exact lease, area, cursor, budget, carrier reservation and root builder explicit"
+    )]
     pub fn copy_retired_literal_area_messages_lexical<'roots, InventoryError>(
         &mut self,
         lease: &SchedulerTermLease,
@@ -784,6 +788,10 @@ impl ProcessTermScope<'_> {
     #[allow(
         clippy::type_complexity,
         reason = "one implementation joins lexical and native owners to exact message work"
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the release transaction keeps its exact lease, area, cursor, budget, carrier reservation and root builder explicit"
     )]
     fn copy_retired_literal_area_messages_inner<'roots, InventoryError>(
         &mut self,

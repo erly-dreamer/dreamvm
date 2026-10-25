@@ -152,19 +152,18 @@ impl<'a> ExactSource<'a> {
         {
             return Ok(ExactMap::WideFlat(flat));
         }
-        if let ExactObject::Live(SocketMessageObject::Live(live_object)) = object {
-            if let Self::Resident(source) = self
-                && let Some((root, map_size)) = source.live.direct_hamt_root(live_object)?
-            {
-                if map_size != count {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                }
-                return Ok(ExactMap::DirectHamt {
-                    source: &source.live,
-                    root,
-                    pair_count: map_size,
-                });
+        if let ExactObject::Live(SocketMessageObject::Live(live_object)) = object
+            && let Self::Resident(source) = self
+            && let Some((root, map_size)) = source.live.direct_hamt_root(live_object)?
+        {
+            if map_size != count {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
             }
+            return Ok(ExactMap::DirectHamt {
+                source: &source.live,
+                root,
+                pair_count: map_size,
+            });
         }
         match object {
             ExactObject::Persistent(SocketPersistentObject::Map(store), plan) => {
@@ -553,7 +552,10 @@ impl<'a> IndexedEntries<'a> {
 // The fixed HAMT cursor contains its bounded route stack. This enum is used
 // only by actual map traversals, separately from ordinary remainder frames.
 // Keeping the cursor inline avoids an allocation for each visited map.
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the direct HAMT route uses fixed inline storage to avoid per-map allocations"
+)]
 enum ExactEntries<'a> {
     Indexed(IndexedEntries<'a>),
     DirectHamt {
@@ -583,14 +585,14 @@ impl<'a> ExactEntries<'a> {
             } => cursor
                 .next_pair(&source.source, *root)
                 .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
-                .and_then(|pair| {
-                    Ok(pair.map(|[key, value]| {
+                .map(|pair| {
+                    pair.map(|[key, value]| {
                         (
                             ExactNode::ResidentWord(key),
                             ExactNode::ResidentWord(value),
                             None,
                         )
-                    }))
+                    })
                 }),
             Self::Store {
                 entries,
@@ -627,6 +629,10 @@ impl<'a> ExactEntries<'a> {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "direct HAMT candidates retain their fixed-depth route without a lookup allocation"
+)]
 enum ExactCandidates<'a> {
     Store {
         base: OtpHamtBorrowedCandidates<'a, PersistentRoot, PersistentRoot>,

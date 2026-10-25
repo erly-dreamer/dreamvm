@@ -1328,11 +1328,11 @@ impl<'a> DirectHamtPointBuilder<'a> {
         let mut children = [None; 16];
         let mut source_ordinal = 0_usize;
         let mut new_bitmap = bitmap;
-        for slot in 0..16 {
+        for (slot, child) in children.iter_mut().enumerate() {
             let child_present = bitmap & (1_u16 << slot) != 0;
             if slot == step.slot {
                 if let Some(word) = replacement {
-                    children[slot] = Some(word);
+                    *child = Some(word);
                 } else {
                     new_bitmap &= !bit;
                 }
@@ -1340,7 +1340,7 @@ impl<'a> DirectHamtPointBuilder<'a> {
                     source_ordinal += 1;
                 }
             } else if child_present {
-                children[slot] = Some(direct_hamt_node_word(
+                *child = Some(direct_hamt_node_word(
                     source,
                     self.destination,
                     direct_hamt_child(source, step.parent, source_ordinal)?,

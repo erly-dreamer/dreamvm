@@ -4699,6 +4699,10 @@ impl PreparedOwnedTermImportBatch {
         (self.roles, self.shared)
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "materialization returns the exact move-only import batch on refusal without allocating"
+    )]
     pub(super) fn materialize_store_sources(
         mut self,
         lease: &super::SchedulerTermLease,

@@ -2445,22 +2445,17 @@ pub struct ProcessBuiltTerm {
 /// Direct cohort installs move their tokens without allocation. Fused built
 /// outputs share a cell allocated before the RegionSet commit so split values
 /// can each retain the same move-only admissions without allocating afterward.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 #[doc(hidden)]
 #[must_use = "literal-area admission must remain with the value until publication"]
 pub enum ProcessLiteralAreaAdmissionCustody {
     /// No borrowed literal area was admitted.
+    #[default]
     Empty,
     /// Directly owned tokens from one cohort install.
     Owned(Vec<dreamvm_term::ResidentLiteralAreaAdmission>),
     /// Tokens shared by the distinct outputs of one fused build.
     Shared(triomphe::Arc<std::cell::OnceCell<Vec<dreamvm_term::ResidentLiteralAreaAdmission>>>),
-}
-
-impl Default for ProcessLiteralAreaAdmissionCustody {
-    fn default() -> Self {
-        Self::Empty
-    }
 }
 
 impl ProcessLiteralAreaAdmissionCustody {
@@ -3199,6 +3194,7 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
             .prepare_shared_literal_area_admissions(prepared.may_admit_literal_area_admissions())?;
         let base = heap.policy.region_set_binary_vheap_base();
         let RegionSetImportedTermBuildCommit {
+            cohort_outputs,
             rewritten_existing_roots,
             exported_root,
             fragment_words: _,
@@ -3222,7 +3218,7 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
             built_result: ProcessBuiltTerm {
                 fragment_words: 0,
                 fragment_span: None,
-                cohort_outputs: None,
+                cohort_outputs,
                 literal_area_admissions: commit_shared_literal_area_admissions(
                     literal_area_admission_cell,
                     literal_area_admissions,
@@ -3303,6 +3299,7 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
             .prepare_shared_literal_area_admissions(prepared.may_admit_literal_area_admissions())?;
         let base = heap.policy.region_set_binary_vheap_base();
         let RegionSetImportedTermBuildCommit {
+            cohort_outputs,
             rewritten_existing_roots,
             exported_root,
             fragment_words,
@@ -3349,7 +3346,7 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
             built_result: ProcessBuiltTerm {
                 fragment_words,
                 fragment_span,
-                cohort_outputs: None,
+                cohort_outputs,
                 literal_area_admissions: commit_shared_literal_area_admissions(
                     literal_area_admission_cell,
                     literal_area_admissions,
@@ -3436,6 +3433,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         };
         let base = heap.policy.region_set_binary_vheap_base();
         let RegionSetImportedTermBuildCommit {
+            cohort_outputs,
             rewritten_existing_roots,
             exported_root,
             fragment_words,
@@ -3468,7 +3466,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
                 built_result: ProcessBuiltTerm {
                     fragment_words,
                     fragment_span,
-                    cohort_outputs: None,
+                    cohort_outputs,
                     literal_area_admissions: commit_shared_literal_area_admissions(
                         literal_area_admission_cell,
                         literal_area_admissions,
@@ -3517,6 +3515,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         } = self;
         let base = heap.policy.region_set_binary_vheap_base();
         let RegionSetImportedTermBuildCommit {
+            cohort_outputs: _,
             rewritten_existing_roots,
             exported_root,
             fragment_words: _,
@@ -3614,6 +3613,10 @@ pub struct ProcessGraphCopyCommitLoan<'a> {
 
 /// One same-owner queue conversion under its original process heap loan.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the common fit result keeps its commit loan inline without a hot-path allocation"
+)]
 pub enum ProcessSameOwnerMessageConversionAttempt<'a> {
     Fit(ProcessGraphCopyCommitLoan<'a>),
     NeedsInventory(PreparedProcessSameOwnerMessageConversion),

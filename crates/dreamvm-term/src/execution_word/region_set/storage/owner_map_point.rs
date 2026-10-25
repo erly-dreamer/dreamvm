@@ -2137,6 +2137,10 @@ impl RegionSetOwner {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one flat-map update candidate uses its exact source view, roles, baseline, and fault receipt"
+    )]
     fn prepare_direct_flat_map_update_point_candidate(
         &self,
         lease: &SchedulerTermLease,
@@ -2510,9 +2514,7 @@ impl RegionSetOwner {
                 faults,
             )
             .map_err(map_map_update_point_relocation_rejection)?;
-            let shape = if offset == 0 {
-                DirectStartShape::Boxed
-            } else if tuple_words != 0 && offset == map_words {
+            let shape = if offset == 0 || (tuple_words != 0 && offset == map_words) {
                 DirectStartShape::Boxed
             } else {
                 DirectStartShape::Interior
@@ -2551,16 +2553,20 @@ impl RegionSetOwner {
         faults
             .check(RelocationFaultPoint::BeforeSwap)
             .map_err(map_map_update_point_relocation_rejection)?;
-        return Ok(PreparedRegionSetMapUpdatePoint::Changed {
+        Ok(PreparedRegionSetMapUpdatePoint::Changed {
             candidate,
             rewritten_roots,
             result_root_ordinal: receipt.current_map_role,
             binary_vheap_words: (binary_vheap.young_words, binary_vheap.old_words),
             retirement,
             allocation_words,
-        });
+        })
     }
 
+    #[allow(
+        clippy::type_complexity,
+        reason = "the private tuple is frozen growth output consumed by one candidate publication path"
+    )]
     fn prepare_map_point_direct_growth(
         lease: &SchedulerTermLease,
         source: &LiveB5Source<'_>,
@@ -2907,6 +2913,10 @@ impl RegionSetOwner {
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "flat-map promotion binds its source route and root-coverage receipt to one candidate"
+    )]
     fn prepare_direct_flat_map_promotion_candidate(
         &self,
         lease: &SchedulerTermLease,
@@ -3190,6 +3200,10 @@ impl RegionSetOwner {
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "route revalidation binds source identity and candidate ordinal to the exact semantic receipt"
+    )]
     pub(super) fn revalidate_map_update_candidate_route<'receipt>(
         &self,
         lease: &SchedulerTermLease,

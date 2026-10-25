@@ -1473,7 +1473,7 @@ impl RegionSetOwner {
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         import_faults: &OwnedTermImportBatchFaultSelector,
     ) -> Result<MultiFragmentHeapCopySuccess, MultiFragmentHeapCopyFailure> {
-        self.install_multi_fragment_copy_with_output_with_fragment_slot(
+        self.install_multi_fragment_copy_with_output_with_fragment_slot_and_ref_events(
             lease,
             existing_roots,
             transits,
@@ -1481,27 +1481,6 @@ impl RegionSetOwner {
             binary_vheap_base,
             import_faults,
             None,
-        )
-    }
-
-    pub(super) fn install_multi_fragment_copy_with_output_with_fragment_slot(
-        self,
-        lease: &SchedulerTermLease,
-        existing_roots: Box<[ExecutionWord]>,
-        transits: Vec<FragmentHeapCopyTransit>,
-        output_plan: MultiFragmentOutputPlan,
-        binary_heap_base: RegionSetFragmentInstallVHeapBase,
-        import_faults: &OwnedTermImportBatchFaultSelector,
-        reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
-    ) -> Result<MultiFragmentHeapCopySuccess, MultiFragmentHeapCopyFailure> {
-        self.install_multi_fragment_copy_with_output_with_fragment_slot_and_ref_events(
-            lease,
-            existing_roots,
-            transits,
-            output_plan,
-            binary_heap_base,
-            import_faults,
-            reserve_fragment_slot,
             None,
             None,
             false,
@@ -1522,15 +1501,8 @@ impl RegionSetOwner {
         mut output_plan: MultiFragmentOutputPlan,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         import_faults: &OwnedTermImportBatchFaultSelector,
-        mut reserve_fragment_slot: Option<
-            &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
-        >,
-        mut prepare_fragment_span: Option<
-            &mut dyn FnMut(
-                &RegionSetLiteralAreaFragmentSpan,
-                usize,
-            ) -> Result<(), RegionSetTermBuildRejection>,
-        >,
+        reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
+        prepare_fragment_span: Option<&mut RegionSetFragmentSpanPreparer<'_>>,
         mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
         first_tuple_child: bool,
     ) -> Result<MultiFragmentHeapCopySuccess, MultiFragmentHeapCopyFailure> {
@@ -1689,7 +1661,7 @@ impl RegionSetOwner {
             .prepare_import_fragment_span(&prepared)
             .and_then(|span| {
                 if let Some(fragment_span) = span.as_ref() {
-                    if let Some(prepare) = prepare_fragment_span.as_deref_mut() {
+                    if let Some(prepare) = prepare_fragment_span {
                         let imported_words = match &prepared {
                             PreparedFragmentCopy::Replacement(copy) => {
                                 copy.imported_allocation_words
@@ -1701,7 +1673,7 @@ impl RegionSetOwner {
                         prepare(fragment_span, imported_words)
                             .map_err(map_term_build_fragment_rejection)?;
                     }
-                    if let Some(reserve) = reserve_fragment_slot.as_deref_mut() {
+                    if let Some(reserve) = reserve_fragment_slot {
                         reserve().map_err(map_term_build_fragment_rejection)?;
                     }
                 }
@@ -1792,6 +1764,12 @@ impl RegionSetOwner {
                 });
             }
         };
+        let cohort_outputs = match &mut output_plan {
+            MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => {
+                plan.cohort_outputs.take().and_then(|outputs| outputs.words)
+            }
+            _ => None,
+        };
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.fragment_copy_commits += 1);
         Self::take_literal_area_admissions(&mut sources, &mut literal_area_admissions);
@@ -1802,6 +1780,7 @@ impl RegionSetOwner {
             owner: self,
             existing_roots,
             exported_roots,
+            cohort_outputs,
             source_root_counts,
             imported_binary_vheap,
             replacement_young_binary_words,
@@ -3834,9 +3813,17 @@ impl RegionSetOwner {
         // Existing descriptor edges keep their already-settled binary charge,
         // including literal objects whose coordinates were physically reused.
         let first_charged_descriptor = source.descriptor.cold_len;
+        let selected_roots = match output_plan {
+            MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } => plan
+                .cohort_outputs
+                .as_ref()
+                .and_then(|outputs| outputs.words.as_deref())
+                .unwrap_or(&exported_roots),
+            _ => &exported_roots,
+        };
         let reachability = trace_b5_reachability_charging_descriptor_suffix(
             &candidate_source,
-            &exported_roots,
+            selected_roots,
             first_charged_descriptor,
         )
         .map_err(map_fragment_import_scan_rejection)?;

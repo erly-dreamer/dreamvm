@@ -7818,7 +7818,6 @@ fn persistent_internal_pid_port_keep_their_literal_area_coordinates() {
             .expect("the child retains its exact original area offset");
         assert!(child_area.contains_public_root(child_coordinate));
     }
-    drop(source);
     let (_, release) = version
         .erase(OwnedTerm::portable_small(1).unwrap())
         .unwrap()
@@ -8621,7 +8620,6 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                 view.kind(),
                 DirectMapAllocationKind::HamtHead { map_size: 33, .. }
             ));
-            drop(source);
 
             // The update above promotes an ordinary resident map. Detach that
             // exact HAMT, close its sender, and install it in a fresh owner as

@@ -1162,6 +1162,7 @@ dependencies = [
  "allocator-api2",
  "dreamvm-alloc",
  "dreamvm-term",
+ "triomphe",
 ]
 
 [[package]]
@@ -1452,6 +1453,7 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
+ "dreamvm-process",
  "dreamvm-term",
  "inventory",
 ]

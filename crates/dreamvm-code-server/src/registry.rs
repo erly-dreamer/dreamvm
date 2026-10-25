@@ -37,8 +37,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use dreamvm_term::VmIdentityDomain;
 use dreamvm_process::RuntimeLiteralReleaseQueue;
+use dreamvm_term::VmIdentityDomain;
 use erly_symbols::Atom;
 
 use crate::ActivatedExecutionModule;
@@ -445,10 +445,7 @@ impl CodeServer {
     /// Attach the shared runtime release owner before the first module is staged.
     #[doc(hidden)]
     #[must_use]
-    pub fn with_literal_release_queue(
-        mut self,
-        queue: Arc<RuntimeLiteralReleaseQueue>,
-    ) -> Self {
+    pub fn with_literal_release_queue(mut self, queue: Arc<RuntimeLiteralReleaseQueue>) -> Self {
         assert!(
             self.modules.is_empty(),
             "literal release custody is selected before module publication"

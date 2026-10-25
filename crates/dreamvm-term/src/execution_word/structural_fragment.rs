@@ -507,6 +507,10 @@ struct FragmentStructuralHamtFrame {
 }
 
 #[derive(Clone, Copy)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the bounded HAMT route stays inline so the Copy cursor needs no allocation"
+)]
 enum FragmentStructuralMapCursorFields {
     Flat {
         root: ResolvedFragmentRoot,

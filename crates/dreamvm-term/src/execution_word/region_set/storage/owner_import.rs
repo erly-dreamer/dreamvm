@@ -1543,7 +1543,7 @@ impl RegionSetOwner {
                         placed_in_fragment: false,
                     },
                     fragment_span: None,
-                    literal_area_admissions: literal_area_admissions,
+                    literal_area_admissions,
                     retirement_incident,
                     heap_observation_workspace: None,
                 }))
@@ -1730,6 +1730,10 @@ impl RegionSetOwner {
         clippy::type_complexity,
         reason = "source preparation and copy refusal preserve distinct original errors"
     )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "incoming-message admission keeps source, root, placement, and callbacks explicit"
+    )]
     pub fn try_install_same_vm_incoming_message_batch_with_fragment_slot_and_ref_events<
         ResolveError,
     >(
@@ -1763,6 +1767,10 @@ impl RegionSetOwner {
         ))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one batch transfer preserves original roots and independent publication callbacks"
+    )]
     fn try_install_prepared_owned_term_import_batch(
         &mut self,
         lease: &SchedulerTermLease,
@@ -1905,15 +1913,15 @@ impl RegionSetOwner {
                     },
                     None,
                 )?;
-                if incoming_message_copy.is_some() {
-                    if !plan.expand_direct_message_occurrences(
+                if incoming_message_copy.is_some()
+                    && !plan.expand_direct_message_occurrences(
                         fragment,
                         next_direct,
                         next_descriptor,
                         payload_ordinal,
-                    )? {
-                        return Ok(None);
-                    }
+                    )?
+                {
+                    return Ok(None);
                 }
                 if plan.descriptor_inputs.iter().any(|input| !match input {
                     Some(PreparedFragmentDescriptor::Fun(fun)) => {
@@ -2197,7 +2205,7 @@ impl RegionSetOwner {
                             && imported_allocation_words > 0,
                     },
                     fragment_span,
-                    literal_area_admissions: literal_area_admissions,
+                    literal_area_admissions,
                     retirement_incident,
                     heap_observation_workspace,
                 }))
@@ -2647,6 +2655,10 @@ impl RegionSetOwner {
         clippy::unnecessary_fold,
         reason = "every imported source must retire before a rejected fused transaction returns"
     )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one imported build commit keeps its owner, roots, and publication callbacks explicit"
+    )]
     fn install_prepared_imported_term_build_inner(
         &mut self,
         lease: &SchedulerTermLease,
@@ -2828,6 +2840,7 @@ impl RegionSetOwner {
             ) {
                 Ok(Some(commit)) => {
                     return Ok(RegionSetImportedTermBuildCommit {
+                        cohort_outputs: None,
                         rewritten_existing_roots: existing_roots,
                         exported_root: commit.exported_root,
                         fragment_words: 0,
@@ -2883,6 +2896,7 @@ impl RegionSetOwner {
                         0
                     };
                     let result = Ok(RegionSetImportedTermBuildCommit {
+                        cohort_outputs: success.cohort_outputs,
                         rewritten_existing_roots: success.existing_roots,
                         exported_root: *exported_root,
                         fragment_words,
@@ -3712,6 +3726,9 @@ impl RegionSetOwner {
         binary_base: RegionSetFragmentInstallVHeapBase,
         import_faults: &OwnedTermImportBatchFaultSelector,
     ) -> Result<Option<RegionSetTermBuildCommit>, FragmentHeapCopyRejection> {
+        if plan.cohort_outputs.is_some() {
+            return Ok(None);
+        }
         let [
             TermBuildNode::TupleUpdate {
                 source: tuple_source,
@@ -4090,6 +4107,10 @@ impl RegionSetOwner {
         clippy::unnecessary_fold,
         reason = "every prepared source must retire before transaction rejection returns"
     )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one owned import commit carries roots and independent reservation and observation hooks"
+    )]
     fn install_prepared_same_vm_owned_term_import_batch_inner(
         &mut self,
         lease: &SchedulerTermLease,
@@ -4098,12 +4119,7 @@ impl RegionSetOwner {
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         faults: OwnedTermImportBatchFaultSelector,
         reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
-        prepare_fragment_span: Option<
-            &mut dyn FnMut(
-                &RegionSetLiteralAreaFragmentSpan,
-                usize,
-            ) -> Result<(), RegionSetTermBuildRejection>,
-        >,
+        prepare_fragment_span: Option<&mut RegionSetFragmentSpanPreparer<'_>>,
         ref_events: Option<&mut dyn FnMut([u32; 3])>,
     ) -> Result<RegionSetOwnedTermCohortInstallCommit, RegionSetFragmentInstallFailure> {
         fn reject_pretransit_sources(

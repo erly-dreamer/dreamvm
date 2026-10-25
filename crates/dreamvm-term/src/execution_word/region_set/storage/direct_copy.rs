@@ -16,6 +16,10 @@ pub struct RegionSetGraphCopyCommitLoan<'a> {
 /// A capacity miss carries its complete expanded copy privately until the
 /// scheduler admits the complete moving root inventory.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the fitting variant carries its staged copy loan without another allocation"
+)]
 pub enum RegionSetSameOwnerMessageConversionAttempt<'a> {
     Fit(RegionSetGraphCopyCommitLoan<'a>),
     NeedsInventory(PreparedRegionSetSameOwnerMessageConversion),
@@ -496,8 +500,7 @@ fn expand_message_native_record(
                     .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
             )))
         })
-        .map_err(|_| invalid())?
-        .map_err(|error| error)?
+        .map_err(|_| invalid())??
     else {
         return Ok(None);
     };
@@ -536,6 +539,10 @@ fn expand_message_native_record(
 // A label has ordinary copy purpose even when its source is a qualified
 // module literal. Read each public child through the area's checked binding;
 // only the payload branch may retain a literal leaf as an existing root.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "literal expansion carries its checked source and builder state for one graph node"
+)]
 fn expand_literal_area_message_node(
     source: &LiveB5Source<'_>,
     reader: &RegionSetTermReadLoan<'_>,

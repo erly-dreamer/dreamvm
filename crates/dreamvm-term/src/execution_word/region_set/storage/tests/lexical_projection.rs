@@ -3,6 +3,105 @@
 use super::*;
 
 #[test]
+fn literal_area_classification_uses_the_public_value_semantics() {
+    let domain = Domain::new();
+    let cases = [
+        (
+            EtfTerm::List {
+                elements: vec![EtfTerm::SmallInteger(7)],
+                tail: Box::new(EtfTerm::Nil),
+            },
+            LexicalTermClass::ListCell,
+        ),
+        (
+            EtfTerm::Tuple(vec![EtfTerm::SmallInteger(7)]),
+            LexicalTermClass::Tuple { arity: 1 },
+        ),
+        (EtfTerm::Map(Vec::new()), LexicalTermClass::Map { pairs: 0 }),
+        (
+            EtfTerm::Map(vec![(EtfTerm::SmallInteger(7), EtfTerm::Nil)]),
+            LexicalTermClass::Map { pairs: 1 },
+        ),
+        (
+            EtfTerm::Map(
+                (0..40)
+                    .map(|key| (EtfTerm::SmallInteger(key), EtfTerm::Nil))
+                    .collect(),
+            ),
+            LexicalTermClass::Map { pairs: 40 },
+        ),
+        (
+            EtfTerm::BigInt(erly_etf::BigInt {
+                sign: erly_etf::Sign::Positive,
+                digits: vec![0x17; 16],
+            }),
+            LexicalTermClass::Integer,
+        ),
+        (
+            EtfTerm::Float(erly_etf::EtfFloat::try_from(1.25).unwrap()),
+            LexicalTermClass::Float,
+        ),
+        (
+            EtfTerm::Binary(vec![0x12, 0x34, 0x56]),
+            LexicalTermClass::Binary { bit_len: 24 },
+        ),
+        (
+            EtfTerm::BitBinary(erly_etf::BitBinary::new(vec![0xa0], 3).unwrap()),
+            LexicalTermClass::Binary { bit_len: 3 },
+        ),
+        (
+            EtfTerm::Export(erly_etf::Export {
+                module: Atom::known("maps"),
+                function: Atom::known("remove"),
+                arity: 2,
+            }),
+            LexicalTermClass::Function,
+        ),
+    ];
+    let inputs = cases
+        .iter()
+        .map(|(value, _)| ModuleLiteralInput::etf(value))
+        .collect::<Vec<_>>();
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(&inputs, module_literal_activation_identity(), |atom| {
+            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+    cohort.enable_literal_area_admission_for_test();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let roles = (0..cases.len()).collect::<Vec<_>>();
+    let commit = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &roles, &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let source = LiveB5Source::open(&owner).unwrap();
+    for (root, (value, expected)) in commit.exported_roots.iter().zip(&cases) {
+        let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+            panic!("the imported literal must exercise its area binding: {value:?}")
+        };
+        source
+            .literal_area_binding(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        assert_eq!(
+            owner.owner_lexical_class(*root),
+            Ok(Ok(*expected)),
+            "{value:?}"
+        );
+        owner
+            .with_owner_term_ref(*root, |term| {
+                assert_eq!(term.class(), Ok(*expected), "{value:?}");
+            })
+            .unwrap();
+    }
+    owner.close();
+}
+
+#[test]
 fn lexical_numeric_and_callable_projections_are_scalar_and_otp_compatible() {
     let domain = Domain::new();
     let mut overflow_limbs = vec![0_u64; 17];

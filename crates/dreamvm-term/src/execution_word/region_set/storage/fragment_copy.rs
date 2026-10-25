@@ -1530,18 +1530,17 @@ impl FragmentCopyPlan {
                 if let Some(slot) = &mut object.binary_lease_slot {
                     *slot = remap_slot(*slot)?;
                 }
-                if let Some(LiteralResidentCoordinate::Cold { slot, .. }) = &mut object.reused {
-                    if let Some(old_slot) = slot.checked_sub(1)
-                        && let Ok(old_index) = usize::try_from(old_slot)
-                    {
-                        let new_index = remap_slot(old_index)?;
-                        *slot = u32::try_from(
-                            new_index
-                                .checked_add(1)
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                        )
-                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-                    }
+                if let Some(LiteralResidentCoordinate::Cold { slot, .. }) = &mut object.reused
+                    && let Some(old_slot) = slot.checked_sub(1)
+                    && let Ok(old_index) = usize::try_from(old_slot)
+                {
+                    let new_index = remap_slot(old_index)?;
+                    *slot = u32::try_from(
+                        new_index
+                            .checked_add(1)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                    )
+                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
                 }
             }
         }
@@ -3235,12 +3234,12 @@ impl FragmentCopyPlan {
             let resident_coordinate = if let Some((resident, _, _, _)) = reuse {
                 let known_slot = resident_literal_area_slots
                     .iter()
-                    .find(|(known, _)| known.same_source(&area))
+                    .find(|(known, _)| known.same_source(area))
                     .map(|(_, slot)| *slot);
                 let slot = if let Some(slot) = known_slot {
                     slot
                 } else {
-                    let slot = resident.lookup_literal_area_slot(&area)?;
+                    let slot = resident.lookup_literal_area_slot(area)?;
                     resident_literal_area_slots
                         .try_reserve(1)
                         .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -5906,13 +5905,14 @@ impl RegionSetOwner {
                     },
                 )?;
             }
-            if !frame.exit && !discoveries[source].states.contains_key(&locus) {
-                if !allocation_memo.contains_key(&allocation_key) {
-                    allocation_memo
-                        .try_reserve(1)
-                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                    allocation_memo.insert(allocation_key, (source, frame.root));
-                }
+            if !frame.exit
+                && !discoveries[source].states.contains_key(&locus)
+                && !allocation_memo.contains_key(&allocation_key)
+            {
+                allocation_memo
+                    .try_reserve(1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                allocation_memo.insert(allocation_key, (source, frame.root));
             }
             let mut captured = None;
             let mut charge = None;

@@ -1,7 +1,8 @@
 use core::convert::Infallible;
 
 use dreamvm_term::{
-    PreparedTermBuildPlan, TermDomainOwner, VmIdentityDomain, VmIdentityRuntimeOwner,
+    PreparedTermBuildCohortPlan, PreparedTermBuildPlan, TermDomainOwner, VmIdentityDomain,
+    VmIdentityRuntimeOwner,
 };
 
 use super::*;
@@ -13,6 +14,51 @@ fn lease() -> (VmIdentityRuntimeOwner, TermDomainOwner, SchedulerTermLease) {
         .claim_term_domain_owner()
         .expect("one test runtime claims its term domain");
     (runtime, owner, lease)
+}
+
+#[test]
+fn owned_import_build_exposes_ordered_cohort_to_process_scope() {
+    let (_runtime, _owner, lease) = lease();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let plan = PreparedTermBuildCohortPlan::build(0, |builder, _| {
+        let value = builder.small(23)?;
+        let tuple = builder.tuple(&[value])?;
+        builder.select_cohort_results(&[tuple, value, tuple])
+    })
+    .unwrap()
+    .into_transaction_plan();
+    heap.with_term_scope(|mut scope| {
+        let commit = scope
+            .prepare_same_vm_owned_term_term_build(
+                &lease,
+                Vec::new(),
+                plan,
+                |_| -> Result<AtomIndex, Infallible> { unreachable!("no atoms") },
+                |_| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .install()
+            .unwrap();
+        let (built, _, _, incident) = commit.into_parts();
+        assert!(!incident);
+        assert_eq!(built.cohort_len(), Some(3));
+        let mut values = built.into_cohort().unwrap().into_values();
+        let mut tuple = scope.nil();
+        let mut number = scope.nil();
+        let mut alias = scope.nil();
+        values.next().unwrap().publish_into(&mut tuple);
+        values.next().unwrap().publish_into(&mut number);
+        values.next().unwrap().publish_into(&mut alias);
+        assert!(values.next().is_none());
+        assert_eq!(tuple, alias);
+        let mut field = scope.nil();
+        assert!(
+            scope
+                .project_tuple_element_into(tuple, 0, &mut field)
+                .unwrap()
+        );
+        assert_eq!(field, number);
+    });
 }
 
 #[test]

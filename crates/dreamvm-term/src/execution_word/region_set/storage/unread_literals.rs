@@ -52,6 +52,10 @@ impl RegionSetOwner {
     /// from its uncommitted copy. Semantic sizes come from the immutable area,
     /// never from destination physical extents.
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one unread-message release transaction carries exact roots, carrier, and admission state"
+    )]
     pub fn copy_retired_literal_area_messages(
         &mut self,
         lease: &SchedulerTermLease,
@@ -169,10 +173,10 @@ impl RegionSetOwner {
             ) {
                 Ok(prepared) => prepared,
                 Err(rejection) => {
-                    if message_index == 0 {
-                        if let Some(progress) = already_scanned {
-                            message_progress.push(progress);
-                        }
+                    if message_index == 0
+                        && let Some(progress) = already_scanned
+                    {
+                        message_progress.push(progress);
                     }
                     return Err(RegionSetLiteralMessageCopyFailure {
                         failure: RegionSetFragmentInstallFailure {

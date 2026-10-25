@@ -116,7 +116,7 @@ impl ResidentProcessDictionary {
     /// Map a key hash into any valid future extent of this owner.
     #[must_use]
     pub fn index_for_slots(slots: usize, hash: u64) -> Option<usize> {
-        if slots < 8 || slots > Self::MAX_USED_SLOTS {
+        if !(8..=Self::MAX_USED_SLOTS).contains(&slots) {
             return None;
         }
         let base = 1usize << (usize::BITS - 1 - slots.leading_zeros());
@@ -131,6 +131,12 @@ impl ResidentProcessDictionary {
 
     /// Reserve capacity for growth and the changed output seats. Refusal may
     /// leave extra unused Vec capacity, but no bucket root or count changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Shape` for an invalid extent, entry count, or changed-bucket
+    /// list. Returns `Allocation` if reserving candidate or bucket storage
+    /// fails.
     pub fn prepare_candidate(
         &mut self,
         nil: ExecutionWord,
@@ -189,6 +195,12 @@ impl ResidentProcessDictionary {
     /// The callback receives borrowed-value words solely inside this checked
     /// source loan. The running entry ordinal is a presentation coordinate,
     /// never a stable bucket or mutation coordinate.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Malformed` if the owner, a bucket chain, a tuple, or the
+    /// recorded entry count is invalid. Returns `Visit` with the callback's
+    /// error if it refuses an entry.
     pub fn try_visit_pairs<E>(
         &self,
         owner: &RegionSetOwner,
@@ -199,6 +211,12 @@ impl ResidentProcessDictionary {
 
     /// Visit the actual bucket and private cell coordinates of each entry.
     /// These words must be pinned before any operation that may move the heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Malformed` if the owner, a bucket chain, a tuple, or the
+    /// recorded entry count is invalid. Returns `Visit` with the callback's
+    /// error if it refuses an entry.
     pub fn try_visit_entries<E>(
         &self,
         owner: &RegionSetOwner,
@@ -225,6 +243,12 @@ impl ResidentProcessDictionary {
 
     /// Visit only the selected hash bucket. Point operations use this bounded
     /// chain instead of allocating an all-entry presentation snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Malformed` if the bucket is outside the current extent or its
+    /// owner, chain, or tuple storage is invalid. Returns `Visit` with the
+    /// callback's error if it refuses an entry.
     pub fn try_visit_bucket_entries<E>(
         &self,
         owner: &RegionSetOwner,
@@ -348,6 +372,11 @@ impl ResidentProcessDictionaryCandidate {
 
     /// Fill one reserved changed-bucket seat after its term-build output has
     /// been published into a local word. No allocation occurs here.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Shape` if `ordinal` is not a reserved seat or that seat was
+    /// already filled.
     pub fn publish_changed_root(
         &mut self,
         ordinal: usize,
@@ -365,6 +394,11 @@ impl ResidentProcessDictionaryCandidate {
 
     /// Validate every commit precondition before an enclosing private cell
     /// edit begins. A moving build has already rewritten live bucket roots.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Stale` if the dictionary's extent, entry count, or reserved
+    /// capacity changed. Returns `MissingOutput` if a changed root is absent.
     pub fn ready_for(
         &self,
         dictionary: &ResidentProcessDictionary,
@@ -384,6 +418,17 @@ impl ResidentProcessDictionaryCandidate {
 
     /// Publish changed roots after the moving build has rewritten the live
     /// unchanged roots. This consumes the candidate without allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Stale` if the dictionary's extent, entry count, or reserved
+    /// capacity changed. Returns `MissingOutput` if any changed root has not
+    /// been supplied.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a changed root becomes absent after readiness validation,
+    /// which violates the candidate's internal invariant.
     pub fn commit(
         self,
         dictionary: &mut ResidentProcessDictionary,
@@ -408,6 +453,11 @@ impl RegionSetOwner {
     /// Hash a dictionary key through the existing exact map-key semantic
     /// stream. Equal keys take the same route across relocation and home
     /// handoff; the bucket array owns only its current physical roots.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Malformed` if the key or its source storage cannot be read by
+    /// the semantic hash traversal.
     pub fn process_dictionary_key_hash(
         &self,
         key: ExecutionWord,
@@ -424,6 +474,12 @@ impl RegionSetOwner {
     /// Replace only an immediate value in a tuple still exclusively owned by
     /// this dictionary. The tuple's key and ordinary child graph stay fixed;
     /// an Old tuple cannot gain a Young edge through this write.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Malformed` if `value` is not a supported immediate, the
+    /// bucket position does not name a live tuple, or the tuple storage cannot
+    /// be validated.
     pub fn replace_process_dictionary_immediate(
         &mut self,
         dictionary: &mut ResidentProcessDictionary,
@@ -480,6 +536,11 @@ impl RegionSetOwner {
     /// erase result has been built. The predecessor already points to the
     /// target, and the successor was its older tail, so this does not create
     /// an Old-to-Young edge.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Malformed` if the selected cell, predecessor, or successor is
+    /// invalid, or if the unlink would create an Old-to-Young edge.
     pub fn unlink_process_dictionary_cell(
         &mut self,
         dictionary: &mut ResidentProcessDictionary,

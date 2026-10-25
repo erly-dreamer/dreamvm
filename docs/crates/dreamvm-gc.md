@@ -1038,8 +1038,12 @@ validates reachability from all outputs. The existing heap accounting and root
 rewrite commit once. Only the opaque completed cohort fills the generation,
 current IP and count-qualified unpublished holder suffix, followed by ordinary
 same-IP replay. Single-result builders and consumers retain their existing law.
-This selected cohort uses existing source pins; fused imported sources decline
-before transit rather than dropping outputs. Match contexts remain immutable.
+Ordered cohorts support existing source pins and imported owned or module
+literal roles. Fused installation reserves output custody before the heap
+commit and transfers every selected output into the completed cohort. Native
+startup uses this path to publish its dictionary bucket roots together;
+admission custody remains retained through dictionary installation. Match
+contexts remain immutable.
 
 The real inbox lifetime consumer also retains a nested map and its canonical
 Fragment binary manifest across a transient graph's ordinary full collection.

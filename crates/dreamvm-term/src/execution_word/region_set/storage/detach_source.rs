@@ -147,26 +147,21 @@ impl<'forest> RegionSetOriginalDetachSource<'forest> {
             count,
         )?;
         let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
-        loop {
-            match store
-                .representation_snapshot_borrowed_entry(
-                    checkpoint,
-                    PersistentMapSnapshotDirection::Forward,
-                )
-                .map_err(map_original_semantic_rejection)?
-            {
-                PersistentMapSnapshotBorrowedSelection::Selected {
-                    key,
-                    value,
-                    next_checkpoint,
-                    ..
-                } => {
-                    key_node.fields.push(OriginalMapField::Public(key));
-                    node.fields.push(OriginalMapField::Public(value));
-                    checkpoint = next_checkpoint;
-                }
-                PersistentMapSnapshotBorrowedSelection::End { .. } => break,
-            }
+        while let PersistentMapSnapshotBorrowedSelection::Selected {
+            key,
+            value,
+            next_checkpoint,
+            ..
+        } = store
+            .representation_snapshot_borrowed_entry(
+                checkpoint,
+                PersistentMapSnapshotDirection::Forward,
+            )
+            .map_err(map_original_semantic_rejection)?
+        {
+            key_node.fields.push(OriginalMapField::Public(key));
+            node.fields.push(OriginalMapField::Public(value));
+            checkpoint = next_checkpoint;
         }
         if key_node.fields.len() != count || node.fields.len() != count + 1 {
             return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
