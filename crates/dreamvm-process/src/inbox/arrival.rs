@@ -960,6 +960,10 @@ impl SameOwnerInboxArrivalSlot {
     pub(super) const fn ordinal(&self) -> u64 {
         self.ordinal
     }
+
+    pub(super) const fn is_installed(&self) -> bool {
+        self.installed
+    }
 }
 
 pub(super) struct SameOwnerArrivalSlotReservation {
@@ -3802,7 +3806,11 @@ impl Inbox {
             .expect("the selected same-owner row remains installed");
         assert_eq!(slot.generation, arrival.generation);
         assert!(slot.installed && slot.payload.is_some());
-        (slot.data_mode, slot.fragment_words, slot.fragment_span.take())
+        (
+            slot.data_mode,
+            slot.fragment_words,
+            slot.fragment_span.take(),
+        )
     }
 
     pub(super) fn same_owner_arrival_fragment_words_at(&self, slot: usize) -> u32 {

@@ -6227,13 +6227,15 @@ impl<'roots> RootInventory<'roots> {
             return Err(error);
         }
         literal_area_fragment_roots.finish();
+        let captured_message_fragments = literal_message_carriers.as_ref().map_or(0, |carriers| {
+            carriers
+                .iter()
+                .filter(|carrier| *carrier.fragment_words != 0 || carrier.source.is_some())
+                .count()
+        });
         assert_eq!(
-            literal_area_fragment_roots.mbuf.len(),
-            if capture_message_carriers {
-                0
-            } else {
-                mbuf_fragment_count
-            },
+            literal_area_fragment_roots.mbuf.len() + captured_message_fragments,
+            mbuf_fragment_count,
             "the exact queued-fragment census matches its mutable custody walk"
         );
         assert_eq!(
@@ -6511,20 +6513,38 @@ impl<'roots> RootInventory<'roots> {
                 .map(|pair| (receive_range.start, receive_range.len, pair)),
         );
         let payload_range = ranges.ranges[RootCategory::InboxMessage.index()];
-        let label_range = ranges.ranges[RootCategory::InboxSeqTraceLabel.index()];
-        let alias_payload_range = ranges.ranges[RootCategory::InboxSignalAliasMessage.index()];
-        let alias_label_range = ranges.ranges[RootCategory::InboxSignalAliasSeqTraceLabel.index()];
-        let deferred_range = ranges.ranges[RootCategory::DeferredMessage.index()];
-        let signal_label_range = ranges.ranges[RootCategory::InboxSignalSeqTraceLabel.index()];
-        post_collection = post_collection.with_queued_fragments(
-            literal_area_fragment_roots.mbuf,
-            payload_range.start..payload_range.start + payload_range.len,
-            label_range.start..label_range.start + label_range.len,
-            alias_payload_range.start..alias_payload_range.start + alias_payload_range.len,
-            alias_label_range.start..alias_label_range.start + alias_label_range.len,
-            deferred_range.start..deferred_range.start + deferred_range.len,
-            signal_label_range.start..signal_label_range.start + signal_label_range.len,
-        );
+        let mut fragments = literal_area_fragment_roots.mbuf;
+        fragments.retain(|fragment| {
+            fragment.off_heap
+                || fragment.kind != dreamvm_gc::ProcessRegionQueuedFragmentKind::Message
+        });
+        for fragment in &mut fragments {
+            use dreamvm_gc::ProcessRegionQueuedFragmentKind as Kind;
+            let (payload_category, label_category) = match fragment.kind {
+                Kind::Message => (RootCategory::InboxMessage, RootCategory::InboxSeqTraceLabel),
+                Kind::AliasSignal => (
+                    RootCategory::InboxSignalAliasMessage,
+                    RootCategory::InboxSignalAliasSeqTraceLabel,
+                ),
+                Kind::DeferredSignal => (
+                    RootCategory::DeferredMessage,
+                    RootCategory::InboxSignalSeqTraceLabel,
+                ),
+                Kind::FoldedAliasSignal => (
+                    RootCategory::ResidentSignalFold,
+                    RootCategory::ResidentSignalFold,
+                ),
+            };
+            let payloads = ranges.ranges[payload_category.index()];
+            assert!(fragment.payload_root_ordinal < payloads.len);
+            fragment.payload_root_ordinal += payloads.start;
+            if let Some(label) = &mut fragment.label_root_ordinal {
+                let labels = ranges.ranges[label_category.index()];
+                assert!(*label < labels.len);
+                *label += labels.start;
+            }
+        }
+        post_collection = post_collection.with_queued_fragments(fragments);
         if let Some(carriers) = literal_message_carriers {
             post_collection = post_collection.with_literal_message_carriers(
                 carriers,
@@ -7061,6 +7081,26 @@ fn visit_process<'roots>(
                                 payload_root_ordinal: payload_root_index.expect(
                                     "a deferred fragment retains its original builder payload",
                                 ),
+                                label_root_ordinal: label_root_index,
+                                off_heap: data_mode.is_off_heap(),
+                            });
+                        }
+                    }
+                    Carrier::FoldedAliasSignal {
+                        payload_root_index,
+                        label_root_index,
+                        fragment_span,
+                        fragment_words,
+                        data_mode,
+                        ..
+                    } => {
+                        if *fragment_words != 0 || fragment_span.is_some() {
+                            literal_area_fragment_roots.retain(LiteralAreaFragmentRoot {
+                                kind: Kind::FoldedAliasSignal,
+                                source: fragment_span.as_mut(),
+                                fragment_words: *fragment_words as usize,
+                                message_ordinal: None,
+                                payload_root_ordinal: payload_root_index,
                                 label_root_ordinal: label_root_index,
                                 off_heap: data_mode.is_off_heap(),
                             });

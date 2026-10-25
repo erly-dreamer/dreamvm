@@ -432,12 +432,8 @@ impl RegionSetOwner {
             return Err(RegionSetCollectionRejection::LiteralSourceNotReady);
         }
         let source = LiveB5Source::open(self).map_err(map_production_collection_rejection)?;
-        let selected = |word| {
-            source
-                .literal_origins
-                .iter()
-                .any(|entry| entry.word == word && entry.origin.matches_literal_area(area))
-        };
+        let selected =
+            |word| super::literal_area_scan::word_refers_to_literal_area(&source, word, area);
         for (index, root) in roots.iter().copied().enumerate() {
             self.shallow_validate_root_word(&identity, root)
                 .map_err(|rejection| RegionSetCollectionRejection::Root { index, rejection })?;
@@ -451,71 +447,17 @@ impl RegionSetOwner {
         ] {
             let mut index = 0;
             while index < len {
-                let word = source
-                    .direct_root_word(space, index)
-                    .map_err(map_production_collection_rejection)?;
                 let end = direct_object_end(&source, space, index)
                     .map_err(map_production_collection_rejection)?;
-                if !source
-                    .literal_origins
-                    .iter()
-                    .any(|entry| entry.word == word)
-                {
-                    let first = match source
-                        .start(space, index)
-                        .map_err(map_production_collection_rejection)?
-                    {
-                        DirectStartShape::Cons => Some(index),
-                        DirectStartShape::Boxed => {
-                            let header = source
-                                .word(space, index)
-                                .map_err(map_production_collection_rejection)?
-                                .decode_control()
-                                .map_err(|_| RegionSetCollectionRejection::OwnerStorageInvariant)?;
-                            match header {
-                                ObjectStorageControl::Header(header)
-                                    if header.kind() == ObjectKind::Tuple =>
-                                {
-                                    Some(index + 1)
-                                }
-                                ObjectStorageControl::Header(header)
-                                    if header.kind() == ObjectKind::FlatMap =>
-                                {
-                                    super::detach::direct_flat_map_shape(&source, space, index)
-                                        .map_err(|_| {
-                                            RegionSetCollectionRejection::OwnerStorageInvariant
-                                        })?;
-                                    Some(index + 2)
-                                }
-                                _ => None,
-                            }
-                        }
-                        _ => return Err(RegionSetCollectionRejection::OwnerStorageInvariant),
-                    };
-                    if let Some(first) = first {
-                        for child in first..end {
-                            let child = source
-                                .word(space, child)
-                                .map_err(map_production_collection_rejection)?
-                                .decode_execution()
-                                .map_err(|_| RegionSetCollectionRejection::OwnerStorageInvariant)?;
-                            if selected(child) {
-                                return Ok(true);
-                            }
-                        }
-                    }
+                if super::literal_area_scan::direct_allocation_contains_area_reference(
+                    &source, space, index, end, area, &selected,
+                )? {
+                    return Ok(true);
                 }
                 index = end;
             }
         }
         for index in 0..source.descriptor.cold_len {
-            let borrowed = source.literal_origins.iter().any(|entry| {
-                matches!(entry.word.decode(), Ok(DecodedExecutionWord::External(reference))
-                    if reference.owner_slot() as usize == index + 1)
-            });
-            if borrowed {
-                continue;
-            }
             let mut found = false;
             Self::visit_unread_descriptor_fields(&source, index, |_, fields| {
                 found |= fields.iter().copied().any(selected);

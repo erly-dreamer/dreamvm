@@ -51,10 +51,7 @@ impl ProcessKernel {
                 return Ok(None);
             }
 
-            let message = process.with_resident_signal_fold(request, |signal| match signal {
-                Signal::AliasMsg { msg, .. } => Ok(msg.word()),
-                _ => Err(()),
-            })??;
+            let message = process.resident_signal_fold_alias_message_word(request)?;
             let mut publication =
                 process.reserve_resident_signal_fold_publication(request, priority, None)?;
             if priority {

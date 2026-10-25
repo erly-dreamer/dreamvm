@@ -297,10 +297,11 @@ fn publish_required_marker(inbox: &mut Inbox, reference: Ref) {
     let publication = publication
         .into_rootless_scheduler_postcommit()
         .unwrap_or_else(|_| panic!("the identity marker needs no heap roots"));
-    assert!(
-        !inbox
+    assert_eq!(
+        inbox
             .prepare_scheduler_resident_inbox_postcommit(publication)
-            .publish()
+            .publish(),
+        (false, 0)
     );
 }
 

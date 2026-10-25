@@ -1303,24 +1303,6 @@ pub(crate) fn pending_fatal_exit_over<'a>(
                         return true;
                     }
                 }
-
-    /// Borrow an alias message's exact attachment and birth mode.
-    pub(crate) fn alias_message_data_mut(
-        &mut self,
-    ) -> Option<(
-        &mut Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
-        &mut u32,
-        InboxMessageDataMode,
-    )> {
-        let Self::AliasMsg { message_data, .. } = self else {
-            return None;
-        };
-        Some((
-            &mut message_data.fragment_span,
-            &mut message_data.fragment_words,
-            message_data.data_mode,
-        ))
-    }
             }
         }
     }

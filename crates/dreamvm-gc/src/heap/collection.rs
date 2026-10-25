@@ -36,6 +36,8 @@ pub enum ProcessRegionQueuedFragmentKind {
     AliasSignal,
     /// A converted signal whose payload lives in its deferred builder.
     DeferredSignal,
+    /// A withdrawn alias signal retained by its receiver's fold holder.
+    FoldedAliasSignal,
 }
 
 /// Mutable carrier metadata lent only to unread literal-release copying.
@@ -1591,48 +1593,18 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
     }
 
     /// Retain the inventory's existing Fragment loans without allocating
-    /// another list. Off-heap queued fragments preserve their whole allocation
-    /// cohorts; on-heap and matched fragments follow actual incorporation.
+    /// another list. The scheduler supplies the selected retained carriers
+    /// with their ordinals bound to its sealed root categories.
     ///
     /// # Panics
-    /// Panics on duplicate admission or ordinals outside their sealed ranges.
+    /// Panics on duplicate admission.
     #[doc(hidden)]
     #[must_use]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "each sealed root category keeps its original carrier identity"
-    )]
     pub fn with_queued_fragments(
         mut self,
         mut fragments: AllocatorVec<ProcessRegionQueuedFragment<'roots>, OriginAllocator>,
-        payload_roots: core::ops::Range<usize>,
-        label_roots: core::ops::Range<usize>,
-        alias_payload_roots: core::ops::Range<usize>,
-        alias_label_roots: core::ops::Range<usize>,
-        deferred_roots: core::ops::Range<usize>,
-        signal_label_roots: core::ops::Range<usize>,
     ) -> Self {
         assert!(self.queued_fragments.is_none());
-        fragments.retain(|fragment| {
-            fragment.off_heap || fragment.kind != ProcessRegionQueuedFragmentKind::Message
-        });
-        for fragment in &mut fragments {
-            let (payload_roots, label_roots) = match fragment.kind {
-                ProcessRegionQueuedFragmentKind::Message => (&payload_roots, &label_roots),
-                ProcessRegionQueuedFragmentKind::AliasSignal => {
-                    (&alias_payload_roots, &alias_label_roots)
-                }
-                ProcessRegionQueuedFragmentKind::DeferredSignal => {
-                    (&deferred_roots, &signal_label_roots)
-                }
-            };
-            assert!(fragment.payload_root_ordinal < payload_roots.len());
-            fragment.payload_root_ordinal += payload_roots.start;
-            if let Some(label) = &mut fragment.label_root_ordinal {
-                assert!(*label < label_roots.len());
-                *label += label_roots.start;
-            }
-        }
         // Literal scans already used message order. Collection and its remap
         // use the same loan vector in root order, without a second index.
         fragments.sort_unstable_by_key(|fragment| fragment.payload_root_ordinal);

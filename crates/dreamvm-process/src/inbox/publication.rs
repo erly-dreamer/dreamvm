@@ -920,7 +920,7 @@ impl PreparedOwnerLocalAliasSignal<'_> {
             "one alias signal retains its exact attached Fragment source"
         );
         let mut signal = target.install([root, dreamvm_term::execution_word_proof().non_value()]);
-        let Signal::AliasMsg { message_data, .. } = &mut signal else {
+        let Signal::AliasMsg { message_data, .. } = signal.as_mut() else {
             unreachable!("one owner-local alias preparation installs its alias signal")
         };
         message_data.data_mode = data_mode;
@@ -2497,6 +2497,7 @@ impl Inbox {
         &mut self,
         id: u64,
         priority: bool,
+        data_mode: InboxMessageDataMode,
     ) -> Result<DeferredArrivalPublication, ()> {
         let count = self.signal_count.checked_add(1).ok_or(())?;
         let counts = self.message_counts.checked_add(1, 0).ok_or(())?;
@@ -2516,6 +2517,7 @@ impl Inbox {
             final_state,
             marker,
             priority,
+            data_mode,
         })
     }
 
@@ -2897,6 +2899,7 @@ impl Inbox {
                     term: message,
                     token: ResidentInboxMsgToken::Undefined,
                     publication_epoch: None,
+                    data_mode: message_data.data_mode,
                     fragment_words: 0,
                     fragment_span: None,
                 },
@@ -2931,11 +2934,29 @@ impl Inbox {
     }
 
     /// Reserve the exact message conversion of one resident signal marker.
+    #[cfg(test)]
     pub(crate) fn reserve_resident_signal_fold_publication(
         &mut self,
         generation: core::num::NonZeroU64,
         priority: bool,
         root_count: usize,
+        monitor_ref: Option<Ref>,
+    ) -> Result<ResidentSignalFoldPublicationReservation, ()> {
+        self.reserve_resident_signal_fold_publication_with_data_mode(
+            generation,
+            priority,
+            root_count,
+            InboxMessageDataMode::OnHeap,
+            monitor_ref,
+        )
+    }
+
+    pub(crate) fn reserve_resident_signal_fold_publication_with_data_mode(
+        &mut self,
+        generation: core::num::NonZeroU64,
+        priority: bool,
+        root_count: usize,
+        data_mode: InboxMessageDataMode,
         monitor_ref: Option<Ref>,
     ) -> Result<ResidentSignalFoldPublicationReservation, ()> {
         if !(1..=2).contains(&root_count) {
@@ -3034,6 +3055,7 @@ impl Inbox {
             generation,
             monitor_down,
             priority,
+            data_mode,
             priority_marker_scan: priority.then(|| self.prepare_priority_message_marker_scan()),
             root_count,
         })

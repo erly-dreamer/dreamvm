@@ -4651,6 +4651,17 @@ impl ResidentSignalFoldHolder {
         count
     }
 
+    fn literal_area_fragment_span_count(&self) -> usize {
+        match &self.signal {
+            ResidentSignalFoldSource::Resident(Signal::AliasMsg { message_data, .. })
+                if message_data.fragment_words != 0 || message_data.fragment_span.is_some() =>
+            {
+                1
+            }
+            _ => 0,
+        }
+    }
+
     fn visit_roots_mut<'roots>(&'roots mut self, mut visit: impl FnMut(&'roots mut ExecutionWord)) {
         if let ResidentSignalFoldSource::Resident(signal) = &mut self.signal {
             signal.visit_execution_roots_mut(|_, slot| visit(slot));
@@ -5698,10 +5709,7 @@ impl ProcessAdmission {
 
     pub(crate) fn heap_observation(&self) -> ProcessHeapObservation {
         let mut obs = ProcessHeapObservation::from_heap(&self.heap);
-        let inbox_mbuf_words = self
-            .process
-            .inbox
-            .effective_mbuf_words();
+        let inbox_mbuf_words = self.process.inbox.effective_mbuf_words();
         obs.gc_info.mbuf_size = obs.gc_info.mbuf_size.max(inbox_mbuf_words);
         obs.total_heap_size = obs
             .heap_size
@@ -5894,10 +5902,7 @@ pub struct ProcessSelectedExecutionRootCensus<'roots> {
     inbox_visited: bool,
 }
 
-fn deferred_message_payload_root_index(
-    rare: &ProcessRareState,
-    deferred_id: u64,
-) -> Option<usize> {
+fn deferred_message_payload_root_index(rare: &ProcessRareState, deferred_id: u64) -> Option<usize> {
     let mut root_ordinal = 0usize;
     for (&candidate_id, entry) in &rare.deferred_message_builders {
         if candidate_id == deferred_id {
@@ -6393,9 +6398,7 @@ impl Process {
     ) -> SelectedProcessInfoSnapshot {
         let rare = self.rare_opt();
         let status = self.selected_process_info_status(observed_status);
-        let inbox_mbuf_words = self
-            .inbox
-            .effective_mbuf_words();
+        let inbox_mbuf_words = self.inbox.effective_mbuf_words();
         let observed_mbuf_words = heap.young_len.saturating_sub(heap.young_contiguous_len);
         let mbuf_words = observed_mbuf_words.max(inbox_mbuf_words);
         let memory_fragment_words = observed_mbuf_words
@@ -6870,9 +6873,8 @@ impl Process {
         if self.try_attach_staged_down_tag(&mut front).is_err() {
             return crate::ResidentStagedFrontPreparation::Retry(front);
         }
-        let data_mode = crate::InboxMessageDataMode::from_off_heap(
-            self.flags.message_queue_data_off_heap,
-        );
+        let data_mode =
+            crate::InboxMessageDataMode::from_off_heap(self.flags.message_queue_data_off_heap);
         self.inbox
             .prepare_selected_guarded_staged_publication(placeholder, front, data_mode)
     }
@@ -6908,9 +6910,8 @@ impl Process {
         placeholder: ExecutionWord,
         message: ResidentStagedMessage,
     ) -> Result<PreparedResidentInboxPublication, ResidentInboxPublicationPreparationError> {
-        let data_mode = crate::InboxMessageDataMode::from_off_heap(
-            self.flags.message_queue_data_off_heap,
-        );
+        let data_mode =
+            crate::InboxMessageDataMode::from_off_heap(self.flags.message_queue_data_off_heap);
         self.inbox
             .prepare_resident_message_publication(placeholder, message, data_mode)
     }
@@ -7065,7 +7066,20 @@ impl Process {
     #[doc(hidden)]
     #[must_use]
     pub fn literal_area_fragment_span_counts(&self) -> (usize, usize) {
-        self.inbox.literal_area_fragment_span_counts()
+        let (queued, matched) = self.inbox.literal_area_fragment_span_counts();
+        let folded = self
+            .rare_opt()
+            .and_then(|rare| rare.resident_signal_fold.as_ref())
+            .map_or(
+                0,
+                ResidentSignalFoldHolder::literal_area_fragment_span_count,
+            );
+        (
+            queued
+                .checked_add(folded)
+                .expect("resident literal fragment span count overflowed"),
+            matched,
+        )
     }
 
     /// Preadmit the original dictionary's native-home slot before execution.
@@ -7910,7 +7924,12 @@ impl Process {
                 has_trace_label,
             },
         });
-        let Ok(publication) = self.inbox.prepare_deferred_owned_arrival(id, priority) else {
+        let data_mode =
+            crate::InboxMessageDataMode::from_off_heap(self.flags.message_queue_data_off_heap);
+        let Ok(publication) = self
+            .inbox
+            .prepare_deferred_owned_arrival(id, priority, data_mode)
+        else {
             return Err(front);
         };
         let (roles, purpose, from, registry) =
@@ -8067,6 +8086,22 @@ impl Process {
             return Err(());
         };
         Ok(use_signal(signal))
+    }
+
+    /// Read the payload word of one exact retained alias-message fold.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
+    pub fn resident_signal_fold_alias_message_word(
+        &self,
+        request: ResidentSignalFoldRequest,
+    ) -> Result<ExecutionWord, ()> {
+        self.with_resident_signal_fold(request, |signal| match signal {
+            Signal::AliasMsg { msg, .. } => Ok(msg.word()),
+            _ => Err(()),
+        })?
     }
 
     /// Project the identity-only decision data of one retained signal.
@@ -8236,12 +8271,24 @@ impl Process {
                 },
             })
             .ok_or(())?;
-        self.inbox.reserve_resident_signal_fold_publication(
-            request.generation,
-            priority,
-            root_count,
-            monitor_ref,
-        )
+        let has_attached_fragment = self
+            .rare_opt()
+            .and_then(|rare| rare.resident_signal_fold.as_ref())
+            .filter(|holder| holder.request == request)
+            .is_some_and(|holder| holder.literal_area_fragment_span_count() != 0);
+        if has_attached_fragment {
+            self.inbox.try_reserve_next_matched_fragment_slot()?;
+        }
+        let data_mode =
+            crate::InboxMessageDataMode::from_off_heap(self.flags.message_queue_data_off_heap);
+        self.inbox
+            .reserve_resident_signal_fold_publication_with_data_mode(
+                request.generation,
+                priority,
+                root_count,
+                data_mode,
+                monitor_ref,
+            )
     }
 
     /// Convert an already resident alias payload after receiver validation.
@@ -8318,12 +8365,10 @@ impl Process {
         Option<crate::signal_queue::ResidentSignalMessageData>,
     ) {
         match signal {
-            Signal::Exit { trace_token, .. } => {
-                (
-                    trace_token.map_or(ResidentInboxMsgToken::Nil, ResidentInboxMsgToken::Token),
-                    None,
-                )
-            }
+            Signal::Exit { trace_token, .. } => (
+                trace_token.map_or(ResidentInboxMsgToken::Nil, ResidentInboxMsgToken::Token),
+                None,
+            ),
             Signal::PortExit { .. } => (ResidentInboxMsgToken::Nil, None),
             Signal::Down { ref_id, .. } => {
                 self.rare_mut().selected_monitor_tags.remove(&ref_id);
@@ -8407,11 +8452,8 @@ impl Process {
             });
         })?;
         let monitor_flush = DeferredMonitorMessagePurpose::from_snapshot(&snapshot);
-        let resident_payload_root_offset = matches!(
-            &snapshot,
-            ResidentSignalFoldSnapshot::AliasMessage { .. }
-        )
-        .then_some(0);
+        let resident_payload_root_offset =
+            matches!(&snapshot, ResidentSignalFoldSnapshot::AliasMessage { .. }).then_some(0);
         let builder: Box<dyn dreamvm_error::DeferredMessageBuilder> =
             Box::new(DeferredSignalMessageBuilder {
                 recipe: DeferredMessageRecipe::Signal(snapshot),
@@ -8694,7 +8736,9 @@ impl Process {
     /// size seat and committed storage mode even for an empty carrier.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
-    pub fn visit_execution_roots_with_message_trace_pairs_and_literal_message_carriers_mut<'roots>(
+    pub fn visit_execution_roots_with_message_trace_pairs_and_literal_message_carriers_mut<
+        'roots,
+    >(
         &'roots mut self,
         mut visit: impl FnMut(ProcessExecutionRootKind, &'roots mut ExecutionWord),
         mut retain_pair: impl FnMut(
@@ -8817,10 +8861,47 @@ impl Process {
                 });
             }
             if let Some(holder) = rare.resident_signal_fold.as_mut() {
-                holder.visit_roots_mut(|slot| {
-                    visit(ProcessExecutionRootKind::ResidentSignalFold, slot);
-                    visited.increment(ProcessExecutionRootKind::ResidentSignalFold);
-                });
+                let request = holder.request;
+                match &mut holder.signal {
+                    ResidentSignalFoldSource::Resident(Signal::AliasMsg {
+                        msg,
+                        token,
+                        message_data,
+                        ..
+                    }) => {
+                        visit(ProcessExecutionRootKind::ResidentSignalFold, msg.word_mut());
+                        visited.increment(ProcessExecutionRootKind::ResidentSignalFold);
+                        let label_root_index = match token {
+                            ResidentInboxMsgToken::Token(token) => {
+                                token.metadata.retain_scalar_contract();
+                                visit(
+                                    ProcessExecutionRootKind::ResidentSignalFold,
+                                    &mut token.label,
+                                );
+                                visited.increment(ProcessExecutionRootKind::ResidentSignalFold);
+                                Some(1)
+                            }
+                            ResidentInboxMsgToken::Undefined
+                            | ResidentInboxMsgToken::Nil
+                            | ResidentInboxMsgToken::MonitorDown(_) => None,
+                        };
+                        visit_carrier(crate::InboxLiteralMessageCarrier::FoldedAliasSignal {
+                            request,
+                            payload_root_index: 0,
+                            label_root_index,
+                            fragment_span: &mut message_data.fragment_span,
+                            fragment_words: &mut message_data.fragment_words,
+                            data_mode: message_data.data_mode,
+                        });
+                    }
+                    ResidentSignalFoldSource::Resident(signal) => {
+                        signal.visit_execution_roots_mut(|_, slot| {
+                            visit(ProcessExecutionRootKind::ResidentSignalFold, slot);
+                            visited.increment(ProcessExecutionRootKind::ResidentSignalFold);
+                        });
+                    }
+                    ResidentSignalFoldSource::Staged(_) => {}
+                }
             }
             if let Some(slot) = rare
                 .selected_mailbox_await
@@ -14201,10 +14282,11 @@ mod migration_tests {
                 })
                 .expect("the empty destination inventory installs the signal")
         });
-        assert!(
-            !process
+        assert_eq!(
+            process
                 .prepare_scheduler_resident_inbox_postcommit(postcommit)
-                .publish()
+                .publish(),
+            (false, 0)
         );
     }
 

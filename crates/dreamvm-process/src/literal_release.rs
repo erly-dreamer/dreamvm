@@ -479,11 +479,12 @@ impl std::fmt::Debug for RuntimeLiteralPublisherGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{OwnedTerm, ProcessTable, SpawnOpts};
-    use dreamvm_atom_table::{AtomIndex, AtomTable};
+    use crate::{ProcessTable, SpawnOpts};
+    use dreamvm_atom_table::AtomTable;
     use dreamvm_gc::Rootset;
     use dreamvm_term::{
-        PreparedTermBuildPlan, ResidentPersistentTermStoreVersion, TermBuildRootMap,
+        AtomIndex, OwnedTerm, PreparedTermBuildPlan, ResidentPersistentTermStoreVersion,
+        TermBuildRootMap,
     };
     use std::convert::Infallible;
 

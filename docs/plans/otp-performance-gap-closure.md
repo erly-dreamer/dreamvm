@@ -203,9 +203,9 @@ Complete projection, hashing, point updates, collection, detach/import and
 release consumers before removing the legacy resident map paths or ordinary
 Minor's conservative Old traversal. This implementation is not yet qualified.
 
-Module literal preparation now emits the selected node format. Complete its
-compound-map-key area census and actual runtime qualification before treating
-the producer boundary as closed. Unread literal release scans whole attached
+Module literal preparation emits the selected node format, with shared map-key
+and Flat/HAMT threshold qualification. Complete actual runtime qualification
+before treating the producer boundary as closed. Unread literal release scans whole attached
 allocations, including unreachable fields and typed area/private-map links;
 combined behavior and refusal qualification remain required. New copy fragments
 must stay with their original message through precommit capacity admission.

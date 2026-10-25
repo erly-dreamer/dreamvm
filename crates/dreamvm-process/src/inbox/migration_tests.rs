@@ -1203,12 +1203,15 @@ fn message_postcommit(
     let final_state = snapshot
         .after_message(priority, after_counts)
         .expect("fixture final state");
+    let priority_marker_scan = priority.then(|| inbox.prepare_priority_message_marker_scan());
     SchedulerResidentInboxPostcommitPublication {
         kind: SchedulerResidentInboxPostcommitKind::Message {
             credit: ResidentInboxPublicationCredit {
                 reservation,
                 after_counts,
                 final_state,
+                data_mode: InboxMessageDataMode::OnHeap,
+                priority_marker_scan,
             },
             entry: InboxEntry::Message {
                 term: dreamvm_term::execution_word_proof()
@@ -1216,6 +1219,7 @@ fn message_postcommit(
                     .expect("fixture small"),
                 token: ResidentInboxMsgToken::Nil,
                 publication_epoch: None,
+                data_mode: InboxMessageDataMode::OnHeap,
                 fragment_words: 0,
                 fragment_span: None,
             },
@@ -1674,11 +1678,11 @@ fn selected_priority_lane_is_fifo_and_precedes_ordinary_roots() {
     let mut inbox = Inbox::new();
     for (value, priority) in [(10, false), (1, true), (2, true), (20, false)] {
         let publication = message_postcommit(&mut inbox, value, priority);
-        assert!(
-            !inbox
-                .prepare_scheduler_resident_inbox_postcommit(publication)
-                .publish()
-        );
+        let (retirement_incident, marker_count_units) = inbox
+            .prepare_scheduler_resident_inbox_postcommit(publication)
+            .publish();
+        assert!(!retirement_incident);
+        assert_eq!(marker_count_units, if priority { 1 } else { 0 });
     }
 
     let mut visited = Vec::new();
@@ -2196,12 +2200,7 @@ fn selected_signal_fold_priority_publication_preserves_exact_lane_order() {
     let folded = dreamvm_term::execution_word_proof()
         .small(99)
         .expect("fixture folded message");
-    inbox.publish_resident_signal_fold(
-        reservation,
-        folded,
-        ResidentInboxMsgToken::Nil,
-        None,
-    );
+    inbox.publish_resident_signal_fold(reservation, folded, ResidentInboxMsgToken::Nil, None);
 
     let mut payloads = Vec::new();
     let authority = inbox.visit_roots_mut(|role, word| {
@@ -2526,10 +2525,11 @@ fn postcommit_publication_finishes_before_reporting_its_incident() {
     let mut inbox = Inbox::new();
     let mut committed = scalar_postcommit(&mut inbox);
     committed.retirement_incident = true;
-    assert!(
+    assert_eq!(
         inbox
             .prepare_scheduler_resident_inbox_postcommit(committed)
-            .publish()
+            .publish(),
+        (true, 0)
     );
     assert_eq!(inbox.signal_count, 1);
     assert_eq!(inbox.entries.len(), 1);

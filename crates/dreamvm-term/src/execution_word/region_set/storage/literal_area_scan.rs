@@ -799,7 +799,7 @@ fn inspect_literal_area_maximum_words(
     Ok(scan.finish().semantic_words_scanned)
 }
 
-fn word_refers_to_literal_area(
+pub(super) fn word_refers_to_literal_area(
     source: &LiveB5Source<'_>,
     word: crate::ExecutionWord,
     area: &crate::ResidentLiteralArea,
@@ -1058,39 +1058,60 @@ fn direct_allocation_semantic_words_and_reference(
     is_area_reference: &impl Fn(crate::ExecutionWord) -> bool,
     inspect_fields: bool,
 ) -> Result<(usize, bool), RegionSetCollectionRejection> {
-    let mut found = false;
-    if inspect_fields {
-        visit_direct_allocation_fields(source, space, index, end, |field| {
-            if !found {
-                found = match field {
-                    super::DirectMapAllocationField::PublicValue { value, .. } => {
-                        is_area_reference(value)
-                    }
-                    super::DirectMapAllocationField::PrivateMapLink {
-                        location,
-                        target:
-                            super::DirectMapAllocationLink::LiteralArea {
-                                reference,
-                                generation,
-                                ..
-                            },
-                    } => {
-                        let (slot, binding) = source.literal_area_binding(reference, location)?;
-                        if slot.generation != generation {
-                            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
-                        }
-                        binding.same_source(area)
-                    }
-                    super::DirectMapAllocationField::PrivateMapLink { .. } => false,
-                };
-            }
-            Ok(())
-        })
-        .map_err(map_production_collection_rejection)?;
-    }
+    let found = if inspect_fields {
+        direct_allocation_contains_area_reference(
+            source,
+            space,
+            index,
+            end,
+            area,
+            is_area_reference,
+        )?
+    } else {
+        false
+    };
     let words = super::collection::direct_object_heap_words(source, space, index, end)
         .map_err(map_production_collection_rejection)?;
     Ok((words, found))
+}
+
+pub(super) fn direct_allocation_contains_area_reference(
+    source: &LiveB5Source<'_>,
+    space: DirectSpace,
+    start: usize,
+    end: usize,
+    area: &crate::ResidentLiteralArea,
+    is_area_reference: &impl Fn(crate::ExecutionWord) -> bool,
+) -> Result<bool, RegionSetCollectionRejection> {
+    let mut found = false;
+    visit_direct_allocation_fields(source, space, start, end, |field| {
+        if !found {
+            found = match field {
+                super::DirectMapAllocationField::PublicValue { value, .. } => {
+                    is_area_reference(value)
+                }
+                super::DirectMapAllocationField::PrivateMapLink {
+                    location,
+                    target:
+                        super::DirectMapAllocationLink::LiteralArea {
+                            reference,
+                            generation,
+                            ..
+                        },
+                } => {
+                    let (slot, binding) = source.literal_area_binding(reference, location)?;
+                    if slot.generation != generation {
+                        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                    }
+                    binding.same_source(area)
+                }
+                super::DirectMapAllocationField::PrivateMapLink { .. } => false,
+            };
+        }
+        Ok(())
+    })
+    .map_err(map_production_collection_rejection)?;
+    Ok(found)
 }
 
 fn cold_literal_origin(source: &LiveB5Source<'_>, index: usize) -> bool {

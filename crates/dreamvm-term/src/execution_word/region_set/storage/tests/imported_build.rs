@@ -5534,21 +5534,21 @@ fn cla_literal_fixture(
     crate::ResidentPersistentTermRelease,
 ) {
     let fragments = HamtFragmentDomain::new(&domain.vm);
-    let value = fragments
-        .sealed_tuple(&[7])
-        .0
-        .into_owned_roots()
-        .unwrap()
-        .into_terms()
-        .next()
-        .unwrap();
+    let (value, _probe) = fragments.tuple_root(&[7]);
+    let value = value.into_persistent_term_owned().unwrap();
     let key = || OwnedTerm::portable_small(1).unwrap();
-    let version =
+    let mutation =
         crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(key(), value)
-            .unwrap()
-            .into_version()
             .unwrap();
+    // The runtime publisher enables admission only after reserving the
+    // release queue. Model that completed publication in this Term test.
+    let published_area = mutation
+        .candidate_literal_area()
+        .expect("the binding has an original literal area")
+        .clone();
+    published_area.enable_admission().unwrap();
+    let version = mutation.into_version().unwrap();
     let lookups = (0..message_count)
         .map(|_| version.lookup(key()).unwrap().unwrap())
         .collect();
@@ -5567,6 +5567,13 @@ fn cla_literal_fixture(
         )
         .unwrap();
     let roots = imported.exported_roots.into_vec();
+    let source = LiveB5Source::open(&owner).unwrap();
+    assert!(
+        source.literal_origins.iter().any(|entry| {
+            entry.word == roots[0] && entry.origin.matches_literal_area(&published_area)
+        }),
+        "the live publication admits an actual borrowed resident root"
+    );
     let (_, release) = version.erase(key()).unwrap().into_parts();
     let release = release.unwrap();
     release.retire();
@@ -5735,28 +5742,26 @@ fn cla_second_copy_refusal_keeps_first_message_and_its_fragment() {
 fn cla_copies_selected_area_edges_in_unreachable_attached_allocations() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
-    let value = fragments
-        .sealed_tuple(&[7])
-        .0
-        .into_owned_roots()
-        .unwrap()
-        .into_terms()
-        .next()
-        .unwrap();
+    let (value, _probe) = fragments.tuple_root(&[7]);
+    let value = value.into_persistent_term_owned().unwrap();
     let key = || OwnedTerm::portable_small(1).unwrap();
-    let version =
+    let mutation =
         crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(key(), value)
-            .unwrap()
-            .into_version()
             .unwrap();
-    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let published_area = mutation
+        .candidate_literal_area()
+        .expect("the binding has an original literal area")
+        .clone();
+    published_area.enable_admission().unwrap();
+    let version = mutation.into_version().unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let published = OwnedTerm::prepare_same_vm_process_import_batch(
         vec![version.lookup(key()).unwrap().unwrap()],
         |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
     )
     .unwrap();
-    let published = sender
+    let published = owner
         .install_prepared_same_vm_owned_term_import_batch(
             &domain.lease,
             Box::new([]),
@@ -5775,53 +5780,24 @@ fn cla_copies_selected_area_edges_in_unreachable_attached_allocations() {
         |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
         TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
     )
-    .unwrap();
-    let shell = sender
+    .unwrap()
+    .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(0)));
+    let shell = owner
         .install_prepared_term_build(
             &domain.lease,
             Box::new([published]),
             RegionSetFragmentInstallVHeapBase::default(),
             shell_plan,
         )
-        .unwrap()
-        .exported_root;
-    let detached = sender
-        .detach_fragment_root_batch(&domain.lease, &[shell])
         .unwrap();
-    let shell = detached
-        .fragment
-        .into_owned_roots()
-        .unwrap()
-        .into_terms()
-        .next()
-        .unwrap();
-    sender.close();
-
-    // Only the immediate payload remains a process root. The second imported
-    // output is garbage, but its original attached hfrag still belongs to the
-    // unread Message and contains the selected area reference.
-    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
-        vec![OwnedTerm::portable_small(99).unwrap(), shell],
-        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-    )
-    .unwrap()
-    .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(0)));
-    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let imported = owner
-        .install_prepared_same_vm_owned_term_import_batch(
-            &domain.lease,
-            Box::new([]),
-            prepared,
-            RegionSetFragmentInstallVHeapBase::default(),
-        )
-        .unwrap();
-    let roots = imported.exported_roots;
-    let payload = roots[0];
-    let garbage = roots[1];
-    let original_words = imported.report.imported_allocation_words;
-    let span = imported
+    let garbage = shell.exported_root;
+    let original_words = shell.fragment_words;
+    let span = shell
         .fragment_span
-        .expect("the shell arrived in one hfrag");
+        .expect("the shell was built in one attached hfrag");
+    // Keep the actual hfrag but omit its shell from the Message root set. Its
+    // selected area child must still be copied as original attached garbage.
+    let payload = owner.small_word(99).unwrap();
     let (_, release) = version.erase(key()).unwrap().into_parts();
     let release = release.unwrap();
     release.retire();
@@ -5831,26 +5807,19 @@ fn cla_copies_selected_area_edges_in_unreachable_attached_allocations() {
         panic!("the attached shell has one direct tuple allocation")
     };
     let (space, start, _) = source
-        .direct_coordinate(reference, RelocationWordLocation::Root(1))
+        .direct_coordinate(reference, RelocationWordLocation::Root(0))
         .unwrap();
     let original_child = source
         .word(space, start + 1)
         .unwrap()
         .decode_execution()
         .unwrap();
-    let DecodedExecutionWord::External(reference) = original_child.decode().unwrap() else {
-        panic!("the garbage shell retains the source area binding")
-    };
-    let (_, bound_area) = source
-        .literal_area_binding(
-            reference,
-            RelocationWordLocation::Direct {
-                space,
-                index: start + 1,
-            },
-        )
-        .unwrap();
-    assert!(bound_area.same_source(area));
+    assert!(
+        source.literal_origins.iter().any(|entry| {
+            entry.word == original_child && entry.origin.matches_literal_area(&published_area)
+        }),
+        "the garbage shell retains the published area's borrowed origin"
+    );
     let mut roots = vec![payload];
     let mut carriers = ClaTestCarriers(vec![ClaTestCarrier {
         span: Some(span),

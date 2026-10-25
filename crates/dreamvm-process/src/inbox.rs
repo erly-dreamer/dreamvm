@@ -203,6 +203,16 @@ pub enum InboxLiteralMessageCarrier<'roots> {
         fragment_words: &'roots mut u32,
         data_mode: InboxMessageDataMode,
     },
+    /// An alias message temporarily withdrawn from the Inbox while its
+    /// receiver-side signal fold retains the original payload.
+    FoldedAliasSignal {
+        request: crate::ResidentSignalFoldRequest,
+        payload_root_index: usize,
+        label_root_index: Option<usize>,
+        fragment_span: &'roots mut Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+        fragment_words: &'roots mut u32,
+        data_mode: InboxMessageDataMode,
+    },
     /// A converting signal whose message payload is held by its deferred
     /// builder while the original signal slot remains installed.
     DeferredSignal {
@@ -1498,7 +1508,7 @@ impl Inbox {
         self.queued_fragment_words = 0;
         self.queued_on_heap_fragment_words = 0;
         for slot in &mut self.same_owner_arrivals {
-            if slot.installed && slot.data_mode == InboxMessageDataMode::OffHeap {
+            if slot.is_installed() && slot.data_mode == InboxMessageDataMode::OffHeap {
                 self.queued_fragment_words = self
                     .queued_fragment_words
                     .saturating_add(slot.fragment_words);
@@ -2324,9 +2334,7 @@ impl Inbox {
         let same_owner = self
             .same_owner_arrivals
             .iter()
-            .filter(|slot| {
-                slot.payload.is_some() && slot.data_mode == InboxMessageDataMode::OnHeap
-            })
+            .filter(|slot| slot.payload.is_some() && slot.data_mode == InboxMessageDataMode::OnHeap)
             .count();
         let queued = self
             .priority_messages
@@ -2496,9 +2504,6 @@ impl Inbox {
     ) {
         let mut payloads = 0usize;
         let mut labels = 0usize;
-        let mut signal_ordinal = 0usize;
-        let mut alias_payloads = 0usize;
-        let mut alias_labels = 0usize;
         for (slot_index, arrival) in self.same_owner_arrivals.iter().enumerate() {
             if arrival.payload.is_some() {
                 visit(
@@ -3680,13 +3685,14 @@ impl Inbox {
         let mut alias_labels = 0usize;
         let mut signal_labels = 0usize;
         for slot in same_owner_arrivals {
+            let ordinal = dreamvm_term::RegionSetLiteralMessageOrdinal::new(slot.ordinal(), 0);
             if let Some(payload) = &mut slot.payload {
                 visit_root(InboxRootKind::Message, payload);
                 visited_roots += 1;
                 pending_roots += 1;
                 visit_carrier(InboxLiteralMessageCarrier::Message {
                     lane: dreamvm_term::RegionSetLiteralMessageLane::SameOwner,
-                    ordinal: dreamvm_term::RegionSetLiteralMessageOrdinal::new(slot.ordinal, 0),
+                    ordinal,
                     payload_root_index: payloads,
                     label_root_index: None,
                     fragment_span: &mut slot.fragment_span,
@@ -3753,51 +3759,71 @@ impl Inbox {
                     InboxEntry::Signal(signal) => {
                         previous_sequence = None;
                         next_part = 0;
-                        let mut alias_payload_root_index = None;
-                        let mut alias_label_root_index = None;
-                        let mut signal_label_root_index = None;
-                        signal.visit_execution_roots_mut(|kind, slot| {
-                            visit_root(inbox_signal_root_kind(kind), slot);
-                            if kind == SignalExecutionRootKind::AliasMessage {
-                                alias_payload_root_index = Some(alias_payloads);
+                        match signal.as_mut() {
+                            Signal::AliasMsg {
+                                msg,
+                                token,
+                                message_data,
+                                ..
+                            } => {
+                                let payload_root_index = alias_payloads;
                                 alias_payloads += 1;
-                            } else if kind == SignalExecutionRootKind::AliasSeqTraceLabel {
-                                alias_label_root_index = Some(alias_labels);
-                                alias_labels += 1;
-                            } else if kind == SignalExecutionRootKind::SeqTraceLabel {
-                                signal_label_root_index = Some(signal_labels);
-                                signal_labels += 1;
+                                visit_root(InboxRootKind::SignalAliasMessage, msg.word_mut());
+                                visited_roots += 1;
+                                let label_root_index = match token {
+                                    ResidentInboxMsgToken::Token(token) => {
+                                        let label_root_index = alias_labels;
+                                        alias_labels += 1;
+                                        token.metadata.retain_scalar_contract();
+                                        visit_root(
+                                            InboxRootKind::SignalAliasSeqTraceLabel,
+                                            &mut token.label,
+                                        );
+                                        visited_roots += 1;
+                                        Some(label_root_index)
+                                    }
+                                    ResidentInboxMsgToken::Undefined
+                                    | ResidentInboxMsgToken::Nil
+                                    | ResidentInboxMsgToken::MonitorDown(_) => None,
+                                };
+                                visit_carrier(InboxLiteralMessageCarrier::AliasSignal {
+                                    signal_ordinal,
+                                    payload_root_index,
+                                    label_root_index,
+                                    fragment_span: &mut message_data.fragment_span,
+                                    fragment_words: &mut message_data.fragment_words,
+                                    data_mode: message_data.data_mode,
+                                });
                             }
-                            visited_roots += 1;
-                        });
-                        if let (Some(payload_root_index), Some(data)) = (
-                            alias_payload_root_index,
-                            signal.alias_message_data_mut(),
-                        ) {
-                            let (fragment_span, fragment_words, data_mode) = data;
-                            visit_carrier(InboxLiteralMessageCarrier::AliasSignal {
-                                signal_ordinal,
-                                payload_root_index,
-                                label_root_index: alias_label_root_index,
-                                fragment_span,
-                                fragment_words,
-                                data_mode,
-                            });
-                        } else if let Signal::DeferredMessage {
-                            id,
-                            publication: Some(message),
-                        } = signal.as_mut()
-                        {
-                            let data = &mut message.message_data;
-                            visit_carrier(InboxLiteralMessageCarrier::DeferredSignal {
-                                signal_ordinal,
-                                deferred_id: *id,
-                                payload_root_index: None,
-                                label_root_index: signal_label_root_index,
-                                fragment_span: &mut data.fragment_span,
-                                fragment_words: &mut data.fragment_words,
-                                data_mode: data.data_mode,
-                            });
+                            Signal::DeferredMessage {
+                                id,
+                                publication: Some(message),
+                            } => {
+                                let label_root_index =
+                                    message.token.live_label_mut().map(|label| {
+                                        let label_root_index = signal_labels;
+                                        signal_labels += 1;
+                                        visit_root(InboxRootKind::SignalSeqTraceLabel, label);
+                                        visited_roots += 1;
+                                        label_root_index
+                                    });
+                                visit_carrier(InboxLiteralMessageCarrier::DeferredSignal {
+                                    signal_ordinal,
+                                    deferred_id: *id,
+                                    payload_root_index: None,
+                                    label_root_index,
+                                    fragment_span: &mut message.message_data.fragment_span,
+                                    fragment_words: &mut message.message_data.fragment_words,
+                                    data_mode: message.message_data.data_mode,
+                                });
+                            }
+                            signal => signal.visit_execution_roots_mut(|kind, slot| {
+                                visit_root(inbox_signal_root_kind(kind), slot);
+                                if kind == SignalExecutionRootKind::SeqTraceLabel {
+                                    signal_labels += 1;
+                                }
+                                visited_roots += 1;
+                            }),
                         }
                         signal_ordinal += 1;
                     }
@@ -3848,7 +3874,7 @@ impl Inbox {
             .same_owner_arrivals
             .iter()
             .filter(|slot| {
-                slot.installed && (slot.fragment_words != 0 || slot.fragment_span.is_some())
+                slot.is_installed() && (slot.fragment_words != 0 || slot.fragment_span.is_some())
             })
             .count();
         let queued = self
