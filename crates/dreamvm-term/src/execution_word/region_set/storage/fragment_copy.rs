@@ -1,9 +1,8 @@
 //! Full-locus planning for the private Fragment-to-B5 copy transaction.
 //!
-//! Structurally sealed flat maps are validated through the shared iterative
-//! semantic scheduler. Copy planning emits their keys and values in the
-//! returned canonical order without retaining a Store, Fragment owner, or map
-//! schedule in B5.
+//! Structurally sealed maps use the shared iterative semantic planner for key
+//! validation. Large flat maps also use its exact key hashes to build the
+//! canonical direct HAMT graph.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -43,17 +42,16 @@ use crate::execution_word::fragment_lifecycle::{
     PreparedSharedModuleLiteralImport,
 };
 use crate::execution_word::persistent_map::{PersistentRoot, PortableImmediate};
-use crate::execution_word::persistent_map_store::{
-    CanonicalFragmentMapSchedule, ModuleLiteralMapLineage, ModuleLiteralMapRepresentation,
-    PERSISTENT_FLAT_MAP_LIMIT, PersistentMapRejection, PersistentMapStore,
-    PersistentNestedStoreIdentity, build_module_literal_hamt_store,
-    module_literal_fragment_persistent_root, module_literal_nested_persistent_root,
-    prepare_fragment_copy_map_schedule,
-};
 #[cfg(test)]
 use crate::execution_word::persistent_map_store::{
-    CanonicalFragmentMapScheduleReport, ModuleLiteralHamtStoreCensusReport,
-    observe_module_literal_hamt_stores,
+    ModuleLiteralHamtStoreCensusReport, observe_module_literal_hamt_stores,
+};
+use crate::execution_word::persistent_map_store::{
+    ModuleLiteralMapLineage, ModuleLiteralMapRepresentation, PERSISTENT_FLAT_MAP_LIMIT,
+    PersistentMapRejection, PersistentMapStore, PersistentNestedStoreIdentity,
+    build_module_literal_hamt_store, module_literal_fragment_persistent_root,
+    module_literal_nested_persistent_root, prepare_fragment_copy_hamt_hashes,
+    validate_fragment_copy_map_keys,
 };
 use crate::execution_word::structural_fragment::{
     FragmentBigIntSign, FragmentNumericProjection, FragmentObjectShape,
@@ -555,8 +553,17 @@ pub(in crate::execution_word) fn prepare_activated_module_literal_hamt_cohort(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FragmentCopyPlacement {
     EmptyTuple,
-    Direct { index: usize, kind: DirectKind },
-    Cold { zero_based_slot: usize },
+    Direct {
+        index: usize,
+        kind: DirectKind,
+    },
+    Cold {
+        zero_based_slot: usize,
+    },
+    LiteralArea {
+        zero_based_slot: usize,
+        root: ResolvedFragmentRoot,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1146,10 +1153,14 @@ struct PlannedFragmentOrigin {
     root: ResolvedFragmentRoot,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum DiscoveredFragmentOrigin {
     Resident(LiteralResidentCoordinate),
     Planned(PlannedFragmentOrigin),
+    LiteralArea {
+        area: ResidentLiteralArea,
+        root: ResolvedFragmentRoot,
+    },
 }
 
 /// Layout owns only unpublished planning metadata. Pending immutable-origin
@@ -1219,6 +1230,22 @@ impl UnsealedFragmentCopyLayout {
                                 offset: 0,
                             }
                         }
+                        FragmentCopyPlacement::LiteralArea {
+                            zero_based_slot,
+                            root,
+                        } => LiteralResidentCoordinate::Cold {
+                            kind: match root.root_shape() {
+                                FragmentRootShape::Boxed => ExternalKind::Boxed,
+                                FragmentRootShape::Cons => ExternalKind::Cons,
+                            },
+                            slot: u32::try_from(
+                                zero_based_slot
+                                    .checked_add(1)
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                            )
+                            .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                            offset: root.word_offset(),
+                        },
                     }),
                 );
             }
@@ -1324,15 +1351,13 @@ struct FragmentCopyDiscovery {
     stack: PlanVec<VisitFrame>,
     origin_results: PlanMap<FragmentLocus, Option<DiscoveredFragmentOrigin>>,
     reused_by_locus: PlanMap<FragmentLocus, DiscoveredFragmentOrigin>,
+    resident_literal_area_slots: PlanVec<(ResidentLiteralArea, Option<u32>)>,
     binary_by_locus: PlanMap<FragmentLocus, UnplacedFragmentBinary>,
     binary_lease_by_carrier: PlanMap<FragmentLocus, ResidentBinaryLeaseDescriptor>,
     resource_by_locus: PlanMap<FragmentLocus, ContainedResourceDescriptor>,
     magic_by_locus: PlanMap<FragmentLocus, ContainedMagicRefDescriptor>,
     copied_maps: PlanMap<FragmentLocus, PreparedCopiedMapRows>,
     ref_event_store_maps: PlanMap<FragmentLocus, ()>,
-    map_schedule: Option<CanonicalFragmentMapSchedule>,
-    #[cfg(test)]
-    map_schedule_report: CanonicalFragmentMapScheduleReport,
     #[cfg(test)]
     module_literal_hamt_report: ModuleLiteralHamtPlanningReport,
 }
@@ -1359,22 +1384,7 @@ pub(super) struct FragmentCopyPlan {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FragmentCopyPlanningReport {
-    pub(super) map_schedule: CanonicalFragmentMapScheduleReport,
     pub(super) module_literal_hamt: ModuleLiteralHamtPlanningReport,
-    pub(super) root_capacity: usize,
-    pub(super) discovered_capacity: usize,
-    pub(super) root_payload_bytes: u64,
-    pub(super) schedule_build_phase_known_payload_bytes: u64,
-    pub(super) post_schedule_generic_peak_known_payload_bytes: u64,
-    pub(super) post_schedule_peak_known_payload_bytes: u64,
-    pub(super) simultaneous_peak_known_payload_bytes: u64,
-    pub(super) post_schedule_generic_allocation_peak: u64,
-    pub(super) post_schedule_known_allocation_peak: u64,
-    pub(super) schedule_build_control_inline_bytes: usize,
-    pub(super) post_schedule_control_inline_bytes: usize,
-    pub(super) hash_table_bucket_bytes: Option<u64>,
-    pub(super) allocator_header_bytes: Option<u64>,
-    pub(super) rss_bytes: Option<u64>,
 }
 
 #[cfg(test)]
@@ -1398,6 +1408,146 @@ type FragmentCopyReuse<'a, 'source> = (
 );
 
 impl FragmentCopyPlan {
+    pub(super) fn coalesce_literal_area_descriptors(
+        plans: &mut [Self],
+        first_descriptor_slot: usize,
+    ) -> Result<(), FragmentHeapCopyRejection> {
+        let input_count = plans
+            .iter()
+            .try_fold(0_usize, |count, plan| {
+                count.checked_add(plan.descriptor_inputs.len())
+            })
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        let mut remap = Vec::new();
+        remap
+            .try_reserve_exact(input_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut areas: Vec<(ResidentLiteralArea, usize)> = Vec::new();
+        areas
+            .try_reserve_exact(input_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut next_slot = first_descriptor_slot;
+
+        for plan in plans {
+            let original = plan.take_descriptor_inputs();
+            let original_len = original.len();
+            let remap_start = remap.len();
+            let mut retained = 0_usize;
+            for (index, input) in original.iter().enumerate() {
+                let Some(PreparedFragmentDescriptor::Resident(
+                    ResidentDescriptorInput::LiteralArea(area),
+                )) = input.as_ref()
+                else {
+                    retained = retained
+                        .checked_add(1)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    continue;
+                };
+                let duplicate_before_plan = areas.iter().any(|(known, _)| known.same_source(area));
+                let duplicate_in_plan = original[..index].iter().any(|prior| {
+                    matches!(
+                        prior,
+                        Some(PreparedFragmentDescriptor::Resident(
+                            ResidentDescriptorInput::LiteralArea(known),
+                        )) if known.same_source(area)
+                    )
+                });
+                if !duplicate_before_plan && !duplicate_in_plan {
+                    retained = retained
+                        .checked_add(1)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                }
+            }
+
+            let mut compacted: PlanVec<Option<PreparedFragmentDescriptor>> =
+                PlanVec::new_in(AllocBox::allocator(&plan.objects).clone());
+            compacted
+                .try_reserve_exact(retained)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            if !has_exact_plan_capacity(&compacted, retained) {
+                return Err(FragmentHeapCopyRejection::Allocation);
+            }
+            for (index, input) in original.into_iter().enumerate() {
+                let area = match input.as_ref() {
+                    Some(PreparedFragmentDescriptor::Resident(
+                        ResidentDescriptorInput::LiteralArea(area),
+                    )) => Some(area),
+                    _ => None,
+                };
+                let mapped_slot = if let Some(area) = area {
+                    if let Some((_, slot)) = areas.iter().find(|(known, _)| known.same_source(area))
+                    {
+                        *slot
+                    } else {
+                        let slot = next_slot;
+                        next_slot = next_slot
+                            .checked_add(1)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        areas.push((area.clone(), slot));
+                        compacted.push(Some(
+                            input.ok_or(FragmentHeapCopyRejection::InvalidReference)?,
+                        ));
+                        slot
+                    }
+                } else {
+                    let slot = next_slot;
+                    next_slot = next_slot
+                        .checked_add(1)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    compacted.push(Some(
+                        input.ok_or(FragmentHeapCopyRejection::InvalidReference)?,
+                    ));
+                    slot
+                };
+                remap.push(mapped_slot);
+            }
+            if compacted.len() != retained || remap.len() - remap_start != original_len {
+                return Err(FragmentHeapCopyRejection::InvalidReference);
+            }
+            plan.descriptor_inputs = finish_exact_plan_box(compacted, retained)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+
+            let remap_slot = |slot: usize| -> Result<usize, FragmentHeapCopyRejection> {
+                if slot < first_descriptor_slot {
+                    return Ok(slot);
+                }
+                let index = slot
+                    .checked_sub(first_descriptor_slot)
+                    .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                remap
+                    .get(index)
+                    .copied()
+                    .ok_or(FragmentHeapCopyRejection::InvalidReference)
+            };
+            for object in plan.objects.iter_mut() {
+                match &mut object.placement {
+                    FragmentCopyPlacement::Cold { zero_based_slot }
+                    | FragmentCopyPlacement::LiteralArea {
+                        zero_based_slot, ..
+                    } => *zero_based_slot = remap_slot(*zero_based_slot)?,
+                    FragmentCopyPlacement::EmptyTuple | FragmentCopyPlacement::Direct { .. } => {}
+                }
+                if let Some(slot) = &mut object.binary_lease_slot {
+                    *slot = remap_slot(*slot)?;
+                }
+                if let Some(LiteralResidentCoordinate::Cold { slot, .. }) = &mut object.reused {
+                    if let Some(old_slot) = slot.checked_sub(1)
+                        && let Ok(old_index) = usize::try_from(old_slot)
+                    {
+                        let new_index = remap_slot(old_index)?;
+                        *slot = u32::try_from(
+                            new_index
+                                .checked_add(1)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                        )
+                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "exercised only by the dreamvm-term tests")
@@ -1625,9 +1775,7 @@ impl FragmentCopyPlan {
             mut magic_by_locus,
             mut copied_maps,
             ref_event_store_maps,
-            map_schedule,
-            #[cfg(test)]
-            map_schedule_report,
+            resident_literal_area_slots: _resident_literal_area_slots,
             #[cfg(test)]
             module_literal_hamt_report,
         } = discovery;
@@ -1641,8 +1789,6 @@ impl FragmentCopyPlan {
             charge(discovered.len().saturating_mul(128));
         }
         let object_count = discovered.len();
-        #[cfg(test)]
-        let discovered_capacity = discovered.capacity();
         let mut by_locus = plan_map(&allocator);
         by_locus
             .try_reserve(discovered.len())
@@ -1686,6 +1832,21 @@ impl FragmentCopyPlan {
                 .checked_add(usize::from(needs_descriptor))
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
         }
+        let mut literal_areas = Vec::<&ResidentLiteralArea>::new();
+        literal_areas
+            .try_reserve_exact(reused_by_locus.len())
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        for origin in reused_by_locus.values() {
+            let DiscoveredFragmentOrigin::LiteralArea { area, .. } = origin else {
+                continue;
+            };
+            if !literal_areas.iter().any(|known| known.same_source(area)) {
+                literal_areas.push(area);
+            }
+        }
+        descriptor_count = descriptor_count
+            .checked_add(literal_areas.len())
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
         let mut descriptor_inputs = PlanVec::new_in(allocator.clone());
         descriptor_inputs
             .try_reserve_exact(descriptor_count)
@@ -1739,13 +1900,56 @@ impl FragmentCopyPlan {
             let mut binary_lease_slot = None;
             let mut initializes_binary_lease = false;
             let mut allocation_binary_carrier = None;
-            let reused = match reused_by_locus.get(&FragmentLocus::from(root)).copied() {
+            let reused = match reused_by_locus.get(&FragmentLocus::from(root)).cloned() {
                 Some(DiscoveredFragmentOrigin::Resident(coordinate)) => Some(coordinate),
                 Some(DiscoveredFragmentOrigin::Planned(origin)) => {
                     pending_origins
                         .try_reserve(1)
                         .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                     pending_origins.push((root, origin));
+                    continue;
+                }
+                Some(DiscoveredFragmentOrigin::LiteralArea {
+                    area,
+                    root: area_root,
+                }) => {
+                    let existing = descriptor_inputs.iter().position(|input| {
+                        matches!(
+                            input,
+                            Some(PreparedFragmentDescriptor::Resident(
+                                ResidentDescriptorInput::LiteralArea(candidate),
+                            )) if candidate.same_source(&area)
+                        )
+                    });
+                    let zero_based_slot = if let Some(index) = existing {
+                        first_descriptor_slot
+                            .checked_add(index)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?
+                    } else {
+                        let slot = first_descriptor_slot
+                            .checked_add(descriptor_inputs.len())
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        descriptor_inputs.push(Some(PreparedFragmentDescriptor::Resident(
+                            ResidentDescriptorInput::LiteralArea(area),
+                        )));
+                        slot
+                    };
+                    let index = objects.len();
+                    if by_locus.insert(FragmentLocus::from(root), index).is_some() {
+                        return Err(FragmentHeapCopyRejection::DuplicateObject);
+                    }
+                    objects.push(PlannedFragmentObject {
+                        root,
+                        placement: FragmentCopyPlacement::LiteralArea {
+                            zero_based_slot,
+                            root: area_root,
+                        },
+                        reused: None,
+                        binary_lease_slot: None,
+                        initializes_binary_lease: false,
+                        allocation_binary_carrier: None,
+                    });
+                    binary_inputs.push(None);
                     continue;
                 }
                 None => None,
@@ -1989,40 +2193,89 @@ impl FragmentCopyPlan {
                     }
                 }
                 FragmentObjectShape::FlatMap => {
-                    let fields = source
-                        .storage()
-                        .object_fields(root)
-                        .map_err(FragmentHeapCopyRejection::Projection)?;
-                    let pair_count = source
+                    let projection = source
                         .storage()
                         .structural_map_projection(root)
-                        .map_err(FragmentHeapCopyRejection::Projection)?
-                        .pair_count();
-                    if fields.len() != pair_count.saturating_add(1) {
-                        return Err(FragmentHeapCopyRejection::InvalidReference);
-                    }
-                    let object_words = fields
-                        .len()
-                        .checked_add(2)
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    let index = first_direct_index
-                        .checked_add(direct_words)
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    direct_words = direct_words
-                        .checked_add(object_words)
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    if LiveB5Source::literal_origin_for_fragment(source, root).is_none() {
+                        .map_err(FragmentHeapCopyRejection::Projection)?;
+                    let pair_count = projection.pair_count();
+                    if pair_count > PERSISTENT_FLAT_MAP_LIMIT {
+                        let hashes = prepare_fragment_copy_hamt_hashes(source, root)
+                            .map_err(FragmentHeapCopyRejection::MapSemantics)?;
+                        if hashes.len() != pair_count {
+                            return Err(FragmentHeapCopyRejection::InvalidReference);
+                        }
+                        let source_index = earlier_layouts.map_or(0, |(_, layouts)| layouts.len());
+                        let mut rows = Vec::new();
+                        rows.try_reserve_exact(pair_count)
+                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                        for (pair_index, hash) in hashes.into_iter().enumerate() {
+                            let (key, value) = projection
+                                .pair(pair_index)
+                                .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                            rows.push((
+                                hash,
+                                prepared_fragment_map_field(source, source_index, key)?,
+                                prepared_fragment_map_field(source, source_index, value)?,
+                            ));
+                        }
+                        let base = first_direct_index
+                            .checked_add(direct_words)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        let graph = PreparedCopiedMapGraph::prepare(base, rows)?;
+                        let root_index = graph.root_index;
+                        direct_words = direct_words
+                            .checked_add(graph.physical_words)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
                         imported_allocation_words = imported_allocation_words
                             .checked_add(
-                                pair_count
-                                    .checked_add(3)
-                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                                usize::try_from(graph.semantic_words)
+                                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
                             )
                             .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    }
-                    FragmentCopyPlacement::Direct {
-                        index,
-                        kind: DirectKind::Boxed,
+                        copied_map_graphs
+                            .try_reserve(1)
+                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                        if copied_map_graphs
+                            .insert(FragmentLocus::from(root), graph)
+                            .is_some()
+                        {
+                            return Err(FragmentHeapCopyRejection::DuplicateObject);
+                        }
+                        FragmentCopyPlacement::Direct {
+                            index: root_index,
+                            kind: DirectKind::Boxed,
+                        }
+                    } else {
+                        let fields = source
+                            .storage()
+                            .object_fields(root)
+                            .map_err(FragmentHeapCopyRejection::Projection)?;
+                        if fields.len() != pair_count.saturating_add(1) {
+                            return Err(FragmentHeapCopyRejection::InvalidReference);
+                        }
+                        let object_words = fields
+                            .len()
+                            .checked_add(2)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        let index = first_direct_index
+                            .checked_add(direct_words)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        direct_words = direct_words
+                            .checked_add(object_words)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        if LiveB5Source::literal_origin_for_fragment(source, root).is_none() {
+                            imported_allocation_words = imported_allocation_words
+                                .checked_add(
+                                    pair_count
+                                        .checked_add(3)
+                                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                                )
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        }
+                        FragmentCopyPlacement::Direct {
+                            index,
+                            kind: DirectKind::Boxed,
+                        }
                     }
                 }
                 FragmentObjectShape::Float
@@ -2572,328 +2825,8 @@ impl FragmentCopyPlan {
             return Err(FragmentHeapCopyRejection::Allocation);
         }
         #[cfg(test)]
-        let roots_capacity = roots.capacity();
-        #[cfg(test)]
-        let planning_report = {
-            let mut owned_payload_bytes = 0_u64;
-            let mut owned_allocations = 0_u64;
-            for input in descriptor_inputs.iter().flatten() {
-                match input {
-                    PreparedFragmentDescriptor::Hamt(_) => {}
-                    PreparedFragmentDescriptor::NativeRecord(record) => {
-                        for (count, element) in [
-                            (
-                                record.source_children.len(),
-                                size_of::<FragmentStorageWord>(),
-                            ),
-                            (
-                                record.destination_children.capacity(),
-                                size_of::<ExecutionWord>(),
-                            ),
-                        ] {
-                            owned_payload_bytes = owned_payload_bytes
-                                .checked_add(planning_payload_bytes(count, element)?)
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                            owned_allocations = owned_allocations
-                                .checked_add(planning_allocation(count))
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        }
-                    }
-                    PreparedFragmentDescriptor::Fun(fun) => {
-                        for (count, element) in [
-                            (fun.source_children.len(), size_of::<FragmentStorageWord>()),
-                            (
-                                fun.destination_children.capacity(),
-                                size_of::<ExecutionWord>(),
-                            ),
-                        ] {
-                            owned_payload_bytes = owned_payload_bytes
-                                .checked_add(planning_payload_bytes(count, element)?)
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                            owned_allocations = owned_allocations
-                                .checked_add(planning_allocation(count))
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        }
-                    }
-                    PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::BigInt(
-                        bigint,
-                    )) => {
-                        owned_payload_bytes = owned_payload_bytes
-                            .checked_add(planning_payload_bytes(
-                                bigint.limbs.len(),
-                                size_of::<u64>(),
-                            )?)
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        owned_allocations = owned_allocations
-                            .checked_add(planning_allocation(bigint.limbs.len()))
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    }
-                    PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::FlatMap(map)) => {
-                        owned_payload_bytes = owned_payload_bytes
-                            .checked_add(planning_payload_bytes(
-                                map.children.slots.len(),
-                                size_of::<ExecutionWord>(),
-                            )?)
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        owned_allocations = owned_allocations
-                            .checked_add(planning_allocation(map.children.slots.len()))
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    }
-                    PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::MapOrigin(_)) => {
-                        unreachable!("private resident map origins never enter fragment copying")
-                    }
-                    PreparedFragmentDescriptor::Resident(
-                        ResidentDescriptorInput::NativeRecord(record),
-                    ) => {
-                        let count = record.children.slots.len();
-                        owned_payload_bytes = owned_payload_bytes
-                            .checked_add(planning_payload_bytes(count, size_of::<ExecutionWord>())?)
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        owned_allocations = owned_allocations
-                            .checked_add(planning_allocation(count))
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    }
-                    PreparedFragmentDescriptor::Resident(
-                        ResidentDescriptorInput::Float(_)
-                        | ResidentDescriptorInput::Ref(_)
-                        | ResidentDescriptorInput::MagicRef(_)
-                        | ResidentDescriptorInput::Port(_)
-                        | ResidentDescriptorInput::Resource(_)
-                        | ResidentDescriptorInput::Pid(_)
-                        | ResidentDescriptorInput::Fun(_)
-                        | ResidentDescriptorInput::BinaryLease(_)
-                        | ResidentDescriptorInput::MatchContext(_),
-                    ) => {}
-                }
-            }
-            for binary in binary_inputs.iter().flatten() {
-                if let PreparedFragmentBinary::Inline { data, .. } = binary {
-                    owned_payload_bytes = owned_payload_bytes
-                        .checked_add(planning_payload_bytes(data.len(), size_of::<u64>())?)
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    owned_allocations = owned_allocations
-                        .checked_add(planning_allocation(data.len()))
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                }
-            }
-
-            let roots_bytes =
-                planning_payload_bytes(roots_capacity, size_of::<ResolvedFragmentRoot>())?;
-            let common_bytes = roots_bytes
-                .checked_add(planning_payload_bytes(
-                    _states.capacity(),
-                    size_of::<(FragmentLocus, VisitState)>(),
-                )?)
-                .and_then(|bytes| {
-                    bytes.checked_add(
-                        planning_payload_bytes(_stack.capacity(), size_of::<VisitFrame>()).ok()?,
-                    )
-                })
-                .and_then(|bytes| {
-                    bytes.checked_add(
-                        planning_payload_bytes(
-                            binary_by_locus.capacity(),
-                            size_of::<(FragmentLocus, UnplacedFragmentBinary)>(),
-                        )
-                        .ok()?,
-                    )
-                })
-                .and_then(|bytes| {
-                    bytes.checked_add(
-                        planning_payload_bytes(
-                            binary_lease_by_carrier.capacity(),
-                            size_of::<(FragmentLocus, ResidentBinaryLeaseDescriptor)>(),
-                        )
-                        .ok()?,
-                    )
-                })
-                .and_then(|bytes| {
-                    bytes.checked_add(
-                        planning_payload_bytes(
-                            binary_slot_by_carrier.capacity(),
-                            size_of::<(FragmentLocus, (usize, bool))>(),
-                        )
-                        .ok()?,
-                    )
-                })
-                .and_then(|bytes| {
-                    bytes.checked_add(
-                        planning_payload_bytes(
-                            resource_by_locus.capacity(),
-                            size_of::<(FragmentLocus, ContainedResourceDescriptor)>(),
-                        )
-                        .ok()?,
-                    )
-                })
-                .and_then(|bytes| {
-                    bytes.checked_add(
-                        planning_payload_bytes(
-                            magic_by_locus.capacity(),
-                            size_of::<(FragmentLocus, ContainedMagicRefDescriptor)>(),
-                        )
-                        .ok()?,
-                    )
-                })
-                .and_then(|bytes| {
-                    bytes.checked_add(
-                        planning_payload_bytes(
-                            by_locus.capacity(),
-                            size_of::<(FragmentLocus, usize)>(),
-                        )
-                        .ok()?,
-                    )
-                })
-                .and_then(|bytes| {
-                    bytes.checked_add(
-                        planning_payload_bytes(
-                            objects.capacity(),
-                            size_of::<PlannedFragmentObject>(),
-                        )
-                        .ok()?,
-                    )
-                })
-                .and_then(|bytes| {
-                    bytes.checked_add(
-                        planning_payload_bytes(
-                            descriptor_inputs.capacity(),
-                            size_of::<Option<PreparedFragmentDescriptor>>(),
-                        )
-                        .ok()?,
-                    )
-                })
-                .and_then(|bytes| {
-                    bytes.checked_add(
-                        planning_payload_bytes(
-                            binary_inputs.capacity(),
-                            size_of::<Option<PreparedFragmentBinary>>(),
-                        )
-                        .ok()?,
-                    )
-                })
-                .and_then(|bytes| bytes.checked_add(owned_payload_bytes))
-                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-            let object_phase_bytes = common_bytes
-                .checked_add(planning_payload_bytes(
-                    discovered_capacity,
-                    size_of::<ResolvedFragmentRoot>(),
-                )?)
-                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-            let final_phase_bytes = common_bytes
-                .checked_add(planning_payload_bytes(
-                    direct_starts.capacity(),
-                    size_of::<DirectStartShape>(),
-                )?)
-                .and_then(|bytes| {
-                    bytes.checked_add(
-                        planning_payload_bytes(exported.capacity(), size_of::<usize>()).ok()?,
-                    )
-                })
-                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-            let post_schedule_generic_peak = object_phase_bytes.max(final_phase_bytes);
-            let schedule_build_phase_known_payload_bytes = roots_bytes
-                .checked_add(
-                    map_schedule_report
-                        .simultaneous_peak_known_payload_bytes()
-                        .max(module_literal_hamt_report.simultaneous_known_payload_bytes),
-                )
-                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-            let post_schedule_peak_known_payload_bytes = map_schedule_report
-                .retained_known_payload_bytes()
-                .checked_add(module_literal_hamt_report.retained_known_payload_bytes)
-                .and_then(|bytes| bytes.checked_add(post_schedule_generic_peak))
-                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-
-            let common_allocations = planning_allocation(roots_capacity)
-                + planning_allocation(_states.capacity())
-                + planning_allocation(_stack.capacity())
-                + planning_allocation(binary_by_locus.capacity())
-                + planning_allocation(binary_lease_by_carrier.capacity())
-                + planning_allocation(binary_slot_by_carrier.capacity())
-                + planning_allocation(resource_by_locus.capacity())
-                + planning_allocation(magic_by_locus.capacity())
-                + planning_allocation(by_locus.capacity())
-                + planning_allocation(objects.capacity())
-                + planning_allocation(descriptor_inputs.capacity())
-                + planning_allocation(binary_inputs.capacity())
-                + owned_allocations;
-            let object_phase_allocations =
-                common_allocations + planning_allocation(discovered_capacity);
-            let final_phase_allocations = common_allocations
-                + planning_allocation(direct_starts.capacity())
-                + planning_allocation(exported.capacity());
-            let post_schedule_known_allocation_peak = map_schedule_report
-                .retained_known_allocations()
-                .checked_add(module_literal_hamt_report.retained_known_allocations)
-                .and_then(|count| {
-                    count.checked_add(object_phase_allocations.max(final_phase_allocations))
-                })
-                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-
-            let common_control_inline_bytes = size_of::<PlanVec<ResolvedFragmentRoot>>()
-                + map_schedule_report.schedule_inline_bytes()
-                + size_of::<PlanMap<FragmentLocus, VisitState>>()
-                + size_of::<PlanVec<VisitFrame>>()
-                + size_of::<PlanMap<FragmentLocus, UnplacedFragmentBinary>>()
-                + size_of::<PlanMap<FragmentLocus, ResidentBinaryLeaseDescriptor>>()
-                + size_of::<PlanMap<FragmentLocus, (usize, bool)>>()
-                + size_of::<PlanMap<FragmentLocus, ContainedResourceDescriptor>>()
-                + size_of::<PlanMap<FragmentLocus, ContainedMagicRefDescriptor>>()
-                + size_of::<PlanMap<FragmentLocus, usize>>()
-                + size_of::<PlanVec<PlannedFragmentObject>>()
-                + size_of::<PlanVec<Option<PreparedFragmentDescriptor>>>()
-                + size_of::<PlanVec<Option<PreparedFragmentBinary>>>();
-            let object_control_inline_bytes = common_control_inline_bytes
-                + size_of::<allocator_api2::vec::IntoIter<ResolvedFragmentRoot, OriginAllocator>>();
-            let final_control_inline_bytes = common_control_inline_bytes
-                + size_of::<PlanVec<DirectStartShape>>()
-                + size_of::<PlanVec<usize>>();
-            let schedule_build_control_inline_bytes = size_of::<PlanVec<ResolvedFragmentRoot>>()
-                + map_schedule_report.builder_control_inline_bytes().max(
-                    module_literal_hamt_report
-                        .scratch_control_inline_bytes
-                        .checked_add(
-                            module_literal_hamt_report
-                                .store_census
-                                .physical_event_walker_inline_bytes,
-                        )
-                        .and_then(|bytes| {
-                            bytes.checked_add(
-                                module_literal_hamt_report
-                                    .store_census
-                                    .census_control_inline_bytes,
-                            )
-                        })
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                );
-            let post_schedule_control_inline_bytes = object_control_inline_bytes
-                .max(final_control_inline_bytes)
-                .checked_add(if module_literal_hamt_report.store_index_capacity != 0 {
-                    size_of::<HashMap<usize, Arc<PersistentMapStore>>>()
-                } else {
-                    0
-                })
-                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-
-            FragmentCopyPlanningReport {
-                map_schedule: map_schedule_report,
-                module_literal_hamt: module_literal_hamt_report,
-                root_capacity: roots_capacity,
-                discovered_capacity,
-                root_payload_bytes: roots_bytes,
-                schedule_build_phase_known_payload_bytes,
-                post_schedule_generic_peak_known_payload_bytes: post_schedule_generic_peak,
-                post_schedule_peak_known_payload_bytes,
-                simultaneous_peak_known_payload_bytes: schedule_build_phase_known_payload_bytes
-                    .max(post_schedule_peak_known_payload_bytes),
-                post_schedule_generic_allocation_peak: object_phase_allocations
-                    .max(final_phase_allocations),
-                post_schedule_known_allocation_peak,
-                schedule_build_control_inline_bytes,
-                post_schedule_control_inline_bytes,
-                hash_table_bucket_bytes: None,
-                allocator_header_bytes: None,
-                rss_bytes: None,
-            }
+        let planning_report = FragmentCopyPlanningReport {
+            module_literal_hamt: module_literal_hamt_report,
         };
         let mut flat_key_orders: PlanMap<FragmentLocus, Box<[usize]>> = plan_map(&allocator);
         if let Some(lineage) = module_literal_lineage {
@@ -2985,7 +2918,6 @@ impl FragmentCopyPlan {
         mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
     ) -> Result<Option<FragmentCopyDiscovery>, FragmentHeapCopyRejection> {
         let mut discovery = Self::open_discovery(source, map_mode, reuse)?;
-        Self::prepare_discovery_schedule(source, map_mode, &mut discovery)?;
         let allocator = discovery.allocator.clone();
         let mut stack = core::mem::replace(&mut discovery.stack, PlanVec::new_in(allocator));
         stack
@@ -3019,34 +2951,37 @@ impl FragmentCopyPlan {
         }
         discovery.stack = stack;
         Self::finish_discovery(source, reuse, charge, &mut discovery, resident_miss)?;
-        Ok(Some(discovery))
-    }
-
-    fn prepare_discovery_schedule(
-        source: &FragmentHeapCopySource,
-        map_mode: FragmentCopyMapMode,
-        discovery: &mut FragmentCopyDiscovery,
-    ) -> Result<(), FragmentHeapCopyRejection> {
-        discovery.map_schedule = match map_mode {
-            FragmentCopyMapMode::DirectOnly => None,
-            FragmentCopyMapMode::ModuleLiteral if source.module_literal_map_lineage().is_some() => {
-                None
-            }
-            _ => Some(
-                prepare_fragment_copy_map_schedule(source, &discovery.roots)
-                    .map_err(FragmentHeapCopyRejection::MapSemantics)?,
-            ),
-        };
-        #[cfg(test)]
+        if !matches!(map_mode, FragmentCopyMapMode::DirectOnly)
+            && !(matches!(map_mode, FragmentCopyMapMode::ModuleLiteral)
+                && source.module_literal_map_lineage().is_some())
         {
-            discovery.map_schedule_report = discovery
-                .map_schedule
-                .as_ref()
-                .map_or_else(CanonicalFragmentMapScheduleReport::default, |schedule| {
-                    schedule.report()
-                });
+            for root in discovery.discovered.iter().copied() {
+                if !matches!(
+                    root.shape(),
+                    FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+                ) || discovery
+                    .reused_by_locus
+                    .contains_key(&FragmentLocus::from(root))
+                {
+                    continue;
+                }
+                if root.shape() == FragmentObjectShape::FlatMap
+                    && source
+                        .storage()
+                        .structural_map_projection(root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?
+                        .pair_count()
+                        > PERSISTENT_FLAT_MAP_LIMIT
+                {
+                    // The direct HAMT route preparation validates this map's
+                    // semantic keys while it computes the route hashes.
+                    continue;
+                }
+                validate_fragment_copy_map_keys(source, root)
+                    .map_err(FragmentHeapCopyRejection::MapSemantics)?;
+            }
         }
-        Ok(())
+        Ok(Some(discovery))
     }
 
     fn open_discovery(
@@ -3055,12 +2990,12 @@ impl FragmentCopyPlan {
         reuse: Option<FragmentCopyReuse<'_, '_>>,
     ) -> Result<FragmentCopyDiscovery, FragmentHeapCopyRejection> {
         source
-            .prepare_persistent_literal_borrowing(
+            .prepare_literal_area_admissions(
                 reuse.and_then(|(_, _, previous, _)| previous.map(|(sources, _)| sources)),
             )
-            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        // Capture once for all private graph-control owners. Nested payloads
-        // and the canonical semantic map schedule keep their existing owners.
+            .map_err(FragmentHeapCopyRejection::from)?;
+        // Capture once for private graph-control owners. Semantic map checks
+        // use the existing planner only for each copied map that needs them.
         let allocator = capture_allocator();
         let root_count = source.root_count();
         let mut roots = PlanVec::new_in(allocator.clone());
@@ -3153,6 +3088,7 @@ impl FragmentCopyPlan {
         let copied_maps = plan_map(&allocator);
         let ref_event_store_maps = plan_map(&allocator);
         let reused_by_locus = plan_map(&allocator);
+        let resident_literal_area_slots = PlanVec::new_in(allocator.clone());
         Ok(FragmentCopyDiscovery {
             allocator,
             roots,
@@ -3161,15 +3097,13 @@ impl FragmentCopyPlan {
             stack,
             origin_results,
             reused_by_locus,
+            resident_literal_area_slots,
             binary_by_locus,
             binary_lease_by_carrier,
             resource_by_locus,
             magic_by_locus,
             copied_maps,
             ref_event_store_maps,
-            map_schedule: None,
-            #[cfg(test)]
-            map_schedule_report: CanonicalFragmentMapScheduleReport::default(),
             #[cfg(test)]
             module_literal_hamt_report,
         })
@@ -3209,6 +3143,7 @@ impl FragmentCopyPlan {
             resource_by_locus,
             magic_by_locus,
             ref_event_store_maps,
+            resident_literal_area_slots,
             ..
         } = discovery;
 
@@ -3359,11 +3294,59 @@ impl FragmentCopyPlan {
             let coordinate = coordinate
                 .map(DiscoveredFragmentOrigin::Resident)
                 .or(prior_origin);
+            let has_coordinate = coordinate.is_some();
             origin_results.insert(locus, coordinate);
-            if coordinate.is_some() {
+            if has_coordinate {
                 states.insert(locus, VisitState::Complete);
                 return Ok(true);
             }
+        }
+        if let Some((origin, source_root)) =
+            LiveB5Source::literal_origin_for_fragment(source, frame.root)
+            && let Some(area) = source.literal_area_for_origin(origin)
+            && area.contains_public_root(source_root)
+        {
+            let resident_coordinate = if let Some((resident, _, _, _)) = reuse {
+                let known_slot = resident_literal_area_slots
+                    .iter()
+                    .find(|(known, _)| known.same_source(&area))
+                    .map(|(_, slot)| *slot);
+                let slot = if let Some(slot) = known_slot {
+                    slot
+                } else {
+                    let slot = resident.lookup_literal_area_slot(&area)?;
+                    resident_literal_area_slots
+                        .try_reserve(1)
+                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    resident_literal_area_slots.push((area.clone(), slot));
+                    slot
+                };
+                slot.map(|slot| LiteralResidentCoordinate::Cold {
+                    kind: match source_root.root_shape() {
+                        FragmentRootShape::Boxed => ExternalKind::Boxed,
+                        FragmentRootShape::Cons => ExternalKind::Cons,
+                    },
+                    slot,
+                    offset: source_root.word_offset(),
+                })
+            } else {
+                None
+            };
+            origin_results
+                .try_reserve(1)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            origin_results.insert(
+                locus,
+                Some(resident_coordinate.map_or_else(
+                    || DiscoveredFragmentOrigin::LiteralArea {
+                        area: area.clone(),
+                        root: source_root,
+                    },
+                    DiscoveredFragmentOrigin::Resident,
+                )),
+            );
+            states.insert(locus, VisitState::Complete);
+            return Ok(true);
         }
         stack
             .try_reserve(1)
@@ -3835,7 +3818,7 @@ impl FragmentCopyPlan {
                         reused_by_locus
                             .try_reserve(1)
                             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                        reused_by_locus.insert(FragmentLocus::from(*root), *coordinate);
+                        reused_by_locus.insert(FragmentLocus::from(*root), coordinate.clone());
                     }
                     continue;
                 }
@@ -4022,7 +4005,7 @@ impl FragmentCopyPlan {
                         .origin_results
                         .get(&FragmentLocus::from(*candidate))
                     {
-                        Some(Some(origin)) => *origin,
+                        Some(Some(origin)) => origin.clone(),
                         _ => DiscoveredFragmentOrigin::Planned(PlannedFragmentOrigin {
                             source: index,
                             root: *candidate,
@@ -4045,7 +4028,10 @@ impl FragmentCopyPlan {
         source: &FragmentHeapCopySource,
         index: usize,
     ) -> Result<bool, FragmentHeapCopyRejection> {
-        if self.objects.iter().all(|object| object.reused.is_none()) {
+        if self.objects.iter().all(|object| {
+            object.reused.is_none()
+                && !matches!(object.placement, FragmentCopyPlacement::LiteralArea { .. })
+        }) {
             return Ok(false);
         }
         let mut visited = vec![false; self.objects.len()];
@@ -4055,7 +4041,9 @@ impl FragmentCopyPlan {
                 continue;
             }
             let object = &self.objects[current];
-            if object.reused.is_some() {
+            if object.reused.is_some()
+                || matches!(object.placement, FragmentCopyPlacement::LiteralArea { .. })
+            {
                 continue;
             }
             match object.root.shape() {
@@ -4099,7 +4087,7 @@ impl FragmentCopyPlan {
                     .map_err(FragmentHeapCopyRejection::Projection)?;
                 self.by_locus
                     .get(&FragmentLocus::from(root))
-                    .copied()
+                    .cloned()
                     .map(Some)
                     .ok_or(FragmentHeapCopyRejection::InvalidReference)
             }
@@ -4122,6 +4110,13 @@ impl FragmentCopyPlan {
         first_descriptor: usize,
         payload_root: Option<usize>,
     ) -> Result<bool, FragmentHeapCopyRejection> {
+        if self
+            .objects
+            .iter()
+            .any(|object| matches!(object.placement, FragmentCopyPlacement::LiteralArea { .. }))
+        {
+            return Ok(false);
+        }
         #[derive(Clone, Copy)]
         enum LiteralBinding {
             Unvisited,
@@ -4328,6 +4323,9 @@ impl FragmentCopyPlan {
                     .binary_lease_slot
                     .or(match object.placement {
                         FragmentCopyPlacement::Cold { zero_based_slot } => Some(zero_based_slot),
+                        FragmentCopyPlacement::LiteralArea {
+                            zero_based_slot, ..
+                        } => Some(zero_based_slot),
                         _ => None,
                     })
                     .and_then(|slot| slot.checked_sub(first_descriptor))
@@ -4981,7 +4979,11 @@ impl FragmentCopyPlan {
             .iter_mut()
             .filter(|object| object.reused.is_none())
         {
-            if let FragmentCopyPlacement::Cold { zero_based_slot } = &mut object.placement {
+            if let FragmentCopyPlacement::Cold { zero_based_slot }
+            | FragmentCopyPlacement::LiteralArea {
+                zero_based_slot, ..
+            } = &mut object.placement
+            {
                 *zero_based_slot = remap
                     .get(*zero_based_slot - first_descriptor)
                     .copied()
@@ -5024,12 +5026,18 @@ impl FragmentCopyPlan {
 
     /// Index of the planned object whose cold record sits at this slot.
     pub(super) fn cold_object_index(&self, zero_based_slot: usize) -> Option<usize> {
-        self.objects.iter().position(|object| {
-            matches!(
-                object.placement,
-                FragmentCopyPlacement::Cold { zero_based_slot: slot } if slot == zero_based_slot
-            )
-        })
+        self.objects
+            .iter()
+            .position(|object| match object.placement {
+                FragmentCopyPlacement::Cold {
+                    zero_based_slot: slot,
+                }
+                | FragmentCopyPlacement::LiteralArea {
+                    zero_based_slot: slot,
+                    ..
+                } => slot == zero_based_slot,
+                FragmentCopyPlacement::EmptyTuple | FragmentCopyPlacement::Direct { .. } => false,
+            })
     }
 
     pub(super) fn assign_cold_slots(
@@ -5047,7 +5055,11 @@ impl FragmentCopyPlan {
             Ok(plan.index)
         };
         for object in self.objects.iter_mut() {
-            if let FragmentCopyPlacement::Cold { zero_based_slot } = &mut object.placement {
+            if let FragmentCopyPlacement::Cold { zero_based_slot }
+            | FragmentCopyPlacement::LiteralArea {
+                zero_based_slot, ..
+            } = &mut object.placement
+            {
                 *zero_based_slot = assign(*zero_based_slot)?;
             }
             if let Some(LiteralResidentCoordinate::Cold { slot, .. }) = &mut object.reused {
@@ -5275,6 +5287,17 @@ pub(super) enum FragmentHeapCopyRejection {
     Injected(FragmentHeapCopyFaultPoint),
 }
 
+impl From<LiteralAreaBorrowPreparationRejection> for FragmentHeapCopyRejection {
+    fn from(rejection: LiteralAreaBorrowPreparationRejection) -> Self {
+        match rejection {
+            LiteralAreaBorrowPreparationRejection::Allocation => Self::Allocation,
+            LiteralAreaBorrowPreparationRejection::AdmissionOverflow => {
+                Self::Admission(FragmentHeapCopyAdmissionRejection::LiteralAreaAdmissionOverflow)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     not(test),
@@ -5479,7 +5502,7 @@ impl RegionSetOwner {
                 let Some(mut origin) = discoveries[source]
                     .origin_results
                     .get(&locus)
-                    .copied()
+                    .cloned()
                     .flatten()
                 else {
                     continue;
@@ -5501,7 +5524,7 @@ impl RegionSetOwner {
                     let next = target_discovery
                         .origin_results
                         .get(&FragmentLocus::from(target.root))
-                        .copied()
+                        .cloned()
                         .flatten();
                     let Some(next) = next else {
                         break;
@@ -5529,7 +5552,7 @@ impl RegionSetOwner {
                 .roots
                 .iter()
                 .take(sources[source].root_count())
-                .copied()
+                .cloned()
             {
                 work.try_reserve(1)
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -5549,7 +5572,7 @@ impl RegionSetOwner {
                 .try_reserve(1)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             discovery.states.insert(locus, VisitState::Complete);
-            if let Some(origin) = discovery.origin_results.get(&locus).copied().flatten() {
+            if let Some(origin) = discovery.origin_results.get(&locus).cloned().flatten() {
                 if let DiscoveredFragmentOrigin::Planned(target) = origin {
                     work.try_reserve(1)
                         .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -5662,8 +5685,8 @@ impl RegionSetOwner {
         };
         for (index, source) in sources.iter().enumerate() {
             source
-                .prepare_persistent_literal_borrowing(Some(&sources[..index]))
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                .prepare_literal_area_admissions(Some(&sources[..index]))
+                .map_err(FragmentHeapCopyRejection::from)?;
             discoveries.push(FragmentCopyPlan::open_discovery(
                 source,
                 mode(source),
@@ -5711,7 +5734,7 @@ impl RegionSetOwner {
                     discoveries[*prior]
                         .origin_results
                         .get(&FragmentLocus::from(*root))
-                        .copied()
+                        .cloned()
                         .flatten()
                         .unwrap_or(DiscoveredFragmentOrigin::Planned(PlannedFragmentOrigin {
                             source: *prior,
@@ -5750,7 +5773,7 @@ impl RegionSetOwner {
                     discoveries[prior]
                         .origin_results
                         .get(&FragmentLocus::from(root))
-                        .copied()
+                        .cloned()
                         .flatten()
                         .unwrap_or(DiscoveredFragmentOrigin::Planned(PlannedFragmentOrigin {
                             source: prior,
@@ -5810,7 +5833,7 @@ impl RegionSetOwner {
                 && let Some(actual) = discoveries[source]
                     .origin_results
                     .get(&FragmentLocus::from(frame.root))
-                    .copied()
+                    .cloned()
                     .flatten()
             {
                 let points_to_prior = matches!(actual, DiscoveredFragmentOrigin::Planned(target)
@@ -5859,8 +5882,8 @@ impl RegionSetOwner {
             while discoveries.len() < sources.len() {
                 let index = discoveries.len();
                 sources[index]
-                    .prepare_persistent_literal_borrowing(Some(&sources[..index]))
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    .prepare_literal_area_admissions(Some(&sources[..index]))
+                    .map_err(FragmentHeapCopyRejection::from)?;
                 discoveries
                     .try_reserve(1)
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -5909,7 +5932,6 @@ impl RegionSetOwner {
             first.stack = work;
         }
         for (source, discovery) in sources.iter().zip(&mut discoveries) {
-            FragmentCopyPlan::prepare_discovery_schedule(source, mode(source), discovery)?;
             let mut charge = None;
             FragmentCopyPlan::finish_discovery(
                 source,

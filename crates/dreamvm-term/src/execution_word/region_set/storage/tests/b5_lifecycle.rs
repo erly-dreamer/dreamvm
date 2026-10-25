@@ -2393,8 +2393,8 @@ fn b5_collection_walks_selected_direct_and_fresh_record_families() {
         .collect_stopped(roots.into_boxed_slice())
         .ok()
         .expect("the complete admitted family graph collects");
-    assert_eq!(success.report.reachable_young_objects, 3);
-    assert_eq!(success.report.reachable_young_words, 12);
+    assert_eq!(success.report.reachable_young_objects, 4);
+    assert_eq!(success.report.reachable_young_words, 15);
     assert_eq!(success.report.reachable_old_objects, 1);
     assert_eq!(success.report.reachable_old_words, 2);
     let expected_survivors = expected_kinds
@@ -2502,10 +2502,11 @@ fn b5_collection_retains_an_actually_published_literal_area() {
     assert_eq!(slot.generation, DescriptorSlotGeneration::INITIAL);
     let original_area = record.literal_area().clone();
     assert!(original_area.is_live());
-    let root_word_sum = (0..original_area.root_count())
-        .map(|index| original_area.root_semantic_words(index).unwrap())
-        .sum::<u64>();
-    assert_eq!(root_word_sum, original_area.original_semantic_words());
+    assert_eq!(original_area.original_semantic_words(), 6);
+    // The complete binding includes its three-word key/value envelope.
+    // The only compound publication root is the three-word value tuple.
+    assert_eq!(original_area.root_count(), 1);
+    assert_eq!(original_area.root_semantic_words(0), Some(3));
     assert!(original_area.original_physical_words() > 0);
     drop(source);
     owner
@@ -3342,16 +3343,49 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons)
         .unwrap();
     let big_int = external_word(1);
-    let flat_map = external_word(9);
+    let legacy_flat_map = external_word(9);
     let binary = owner
         .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Boxed)
         .unwrap();
     let match_context = external_word(13);
     let native_record = external_word(14);
+    let direct_map = owner
+        .with_owner_term_ref(young, |tuple| tuple.tuple_element_word(1).unwrap())
+        .unwrap()
+        .expect("the moved tuple retains its selected map");
+    let DecodedExecutionWord::Direct(map_reference) = direct_map.decode().unwrap() else {
+        panic!("the tuple retains its selected direct FlatMap");
+    };
+    let source = LiveB5Source::open(&owner).unwrap();
+    let (space, start, _) = source
+        .direct_coordinate(map_reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    let view = DirectMapAllocationView::at(&source, space, start)
+        .unwrap()
+        .expect("the grown tuple retains its direct map allocation");
+    assert_eq!(
+        view.kind(),
+        DirectMapAllocationKind::FlatMap { pair_count: 2 }
+    );
+    assert!(!view.is_private());
+    drop(source);
+    assert_eq!(
+        resident_map_pairs(&owner, direct_map),
+        vec![
+            (
+                ExecutionWord::small(3).unwrap(),
+                ExecutionWord::small(5).unwrap(),
+            ),
+            (
+                ExecutionWord::small(7).unwrap(),
+                ExecutionWord::small(11).unwrap(),
+            ),
+        ]
+    );
     assert_eq!(roots[0], young);
     assert_eq!(roots[2], old);
     assert_eq!(execution_at(&owner, DirectSpace::Young, 1), old);
-    assert_eq!(execution_at(&owner, DirectSpace::Young, 2), flat_map);
+    assert_eq!(execution_at(&owner, DirectSpace::Young, 2), direct_map);
     assert_eq!(execution_at(&owner, DirectSpace::Young, 3), young);
     assert_eq!(execution_at(&owner, DirectSpace::Old, 0), young);
     assert_eq!(execution_at(&owner, DirectSpace::Old, 1), native_record);
@@ -3482,7 +3516,7 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
     match owner.project_descriptor(references[8]).unwrap() {
         ResidentDescriptorView::FlatMap(descriptor) => assert_eq!(
             descriptor.children.slots.as_ref(),
-            [old, big_int, native_record, flat_map]
+            [old, big_int, native_record, legacy_flat_map]
         ),
         ResidentDescriptorView::BigInt(_)
         | ResidentDescriptorView::Float(_)
@@ -3555,7 +3589,7 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         ResidentDescriptorView::NativeRecord(descriptor) => {
             assert_eq!(
                 descriptor.children.slots.as_ref(),
-                [young, flat_map, ExecutionWord::nil()]
+                [young, legacy_flat_map, ExecutionWord::nil()]
             );
         }
         ResidentDescriptorView::BigInt(_)

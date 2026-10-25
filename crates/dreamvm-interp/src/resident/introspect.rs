@@ -344,15 +344,21 @@ pub fn prepare_process_dictionary_introspection(
 impl ResidentIntrospectSourcePartition<'_> {
     /// Publish one completely imported request role without allocation.
     pub fn publish(self, result: dreamvm_gc::ProcessBuiltTerm) {
+        let mut result = result;
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         result.publish_into(self.slot);
+        drop(literal_area_admissions);
     }
 }
 
 impl ResidentModuleInfoResultPartition<'_> {
     /// Publish the fused transaction result without allocation or failure.
     pub fn publish(self, result: dreamvm_gc::ProcessBuiltTerm) {
+        let mut result = result;
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         result.publish_into(&mut self.holder.value);
         self.holder.ready = true;
+        drop(literal_area_admissions);
     }
 }
 

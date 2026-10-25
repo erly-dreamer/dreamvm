@@ -124,9 +124,12 @@ pub struct YieldingMapSnapshotBatchResultPartition<'slot> {
 
 impl YieldingMapSnapshotBatchResultPartition<'_> {
     pub fn publish(mut self, result: dreamvm_gc::ProcessBuiltTerm) {
+        let mut result = result;
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         result.publish_into(self.result);
         *self.position = self.next_position;
         self.published = true;
+        drop(literal_area_admissions);
     }
 }
 
@@ -304,8 +307,11 @@ impl YieldingMapSnapshotResultPartition<'_> {
 
     /// Atomically publish the committed result and its matching progress.
     pub fn publish(mut self, result: dreamvm_gc::ProcessBuiltTerm) {
+        let mut result = result;
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         result.publish_into(self.result);
         self.publish_progress();
+        drop(literal_area_admissions);
     }
 
     /// Publish progress after the stopped heap transaction filled the exact
@@ -327,7 +333,10 @@ impl Drop for YieldingMapSnapshotResultPartition<'_> {
 impl YieldingBuildResultPartition<'_> {
     /// Infallibly publish one already committed process-owned result.
     pub fn publish(self, result: dreamvm_gc::ProcessBuiltTerm) {
+        let mut result = result;
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         result.publish_into(self.slot);
+        drop(literal_area_admissions);
     }
 }
 
@@ -3266,11 +3275,11 @@ impl ProcessImpl {
         wrapper.roots.validate(map)?;
         wrapper.roots.validate(key)?;
         let slot = wrapper.roots.word_mut(target)?;
-        values
-            .into_values()
-            .next()
-            .ok_or(Failure::BackendInvariant)?
-            .publish_into(slot);
+        let mut values = values.into_values();
+        let mut value = values.next().ok_or(Failure::BackendInvariant)?;
+        let literal_area_admissions = value.take_literal_area_admission_custody();
+        value.publish_into(slot);
+        drop(literal_area_admissions);
         Ok(())
     }
 

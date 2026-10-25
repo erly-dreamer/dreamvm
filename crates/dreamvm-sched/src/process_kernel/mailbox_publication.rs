@@ -1374,6 +1374,7 @@ pub(crate) struct InstalledMailboxMessage {
     pub(crate) retirement_incident: bool,
     pub(crate) fragment_words: u32,
     pub(crate) fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+    pub(crate) literal_area_admission_custody: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
 }
 
 #[cfg(feature = "beam")]
@@ -1383,6 +1384,10 @@ impl InstalledMailboxMessage {
             retirement_incident: commit.retirement_incident,
             fragment_words: u32::try_from(commit.fragment_words).unwrap_or(u32::MAX),
             fragment_span: commit.fragment_span,
+            literal_area_admission_custody:
+                dreamvm_gc::ProcessLiteralAreaAdmissionCustody::from_owned(
+                    commit.literal_area_admissions,
+                ),
         }
     }
 
@@ -1390,11 +1395,13 @@ impl InstalledMailboxMessage {
         fragment_words: usize,
         fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
         retirement_incident: bool,
+        literal_area_admission_custody: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
     ) -> Self {
         Self {
             retirement_incident,
             fragment_words: u32::try_from(fragment_words).unwrap_or(u32::MAX),
             fragment_span,
+            literal_area_admission_custody,
         }
     }
 }
@@ -1887,12 +1894,14 @@ where
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
     let fragment_words = built.fragment_words();
-    let fragment_span = built.publish_into_with_fragment_span(&mut output[0]);
+    let (fragment_span, literal_area_admission_custody) =
+        built.publish_into_with_fragment_span(&mut output[0]);
     root_admission.release_inventory();
     Ok(InstalledMailboxMessage::from_built_result(
         fragment_words,
         fragment_span,
         retirement_incident,
+        literal_area_admission_custody,
     ))
 }
 
@@ -1958,7 +1967,7 @@ where
         )
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
-    let (fragment_words, fragment_span) = heap_scope
+    let (fragment_words, fragment_span, literal_area_admission_custody) = heap_scope
         .unpack_built_tuple_into_with_fragment_span(built, output)
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     root_admission.release_inventory();
@@ -1966,6 +1975,7 @@ where
         fragment_words,
         fragment_span,
         retirement_incident,
+        literal_area_admission_custody,
     ))
 }
 
@@ -2024,12 +2034,14 @@ where
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
     let fragment_words = built.fragment_words();
-    let fragment_span = built.publish_into_with_fragment_span(&mut output[0]);
+    let (fragment_span, literal_area_admission_custody) =
+        built.publish_into_with_fragment_span(&mut output[0]);
     root_admission.release_inventory();
     Ok(InstalledMailboxMessage::from_built_result(
         fragment_words,
         fragment_span,
         retirement_incident,
+        literal_area_admission_custody,
     ))
 }
 
@@ -2133,6 +2145,7 @@ pub(crate) fn install_selected_device_apply_mailbox_message<'roots>(
     atom_table: &AtomTable,
     owned: &mut Option<Vec<OwnedTerm>>,
     plan: &mut Option<PreparedTermBuildPlan>,
+    reservation: &mut dreamvm_process::InboxMessageInsertionReservation,
     output: &mut [ExecutionWord],
     #[cfg(test)] inject_root_scratch_failure: bool,
 ) -> Result<bool, SelectedDeviceApplyInstallFailure> {
@@ -2208,8 +2221,10 @@ pub(crate) fn install_selected_device_apply_mailbox_message<'roots>(
             });
         }
     };
-    let (built, _objects, _words, retirement_incident) = commit.into_parts();
+    let (mut built, _objects, _words, retirement_incident) = commit.into_parts();
+    let literal_area_admissions = built.take_literal_area_admission_custody();
     built.publish_into(&mut output[0]);
+    reservation.retain_literal_area_admissions(literal_area_admissions);
     drop(retained_zero_roots);
     Ok(retirement_incident)
 }

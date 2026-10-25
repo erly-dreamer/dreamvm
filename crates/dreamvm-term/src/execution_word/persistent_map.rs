@@ -298,14 +298,13 @@ impl PersistentTermValuePublication {
         !self.retired.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(super) fn can_borrow(&self) -> bool {
-        self.literal_area_words.is_some()
-            && self.is_published()
-            && self.area.as_ref().is_some_and(ResidentLiteralArea::is_live)
-    }
-
     pub(super) fn literal_area_words(&self) -> Option<usize> {
         self.literal_area_words.map(core::num::NonZeroUsize::get)
+    }
+
+    pub(super) fn literal_area_for_admission(&self) -> Option<&ResidentLiteralArea> {
+        self.literal_area_words?;
+        self.area.as_ref()
     }
 
     pub(super) fn literal_area(&self) -> Option<&ResidentLiteralArea> {

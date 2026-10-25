@@ -1223,10 +1223,21 @@ impl ProcessImpl {
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        for (result, index) in results.into_values().zip(literal_slots.iter().copied()) {
+        let mut results = results.into_values();
+        let mut literal_area_admissions = dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
+        for index in literal_slots.iter().copied() {
+            let mut result = results
+                .next()
+                .expect("the admitted literal cohort matches its slots");
+            let custody = result.take_literal_area_admission_custody();
+            if literal_area_admissions.is_empty() {
+                literal_area_admissions = custody;
+            }
             result.publish_into(&mut holder.arguments[index]);
         }
+        assert!(results.next().is_none());
         holder.literals_ready = true;
+        drop(literal_area_admissions);
         Ok(())
     }
 
@@ -1507,7 +1518,7 @@ impl ProcessImpl {
         &mut self,
         target: PreparedResidentStatelessBifTarget,
         class: dreamvm_error::Class,
-        normalized_trace: Option<dreamvm_gc::ProcessBuiltTerm>,
+        mut normalized_trace: Option<dreamvm_gc::ProcessBuiltTerm>,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
             .gates
@@ -1525,12 +1536,16 @@ impl ProcessImpl {
         let mut roles = [self.nil_word; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
         roles[0] = holder.arguments[1];
         roles[1] = holder.arguments[2];
+        let literal_area_admissions = normalized_trace
+            .as_mut()
+            .map(dreamvm_gc::ProcessBuiltTerm::take_literal_area_admission_custody);
         if let Some(built) = normalized_trace {
             built.publish_into(&mut roles[1]);
         }
         let metadata = ResidentExceptionInstallMetadata::reraised_with_provided_stacktrace(class);
         holder.exception = Some(metadata.finish_installed(roles, self.nil_word));
         holder.terminal = Some(ResidentStatelessBifTerminal::Exception);
+        drop(literal_area_admissions);
         Ok(())
     }
 
@@ -2327,7 +2342,7 @@ impl ProcessImpl {
     pub fn finish_resident_stateless_bif_return_build(
         &mut self,
         target: PreparedResidentStatelessBifTarget,
-        result: dreamvm_gc::ProcessBuiltTerm,
+        mut result: dreamvm_gc::ProcessBuiltTerm,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
             .gates
@@ -2337,8 +2352,10 @@ impl ProcessImpl {
         if holder.generation != target.generation || holder.terminal.is_some() {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         result.publish_into(&mut holder.result);
         holder.terminal = Some(ResidentStatelessBifTerminal::Return);
+        drop(literal_area_admissions);
         Ok(())
     }
 
@@ -2378,9 +2395,15 @@ impl ProcessImpl {
         let result = result
             .into_cohort()
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        for (result, output) in result.into_values().zip(outputs.iter_mut()) {
+        let mut results = result.into_values();
+        for output in outputs.iter_mut() {
+            let mut result = results
+                .next()
+                .expect("the validated result cohort matches its outputs");
+            let _literal_area_admissions = result.take_literal_area_admission_custody();
             result.publish_into(output);
         }
+        assert!(results.next().is_none());
         if let Some(position) = answer.cursor_update {
             publish_vm_match_cursor(
                 &dreamvm_process::ProcessTermContext::new(heap),
@@ -2644,8 +2667,9 @@ impl ProcessImpl {
     #[doc(hidden)]
     pub fn publish_resident_stateless_mailbox_return(
         &mut self,
-        result: dreamvm_gc::ProcessBuiltTerm,
+        mut result: dreamvm_gc::ProcessBuiltTerm,
     ) {
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         let holder = self
             .gates
             .resident_stateless_bif_mut()
@@ -2678,6 +2702,7 @@ impl ProcessImpl {
                 None => self.terminate_on_resume = true,
             }
         }
+        drop(literal_area_admissions);
     }
 
     /// Decline only an original local replacement before terminal or effect.

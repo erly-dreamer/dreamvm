@@ -1062,7 +1062,7 @@ impl ProcessImpl {
     pub fn install_selected_call_trace_primitive_operand(
         &mut self,
         request: &SelectedCallTraceSourceRequest,
-        built: dreamvm_gc::ProcessBuiltTerm,
+        mut built: dreamvm_gc::ProcessBuiltTerm,
     ) -> Result<(), SelectedCallTraceEmissionFailure> {
         self.validate_selected_call_trace_source(request)?;
         let primitive = self
@@ -1073,6 +1073,7 @@ impl ProcessImpl {
         if primitive.invoked {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest);
         }
+        let literal_area_admissions = built.take_literal_area_admission_custody();
         built.publish_into(
             primitive
                 .arguments
@@ -1080,6 +1081,7 @@ impl ProcessImpl {
                 .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?,
         );
         primitive.next += 1;
+        drop(literal_area_admissions);
         Ok(())
     }
 
@@ -1508,7 +1510,7 @@ impl ProcessImpl {
     pub fn install_selected_call_trace_primitive_result(
         &mut self,
         request: &SelectedCallTraceSourceRequest,
-        built: dreamvm_gc::ProcessBuiltTerm,
+        mut built: dreamvm_gc::ProcessBuiltTerm,
         nil: ProcessWord,
     ) -> Result<(), SelectedCallTraceEmissionFailure> {
         self.validate_selected_call_trace_source(request)?;
@@ -1521,8 +1523,10 @@ impl ProcessImpl {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest);
         }
         let mut result = nil;
+        let literal_area_admissions = built.take_literal_area_admission_custody();
         built.publish_into(&mut result);
         primitive.result = Some(SelectedCallTraceSource::AwaitingDetach(result));
+        drop(literal_area_admissions);
         Ok(())
     }
 
@@ -1750,7 +1754,7 @@ impl ProcessImpl {
     pub fn install_selected_call_trace_source_list(
         &mut self,
         request: &SelectedCallTraceSourceRequest,
-        built: dreamvm_gc::ProcessBuiltTerm,
+        mut built: dreamvm_gc::ProcessBuiltTerm,
     ) -> Result<(), SelectedCallTraceEmissionFailure> {
         self.validate_selected_call_trace_source(request)?;
         let source = &mut self
@@ -1761,8 +1765,10 @@ impl ProcessImpl {
         let Some(SelectedCallTraceSource::Building(root)) = source else {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest);
         };
+        let literal_area_admissions = built.take_literal_area_admission_custody();
         built.publish_into(root);
         *source = Some(SelectedCallTraceSource::AwaitingDetach(*root));
+        drop(literal_area_admissions);
         Ok(())
     }
 

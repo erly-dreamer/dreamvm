@@ -270,9 +270,8 @@ fn traverse(
                                                 .ok_or(
                                                     RegionSetTermProjectionRejection::Allocation,
                                                 )?;
-                                            *total_words = total_words
-                                                .checked_add(map_words)
-                                                .ok_or(
+                                            *total_words =
+                                                total_words.checked_add(map_words).ok_or(
                                                     RegionSetTermProjectionRejection::Allocation,
                                                 )?;
                                         }

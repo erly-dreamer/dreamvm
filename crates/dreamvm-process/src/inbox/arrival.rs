@@ -1053,10 +1053,11 @@ impl PreparedSameOwnerInboxArrival<'_> {
         let fragment_words = u32::try_from(built.fragment_words())
             .expect("a committed same-owner copy was admitted against the Inbox word bound");
         let (cohort, fragment_span) = built.into_cohort_and_fragment_span()?;
-        let value = cohort
+        let mut value = cohort
             .into_values()
             .next()
             .expect("one copied payload has one output");
+        let literal_area_admissions = value.take_literal_area_admission_custody();
         value.publish_into(self.payload);
         *self.fragment_words = fragment_words;
         assert_eq!(
@@ -1091,6 +1092,7 @@ impl PreparedSameOwnerInboxArrival<'_> {
         }
         *self.fragment_span = fragment_span;
         *self.installed = true;
+        drop(literal_area_admissions);
         Ok(())
     }
 }

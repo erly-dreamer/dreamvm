@@ -793,6 +793,8 @@ impl ProcessImpl {
         if self.resident_port_source.is_some() {
             return Err((ResidentStatelessBifFailure::StaleRequest, result));
         }
+        let mut result = result;
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         let mut root = self.nil_word;
         result.publish_into(&mut root);
         self.resident_port_source = Some(ResidentPortSourceHolder {
@@ -801,6 +803,7 @@ impl ProcessImpl {
             detach: Some(ResidentPortSourceStage::PreparedOpenResult(root)),
             source: None,
         });
+        drop(literal_area_admissions);
         Ok(())
     }
 
@@ -1133,8 +1136,9 @@ impl ProcessImpl {
     pub fn finish_direct_port_return_build(
         &mut self,
         armed: ArmedResidentPortSettlementRequest,
-        result: dreamvm_gc::ProcessBuiltTerm,
+        mut result: dreamvm_gc::ProcessBuiltTerm,
     ) {
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         let request = armed.request;
         debug_assert!(self.validate_direct_port_call(&request).is_ok());
         match request.prepared_destination {
@@ -1161,6 +1165,7 @@ impl ProcessImpl {
             }
         }
         self.commit_direct_port_continuation(request);
+        drop(literal_area_admissions);
     }
 
     /// Install a scheduler-built direct port BIF exception without advancing.

@@ -136,7 +136,8 @@ fn run_link_close(trapping: bool, priority: bool) {
         "real link enters its original Home before callback execution"
     );
     assert_eq!(
-        scheduler.kernel.with_resident(&caller, |process| process.selected_port_link_priority(&port)),
+        scheduler.kernel.with_resident(&caller, |process| process
+            .selected_port_link_priority(&port)),
         Some(priority),
         "caller options are authored before the request reaches its Home"
     );

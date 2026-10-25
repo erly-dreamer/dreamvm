@@ -6709,7 +6709,7 @@ fn encoded_apply_validates_proper_list_arity_in_original_heap() {
             erly_symbols::Atom::known("call"),
         )),
     ] {
-        let mut interp = kernel
+        let (mut interp, literal_area_admissions) = kernel
             .prepare_process_encoded_apply_interp(
                 &pid,
                 2,
@@ -6743,6 +6743,7 @@ fn encoded_apply_validates_proper_list_arity_in_original_heap() {
                 .unwrap();
         });
         lease.finish_parked();
+        drop(literal_area_admissions);
     }
     assert!(
         kernel
@@ -8249,9 +8250,12 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
             .unwrap();
         let initial = kernel.pending_resident_service_due(u64::MAX).unwrap();
         assert!(kernel.complete_pending_resident_service(&initial).unwrap());
+        let publication = kernel
+            .state
+            .term_domain_lease()
+            .fragment_publication_domain();
+        let (queue, table) = runtime_persistent_term_table(&mut kernel, publication);
         let term_lease = kernel.state.term_domain_lease();
-        let (queue, table) =
-            runtime_persistent_term_table(&mut kernel, term_lease.fragment_publication_domain());
         let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(term_lease).unwrap();
         let value = source_heap.with_term_scope(|mut scope| {
             let plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -8329,7 +8333,8 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                         .try_reserve_exact(changed_buckets.len())
                         .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
                     if buckets[0] == buckets[1] {
-                        let tail = builder.cons(second, builder.nil()?)?;
+                        let nil = builder.nil()?;
+                        let tail = builder.cons(second, nil)?;
                         outputs.push(builder.cons(first, tail)?);
                     } else if buckets[0] < buckets[1] {
                         outputs.extend([first, second]);
@@ -9084,7 +9089,7 @@ fn rust_host_source_detach_charges_retry_and_ready_to_process_and_vm() {
             assert!(!incident);
             drop(zero_roots);
             let mut words = [heap_scope.nil(); 3];
-            heap_scope
+            let _literal_area_admissions = heap_scope
                 .unpack_built_tuple_into(operands, &mut words)
                 .unwrap();
 
@@ -12311,9 +12316,12 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
             kernel.with_resident(&pid, |process| process.flags.message_queue_data_off_heap),
             Some(false)
         );
+        let publication = kernel
+            .state
+            .term_domain_lease()
+            .fragment_publication_domain();
+        let (queue, table) = runtime_persistent_term_table(&mut kernel, publication);
         let term_lease = kernel.state.term_domain_lease();
-        let (queue, table) =
-            runtime_persistent_term_table(&mut kernel, term_lease.fragment_publication_domain());
         let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(term_lease).unwrap();
         let value = source_heap.with_term_scope(|mut scope| {
             let plan = PreparedTermBuildPlan::build(0, |builder, _| {

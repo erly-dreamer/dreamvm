@@ -1441,7 +1441,14 @@ where
         Option<dreamvm_error::Class>,
         Vec<OwnedTerm>,
         PreparedTermBuildPlan,
-    ) -> Result<(ExitReason, bool), dreamvm_error::ResumeFailure>,
+    ) -> Result<
+        (
+            ExitReason,
+            dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
+            bool,
+        ),
+        dreamvm_error::ResumeFailure,
+    >,
 {
     fn install(
         &mut self,
@@ -1456,8 +1463,9 @@ where
                 incident,
             ));
         };
-        let (reason, retirement_incident) = install(class, values, plan)?;
+        let (reason, literal_area_admissions, retirement_incident) = install(class, values, plan)?;
         self.reason = Some(reason);
+        self.literal_area_admissions = literal_area_admissions;
         self.retirement_incident = retirement_incident;
         Ok(())
     }
@@ -1470,7 +1478,14 @@ where
         Option<dreamvm_error::Class>,
         Vec<OwnedTerm>,
         PreparedTermBuildPlan,
-    ) -> Result<(ExitReason, bool), dreamvm_error::ResumeFailure>,
+    ) -> Result<
+        (
+            ExitReason,
+            dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
+            bool,
+        ),
+        dreamvm_error::ResumeFailure,
+    >,
 {
     fn install_return_term(
         &mut self,

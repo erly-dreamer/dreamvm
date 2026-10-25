@@ -1215,6 +1215,33 @@ impl RegionSetOwner {
         })
     }
 
+    pub(super) fn reserve_literal_area_admissions(
+        sources: &[FragmentHeapCopySource],
+    ) -> Result<Vec<ResidentLiteralAreaAdmission>, FragmentHeapCopyRejection> {
+        let Some(count) = sources.iter().try_fold(0_usize, |total, source| {
+            total.checked_add(source.literal_area_admission_count())
+        }) else {
+            return Err(FragmentHeapCopyRejection::Capacity);
+        };
+        let mut admissions = Vec::new();
+        admissions
+            .try_reserve_exact(count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        if !has_exact_capacity(&admissions, count) {
+            return Err(FragmentHeapCopyRejection::Allocation);
+        }
+        Ok(admissions)
+    }
+
+    pub(super) fn take_literal_area_admissions(
+        sources: &mut [FragmentHeapCopySource],
+        admissions: &mut Vec<ResidentLiteralAreaAdmission>,
+    ) {
+        for source in sources {
+            source.take_literal_area_admissions(admissions);
+        }
+    }
+
     #[allow(
         clippy::too_many_arguments,
         clippy::result_large_err,
@@ -1369,6 +1396,20 @@ impl RegionSetOwner {
                 retirement_incident,
             });
         }
+        let mut literal_area_admissions = match Self::reserve_literal_area_admissions(&sources) {
+            Ok(admissions) => admissions,
+            Err(rejection) => {
+                drop(prepared);
+                let retirement_incident = Self::retire_fragment_copy_sources(sources)
+                    .then_some(B5RetirementIncident::FragmentSource);
+                return Err(FragmentHeapCopyFailure {
+                    owner: self,
+                    existing_roots,
+                    rejection,
+                    retirement_incident,
+                });
+            }
+        };
         #[cfg(test)]
         if copy_faults.panics_on_source_retirement() {
             arm_fragment_heap_copy_retire_panic_for_test();
@@ -1401,6 +1442,7 @@ impl RegionSetOwner {
         update_test_lifecycle(|snapshot| {
             snapshot.fragment_copy_commits += 1;
         });
+        Self::take_literal_area_admissions(&mut sources, &mut literal_area_admissions);
         let source_incident = Self::retire_fragment_copy_sources(sources)
             .then_some(B5RetirementIncident::FragmentSource);
         Ok(FragmentHeapCopySuccess {
@@ -1413,6 +1455,7 @@ impl RegionSetOwner {
             replacement_old_binary_words,
             retirement_incident: retirement_incident.or(source_incident),
             placed_in_fragment,
+            literal_area_admissions,
         })
     }
 
@@ -1629,6 +1672,19 @@ impl RegionSetOwner {
                     .then_some(B5RetirementIncident::FragmentSource),
             });
         }
+        let mut literal_area_admissions = match Self::reserve_literal_area_admissions(&sources) {
+            Ok(admissions) => admissions,
+            Err(rejection) => {
+                drop(prepared);
+                let retirement_incident = Self::retire_fragment_copy_sources(sources);
+                return Err(MultiFragmentHeapCopyFailure {
+                    owner: self,
+                    rejection,
+                    retirement_incident: retirement_incident
+                        .then_some(B5RetirementIncident::FragmentSource),
+                });
+            }
+        };
         let fragment_span = match self
             .prepare_import_fragment_span(&prepared)
             .and_then(|span| {
@@ -1738,6 +1794,7 @@ impl RegionSetOwner {
         };
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.fragment_copy_commits += 1);
+        Self::take_literal_area_admissions(&mut sources, &mut literal_area_admissions);
         let source_incident = Self::retire_fragment_copy_sources(sources)
             .then_some(B5RetirementIncident::FragmentSource);
         Ok(MultiFragmentHeapCopySuccess {
@@ -1753,6 +1810,7 @@ impl RegionSetOwner {
             placed_in_fragment,
             fragment_span,
             heap_observation_workspace,
+            literal_area_admissions,
         })
     }
 
@@ -2793,6 +2851,16 @@ impl RegionSetOwner {
         for plan in &mut plans[original_source_count..] {
             plan.retain_only_auxiliary_objects();
         }
+        FragmentCopyPlan::coalesce_literal_area_descriptors(
+            &mut plans,
+            source.descriptor.cold_len,
+        )?;
+        next_descriptor = plans
+            .iter()
+            .try_fold(source.descriptor.cold_len, |slot, plan| {
+                slot.checked_add(plan.descriptor_inputs.len())
+            })
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
         let source_count = fragments.len();
         if root_counts.capacity() != source_count {
             let mut exact = Vec::new();
@@ -3778,6 +3846,9 @@ impl RegionSetOwner {
                     FragmentCopyPlacement::Cold { zero_based_slot } => {
                         reachability.descriptors[zero_based_slot] == 0
                     }
+                    FragmentCopyPlacement::LiteralArea {
+                        zero_based_slot, ..
+                    } => reachability.descriptors[zero_based_slot] == 0,
                 };
                 if unreferenced && !plan.is_pruned_by_reuse(&fragments[plan_index], object_index)? {
                     return Err(FragmentHeapCopyRejection::InvalidReference);

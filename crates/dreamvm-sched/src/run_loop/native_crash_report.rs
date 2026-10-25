@@ -1134,14 +1134,18 @@ impl super::Scheduler {
             },
         );
         match task {
-            Ok(task) => match self.kernel.enter_process_apply_child(
-                pid,
-                task,
-                crate::task::ProcessApplyResume::DiagnosticQuery,
-            ) {
-                Ok(()) => return true,
-                Err(error) => retire(error),
-            },
+            Ok((task, literal_area_admissions)) => {
+                let entered = self.kernel.enter_process_apply_child(
+                    pid,
+                    task,
+                    crate::task::ProcessApplyResume::DiagnosticQuery,
+                );
+                drop(literal_area_admissions);
+                match entered {
+                    Ok(()) => return true,
+                    Err(error) => retire(error),
+                }
+            }
             Err(error) => retire(error),
         }
         self.kernel

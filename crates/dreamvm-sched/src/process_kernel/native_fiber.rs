@@ -697,6 +697,7 @@ pub(crate) enum NativeFiberPoll {
 pub(crate) struct NativeFiberExitResumeDestination<F> {
     pub(crate) install: Option<F>,
     pub(crate) reason: Option<ExitReason>,
+    pub(crate) literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
     pub(crate) retirement_incident: bool,
 }
 
@@ -716,7 +717,14 @@ pub(crate) fn build_native_selected_process_exit_reason<'roots, 'owner>(
     class: Option<dreamvm_error::Class>,
     owned: Vec<OwnedTerm>,
     plan: PreparedTermBuildPlan,
-) -> Result<(ExitReason, bool), dreamvm_error::ResumeFailure> {
+) -> Result<
+    (
+        ExitReason,
+        dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
+        bool,
+    ),
+    dreamvm_error::ResumeFailure,
+> {
     use dreamvm_error::{ResumeFailure, ResumeFailureKind};
     use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
 
@@ -803,14 +811,20 @@ pub(crate) fn build_native_selected_process_exit_reason<'roots, 'owner>(
     let retained_zero_roots =
         retained_zero_roots.expect("a native exit build admits the complete process inventory");
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
-    let reason = if class == Some(dreamvm_error::Class::Exit) {
+    let (reason, literal_area_admissions) = if class == Some(dreamvm_error::Class::Exit) {
         ExitReason::from_selected_process_build(heap_scope, built)
     } else {
-        let _ = built;
-        ExitReason::Normal
+        let mut built = built;
+        let literal_area_admissions = built.take_literal_area_admission_custody();
+        drop(built);
+        drop(literal_area_admissions);
+        (
+            ExitReason::Normal,
+            dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
+        )
     };
     retained_zero_roots.retain();
-    Ok((reason, retirement_incident))
+    Ok((reason, literal_area_admissions, retirement_incident))
 }
 
 impl NativeFiberPark {
@@ -3496,6 +3510,8 @@ impl ProcessKernel {
                         )
                     }),
                     reason: None,
+                    literal_area_admissions:
+                        dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
                     retirement_incident: false,
                 };
                 let mut context = dreamvm_error::ResumeContext::new(&mut destination);
@@ -3504,14 +3520,22 @@ impl ProcessKernel {
                 }));
                 let reductions = context.take_reductions();
                 let terminal = context.into_terminal();
-                let reason = match terminal {
+                let (reason, literal_area_admissions) = match terminal {
                     dreamvm_error::ResumeContextTerminal::Returned
-                    | dreamvm_error::ResumeContextTerminal::Raised => {
-                        destination.reason.take().unwrap_or(ExitReason::SystemLimit)
-                    }
+                    | dreamvm_error::ResumeContextTerminal::Raised => (
+                        destination.reason.take().unwrap_or(ExitReason::SystemLimit),
+                        std::mem::take(&mut destination.literal_area_admissions),
+                    ),
                     dreamvm_error::ResumeContextTerminal::Failed
                     | dreamvm_error::ResumeContextTerminal::Continued
-                    | dreamvm_error::ResumeContextTerminal::Unattempted => ExitReason::SystemLimit,
+                    | dreamvm_error::ResumeContextTerminal::Unattempted => {
+                        drop(destination.reason.take());
+                        drop(std::mem::take(&mut destination.literal_area_admissions));
+                        (
+                            ExitReason::SystemLimit,
+                            dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
+                        )
+                    }
                 };
                 let reason = if destination.retirement_incident {
                     ExitReason::SystemLimit
@@ -3527,22 +3551,30 @@ impl ProcessKernel {
                 // The BEAM latency policy also uses identity cost scaling.
                 process.reductions = process.reductions.saturating_add(u64::from(reductions));
                 let incident = resumed.err();
-                (reason, incident)
+                (reason, literal_area_admissions, incident)
             },
         );
         lease.finish_parked();
-        let (reason, incident) = settled.unwrap_or((ExitReason::SystemLimit, None));
+        let (reason, literal_area_admissions, incident) = settled.unwrap_or((
+            ExitReason::SystemLimit,
+            dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
+            None,
+        ));
         let selected = self
             .select_resident_exit_with_mode(pid, reason, ResidentExitMode::Ordinary, incident, None)
             .expect("a completed fiber retains its exact selected exit owner");
         match selected {
             ResidentTerminalStart::Ready(selected) => {
                 self.finish_selected_resident_terminal(selected);
+                drop(literal_area_admissions);
             }
             ResidentTerminalStart::Prepared(prepared) => {
                 self.finish_prepared_selected_resident_terminal(prepared);
+                drop(literal_area_admissions);
             }
-            ResidentTerminalStart::Deferred | ResidentTerminalStart::Missing => {}
+            ResidentTerminalStart::Deferred | ResidentTerminalStart::Missing => {
+                drop(literal_area_admissions);
+            }
         }
         NativeFiberPoll::Closed
     }

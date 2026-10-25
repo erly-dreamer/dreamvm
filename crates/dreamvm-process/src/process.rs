@@ -1902,8 +1902,10 @@ pub struct SelectedTasklessIntrospectSourcePartition<'slot> {
 
 impl SelectedTasklessIntrospectSourcePartition<'_> {
     /// Publish one opaque imported value into the pre-counted holder.
-    pub fn publish(self, built: dreamvm_gc::ProcessBuiltTerm) {
+    pub fn publish(self, mut built: dreamvm_gc::ProcessBuiltTerm) {
+        let literal_area_admissions = built.take_literal_area_admission_custody();
         built.publish_into(self.slot);
+        drop(literal_area_admissions);
     }
 }
 
@@ -7404,9 +7406,12 @@ impl Process {
             rare.seq_trace_lastcnt = 0;
         }
         rare.seq_trace_counter_generation = metadata.generation_stamp();
+        let mut label = label;
+        let literal_area_admissions = label.take_literal_area_admission_custody();
         self.flags.seq_trace_token = Some(ResidentSeqTraceToken::selected_from_built(
             label, metadata, owner_nil,
         ));
+        drop(literal_area_admissions);
     }
 
     /// Clear only the active token, preserving the stamped process counters.
@@ -10840,8 +10845,11 @@ impl Process {
         let slot = builder
             .selected_partial_root_mut()
             .expect("a yielded deferred slice retains one partial-root slot");
+        let mut built = built;
+        let literal_area_admissions = built.take_literal_area_admission_custody();
         built.publish_into(slot);
         builder.commit_selected_yield();
+        drop(literal_area_admissions);
         self.reductions = self.reductions.saturating_add(u64::from(reductions));
     }
 
@@ -11948,6 +11956,8 @@ impl Process {
                 &mut request.request_id
             }
         };
+        let mut built = built;
+        let literal_area_admissions = built.take_literal_area_admission_custody();
         built.publish_into(&mut word);
         let PendingSystemTaskRequestId::Owned(original) = core::mem::replace(
             id,
@@ -11956,6 +11966,7 @@ impl Process {
             unreachable!()
         };
         self.restore_pending_owned_system_task_id(materialization);
+        drop(literal_area_admissions);
         original
     }
 

@@ -88,6 +88,7 @@ pub(crate) enum SelectedPendingBeamActivation {
 pub(crate) enum SelectedPendingBeamBuild {
     Ready {
         interp: dreamvm_interp::ProcessImpl,
+        literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
         retirement_incident: bool,
     },
     Retry,
@@ -99,6 +100,7 @@ pub(crate) enum SelectedPendingBeamBuild {
 pub(crate) enum SelectedPendingBeamExit {
     Ready {
         reason: ExitReason,
+        literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
         retirement_incident: bool,
     },
     Retry,

@@ -212,7 +212,10 @@ pub struct WritableConstructionBuildResultPartition<'slot> {
 impl WritableConstructionBuildResultPartition<'_> {
     /// Publish one committed writer without exposing its execution word.
     pub fn publish(self, result: dreamvm_gc::ProcessBuiltTerm) {
+        let mut result = result;
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         result.publish_into(self.slot);
+        drop(literal_area_admissions);
     }
 }
 
@@ -389,8 +392,11 @@ impl ProcessImpl {
             .ip
             .checked_add(1)
             .ok_or(WritableInitializationFailure::HeapInstall)?;
+        let mut result = result;
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         result.publish_into(&mut self.x_regs[0]);
         self.ip = next_ip;
+        drop(literal_area_admissions);
         Ok(())
     }
 

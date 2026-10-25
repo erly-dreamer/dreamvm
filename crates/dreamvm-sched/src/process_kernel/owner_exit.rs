@@ -698,9 +698,12 @@ pub(crate) fn build_pending_work_overflow_reason<'roots>(
     let retained_zero_roots = retained_zero_roots.ok_or(())?;
     let commit = prepared.build().map_err(|_| ())?;
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
-    let reason = ExitReason::from_selected_process_build(heap_scope, built);
+    let (reason, literal_area_admissions) =
+        ExitReason::from_selected_process_build(heap_scope, built);
     drop(retained_zero_roots);
-    Ok((reason, retirement_incident))
+    let outcome = (reason, retirement_incident);
+    drop(literal_area_admissions);
+    Ok(outcome)
 }
 
 /// Purpose-complete attachment half of one selected owner-exit retry.

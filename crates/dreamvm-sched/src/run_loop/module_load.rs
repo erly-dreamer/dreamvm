@@ -1450,10 +1450,19 @@ mod tests {
             Some((_, AutoloadCompletion::Loaded))
         ));
         assert!(scheduler.env.modules.contains(&module));
-        assert_eq!(scheduler.env.code_server.lock().unwrap()
-            .module_nif_interception_ready(module.atom()), Some(false));
-        assert!(matches!(scheduler.request_module_autoload(&module, &waiter),
-            AutoloadRequest::Ready));
+        assert_eq!(
+            scheduler
+                .env
+                .code_server
+                .lock()
+                .unwrap()
+                .module_nif_interception_ready(module.atom()),
+            Some(false)
+        );
+        assert!(matches!(
+            scheduler.request_module_autoload(&module, &waiter),
+            AutoloadRequest::Ready
+        ));
     }
 }
 

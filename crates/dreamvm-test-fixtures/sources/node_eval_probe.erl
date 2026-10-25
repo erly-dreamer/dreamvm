@@ -16,6 +16,7 @@ pair(A, B) ->
 %% asks the ordered system task to copy it into an off-heap fragment. Four
 %% occurrences of the shared list make that copy exceed the original tail.
 off_heap_after_unread_self_send() ->
+    process_flag(message_queue_data, on_heap),
     Big = large_list(2048, []),
     self() ! {Big, Big, Big, Big},
     process_flag(message_queue_data, off_heap).

@@ -1,5 +1,6 @@
 //! Installing module literals, owned terms, cohorts and fragments into a process scope.
 
+use super::scope_build::commit_shared_literal_area_admissions;
 use super::*;
 
 impl ProcessTermScope<'_> {
@@ -131,6 +132,7 @@ impl ProcessTermScope<'_> {
             .map(|result| {
                 result.map(|words| ProcessBuiltTermCohort {
                     words,
+                    literal_area_admissions: None,
                     _thread_bound: core::marker::PhantomData,
                 })
             })
@@ -161,6 +163,7 @@ impl ProcessTermScope<'_> {
             .map(|words| {
                 words.map(|words| ProcessBuiltTermCohort {
                     words,
+                    literal_area_admissions: None,
                     _thread_bound: core::marker::PhantomData,
                 })
             })
@@ -189,6 +192,12 @@ impl ProcessTermScope<'_> {
             RegionSetFragmentInstallFailure,
         ),
     > {
+        let literal_area_admission_cell = match self
+            .prepare_shared_literal_area_admissions(prepared.may_admit_literal_area_admissions())
+        {
+            Ok(cell) => cell,
+            Err(failure) => return Err((prepared, failure)),
+        };
         let base = self.policy.region_set_binary_vheap_base();
         let commit = self
             .region
@@ -200,6 +209,10 @@ impl ProcessTermScope<'_> {
                 self.policy.settle_region_set_install_report(&commit.report);
                 Ok(Ok(ProcessBuiltTermCohort {
                     words: commit.exported_roots,
+                    literal_area_admissions: commit_shared_literal_area_admissions(
+                        literal_area_admission_cell,
+                        commit.literal_area_admissions,
+                    ),
                     _thread_bound: core::marker::PhantomData,
                 }))
             }
@@ -453,6 +466,7 @@ impl ProcessTermScope<'_> {
                     fragment_words: 0,
                     fragment_span: None,
                     retirement_incident: commit.retirement_incident,
+                    literal_area_admissions: commit.literal_area_admissions,
                 })))
             }
             Ok(None) => Ok(Ok(None)),
@@ -601,6 +615,7 @@ impl ProcessTermScope<'_> {
                     fragment_words,
                     fragment_span: commit.fragment_span,
                     retirement_incident: commit.retirement_incident,
+                    literal_area_admissions: commit.literal_area_admissions,
                 })))
             }
             Ok(None) => Ok(Ok(None)),
@@ -897,6 +912,8 @@ pub struct ProcessRegionOwnedTermCohortInstallCommit {
     pub fragment_words: usize,
     /// Exact allocation custody for an incoming message fragment.
     pub fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+    /// Source-qualified permission to finish publication after area retirement begins.
+    pub literal_area_admissions: Vec<dreamvm_term::ResidentLiteralAreaAdmission>,
     /// A contained owner panicked while retiring after publication.
     pub retirement_incident: bool,
 }
@@ -957,6 +974,9 @@ impl ProcessRegionModuleLiteralBatchInstaller<'_, '_> {
             mut inner,
             prepared,
         } = self;
+        let literal_area_admission_cell = inner
+            .heap
+            .prepare_shared_literal_area_admissions(prepared.may_admit_literal_area_admissions())?;
         let base = inner.heap.policy.region_set_binary_vheap_base();
         let commit = inner
             .heap
@@ -980,6 +1000,10 @@ impl ProcessRegionModuleLiteralBatchInstaller<'_, '_> {
         Ok(ProcessRegionModuleLiteralBatchInstallCommit {
             built_results: ProcessBuiltTermCohort {
                 words: commit.exported_roots,
+                literal_area_admissions: commit_shared_literal_area_admissions(
+                    literal_area_admission_cell,
+                    commit.literal_area_admissions,
+                ),
                 _thread_bound: core::marker::PhantomData,
             },
             report: commit.report,
@@ -1030,6 +1054,7 @@ impl ProcessRegionOwnedTermCohortInstaller<'_, '_, '_> {
             fragment_words: 0,
             fragment_span: commit.fragment_span,
             retirement_incident: commit.retirement_incident,
+            literal_area_admissions: commit.literal_area_admissions,
         })
     }
 }
@@ -1138,6 +1163,7 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
             fragment_words,
             fragment_span: commit.fragment_span,
             retirement_incident: commit.retirement_incident,
+            literal_area_admissions: commit.literal_area_admissions,
         })
     }
 }
@@ -1286,6 +1312,7 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
                 fragment_words: 0,
                 fragment_span: None,
                 cohort_outputs: None,
+                literal_area_admissions: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
             },

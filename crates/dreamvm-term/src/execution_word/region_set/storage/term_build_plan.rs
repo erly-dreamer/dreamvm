@@ -1380,16 +1380,19 @@ impl TermBuildNode {
             Self::Tuple { fields } if fields.is_empty() => Ok([empty; 2]),
             Self::TupleUpdate { fields, .. } if fields.is_empty() => Ok([empty; 2]),
             Self::Cons { .. } => Ok([(DirectStartShape::Cons, 2), empty]),
-            Self::Tuple { .. } | Self::TupleUpdate { .. } => Ok([(
-                DirectStartShape::Boxed,
-                match self {
-                    Self::Tuple { fields } => fields.len(),
-                    Self::TupleUpdate { fields, .. } => fields.len(),
-                    _ => unreachable!("matched tuple family"),
-                }
-                .checked_add(1)
-                .ok_or(RegionSetTermBuildRejection::Capacity)?,
-            ), empty]),
+            Self::Tuple { .. } | Self::TupleUpdate { .. } => Ok([
+                (
+                    DirectStartShape::Boxed,
+                    match self {
+                        Self::Tuple { fields } => fields.len(),
+                        Self::TupleUpdate { fields, .. } => fields.len(),
+                        _ => unreachable!("matched tuple family"),
+                    }
+                    .checked_add(1)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                ),
+                empty,
+            ]),
             Self::FlatMap { pair_count, .. } => {
                 let key_tuple_words = if *pair_count == 0 {
                     0

@@ -1051,7 +1051,9 @@ impl ProcessImpl {
                 if let Some(position) = cursor_update {
                     publish_vm_match_cursor(heap, arguments[0], position)?;
                 }
-                for (output, destination) in outputs.into_values().zip(prepared_destinations) {
+                let mut outputs = outputs.into_values();
+                for (mut output, destination) in outputs.by_ref().zip(prepared_destinations) {
+                    let _literal_area_admissions = output.take_literal_area_admission_custody();
                     output.publish_into(self.prepared_operand_destination_slot(destination));
                 }
                 self.next_resident_stateless_bif_generation = generation

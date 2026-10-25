@@ -1287,6 +1287,7 @@ impl ProcessTermScope<'_> {
                 fragment_words: 0,
                 fragment_span: None,
                 cohort_outputs: None,
+                literal_area_admissions: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
             },
@@ -1331,6 +1332,7 @@ impl ProcessTermScope<'_> {
             .map(|result| {
                 result.map(|words| ProcessBuiltTermCohort {
                     words,
+                    literal_area_admissions: None,
                     _thread_bound: core::marker::PhantomData,
                 })
             })
@@ -1405,6 +1407,7 @@ impl ProcessTermScope<'_> {
         self.policy.settle_region_set_install_report(&commit.report);
         Ok(ProcessBuiltTermCohort {
             words: commit.exported_roots,
+            literal_area_admissions: None,
             _thread_bound: core::marker::PhantomData,
         })
     }

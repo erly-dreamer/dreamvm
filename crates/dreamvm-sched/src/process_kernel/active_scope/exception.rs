@@ -572,16 +572,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             5
         };
-        if heap_scope
-            .unpack_built_tuple_into_slice(built, &mut roles[..role_count])
-            .is_err()
-        {
-            report_running_resident_stateless_build_retirement(
-                retirement_incident,
-                "direct-process-bif",
-            );
-            return Err(ResidentStatelessBifFailure::TerminalInstall);
-        }
+        let _literal_area_admissions =
+            match heap_scope.unpack_built_tuple_into_slice(built, &mut roles[..role_count]) {
+                Ok(admissions) => admissions,
+                Err(_) => {
+                    report_running_resident_stateless_build_retirement(
+                        retirement_incident,
+                        "direct-process-bif",
+                    );
+                    return Err(ResidentStatelessBifFailure::TerminalInstall);
+                }
+            };
         installed[..role_count].copy_from_slice(&roles[..role_count]);
         let metadata = if is_exit {
             ResidentExceptionInstallMetadata::bif_exit_with_synthetic_frame()
@@ -865,10 +866,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             })??;
             let owner_nil = heap_scope.nil();
             let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
-            match metadata.term_count() {
+            let literal_area_admissions = match metadata.term_count() {
                 1 => {
                     let mut roles = [owner_nil; 1];
-                    heap_scope
+                    let literal_area_admissions = heap_scope
                         .unpack_built_tuple_into(built, &mut roles)
                         .map_err(|_| {
                             AttemptFailure::Fatal(
@@ -876,10 +877,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             )
                         })?;
                     installed[..1].copy_from_slice(&roles);
+                    literal_area_admissions
                 }
                 2 => {
                     let mut roles = [owner_nil; 2];
-                    heap_scope
+                    let literal_area_admissions = heap_scope
                         .unpack_built_tuple_into(built, &mut roles)
                         .map_err(|_| {
                             AttemptFailure::Fatal(
@@ -887,10 +889,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             )
                         })?;
                     installed[..2].copy_from_slice(&roles);
+                    literal_area_admissions
                 }
                 3 => {
                     let mut roles = [owner_nil; 3];
-                    heap_scope
+                    let literal_area_admissions = heap_scope
                         .unpack_built_tuple_into(built, &mut roles)
                         .map_err(|_| {
                             AttemptFailure::Fatal(
@@ -898,10 +901,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             )
                         })?;
                     installed[..3].copy_from_slice(&roles);
+                    literal_area_admissions
                 }
                 4 => {
                     let mut roles = [owner_nil; 4];
-                    heap_scope
+                    let literal_area_admissions = heap_scope
                         .unpack_built_tuple_into(built, &mut roles)
                         .map_err(|_| {
                             AttemptFailure::Fatal(
@@ -909,10 +913,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             )
                         })?;
                     installed[..4].copy_from_slice(&roles);
+                    literal_area_admissions
                 }
                 5 => {
                     let mut roles = [owner_nil; 5];
-                    heap_scope
+                    let literal_area_admissions = heap_scope
                         .unpack_built_tuple_into(built, &mut roles)
                         .map_err(|_| {
                             AttemptFailure::Fatal(
@@ -920,10 +925,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             )
                         })?;
                     installed[..5].copy_from_slice(&roles);
+                    literal_area_admissions
                 }
                 6 => {
                     let mut roles = [owner_nil; 6];
-                    heap_scope
+                    let literal_area_admissions = heap_scope
                         .unpack_built_tuple_into(built, &mut roles)
                         .map_err(|_| {
                             AttemptFailure::Fatal(
@@ -931,10 +937,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             )
                         })?;
                     installed[..6].copy_from_slice(&roles);
+                    literal_area_admissions
                 }
                 7 => {
                     let mut roles = [owner_nil; 7];
-                    heap_scope
+                    let literal_area_admissions = heap_scope
                         .unpack_built_tuple_into(built, &mut roles)
                         .map_err(|_| {
                             AttemptFailure::Fatal(
@@ -942,34 +949,36 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             )
                         })?;
                     installed[..7].copy_from_slice(&roles);
+                    literal_area_admissions
                 }
-                RESIDENT_EXCEPTION_TERM_CAPACITY => {
-                    heap_scope
-                        .unpack_built_tuple_into(built, &mut installed)
-                        .map_err(|_| {
-                            AttemptFailure::Fatal(
-                                ResidentExceptionMaterializationFailure::RoleProjection,
-                            )
-                        })?;
-                }
+                RESIDENT_EXCEPTION_TERM_CAPACITY => heap_scope
+                    .unpack_built_tuple_into(built, &mut installed)
+                    .map_err(|_| {
+                        AttemptFailure::Fatal(
+                            ResidentExceptionMaterializationFailure::RoleProjection,
+                        )
+                    })?,
                 _ => {
                     return Err(AttemptFailure::Fatal(
                         ResidentExceptionMaterializationFailure::RoleProjection,
                     ));
                 }
-            }
+            };
             let exception = metadata.finish_installed(installed, owner_nil);
-            Ok::<_, AttemptFailure>(exception)
+            Ok::<_, AttemptFailure>((exception, literal_area_admissions))
         })();
 
         match transaction {
-            Ok(exception) => match task
-                .interp
-                .finish_resident_exception_materialization(request, exception)
-            {
-                Ok(()) => RunningResidentExceptionMaterialization::Installed,
-                Err(failure) => RunningResidentExceptionMaterialization::Fatal(failure),
-            },
+            Ok((exception, literal_area_admissions)) => {
+                let result = task
+                    .interp
+                    .finish_resident_exception_materialization(request, exception);
+                drop(literal_area_admissions);
+                match result {
+                    Ok(()) => RunningResidentExceptionMaterialization::Installed,
+                    Err(failure) => RunningResidentExceptionMaterialization::Fatal(failure),
+                }
+            }
             Err(AttemptFailure::Retry(_failure)) if retains_get_map_elements => match task
                 .interp
                 .retry_get_map_elements_exception_materialization(request)
@@ -1090,7 +1099,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     let (built, _objects, _words, _retirement_incident) = commit.into_parts();
                     let owner_nil = heap_scope.nil();
                     let mut outputs = [owner_nil; 4];
-                    heap_scope
+                    let _literal_area_admissions = heap_scope
                         .unpack_built_tuple_into(built, &mut outputs)
                         .map_err(|_| ResidentExceptionUnwindFailure::ResultProjection)?;
                     let non_value = heap_scope.non_value();

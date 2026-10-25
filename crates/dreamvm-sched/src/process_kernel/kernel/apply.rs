@@ -96,9 +96,20 @@ impl ProcessKernel {
             &dreamvm_term::SchedulerTermLease,
             RootScope<'_>,
             RootCountPlan,
-        )
-            -> Result<dreamvm_interp::ProcessImpl, ProcessApplyAdmissionFailure>,
-    ) -> Result<dreamvm_interp::ProcessImpl, ProcessApplyAdmissionFailure> {
+        ) -> Result<
+            (
+                dreamvm_interp::ProcessImpl,
+                dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
+            ),
+            ProcessApplyAdmissionFailure,
+        >,
+    ) -> Result<
+        (
+            dreamvm_interp::ProcessImpl,
+            dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
+        ),
+        ProcessApplyAdmissionFailure,
+    > {
         if let Some(generation) = self.state.pid_directory_handle().directory_generation(pid) {
             self.release_runtime_host_gate_for_effect(pid, generation);
         }
@@ -189,7 +200,13 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         arguments: Vec<OwnedTerm>,
-    ) -> Result<dreamvm_interp::ProcessImpl, ProcessApplyAdmissionFailure> {
+    ) -> Result<
+        (
+            dreamvm_interp::ProcessImpl,
+            dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
+        ),
+        ProcessApplyAdmissionFailure,
+    > {
         use dreamvm_gc::ProcessRegionOwnedTermImportBatchInstallPreparationFailure as ImportFailure;
         use dreamvm_interp::ProcessImpl;
         use dreamvm_term::OwnedTermImportBatchPreparationRejection as OwnedFailure;
@@ -197,6 +214,8 @@ impl ProcessKernel {
         let atoms = Arc::clone(&self.atom_table);
         let argument_count = arguments.len();
         self.with_process_apply_scope(pid, |heap_scope, term_lease, roots, plan| {
+            let mut literal_area_admissions =
+                dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
             let mut interp = ProcessImpl::prepare_selected_spawn_in_term_scope(
                 pid.clone(),
                 heap_scope,
@@ -276,6 +295,10 @@ impl ProcessKernel {
                                 }
                             }
                         })?;
+                        literal_area_admissions =
+                            dreamvm_gc::ProcessLiteralAreaAdmissionCustody::from_owned(
+                                commit.literal_area_admissions,
+                            );
                         drop(retained_zero_roots);
                         if commit.retirement_incident {
                             return Err(ProcessApplyAdmissionFailure::Incident(None));
@@ -284,7 +307,7 @@ impl ProcessKernel {
                     })
                     .ok_or(ProcessApplyAdmissionFailure::Incident(None))??;
             }
-            Ok(interp)
+            Ok((interp, literal_area_admissions))
         })
     }
 
@@ -296,7 +319,13 @@ impl ProcessKernel {
         arity: usize,
         source: dreamvm_nif::EncodeSource,
         bridge: Option<(erly_symbols::Atom, erly_symbols::Atom)>,
-    ) -> Result<dreamvm_interp::ProcessImpl, ProcessApplyAdmissionFailure> {
+    ) -> Result<
+        (
+            dreamvm_interp::ProcessImpl,
+            dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
+        ),
+        ProcessApplyAdmissionFailure,
+    > {
         use ProcessApplyAdmissionFailure as Failure;
         use dreamvm_nif::EncodeRejection as EncodeFailure;
 
@@ -358,7 +387,13 @@ impl ProcessKernel {
         arity: usize,
         recipe: dreamvm_nif::EncodeRecipeTransfer,
         bridge: Option<(erly_symbols::Atom, erly_symbols::Atom)>,
-    ) -> Result<dreamvm_interp::ProcessImpl, ProcessApplyAdmissionFailure> {
+    ) -> Result<
+        (
+            dreamvm_interp::ProcessImpl,
+            dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
+        ),
+        ProcessApplyAdmissionFailure,
+    > {
         let (owned, recipe) = recipe.restore().into_parts();
         self.prepare_process_recipe_apply_interp(pid, arity, Some(owned), Some(recipe), bridge)
     }
@@ -371,7 +406,13 @@ impl ProcessKernel {
         mut owned: Option<Vec<dreamvm_term::OwnedTerm>>,
         mut recipe: Option<dreamvm_term::PreparedTermBuildPlan>,
         bridge: Option<(erly_symbols::Atom, erly_symbols::Atom)>,
-    ) -> Result<dreamvm_interp::ProcessImpl, ProcessApplyAdmissionFailure> {
+    ) -> Result<
+        (
+            dreamvm_interp::ProcessImpl,
+            dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
+        ),
+        ProcessApplyAdmissionFailure,
+    > {
         use ProcessApplyAdmissionFailure as Failure;
         use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_term::{
@@ -401,6 +442,8 @@ impl ProcessKernel {
                 Err(failure) => Err(failure),
                 Ok(prefix) => {
                     self.with_process_apply_scope(pid, |scope, term_lease, roots, plan| {
+                        let mut literal_area_admissions =
+                            dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
                         let output_count = if prefix.is_some() { 3 } else { arity };
                         let mut interp =
                             dreamvm_interp::ProcessImpl::prepare_selected_spawn_in_term_scope(
@@ -468,10 +511,11 @@ impl ProcessKernel {
                                 });
                             }
                         };
-                        let (built, _, _, retirement_incident) = commit.into_parts();
+                        let (mut built, _, _, retirement_incident) = commit.into_parts();
                         if retirement_incident {
                             return Err(Failure::Incident(None));
                         }
+                        literal_area_admissions = built.take_literal_area_admission_custody();
                         let mut list = scope.nil();
                         built.publish_into(&mut list);
                         interp
@@ -514,7 +558,7 @@ impl ProcessKernel {
                             })
                             .ok_or(Failure::Incident(None))??;
                         drop(zero_roots);
-                        Ok(interp)
+                        Ok((interp, literal_area_admissions))
                     })
                 }
             }
@@ -547,7 +591,13 @@ impl ProcessKernel {
         pid: &DreamPid,
         target: dreamvm_messaging::ProcessApplyTarget,
         arguments: Vec<OwnedTerm>,
-    ) -> Result<dreamvm_interp::ProcessImpl, ProcessApplyAdmissionFailure> {
+    ) -> Result<
+        (
+            dreamvm_interp::ProcessImpl,
+            dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
+        ),
+        ProcessApplyAdmissionFailure,
+    > {
         use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_term::{
             OwnedTermImportBatchPreparationRejection as OwnedFailure,
@@ -614,6 +664,8 @@ impl ProcessKernel {
             );
             let atoms = Arc::clone(&self.atom_table);
             self.with_process_apply_scope(pid, |scope, term_lease, roots, plan| {
+                let mut literal_area_admissions =
+                    dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
                 let mut interp = dreamvm_interp::ProcessImpl::prepare_selected_spawn_in_term_scope(
                     pid.clone(),
                     scope,
@@ -681,10 +733,11 @@ impl ProcessKernel {
                         });
                     }
                 };
-                let (built, _, _, incident) = commit.into_parts();
+                let (mut built, _, _, incident) = commit.into_parts();
                 if incident {
                     return Err(ProcessApplyAdmissionFailure::Incident(None));
                 }
+                literal_area_admissions = built.take_literal_area_admission_custody();
                 let mut entry_inputs = scope.nil();
                 built.publish_into(&mut entry_inputs);
                 interp
@@ -701,7 +754,7 @@ impl ProcessKernel {
                     })
                     .ok_or(ProcessApplyAdmissionFailure::Incident(None))??;
                 drop(zero_roots);
-                Ok(interp)
+                Ok((interp, literal_area_admissions))
             })
         })();
         let recipe_incident = retire_selected_device_apply_attempt(&mut owned, &mut recipe);

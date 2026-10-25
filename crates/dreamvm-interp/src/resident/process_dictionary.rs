@@ -889,7 +889,7 @@ impl ProcessImpl {
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         let mut outputs = cohort.into_values();
         if prepared.immediate_replace {
-            let public = outputs
+            let mut public = outputs
                 .next()
                 .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
             if outputs.next().is_some() {
@@ -906,23 +906,26 @@ impl ProcessImpl {
                     value.expect("validated put value"),
                 )
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            let literal_area_admissions = public.take_literal_area_admission_custody();
             public.publish_into(&mut holder.result);
             holder.terminal = Some(ResidentStatelessBifTerminal::Return);
+            drop(literal_area_admissions);
             return Ok(());
         }
         if let Some(candidate) = prepared.candidate.as_mut() {
             for ordinal in 0..candidate.changed_bucket_count() {
                 let mut root = scope.nil();
-                outputs
+                let mut output = outputs
                     .next()
-                    .ok_or(ResidentStatelessBifFailure::TerminalInstall)?
-                    .publish_into(&mut root);
+                    .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+                let _literal_area_admissions = output.take_literal_area_admission_custody();
+                output.publish_into(&mut root);
                 candidate
                     .publish_changed_root(ordinal, root)
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
             }
         }
-        let public = outputs
+        let mut public = outputs
             .next()
             .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
         if outputs.next().is_some() {
@@ -949,8 +952,10 @@ impl ProcessImpl {
                 .commit(pdict)
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         }
+        let literal_area_admissions = public.take_literal_area_admission_custody();
         public.publish_into(&mut holder.result);
         holder.terminal = Some(ResidentStatelessBifTerminal::Return);
+        drop(literal_area_admissions);
         Ok(())
     }
 }

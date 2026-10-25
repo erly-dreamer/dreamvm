@@ -1039,6 +1039,8 @@ impl ProcessImpl {
                 native_caller: None,
             });
         }
+        let mut reference = reference;
+        let literal_area_admissions = reference.take_literal_area_admission_custody();
         reference.publish_into(&mut self.x_regs[0]);
         self.abort_resident_receive_candidate();
         self.gc_live_hint = None;
@@ -1056,6 +1058,7 @@ impl ProcessImpl {
             arity: 1,
             hooks: AdmittedBeamEntryHooks::None,
         });
+        drop(literal_area_admissions);
         Ok(())
     }
 
@@ -1312,8 +1315,9 @@ impl ProcessImpl {
     pub(crate) fn finish_validated_direct_process_bif_return_build(
         &mut self,
         call: ResidentProcessBifCall,
-        result: dreamvm_gc::ProcessBuiltTerm,
+        mut result: dreamvm_gc::ProcessBuiltTerm,
     ) -> Result<(), ResidentStatelessBifFailure> {
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         match call.prepared_destination {
             ResidentOperandDestination::X {
                 index,
@@ -1338,6 +1342,7 @@ impl ProcessImpl {
             }
         }
         self.advance_validated_direct_process_bif_call(&call)?;
+        drop(literal_area_admissions);
         Ok(())
     }
 
@@ -1619,6 +1624,8 @@ impl ProcessImpl {
                 "a parked direct process-BIF return retains its exact executable generation"
             );
         }
+        let mut result = result;
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         let Self {
             x_regs,
             ip,
@@ -1632,6 +1639,7 @@ impl ProcessImpl {
                     .first_mut()
                     .expect("a BEAM interpreter always allocates X0"),
             );
+            drop(literal_area_admissions);
             return;
         };
         let tail = holder.call.tail;
@@ -1653,6 +1661,7 @@ impl ProcessImpl {
         } else {
             *ip = continuation_ip;
         }
+        drop(literal_area_admissions);
     }
 
     /// Publish a completed trap exception against its saved direct call.

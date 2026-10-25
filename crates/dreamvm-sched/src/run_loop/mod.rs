@@ -395,7 +395,6 @@ enum SelectedFiberEvalJoinedAdmission<P> {
 }
 
 enum SelectedFreshChildImport {
-    Installed,
     Retry,
     Fatal,
 }
@@ -542,12 +541,20 @@ impl ReservedBeamProcess<'_> {
                             .expect("the original entry prefix remains reserved")
                     })?
             };
+            if publication.has_literal_area_admissions()
+                && let Some(arguments) = arguments.take()
+                && let Some(incident) =
+                    crate::process_kernel::retire_selected_send_values(arguments.into_exact_terms())
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
             let mut retired = false;
             let published = publication.try_publish_if_with_claim(
                 &mut || {
-                    if arguments
-                        .as_ref()
-                        .is_some_and(|cohort| !cohort.persistent_literals_are_published())
+                    if !publication.has_literal_area_admissions()
+                        && arguments
+                            .as_ref()
+                            .is_some_and(|cohort| !cohort.persistent_literals_are_published())
                     {
                         retired = true;
                         return false;
@@ -5157,26 +5164,23 @@ impl Scheduler {
                                 ImportFailure::Inventory(_)
                                 | ImportFailure::RootScratchAllocationFailure
                                 | ImportFailure::EncodeFenced,
-                            ) => return SelectedFreshChildImport::Retry,
+                            ) => return Err(SelectedFreshChildImport::Retry),
                             Err(
                                 ImportFailure::TermDomain(_)
                                 | ImportFailure::OwnedTerm(_)
                                 | ImportFailure::OutputArity { .. },
-                            ) => return SelectedFreshChildImport::Fatal,
+                            ) => return Err(SelectedFreshChildImport::Fatal),
                         };
-                        match installer.install_import_batch() {
-                            Ok(commit) if !commit.retirement_incident => {
-                                SelectedFreshChildImport::Installed
-                            }
-                            Ok(_) | Err(_) => SelectedFreshChildImport::Fatal,
-                        }
+                        installer
+                            .install_import_batch()
+                            .map_err(|_| SelectedFreshChildImport::Fatal)
                     })
                     .expect("a validated BEAM arity fits the reserved X bank")
             });
             match import {
-                Ok(SelectedFreshChildImport::Installed) => {}
-                Ok(SelectedFreshChildImport::Retry)
-                | Ok(SelectedFreshChildImport::Fatal)
+                Ok(Ok(commit)) if !commit.retirement_incident => {}
+                Ok(Ok(_commit)) => return Err(DirectSpawnError::SystemLimit),
+                Ok(Err(SelectedFreshChildImport::Retry | SelectedFreshChildImport::Fatal))
                 | Err(_) => return Err(DirectSpawnError::SystemLimit),
             }
         }
@@ -5366,25 +5370,25 @@ impl Scheduler {
                                 ImportFailure::Inventory(_)
                                 | ImportFailure::RootScratchAllocationFailure
                                 | ImportFailure::EncodeFenced,
-                            ) => return SelectedFreshChildImport::Retry,
+                            ) => return Err(SelectedFreshChildImport::Retry),
                             Err(
                                 ImportFailure::TermDomain(_)
                                 | ImportFailure::OwnedTerm(_)
                                 | ImportFailure::OutputArity { .. },
-                            ) => return SelectedFreshChildImport::Fatal,
+                            ) => return Err(SelectedFreshChildImport::Fatal),
                         };
-                        match installer.install_import_batch() {
-                            Ok(commit) if !commit.retirement_incident => {
-                                SelectedFreshChildImport::Installed
-                            }
-                            Ok(_) | Err(_) => SelectedFreshChildImport::Fatal,
-                        }
+                        installer
+                            .install_import_batch()
+                            .map_err(|_| SelectedFreshChildImport::Fatal)
                     })
                     .expect("a validated BEAM arity fits the resident X bank")
             });
             match import {
-                Ok(SelectedFreshChildImport::Installed) => {}
-                Ok(SelectedFreshChildImport::Retry) => {
+                Ok(Ok(commit)) if !commit.retirement_incident => {}
+                Ok(Ok(_commit)) => {
+                    return SelectedFiberEvalJoinedAdmission::Fatal(payload);
+                }
+                Ok(Err(SelectedFreshChildImport::Retry)) => {
                     return SelectedFiberEvalJoinedAdmission::Retry(
                         crate::task::PreparedResidentFiberEval {
                             module,
@@ -5397,7 +5401,7 @@ impl Scheduler {
                         payload,
                     );
                 }
-                Ok(SelectedFreshChildImport::Fatal) | Err(_) => {
+                Ok(Err(SelectedFreshChildImport::Fatal)) | Err(_) => {
                     return SelectedFiberEvalJoinedAdmission::Fatal(payload);
                 }
             }

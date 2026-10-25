@@ -2308,7 +2308,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         built.retirement_incident,
                         "system-info-thread-pool-unavailable",
                     );
-                    unpacked.map_err(|_| Failure::TerminalInstall)?;
+                    let _literal_area_admissions =
+                        unpacked.map_err(|_| Failure::TerminalInstall)?;
                     let exception =
                         dreamvm_error::ResidentExceptionInstallMetadata::yielding_error()
                             .finish_installed(roles, nil);
@@ -2825,7 +2826,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 built.retirement_incident,
                 "statistics-runtime-unavailable",
             );
-            unpacked.map_err(|_| Failure::TerminalInstall)?;
+            let _literal_area_admissions = unpacked.map_err(|_| Failure::TerminalInstall)?;
             let exception = dreamvm_error::ResidentExceptionInstallMetadata::yielding_error()
                 .finish_installed(roles, nil);
             task.interp

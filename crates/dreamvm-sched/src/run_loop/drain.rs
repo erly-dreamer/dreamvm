@@ -9709,7 +9709,10 @@ impl Scheduler {
         pid: &DreamPid,
         target: dreamvm_messaging::ProcessApplyTarget,
         arguments: dreamvm_node_substrate::ProcessApplyArguments,
-    ) -> Result<crate::Task, crate::process_kernel::ProcessApplyAdmissionFailure> {
+    ) -> Result<
+        (crate::Task, dreamvm_gc::ProcessLiteralAreaAdmissionCustody),
+        crate::process_kernel::ProcessApplyAdmissionFailure,
+    > {
         use crate::process_kernel::ProcessApplyAdmissionFailure as Failure;
         use dreamvm_node_substrate::ProcessApplyArguments as Arguments;
         let arity = match &arguments {
@@ -9809,7 +9812,7 @@ impl Scheduler {
             let _scope = accounting
                 .as_ref()
                 .map(dreamvm_alloc::AccountingContext::enter);
-            let mut interp = match arguments {
+            let (mut interp, literal_area_admissions) = match arguments {
                 Arguments::Owned(arguments) => match bridge_target {
                     Some(target) => self
                         .kernel
@@ -9901,7 +9904,7 @@ impl Scheduler {
             let mut task = crate::Task::new(pid.clone(), interp, activated);
             task.try_prepare_terminal_cleanup()
                 .map_err(|_| Failure::Resources)?;
-            Ok(task)
+            Ok((task, literal_area_admissions))
         })
     }
 
@@ -9989,20 +9992,24 @@ impl Scheduler {
             target,
             dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
         ) {
-            Ok(task) => match self.kernel.enter_callback_apply(&pid, task, resume) {
-                Ok(()) => {}
-                Err((dreamvm_messaging::ProcessApplyError::Closed, resume)) => {
-                    if let Err(incident) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resume)))
-                    {
-                        crate::host_attachment::retire_panic_contained(incident);
+            Ok((task, literal_area_admissions)) => {
+                let entered = self.kernel.enter_callback_apply(&pid, task, resume);
+                drop(literal_area_admissions);
+                match entered {
+                    Ok(()) => {}
+                    Err((dreamvm_messaging::ProcessApplyError::Closed, resume)) => {
+                        if let Err(incident) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resume)))
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                    Err((error, resume)) => {
+                        self.kernel
+                            .finish_process_callback_apply(&pid, Err(error), resume)
                     }
                 }
-                Err((error, resume)) => {
-                    self.kernel
-                        .finish_process_callback_apply(&pid, Err(error), resume)
-                }
-            },
+            }
             Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident(incident)) => {
                 let retirement =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resume))).err();
@@ -10054,20 +10061,22 @@ impl Scheduler {
             ack.complete(Err(dreamvm_messaging::ProcessApplyError::Closed));
             return;
         }
-        let task = match self.prepare_same_pid_apply_task(&pid, target, arguments) {
-            Ok(task) => task,
-            Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident(incident)) => {
-                self.terminate_process_apply_admission_incident(&pid, ack, incident);
-                return;
-            }
-            Err(failure) => {
-                ack.complete(Err(failure.into_public_error()));
-                return;
-            }
-        };
+        let (task, literal_area_admissions) =
+            match self.prepare_same_pid_apply_task(&pid, target, arguments) {
+                Ok(prepared) => prepared,
+                Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident(incident)) => {
+                    self.terminate_process_apply_admission_incident(&pid, ack, incident);
+                    return;
+                }
+                Err(failure) => {
+                    ack.complete(Err(failure.into_public_error()));
+                    return;
+                }
+            };
         let _ = self
             .kernel
             .enter_rust_apply(&pid, task, generation, caught, ack);
+        drop(literal_area_admissions);
     }
 
     fn apply_host_apply_mfa(
@@ -17353,7 +17362,11 @@ impl Scheduler {
         caught: bool,
     ) -> bool {
         let entered = match self.prepare_same_pid_apply_task(pid, target, arguments) {
-            Ok(task) => self.kernel.enter_fiber_apply(pid, task, caught),
+            Ok((task, literal_area_admissions)) => {
+                let entered = self.kernel.enter_fiber_apply(pid, task, caught);
+                drop(literal_area_admissions);
+                entered
+            }
             Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident(incident)) => {
                 if let Some(incident) = incident {
                     self.terminate_process_immediately_with_incident(
@@ -18033,6 +18046,7 @@ impl Scheduler {
                 {
                     SelectedPendingBeamExit::Ready {
                         reason,
+                        literal_area_admissions,
                         retirement_incident,
                     } => {
                         if retirement_incident {
@@ -18042,6 +18056,7 @@ impl Scheduler {
                             );
                         }
                         self.terminate_process_immediately(&pid, reason);
+                        drop(literal_area_admissions);
                     }
                     SelectedPendingBeamExit::Fatal => {
                         self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
@@ -18115,6 +18130,7 @@ impl Scheduler {
                 {
                     SelectedPendingBeamExit::Ready {
                         reason,
+                        literal_area_admissions,
                         retirement_incident,
                     } => {
                         if retirement_incident {
@@ -18124,6 +18140,7 @@ impl Scheduler {
                             );
                         }
                         self.terminate_process_immediately(&pid, reason);
+                        drop(literal_area_admissions);
                     }
                     SelectedPendingBeamExit::Fatal => {
                         self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
@@ -18572,26 +18589,46 @@ mod immediate_service_wake_tests {
                 Some(1),
                 "the terminal gate does not consume the original message"
             );
-            let mut killed = false;
+            let mut selected_kill = false;
             for _ in 0..64 {
-                if let crate::RunResult::Exited(exited, reason, _) = scheduler.run_one()
-                    && exited == pid
-                {
-                    let crate::SchedulerExitReason::Abnormal(reason) = reason else {
-                        panic!("direct kill has an abnormal terminal reason");
-                    };
-                    assert_eq!(
-                        reason.as_portable_atom().map(|atom| atom.as_str()),
-                        Some("killed")
-                    );
-                    killed = true;
+                scheduler.run_one();
+                assert!(!resumed.load(Ordering::SeqCst));
+                if scheduler.kernel.resident_has_pending_owner_exit(&pid) {
+                    selected_kill = true;
                     break;
                 }
             }
             assert!(
-                killed,
-                "the original Service reaches canonical kill without resuming the body"
+                selected_kill,
+                "the original Service selects canonical kill without resuming the body (kill installed before intake: {install_kill})"
             );
+            let mut killed = false;
+            for _ in 0..64 {
+                let due = scheduler
+                    .kernel
+                    .pending_owner_exit_retry_deadline()
+                    .expect("the selected direct kill retains its original terminal");
+                match scheduler.kernel.drive_due_pending_owner_exit(due) {
+                    Some(crate::process_kernel::PendingSelectedOwnerExitDrive::Prepared(
+                        prepared,
+                    )) => {
+                        assert_eq!(
+                            prepared
+                                .reason()
+                                .as_portable_atom()
+                                .map(|atom| atom.as_str()),
+                            Some("killed")
+                        );
+                        scheduler.finish_prepared_selected_process_immediately(prepared);
+                        killed = true;
+                        break;
+                    }
+                    Some(crate::process_kernel::PendingSelectedOwnerExitDrive::Reparked) => {}
+                    _ => panic!("the selected direct kill retains its retryable terminal"),
+                }
+            }
+            assert!(killed, "the original direct-kill terminal completes");
+            assert!(!scheduler.kernel.contains_resident(&pid));
             assert!(!resumed.load(Ordering::SeqCst));
         }
     }

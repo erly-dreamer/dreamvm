@@ -3664,10 +3664,17 @@ fn fragment_heap_copy_rebuilds_and_retires_ten_thousand_nested_structural_maps()
         let view = DirectMapAllocationView::at(&source, space, start)
             .unwrap()
             .expect("the nested map root is a checked direct allocation");
-        assert_eq!(
-            view.kind(),
-            DirectMapAllocationKind::FlatMap { pair_count: 1 }
-        );
+        match shape {
+            FragmentObjectShape::FlatMap => assert_eq!(
+                view.kind(),
+                DirectMapAllocationKind::FlatMap { pair_count: 1 }
+            ),
+            FragmentObjectShape::HamtMap => assert!(matches!(
+                view.kind(),
+                DirectMapAllocationKind::HamtHead { map_size: 1, .. }
+            )),
+            _ => unreachable!("the structural-map cohort is exhaustive"),
+        }
         assert!(!view.is_private());
         drop(source);
 
@@ -3758,147 +3765,6 @@ pub(super) fn fragment_heap_copy_rejects_duplicate_structural_map_keys_before_pu
 }
 
 #[test]
-fn fragment_heap_copy_map_planning_report_is_phase_exact() {
-    fn report_for(
-        owner: &RegionSetOwner,
-        domain: &Domain,
-        fragment: SealedUniqueFragment,
-    ) -> FragmentCopyPlanningReport {
-        let transit = owner
-            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
-            .unwrap();
-        let (destination, _) = owner.begin_fragment_heap_copy(&domain.lease).unwrap();
-        let source = match transit.into_heap_copy_source(&destination) {
-            Ok(source) => source,
-            Err(_) => panic!("matching Fragment copy destination must admit"),
-        };
-        let live = LiveB5Source::open(owner).unwrap();
-        let plan = FragmentCopyPlan::prepare(
-            &source,
-            live.descriptor.young_len,
-            live.descriptor.cold_len,
-            &FragmentHeapCopyFaultSelector::default(),
-        )
-        .unwrap();
-        let report = plan.planning_report;
-        drop(plan);
-        assert!(!source.retire_contained());
-        report
-    }
-
-    let domain = Domain::new();
-    let fragments = HamtFragmentDomain::new(&domain.vm);
-    let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let (ordinary, ordinary_probe) = fragments.sealed_tuple(&[1, 2]);
-    let ordinary = report_for(&owner, &domain, ordinary);
-    assert_eq!(ordinary.map_schedule.map_count(), 0);
-    assert_eq!(ordinary.map_schedule.pair_count(), 0);
-    assert_eq!(ordinary.map_schedule.retained_known_payload_bytes(), 0);
-    assert_eq!(ordinary.map_schedule.retained_known_allocations(), 0);
-    assert_eq!(
-        ordinary.schedule_build_phase_known_payload_bytes,
-        ordinary
-            .root_payload_bytes
-            .checked_add(
-                ordinary
-                    .map_schedule
-                    .simultaneous_peak_known_payload_bytes(),
-            )
-            .unwrap()
-    );
-    assert_eq!(
-        ordinary.post_schedule_peak_known_payload_bytes,
-        ordinary
-            .map_schedule
-            .retained_known_payload_bytes()
-            .checked_add(ordinary.post_schedule_generic_peak_known_payload_bytes)
-            .unwrap()
-    );
-    assert_eq!(
-        ordinary.post_schedule_known_allocation_peak,
-        ordinary.map_schedule.retained_known_allocations()
-            + ordinary.post_schedule_generic_allocation_peak
-    );
-    assert_eq!(
-        ordinary.simultaneous_peak_known_payload_bytes,
-        ordinary
-            .schedule_build_phase_known_payload_bytes
-            .max(ordinary.post_schedule_peak_known_payload_bytes)
-    );
-    assert!(ordinary.map_schedule.unavailable_axes_are_explicit());
-    assert_eq!(ordinary.hash_table_bucket_bytes, None);
-    assert_eq!(ordinary.allocator_header_bytes, None);
-    assert_eq!(ordinary.rss_bytes, None);
-    assert!(ordinary_probe.upgrade().is_none());
-
-    for (pairs, expected_pairs) in [(Vec::new(), 0_usize), (vec![(1, 10)], 1)] {
-        let (fragment, probe) = fragments.sealed_flat_map(&pairs);
-        let report = report_for(&owner, &domain, fragment);
-        assert_eq!(report.map_schedule.map_count(), 1);
-        assert_eq!(report.map_schedule.pair_count(), expected_pairs);
-        assert_eq!(
-            report.simultaneous_peak_known_payload_bytes,
-            report
-                .schedule_build_phase_known_payload_bytes
-                .max(report.post_schedule_peak_known_payload_bytes)
-        );
-        assert!(probe.upgrade().is_none());
-    }
-
-    let (nested, nested_probe) = fragments.sealed_nested_flat_maps();
-    let nested = report_for(&owner, &domain, nested);
-    assert_eq!(nested.map_schedule.map_count(), 2);
-    assert_eq!(nested.map_schedule.pair_count(), 2);
-    assert_eq!(
-        nested.simultaneous_peak_known_payload_bytes,
-        nested
-            .schedule_build_phase_known_payload_bytes
-            .max(nested.post_schedule_peak_known_payload_bytes)
-    );
-    assert!(nested_probe.upgrade().is_none());
-
-    let pairs = (0..40_i64)
-        .rev()
-        .map(|key| (key, key * 10))
-        .collect::<Vec<_>>();
-    let (map, map_probe) = fragments.sealed_flat_map(&pairs);
-    let map = report_for(&owner, &domain, map);
-    assert_eq!(map.map_schedule.map_count(), 1);
-    assert_eq!(map.map_schedule.pair_count(), 40);
-    assert!(map.map_schedule.builder_map_capacity() > 1);
-    assert_eq!(
-        map.schedule_build_phase_known_payload_bytes,
-        map.root_payload_bytes
-            .checked_add(map.map_schedule.simultaneous_peak_known_payload_bytes())
-            .unwrap()
-    );
-    assert_eq!(
-        map.post_schedule_peak_known_payload_bytes,
-        map.map_schedule
-            .retained_known_payload_bytes()
-            .checked_add(map.post_schedule_generic_peak_known_payload_bytes)
-            .unwrap()
-    );
-    assert_eq!(
-        map.post_schedule_known_allocation_peak,
-        map.map_schedule.retained_known_allocations() + map.post_schedule_generic_allocation_peak
-    );
-    assert_eq!(
-        map.simultaneous_peak_known_payload_bytes,
-        map.schedule_build_phase_known_payload_bytes
-            .max(map.post_schedule_peak_known_payload_bytes)
-    );
-    assert!(map.schedule_build_control_inline_bytes > 0);
-    assert!(map.post_schedule_control_inline_bytes > 0);
-    assert!(map.map_schedule.unavailable_axes_are_explicit());
-    assert_eq!(map.hash_table_bucket_bytes, None);
-    assert_eq!(map.allocator_header_bytes, None);
-    assert_eq!(map.rss_bytes, None);
-    assert!(map_probe.upgrade().is_none());
-    owner.close();
-}
-
-#[test]
 fn activated_module_literal_hamt_import_reuses_prebuilt_store_without_replanning() {
     let domain = Domain::new();
     let literal = EtfTerm::Map(
@@ -3941,20 +3807,7 @@ fn activated_module_literal_hamt_import_reuses_prebuilt_store_without_replanning
     .unwrap();
     let report = plan.planning_report;
     let hamt = report.module_literal_hamt;
-    assert_eq!(report.map_schedule.map_count(), 0);
     assert_eq!(hamt, ModuleLiteralHamtPlanningReport::default());
-    assert_eq!(
-        report.schedule_build_phase_known_payload_bytes,
-        report.root_payload_bytes
-    );
-    assert_eq!(
-        report.post_schedule_peak_known_payload_bytes,
-        report.post_schedule_generic_peak_known_payload_bytes
-    );
-    assert_eq!(
-        report.post_schedule_known_allocation_peak,
-        report.post_schedule_generic_allocation_peak
-    );
     drop(plan);
     assert!(!source.retire_contained());
     owner.close();

@@ -545,6 +545,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
             let mut tail = heap_scope.nil();
             let mut head = heap_scope.nil();
+            let mut built = built;
+            let literal_area_admissions = built.take_literal_area_admission_custody();
             built.publish_into(&mut tail);
             let projection = heap_scope
                 .project_list_cell_into(&mut tail, &mut head)
@@ -554,13 +556,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 dreamvm_term::RegionSetResidentListCell::Cons,
                 "the exact installed activated cons retains its qualified shape"
             );
-            Ok::<_, ListDeconstructionFailure>((target, head, tail))
+            Ok::<_, ListDeconstructionFailure>((target, head, tail, literal_area_admissions))
         })();
 
         match transaction {
-            Ok((target, head, tail)) => {
+            Ok((target, head, tail, literal_area_admissions)) => {
                 drop(request);
                 task.interp.finish_list_deconstruction(target, head, tail);
+                drop(literal_area_admissions);
                 RunningResidentMaterialization::Installed
             }
             Err(ListDeconstructionFailure::RootInventory) => {
@@ -667,6 +670,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 "one activated tuple projection installs no extra root"
             );
             let mut tuple = heap_scope.nil();
+            let mut built = built;
+            let literal_area_admissions = built.take_literal_area_admission_custody();
             built.publish_into(&mut tuple);
             let mut value = heap_scope.nil();
             let projected = heap_scope
@@ -676,13 +681,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 projected,
                 "the exact installed activated tuple retains its qualified shape"
             );
-            Ok::<_, TupleElementProjectionFailure>((target, value))
+            Ok::<_, TupleElementProjectionFailure>((target, value, literal_area_admissions))
         })();
 
         match transaction {
-            Ok((target, value)) => {
+            Ok((target, value, literal_area_admissions)) => {
                 drop(request);
                 task.interp.finish_tuple_element_projection(target, value);
+                drop(literal_area_admissions);
                 RunningResidentMaterialization::Installed
             }
             Err(TupleElementProjectionFailure::RootInventory) => {
@@ -3560,7 +3566,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         match transaction {
             Ok((prepared_target, built)) => {
-                task.interp
+                let literal_area_admissions = task
+                    .interp
                     .resident_select_val_result_partition(&prepared_target)
                     .publish(built);
                 match task
@@ -3569,12 +3576,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 {
                     Ok(()) => {
                         drop(request);
+                        drop(literal_area_admissions);
                         RunningResidentMaterialization::Installed
                     }
-                    Err(failure) => match task.interp.abort_resident_select_val(request) {
-                        Ok(()) => RunningResidentMaterialization::Fatal(failure),
-                        Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
-                    },
+                    Err(failure) => {
+                        let failure = match task.interp.abort_resident_select_val(request) {
+                            Ok(()) => failure,
+                            Err(abort_failure) => abort_failure,
+                        };
+                        drop(literal_area_admissions);
+                        RunningResidentMaterialization::Fatal(failure)
+                    }
                 }
             }
             Err(SelectValMaterializationFailure::RootInventory) => {

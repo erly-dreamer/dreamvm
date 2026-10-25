@@ -320,7 +320,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let owner_nil = heap_scope.nil();
         let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
-        heap_scope
+        let _literal_area_admissions = heap_scope
             .unpack_built_tuple_into_slice(built, &mut installed[..5])
             .map_err(|_| dreamvm_interp::SelectedSendFailure::Detach)?;
         let exception = ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(3)

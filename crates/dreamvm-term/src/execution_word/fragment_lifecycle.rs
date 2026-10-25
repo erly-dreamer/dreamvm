@@ -1572,6 +1572,7 @@ pub(super) enum FragmentHeapCopyAdmissionRejection {
     Binding(FragmentHeapCopyBindingRejection),
     SourceVmMismatch,
     SourceVmTerminal,
+    LiteralAreaAdmissionOverflow,
     AccountingPanicked,
 }
 
@@ -3674,7 +3675,7 @@ pub(in crate::execution_word) struct ImmutableLiteralSourceOrigin {
 
 #[derive(Clone)]
 enum ImmutableLiteralSourceQualification {
-    Module(Arc<()>),
+    Module(Arc<ModuleLiteralSourceQualification>),
     PersistentValue(Arc<PersistentTermValuePublication>),
 }
 
@@ -3689,6 +3690,10 @@ impl ImmutableLiteralSourceQualification {
 }
 
 impl ImmutableLiteralSourceOrigin {
+    fn may_admit_literal_area(&self) -> bool {
+        self.resident_area().is_some()
+    }
+
     pub(in crate::execution_word) fn matches_persistent_source(
         &self,
         source: &Arc<PersistentTermValueSource>,
@@ -3733,7 +3738,7 @@ impl ImmutableLiteralSourceOrigin {
 
     pub(in crate::execution_word) fn matches_borrowed_literal(
         &self,
-        qualification: &Arc<()>,
+        qualification: &Arc<ModuleLiteralSourceQualification>,
         vm: &VmIdentityDomain,
         fragment: UniqueFragmentIdentity,
     ) -> bool {
@@ -3751,6 +3756,15 @@ impl ImmutableLiteralSourceOrigin {
 
     pub(in crate::execution_word) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
         self.vm.same_vm(vm)
+    }
+
+    fn resident_area(&self) -> Option<ResidentLiteralArea> {
+        match &self.qualification {
+            ImmutableLiteralSourceQualification::Module(origin) => origin.resident_area(),
+            ImmutableLiteralSourceQualification::PersistentValue(publication) => {
+                publication.literal_area_for_admission().cloned()
+            }
+        }
     }
 
     pub(in crate::execution_word) fn matches_literal_area(
@@ -4572,6 +4586,17 @@ impl PreparedOwnedTerm {
 }
 
 impl PreparedOwnedTermImportBatch {
+    /// Whether this prepared import retains an origin that can name an exact
+    /// literal area. This is a storage preadmission hint only. The import
+    /// still asks the area for its actual admission during copy planning.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn may_admit_literal_area_admissions(&self) -> bool {
+        self.shared
+            .iter()
+            .any(PreparedSharedOwnedTermImport::may_admit_literal_area_admissions)
+    }
+
     /// Select message copying and retain its original receiver-authored fit.
     /// `None` keeps message purpose for an off-heap queue. The first original
     /// role is the payload; a later live trace-label role has ordinary copy
@@ -4633,6 +4658,30 @@ impl PreparedOwnedTermImportBatch {
 }
 
 impl PreparedSharedOwnedTermImport {
+    pub(in crate::execution_word) fn may_admit_literal_area_admissions(&self) -> bool {
+        let PreparedSharedOwnedTermImportSource::Fragment {
+            fragment,
+            persistent_value_source,
+            ..
+        } = &self.source
+        else {
+            return false;
+        };
+        persistent_value_source
+            .as_ref()
+            .is_some_and(|source| source.publication.literal_area_for_admission().is_some())
+            || fragment
+                .backing
+                .activated_module_literal_origin
+                .as_ref()
+                .is_some_and(ImmutableLiteralSourceOrigin::may_admit_literal_area)
+            || fragment
+                .backing
+                .detached_module_literal_origins
+                .iter()
+                .any(|entry| entry.origin.may_admit_literal_area())
+    }
+
     pub(super) fn materialize_persistent_map(
         &mut self,
         lease: &super::SchedulerTermLease,
@@ -4923,6 +4972,28 @@ pub(in crate::execution_word) fn qualify_borrowed_module_literal_root(
 }
 
 impl PreparedSharedModuleLiteralImport {
+    pub(in crate::execution_word) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
+        self.fragment.backing.vm().same_vm(vm)
+    }
+
+    pub(in crate::execution_word) fn may_admit_literal_area_admissions(&self) -> bool {
+        self.origin
+            .as_ref()
+            .is_some_and(ImmutableLiteralSourceOrigin::may_admit_literal_area)
+            || self
+                .fragment
+                .backing
+                .activated_module_literal_origin
+                .as_ref()
+                .is_some_and(ImmutableLiteralSourceOrigin::may_admit_literal_area)
+            || self
+                .fragment
+                .backing
+                .detached_module_literal_origins
+                .iter()
+                .any(|entry| entry.origin.may_admit_literal_area())
+    }
+
     pub(in crate::execution_word) fn prepare_activation(
         selected: Box<[(SharedFragmentRoot, Option<usize>)]>,
     ) -> Result<Self, ModuleLiteralImportPreparationRejection> {
@@ -5012,7 +5083,7 @@ impl PreparedSharedModuleLiteralImport {
 
     pub(super) fn prepare(
         selected: Box<[SelectedModuleLiteralRoot]>,
-        qualification: Arc<()>,
+        qualification: Arc<ModuleLiteralSourceQualification>,
         vm: VmIdentityDomain,
     ) -> Result<Self, ModuleLiteralImportPreparationRejection> {
         if selected.is_empty() {
@@ -5374,7 +5445,7 @@ impl SealedUniqueFragment {
     /// Qualify the original immutable literal backing before any Store retains it.
     pub(in crate::execution_word) fn stamp_activated_module_literal_origin(
         mut self,
-        qualification: Arc<()>,
+        qualification: Arc<ModuleLiteralSourceQualification>,
         vm: VmIdentityDomain,
     ) -> Result<Self, FragmentBuildRejection> {
         if !self.backing.vm().same_vm(&vm)
@@ -6330,6 +6401,35 @@ impl ResidentLiteralAreaAdmission {
     }
 }
 
+/// Pointer-identity qualification shared by one activated module literal
+/// Fragment and its resident area, without a strong backedge from that area.
+#[derive(Default)]
+pub(in crate::execution_word) struct ModuleLiteralSourceQualification {
+    area: OnceLock<Weak<ResidentLiteralAreaInner>>,
+}
+
+impl ModuleLiteralSourceQualification {
+    pub(in crate::execution_word) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(in crate::execution_word) fn bind_area(
+        &self,
+        area: &ResidentLiteralArea,
+    ) -> Result<(), FragmentBuildRejection> {
+        self.area
+            .set(Arc::downgrade(&area.inner))
+            .map_err(|_| FragmentBuildRejection::ManifestMetadata)
+    }
+
+    fn resident_area(&self) -> Option<ResidentLiteralArea> {
+        self.area
+            .get()?
+            .upgrade()
+            .map(|inner| ResidentLiteralArea { inner })
+    }
+}
+
 impl ResidentLiteralArea {
     /// Count one checked selection's public values through the same
     /// source-qualified sharing calculation used by module literal admission.
@@ -6753,13 +6853,22 @@ impl ResidentLiteralArea {
         self.fragment_storage().detach_object_words(root).ok()
     }
 
-    /// Whether one checked immutable object coordinate is among the public
-    /// roots published into this area.
+    /// Whether one checked immutable-area object start can be exposed as a
+    /// public BEAM value through a process binding. Private map allocations
+    /// remain available only through the typed map visitor.
     pub(in crate::execution_word) fn contains_public_root(
         &self,
         root: ResolvedFragmentRoot,
     ) -> bool {
-        self.inner.roots.contains(&root)
+        root.segment() == self.inner.segment.get()
+            && self
+                .fragment_storage()
+                .resolve_location(root.root_location())
+                == Some(root)
+            && self
+                .fragment_storage()
+                .is_private_map_allocation(root)
+                .is_ok_and(|private| !private)
     }
 
     pub(in crate::execution_word) fn fragment_storage(&self) -> &FragmentBackingV1 {
@@ -7069,8 +7178,15 @@ pub(super) struct FragmentHeapCopySource {
 // retirement again while authoring its children could split lease and origin
 // metadata. These cells retain no source values or user destructors.
 struct PreparedPersistentLiteralBorrow {
-    publication: Arc<PersistentTermValuePublication>,
+    area: ResidentLiteralArea,
     eligible: bool,
+    admission: Option<ResidentLiteralAreaAdmission>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LiteralAreaBorrowPreparationRejection {
+    Allocation,
+    AdmissionOverflow,
 }
 
 pub(super) struct FragmentHeapCopyAdmissionFailure {
@@ -7222,10 +7338,10 @@ impl FragmentHeapCopySource {
         }
     }
 
-    pub(super) fn prepare_persistent_literal_borrowing(
+    pub(super) fn prepare_literal_area_admissions(
         &self,
         previous: Option<&[Self]>,
-    ) -> Result<(), std::collections::TryReserveError> {
+    ) -> Result<(), LiteralAreaBorrowPreparationRejection> {
         if self.persistent_borrows.get().is_some() {
             return Ok(());
         }
@@ -7233,36 +7349,47 @@ impl FragmentHeapCopySource {
         let detached = self.detached_module_literal_origins();
         let mut borrows = Vec::<PreparedPersistentLiteralBorrow>::new();
         let count = detached.len().saturating_add(usize::from(direct.is_some()));
-        if direct
-            .into_iter()
-            .chain(detached.iter().map(|entry| &entry.origin))
-            .any(|origin| origin.persistent_publication().is_some())
-        {
-            borrows.try_reserve_exact(count)?;
+        borrows
+            .try_reserve_exact(count)
+            .map_err(|_| LiteralAreaBorrowPreparationRejection::Allocation)?;
+        if borrows.capacity() < count {
+            return Err(LiteralAreaBorrowPreparationRejection::Allocation);
         }
         for origin in direct
             .into_iter()
             .chain(detached.iter().map(|entry| &entry.origin))
         {
-            let Some(publication) = origin.persistent_publication() else {
+            let Some(area) = origin.resident_area() else {
                 continue;
             };
-            if borrows
-                .iter()
-                .any(|borrow| Arc::ptr_eq(&borrow.publication, publication))
-            {
+            if borrows.iter().any(|borrow| borrow.area.same_source(&area)) {
                 continue;
             }
-            let eligible = previous
+            let inherited = previous
                 .into_iter()
                 .flatten()
                 .filter_map(|source| source.persistent_borrows.get())
                 .flatten()
-                .find(|borrow| Arc::ptr_eq(&borrow.publication, publication))
-                .map_or_else(|| publication.can_borrow(), |borrow| borrow.eligible);
+                .find(|borrow| borrow.area.same_source(&area));
+            let (eligible, admission) = if let Some(previous) = inherited {
+                (previous.eligible, None)
+            } else {
+                match area.try_admit() {
+                    Ok(admission) => (true, Some(admission)),
+                    Err(ResidentLiteralAreaAdmissionRejection::NotPublished)
+                    | Err(ResidentLiteralAreaAdmissionRejection::Retiring) => (false, None),
+                    Err(ResidentLiteralAreaAdmissionRejection::CounterOverflow) => {
+                        return Err(LiteralAreaBorrowPreparationRejection::AdmissionOverflow);
+                    }
+                    Err(ResidentLiteralAreaAdmissionRejection::AlreadyPublished) => {
+                        unreachable!("an import does not enable literal area admission")
+                    }
+                }
+            };
             borrows.push(PreparedPersistentLiteralBorrow {
-                publication: Arc::clone(publication),
+                area,
                 eligible,
+                admission,
             });
         }
         // Heap-copy planning holds the original source loan. It never races
@@ -7272,16 +7399,54 @@ impl FragmentHeapCopySource {
     }
 
     pub(super) fn can_borrow_literal_origin(&self, origin: &ImmutableLiteralSourceOrigin) -> bool {
-        let Some(publication) = origin.persistent_publication() else {
-            return true;
+        let Some(area) = origin.resident_area() else {
+            return false;
         };
         self.persistent_borrows
             .get()
             .expect("persistent literal borrowing is prepared before planning")
             .iter()
-            .find(|borrow| Arc::ptr_eq(&borrow.publication, publication))
-            .expect("every source origin has an admission decision")
-            .eligible
+            .find(|borrow| borrow.area.same_source(&area))
+            .is_some_and(|borrow| borrow.eligible)
+    }
+
+    pub(super) fn literal_area_for_origin(
+        &self,
+        origin: &ImmutableLiteralSourceOrigin,
+    ) -> Option<&ResidentLiteralArea> {
+        if !self.can_borrow_literal_origin(origin) {
+            return None;
+        }
+        let area = origin.resident_area()?;
+        self.persistent_borrows
+            .get()?
+            .iter()
+            .find(|borrow| borrow.area.same_source(&area))
+            .map(|borrow| &borrow.area)
+    }
+
+    pub(super) fn literal_area_admission_count(&self) -> usize {
+        self.persistent_borrows.get().map_or(0, |borrows| {
+            borrows
+                .iter()
+                .filter(|borrow| borrow.admission.is_some())
+                .count()
+        })
+    }
+
+    pub(super) fn take_literal_area_admissions(
+        &mut self,
+        output: &mut Vec<ResidentLiteralAreaAdmission>,
+    ) {
+        let Some(borrows) = self.persistent_borrows.get_mut() else {
+            return;
+        };
+        for borrow in borrows {
+            if let Some(admission) = borrow.admission.take() {
+                assert!(output.len() < output.capacity());
+                output.push(admission);
+            }
+        }
     }
 
     pub(super) fn borrowed_literal_source_origin(&self) -> Option<&ImmutableLiteralSourceOrigin> {

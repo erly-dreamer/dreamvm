@@ -2356,10 +2356,12 @@ fn stopped_map_update_point_faults_restore_the_logical_transaction() {
             Ok(_) => panic!("fault {fault:?} must reject before publication"),
             Err(failure) => failure,
         };
-        assert_eq!(
-            failure.rejection,
+        let expected = if fault == RelocationFaultPoint::BeforeAllocation {
+            RegionSetMapUpdatePointRejection::Allocation
+        } else {
             RegionSetMapUpdatePointRejection::OwnerStorage
-        );
+        };
+        assert_eq!(failure.rejection, expected);
         assert_eq!(failure.receipt.update_generation, 81);
         assert_eq!(failure.receipt.current_map_role, 1);
         assert_eq!(failure.receipt.key_role, 2);
@@ -3172,4 +3174,337 @@ fn map_update_resident_semantic_root_survives_compaction_without_replay() {
         ));
     }
     owner.close();
+}
+
+#[test]
+fn stopped_direct_hamt_growth_retries_and_preserves_process_and_literal_subtrees() {
+    fn rows(owner: &RegionSetOwner, root: ExecutionWord) -> Vec<(i64, i64)> {
+        owner
+            .with_owner_term_ref(root, |term| {
+                let mut result = Vec::new();
+                term.visit_map_entries(|key, value| {
+                    let value = value.as_small().unwrap_or_else(|| {
+                        assert_eq!(
+                            value.with_binary_bytes(|bytes| bytes.len()).unwrap(),
+                            Some(65)
+                        );
+                        -1
+                    });
+                    result.push((key.as_small().unwrap(), value));
+                    true
+                })
+                .unwrap()
+                .unwrap();
+                result.sort_unstable();
+                result
+            })
+            .unwrap()
+    }
+
+    for literal in [false, true] {
+        for operation in 0..3 {
+            let domain = Domain::new();
+            let fragments = HamtFragmentDomain::new(&domain.vm);
+            let binary = fragments.leased_binary_root(
+                BinaryStorage::ordinary(Arc::from(vec![0xa5; 65])),
+                ObjectKind::Binary,
+                520,
+                0,
+            );
+            let mut pairs = vec![(persistent_small(0), binary)];
+            pairs.extend((1..64).map(|key| (persistent_small(key), persistent_small(key * 2))));
+            let store = Arc::new(
+                PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap(),
+            );
+            let edge = PersistentNestedStoreEdge::from_shared(Arc::clone(&store));
+            let (fragment, _) = seal_nested_store_owned_fragment(&domain.lease, &edge).unwrap();
+            let mut owned: Vec<_> = fragment.into_owned_roots().unwrap().into_terms().collect();
+            // Exercise both original process nodes and off-path links into a
+            // retained immutable literal area through their real import paths.
+            let version = literal.then(|| {
+                publish_persistent_term_mutation(
+                    crate::ResidentPersistentTermStoreVersion::new(
+                        domain.owner.fragment_publication_domain(),
+                    )
+                    .put(
+                        OwnedTerm::portable_small(777).unwrap(),
+                        owned.pop().unwrap(),
+                    )
+                    .unwrap(),
+                )
+            });
+            if let Some(version) = &version {
+                owned.push(
+                    version
+                        .lookup(OwnedTerm::portable_small(777).unwrap())
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+            let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+                owned,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap();
+            let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let imported = owner
+                .install_prepared_same_vm_owned_term_import_batch(
+                    &domain.lease,
+                    Box::new([]),
+                    prepared,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap();
+            let mut roots = imported.exported_roots.to_vec();
+            owner
+                .compact_stopped_roots(
+                    &domain.lease,
+                    RegionSetCollectionKind::Hibernate,
+                    &mut roots,
+                )
+                .unwrap();
+            let source = roots[0];
+            let (root, pair_count) = owner.map_update_direct_hamt_shape(source).unwrap().unwrap();
+            assert_eq!(pair_count, 64);
+            assert_eq!(
+                matches!(root, DirectHamtNodeRef::LiteralArea { .. }),
+                literal
+            );
+            let descriptor = owner_projection_state(&owner).descriptor;
+            assert_eq!(descriptor.young_len, descriptor.young_capacity);
+            let original_rows = rows(&owner, source);
+            let baseline = owner.scan_binary_vheap(&[source]).unwrap();
+            let key_number = if operation == 1 { 64 } else { 8 };
+            let key = ExecutionWord::small(key_number).unwrap();
+            let value = ExecutionWord::small(999).unwrap();
+            let hash = store
+                .map_update_hash_for_test(&persistent_small(key_number))
+                .unwrap();
+            let live = LiveB5Source::open_region_set_detach(&owner).unwrap();
+            let route =
+                direct_hamt_point_route_from_node(&live, root, MapKeyHash64::from_raw(hash))
+                    .unwrap();
+            let candidate = (0..route.candidate_count())
+                .find(|candidate| route.candidate_key(&live, *candidate).unwrap() == key);
+            let selected = match operation {
+                0 => PreparedMapUpdatePointRoute::DirectHamtReplace {
+                    candidate: candidate.unwrap(),
+                    pair_count,
+                },
+                1 => {
+                    let insertion = match route.terminal {
+                        DirectHamtPointTerminal::EmptySlot => {
+                            PreparedDirectHamtInsertRoute::EmptySlot
+                        }
+                        DirectHamtPointTerminal::Leaf(_) => {
+                            let existing = route.candidate_key(&live, 0).unwrap();
+                            let existing = owner
+                                .with_owner_term_ref(existing, |term| term.as_small())
+                                .unwrap()
+                                .unwrap();
+                            PreparedDirectHamtInsertRoute::SplitLeaf {
+                                existing_hash: store
+                                    .map_update_hash_for_test(&persistent_small(existing))
+                                    .unwrap(),
+                            }
+                        }
+                        DirectHamtPointTerminal::Collision { .. } => {
+                            panic!("distinct small hashes must not fully collide in this fixture")
+                        }
+                    };
+                    PreparedMapUpdatePointRoute::DirectHamtInsert {
+                        pair_count,
+                        route: insertion,
+                    }
+                }
+                _ => PreparedMapUpdatePointRoute::DirectHamtRemove {
+                    candidate: candidate.unwrap(),
+                    pair_count,
+                },
+            };
+            let receipt = owner
+                .prepare_map_update_point_receipt(
+                    &domain.lease,
+                    400,
+                    1,
+                    source,
+                    2,
+                    key,
+                    3,
+                    value,
+                    hash,
+                    selected,
+                )
+                .unwrap();
+            let complete = vec![source, source, key, value].into_boxed_slice();
+            let before = owner_projection_state(&owner);
+            let before_words = owner.heap_word_observation();
+            let publication = owner.root_scan_identity(&domain.lease).unwrap();
+            let pending = owner
+                .try_install_prepared_nonmoving_map_update_point(
+                    &domain.lease,
+                    400,
+                    complete,
+                    receipt,
+                    None,
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: baseline.young_words,
+                        old_binary_words: baseline.old_words,
+                    },
+                )
+                .unwrap();
+            let (mut roots, mut receipt) = match pending {
+                Err(pending) => pending,
+                Ok(_) => panic!("the full direct tail must request the complete inventory"),
+            };
+            assert_eq!(owner_projection_state(&owner), before);
+            for fault in [
+                RelocationFaultPoint::BeforeAllocation,
+                RelocationFaultPoint::AfterRootRewrite(1),
+                RelocationFaultPoint::AfterCandidateValidation,
+                RelocationFaultPoint::BeforeSwap,
+            ] {
+                let failure = match owner.install_prepared_map_update_point_with_faults(
+                    &domain.lease,
+                    400,
+                    roots,
+                    receipt,
+                    None,
+                    None,
+                    &RelocationFaultSelector::selected(fault),
+                ) {
+                    Err(failure) => failure,
+                    Ok(_) => panic!("a refused moving point must return its original transaction"),
+                };
+                assert_eq!(
+                    failure.rejection,
+                    if fault == RelocationFaultPoint::BeforeAllocation {
+                        RegionSetMapUpdatePointRejection::Allocation
+                    } else {
+                        RegionSetMapUpdatePointRejection::OwnerStorage
+                    }
+                );
+                assert_eq!(owner_projection_state(&owner), before);
+                assert_eq!(
+                    failure.existing_roots.as_ref(),
+                    &[source, source, key, value]
+                );
+                roots = failure.existing_roots;
+                receipt = failure.receipt;
+            }
+            let commit = owner
+                .install_prepared_map_update_point(&domain.lease, 400, roots, receipt)
+                .unwrap();
+            let RegionSetMapUpdatePointCommit::Changed {
+                rewritten_existing_roots: mut roots,
+                allocation_words,
+                replacement_young_binary_words,
+                replacement_old_binary_words,
+                retirement_incident,
+                ..
+            } = commit
+            else {
+                panic!("the changed point must publish");
+            };
+            assert!(!retirement_incident);
+            assert!(allocation_words > 0);
+            let after_words = owner.heap_word_observation();
+            assert_eq!(
+                after_words.young_words - before_words.young_words,
+                allocation_words
+            );
+            assert_eq!(after_words.old_words, before_words.old_words);
+            assert!(
+                !publication.same_publication(&owner.root_scan_identity(&domain.lease).unwrap())
+            );
+            if !literal {
+                assert!(
+                    owner
+                        .with_owner_term_ref(source, |term| term.class())
+                        .is_err()
+                );
+            }
+            assert_ne!(
+                owner_projection_state(&owner).backing_identity,
+                before.backing_identity
+            );
+            assert_eq!(replacement_young_binary_words, baseline.young_words);
+            assert_eq!(replacement_old_binary_words, baseline.old_words);
+            let mut expected = original_rows.clone();
+            match operation {
+                0 => {
+                    expected
+                        .iter_mut()
+                        .find(|(key, _)| *key == key_number)
+                        .unwrap()
+                        .1 = 999
+                }
+                1 => expected.push((64, 999)),
+                _ => expected.retain(|(key, _)| *key != key_number),
+            }
+            expected.sort_unstable();
+            assert_eq!(rows(&owner, roots[0]), original_rows);
+            assert_eq!(rows(&owner, roots[1]), expected);
+            // A second path copy fits the admitted tail without changing the
+            // owner publication or visiting any extra root inventory.
+            if operation == 0 {
+                let source = roots[1];
+                let value = ExecutionWord::small(1_000).unwrap();
+                let receipt = owner
+                    .prepare_map_update_point_receipt(
+                        &domain.lease,
+                        401,
+                        0,
+                        source,
+                        1,
+                        roots[2],
+                        2,
+                        value,
+                        hash,
+                        selected,
+                    )
+                    .unwrap();
+                let identity = owner.owner_identity().unwrap();
+                let commit = owner
+                    .try_install_prepared_nonmoving_map_update_point(
+                        &domain.lease,
+                        401,
+                        Box::new([source, roots[2], value]),
+                        receipt,
+                        None,
+                        RegionSetFragmentInstallVHeapBase {
+                            young_binary_words: baseline.young_words,
+                            old_binary_words: baseline.old_words,
+                        },
+                    )
+                    .unwrap()
+                    .unwrap_or_else(|_| panic!("the grown direct tail fits another replacement"));
+                assert_eq!(owner.owner_identity().unwrap(), identity);
+                let RegionSetMapUpdatePointCommit::Changed {
+                    rewritten_existing_roots,
+                    ..
+                } = commit
+                else {
+                    panic!("the replacement changes");
+                };
+                roots[1] = rewritten_existing_roots[0];
+                expected
+                    .iter_mut()
+                    .find(|(key, _)| *key == key_number)
+                    .unwrap()
+                    .1 = 1_000;
+            }
+            for kind in [
+                RegionSetCollectionKind::Full,
+                RegionSetCollectionKind::Minor,
+            ] {
+                owner
+                    .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                    .unwrap();
+                assert_eq!(rows(&owner, roots[0]), original_rows);
+                assert_eq!(rows(&owner, roots[1]), expected);
+            }
+            owner.close();
+        }
+    }
 }

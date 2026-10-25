@@ -2868,10 +2868,16 @@ enum SelectedTermBuildSealTask {
 }
 
 enum SelectedTermBuildSealPhase {
-    Initialize { next: usize },
+    Initialize {
+        next: usize,
+    },
     Traverse,
-    CheckMarks { next: usize },
-    Place { next: usize },
+    CheckMarks {
+        next: usize,
+    },
+    Place {
+        next: usize,
+    },
     Starts {
         node: usize,
         shape: usize,

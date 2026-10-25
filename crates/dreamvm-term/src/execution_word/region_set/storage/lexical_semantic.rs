@@ -466,7 +466,7 @@ impl PreparedLexicalSemanticWorkspace {
     pub(super) fn revalidate_get_map_elements_selection(
         &mut self,
         identity: &RegionRootScanIdentity,
-        qualification: &Arc<()>,
+        qualification: &Arc<ModuleLiteralSourceQualification>,
     ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
         let state = self
             .get_map_elements

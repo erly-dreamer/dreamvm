@@ -5953,6 +5953,122 @@ fn module_literal_area_size_counts_all_roots_and_deduplicates_shared_objects() {
 }
 
 #[test]
+fn literal_area_size_preserves_shared_store_and_fragment_hamt_allocations() {
+    let domains = TestDomains::new();
+    let (shared_value, _probe) = domains.tuple_of_smalls(&[7]);
+    let base = PersistentMapStore::from_hamt_pairs_last_wins(
+        domains.vm.clone(),
+        std::iter::once((small(0), shared_value))
+            .chain((1..64).map(|key| (small(key), small(key * 2))))
+            .collect(),
+    )
+    .unwrap();
+    let changed = base
+        .scope(&domains.vm)
+        .unwrap()
+        .put(small(64), small(128))
+        .unwrap()
+        .store;
+    let containers = |store: &PersistentMapStore| {
+        store
+            .physical_events()
+            .filter_map(|event| match event {
+                OtpHamtPhysicalEvent::BitmapStart { identity, .. }
+                | OtpHamtPhysicalEvent::CollisionStart { identity, .. } => Some(identity),
+                _ => None,
+            })
+            .collect::<HashSet<_>>()
+    };
+    assert!(
+        containers(&base)
+            .intersection(&containers(&changed))
+            .next()
+            .is_some()
+    );
+    let mut roots = [
+        base.into_nested_root(&domains.vm).unwrap(),
+        changed.into_nested_root(&domains.vm).unwrap(),
+    ];
+    let mut previous_size = None;
+    // First copy actual Store versions, then their canonical Fragment graph.
+    // Both routes must preserve the same private nodes and public value alias.
+    for _ in 0..2 {
+        let forest = PersistentSemanticForest::from_persistent_binding_roots(
+            roots[0].clone(),
+            roots[1].clone(),
+        )
+        .unwrap();
+        let estimated = persistent_literal_area_words(&forest).unwrap().unwrap();
+        let independent = module_literal_root_words(&forest, 0).unwrap().unwrap()
+            + module_literal_root_words(&forest, 1).unwrap().unwrap();
+        assert!(
+            independent > estimated - 3 + 2,
+            "the saving must include shared trie nodes, beyond the two-word tuple"
+        );
+        let (key, value) = super::super::region_set::copy_persistent_binding_original_roots(
+            &domains.fragment_domain,
+            &roots[0],
+            &roots[1],
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            key.fragment_storage_identity(),
+            value.fragment_storage_identity()
+        );
+        let source = PersistentRootSemanticSource::new(&key).unwrap();
+        let backing = source.backing().unwrap();
+        let key_locus = key.resolve_fragment().unwrap().unwrap();
+        let value_locus = value.resolve_fragment().unwrap().unwrap();
+        assert_eq!(key_locus.segment(), value_locus.segment());
+        let written = backing
+            .segment_published_words(key_locus.segment_offset().0)
+            .unwrap();
+        let mut pending = vec![key_locus, value_locus];
+        let mut visited = HashSet::new();
+        let mut physical_words = 0;
+        let mut shape_words = 0;
+        let mut public_tuples = 0;
+        while let Some(object) = pending.pop() {
+            if !visited.insert(object) {
+                continue;
+            }
+            let words = backing.detach_object_words(object).unwrap();
+            physical_words += words.len() as u64;
+            if object.shape() == FragmentObjectShape::HamtMap {
+                shape_words += 1;
+            } else if object.shape() == FragmentObjectShape::Tuple
+                && !backing.is_private_map_allocation(object).unwrap()
+            {
+                public_tuples += 1;
+            }
+            for word in words {
+                if let DecodedFragmentStorageWord::Local(reference) = word.decode().unwrap() {
+                    pending.push(backing.resolve_reference(reference).unwrap());
+                }
+            }
+        }
+        assert_eq!(
+            physical_words, written,
+            "the actual copy has no unvisited allocations"
+        );
+        assert_eq!(
+            public_tuples, 1,
+            "all map values retain the original shared tuple"
+        );
+        // The writer emits no enclosing pair. Each canonical HAMT container
+        // adds one physical shape word beyond its OTP semantic word count.
+        assert_eq!(estimated, written - shape_words + 3);
+        if let Some(previous) = previous_size {
+            assert_eq!(estimated, previous);
+        }
+        previous_size = Some(estimated);
+        roots = [key, value];
+    }
+}
+
+#[test]
 fn literal_area_size_admits_fun_record_and_map_cohorts() {
     let domains = TestDomains::new();
     let proof = execution_word_proof();

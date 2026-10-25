@@ -571,6 +571,7 @@ pub(super) enum DirectHamtNodeRef {
     },
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum DirectHamtPointChange {
     Replace {
         candidate: usize,
@@ -783,18 +784,136 @@ pub(super) fn direct_hamt_point_route_from_node(
     }
 }
 
+/// Size the changed path before borrowing any destination coordinate.
+/// The point writer checks this extent again before publication.
+pub(super) fn direct_hamt_point_change_words(
+    route: &DirectHamtPointRoute,
+    hash: MapKeyHash64,
+    new_pair_count: usize,
+    change: DirectHamtPointChange,
+) -> Result<usize, B5RelocationRejection> {
+    use B5RelocationRejection::{CandidateReachabilityMismatch, TraversalBoundExceeded};
+    if new_pair_count == 0 {
+        return Ok(3);
+    }
+    let collision_words =
+        |entry_count: usize| entry_count.checked_add(1).ok_or(TraversalBoundExceeded);
+    let (mut words, mut replacement) = match change {
+        DirectHamtPointChange::Replace { candidate, .. } => {
+            let collision = match route.terminal {
+                DirectHamtPointTerminal::Leaf(_) if candidate == 0 => 0,
+                DirectHamtPointTerminal::Collision { entry_count, .. }
+                    if candidate < entry_count =>
+                {
+                    collision_words(entry_count)?
+                }
+                _ => return Err(CandidateReachabilityMismatch),
+            };
+            (
+                2_usize
+                    .checked_add(collision)
+                    .ok_or(TraversalBoundExceeded)?,
+                true,
+            )
+        }
+        DirectHamtPointChange::Remove { candidate } => match route.terminal {
+            DirectHamtPointTerminal::Leaf(_) if candidate == 0 => (0, false),
+            DirectHamtPointTerminal::Collision { entry_count, .. }
+                if candidate < entry_count && entry_count >= 2 =>
+            {
+                (if entry_count == 2 { 0 } else { entry_count }, true)
+            }
+            _ => return Err(CandidateReachabilityMismatch),
+        },
+        DirectHamtPointChange::Insert {
+            route: insertion, ..
+        } => {
+            let extra = match insertion {
+                PreparedDirectHamtInsertRoute::EmptySlot
+                    if matches!(route.terminal, DirectHamtPointTerminal::EmptySlot) =>
+                {
+                    0
+                }
+                PreparedDirectHamtInsertRoute::SplitLeaf { existing_hash }
+                    if matches!(route.terminal, DirectHamtPointTerminal::Leaf(_)) =>
+                {
+                    let mut depth = route.route_depth;
+                    while depth < 16
+                        && hamt_route_index(existing_hash, depth)
+                            == hamt_route_index(hash.get(), depth)
+                    {
+                        depth += 1;
+                    }
+                    if depth >= 16 {
+                        return Err(CandidateReachabilityMismatch);
+                    }
+                    4 + 3 * (depth - route.route_depth)
+                }
+                PreparedDirectHamtInsertRoute::LeafCollision {
+                    existing_hash,
+                    insertion,
+                } if matches!(route.terminal, DirectHamtPointTerminal::Leaf(_))
+                    && existing_hash == hash.get()
+                    && insertion <= 1
+                    && route.route_depth <= 16 =>
+                {
+                    3 + 3 * (16 - route.route_depth)
+                }
+                PreparedDirectHamtInsertRoute::Collision { insertion } => {
+                    let DirectHamtPointTerminal::Collision { entry_count, .. } = route.terminal
+                    else {
+                        return Err(CandidateReachabilityMismatch);
+                    };
+                    if insertion > entry_count {
+                        return Err(CandidateReachabilityMismatch);
+                    }
+                    entry_count.checked_add(2).ok_or(TraversalBoundExceeded)?
+                }
+                _ => return Err(CandidateReachabilityMismatch),
+            };
+            (
+                2_usize.checked_add(extra).ok_or(TraversalBoundExceeded)?,
+                true,
+            )
+        }
+    };
+    for index in (0..route.path_len()).rev() {
+        let step = route
+            .path_step(index)
+            .ok_or(CandidateReachabilityMismatch)?;
+        let (bitmap, overhead) = match node_kind(step.parent) {
+            DirectMapAllocationKind::HamtHead { bitmap, .. } => (bitmap, 3),
+            DirectMapAllocationKind::Bitmap { bitmap } => (bitmap, 2),
+            _ => return Err(CandidateReachabilityMismatch),
+        };
+        let children = (bitmap.count_ones() as usize)
+            .checked_sub(usize::from(step.child_present))
+            .and_then(|count| count.checked_add(usize::from(replacement)))
+            .ok_or(TraversalBoundExceeded)?;
+        replacement = children != 0;
+        if replacement {
+            words = words
+                .checked_add(children)
+                .and_then(|words| words.checked_add(overhead))
+                .ok_or(TraversalBoundExceeded)?;
+        }
+    }
+    Ok(words)
+}
+
 /// Copy the selected Hamt path and create only the changed leaf, collision
 /// node, split route, and bitmap ancestors. Unchanged private subtrees remain
 /// source-qualified references, including links into immutable literal areas.
 pub(super) fn build_direct_hamt_point_change(
     source: &LiveB5Source<'_>,
+    destination: &RegionSetCore,
     route: &DirectHamtPointRoute,
     hash: MapKeyHash64,
     new_pair_count: usize,
     allocation_start: usize,
     change: DirectHamtPointChange,
 ) -> Result<DirectHamtPointBuild, B5RelocationRejection> {
-    let mut builder = DirectHamtPointBuilder::new(source.core, allocation_start);
+    let mut builder = DirectHamtPointBuilder::new(destination, allocation_start);
     if new_pair_count == 0 {
         let root = builder.append_empty_flat_map()?;
         return builder.finish(root);
@@ -820,7 +939,11 @@ pub(super) fn build_direct_hamt_point_change(
                         children.push(if index == candidate {
                             replacement_leaf
                         } else {
-                            direct_hamt_node_word(source, direct_hamt_child(source, node, index)?)?
+                            direct_hamt_node_word(
+                                source,
+                                destination,
+                                direct_hamt_child(source, node, index)?,
+                            )?
                         });
                     }
                     Some(builder.append_collision(&children)?)
@@ -843,6 +966,7 @@ pub(super) fn build_direct_hamt_point_change(
                     let survivor = if candidate == 0 { 1 } else { 0 };
                     Some(direct_hamt_node_word(
                         source,
+                        destination,
                         direct_hamt_child(source, node, survivor)?,
                     )?)
                 } else {
@@ -854,6 +978,7 @@ pub(super) fn build_direct_hamt_point_change(
                         if index != candidate {
                             children.push(direct_hamt_node_word(
                                 source,
+                                destination,
                                 direct_hamt_child(source, node, index)?,
                             )?);
                         }
@@ -879,7 +1004,7 @@ pub(super) fn build_direct_hamt_point_change(
                     return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                 };
                 direct_hamt_leaf_pair(source, existing_leaf)?;
-                let existing_leaf_word = direct_hamt_node_word(source, existing_leaf)?;
+                let existing_leaf_word = direct_hamt_node_word(source, destination, existing_leaf)?;
                 let new_leaf_word = builder.append_leaf(key, value)?;
                 Some(builder.append_split_leaf(
                     existing_leaf_word,
@@ -904,7 +1029,7 @@ pub(super) fn build_direct_hamt_point_change(
                     .try_reserve_exact(2)
                     .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
                 let new_leaf = builder.append_leaf(key, value)?;
-                let existing_leaf = direct_hamt_node_word(source, existing_leaf)?;
+                let existing_leaf = direct_hamt_node_word(source, destination, existing_leaf)?;
                 if insertion == 0 {
                     children.push(new_leaf);
                     children.push(existing_leaf);
@@ -950,7 +1075,7 @@ pub(super) fn build_direct_hamt_point_change(
                             output_index
                         };
                         let leaf = direct_hamt_child(source, node, source_index)?;
-                        children.push(direct_hamt_node_word(source, leaf)?);
+                        children.push(direct_hamt_node_word(source, destination, leaf)?);
                     }
                 }
                 Some(builder.append_collision(&children)?)
@@ -1190,10 +1315,10 @@ impl<'a> DirectHamtPointBuilder<'a> {
                     source_ordinal += 1;
                 }
             } else if child_present {
-                children[slot] = Some(direct_hamt_node_child_word(
+                children[slot] = Some(direct_hamt_node_word(
                     source,
-                    step.parent,
-                    source_ordinal,
+                    self.destination,
+                    direct_hamt_child(source, step.parent, source_ordinal)?,
                 )?);
                 source_ordinal += 1;
             }
@@ -1460,114 +1585,37 @@ fn node_location(node: DirectHamtNodeRef) -> RelocationWordLocation {
 
 fn direct_hamt_node_word(
     source: &LiveB5Source<'_>,
+    destination: &RegionSetCore,
     node: DirectHamtNodeRef,
 ) -> Result<ExecutionWord, B5RelocationRejection> {
-    match node {
+    let target = match node {
         DirectHamtNodeRef::Process { space, start, kind } => {
-            let direct_kind = match kind {
-                DirectMapAllocationKind::Leaf => DirectKind::Cons,
-                _ => DirectKind::Boxed,
-            };
-            let location = RelocationWordLocation::Direct {
-                space,
-                index: start,
-            };
-            ExecutionWord::direct(source.core.direct(space).pointer(start)?, direct_kind)
-                .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })
-        }
-        DirectHamtNodeRef::LiteralArea { reference, .. } => ExecutionWord::external(
-            reference.kind(),
-            reference.owner_slot(),
-            reference.word_offset(),
-        )
-        .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped {
-            location: node_location(node),
-        }),
-    }
-}
-
-fn direct_hamt_node_child_word(
-    source: &LiveB5Source<'_>,
-    node: DirectHamtNodeRef,
-    ordinal: usize,
-) -> Result<ExecutionWord, B5RelocationRejection> {
-    let kind = node_kind(node);
-    let (field_start, child_count): (usize, usize) = match kind {
-        DirectMapAllocationKind::HamtHead { bitmap, .. }
-        | DirectMapAllocationKind::Bitmap { bitmap } => {
-            let start = if matches!(kind, DirectMapAllocationKind::HamtHead { .. }) {
-                3
-            } else {
-                2
-            };
-            (start, bitmap.count_ones() as usize)
-        }
-        DirectMapAllocationKind::Collision { entry_count } => (1, entry_count),
-        _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
-    };
-    if ordinal >= child_count {
-        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
-    }
-    let field_index = field_start
-        .checked_add(ordinal)
-        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-    match node {
-        DirectHamtNodeRef::Process { space, start, .. } => {
-            let view = DirectMapAllocationView::at(source, space, start)?
-                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
-            if !matches!(
-                view.field_at(start + field_index)?,
-                Some(DirectMapAllocationField::PrivateMapLink { .. })
-            ) {
-                return Err(B5RelocationRejection::PrivateDescriptorEscaped {
-                    location: RelocationWordLocation::Direct {
-                        space,
-                        index: start + field_index,
-                    },
-                });
-            }
-            source
-                .word(space, start + field_index)?
-                .decode_execution()
-                .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
-                    location: RelocationWordLocation::Direct {
-                        space,
-                        index: start + field_index,
-                    },
-                    error,
-                })
+            DirectMapAllocationLink::Process { space, start, kind }
         }
         DirectHamtNodeRef::LiteralArea {
             reference,
             generation,
             kind,
-        } => {
-            let view =
-                LiteralAreaMapAllocationView::at(source, reference, kind, node_location(node))?;
-            if view.generation() != generation {
-                return Err(B5RelocationRejection::PrivateDescriptorEscaped {
-                    location: node_location(node),
-                });
-            }
-            match view.field_at(field_index, node_location(node))? {
-                Some(LiteralAreaMapAllocationField::PrivateMapLink { reference, .. }) => {
-                    ExecutionWord::external(
-                        reference.kind(),
-                        reference.owner_slot(),
-                        reference.word_offset(),
-                    )
-                    .map_err(|_| {
-                        B5RelocationRejection::PrivateDescriptorEscaped {
-                            location: node_location(node),
-                        }
-                    })
-                }
-                _ => Err(B5RelocationRejection::PrivateDescriptorEscaped {
-                    location: node_location(node),
-                }),
-            }
-        }
-    }
+        } => DirectMapAllocationLink::LiteralArea {
+            reference,
+            generation,
+            kind,
+        },
+    };
+    // Stopped replacement preserves each original coordinate. Reuse the
+    // collector's typed private-link qualification for both fitting and
+    // moving updates; ordinary root rewriting cannot admit private nodes.
+    collection::rewrite_relocated_direct_map_field(
+        source,
+        DirectMapAllocationField::PrivateMapLink {
+            location: node_location(node),
+            target,
+        },
+        destination,
+        &mut B5RelocationWork::default(),
+    )?
+    .decode_execution()
+    .map_err(|_| B5RelocationRejection::CandidateReachabilityMismatch)
 }
 
 pub(super) fn direct_hamt_leaf_pair(

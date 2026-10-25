@@ -1012,7 +1012,7 @@ impl PendingMessageTracePrimitive {
         &mut self,
         process: &mut dreamvm_process::Process,
         index: usize,
-        built: dreamvm_gc::ProcessBuiltTerm,
+        mut built: dreamvm_gc::ProcessBuiltTerm,
     ) -> Result<(), Failure> {
         if index != self.next_argument || self.invoked {
             return Err(Failure::Semantic);
@@ -1021,8 +1021,10 @@ impl PendingMessageTracePrimitive {
             .selected_message_trace_roots_mut(&self.roots)
             .map_err(|_| Failure::Semantic)?;
         let target = bank.arguments.get_mut(index).ok_or(Failure::Semantic)?;
+        let literal_area_admissions = built.take_literal_area_admission_custody();
         built.publish_into(target);
         self.next_argument += 1;
+        drop(literal_area_admissions);
         Ok(())
     }
 
@@ -1247,7 +1249,7 @@ impl PendingMessageTracePrimitive {
                 (plan, selected)
             }
         };
-        let (built, incident) =
+        let (mut built, incident) =
             build(process, scope, plan, pins).map_err(|_| Failure::Publication)?;
         if incident {
             return Err(Failure::Publication);
@@ -1255,8 +1257,10 @@ impl PendingMessageTracePrimitive {
         let bank = process
             .selected_message_trace_roots_mut(&self.roots)
             .map_err(|_| Failure::StaleRequest)?;
+        let literal_area_admissions = built.take_literal_area_admission_custody();
         built.publish_into(&mut bank.result);
         self.awaiting_detach = true;
+        drop(literal_area_admissions);
         Ok(())
     }
 

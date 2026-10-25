@@ -27,7 +27,7 @@ use crate::{BinaryBuilder, BuildError, BuildFlags};
 use super::super::AtomResolver;
 use super::super::fragment_lifecycle::{
     ModuleLiteralImportPreparationRejection, ModuleLiteralManifestEntry,
-    PreparedSharedModuleLiteralImport, ResidentLiteralArea,
+    ModuleLiteralSourceQualification, PreparedSharedModuleLiteralImport, ResidentLiteralArea,
 };
 use super::super::hamt_layout::{
     HamtLayoutRejection, HamtRouteLayout, HamtRouteNode, build_hamt_route_layout,
@@ -202,7 +202,9 @@ pub struct ActivatedModuleLiteralSemanticCapability<'activation> {
 }
 
 impl ActivatedModuleLiteralSemanticCapability<'_> {
-    pub(in crate::execution_word) fn qualification(&self) -> &Arc<()> {
+    pub(in crate::execution_word) fn qualification(
+        &self,
+    ) -> &Arc<ModuleLiteralSourceQualification> {
         &self.state.qualification
     }
 
@@ -213,7 +215,7 @@ impl ActivatedModuleLiteralSemanticCapability<'_> {
 
 struct ActivatedModuleLiteralState {
     identity: ModuleLiteralActivationIdentity,
-    qualification: Arc<()>,
+    qualification: Arc<ModuleLiteralSourceQualification>,
     vm: VmIdentityDomain,
     roles: Box<[ActivatedModuleLiteralRole]>,
     image_role_count: usize,
@@ -226,7 +228,7 @@ struct ActivatedModuleLiteralState {
 /// One opaque dense role in an activated module literal image.
 #[doc(hidden)]
 pub struct ActivatedModuleLiteralRole {
-    activation: Arc<()>,
+    activation: Arc<ModuleLiteralSourceQualification>,
     ordinal: usize,
     storage: ActivatedModuleLiteralRoleStorage,
 }
@@ -424,6 +426,14 @@ pub(crate) enum ActivatedModuleLiteralInline {
 }
 
 impl ActivatedModuleLiteralCohort {
+    #[cfg(test)]
+    pub(in crate::execution_word) fn enable_literal_area_admission_for_test(&self) {
+        if let Some(area) = &self.state.area {
+            area.enable_admission()
+                .expect("the test publisher enables an unpublished module area once");
+        }
+    }
+
     /// Number of portable image entries, including inline values.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -1008,7 +1018,7 @@ impl ActivatedModuleLiteralSelection<'_> {
         &self,
         vm_matches: bool,
         mut visit: impl FnMut(
-            &Arc<()>,
+            &Arc<ModuleLiteralSourceQualification>,
             &VmIdentityDomain,
             UniqueFragmentIdentity,
             super::super::structural_fragment::ResolvedFragmentRoot,
@@ -1062,7 +1072,7 @@ impl ActivatedModuleLiteralSelection<'_> {
         &self,
         inline: impl FnOnce(&ActivatedModuleLiteralInline) -> R,
         shared: impl FnOnce(
-            &Arc<()>,
+            &Arc<ModuleLiteralSourceQualification>,
             &VmIdentityDomain,
             UniqueFragmentIdentity,
             super::super::structural_fragment::ResolvedFragmentRoot,
@@ -1333,7 +1343,7 @@ impl ActivatedModuleLiteralSelection<'_> {
             Option<Arc<ActivatedModuleLiteralHamtCohort>>,
         );
         struct SharedBuilder {
-            activation: Arc<()>,
+            activation: Arc<ModuleLiteralSourceQualification>,
             roots: Vec<GroupedLiteralRoot>,
         }
 
@@ -1519,6 +1529,17 @@ impl ActivatedModuleLiteralSelection<'_> {
 }
 
 impl PreparedModuleLiteralValueBatch {
+    /// Whether this prepared import retains an origin that can name an exact
+    /// literal area. This is a storage preadmission hint only. The import
+    /// still asks the area for its actual admission during copy planning.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn may_admit_literal_area_admissions(&self) -> bool {
+        self.shared
+            .iter()
+            .any(PreparedSharedModuleLiteralImport::may_admit_literal_area_admissions)
+    }
+
     /// Construct an empty imported-role batch for an enclosing build with no
     /// activated inputs.
     #[doc(hidden)]
@@ -3147,7 +3168,7 @@ where
         activation: ModuleLiteralActivationIdentity,
     ) -> Result<ActivatedModuleLiteralCohort, ModuleLiteralActivationRejection<Resolve::Error>>
     {
-        let qualification = Arc::new(());
+        let qualification = ModuleLiteralSourceQualification::new();
         self.resolve_atoms(inputs)?;
         let mut definition_inputs = Vec::new();
         Self::reserve_vec(&mut definition_inputs, definitions.len())?;
@@ -3359,6 +3380,11 @@ where
         } else {
             None
         };
+        if let Some(area) = &area {
+            qualification
+                .bind_area(area)
+                .map_err(ModuleLiteralActivationRejection::Fragment)?;
+        }
         Ok(ActivatedModuleLiteralCohort {
             state: Arc::new(ActivatedModuleLiteralState {
                 identity: activation,
@@ -3524,7 +3550,7 @@ fn activated_roles<Error>(
     building: &super::super::LocalFragmentBuilding,
     lineage: Option<&super::super::persistent_map_store::ModuleLiteralMapLineage>,
     public_root_count: usize,
-    qualification: &Arc<()>,
+    qualification: &Arc<ModuleLiteralSourceQualification>,
 ) -> Result<Box<[ActivatedModuleLiteralRole]>, ModuleLiteralActivationRejection<Error>> {
     let mut values = empty_exact_vec(roles.len())?;
     for (ordinal, role) in roles.into_iter().enumerate() {

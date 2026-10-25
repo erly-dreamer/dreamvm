@@ -325,6 +325,20 @@ their original forest and map lineage. Duplicate origin roots reject before
 publication. Weak provenance is not an owner or proof that a resident reference
 still exists.
 
+An import borrows a literal area only after acquiring its move-only admission
+while the exact source is live. Closing new admissions does not revoke a claim
+already acquired; a source observed as unpublished or retiring uses the
+requested owning-copy purpose, and admission-counter overflow is a typed
+failure. Every checked public object start in the area, including nested
+boxed and cons values, keeps its original kind and offset through one cold
+binding. Later imports into the same owner reuse that area's binding. Private
+HAMT starts remain typed links and cannot escape as public roots. Term returns
+the source claims in ordinary and fused import commits before retiring the
+source carriers. Cross-crate qualification remains required: GC, Process and
+Scheduler must retain those claims through mailbox or process-birth
+publication. The module qualification keeps Arc identity and only a weak link
+to the area; detached provenance retains the original source locus.
+
 Immutable module and supported persistent-value imports can retain borrowed
 binary leases with zero process binary-vheap charge, independently of their
 physical generation. A copied snapshot key remains normally charged even when

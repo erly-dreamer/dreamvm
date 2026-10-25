@@ -1343,32 +1343,35 @@ fn native_ordered_atom_map_equals_its_detached_import_in_registry_order() {
         })
         .unwrap();
     for root in [original, imported.exported_root] {
-        let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
-            panic!("native maps remain resident descriptors");
-        };
-        let descriptor = owner
-            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+        owner
+            .with_owner_term_ref(root, |map| {
+                let source = map.semantic_source().unwrap();
+                let SemanticValue::Object(LiveSemanticObject::Resident(
+                    object @ LiveResidentSemanticObject::Direct { space, start },
+                )) = source.root_value().unwrap()
+                else {
+                    panic!("native maps retain their direct Flat allocation");
+                };
+                assert_eq!(
+                    DirectMapAllocationView::at(&source.source, space, start)
+                        .unwrap()
+                        .unwrap()
+                        .kind(),
+                    DirectMapAllocationKind::FlatMap { pair_count: 2 },
+                );
+                for (field, expected) in [
+                    (0, ExecutionWord::atom(high.index()).unwrap()),
+                    (1, ExecutionWord::atom(low.index()).unwrap()),
+                    (2, ExecutionWord::small(29).unwrap()),
+                    (3, ExecutionWord::small(11).unwrap()),
+                ] {
+                    assert_eq!(
+                        source.resident_loader_field_word(object, field).unwrap(),
+                        expected
+                    );
+                }
+            })
             .unwrap();
-        let ResidentDescriptorView::FlatMap(map) = owner.project_descriptor(descriptor).unwrap()
-        else {
-            panic!("small native maps use the selected flat descriptor");
-        };
-        assert_eq!(
-            map.children.slots[0].decode().unwrap(),
-            DecodedExecutionWord::Atom(high.index())
-        );
-        assert_eq!(
-            map.children.slots[1].decode().unwrap(),
-            DecodedExecutionWord::Small(29)
-        );
-        assert_eq!(
-            map.children.slots[2].decode().unwrap(),
-            DecodedExecutionWord::Atom(low.index())
-        );
-        assert_eq!(
-            map.children.slots[3].decode().unwrap(),
-            DecodedExecutionWord::Small(11)
-        );
     }
     owner.close();
 }
@@ -1407,25 +1410,16 @@ fn fused_ordered_atom_map_retains_imported_value_and_canonical_key_order() {
             RegionSetFragmentInstallVHeapBase::default(),
         )
         .unwrap();
-    let DecodedExecutionWord::External(reference) = commit.exported_root.decode().unwrap() else {
-        panic!("the fused map build publishes one flat-map descriptor");
-    };
-    let descriptor = owner
-        .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
-        .unwrap();
-    let ResidentDescriptorView::FlatMap(map) = owner.project_descriptor(descriptor).unwrap() else {
-        panic!("the fused map build uses the resident flat-map authority");
-    };
-    assert_eq!(map.pair_count, 2);
-    assert_eq!(map.order, FlatMapPhysicalOrder::CanonicalAtBuild);
+    let pairs = resident_map_pairs(&owner, commit.exported_root);
+    assert_eq!(pairs.len(), 2);
     for (index, name) in ["addr", "family"].into_iter().enumerate() {
         assert_eq!(
-            map.children.slots[index * 2].decode().unwrap(),
-            DecodedExecutionWord::Atom(atom_registry::intern_atom(&Atom::known(name)).index())
+            pairs[index].0.decode().unwrap(),
+            DecodedExecutionWord::Atom(atom_registry::intern_atom(&Atom::known(name)).index()),
         );
     }
     owner
-        .with_owner_term_ref(map.children.slots[1], |addr| {
+        .with_owner_term_ref(pairs[0].1, |addr| {
             assert_eq!(addr.tuple_arity().unwrap(), Some(1));
             addr.with_tuple_element(0, |value| {
                 assert_eq!(value.as_small(), Some(29));
@@ -1520,6 +1514,119 @@ fn fused_module_literal_build_preserves_alias_and_distinct_image_loci() {
         })
         .unwrap();
     distinct_owner.close();
+}
+
+#[test]
+fn module_literal_import_reuses_one_area_binding_across_transactions() {
+    let domain = Domain::new();
+    let first = EtfTerm::Tuple(vec![EtfTerm::Tuple(vec![EtfTerm::SmallInteger(41)])]);
+    let second = EtfTerm::List {
+        elements: vec![EtfTerm::SmallInteger(42)],
+        tail: Box::new(EtfTerm::Nil),
+    };
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[
+                ModuleLiteralInput::etf(&first),
+                ModuleLiteralInput::etf(&second),
+            ],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    cohort.enable_literal_area_admission_for_test();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let first_commit = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(first_commit.literal_area_admissions.len(), 1);
+    let first_root = first_commit.exported_roots[0];
+    let first_source = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(
+        (0..first_source.descriptor.cold_len)
+            .filter(|index| {
+                first_source
+                    .record_pointer(*index)
+                    .is_ok_and(|(_, plan, _)| {
+                        plan.kind == DescriptorRecordKind::ResidentLiteralArea
+                    })
+            })
+            .count(),
+        1,
+        "the first import installs the area's only cold binding"
+    );
+    drop(first_source);
+
+    let second_commit = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([first_root]),
+            prepare_module_literal_batch(&cohort, &[1], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(second_commit.literal_area_admissions.len(), 1);
+    let second_root = second_commit.exported_roots[0];
+    let first_root = second_commit
+        .rewritten_existing_roots
+        .as_ref()
+        .map_or(first_root, |roots| roots[0]);
+    let source = LiveB5Source::open(&owner).unwrap();
+    let area_bindings = (0..source.descriptor.cold_len)
+        .filter(|index| {
+            source
+                .record_pointer(*index)
+                .is_ok_and(|(_, plan, _)| plan.kind == DescriptorRecordKind::ResidentLiteralArea)
+        })
+        .count();
+    assert_eq!(
+        area_bindings, 1,
+        "the second root reuses the live area slot"
+    );
+    let decode_area_reference = |word: ExecutionWord| match word.decode().unwrap() {
+        DecodedExecutionWord::External(reference) => reference,
+        _ => panic!("an imported module literal root keeps its area reference"),
+    };
+    let first_reference = decode_area_reference(first_root);
+    let second_reference = decode_area_reference(second_root);
+    assert_eq!(first_reference.kind(), ExternalKind::Boxed);
+    assert_eq!(second_reference.kind(), ExternalKind::Cons);
+    assert_eq!(first_reference.owner_slot(), second_reference.owner_slot());
+    assert_ne!(
+        first_reference.word_offset(),
+        second_reference.word_offset()
+    );
+    owner
+        .with_term_ref(&domain.lease, first_root, |term| {
+            assert_eq!(term.tuple_arity().unwrap(), Some(1));
+            term.with_tuple_element(0, |child| {
+                assert_eq!(child.tuple_arity().unwrap(), Some(1));
+                child
+                    .with_tuple_element(0, |value| assert_eq!(value.as_small(), Some(41)))
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap()
+            .unwrap();
+        })
+        .unwrap();
+    owner
+        .with_term_ref(&domain.lease, second_root, |term| {
+            term.with_cons(|head, tail| {
+                assert_eq!(head.as_small(), Some(42));
+                assert!(tail.is_nil());
+            })
+            .unwrap()
+            .unwrap();
+        })
+        .unwrap();
+    owner.close();
 }
 
 #[test]

@@ -213,21 +213,21 @@ impl ProcessKernel {
     pub(crate) fn literal_release_signal_check_complete(&self, pid: &DreamPid) -> bool {
         let process_check = self
             .with_resident(
-            pid,
-            dreamvm_process::Process::persistent_literal_release_signal_check_complete,
-        )
+                pid,
+                dreamvm_process::Process::persistent_literal_release_signal_check_complete,
+            )
             .unwrap_or(false);
         #[cfg(feature = "beam")]
         {
             process_check
                 || self
-                .with_beam_task(pid, |task| {
-                    task.pending_post_dispatch_gc
-                        .as_ref()
-                        .and_then(|seat| seat[0].as_ref())
-                        .is_some_and(crate::run_loop::PendingGc::is_literal_release)
-                })
-                .unwrap_or(false)
+                    .with_beam_task(pid, |task| {
+                        task.pending_post_dispatch_gc
+                            .as_ref()
+                            .and_then(|seat| seat[0].as_ref())
+                            .is_some_and(crate::run_loop::PendingGc::is_literal_release)
+                    })
+                    .unwrap_or(false)
         }
         #[cfg(not(feature = "beam"))]
         {

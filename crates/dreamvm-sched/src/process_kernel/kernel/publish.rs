@@ -1657,7 +1657,7 @@ impl ProcessKernel {
                         let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
                             resident.process().effective_message_queue_data_off_heap(),
                         );
-                        let reservation = match resident
+                        let mut reservation = match resident
                             .process_mut()
                             .inbox
                             .reserve_message_insertion_with_mode(
@@ -1714,6 +1714,7 @@ impl ProcessKernel {
                                 &atom_table,
                                 &mut owned,
                                 &mut plan,
+                                &mut reservation,
                                 &mut output,
                                 #[cfg(test)]
                                 inject_root_scratch_failure,
@@ -1786,30 +1787,31 @@ impl ProcessKernel {
                         let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
                             process.effective_message_queue_data_off_heap(),
                         );
-                        let reservation = match process.inbox.reserve_message_insertion_with_mode(
-                            dreamvm_process::InboxMessageTokenPurpose::Preserve,
-                            false,
-                            1,
-                            data_mode,
-                        ) {
-                            Ok(reservation) => reservation,
-                            Err(failure) => {
-                                let retry = matches!(
-                                    &failure,
-                                    ReservationFailure::Allocation(_)
-                                        | ReservationFailure::Reservation(EpochFailure::Busy)
-                                );
-                                let failure = ResidentMailboxPublicationFailure::Reservation;
-                                return if retry {
-                                    Transaction::Retry { failure }
-                                } else {
-                                    Transaction::Fatal {
-                                        failure,
-                                        retirement_incident: false,
-                                    }
-                                };
-                            }
-                        };
+                        let mut reservation =
+                            match process.inbox.reserve_message_insertion_with_mode(
+                                dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                                false,
+                                1,
+                                data_mode,
+                            ) {
+                                Ok(reservation) => reservation,
+                                Err(failure) => {
+                                    let retry = matches!(
+                                        &failure,
+                                        ReservationFailure::Allocation(_)
+                                            | ReservationFailure::Reservation(EpochFailure::Busy)
+                                    );
+                                    let failure = ResidentMailboxPublicationFailure::Reservation;
+                                    return if retry {
+                                        Transaction::Retry { failure }
+                                    } else {
+                                        Transaction::Fatal {
+                                            failure,
+                                            retirement_incident: false,
+                                        }
+                                    };
+                                }
+                            };
                         let root_plan = RootCountPlan::taskless(process);
                         let authorities = TasklessResidentRootAuthorities {
                             state: state_roots,
@@ -1825,6 +1827,7 @@ impl ProcessKernel {
                                 &atom_table,
                                 &mut owned,
                                 &mut plan,
+                                &mut reservation,
                                 &mut output,
                                 #[cfg(test)]
                                 inject_root_scratch_failure,
@@ -2295,7 +2298,7 @@ impl ProcessKernel {
                 let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
                     resident.process().effective_message_queue_data_off_heap(),
                 );
-                let reservation = match resident
+                let mut reservation = match resident
                     .process_mut()
                     .inbox
                     .reserve_message_insertion_with_mode(
@@ -2491,26 +2494,32 @@ impl ProcessKernel {
                     }
                 };
                 let (built, _objects, _words, retirement_incident) = commit.into_parts();
-                if trace.is_some() {
+                let literal_area_admissions = if trace.is_some() {
                     let slots: &mut [ExecutionWord; 2] = output
                         .as_mut()
                         .try_into()
                         .expect("a tokenized reply reserved its exact pair");
-                    if heap_scope.unpack_built_tuple_into(built, slots).is_err() {
-                        drop(retained_zero_roots);
-                        let _ = resident
-                            .process_mut()
-                            .inbox
-                            .cancel_message_insertion(reservation);
-                        return Transaction::Fatal {
-                            disposition: PeerDisposition::Restore,
-                            incident: retire_selected_send_values(monitor_tag),
-                            retirement_incident,
-                        };
+                    match heap_scope.unpack_built_tuple_into(built, slots) {
+                        Ok(admissions) => admissions,
+                        Err(_) => {
+                            drop(retained_zero_roots);
+                            let _ = resident
+                                .process_mut()
+                                .inbox
+                                .cancel_message_insertion(reservation);
+                            return Transaction::Fatal {
+                                disposition: PeerDisposition::Restore,
+                                incident: retire_selected_send_values(monitor_tag),
+                                retirement_incident,
+                            };
+                        }
                     }
                 } else {
+                    let mut built = built;
+                    let literal_area_admissions = built.take_literal_area_admission_custody();
                     built.publish_into(&mut output[0]);
-                }
+                    literal_area_admissions
+                };
                 drop(retained_zero_roots);
 
                 let rare = resident.process_mut().rare_mut();
@@ -2549,6 +2558,7 @@ impl ProcessKernel {
                     .process_mut()
                     .inbox
                     .publish_reserved_messages(reservation, output);
+                drop(literal_area_admissions);
                 let target = resident.process().pid.clone();
                 let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
                     kind,

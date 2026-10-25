@@ -113,6 +113,21 @@ prepared before PID publication. Refusal releases the original reservations.
 Final Task allocation is reserved before a pending intent is consumed.
 Direct missing-entry failure is a typed admission error; asynchronous BEAM
 spawn retains ordinary child `undef`, badarity or badfun lifecycle semantics.
+An admitted literal-area claim stays with the private process through final
+entry-root detachment and is released only after the PID publication becomes
+visible. Same-PID apply keeps import claims beside its prepared Task through
+the existing task-entry terminal, so release snapshots include the installed
+argument roots.
+
+Mailbox graph-copy admissions stay beside the installed entry and publication
+credit until the Inbox appends or cancels that original entry. The running
+resident's postcommit terminal releases the credit after the Inbox authority
+returns. Same-owner queue conversion retains its output iterator through the
+original row replacement. Tuple projection returns its claims to the caller,
+which carries them through its existing root or interpreter-task publication
+terminal. Native-fiber and pre-entry child exit reasons retain claims through
+the existing exit-selection terminal; failed resume drops the unpublished
+reason before releasing its claim.
 
 Fresh ordinary BEAM births rotate across currently online homes; an explicit
 scheduler option selects the birth home. Cross-home birth retains its startup

@@ -2552,14 +2552,16 @@ impl ProcessImpl {
         {
             return Err(GetMapElementsSettlementFailure::StaleRequest);
         }
-        let result = results
+        let mut result = results
             .into_values()
             .next()
             .ok_or(GetMapElementsSettlementFailure::ResultCardinality)?;
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         result.publish_into(&mut holder.result);
         holder.result_initialized = true;
         holder.result_complete = true;
         holder.next_pair = 1;
+        drop(literal_area_admissions);
         Ok(())
     }
 
@@ -2787,11 +2789,14 @@ impl ProcessImpl {
             .resident_map_update
             .as_mut()
             .expect("validated take tuple target");
+        let mut result = result;
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         result.publish_into(&mut holder.result);
         let ResidentMapUpdateCompletion::Take { wrapped, .. } = &mut holder.completion else {
             unreachable!()
         };
         *wrapped = true;
+        drop(literal_area_admissions);
         Ok(())
     }
 
@@ -2847,8 +2852,11 @@ impl ProcessImpl {
             .resident_get_map_elements
             .as_mut()
             .expect("a validated maps:find transaction retains its holder");
+        let mut result = result;
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         result.publish_into(&mut holder.result);
         holder.result_complete = true;
+        drop(literal_area_admissions);
         Ok(())
     }
 
@@ -2911,6 +2919,8 @@ impl ProcessImpl {
                 self.resident_get_map_elements = Some(holder);
                 return Err(GetMapElementsSettlementFailure::ResultCardinality);
             }
+            let mut result = result;
+            let literal_area_admissions = result.take_literal_area_admission_custody();
             result.publish_into(&mut holder.result);
             holder.next_pair = next_pair;
             holder.result_initialized = true;
@@ -2923,6 +2933,7 @@ impl ProcessImpl {
                 }
             );
             self.resident_get_map_elements = Some(holder);
+            drop(literal_area_admissions);
             return Ok(());
         }
         let destination = holder.destinations[holder.next_pair].1;
@@ -2939,6 +2950,8 @@ impl ProcessImpl {
         } else {
             None
         };
+        let mut result = result;
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         result.publish_into(self.prepared_operand_destination_slot(destination));
         holder.next_pair = next_pair;
         if let Some(next_ip) = next_ip {
@@ -2946,6 +2959,7 @@ impl ProcessImpl {
         } else {
             self.resident_get_map_elements = Some(holder);
         }
+        drop(literal_area_admissions);
         Ok(())
     }
 
@@ -3163,6 +3177,8 @@ impl ProcessImpl {
         if *target != self.nil_word {
             return Err(MapUpdateSettlementFailure::StaleRequest);
         }
+        let mut built = built;
+        let literal_area_admissions = built.take_literal_area_admission_custody();
         built.publish_into(target);
         holder.resolved_activated_roles[admission.activated_ordinal] =
             Some(admission.target_category_ordinal);
@@ -3171,6 +3187,7 @@ impl ProcessImpl {
         }
         holder.semantic_root_prefix = holder.semantic_roots.len();
         holder.semantic_root_admission = None;
+        drop(literal_area_admissions);
         Ok(())
     }
 

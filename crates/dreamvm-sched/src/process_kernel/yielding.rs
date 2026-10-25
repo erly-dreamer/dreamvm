@@ -818,7 +818,8 @@ impl RunningYieldingResumeDestination<'_, '_> {
         let owner_nil = self.heap_scope.nil();
         let mut installed = [owner_nil; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
         let term_count = metadata.term_count();
-        self.heap_scope
+        let _literal_area_admissions = self
+            .heap_scope
             .unpack_built_tuple_into_slice(built, &mut installed[..term_count])
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
         let exception = metadata.finish_installed(installed, owner_nil);

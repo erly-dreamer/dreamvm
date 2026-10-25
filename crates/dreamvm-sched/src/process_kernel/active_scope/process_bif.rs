@@ -238,9 +238,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ));
                 let conversion = if value
                     && !self.process().flags.message_queue_data_off_heap
-                    && !self
-                        .process()
-                        .has_pending_message_queue_data_conversion()
+                    && !self.process().has_pending_message_queue_data_conversion()
                 {
                     Some(
                         self.process_mut()
@@ -2547,16 +2545,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let owner_nil = heap_scope.nil();
                 let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
                 let mut roles = [owner_nil; 4];
-                if heap_scope
-                    .unpack_built_tuple_into(built, &mut roles)
-                    .is_err()
-                {
-                    report_running_resident_stateless_build_retirement(
-                        retirement_incident,
-                        "calling-self-exit",
-                    );
-                    return Err(ResidentStatelessBifFailure::TerminalInstall);
-                }
+                let _literal_area_admissions =
+                    match heap_scope.unpack_built_tuple_into(built, &mut roles) {
+                        Ok(admissions) => admissions,
+                        Err(_) => {
+                            report_running_resident_stateless_build_retirement(
+                                retirement_incident,
+                                "calling-self-exit",
+                            );
+                            return Err(ResidentStatelessBifFailure::TerminalInstall);
+                        }
+                    };
                 installed[..4].copy_from_slice(&roles);
                 let exception = ResidentExceptionInstallMetadata::bif_exit_with_synthetic_frame()
                     .finish_installed(installed, owner_nil);

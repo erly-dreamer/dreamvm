@@ -72,13 +72,12 @@ use scope_build::CohortRootProjection;
 pub use scope_build::{
     OffVmOwnedTermBuildFailure, OffVmQualifiedOwnedTermBuildFailure,
     OffVmRecoverableOwnedTermBuildFailure, PreparedProcessRegionConsBuild,
-    PreparedProcessSameOwnerMessageConversion,
     PreparedProcessRegionRecordBuild, PreparedProcessRegionRootlessPidBuild,
     PreparedProcessRegionTermTailBuild, PreparedProcessRegionTermTailBuildTransfer,
-    ProcessBuiltTerm, ProcessBuiltTermCohort, ProcessBuiltTermCohortIter,
-    ProcessBuiltTupleProjectionRejection, ProcessDetachedReplyBuildFailure,
-    ProcessGraphCopyCommitLoan, ProcessRecoverableOwnedTermBuildFailure,
-    ProcessSameOwnerMessageConversionAttempt, ProcessSameOwnerMessageConversionFailure,
+    PreparedProcessSameOwnerMessageConversion, ProcessBuiltTerm, ProcessBuiltTermCohort,
+    ProcessBuiltTermCohortIter, ProcessBuiltTupleProjectionRejection,
+    ProcessDetachedReplyBuildFailure, ProcessGraphCopyCommitLoan,
+    ProcessLiteralAreaAdmissionCustody, ProcessRecoverableOwnedTermBuildFailure,
     ProcessRecoverableOwnedTermInstallFailure, ProcessRegionConsBuildAttempt,
     ProcessRegionConsBuildFailure, ProcessRegionConsGrowthFailure,
     ProcessRegionFragmentInstallPreparationFailure, ProcessRegionMapUpdatePointAttempt,
@@ -94,7 +93,8 @@ pub use scope_build::{
     ProcessRegionTermBuilder, ProcessRegionTermTailBuildAttempt, ProcessRegionTermTailBuildFailure,
     ProcessRegionTermTailInventoryFailure, ProcessRegionWritableAppendCommit,
     ProcessRegionWritableAppendFailure, ProcessRegionWritableAppendInstaller,
-    ProcessRegionWritableAppendPreparationFailure,
+    ProcessRegionWritableAppendPreparationFailure, ProcessSameOwnerMessageConversionAttempt,
+    ProcessSameOwnerMessageConversionFailure,
 };
 mod scope_detach;
 use scope_detach::ProcessOwnedTermCohortProjection;
@@ -406,6 +406,22 @@ impl ProcessTermScope<'_> {
             policy: &mut *self.policy,
             _thread_bound: core::marker::PhantomData,
         }
+    }
+
+    pub(super) fn prepare_shared_literal_area_admissions(
+        &mut self,
+        may_admit: bool,
+    ) -> Result<Option<scope_build::SharedLiteralAreaAdmissions>, RegionSetFragmentInstallFailure>
+    {
+        if !may_admit {
+            return Ok(None);
+        }
+        triomphe::Arc::try_new(std::cell::OnceCell::new())
+            .map(Some)
+            .map_err(|_| RegionSetFragmentInstallFailure {
+                rejection: dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure,
+                retirement_incident: false,
+            })
     }
 }
 

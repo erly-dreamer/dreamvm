@@ -8,16 +8,36 @@ use std::time::{Duration, Instant};
 const DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Work { Helper, Slot, Compute }
+enum Work {
+    Helper,
+    Slot,
+    Compute,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Occupancy { Empty, Queued, Claimed, Stream }
+enum Occupancy {
+    Empty,
+    Queued,
+    Claimed,
+    Stream,
+}
 #[derive(Debug, PartialEq, Eq)]
-enum Phase { Ready, Done, Retired, Failed }
+enum Phase {
+    Ready,
+    Done,
+    Retired,
+    Failed,
+}
 #[derive(Debug, PartialEq, Eq)]
-enum Command { Run, Finish, Stop }
+enum Command {
+    Run,
+    Finish,
+    Stop,
+}
 
 fn phase(events: &mpsc::Receiver<Phase>, expected: Phase, count: usize) {
-    for _ in 0..count { assert_eq!(events.recv_timeout(DEADLINE).unwrap(), expected); }
+    for _ in 0..count {
+        assert_eq!(events.recv_timeout(DEADLINE).unwrap(), expected);
+    }
 }
 fn command(commands: &mpsc::Receiver<Command>, expected: Command) {
     assert_eq!(commands.recv_timeout(DEADLINE).unwrap(), expected);
@@ -33,7 +53,10 @@ fn step(scheduler: &mut Scheduler, work: Work) {
         Work::Helper => scheduler.drive_pending_selected_os_signal(),
         Work::Slot => {
             let result = scheduler.run_one();
-            assert!(!matches!(result, crate::RunResult::Exception(..)), "{result:?}");
+            assert!(
+                !matches!(result, crate::RunResult::Exception(..)),
+                "{result:?}"
+            );
             std::hint::black_box(result);
         }
         Work::Compute => unreachable!(),
@@ -52,20 +75,29 @@ fn finish(scheduler: &mut Scheduler) {
 pub(crate) fn run_from_env() {
     let read = |key: &str| std::env::var(key).unwrap();
     let work = match read("DREAM_SIGNAL_WORK").as_str() {
-        "helper" => Work::Helper, "slot" => Work::Slot, "compute" => Work::Compute,
+        "helper" => Work::Helper,
+        "slot" => Work::Slot,
+        "compute" => Work::Compute,
         _ => panic!("unknown work"),
     };
     let occupancy = match read("DREAM_SIGNAL_OCCUPANCY").as_str() {
-        "empty" => Occupancy::Empty, "queued" => Occupancy::Queued,
-        "claimed" => Occupancy::Claimed, "stream" => Occupancy::Stream,
+        "empty" => Occupancy::Empty,
+        "queued" => Occupancy::Queued,
+        "claimed" => Occupancy::Claimed,
+        "stream" => Occupancy::Stream,
         _ => panic!("unknown occupancy"),
     };
     let server = match read("DREAM_SIGNAL_SERVER").as_str() {
-        "0" => false, "1" => true, _ => panic!("invalid server flag"),
+        "0" => false,
+        "1" => true,
+        _ => panic!("invalid server flag"),
     };
     let subscribers: usize = read("DREAM_SIGNAL_SUBSCRIBERS").parse().unwrap();
     let total: usize = read("DREAM_SIGNAL_TOTAL").parse().unwrap();
-    let cpus: Vec<usize> = read("DREAM_SIGNAL_CPUS").split(',').map(|s| s.parse().unwrap()).collect();
+    let cpus: Vec<usize> = read("DREAM_SIGNAL_CPUS")
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
     assert!(matches!(cpus.len(), 1 | 4));
     assert!(total > 0 && total <= 16_777_216 && total.is_multiple_of(cpus.len()));
     assert!(subscribers <= 8);
@@ -80,20 +112,30 @@ pub(crate) fn run_from_env() {
     if occupancy == Occupancy::Stream {
         assert!(allowed.is_set(6) && !cpus.contains(&6));
     }
-    let primary = Scheduler::new(dreamvm_atom_table::AtomTable::default(), dreamvm_bif_erlang::BifTable::new()).unwrap();
+    let primary = Scheduler::new(
+        dreamvm_atom_table::AtomTable::default(),
+        dreamvm_bif_erlang::BifTable::new(),
+    )
+    .unwrap();
     let inbox = Arc::clone(&primary.env.vm_registries.os_signal_inbox);
     inbox.set_server_delivery("sigterm", server);
     let schedulers = crate::SchedulerSet::build(primary, cpus.len()).into_schedulers();
     let published = AtomicBool::new(false);
     let count = total / cpus.len();
-    let event_count = match occupancy { Occupancy::Empty => 0, Occupancy::Claimed => 1, _ => total };
+    let event_count = match occupancy {
+        Occupancy::Empty => 0,
+        Occupancy::Claimed => 1,
+        _ => total,
+    };
     let (report, events) = mpsc::channel();
     let results = std::thread::scope(|scope| {
         let mut commands = Vec::new();
         let mut workers = Vec::new();
         for (index, (mut scheduler, &cpu)) in schedulers.into_iter().zip(&cpus).enumerate() {
-            let (send, control) = mpsc::channel(); commands.push(send);
-            let report = report.clone(); let published = &published;
+            let (send, control) = mpsc::channel();
+            commands.push(send);
+            let report = report.clone();
+            let published = &published;
             workers.push(scope.spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     pin(cpu);
@@ -178,25 +220,55 @@ pub(crate) fn run_from_env() {
         }
         drop(report);
         phase(&events, Phase::Ready, cpus.len());
-        let held = if occupancy == Occupancy::Claimed { inbox.push("sigterm"); Some(inbox.claim_front(None).unwrap().unwrap()) } else { None };
-        if occupancy == Occupancy::Queued { for _ in 0..total { inbox.push("sigterm"); } }
-        if occupancy != Occupancy::Stream { published.store(true, Ordering::Release); }
-        for command in &commands { command.send(Command::Run).unwrap(); }
+        let held = if occupancy == Occupancy::Claimed {
+            inbox.push("sigterm");
+            Some(inbox.claim_front(None).unwrap().unwrap())
+        } else {
+            None
+        };
+        if occupancy == Occupancy::Queued {
+            for _ in 0..total {
+                inbox.push("sigterm");
+            }
+        }
+        if occupancy != Occupancy::Stream {
+            published.store(true, Ordering::Release);
+        }
+        for command in &commands {
+            command.send(Command::Run).unwrap();
+        }
         if occupancy == Occupancy::Stream {
             pin(6);
-            for _ in 0..total { inbox.push("sigterm"); std::thread::yield_now(); }
+            for _ in 0..total {
+                inbox.push("sigterm");
+                std::thread::yield_now();
+            }
             published.store(true, Ordering::Release);
         }
         phase(&events, Phase::Done, cpus.len());
-        if occupancy != Occupancy::Claimed { assert!(!inbox.has_pending()); }
+        if occupancy != Occupancy::Claimed {
+            assert!(!inbox.has_pending());
+        }
         drop(held);
-        for command in &commands { command.send(Command::Finish).unwrap(); }
+        for command in &commands {
+            command.send(Command::Finish).unwrap();
+        }
         phase(&events, Phase::Retired, cpus.len());
         assert!(!inbox.has_pending());
-        for command in commands { command.send(Command::Stop).unwrap(); }
-        workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        for command in commands {
+            command.send(Command::Stop).unwrap();
+        }
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
     });
     let messages: usize = results.iter().map(|r| r.2).sum();
-    assert_eq!(messages, event_count * (subscribers * cpus.len() + usize::from(server)));
-    println!("library_test_cfg=false test_observability=false work={work:?} occupancy={occupancy:?} server={server} subscribers={subscribers} cpus={cpus:?} results={results:?} work_digest={total}:{messages}");
+    assert_eq!(
+        messages,
+        event_count * (subscribers * cpus.len() + usize::from(server))
+    );
+    println!(
+        "library_test_cfg=false test_observability=false work={work:?} occupancy={occupancy:?} server={server} subscribers={subscribers} cpus={cpus:?} results={results:?} work_digest={total}:{messages}"
+    );
 }

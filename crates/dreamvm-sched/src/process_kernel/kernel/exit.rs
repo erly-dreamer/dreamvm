@@ -4601,9 +4601,10 @@ impl ProcessKernel {
                 }
             };
             let (built, _objects, _words, retirement_incident) = commit.into_parts();
-            let reason = ExitReason::from_selected_process_build(&heap_scope, built);
+            let (reason, literal_area_admissions) =
+                ExitReason::from_selected_process_build(&heap_scope, built);
             drop(retained_zero_roots);
-            Ok(Some((reason, retirement_incident)))
+            Ok(Some((reason, literal_area_admissions, retirement_incident)))
         });
 
         match built {
@@ -4645,13 +4646,14 @@ impl ProcessKernel {
                 lease.finish_parked();
                 SelectedPendingBeamExit::Fatal
             }
-            Ok(Some((reason, retirement_incident))) => {
+            Ok(Some((reason, literal_area_admissions, retirement_incident))) => {
                 debug_assert!(owned.is_none());
                 debug_assert!(plan.is_none());
                 claim.commit_taskless();
                 lease.finish_parked();
                 SelectedPendingBeamExit::Ready {
                     reason,
+                    literal_area_admissions,
                     retirement_incident,
                 }
             }

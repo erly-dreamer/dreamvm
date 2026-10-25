@@ -8,7 +8,7 @@ fn candidate_workspace_custody_refuses_foreign_owner_and_round_trips_across_thre
     let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
     let sibling = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let word = external_word(1);
-    let qualification = Arc::new(());
+    let qualification = ModuleLiteralSourceQualification::new();
     let workspace = custody_candidate_workspace(&owner, &domain.lease, word, &qualification, 1);
 
     assert_foreign_owner_refusal(workspace.prepare_owner_transfer_storage(&sibling, &domain.lease));
@@ -64,7 +64,7 @@ fn candidate_workspace_custody_storage_must_match_the_converted_source() {
     let domain = Domain::new();
     let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
     let word = external_word(1);
-    let qualification = Arc::new(());
+    let qualification = ModuleLiteralSourceQualification::new();
     let two = custody_candidate_workspace(&owner, &domain.lease, word, &qualification, 2);
     let one = custody_candidate_workspace(&owner, &domain.lease, word, &qualification, 1);
     let storage_for_two = two
@@ -87,7 +87,7 @@ fn selection_batch_custody_refuses_foreign_owner_and_round_trips_across_threads(
     let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
     let sibling = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let word = external_word(1);
-    let qualification = Arc::new(());
+    let qualification = ModuleLiteralSourceQualification::new();
     let batch = custody_batch(&owner, &domain.lease, word, &qualification, 1);
 
     assert_foreign_owner_refusal(batch.prepare_owner_transfer_storage(&sibling, &domain.lease));
@@ -139,7 +139,7 @@ fn selection_batch_custody_storage_must_hold_the_converted_source() {
     let domain = Domain::new();
     let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
     let word = external_word(1);
-    let qualification = Arc::new(());
+    let qualification = ModuleLiteralSourceQualification::new();
     let small = custody_batch(&owner, &domain.lease, word, &qualification, 0);
     let large = custody_batch(&owner, &domain.lease, word, &qualification, 1);
     let storage_for_small = small

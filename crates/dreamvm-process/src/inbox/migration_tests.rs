@@ -1212,6 +1212,7 @@ fn message_postcommit(
                 final_state,
                 data_mode: InboxMessageDataMode::OnHeap,
                 priority_marker_scan,
+                literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
             },
             entry: InboxEntry::Message {
                 term: dreamvm_term::execution_word_proof()

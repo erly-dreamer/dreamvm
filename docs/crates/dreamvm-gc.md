@@ -122,6 +122,15 @@ callable code owner or original backing pin. Fitting direct imports remain
 nonmoving; a capacity miss retains the prepared source for installation under
 the complete moving inventory.
 
+An import commit carries move-only admissions for each exact literal area it
+borrowed. Fused owned-term and module-literal builders reserve shared output
+custody before the RegionSet swap, so split cohort values can outlive their
+iterator without losing the claim. Direct module-literal batch outputs use the
+same preallocated cohort custody. Tuple unpack returns its move-only custody
+to the caller, which keeps it through the actual root or holder publication.
+The claims are transient output custody, not process-heap or process-header
+state.
+
 ## Ownership and roots
 
 Each process owns one `ProcessHeap`. Only its scheduler owner may mutate or

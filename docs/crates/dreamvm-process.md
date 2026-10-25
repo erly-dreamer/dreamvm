@@ -92,6 +92,14 @@ process-limit error. Accepted births carry the same permit through target
 acknowledgement and metadata publication before opcode eligibility. Terminal
 takeover cannot split that publication.
 
+Private direct BEAM and Fiber argument installs move successful cohort
+admissions into `ReservedProcess` inside their purpose-specific heap scope.
+Native startup dictionary builds retain the same custody even when later
+startup work reports an error. `into_runtime_admission` moves it into the
+one-shot PID publication owner, which releases it after visibility or after
+the candidate heap has rolled back. Same-PID apply preparation carries custody
+beside its prepared `Task` until the scheduler installs or discards that task.
+
 Production fenced owner transfer admits ordinary BEAM tasks and pending BEAM
 spawn plans. It moves the complete original process, heap and BEAM Task,
 including admitted generated continuation state, together with its inbox,
@@ -143,6 +151,11 @@ permanent failure seals admission and retires that source and its suffix
 outside ingress locks. Caller exit does not revoke accepted delivery, while
 receiver exit retains no-delivery semantics. Native/socket producers must
 reserve their delivery before committing descriptor mutations.
+
+An installed borrowed-literal message keeps its admissions in the existing
+publication credit beside the original inbox entry. The credit releases them
+after the entry is appended, or after a stale postcommit event drops the
+unqueued entry and completes cancellation.
 
 Sends changing between local and routed paths reconcile older work in the
 same sender-target lane first. They need not drain unrelated senders. A
@@ -472,6 +485,11 @@ credit. Physical capacity plus actual Fragment extent counts once.
 Current safe heap observation sums published core/buffer/cold-vector extents
 and retained payload allocations; it is not coallocated-header geometry,
 allocator usable size or a VM-wide total.
+
+Mailbox graph-copy admissions remain on the original message or signal
+publication credit through its actual Inbox append or cancellation. Postcommit
+cancellation drops the unpublished entry before returning the credit's claims;
+successful publication releases them after the Inbox authority has returned.
 
 Retired literal areas use one accepted internal-task owner and one captured
 target generation. The release signal snapshots the visible SameOwner,

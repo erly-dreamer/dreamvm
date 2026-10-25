@@ -3763,7 +3763,7 @@ pub(super) fn relocate_direct_map_allocation(
     Ok(Some(end))
 }
 
-fn rewrite_relocated_direct_map_field(
+pub(super) fn rewrite_relocated_direct_map_field(
     source: &LiveB5Source<'_>,
     field: DirectMapAllocationField,
     destination: &RegionSetCore,

@@ -1242,9 +1242,10 @@ impl ProcessKernel {
                     })
                     .expect("selected spawn register capacity was reserved before source transit");
                 drop(retained_zero_roots);
-                if projection.is_err() {
-                    return SelectedPendingBeamBuild::Fatal;
-                }
+                let literal_area_admissions = match projection {
+                    Ok(admissions) => admissions,
+                    Err(_) => return SelectedPendingBeamBuild::Fatal,
+                };
                 if let Some(label) = label {
                     let metadata = inherited_metadata
                         .take()
@@ -1263,6 +1264,7 @@ impl ProcessKernel {
                 interp.ip = entry_ip;
                 SelectedPendingBeamBuild::Ready {
                     interp,
+                    literal_area_admissions,
                     retirement_incident,
                 }
             },
@@ -1308,6 +1310,7 @@ impl ProcessKernel {
             }
             SelectedPendingBeamBuild::Ready {
                 interp,
+                literal_area_admissions,
                 retirement_incident,
             } => {
                 debug_assert!(owned.is_none());
@@ -1328,6 +1331,7 @@ impl ProcessKernel {
                     task_storage,
                     task,
                 ));
+                drop(literal_area_admissions);
                 publish_external(activation, &lease.process().status);
                 if lease.process().status == ProcessStatus::Suspended {
                     lease.finish_parked();

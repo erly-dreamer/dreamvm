@@ -115,13 +115,17 @@ impl ProcessKernel {
             let expected = usize::from(label.is_some()) + 1;
             assert_eq!(cohort.len(), expected);
             let mut roots = [heap_scope.nil(); 2];
-            for (index, output) in cohort.into_values().enumerate() {
+            let mut outputs = cohort.into_values();
+            for (index, mut output) in outputs.by_ref().enumerate() {
                 assert!(index < expected);
+                let _literal_area_admissions = output.take_literal_area_admission_custody();
                 output.publish_into(&mut roots[index]);
             }
             carrier.commit_copy(roots[0], label.map(|_| roots[1]), fragment_span, prepared);
-            Ok(process
-                .commit_message_queue_data_conversion_candidate(candidate, copied_semantic_words))
+            let step = process
+                .commit_message_queue_data_conversion_candidate(candidate, copied_semantic_words);
+            drop(outputs);
+            Ok(step)
         });
         lease
             .restore_origin()
@@ -2072,12 +2076,9 @@ impl ProcessKernel {
                 };
                 let (built, _objects, _words, retirement_incident) = commit.into_parts();
                 let mut output = [heap_scope.nil()];
-                if heap_scope
+                let _literal_area_admissions = heap_scope
                     .unpack_built_tuple_into_slice(built, &mut output)
-                    .is_err()
-                {
-                    panic!("one signal fold selects its single-message tuple");
-                }
+                    .unwrap_or_else(|_| panic!("one signal fold selects its single-message tuple"));
                 retained_zero_roots.retain();
                 // End the inventory loan before publishing into the resident.
                 #[allow(clippy::drop_non_drop)]

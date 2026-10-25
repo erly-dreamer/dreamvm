@@ -748,11 +748,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 match attempt {
                     Ok(Ok(built)) => {
                         let mut result = heap_scope.nil();
+                        let mut built = built;
+                        let literal_area_admissions = built.take_literal_area_admission_custody();
                         built.publish_into(&mut result);
-                        match task.interp.finish_persistent_term_result(&request, result) {
+                        let terminal = task.interp.finish_persistent_term_result(&request, result);
+                        let outcome = match terminal {
                             Ok(()) => RunningResidentMaterialization::Installed,
                             Err(failure) => abort(task, request, failure),
-                        }
+                        };
+                        drop(literal_area_admissions);
+                        outcome
                     }
                     Ok(Err(Failure::RootInventory | Failure::Allocation)) | Err(_) => {
                         let owned = owned.take().expect("a retry retains its owned roles");
@@ -2177,16 +2182,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 match attempt {
                     Ok(Ok(built)) => {
                         let mut result = heap_scope.nil();
+                        let mut built = built;
+                        let literal_area_admissions = built.take_literal_area_admission_custody();
                         built.publish_into(&mut result);
                         let finished = if candidate {
                             task.interp.finish_ets_candidate_import(&request, result)
                         } else {
                             task.interp.finish_ets_import_result(&request, result)
                         };
-                        match finished {
+                        let outcome = match finished {
                             Ok(()) => RunningResidentMaterialization::Installed,
                             Err(failure) => abort(task, request, failure),
-                        }
+                        };
+                        drop(literal_area_admissions);
+                        outcome
                     }
                     Ok(Err(Failure::RootInventory | Failure::Allocation)) | Err(_) => {
                         let owned = owned.take().expect("an ETS retry retains its owned roles");
@@ -2948,7 +2957,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let settled = heap_scope
                 .unpack_built_tuple_into_slice(built.built, &mut roles)
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
-                .and_then(|()| {
+                .and_then(|_literal_area_admissions| {
                     let mut installed = [nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
                     installed[..2].copy_from_slice(&roles);
                     let exception =
@@ -4192,7 +4201,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         region_published = true;
                         let owner_nil = heap_scope.nil();
                         let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
-                        heap_scope
+                        let _literal_area_admissions = heap_scope
                             .unpack_built_tuple_into_slice(
                                 built,
                                 &mut installed[..metadata.term_count()],
@@ -4509,16 +4518,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         } else {
                             5
                         };
-                        if heap_scope
+                        let _literal_area_admissions = match heap_scope
                             .unpack_built_tuple_into_slice(built, &mut roles[..role_count])
-                            .is_err()
                         {
-                            report_running_resident_stateless_build_retirement(
-                                retirement_incident,
-                                "ordinary-exception",
-                            );
-                            return Err(ResidentStatelessBifFailure::TerminalInstall);
-                        }
+                            Ok(admissions) => admissions,
+                            Err(_) => {
+                                report_running_resident_stateless_build_retirement(
+                                    retirement_incident,
+                                    "ordinary-exception",
+                                );
+                                return Err(ResidentStatelessBifFailure::TerminalInstall);
+                            }
+                        };
                         installed[..role_count].copy_from_slice(&roles[..role_count]);
                         #[cfg(feature = "test-observability")]
                         if map_size_badmap_once_terminal {

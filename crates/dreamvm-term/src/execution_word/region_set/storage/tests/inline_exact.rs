@@ -1150,14 +1150,19 @@ fn wide_flat_equality_prepares_each_atom_permutation_once() {
                                 .with_tuple_element(index, |flat| {
                                     let source = flat.semantic_source().unwrap();
                                     let SemanticValue::Object(LiveSemanticObject::Resident(
-                                        LiveResidentSemanticObject::Descriptor(reference),
+                                        LiveResidentSemanticObject::Direct { space, start },
                                     )) = source.root_value().unwrap()
                                     else {
-                                        panic!("native Flat descriptor");
+                                        panic!("native Flat map is a direct allocation");
                                     };
                                     assert_eq!(
-                                        reference.kind,
-                                        DescriptorRecordKind::ResidentFlatMap
+                                        DirectMapAllocationView::at(&source.source, space, start)
+                                            .unwrap()
+                                            .unwrap()
+                                            .kind(),
+                                        DirectMapAllocationKind::FlatMap {
+                                            pair_count: keys.len()
+                                        }
                                     );
                                     let before =
                                         super::super::exact_equality::wide_flat_preparations();

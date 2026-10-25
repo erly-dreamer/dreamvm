@@ -503,7 +503,8 @@ pub(super) fn record_heap_copy_admission_rejection(
             | FragmentHeapCopyBindingRejection::ScopeEpochExhausted,
         ) => None,
         FragmentHeapCopyAdmissionRejection::SourceVmMismatch
-        | FragmentHeapCopyAdmissionRejection::SourceVmTerminal => None,
+        | FragmentHeapCopyAdmissionRejection::SourceVmTerminal
+        | FragmentHeapCopyAdmissionRejection::LiteralAreaAdmissionOverflow => None,
         FragmentHeapCopyAdmissionRejection::AccountingPanicked => Some((
             &counters.heap_copy_accounting_panics,
             "Fragment heap-copy admission panic",

@@ -695,6 +695,7 @@ pub(super) struct ResidentSignalPublicationCredit {
     pub(super) reservation: InboxPublicationReservation,
     after_signal_count: usize,
     pub(super) final_state: InboxPublicationSnapshot,
+    pub(super) literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
 }
 
 #[derive(Debug)]
@@ -796,6 +797,7 @@ pub(super) struct ResidentInboxPublicationCredit {
     pub(super) final_state: InboxPublicationSnapshot,
     pub(super) data_mode: InboxMessageDataMode,
     pub(super) priority_marker_scan: Option<InboxPriorityMessageMarkerScan>,
+    pub(super) literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
 }
 
 /// Allocation-complete slot for one scheduler-built mailbox message.
@@ -819,8 +821,8 @@ pub struct InboxMessageInsertionReservation {
 #[doc(hidden)]
 #[must_use = "a prepared owner-local message must publish or cancel"]
 pub struct PreparedOwnerLocalDirectMessage {
-    reservation: InboxMessageInsertionReservation,
     payload: ExecutionWord,
+    reservation: InboxMessageInsertionReservation,
     installed: bool,
     fragment_words: u32,
     fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
@@ -863,10 +865,12 @@ impl PreparedOwnerLocalDirectMessage {
             .into_cohort_and_fragment_span()
             .expect("one root is an output cohort");
         self.fragment_span = source;
-        let value = cohort
+        let mut value = cohort
             .into_values()
             .next()
             .expect("one copied payload has one output");
+        self.reservation.credit.literal_area_admissions =
+            value.take_literal_area_admission_custody();
         value.publish_into(&mut self.payload);
         self.installed = true;
         Ok(())
@@ -947,11 +951,9 @@ impl PreparedOwnerLocalAliasSignal<'_> {
             pending_fragment_spans: _,
         } = self;
         let mut root = dreamvm_term::execution_word_proof().non_value();
-        cohort
-            .into_values()
-            .next()
-            .expect("one copied output")
-            .publish_into(&mut root);
+        let mut value = cohort.into_values().next().expect("one copied output");
+        credit.literal_area_admissions = value.take_literal_area_admission_custody();
+        value.publish_into(&mut root);
         assert_eq!(
             fragment_span.is_some(),
             fragment_words != 0,
@@ -970,16 +972,17 @@ impl PreparedOwnerLocalAliasSignal<'_> {
         message_data.fragment_words = fragment_words;
         message_data.fragment_span = fragment_span;
         credit.reservation.arm_postcommit();
-        let (incident, priority_insert_count_units) = inbox
+        let (incident, priority_insert_count_units, literal_area_admissions) = inbox
             .publish_scheduler_resident_inbox_postcommit(
                 SchedulerResidentInboxPostcommitPublication {
-                    kind: SchedulerResidentInboxPostcommitKind::Signal { credit, signal },
+                    kind: SchedulerResidentInboxPostcommitKind::Signal { signal, credit },
                     retirement_incident: false,
                     _thread_bound: std::marker::PhantomData,
                 },
             );
         assert_eq!(priority_insert_count_units, 0);
         assert!(!incident, "a lexical alias copy retires no imported source");
+        drop(literal_area_admissions);
         Ok(())
     }
 }
@@ -992,6 +995,20 @@ impl InboxMessageInsertionReservation {
             priority: self.priority,
             epoch: self.credit.reservation.epoch,
         }
+    }
+
+    /// Retain imported literal-area claims through this reserved message's
+    /// publication or cancellation.
+    #[doc(hidden)]
+    pub fn retain_literal_area_admissions(
+        &mut self,
+        admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
+    ) {
+        assert!(
+            self.credit.literal_area_admissions.is_empty(),
+            "one Inbox reservation retains literal-area custody once"
+        );
+        self.credit.literal_area_admissions = admissions;
     }
 
     /// Add a checked candidate-term reference to the prepublication marker
@@ -1032,16 +1049,16 @@ impl PrevalidatedResidentInboxPublication {
 #[derive(Debug)]
 pub(super) enum SchedulerResidentInboxPostcommitKind {
     Message {
-        credit: ResidentInboxPublicationCredit,
         entry: InboxEntry,
+        credit: ResidentInboxPublicationCredit,
         priority: bool,
         from: Option<dreamvm_resources::SelectedMessageFrom>,
         event_generation: Option<crate::SeqTraceGenerationStamp>,
         same_owner_arrival: Option<SameOwnerInboxArrival>,
     },
     Signal {
-        credit: ResidentSignalPublicationCredit,
         signal: Box<Signal>,
+        credit: ResidentSignalPublicationCredit,
     },
 }
 
@@ -1113,7 +1130,13 @@ impl PreparedSchedulerResidentInboxPostcommitPublication<'_> {
     #[doc(hidden)]
     pub fn publish(self) -> (bool, u64) {
         let Self { inbox, publication } = self;
-        inbox.publish_scheduler_resident_inbox_postcommit(publication)
+        let (incident, priority_insert_count_units, literal_area_admissions) =
+            inbox.publish_scheduler_resident_inbox_postcommit(publication);
+        // The inbox has appended the original word, or canceled it after
+        // dropping its unqueued entry. Release source admission after the
+        // mutable publication authority has returned.
+        drop(literal_area_admissions);
+        (incident, priority_insert_count_units)
     }
 }
 
@@ -1586,6 +1609,7 @@ impl PrevalidatedResidentInboxPublication {
         };
         let mut fragment_words = 0usize;
         let mut fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan> = None;
+        let mut literal_area_admissions = dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
         let mut marker_scan = credit.priority_marker_scan;
         let retirement_incident = match source {
             ResidentStagedMessageSource::NativeRecipe(recipe) => {
@@ -1631,7 +1655,8 @@ impl PrevalidatedResidentInboxPublication {
                 let commit = installer
                     .install()
                     .map_err(ResidentInboxPublicationInstallFailure::Install)?;
-                let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                let (mut built, _objects, _words, retirement_incident) = commit.into_parts();
+                literal_area_admissions = built.take_literal_area_admission_custody();
                 built.publish_into(&mut payload);
                 if priority {
                     match heap.with_term_ref(payload, |term| {
@@ -1712,7 +1737,7 @@ impl PrevalidatedResidentInboxPublication {
                         priority.then_some(&mut ref_event as &mut dyn FnMut([u32; 3])),
                     )
                 };
-                let commit = match fast_install {
+                let mut commit = match fast_install {
                     Ok(Ok(Some(commit))) => commit,
                     Ok(Ok(None)) => {
                         let installer = match heap.prepare_guarded_owned_term_import_batch_install(
@@ -1838,11 +1863,16 @@ impl PrevalidatedResidentInboxPublication {
                 }
                 fragment_words = commit.fragment_words;
                 fragment_span = commit.fragment_span;
+                literal_area_admissions =
+                    dreamvm_gc::ProcessLiteralAreaAdmissionCustody::from_owned(std::mem::take(
+                        &mut commit.literal_area_admissions,
+                    ));
                 credit.priority_marker_scan = marker_scan;
                 commit.retirement_incident
             }
         };
         credit.priority_marker_scan = marker_scan;
+        credit.literal_area_admissions = literal_area_admissions;
         let publication_epoch = credit.reservation.epoch;
         let data_mode = credit.data_mode;
         credit.reservation.arm_postcommit();
@@ -1949,7 +1979,8 @@ impl<Parts: ResidentBuiltTermParts> PrevalidatedResidentBuiltTermPublication<Par
         let commit = installer
             .install()
             .map_err(ResidentInboxPublicationInstallFailure::Install)?;
-        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+        let (mut built, _objects, _words, retirement_incident) = commit.into_parts();
+        let literal_area_admissions = built.take_literal_area_admission_custody();
         built.publish_into(&mut output);
         let InboxMessageInsertionReservation {
             mut credit,
@@ -1964,6 +1995,7 @@ impl<Parts: ResidentBuiltTermParts> PrevalidatedResidentBuiltTermPublication<Par
             monitor_down.is_none(),
             "a built-term publication cannot consume monitor-DOWN reservation authority"
         );
+        credit.literal_area_admissions = literal_area_admissions;
         let publication_epoch = credit.reservation.epoch;
         let data_mode = credit.data_mode;
         credit.reservation.arm_postcommit();
@@ -3441,8 +3473,8 @@ impl Inbox {
             data_mode,
         )?;
         Ok(PreparedOwnerLocalDirectMessage {
-            reservation,
             payload: placeholder,
+            reservation,
             installed: false,
             fragment_words: 0,
             fragment_span: None,
@@ -3479,6 +3511,7 @@ impl Inbox {
             reservation: reservation.seal(snapshot),
             after_signal_count,
             final_state,
+            literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
         })
     }
 
@@ -3514,6 +3547,7 @@ impl Inbox {
             final_state,
             data_mode,
             priority_marker_scan: priority.then(|| self.prepare_priority_message_marker_scan()),
+            literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
         })
     }
 
@@ -4458,13 +4492,14 @@ impl Inbox {
     fn publish_scheduler_resident_inbox_postcommit(
         &mut self,
         publication: SchedulerResidentInboxPostcommitPublication,
-    ) -> (bool, u64) {
+    ) -> (bool, u64, dreamvm_gc::ProcessLiteralAreaAdmissionCustody) {
         let SchedulerResidentInboxPostcommitPublication {
             kind,
             retirement_incident,
             _thread_bound: _,
         } = publication;
         let mut priority_insert_count_units = 0;
+        let mut literal_area_admissions = dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
         let final_state = match kind {
             SchedulerResidentInboxPostcommitKind::Message {
                 credit,
@@ -4498,7 +4533,8 @@ impl Inbox {
                     // publication seat without applying the insertion counts.
                     credit.reservation.finish();
                     drop(entry);
-                    return (retirement_incident, 0);
+                    literal_area_admissions = std::mem::take(&mut credit.literal_area_admissions);
+                    return (retirement_incident, 0, literal_area_admissions);
                 }
                 if let (Some(service), InboxEntry::Message { token, .. }) =
                     (&self.seq_trace_generation, &mut entry)
@@ -4532,6 +4568,7 @@ impl Inbox {
                 self.add_queued_fragment_words(fragment_words, data_mode);
                 let final_state = credit.final_state;
                 credit.reservation.finish();
+                literal_area_admissions = std::mem::take(&mut credit.literal_area_admissions);
                 final_state
             }
             SchedulerResidentInboxPostcommitKind::Signal { credit, mut signal } => {
@@ -4578,6 +4615,7 @@ impl Inbox {
                 }
                 let final_state = credit.final_state;
                 credit.reservation.finish();
+                literal_area_admissions = std::mem::take(&mut credit.literal_area_admissions);
                 final_state
             }
         };
@@ -4592,7 +4630,11 @@ impl Inbox {
         self.signal_count = final_state.signal_count;
         self.signal_floor = final_state.signal_floor;
         self.removals = final_state.removals;
-        (retirement_incident, priority_insert_count_units)
+        (
+            retirement_incident,
+            priority_insert_count_units,
+            literal_area_admissions,
+        )
     }
 
     pub(super) fn validate_resident_mailbox_await_candidate(

@@ -87,7 +87,7 @@ fn shared_copy_words_tuples_and_shared_tuples() {
 }
 
 #[test]
-fn shared_copy_words_flat_maps_share_key_tuple() {
+fn independent_flat_maps_keep_distinct_key_tuples() {
     let (shared, flat) = build_and_measure(|b| {
         let k1 = b.small(1)?;
         let k2 = b.small(2)?;
@@ -101,11 +101,97 @@ fn shared_copy_words_flat_maps_share_key_tuple() {
     });
     // Tuple: 3 words.
     // M1: 3 + 2 (container) + 1 + 2 (keys) = 8 words.
-    // M2: 3 + 2 (container) = 5 words (keys shared and deduplicated).
-    // Total shared: 3 + 8 + 5 = 16 words.
+    // M2 has its own independently constructed keys tuple as well.
+    // Equal keys alone do not establish shared allocation identity.
+    // Total shared: 3 + 8 + 8 = 19 words.
     // Flat: 3 + 8 + 8 = 19 words.
-    assert_eq!(shared, 16);
+    assert_eq!(shared, 19);
     assert_eq!(flat, 19);
+}
+
+#[test]
+fn flat_replacement_shared_size_counts_its_original_keys_tuple_once() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let original = PreparedTermBuildPlan::build(0, |builder, _| {
+        let key1 = builder.small(1)?;
+        let key2 = builder.small(2)?;
+        let value1 = builder.small(10)?;
+        let value2 = builder.small(20)?;
+        let map = builder
+            .canonical_map_from_destination_ordered_roots(&[(key1, value1), (key2, value2)])?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let original = owner
+        .install_prepared_term_build(&domain.lease, Box::new([]), base, original)
+        .unwrap()
+        .exported_root;
+    let key = ExecutionWord::small(1).unwrap();
+    let value = ExecutionWord::small(30).unwrap();
+    let receipt = owner
+        .prepare_map_update_point_receipt(
+            &domain.lease,
+            1,
+            0,
+            original,
+            1,
+            key,
+            2,
+            value,
+            0,
+            PreparedMapUpdatePointRoute::FlatReplace {
+                pair: 0,
+                pair_count: 2,
+            },
+        )
+        .unwrap();
+    let RegionSetMapUpdatePointCommit::Changed {
+        rewritten_existing_roots: roots,
+        ..
+    } = owner
+        .install_prepared_map_update_point_with_binary_baseline(
+            &domain.lease,
+            1,
+            Box::new([original, key, value, original]),
+            receipt,
+            None,
+            base,
+        )
+        .unwrap()
+    else {
+        panic!("the changed value produces a replacement map");
+    };
+    let pair = PreparedTermBuildPlan::build(2, |builder, roots| {
+        let original = builder.existing(roots.get(0).unwrap())?;
+        let replacement = builder.existing(roots.get(1).unwrap())?;
+        let pair = builder.tuple(&[original, replacement])?;
+        builder.select_result(pair)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([0, 1])).unwrap(),
+    )
+    .unwrap();
+    let pair = owner
+        .install_prepared_term_build(&domain.lease, Box::new([roots[3], roots[0]]), base, pair)
+        .unwrap()
+        .exported_root;
+    owner
+        .with_owner_term_ref(pair, |term| {
+            // Two five-word map heads, one three-word keys tuple, and the pair.
+            assert_eq!(term.shared_copy_words(), Ok(16));
+            assert_eq!(term.flat_copy_words(), Ok(19));
+        })
+        .unwrap();
 }
 
 #[test]

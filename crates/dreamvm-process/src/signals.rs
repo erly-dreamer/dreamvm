@@ -114,11 +114,15 @@ impl ExitReason {
     #[doc(hidden)]
     pub fn from_selected_process_build(
         scope: &dreamvm_gc::ProcessTermScope<'_>,
-        built: dreamvm_gc::ProcessBuiltTerm,
-    ) -> Self {
+        mut built: dreamvm_gc::ProcessBuiltTerm,
+    ) -> (Self, dreamvm_gc::ProcessLiteralAreaAdmissionCustody) {
+        let literal_area_admissions = built.take_literal_area_admission_custody();
         let mut word = scope.non_value();
         built.publish_into(&mut word);
-        Self::Abnormal(ResidentSignalRoot::unpublished(word))
+        (
+            Self::Abnormal(ResidentSignalRoot::unpublished(word)),
+            literal_area_admissions,
+        )
     }
 
     /// Visit the resident root retained by one arbitrary selected reason.

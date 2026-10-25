@@ -437,7 +437,7 @@ impl ProcessImpl {
     pub fn publish_init_config_fd(
         &mut self,
         target: PreparedResidentStatelessBifTarget,
-        terminal: dreamvm_gc::ProcessBuiltTerm,
+        mut terminal: dreamvm_gc::ProcessBuiltTerm,
     ) -> Result<(bool, bool), ResidentStatelessBifFailure> {
         use selected_config_fd::ConfigFdCacheFailure as CacheFailure;
         let call = self.config_fd_call_mut(target)?;
@@ -459,6 +459,7 @@ impl ProcessImpl {
         }
         .ok_or(ResidentStatelessBifFailure::StaleRequest)?
         .clone();
+        let literal_area_admissions = terminal.take_literal_area_admission_custody();
         let classify = |failure| match failure {
             CacheFailure::Capacity => ResidentStatelessBifFailure::HolderAllocation,
             CacheFailure::ForeignVm => ResidentStatelessBifFailure::ForeignOperand,
@@ -507,6 +508,7 @@ impl ProcessImpl {
         self.resident_map_update = None;
         let retirement_incident =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(displaced))).is_err();
+        drop(literal_area_admissions);
         Ok((true, retirement_incident))
     }
 
@@ -737,7 +739,7 @@ impl ProcessImpl {
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        scope
+        let _literal_area_admissions = scope
             .unpack_built_tuple_into_slice(built, &mut holder.roots[..3])
             .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
         holder.completion = ResidentMapUpdateCompletion::InitConfigFd {

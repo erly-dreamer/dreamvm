@@ -454,13 +454,12 @@ mod selected_ets_owner_transfer_tests {
             handle,
             dreamvm_ets::ResidentEtsPublicHandle::Anonymous(_)
         ));
-        let recipe =
-            dreamvm_nif::EncodeRecipe::try_from_owned(SelectedEtsOwnerTransferEvent {
-                handle,
-                previous_owner,
-                data,
-            })
-            .unwrap_or_else(|_| panic!("the exact transfer source must encode"));
+        let recipe = dreamvm_nif::EncodeRecipe::try_from_owned(SelectedEtsOwnerTransferEvent {
+            handle,
+            previous_owner,
+            data,
+        })
+        .unwrap_or_else(|_| panic!("the exact transfer source must encode"));
         let (roles, _plan) = recipe.into_parts();
         assert_eq!(roles.len(), 1);
         assert_eq!(

@@ -1093,9 +1093,22 @@ impl HamtFragmentDomain {
         };
         let proof = execution_word_proof();
         let segment = SegmentId::new(1).unwrap();
-        let words_per_map = if kind == ObjectKind::FlatMap { 6 } else { 3 };
+        let hamt_layout = if kind == ObjectKind::HamtMap {
+            let hash_source = PersistentMapStore::new_dynamic(self.vm.clone());
+            let hash = hash_source
+                .map_update_hash_for_test(&persistent_small(0))
+                .unwrap();
+            Some(
+                crate::execution_word::hamt_layout::build_hamt_route_layout(&[hash], &[0]).unwrap(),
+            )
+        } else {
+            None
+        };
+        let words_per_map = hamt_layout
+            .as_ref()
+            .map_or(6, |layout| layout.physical_words);
         let mut words = Vec::with_capacity(depth * words_per_map);
-        let mut starts = Vec::with_capacity(depth);
+        let mut starts = Vec::with_capacity(depth * 2);
         for index in 0..depth {
             let offset = index * words_per_map;
             if kind == ObjectKind::FlatMap {
@@ -1132,21 +1145,48 @@ impl HamtFragmentDomain {
                     );
                 }
             } else {
+                let layout = hamt_layout.as_ref().unwrap();
+                let leaf_offset = match layout.children.first().unwrap() {
+                    crate::execution_word::hamt_layout::HamtRouteNode::Leaf { offset, .. } => {
+                        *offset
+                    }
+                    _ => unreachable!("one map pair has one leaf child"),
+                };
+                let leaf_offset = offset + leaf_offset;
+                let head_offset = offset + layout.head_offset;
+                starts.push(FragmentObjectStart::private_map_from_region_set_detach(
+                    WordOffset::new(u64::try_from(leaf_offset).unwrap()).unwrap(),
+                    FragmentObjectShape::Cons,
+                ));
                 starts.push(proof.fragment_object_start(
-                    WordOffset::new(u64::try_from(offset).unwrap()).unwrap(),
+                    WordOffset::new(u64::try_from(head_offset).unwrap()).unwrap(),
                     shape,
                 ));
-                words.push(proof.fragment_header(kind, 2).unwrap());
-                words.push(proof.fragment_small(0).unwrap());
-                if index + 1 == depth {
-                    words.push(proof.fragment_small(91).unwrap());
+                words.resize(offset + words_per_map, proof.fragment_nil());
+                words[leaf_offset] = proof.fragment_small(0).unwrap();
+                words[leaf_offset + 1] = if index + 1 == depth {
+                    proof.fragment_small(91).unwrap()
                 } else {
-                    words.push(proof.fragment_local(
+                    proof.fragment_local(
                         FragmentReferenceKind::Boxed,
                         segment,
-                        WordOffset::new(u64::try_from(offset + words_per_map).unwrap()).unwrap(),
-                    ));
-                }
+                        WordOffset::new(
+                            u64::try_from((index + 1) * words_per_map + layout.head_offset)
+                                .unwrap(),
+                        )
+                        .unwrap(),
+                    )
+                };
+                words[head_offset] = proof
+                    .fragment_header(kind, u64::try_from(layout.children.len() + 2).unwrap())
+                    .unwrap();
+                words[head_offset + 1] = proof.fragment_small(i64::from(layout.bitmap)).unwrap();
+                words[head_offset + 2] = proof.fragment_small(1).unwrap();
+                words[head_offset + 3] = proof.fragment_local(
+                    FragmentReferenceKind::Cons,
+                    segment,
+                    WordOffset::new(u64::try_from(leaf_offset).unwrap()).unwrap(),
+                );
             }
         }
         let structural = proof.structural_fragment_segment(
@@ -1155,10 +1195,15 @@ impl HamtFragmentDomain {
             words,
             starts,
         );
+        let root_offset = if kind == ObjectKind::FlatMap {
+            2
+        } else {
+            hamt_layout.as_ref().unwrap().head_offset
+        };
         let root = proof.fragment_root_location(
             FragmentRootShape::Boxed,
             segment,
-            WordOffset::new(if kind == ObjectKind::FlatMap { 2 } else { 0 }).unwrap(),
+            WordOffset::new(u64::try_from(root_offset).unwrap()).unwrap(),
         );
         let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
         let drop_probe = Arc::new(());
@@ -1383,7 +1428,7 @@ impl HamtFragmentDomain {
             .unwrap_or_else(|_| panic!("fixture MagicRef owner must capture"));
         let mut manifest = self.fragment_domain.begin_manifest().unwrap();
         let id = manifest
-            .acquire_magic(&source, segment, WordOffset::new(6).unwrap())
+            .acquire_magic(&source, segment, WordOffset::new(7).unwrap())
             .unwrap();
         drop(source);
         let magic = proof.fragment_local(
@@ -3414,83 +3459,93 @@ fn fused_tuple_update_relocates_existing_compound_roots_once() {
                 TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([0])).unwrap(),
             )
             .unwrap();
-            let commit = if inject_refusal {
-                let (prepared, rejection) = owner
-                    .try_install_shared_literal_record_build(
-                        &domain.lease,
-                        &roots,
-                        prepared,
-                        RegionSetFragmentInstallVHeapBase::default(),
-                        |_| {},
-                        OwnedTermImportBatchFaultSelector::selected(
+            let prepared = if inject_refusal {
+                let prepared = match owner.try_install_shared_literal_record_build(
+                    &domain.lease,
+                    &roots,
+                    prepared,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    |_| {},
+                    OwnedTermImportBatchFaultSelector::selected(
+                        OwnedTermImportBatchFaultPoint::Copy(
+                            FragmentHeapCopyFaultPoint::BeforeSwap,
+                        ),
+                    ),
+                ) {
+                    Ok(Err(prepared)) => prepared,
+                    Ok(Ok(_)) => panic!("the record writer cannot publish area-capable inputs"),
+                    Err((_, rejection)) => {
+                        panic!("the record attempt must retain this prepared area: {rejection:?}")
+                    }
+                };
+                assert_eq!(owner_projection_state(&owner), before);
+
+                let faulted = PreparedTermBuildPlan::build(3, |builder, roles| {
+                    let source = builder.existing(roles.get(0).unwrap())?;
+                    let left = builder.existing(roles.get(1).unwrap())?;
+                    let right = builder.existing(roles.get(2).unwrap())?;
+                    let result = builder.tuple_update(source, 3, &[(1, left), (2, right)])?;
+                    builder.select_result(result)
+                })
+                .unwrap()
+                .prepare_same_vm_native_record_term_build(
+                    prepare_module_literal_batch(&cohort, &[0, 0], &domain.lease),
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([0])).unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    owner
+                        .install_prepared_same_vm_module_literal_term_build_with_fault(
+                            &domain.lease,
+                            Box::new(roots),
+                            faulted,
+                            RegionSetFragmentInstallVHeapBase::default(),
                             OwnedTermImportBatchFaultPoint::Copy(
                                 FragmentHeapCopyFaultPoint::BeforeSwap,
                             ),
-                        ),
-                    )
-                    .err()
-                    .expect("the combined graph refuses before its sole write");
-                assert_eq!(
-                    rejection,
-                    RegionSetFragmentInstallRejection::PreparationPanicked
+                        )
+                        .is_err()
                 );
                 assert_eq!(owner_projection_state(&owner), before);
                 assert_eq!(
                     domain.lease.fragment_lifecycle_snapshot_for_test(),
                     lifecycle
                 );
-                assert_eq!(prepared.imported.roles.len(), 2);
-                assert_eq!(prepared.imported.shared.len(), 1);
-                let commit = owner
-                    .install_prepared_same_vm_module_literal_term_build(
-                        &domain.lease,
-                        Box::new(roots),
-                        prepared,
-                        RegionSetFragmentInstallVHeapBase::default(),
-                    )
-                    .unwrap();
-                (commit.exported_root, commit.rewritten_existing_roots[0])
+                prepared
             } else {
-                let commit = owner
-                    .try_install_prepared_record_build(
-                        &domain.lease,
-                        &roots,
-                        prepared,
-                        RegionSetFragmentInstallVHeapBase::default(),
-                        |_| {},
-                    )
-                    .unwrap_or_else(|_| panic!("qualified shared record must prepare"))
-                    .unwrap_or_else(|_| panic!("the complete direct graph fits its vacant tail"));
-                assert!(commit.rewritten_existing_roots.is_none());
-                assert!(!commit.retirement_incident);
-                let after = owner_projection_state(&owner);
-                assert_eq!(after.base_address, before.base_address);
-                assert_eq!(
-                    after.requested_bytes,
-                    before.requested_bytes
-                        + (after.literal_origin_capacity - before.literal_origin_capacity)
-                            * size_of::<ResidentLiteralOrigin>()
-                );
-                assert_eq!(
-                    after.requested_bytes,
-                    b5_families::physical_requested_bytes(&owner)
-                );
-                assert_eq!(after.descriptor.old_len, before.descriptor.old_len);
-                assert_eq!(
-                    after.descriptor.cold_len,
-                    before.descriptor.cold_len + usize::from(empty_map)
-                );
-                assert_eq!(commit.constructed_objects, if empty_map { 2 } else { 4 });
-                assert_eq!(commit.constructed_words, if empty_map { 4 } else { 10 });
-                assert_eq!(commit.replacement_young_binary_words, 0);
-                assert_eq!(commit.replacement_old_binary_words, 0);
-                for root in roots {
-                    owner.with_term_ref(&domain.lease, root, |_| ()).unwrap();
+                match owner.try_install_prepared_record_build(
+                    &domain.lease,
+                    &roots,
+                    prepared,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    |_| {},
+                ) {
+                    Ok(Err(prepared)) => prepared,
+                    Ok(Ok(_)) => panic!("the record writer cannot publish area-capable inputs"),
+                    Err((_, rejection)) => panic!("record fallback refused: {rejection:?}"),
                 }
-                (commit.exported_root, source)
             };
+            let commit = owner
+                .install_prepared_same_vm_module_literal_term_build(
+                    &domain.lease,
+                    Box::new(roots),
+                    prepared,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap();
+            assert!(commit.literal_area_admissions.is_empty());
+            assert_eq!(commit.constructed_objects, if empty_map { 2 } else { 4 });
+            assert_eq!(commit.constructed_words, if empty_map { 4 } else { 10 });
+            let source = commit.rewritten_existing_roots[0];
+            assert!(
+                LiveB5Source::open(&owner)
+                    .unwrap()
+                    .record_kinds()
+                    .all(|kind| kind != DescriptorRecordKind::ResidentLiteralArea)
+            );
             owner
-                .with_term_ref(&domain.lease, commit.0, |tuple| {
+                .with_term_ref(&domain.lease, commit.exported_root, |tuple| {
                     assert_eq!(
                         tuple.tuple_element_word(1).unwrap(),
                         tuple.tuple_element_word(2).unwrap()
@@ -3535,7 +3590,7 @@ fn fused_tuple_update_relocates_existing_compound_roots_once() {
                 })
                 .unwrap();
             owner
-                .with_term_ref(&domain.lease, commit.1, |source| {
+                .with_term_ref(&domain.lease, source, |source| {
                     source
                         .with_tuple_element(1, |value| assert_eq!(value.as_small(), Some(23)))
                         .unwrap()
@@ -4128,7 +4183,7 @@ fn all_admitted_input(domain: &Domain) -> FreshB5Input {
     append_direct_object(&mut young, inline_binary_words(ObjectKind::Binary, 0, &[]));
     FreshB5Input {
         young,
-        old: direct_input_with_capacity(2, 9, DirectStartShape::Cons),
+        old: direct_input_with_capacity(2, 18, DirectStartShape::Cons),
         resident_descriptors: vec![
             Some(big_int(ResidentBigIntSign::Negative, &[0x1234, 0x5678])),
             Some(float(42.25)),
@@ -4168,7 +4223,7 @@ const RELOCATION_GROWTH: B5Growth = B5Growth {
 
 const ALL_ADMITTED_GROWTH: B5Growth = B5Growth {
     young_capacity: 20,
-    old_capacity: 9,
+    old_capacity: 22,
     cold_capacity: 14,
 };
 
@@ -4326,33 +4381,43 @@ fn collection_fixture(domain: &Domain) -> CollectionFixture {
 }
 
 fn all_admitted_relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[ExecutionWord]>) {
-    let mut owner = RegionSetOwner::build(&domain.lease, all_admitted_input(domain)).unwrap();
-    let direct_map_plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
-        let first_key = builder.small(3)?;
-        let first_value = builder.small(5)?;
-        let second_key = builder.small(7)?;
-        let second_value = builder.small(11)?;
-        let map = builder.canonical_map(
-            &[(first_key, first_value), (second_key, second_value)],
-            CanonicalMapBuildBudget::new(2, 8, 1_000_000, 1 << 20),
-        )?;
-        builder.select_result(map)
-    })
-    .unwrap()
-    .prepare_same_vm_process_term_build(
-        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
-    )
-    .unwrap();
+    let mut input = all_admitted_input(domain);
+    let direct_map_keys_start = append_direct_object(
+        &mut input.young,
+        [
+            ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+            ObjectStorageWord::execution(ExecutionWord::small(3).unwrap()),
+            ObjectStorageWord::execution(ExecutionWord::small(7).unwrap()),
+        ],
+    );
+    let direct_map_start = append_direct_object(
+        &mut input.young,
+        [
+            ObjectStorageWord::header(ObjectKind::FlatMap, 4).unwrap(),
+            ObjectStorageWord::from_raw(2),
+            ObjectStorageWord::execution(nil_word()),
+            ObjectStorageWord::execution(ExecutionWord::small(5).unwrap()),
+            ObjectStorageWord::execution(ExecutionWord::small(11).unwrap()),
+        ],
+    );
+    let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
     let direct_map = owner
-        .install_prepared_term_build(
-            &domain.lease,
-            Box::new([]),
-            RegionSetFragmentInstallVHeapBase::default(),
-            direct_map_plan,
+        .direct_execution_word_for_test(DirectSpace::Young, direct_map_start, DirectKind::Boxed)
+        .unwrap();
+    let direct_map_keys = owner
+        .direct_execution_word_for_test(
+            DirectSpace::Young,
+            direct_map_keys_start,
+            DirectKind::Boxed,
         )
-        .unwrap()
-        .exported_root;
+        .unwrap();
+    owner
+        .overwrite_direct_execution_for_test(
+            DirectSpace::Young,
+            direct_map_start + 2,
+            direct_map_keys,
+        )
+        .unwrap();
     let young = owner
         .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
         .unwrap();
@@ -4748,6 +4813,13 @@ enum DescriptorProjectionState {
         reference: DescriptorReference,
         children: Box<[ExecutionWord]>,
     },
+    LiteralArea {
+        reference: DescriptorReference,
+        fragment: crate::execution_word::UniqueFragmentIdentity,
+        roots: Box<[ResolvedFragmentRoot]>,
+        semantic_words: u64,
+        physical_words: u64,
+    },
     BinaryLease {
         reference: DescriptorReference,
         payload_address: usize,
@@ -4836,6 +4908,20 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
             descriptors.push(DescriptorProjectionState::MapOrigin {
                 reference,
                 children: Box::new(descriptor.children),
+            });
+            continue;
+        }
+        if reference.kind == DescriptorRecordKind::ResidentLiteralArea {
+            let (_, _, record) = source.record_pointer(index).unwrap();
+            let area = record.literal_area();
+            descriptors.push(DescriptorProjectionState::LiteralArea {
+                reference,
+                fragment: area.fragment_identity(),
+                roots: (0..area.root_count())
+                    .map(|root| area.root_coordinate(root).unwrap())
+                    .collect(),
+                semantic_words: area.original_semantic_words(),
+                physical_words: area.original_physical_words(),
             });
             continue;
         }
@@ -5121,14 +5207,14 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
         },
     )
     .unwrap();
-    // A stopped resident growth backs the selected spare directory slots.
-    // Flat replacements must not discard that existing typed-record tail.
+    // A stopped growth backs both the direct map tail and spare cold slots.
+    // Fitting Flat replacements preserve both already admitted reserves.
     let grown = owner
         .grow_stopped_inner(
             Some(&domain.lease),
             Box::new([external_word(1)]),
             B5Growth {
-                young_capacity: 0,
+                young_capacity: 64,
                 old_capacity: 0,
                 cold_capacity: 8,
             },
@@ -5819,7 +5905,7 @@ fn custody_selection(
     owner: &RegionSetOwner,
     lease: &SchedulerTermLease,
     word: ExecutionWord,
-    qualification: &Arc<()>,
+    qualification: &Arc<ModuleLiteralSourceQualification>,
 ) -> PreparedGetMapElementsSelectionState {
     let pin = owner
         .with_owner_term_ref(word, |value| value.pin().unwrap())
@@ -5859,7 +5945,7 @@ fn custody_candidate_workspace(
     owner: &RegionSetOwner,
     lease: &SchedulerTermLease,
     word: ExecutionWord,
-    qualification: &Arc<()>,
+    qualification: &Arc<ModuleLiteralSourceQualification>,
     hybrid_schedules: usize,
 ) -> PreparedMapUpdateCandidateSemanticWorkspace {
     let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
@@ -5893,7 +5979,7 @@ fn assert_restored_candidate_workspace(
     workspace: &PreparedMapUpdateCandidateSemanticWorkspace,
     owner: &RegionSetOwner,
     word: ExecutionWord,
-    qualification: &Arc<()>,
+    qualification: &Arc<ModuleLiteralSourceQualification>,
 ) {
     assert_eq!(workspace.receipt_update_generation, Some(3));
     assert_eq!(workspace.candidate, Some(7));
@@ -5933,7 +6019,7 @@ fn custody_batch(
     owner: &RegionSetOwner,
     lease: &SchedulerTermLease,
     word: ExecutionWord,
-    qualification: &Arc<()>,
+    qualification: &Arc<ModuleLiteralSourceQualification>,
     imported: usize,
 ) -> PreparedGetMapElementsSelectionBatch {
     let pin = owner
@@ -5956,7 +6042,7 @@ fn assert_restored_batch(
     batch: &PreparedGetMapElementsSelectionBatch,
     owner: &RegionSetOwner,
     word: ExecutionWord,
-    qualification: &Arc<()>,
+    qualification: &Arc<ModuleLiteralSourceQualification>,
 ) {
     assert!(Arc::ptr_eq(&batch.qualification, qualification));
     assert_eq!(batch.values.len(), 2);
@@ -6057,8 +6143,12 @@ fn start_midway_detach_session(
     for _ in 0..16_384 {
         if let Some(current) = session.hybrid.current.as_mut() {
             // Give the suspended candidate workspace a resident pin to carry.
-            current.workspace.semantic.get_map_elements =
-                Some(custody_selection(owner, lease, root, &Arc::new(())));
+            current.workspace.semantic.get_map_elements = Some(custody_selection(
+                owner,
+                lease,
+                root,
+                &ModuleLiteralSourceQualification::new(),
+            ));
             return session;
         }
         assert!(step_fragment_detach_session_for_test(
@@ -6155,8 +6245,12 @@ fn start_midway_portable_hash_session(
         "the fixture suspends a resident map frame before finishing"
     );
     // Give the suspended frame a resident pin to carry.
-    session.maps[0].workspace.semantic.get_map_elements =
-        Some(custody_selection(owner, lease, source, &Arc::new(())));
+    session.maps[0].workspace.semantic.get_map_elements = Some(custody_selection(
+        owner,
+        lease,
+        source,
+        &ModuleLiteralSourceQualification::new(),
+    ));
     session
 }
 

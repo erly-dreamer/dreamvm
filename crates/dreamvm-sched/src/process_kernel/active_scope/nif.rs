@@ -743,7 +743,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let terminal = if raises {
                 let nil = heap_scope.nil();
                 let mut installed = [nil; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
-                heap_scope
+                let _literal_area_admissions = heap_scope
                     .unpack_built_tuple_into_slice(build.built, &mut installed[..4])
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let exception = dreamvm_error::ResidentExceptionInstallMetadata::private_nif_error(

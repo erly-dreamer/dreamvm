@@ -419,7 +419,7 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
     let domain = Domain::new();
     let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
     let sibling = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let operation_qualification = Arc::new(());
+    let operation_qualification = ModuleLiteralSourceQualification::new();
     let mut operation_only = PreparedLexicalSemanticWorkspace::new();
     operation_only.operation = Some(PreparedLexicalSemanticOperation {
         identity: owner.root_scan_identity(&domain.lease).unwrap(),
@@ -469,7 +469,7 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
     let pin = owner
         .with_owner_term_ref(word, |value| value.pin().unwrap())
         .unwrap();
-    let qualification = Arc::new(());
+    let qualification = ModuleLiteralSourceQualification::new();
     let mut workspace = PreparedLexicalSemanticWorkspace::new();
     workspace.instruction_barrier = Some((19, PreparedLexicalSemanticPurpose::GetMapElements));
     workspace.hash_returned = Some(71);

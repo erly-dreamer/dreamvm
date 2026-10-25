@@ -3167,6 +3167,7 @@ fn socket_message_iov_prefix_counts_empty_cells_and_checks_only_immediate_tail()
 fn direct_ordered_atom_map_links_rewritten_aliases_and_rejects_faults_atomically() {
     let domain = Domain::new();
     let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+    let original_cold_len = LiveB5Source::open(&owner).unwrap().descriptor.cold_len;
     let existing = owner
         .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
         .unwrap();
@@ -3199,7 +3200,7 @@ fn direct_ordered_atom_map_links_rewritten_aliases_and_rejects_faults_atomically
     assert_eq!(commit.constructed_objects, 2);
     assert_eq!(commit.constructed_words, 13);
     let source = LiveB5Source::open(&owner).unwrap();
-    assert_eq!(source.descriptor.cold_len, 3);
+    assert_eq!(source.descriptor.cold_len, original_cold_len);
     owner
         .with_owner_term_ref(commit.exported_root, |aliases| {
             let equal = aliases

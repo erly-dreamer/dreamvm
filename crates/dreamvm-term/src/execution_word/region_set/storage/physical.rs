@@ -54,6 +54,7 @@ impl ColdRecord {
             ResidentDescriptorInput::BinaryLease(record) => Self::BinaryLease(record),
             ResidentDescriptorInput::MatchContext(record) => Self::MatchContext(record),
             ResidentDescriptorInput::NativeRecord(record) => Self::NativeRecord(record),
+            ResidentDescriptorInput::LiteralArea(area) => Self::LiteralArea(area),
         })
     }
 

@@ -17716,22 +17716,75 @@ fn prepare_canonical_fragment_map_schedule(
     Ok(plan)
 }
 
-pub(super) fn prepare_fragment_copy_map_schedule(
+pub(super) fn validate_fragment_copy_map_keys(
     source: &FragmentHeapCopySource,
-    roots: &[ResolvedFragmentRoot],
-) -> Result<CanonicalFragmentMapSchedule, PersistentMapRejection> {
-    let mut built = prepare_unreported_canonical_fragment_map_schedule(
+    root: ResolvedFragmentRoot,
+) -> Result<(), PersistentMapRejection> {
+    let roots = [root];
+    // A copied map can use an opaque Hybrid map as a key. Resolve that
+    // semantic owner while validating this map's keys, without preparing a
+    // schedule for unrelated maps in the source graph.
+    let _ = prepare_unreported_canonical_fragment_map_schedule(
         source,
-        roots,
+        &roots,
         FragmentMapValidationPolicy::CopyMapKeys,
         None,
-        // A flat outer map can still use an opaque Hybrid map as a key.
-        // Capture its semantic owner while validating and ordering keys even
-        // when the outer map needs no large-map copy route.
         true,
     )?;
-    built.plan.report = fragment_map_schedule_report(&built.plan, built.report)?;
-    Ok(built.plan)
+    Ok(())
+}
+
+/// Prepare the exact key routes needed to normalize one copied structural
+/// FlatMap whose pair count is above OTP's FlatMap limit.
+pub(super) fn prepare_fragment_copy_hamt_hashes(
+    source: &FragmentHeapCopySource,
+    map: ResolvedFragmentRoot,
+) -> Result<Vec<MapKeyHash64>, PersistentMapRejection> {
+    let roots = [map];
+    let built = prepare_unreported_canonical_fragment_map_schedule(
+        source,
+        &roots,
+        FragmentMapValidationPolicy::CopyMapKeys,
+        None,
+        true,
+    )?;
+    let schedule = &built.plan;
+    let map_index = schedule
+        .map_index(map)
+        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+    let order = schedule
+        .order(map_index)
+        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+    let backing = source.fragment_backing()?;
+    let projection = backing.structural_map_projection(map)?;
+    if projection.pair_count() != order.pair_count {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    }
+
+    let mut hashes = Vec::new();
+    hashes
+        .try_reserve_exact(order.pair_count)
+        .map_err(|_| PersistentMapRejection::Storage {
+            stage: "copied structural HAMT key routes",
+        })?;
+    let mut cursor = projection.cursor()?;
+    while let Some((key, _)) = cursor.next_pair(backing)? {
+        let semantic_source = FragmentMapSemanticSource::new(
+            source,
+            schedule,
+            &built.opaque_maps,
+            FragmentPlanRoot::Word(key),
+        )?;
+        let hash = super::otp_internal_hash::otp_internal_hash_source(
+            &semantic_source,
+            semantic_source.root_value()?,
+        )?;
+        hashes.push(MapKeyHash64::from_raw(hash));
+    }
+    if hashes.len() != order.pair_count || cursor.next_pair(backing)?.is_some() {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    }
+    Ok(hashes)
 }
 
 pub(super) fn prepare_module_literal_fragment_map_schedule(

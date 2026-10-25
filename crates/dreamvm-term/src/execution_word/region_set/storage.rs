@@ -201,25 +201,26 @@ use super::{
     RegionSetOwnerBuildRejection,
 };
 
+#[cfg(test)]
+use self::fragment_copy::ModuleLiteralHamtPlanningReport;
 use self::fragment_copy::{
     FragmentCopyPlacement, FragmentCopyPlan, FragmentHeapCopyFaultPoint,
     FragmentHeapCopyFaultSelector, FragmentHeapCopyRejection, LiteralResidentCoordinate,
     PlannedFragmentObject, PreparedCopiedMapField, PreparedFragmentDescriptor,
 };
-#[cfg(test)]
-use self::fragment_copy::{FragmentCopyPlanningReport, ModuleLiteralHamtPlanningReport};
 use super::super::AtomResolver;
 use super::super::fragment_lifecycle::{
     DetachedInlineTerm, DetachedModuleLiteralOrigin, DetachedTerm, DetachedTermStorage,
     FragmentHeapCopyAdmissionFailure, FragmentHeapCopyAdmissionRejection, FragmentHeapCopySource,
     FragmentHeapCopyTransferFailure, FragmentHeapCopyTransferRejection, FragmentHeapCopyTransit,
-    ImmutableLiteralSourceOrigin, IncomingOwnedMessageCopy, LiteralAreaCopySelection, OwnedTerm,
+    ImmutableLiteralSourceOrigin, IncomingOwnedMessageCopy, LiteralAreaBorrowPreparationRejection,
+    LiteralAreaCopySelection, ModuleLiteralSourceQualification, OwnedTerm,
     OwnedTermImportBatchPreparationRejection, PreparedOwnedTerm, PreparedOwnedTermCohort,
     PreparedOwnedTermImportBatch, PreparedOwnedTermImportRole, PreparedOwnedTermStorage,
     PreparedSharedModuleLiteralImport, PreparedSharedOwnedTermImport,
-    RegionSetDetachBinaryManifestEntry, ResidentLiteralArea, SealedUniqueFragment,
-    SelectedUniqueFragmentRoot, SelectedUniqueFragmentRootBatch, SharedFragmentRoot,
-    SharedRootPublicationRejection, UniqueFragmentTransferRejection,
+    RegionSetDetachBinaryManifestEntry, ResidentLiteralArea, ResidentLiteralAreaAdmission,
+    SealedUniqueFragment, SelectedUniqueFragmentRoot, SelectedUniqueFragmentRootBatch,
+    SharedFragmentRoot, SharedRootPublicationRejection, UniqueFragmentTransferRejection,
 };
 #[cfg(test)]
 use super::super::fragment_lifecycle::{
@@ -296,10 +297,10 @@ use super::super::{
     OwnedTermVisitCursorRejection,
 };
 use crate::otp_hamt::{
-    BulkKeySemantics, Entry as OtpHamtEntry, KeySemantics, MapKeyHash64, MapKeyHasher64,
-    OtpHamtAllocationIdentity, OtpHamtConsumingVisitor, OtpHamtCursorCheckpoint, OtpHamtError,
-    OtpHamtMap, OtpHamtPhysicalEvent, OtpHamtQueryRoute, OtpHamtTopologyRewriteMemo, PreplannedRow,
-    lexical_atom_hasher, lexical_tuple_hasher,
+    Entry as OtpHamtEntry, MapKeyHash64, MapKeyHasher64, OtpHamtAllocationIdentity,
+    OtpHamtConsumingVisitor, OtpHamtCursorCheckpoint, OtpHamtError, OtpHamtMap,
+    OtpHamtPhysicalEvent, OtpHamtQueryRoute, OtpHamtTopologyRewriteMemo, lexical_atom_hasher,
+    lexical_tuple_hasher,
 };
 
 const START_BITS: usize = 4;
@@ -1800,6 +1801,7 @@ enum ResidentDescriptorInput {
     BinaryLease(ResidentBinaryLeaseDescriptor),
     MatchContext(ResidentMatchContextDescriptor),
     NativeRecord(ResidentNativeRecordDescriptor),
+    LiteralArea(ResidentLiteralArea),
 }
 
 impl ResidentDescriptorInput {
@@ -1818,6 +1820,7 @@ impl ResidentDescriptorInput {
             Self::BinaryLease(_) => DescriptorRecordKind::ResidentBinaryLease,
             Self::MatchContext(_) => DescriptorRecordKind::ResidentMatchContext,
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
+            Self::LiteralArea(_) => DescriptorRecordKind::ResidentLiteralArea,
         }
     }
 }
@@ -2231,6 +2234,7 @@ struct FragmentHeapCopySuccess {
     replacement_old_binary_words: usize,
     retirement_incident: Option<B5RetirementIncident>,
     imported_allocation_words: usize,
+    literal_area_admissions: Vec<ResidentLiteralAreaAdmission>,
     placed_in_fragment: bool,
 }
 
@@ -2874,6 +2878,9 @@ pub struct RegionSetOwnedTermCohortInstallCommit {
     pub exported_roots: Box<[ExecutionWord]>,
     /// Exact imported graph and virtual-heap observation.
     pub report: RegionSetFragmentInstallReport,
+    /// Literal sources admitted by this import, retained through the actual
+    /// mailbox or process-birth publication boundary.
+    pub literal_area_admissions: Vec<ResidentLiteralAreaAdmission>,
     /// Exact source allocations retained as this incoming message's attached
     /// fragment. Present only when the atomic copy selected Fragment placement.
     pub fragment_span: Option<RegionSetLiteralAreaFragmentSpan>,
@@ -3975,6 +3982,16 @@ pub struct PreparedModuleLiteralTermBuild {
     imported: PreparedImportedTermBuild,
 }
 
+impl PreparedModuleLiteralTermBuild {
+    /// Whether retained source origins can name a literal area. This is a
+    /// storage preadmission hint; import planning makes the actual admission.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn may_admit_literal_area_admissions(&self) -> bool {
+        self.imported.may_admit_literal_area_admissions()
+    }
+}
+
 /// One destination-resolved OwnedTerm cohort plus its enclosing build.
 ///
 /// Imported roles remain private builder inputs. The purpose type can publish
@@ -3983,6 +4000,16 @@ pub struct PreparedModuleLiteralTermBuild {
 #[must_use = "a prepared owned-term build must install or retire"]
 pub struct PreparedOwnedTermTermBuild {
     imported: PreparedImportedTermBuild,
+}
+
+impl PreparedOwnedTermTermBuild {
+    /// Whether retained source origins can name a literal area. This is a
+    /// storage preadmission hint; import planning makes the actual admission.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn may_admit_literal_area_admissions(&self) -> bool {
+        self.imported.may_admit_literal_area_admissions()
+    }
 }
 
 /// One recoverable owned-role build preparation.
@@ -4013,6 +4040,19 @@ struct PreparedImportedTermBuild {
     roles: Box<[PreparedImportedTermBuildRole]>,
     shared: Box<[PreparedImportedTermBuildSource]>,
     plan: PreparedTermBuild,
+}
+
+impl PreparedImportedTermBuild {
+    fn may_admit_literal_area_admissions(&self) -> bool {
+        self.shared.iter().any(|source| match source {
+            PreparedImportedTermBuildSource::ModuleLiteral(import) => {
+                import.may_admit_literal_area_admissions()
+            }
+            PreparedImportedTermBuildSource::OwnedTerm(import) => {
+                import.may_admit_literal_area_admissions()
+            }
+        })
+    }
 }
 
 /// Why activated literals and one enclosing semantic build could not prepare.
@@ -4337,6 +4377,9 @@ pub struct RegionSetImportedTermBuildCommit {
     pub fragment_span: Option<RegionSetLiteralAreaFragmentSpan>,
     /// Imported role graph and binary virtual-heap observation.
     pub report: RegionSetFragmentInstallReport,
+    /// Literal sources admitted by this fused import, retained through the
+    /// actual mailbox or process-birth publication boundary.
+    pub literal_area_admissions: Vec<ResidentLiteralAreaAdmission>,
     /// Number of direct objects constructed around the imported roles.
     pub constructed_objects: usize,
     /// Number of direct words constructed around the imported roles.
@@ -4552,7 +4595,7 @@ type PreparedGetMapElementsValueSelection = PreparedGetMapElementsValue<Seated>;
 struct PreparedGetMapElementsSelection<C: PinCustody> {
     expected: usize,
     identity: Option<RegionRootScanIdentity>,
-    qualification: Option<Arc<()>>,
+    qualification: Option<Arc<ModuleLiteralSourceQualification>>,
     matches: Option<PreparedGetMapElementsMatchedValue>,
     values: Vec<PreparedGetMapElementsValue<C>>,
 }
@@ -4575,7 +4618,7 @@ struct PreparedGetMapElementsMatchedValue {
 #[must_use = "a selected value cohort must install, transfer, or retire"]
 pub struct PreparedGetMapElementsSelectionBatchIn<C: PinCustody> {
     identity: RegionRootScanIdentity,
-    qualification: Arc<()>,
+    qualification: Arc<ModuleLiteralSourceQualification>,
     values: Vec<PreparedGetMapElementsValue<C>>,
 }
 
@@ -4626,7 +4669,7 @@ struct PreparedRoutedMapLookup {
     map_role: usize,
     key: PreparedMapUpdateSemanticReceiptSource,
     purpose: PreparedLexicalSemanticPurpose,
-    qualification: Arc<()>,
+    qualification: Arc<ModuleLiteralSourceQualification>,
     receipt: PreparedMapUpdateSemanticPlanReceipt,
     stage: PreparedRoutedMapLookupStage,
     candidate_role: Option<usize>,
@@ -5407,7 +5450,7 @@ pub enum PreparedMapUpdateSemanticPlanRejection {
 // entirely inventoried resident pair. Resident operations remain qualified by
 // the original owner publication, exact root roles and operation generation.
 enum PreparedLexicalSemanticQualification {
-    Activated(Arc<()>),
+    Activated(Arc<ModuleLiteralSourceQualification>),
     Resident,
 }
 
@@ -5443,7 +5486,7 @@ impl PreparedLexicalSemanticAuthority<'_, '_> {
 }
 
 impl PreparedLexicalSemanticQualification {
-    fn matches_activated_key(&self, qualification: &Arc<()>) -> bool {
+    fn matches_activated_key(&self, qualification: &Arc<ModuleLiteralSourceQualification>) -> bool {
         matches!(self, Self::Activated(retained) if Arc::ptr_eq(retained, qualification))
     }
 
@@ -5884,7 +5927,16 @@ enum RegionSetTermWalkFrame {
     },
     Leave {
         edge: RegionSetTermWalkEdge,
-        identity: (DirectSpace, usize),
+        identity: RegionSetTermWalkIdentity,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RegionSetTermWalkIdentity {
+    Direct(DirectSpace, usize),
+    LiteralArea {
+        reference: ExternalReference,
+        generation: DescriptorSlotGeneration,
     },
 }
 
@@ -6007,9 +6059,18 @@ pub struct RegionSetTermRef<'owner> {
 pub struct RegionSetTupleRef<'loan> {
     owner: &'loan RegionSetOwner,
     source: Option<&'loan LiveB5Source<'loan>>,
-    coordinate: Option<(DirectSpace, usize)>,
+    coordinate: Option<RegionSetTupleCoordinate>,
     arity: usize,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+#[derive(Clone, Copy)]
+enum RegionSetTupleCoordinate {
+    Direct(DirectSpace, usize),
+    LiteralArea {
+        reference: ExternalReference,
+        generation: DescriptorSlotGeneration,
+    },
 }
 
 /// Refusal of an exact lexical map-field lookup.
@@ -6972,6 +7033,7 @@ struct MultiFragmentHeapCopySuccess {
     replacement_old_binary_words: usize,
     retirement_incident: Option<B5RetirementIncident>,
     imported_allocation_words: usize,
+    literal_area_admissions: Vec<ResidentLiteralAreaAdmission>,
     placed_in_fragment: bool,
     fragment_span: Option<RegionSetLiteralAreaFragmentSpan>,
     heap_observation_workspace: Option<collection::B5HeapObservationWorkspace>,
@@ -7755,7 +7817,7 @@ impl<'owner> LiveB5Source<'owner> {
 
     fn lookup_borrowed_literal_origin(
         &self,
-        qualification: &Arc<()>,
+        qualification: &Arc<ModuleLiteralSourceQualification>,
         vm: &crate::VmIdentityDomain,
         fragment: crate::execution_word::UniqueFragmentIdentity,
         root: ResolvedFragmentRoot,
@@ -7880,6 +7942,31 @@ impl<'owner> LiveB5Source<'owner> {
         }
     }
 
+    fn lookup_literal_area_slot(
+        &self,
+        area: &ResidentLiteralArea,
+    ) -> Result<Option<u32>, FragmentHeapCopyRejection> {
+        for index in 0..self.descriptor.cold_len {
+            let (_, plan, record) = self
+                .record_pointer(index)
+                .map_err(map_fragment_relocation_rejection)?;
+            if plan.kind != DescriptorRecordKind::ResidentLiteralArea
+                || !record.literal_area().same_source(area)
+            {
+                continue;
+            }
+            // `record_pointer` resolves the current cold generation. Reuse
+            // this live binding directly so its age and placement stay intact.
+            let one_based = index
+                .checked_add(1)
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+            return u32::try_from(one_based)
+                .map(Some)
+                .map_err(|_| FragmentHeapCopyRejection::Capacity);
+        }
+        Ok(None)
+    }
+
     fn lookup_planned_literal_origin(
         vm: &crate::vm_identity::VmIdentityDomain,
         fragment: &FragmentHeapCopySource,
@@ -7929,6 +8016,22 @@ impl<'owner> LiveB5Source<'owner> {
                                 offset: 0,
                             }
                         }
+                        FragmentCopyPlacement::LiteralArea {
+                            zero_based_slot,
+                            root,
+                        } => LiteralResidentCoordinate::Cold {
+                            kind: match root.root_shape() {
+                                FragmentRootShape::Boxed => ExternalKind::Boxed,
+                                FragmentRootShape::Cons => ExternalKind::Cons,
+                            },
+                            slot: u32::try_from(
+                                zero_based_slot
+                                    .checked_add(1)
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                            )
+                            .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                            offset: root.word_offset(),
+                        },
                     }),
                 ));
             }
@@ -8494,11 +8597,14 @@ impl<'owner> LiveB5Source<'owner> {
             return Err(B5RelocationRejection::ExternalShapeMismatch { location });
         }
         let area = record.literal_area();
-        if area.resolve_external_root(reference).is_none() {
-            return Err(B5RelocationRejection::ExternalOffsetNotRoot {
+        let root = area.resolve_external_root(reference).ok_or(
+            B5RelocationRejection::ExternalOffsetNotRoot {
                 location,
                 offset: reference.word_offset(),
-            });
+            },
+        )?;
+        if !area.contains_public_root(root) {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
         }
         Ok((slot, area))
     }
@@ -8522,10 +8628,13 @@ impl<'owner> LiveB5Source<'owner> {
         if index >= self.descriptor.cold_len {
             return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
         }
-        if reference.kind() != ExternalKind::Boxed {
+        let (slot, plan, record) = self.record_pointer(index)?;
+        let literal_area = plan.kind == DescriptorRecordKind::ResidentLiteralArea;
+        if reference.kind() != ExternalKind::Boxed
+            && !(literal_area && reference.kind() == ExternalKind::Cons)
+        {
             return Err(B5RelocationRejection::ExternalShapeMismatch { location });
         }
-        let (slot, plan, record) = self.record_pointer(index)?;
         if reference.word_offset() != 0 && plan.kind != DescriptorRecordKind::ResidentLiteralArea {
             return Err(B5RelocationRejection::ExternalOffsetNotRoot {
                 location,
@@ -19410,7 +19519,10 @@ fn initialize_fragment_copy_objects(
                     }
                 }
             }
-            FragmentCopyPlacement::Cold { zero_based_slot } => {
+            FragmentCopyPlacement::Cold { zero_based_slot }
+            | FragmentCopyPlacement::LiteralArea {
+                zero_based_slot, ..
+            } => {
                 let imported_ordinal = zero_based_slot
                     .checked_sub(first_imported_descriptor_slot)
                     .and_then(|index| index.checked_add(1))
@@ -19705,6 +19817,23 @@ fn fragment_placed_word(
             )
             .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
             ExecutionWord::external(ExternalKind::Boxed, one_based, 0)
+                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
+        }
+        FragmentCopyPlacement::LiteralArea {
+            zero_based_slot,
+            root,
+        } => {
+            let one_based = u32::try_from(
+                zero_based_slot
+                    .checked_add(1)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+            )
+            .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+            let kind = match root.root_shape() {
+                FragmentRootShape::Boxed => ExternalKind::Boxed,
+                FragmentRootShape::Cons => ExternalKind::Cons,
+            };
+            ExecutionWord::external(kind, one_based, root.word_offset())
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
         }
     }

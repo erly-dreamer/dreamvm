@@ -235,7 +235,7 @@ impl RegionSetOwner {
         }))
     }
 
-    fn map_update_direct_hamt_shape(
+    pub(super) fn map_update_direct_hamt_shape(
         &self,
         source_word: ExecutionWord,
     ) -> Result<Option<(DirectHamtNodeRef, usize)>, PreparedMapUpdateSemanticPlanRejection> {
@@ -2406,66 +2406,14 @@ impl RegionSetOwner {
         // stopped replacement and rewrite every child against the candidate
         // owner. A direct source may reuse its keys Tuple for a replacement;
         // a cold descriptor source must materialize a new Tuple.
-        faults
-            .check(RelocationFaultPoint::BeforeAllocation)
-            .map_err(map_map_update_point_relocation_rejection)?;
-        let young_capacity = descriptor.young_capacity.max(
-            end.checked_next_power_of_two()
-                .ok_or(RegionSetMapUpdatePointRejection::Allocation)?,
-        );
-        let descriptor_layout = CanonicalDescriptor {
-            young_len: end,
-            young_capacity,
-            ..descriptor
-        };
-        validate_canonical_descriptor_for_build(descriptor_layout)
-            .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
-        let mut record_kinds = Vec::new();
-        record_kinds
-            .try_reserve_exact(descriptor_layout.cold_len)
-            .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
-        if !has_exact_capacity(&record_kinds, descriptor_layout.cold_len) {
-            return Err(RegionSetMapUpdatePointRejection::Allocation);
-        }
-        record_kinds.extend(source.record_kinds());
-        let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor_layout), &record_kinds)
-            .map_err(map_map_update_point_build_rejection)?;
-        let mut draft = begin_stopped_replacement(
-            Some(lease),
-            &source,
-            Some(descriptor_layout),
-            layout,
-            faults,
-            None,
-            None,
-        )
-        .map_err(map_map_update_point_relocation_rejection)?;
-        let mut work = B5RelocationWork::default();
-        initialize_relocated_direct_space(
-            &mut draft,
-            &source,
-            DirectSpace::Young,
-            young_capacity,
-            faults,
-            &mut work,
-            DirectRelocationTail::PreserveCapacity,
-        )
-        .map_err(map_map_update_point_relocation_rejection)?;
-        initialize_relocated_direct_space(
-            &mut draft,
-            &source,
-            DirectSpace::Old,
-            descriptor_layout.old_capacity,
-            faults,
-            &mut work,
-            DirectRelocationTail::PreserveCapacity,
-        )
-        .map_err(map_map_update_point_relocation_rejection)?;
-        let mut rewritten_roots =
-            rewrite_stopped_roots(existing_roots, &source, draft.core(), faults, &mut work)
-                .map_err(map_map_update_point_relocation_rejection)?;
-        initialize_relocated_descriptors(&mut draft, &source, None, faults, &mut work)
-            .map_err(map_map_update_point_relocation_rejection)?;
+        let (mut draft, descriptor_layout, mut rewritten_roots, mut work) =
+            Self::prepare_map_point_direct_growth(
+                lease,
+                &source,
+                existing_roots,
+                physical_words,
+                faults,
+            )?;
 
         let rewrite_child = |word: ExecutionWord,
                              draft: &B5Draft,
@@ -2613,6 +2561,108 @@ impl RegionSetOwner {
         });
     }
 
+    fn prepare_map_point_direct_growth(
+        lease: &SchedulerTermLease,
+        source: &LiveB5Source<'_>,
+        existing_roots: &[ExecutionWord],
+        physical_words: usize,
+        faults: &RelocationFaultSelector,
+    ) -> Result<
+        (
+            B5Draft,
+            CanonicalDescriptor,
+            Box<[ExecutionWord]>,
+            B5RelocationWork,
+        ),
+        RegionSetMapUpdatePointRejection,
+    > {
+        let descriptor = source.descriptor;
+        let end = descriptor
+            .young_len
+            .checked_add(physical_words)
+            .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
+        faults
+            .check(RelocationFaultPoint::BeforeAllocation)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        let young_capacity = if end > descriptor.young_capacity {
+            Self::term_build_growth_capacity(descriptor, physical_words).map_err(|rejection| {
+                match rejection {
+                    RegionSetTermBuildRejection::Capacity => {
+                        RegionSetMapUpdatePointRejection::CounterOverflow
+                    }
+                    RegionSetTermBuildRejection::Allocation => {
+                        RegionSetMapUpdatePointRejection::Allocation
+                    }
+                    _ => RegionSetMapUpdatePointRejection::OwnerStorage,
+                }
+            })?
+        } else {
+            descriptor.young_capacity
+        };
+        let old_capacity = collection::physical_old_capacity(
+            descriptor.old_capacity,
+            descriptor.old_len,
+            young_capacity,
+        )
+        .map_err(map_map_update_point_relocation_rejection)?;
+        let descriptor_layout = CanonicalDescriptor {
+            young_len: end,
+            young_capacity,
+            old_capacity,
+            ..descriptor
+        };
+        validate_canonical_descriptor_for_build(descriptor_layout)
+            .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+        let mut record_kinds = Vec::new();
+        record_kinds
+            .try_reserve_exact(descriptor_layout.cold_len)
+            .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
+        if !has_exact_capacity(&record_kinds, descriptor_layout.cold_len) {
+            return Err(RegionSetMapUpdatePointRejection::Allocation);
+        }
+        record_kinds.extend(source.record_kinds());
+        let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor_layout), &record_kinds)
+            .map_err(map_map_update_point_build_rejection)?;
+        let mut draft = begin_stopped_replacement(
+            Some(lease),
+            source,
+            Some(descriptor_layout),
+            layout,
+            faults,
+            None,
+            None,
+        )
+        .map_err(map_map_update_point_relocation_rejection)?;
+        let mut work = B5RelocationWork::default();
+        initialize_relocated_direct_space(
+            &mut draft,
+            source,
+            DirectSpace::Young,
+            young_capacity,
+            faults,
+            &mut work,
+            DirectRelocationTail::PreserveCapacity,
+        )
+        .map_err(map_map_update_point_relocation_rejection)?;
+        initialize_relocated_direct_space(
+            &mut draft,
+            source,
+            DirectSpace::Old,
+            descriptor_layout.old_capacity,
+            faults,
+            &mut work,
+            DirectRelocationTail::PreserveCapacity,
+        )
+        .map_err(map_map_update_point_relocation_rejection)?;
+        let rewritten_roots =
+            rewrite_stopped_roots(existing_roots, source, draft.core(), faults, &mut work)
+                .map_err(map_map_update_point_relocation_rejection)?;
+        initialize_relocated_descriptors(&mut draft, source, None, faults, &mut work)
+            .map_err(map_map_update_point_relocation_rejection)?;
+
+        Ok((draft, descriptor_layout, rewritten_roots, work))
+    }
+
     fn prepare_direct_hamt_map_update_point_candidate(
         &self,
         lease: &SchedulerTermLease,
@@ -2691,13 +2741,125 @@ impl RegionSetOwner {
         if !matches!(root_coverage, MapUpdatePointRootCoverage::Complete) && baseline.is_none() {
             return Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory);
         }
+        let descriptor = source.descriptor;
+        let allocation_start = descriptor.young_len;
+        let physical_words = map_allocation::direct_hamt_point_change_words(
+            &route,
+            receipt.hash,
+            new_pair_count,
+            change,
+        )
+        .map_err(map_map_update_point_relocation_rejection)?;
+        let end = allocation_start
+            .checked_add(physical_words)
+            .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
+        let fits = end <= descriptor.young_capacity
+            && collection::direct_tail_fits(descriptor, end)
+            && source
+                .young_range_is_vacant(allocation_start, end)
+                .map_err(map_map_update_point_relocation_rejection)?;
+        if !fits {
+            if matches!(root_coverage, MapUpdatePointRootCoverage::Local) {
+                return Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory);
+            }
+            let (mut draft, descriptor_layout, mut rewritten_roots, _) =
+                Self::prepare_map_point_direct_growth(
+                    lease,
+                    &source,
+                    existing_roots,
+                    physical_words,
+                    faults,
+                )?;
+            // The path retains its original typed node coordinates. Incoming
+            // public fields come from the rewritten complete inventory.
+            let change = match change {
+                DirectHamtPointChange::Replace { candidate, .. } => {
+                    DirectHamtPointChange::Replace {
+                        candidate,
+                        key: rewritten_roots[receipt.key_role],
+                        value: rewritten_roots[receipt.value_role],
+                    }
+                }
+                DirectHamtPointChange::Insert { route, .. } => DirectHamtPointChange::Insert {
+                    route,
+                    key: rewritten_roots[receipt.key_role],
+                    value: rewritten_roots[receipt.value_role],
+                },
+                DirectHamtPointChange::Remove { candidate } => {
+                    DirectHamtPointChange::Remove { candidate }
+                }
+            };
+            let build = build_direct_hamt_point_change(
+                &source,
+                draft.core(),
+                &route,
+                receipt.hash,
+                new_pair_count,
+                allocation_start,
+                change,
+            )
+            .map_err(map_map_update_point_relocation_rejection)?;
+            if build.words.len() != physical_words || build.starts.len() != physical_words {
+                return Err(RegionSetMapUpdatePointRejection::SourceChanged);
+            }
+            for (offset, word) in build.words.iter().copied().enumerate() {
+                write_relocated_direct_word(
+                    &mut draft,
+                    DirectSpace::Young,
+                    allocation_start + offset,
+                    word,
+                    faults,
+                )
+                .map_err(map_map_update_point_relocation_rejection)?;
+                draft
+                    .core_mut()
+                    .young
+                    .set_start(allocation_start + offset, build.starts[offset])
+                    .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+            }
+            rewritten_roots[receipt.current_map_role] = build.root;
+            draft
+                .validate_before_publication(Some(descriptor_layout))
+                .map_err(map_map_update_point_build_rejection)?;
+            faults
+                .check(RelocationFaultPoint::BeforeCandidateValidation)
+                .map_err(map_map_update_point_relocation_rejection)?;
+            let retirement = source.retirement_plan();
+            let candidate = draft
+                .publish()
+                .map_err(map_map_update_point_relocation_rejection)?;
+            let binary_vheap_words = match baseline {
+                Some(baseline) => (baseline.young_binary_words, baseline.old_binary_words),
+                None => {
+                    let scan = candidate
+                        .scan_binary_vheap(&rewritten_roots)
+                        .map_err(map_map_update_point_relocation_rejection)?;
+                    (scan.young_words, scan.old_words)
+                }
+            };
+            faults
+                .check(RelocationFaultPoint::AfterCandidateValidation)
+                .map_err(map_map_update_point_relocation_rejection)?;
+            faults
+                .check(RelocationFaultPoint::BeforeSwap)
+                .map_err(map_map_update_point_relocation_rejection)?;
+            let allocation_words = usize::try_from(build.semantic_words)
+                .map_err(|_| RegionSetMapUpdatePointRejection::CounterOverflow)?;
+            return Ok(PreparedRegionSetMapUpdatePoint::Changed {
+                candidate,
+                rewritten_roots,
+                result_root_ordinal: receipt.current_map_role,
+                binary_vheap_words,
+                retirement,
+                allocation_words,
+            });
+        }
         faults
             .check(RelocationFaultPoint::BeforeAllocation)
             .map_err(map_map_update_point_relocation_rejection)?;
-        let descriptor = source.descriptor;
-        let allocation_start = descriptor.young_len;
         let build = build_direct_hamt_point_change(
             &source,
+            source.core,
             &route,
             receipt.hash,
             new_pair_count,
@@ -2705,20 +2867,8 @@ impl RegionSetOwner {
             change,
         )
         .map_err(map_map_update_point_relocation_rejection)?;
-        let end = allocation_start
-            .checked_add(build.words.len())
-            .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
-        if end > descriptor.young_capacity
-            || !collection::direct_tail_fits(descriptor, end)
-            || !source
-                .young_range_is_vacant(allocation_start, end)
-                .map_err(map_map_update_point_relocation_rejection)?
-        {
-            return if matches!(root_coverage, MapUpdatePointRootCoverage::Local) {
-                Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory)
-            } else {
-                Err(RegionSetMapUpdatePointRejection::Allocation)
-            };
+        if build.words.len() != physical_words || build.starts.len() != physical_words {
+            return Err(RegionSetMapUpdatePointRejection::SourceChanged);
         }
         let binary_vheap_words = match baseline {
             Some(baseline) => (baseline.young_binary_words, baseline.old_binary_words),
@@ -2893,67 +3043,14 @@ impl RegionSetOwner {
             if matches!(root_coverage, MapUpdatePointRootCoverage::Local) {
                 return Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory);
             }
-            faults
-                .check(RelocationFaultPoint::BeforeAllocation)
-                .map_err(map_map_update_point_relocation_rejection)?;
-
-            let young_capacity = descriptor.young_capacity.max(
-                end.checked_next_power_of_two()
-                    .ok_or(RegionSetMapUpdatePointRejection::Allocation)?,
-            );
-            let descriptor_layout = CanonicalDescriptor {
-                young_len: end,
-                young_capacity,
-                ..descriptor
-            };
-            validate_canonical_descriptor_for_build(descriptor_layout)
-                .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
-            let mut record_kinds = Vec::new();
-            record_kinds
-                .try_reserve_exact(descriptor_layout.cold_len)
-                .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
-            if !has_exact_capacity(&record_kinds, descriptor_layout.cold_len) {
-                return Err(RegionSetMapUpdatePointRejection::Allocation);
-            }
-            record_kinds.extend(source.record_kinds());
-            let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor_layout), &record_kinds)
-                .map_err(map_map_update_point_build_rejection)?;
-            let mut draft = begin_stopped_replacement(
-                Some(lease),
-                &source,
-                Some(descriptor_layout),
-                layout,
-                faults,
-                None,
-                None,
-            )
-            .map_err(map_map_update_point_relocation_rejection)?;
-            let mut work = B5RelocationWork::default();
-            initialize_relocated_direct_space(
-                &mut draft,
-                &source,
-                DirectSpace::Young,
-                young_capacity,
-                faults,
-                &mut work,
-                DirectRelocationTail::PreserveCapacity,
-            )
-            .map_err(map_map_update_point_relocation_rejection)?;
-            initialize_relocated_direct_space(
-                &mut draft,
-                &source,
-                DirectSpace::Old,
-                descriptor_layout.old_capacity,
-                faults,
-                &mut work,
-                DirectRelocationTail::PreserveCapacity,
-            )
-            .map_err(map_map_update_point_relocation_rejection)?;
-            let mut rewritten_roots =
-                rewrite_stopped_roots(existing_roots, &source, draft.core(), faults, &mut work)
-                    .map_err(map_map_update_point_relocation_rejection)?;
-            initialize_relocated_descriptors(&mut draft, &source, None, faults, &mut work)
-                .map_err(map_map_update_point_relocation_rejection)?;
+            let (mut draft, descriptor_layout, mut rewritten_roots, mut work) =
+                Self::prepare_map_point_direct_growth(
+                    lease,
+                    &source,
+                    existing_roots,
+                    physical_words,
+                    faults,
+                )?;
 
             let rewrite_child =
                 |word: ExecutionWord,

@@ -2909,7 +2909,9 @@ fn install_message_queue_data_conversion(
     let output_count = 1 + usize::from(label_ordinal.is_some());
     assert_eq!(cohort.len(), output_count);
     let mut outputs = [heap_scope.nil(); 2];
-    for (slot, output) in outputs.iter_mut().zip(cohort.into_values()) {
+    let mut built_outputs = cohort.into_values();
+    for (slot, mut output) in outputs.iter_mut().zip(built_outputs.by_ref()) {
+        let _literal_area_admissions = output.take_literal_area_admission_custody();
         output.publish_into(slot);
     }
     // No Inbox mutation or yield occurs between preadmission and this terminal.
@@ -2923,10 +2925,9 @@ fn install_message_queue_data_conversion(
             span,
             prepared,
         );
-    Ok(Some((
-        process.commit_message_queue_data_conversion_candidate(candidate, copied_words),
-        retirement_incident,
-    )))
+    let step = process.commit_message_queue_data_conversion_candidate(candidate, copied_words);
+    drop(built_outputs);
+    Ok(Some((step, retirement_incident)))
 }
 
 fn drive_deferred_message_slice(
@@ -3100,12 +3101,11 @@ fn drive_deferred_message_slice(
                 _ => unreachable!(),
             };
             let mut messages = [heap_scope.nil(); 2];
-            if heap_scope
+            let _literal_area_admissions = heap_scope
                 .unpack_built_tuple_into_slice(built, &mut messages[..message_count])
-                .is_err()
-            {
-                panic!("a deferred-message plan selected its exact tuple arity");
-            }
+                .unwrap_or_else(|_| {
+                    panic!("a deferred-message plan selected its exact tuple arity")
+                });
             let publication = publication
                 .take()
                 .expect("a complete deferred slice reserved publication");
@@ -3229,12 +3229,9 @@ fn drive_resident_signal_fold_slice<'roots>(
         }
     };
     let mut message = [heap_scope.nil()];
-    if heap_scope
+    let _literal_area_admissions = heap_scope
         .unpack_built_tuple_into_slice(built, &mut message)
-        .is_err()
-    {
-        panic!("one signal-fold plan selects its single-message tuple");
-    }
+        .unwrap_or_else(|_| panic!("one signal-fold plan selects its single-message tuple"));
     let priority_insert_count_units = process.publish_resident_signal_fold(
         request,
         publication

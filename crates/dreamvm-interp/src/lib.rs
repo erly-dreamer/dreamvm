@@ -3722,12 +3722,14 @@ impl ResidentOperandResultPartition<'_> {
             "one selected module operand produces one resident result"
         );
         let mut values = results.into_values();
-        values
+        let mut result = values
             .next()
-            .expect("one selected module operand produces one resident result")
-            .publish_into(&mut self.holder.values[0]);
+            .expect("one selected module operand produces one resident result");
+        let literal_area_admissions = result.take_literal_area_admission_custody();
+        result.publish_into(&mut self.holder.values[0]);
         assert!(values.next().is_none());
         self.holder.ready = true;
+        drop(literal_area_admissions);
     }
 }
 
@@ -3763,8 +3765,11 @@ pub struct ResidentPutRecordResultPartition<'slot> {
 impl ResidentPutRecordResultPartition<'_> {
     /// Publish the sole fused build result.
     pub fn publish(self, result: dreamvm_gc::ProcessBuiltTerm) {
+        let mut result = result;
+        let literal_area_admissions = result.take_literal_area_admission_custody();
         result.publish_into(self.slot);
         *self.ready = true;
+        drop(literal_area_admissions);
     }
 }
 
@@ -3901,19 +3906,30 @@ impl ResidentSelectValResultPartition<'_> {
     ///
     /// Panics if the committed result count differs from the activated roles
     /// reserved by this holder.
-    pub fn publish(self, results: dreamvm_gc::ProcessBuiltTermCohort) {
+    pub fn publish(
+        self,
+        results: dreamvm_gc::ProcessBuiltTermCohort,
+    ) -> dreamvm_gc::ProcessLiteralAreaAdmissionCustody {
         let first_result = usize::from(!self.holder.literal_source);
         assert_eq!(
             results.len(),
             self.holder.values.len() - first_result,
             "one select_val result exists for each activated role"
         );
-        for (result, slot) in results
-            .into_values()
-            .zip(&mut self.holder.values[first_result..])
-        {
+        let mut results = results.into_values();
+        let mut literal_area_admissions = dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
+        for (ordinal, slot) in self.holder.values[first_result..].iter_mut().enumerate() {
+            let mut result = results
+                .next()
+                .expect("the committed result cohort matches its root slots");
+            let custody = result.take_literal_area_admission_custody();
+            if ordinal == 0 {
+                literal_area_admissions = custody;
+            }
             result.publish_into(slot);
         }
+        assert!(results.next().is_none());
+        literal_area_admissions
     }
 }
 

@@ -10602,6 +10602,7 @@ impl ProcessState {
         let directory = reservation.directory_handle();
         Ok(ReservedProcess {
             process,
+            literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
             reservation,
             directory,
             generation,
@@ -10712,6 +10713,7 @@ impl ProcessState {
 
         Ok(ReservedProcess {
             process,
+            literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
             reservation,
             directory,
             generation,
@@ -13892,6 +13894,7 @@ pub struct RuntimePidPublication {
     resident_home: usize,
     routed_home: Option<usize>,
     route_epoch: Option<RouteEpoch>,
+    literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
 }
 
 impl RuntimePidPublication {
@@ -13928,6 +13931,13 @@ impl RuntimePidPublication {
         self.phase
     }
 
+    /// Whether this still-private birth holds permission to publish borrowed
+    /// persistent literals after their source has started retirement.
+    #[doc(hidden)]
+    pub fn has_literal_area_admissions(&self) -> bool {
+        !self.literal_area_admissions.is_empty()
+    }
+
     /// Publish only while the source predicate remains true and install the
     /// minted generation into its resident in the same admission closure.
     /// Declining leaves publication and its rollback owners private.
@@ -13937,7 +13947,12 @@ impl RuntimePidPublication {
         ready: &mut impl FnMut() -> bool,
         commit: &mut impl FnMut(crate::ResidentGenerationClaim),
     ) -> bool {
-        self.reservation.try_publish_if_with_claim(ready, commit)
+        let published = self.reservation.try_publish_if_with_claim(ready, commit);
+        if published {
+            self.literal_area_admissions =
+                dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
+        }
+        published
     }
 
     /// Publish and transfer the sole generation claim to the installed seat
@@ -13951,7 +13966,12 @@ impl RuntimePidPublication {
         &mut self,
         commit: &mut impl FnMut(crate::ResidentGenerationClaim),
     ) -> Option<bool> {
-        self.reservation.try_publish_with_claim(commit)
+        let published = self.reservation.try_publish_with_claim(commit);
+        if published == Some(true) {
+            self.literal_area_admissions =
+                dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
+        }
+        published
     }
 
     /// Move the exact published birth admission into its original completion.
@@ -14067,6 +14087,9 @@ impl SelectedFiberResolverFreshRootAuthority {
 #[must_use = "dropping a reserved process returns admission and publishes nothing"]
 pub struct ReservedProcess {
     process: StoredProcess,
+    // Private birth custody stays beside the unpublished heap and is moved
+    // into RuntimePidPublication before the final visibility tail.
+    literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
     reservation: FreshPidReservation,
     directory: Arc<PidDirectory>,
     generation: DirectoryGeneration,
@@ -14135,22 +14158,37 @@ impl ReservedProcess {
     ///
     /// This purpose terminal refuses any process whose resident status or root
     /// census changed before argument installation. The higher-ranked callback
-    /// keeps the heap scope and empty-root proof inside private admission.
+    /// keeps the heap scope and empty-root proof inside private admission. A
+    /// successful commit's literal claims move into this reservation before the
+    /// commit and its retirement status return to the scheduler.
     #[doc(hidden)]
-    pub fn with_selected_fiber_eval_term_scope<R>(
+    pub fn with_selected_fiber_eval_term_scope<E>(
         &mut self,
         run: impl for<'scope> FnOnce(
             dreamvm_gc::ProcessTermScope<'scope>,
             SelectedFiberEvalFreshRootAuthority,
-        ) -> R,
-    ) -> Result<R, RuntimeAdmissionMismatch> {
+        )
+            -> Result<dreamvm_gc::ProcessRegionOwnedTermCohortInstallCommit, E>,
+    ) -> Result<
+        Result<dreamvm_gc::ProcessRegionOwnedTermCohortInstallCommit, E>,
+        RuntimeAdmissionMismatch,
+    > {
         let process = stored_process(&self.process);
-        if process.status != ProcessStatus::Created || process.execution_root_counts().total() != 0
+        if process.status != ProcessStatus::Created
+            || process.execution_root_counts().total() != 0
+            || !self.literal_area_admissions.is_empty()
         {
             return Err(RuntimeAdmissionMismatch);
         }
-        Ok(self.process.heap.with_term_scope(|scope| {
-            run(scope, SelectedFiberEvalFreshRootAuthority { _private: () })
+        let (heap, admissions) = (&mut self.process.heap, &mut self.literal_area_admissions);
+        Ok(heap.with_term_scope(|scope| {
+            let mut result = run(scope, SelectedFiberEvalFreshRootAuthority { _private: () });
+            if let Ok(commit) = &mut result {
+                *admissions = dreamvm_gc::ProcessLiteralAreaAdmissionCustody::from_owned(
+                    std::mem::take(&mut commit.literal_area_admissions),
+                );
+            }
+            result
         }))
     }
 
@@ -14158,25 +14196,40 @@ impl ReservedProcess {
     ///
     /// This purpose terminal refuses any process whose resident status or root
     /// census changed before argument installation. The higher-ranked callback
-    /// keeps the heap scope and empty-root proof inside private admission.
+    /// keeps the heap scope and empty-root proof inside private admission. A
+    /// successful commit's literal claims move into this reservation before the
+    /// commit and its retirement status return to the scheduler.
     #[doc(hidden)]
-    pub fn with_selected_direct_entry_term_scope<R>(
+    pub fn with_selected_direct_entry_term_scope<E>(
         &mut self,
         run: impl for<'scope> FnOnce(
             dreamvm_gc::ProcessTermScope<'scope>,
             SelectedDirectEntryFreshRootAuthority,
-        ) -> R,
-    ) -> Result<R, RuntimeAdmissionMismatch> {
+        )
+            -> Result<dreamvm_gc::ProcessRegionOwnedTermCohortInstallCommit, E>,
+    ) -> Result<
+        Result<dreamvm_gc::ProcessRegionOwnedTermCohortInstallCommit, E>,
+        RuntimeAdmissionMismatch,
+    > {
         let process = stored_process(&self.process);
-        if process.status != ProcessStatus::Created || process.execution_root_counts().total() != 0
+        if process.status != ProcessStatus::Created
+            || process.execution_root_counts().total() != 0
+            || !self.literal_area_admissions.is_empty()
         {
             return Err(RuntimeAdmissionMismatch);
         }
-        Ok(self.process.heap.with_term_scope(|scope| {
-            run(
+        let (heap, admissions) = (&mut self.process.heap, &mut self.literal_area_admissions);
+        Ok(heap.with_term_scope(|scope| {
+            let mut result = run(
                 scope,
                 SelectedDirectEntryFreshRootAuthority { _private: () },
-            )
+            );
+            if let Ok(commit) = &mut result {
+                *admissions = dreamvm_gc::ProcessLiteralAreaAdmissionCustody::from_owned(
+                    std::mem::take(&mut commit.literal_area_admissions),
+                );
+            }
+            result
         }))
     }
 
@@ -14211,6 +14264,8 @@ impl ReservedProcess {
     /// Install proc_lib-style startup metadata in the private native heap.
     ///
     /// The native initial-call tuple is diagnostic metadata, not a BEAM export.
+    /// Claims acquired by the fused inherited-dictionary build stay with this
+    /// reservation through PID visibility or private rollback.
     #[doc(hidden)]
     #[allow(clippy::result_unit_err)]
     pub fn prepare_native_startup_dictionary(
@@ -14315,7 +14370,8 @@ impl ReservedProcess {
             })
             .map_err(|_| ())?
             .into_transaction_plan();
-        heap.with_term_scope(|mut scope| {
+        let mut startup_admissions = dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
+        let startup = heap.with_term_scope(|mut scope| {
             let commit = scope
                 .prepare_same_vm_owned_term_term_build(
                     term_lease,
@@ -14329,7 +14385,8 @@ impl ReservedProcess {
                 .map_err(|_| ())?
                 .install()
                 .map_err(|_| ())?;
-            let (built, _objects, _words, incident) = commit.into_parts();
+            let (mut built, _objects, _words, incident) = commit.into_parts();
+            startup_admissions = built.take_literal_area_admission_custody();
             if incident {
                 return Err(());
             }
@@ -14352,7 +14409,13 @@ impl ReservedProcess {
                 .expect("native dictionary storage remains preadmitted");
             candidate.ready_for(dictionary).map_err(|_| ())?;
             candidate.commit(dictionary).map_err(|_| ())
-        })?;
+        });
+        assert!(
+            self.literal_area_admissions.is_empty(),
+            "native startup dictionary installs one inherited ancestry cohort"
+        );
+        self.literal_area_admissions = startup_admissions;
+        startup?;
         process.parent = native_parent;
         Ok(())
     }
@@ -14438,6 +14501,7 @@ impl ReservedProcess {
         }
         let Self {
             process,
+            literal_area_admissions,
             reservation,
             directory,
             generation,
@@ -14468,6 +14532,7 @@ impl ReservedProcess {
             resident_home,
             routed_home,
             route_epoch,
+            literal_area_admissions,
         };
         Ok((candidate, publication))
     }
@@ -14505,6 +14570,7 @@ impl ReservedProcess {
         );
         let Self {
             mut process,
+            literal_area_admissions,
             mut reservation,
             directory: _,
             generation: _,
@@ -14557,6 +14623,9 @@ impl ReservedProcess {
             let _ = table.processes.remove_by_key(key);
             table.pending_work_limited_processes.remove(&key);
         }
+        // `literal_area_admissions` is dropped after the table publication or
+        // after the private process has been removed on refusal.
+        drop(literal_area_admissions);
         pid
     }
 }

@@ -2227,7 +2227,7 @@ mod tests {
         let value_probe = value.backing.clone();
         let key_domain = key.fragment_domain.clone();
         let value_domain = value.fragment_domain.clone();
-        let key_query = key.owned.clone();
+        let key_query = tuple_fixture(vm.clone(), 17).owned;
         let mutation =
             ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain())
                 .put(key.owned, value.owned)

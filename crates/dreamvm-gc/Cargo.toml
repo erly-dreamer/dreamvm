@@ -17,6 +17,7 @@ test-observability = ["dreamvm-term/test-observability"]
 allocator-api2 = "0.2.21"
 dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-term = { path = "../dreamvm-term" }
+triomphe = { version = "0.1.16", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # External ownership laws consume the term crate's lifecycle evidence.

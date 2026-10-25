@@ -621,8 +621,8 @@ impl ProcessTermScope<'_> {
         &mut self,
         built: ProcessBuiltTerm,
         output_slots: &mut [ExecutionWord; N],
-    ) -> Result<(), ProcessBuiltTupleProjectionRejection> {
-        let (fragment_words, fragment_span) =
+    ) -> Result<ProcessLiteralAreaAdmissionCustody, ProcessBuiltTupleProjectionRejection> {
+        let (fragment_words, fragment_span, custody) =
             self.unpack_built_tuple_into_with_fragment_span(built, output_slots)?;
         assert_eq!(
             fragment_words, 0,
@@ -632,7 +632,7 @@ impl ProcessTermScope<'_> {
             fragment_span.is_none(),
             "attached fragments require a span-aware tuple consumer"
         );
-        Ok(())
+        Ok(custody)
     }
 
     /// Atomically unpack a built tuple and retain its incoming-message
@@ -646,6 +646,7 @@ impl ProcessTermScope<'_> {
         (
             usize,
             Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+            ProcessLiteralAreaAdmissionCustody,
         ),
         ProcessBuiltTupleProjectionRejection,
     > {
@@ -654,7 +655,8 @@ impl ProcessTermScope<'_> {
             fragment_words,
             fragment_span,
             cohort_outputs,
-            ..
+            literal_area_admissions,
+            _thread_bound: _,
         } = built;
         if cohort_outputs.is_some() {
             return Err(ProcessBuiltTupleProjectionRejection::NotTuple);
@@ -684,7 +686,14 @@ impl ProcessTermScope<'_> {
             })
             .map_err(ProcessBuiltTupleProjectionRejection::Source)??;
         *output_slots = scratch;
-        Ok((fragment_words, fragment_span))
+        Ok((
+            fragment_words,
+            fragment_span,
+            literal_area_admissions.map_or(
+                ProcessLiteralAreaAdmissionCustody::Empty,
+                ProcessLiteralAreaAdmissionCustody::Shared,
+            ),
+        ))
     }
 
     /// Split a newly built pair into opaque publication handles.
@@ -700,11 +709,22 @@ impl ProcessTermScope<'_> {
         built: ProcessBuiltTerm,
     ) -> Result<[ProcessBuiltTerm; 2], ProcessBuiltTupleProjectionRejection> {
         let mut words = [self.nil(); 2];
-        self.unpack_built_tuple_into(built, &mut words)?;
+        let (fragment_words, fragment_span, custody) =
+            self.unpack_built_tuple_into_with_fragment_span(built, &mut words)?;
+        assert_eq!(
+            fragment_words, 0,
+            "attached message words require a span-aware tuple consumer"
+        );
+        assert!(
+            fragment_span.is_none(),
+            "a tuple split without span outputs cannot discard attached Fragment custody"
+        );
+        let literal_area_admissions = custody.into_shared();
         Ok(words.map(|word| ProcessBuiltTerm {
             fragment_words: 0,
             fragment_span: None,
             cohort_outputs: None,
+            literal_area_admissions: literal_area_admissions.clone(),
             word,
             _thread_bound: core::marker::PhantomData,
         }))
@@ -725,8 +745,8 @@ impl ProcessTermScope<'_> {
         &mut self,
         built: ProcessBuiltTerm,
         output_slots: &mut [ExecutionWord],
-    ) -> Result<(), ProcessBuiltTupleProjectionRejection> {
-        let (fragment_words, fragment_span) =
+    ) -> Result<ProcessLiteralAreaAdmissionCustody, ProcessBuiltTupleProjectionRejection> {
+        let (fragment_words, fragment_span, custody) =
             self.unpack_built_tuple_into_slice_with_fragment_span(built, output_slots)?;
         assert_eq!(
             fragment_words, 0,
@@ -736,7 +756,7 @@ impl ProcessTermScope<'_> {
             fragment_span.is_none(),
             "attached fragments require a span-aware tuple consumer"
         );
-        Ok(())
+        Ok(custody)
     }
 
     /// Dynamic-slice form of [`Self::unpack_built_tuple_into_with_fragment_span`].
@@ -749,6 +769,7 @@ impl ProcessTermScope<'_> {
         (
             usize,
             Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+            ProcessLiteralAreaAdmissionCustody,
         ),
         ProcessBuiltTupleProjectionRejection,
     > {
@@ -757,7 +778,8 @@ impl ProcessTermScope<'_> {
             fragment_words,
             fragment_span,
             cohort_outputs,
-            ..
+            literal_area_admissions,
+            _thread_bound: _,
         } = built;
         if cohort_outputs.is_some() {
             return Err(ProcessBuiltTupleProjectionRejection::NotTuple);
@@ -785,7 +807,14 @@ impl ProcessTermScope<'_> {
                 Ok(())
             })
             .map_err(ProcessBuiltTupleProjectionRejection::Source)??;
-        Ok((fragment_words, fragment_span))
+        Ok((
+            fragment_words,
+            fragment_span,
+            literal_area_admissions.map_or(
+                ProcessLiteralAreaAdmissionCustody::Empty,
+                ProcessLiteralAreaAdmissionCustody::Shared,
+            ),
+        ))
     }
 
     /// Read the sole heap's cumulative committed construction quantity.

@@ -107,7 +107,8 @@ fn literal_area_words(
     );
     let mut visits = HashMap::new();
     let mut binary_carriers = HashSet::new();
-    let mut visited_hamt_stores = HashSet::new();
+    let mut visited_stores = HashSet::new();
+    let mut visited_hamt_allocations = HashSet::new();
     while let Some(work) = pending.pop() {
         let (root, resolved) = match work {
             Work::Complete(identity, resolved) => {
@@ -123,32 +124,14 @@ fn literal_area_words(
                         .nested_store_edge()
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                     let store = edge.store();
-                    visited_hamt_stores.try_reserve(1).map_err(|_| {
-                        PersistentMapRejection::Storage {
-                            stage: "persistent literal store identities",
-                        }
-                    })?;
-                    if visited_hamt_stores.insert(edge.identity()) {
-                        let store_words = store.flat_copy_hamt_words(std::iter::empty())?;
-                        words = words
-                            .checked_add(store_words)
-                            .ok_or(PersistentMapRejection::CounterOverflow)?;
-                        pending
-                            .try_reserve(
-                                store
-                                    .map
-                                    .len()
-                                    .checked_mul(2)
-                                    .ok_or(PersistentMapRejection::CounterOverflow)?,
-                            )
-                            .map_err(|_| PersistentMapRejection::Storage {
-                                stage: "persistent literal store children",
-                            })?;
-                        for entry in store.map.iter() {
-                            pending.push(Work::Root(entry.value()));
-                            pending.push(Work::Root(entry.key()));
-                        }
-                    }
+                    words = words
+                        .checked_add(schedule_store_allocations(
+                            store,
+                            &mut visited_stores,
+                            &mut visited_hamt_allocations,
+                            &mut pending,
+                        )?)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
                     continue;
                 }
                 PersistentRootProjection::Fragment { resolved, .. } => (root, resolved),
@@ -173,9 +156,9 @@ fn literal_area_words(
         if !super::persistent_literal_copy_shape_supported(resolved.shape(), tuple_fields) {
             return Ok(None);
         }
-        let mut hamt_entries_to_push = None;
+        let mut store_to_schedule = None;
         let mut flat_map_children = None;
-        let mut native_children = None;
+        let mut physical_children = None;
         let (own_words, fields) = if matches!(
             resolved.shape(),
             FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
@@ -224,7 +207,7 @@ fn literal_area_words(
             }
         } else if resolved.shape() == FragmentObjectShape::NativeRecord {
             let record = backing.native_record_projection(resolved)?;
-            native_children = Some(record.physical_children);
+            physical_children = Some(record.physical_children);
             (
                 u64::try_from(record.field_count())
                     .ok()
@@ -248,23 +231,27 @@ fn literal_area_words(
                 .ok_or(PersistentMapRejection::CounterOverflow)?;
             (head_words, 0)
         } else if resolved.shape() == FragmentObjectShape::HamtMap {
-            let store = forest
-                .borrowed_fragment_map_store(root, resolved)?
-                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-            visited_hamt_stores
-                .try_reserve(1)
-                .map_err(|_| PersistentMapRejection::Storage {
-                    stage: "persistent literal store identities",
-                })?;
-            let store_words =
-                if visited_hamt_stores.insert(PersistentNestedStoreIdentity::from_store(store)) {
-                    let w = store.flat_copy_hamt_words(std::iter::empty())?;
-                    hamt_entries_to_push = Some(store);
-                    w
-                } else {
-                    0
-                };
-            (store_words, 0)
+            if backing.persistent_map_projection(resolved)?.is_some() {
+                let store = forest
+                    .borrowed_fragment_map_store(root, resolved)?
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                store_to_schedule = Some(store);
+                (0, 0)
+            } else {
+                // Keep the original private bitmap, leaf and collision loci.
+                // A reconstructed Store would lose sharing between heads.
+                let children = backing.hamt_node_children(resolved)?;
+                physical_children = Some(children);
+                let own_words = backing
+                    .detach_object_words(resolved)?
+                    .len()
+                    .checked_sub(1)
+                    .and_then(|words| u64::try_from(words).ok())
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                // The canonical head/bitmap has one explicit shape word in
+                // addition to OTP's semantic allocation geometry.
+                (own_words, children.len())
+            }
         } else {
             match source.fragment_value(resolved)? {
                 SemanticValue::Scalar(scalar) => (semantic_scalar_flat_copy_words(scalar)?, 0),
@@ -306,22 +293,15 @@ fn literal_area_words(
                 stage: "persistent literal size children",
             })?;
         pending.push(Work::Complete(identity, resolved));
-        if let Some(store) = hamt_entries_to_push {
-            pending
-                .try_reserve(
-                    store
-                        .map
-                        .len()
-                        .checked_mul(2)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?,
-                )
-                .map_err(|_| PersistentMapRejection::Storage {
-                    stage: "persistent literal store children",
-                })?;
-            for entry in store.map.iter() {
-                pending.push(Work::Root(entry.value()));
-                pending.push(Work::Root(entry.key()));
-            }
+        if let Some(store) = store_to_schedule {
+            words = words
+                .checked_add(schedule_store_allocations(
+                    store,
+                    &mut visited_stores,
+                    &mut visited_hamt_allocations,
+                    &mut pending,
+                )?)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
         }
         let backing = source.backing()?;
         if let Some((keys_tuple, values)) = flat_map_children {
@@ -343,7 +323,7 @@ fn literal_area_words(
                 pending.push(Work::Object(root, keys_tuple));
             }
         } else {
-            let children = match native_children {
+            let children = match physical_children {
                 Some(children) => children,
                 None if fields != 0 => backing.object_fields(resolved)?,
                 None => &[],
@@ -368,4 +348,86 @@ fn literal_area_words(
         }
     }
     Ok(Some(words))
+}
+
+/// Size the original map allocations that the detach writer materializes.
+/// Flat maps have one head and keys tuple per Store. HAMTs retain the actual
+/// shared trie allocations across Store versions; their collision sequence is
+/// represented by one tuple and its original entry leaves.
+fn schedule_store_allocations<'root>(
+    store: &'root PersistentMapStore,
+    visited_stores: &mut HashSet<PersistentNestedStoreIdentity>,
+    visited_hamt_allocations: &mut HashSet<OtpHamtAllocationIdentity>,
+    pending: &mut Vec<Work<'root>>,
+) -> Result<u64, PersistentMapRejection> {
+    visited_stores
+        .try_reserve(1)
+        .map_err(|_| PersistentMapRejection::Storage {
+            stage: "persistent literal store identities",
+        })?;
+    if !visited_stores.insert(PersistentNestedStoreIdentity::from_store(store)) {
+        return Ok(0);
+    }
+    if store.len() <= 32 {
+        for entry in store.map.iter() {
+            pending
+                .try_reserve(2)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "persistent literal store children",
+                })?;
+            pending.push(Work::Root(entry.value()));
+            pending.push(Work::Root(entry.key()));
+        }
+        return store.flat_copy_hamt_words(std::iter::empty());
+    }
+    let mut words = 0_u64;
+    let mut events = store.physical_events();
+    while let Some(event) = events.next() {
+        let identity = event.allocation_identity();
+        let (children, overhead, container, entry) = match event {
+            OtpHamtPhysicalEvent::HeadBitmapStart { child_count, .. }
+            | OtpHamtPhysicalEvent::HeadArray16Start { child_count, .. } => {
+                (child_count, 2, true, None)
+            }
+            OtpHamtPhysicalEvent::BitmapStart { child_count, .. } => (child_count, 1, true, None),
+            OtpHamtPhysicalEvent::CollisionStart { len, .. } => (len, 1, true, None),
+            OtpHamtPhysicalEvent::Entry(entry) => (2, 0, false, Some(entry)),
+            OtpHamtPhysicalEvent::Empty
+            | OtpHamtPhysicalEvent::HeadEnd
+            | OtpHamtPhysicalEvent::BitmapEnd
+            | OtpHamtPhysicalEvent::CollisionEnd
+            | OtpHamtPhysicalEvent::CollisionSequenceLeafStart { .. }
+            | OtpHamtPhysicalEvent::CollisionSequenceBranchStart { .. }
+            | OtpHamtPhysicalEvent::CollisionSequenceEnd => continue,
+        };
+        let identity = identity.ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        visited_hamt_allocations
+            .try_reserve(1)
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "persistent literal HAMT allocation identities",
+            })?;
+        if !visited_hamt_allocations.insert(identity) {
+            if container {
+                events.skip_current_container();
+            }
+            continue;
+        }
+        let own_words = children
+            .checked_add(overhead)
+            .and_then(|words| u64::try_from(words).ok())
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        words = words
+            .checked_add(own_words)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        if let Some(entry) = entry {
+            pending
+                .try_reserve(2)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "persistent literal store children",
+                })?;
+            pending.push(Work::Root(entry.value()));
+            pending.push(Work::Root(entry.key()));
+        }
+    }
+    Ok(words)
 }

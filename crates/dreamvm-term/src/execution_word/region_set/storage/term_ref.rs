@@ -48,6 +48,31 @@ fn map_internal_ref_walk_rejection(
     }
 }
 
+fn literal_area_object_view<'source>(
+    owner: &RegionSetOwner,
+    source: &'source LiveB5Source<'_>,
+    reference: ExternalReference,
+    expected_kind: ExternalKind,
+) -> Result<Option<LiteralAreaObjectView<'source>>, RegionSetTermProjectionRejection> {
+    let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+    if reference.kind() != expected_kind {
+        return Ok(None);
+    }
+    source
+        .validate_external(reference, RelocationWordLocation::Root(0))
+        .map_err(|_| malformed())?;
+    let slot = NonZeroU32::new(reference.owner_slot()).ok_or_else(malformed)?;
+    let qualified = owner
+        .descriptor_reference_in_source(slot, Some(source))
+        .map_err(|_| malformed())?;
+    if qualified.kind != DescriptorRecordKind::ResidentLiteralArea {
+        return Ok(None);
+    }
+    LiteralAreaObjectView::at(source, reference, RelocationWordLocation::Root(0))
+        .map(Some)
+        .map_err(|_| malformed())
+}
+
 fn insert_internal_ref_key(
     visited: &mut HashSet<InternalRefWalkKey>,
     key: InternalRefWalkKey,
@@ -4886,7 +4911,37 @@ impl<'owner> RegionSetTermRef<'owner> {
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let DecodedExecutionWord::Direct(reference) = decoded else {
-            return Ok(None);
+            let DecodedExecutionWord::External(reference) = decoded else {
+                return Ok(None);
+            };
+            return self.with_published_source(|source| {
+                let Some(view) = literal_area_object_view(
+                    self.owner,
+                    source,
+                    reference,
+                    ExternalKind::Boxed,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if view.shape() != FragmentObjectShape::Tuple {
+                    return Ok(None);
+                }
+                let arity = view
+                    .physical_words()
+                    .checked_sub(1)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                Ok(Some(read(RegionSetTupleRef {
+                    owner: self.owner,
+                    source: Some(source),
+                    coordinate: Some(RegionSetTupleCoordinate::LiteralArea {
+                        reference,
+                        generation: view.generation(),
+                    }),
+                    arity,
+                    _thread_bound: PhantomData,
+                })))
+            });
         };
         if reference.kind() != DirectKind::Boxed {
             return Ok(None);
@@ -4899,7 +4954,7 @@ impl<'owner> RegionSetTermRef<'owner> {
             Ok(Some(read(RegionSetTupleRef {
                 owner: self.owner,
                 source: Some(source),
-                coordinate: Some((space, start)),
+                coordinate: Some(RegionSetTupleCoordinate::Direct(space, start)),
                 arity,
                 _thread_bound: PhantomData,
             })))
@@ -5030,48 +5085,89 @@ impl<'owner> RegionSetTermRef<'owner> {
         &self,
         read: impl for<'child> FnOnce(RegionSetTermRef<'child>, RegionSetTermRef<'child>) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
-        let DecodedExecutionWord::Direct(reference) = self
+        let decoded = self
             .word
             .decode()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-        else {
-            return Ok(None);
-        };
-        if reference.kind() != DirectKind::Cons {
-            return Ok(None);
-        }
-        self.with_published_source(|source| {
-            let (space, start, kind) = source
-                .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            if kind != DirectKind::Cons {
-                return Ok(None);
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        match decoded {
+            DecodedExecutionWord::Direct(reference)
+                if reference.kind() == DirectKind::Cons =>
+            {
+                self.with_published_source(|source| {
+                    let (space, start, kind) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    if kind != DirectKind::Cons {
+                        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                    }
+                    let head = source
+                        .word(space, start)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        .decode_execution()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let tail = source
+                        .word(space, start + 1)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        .decode_execution()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    Ok(Some(read(
+                        RegionSetTermRef {
+                            owner: self.owner,
+                            word: head,
+                            source: Some(source),
+                            _thread_bound: PhantomData,
+                        },
+                        RegionSetTermRef {
+                            owner: self.owner,
+                            word: tail,
+                            source: Some(source),
+                            _thread_bound: PhantomData,
+                        },
+                    )))
+                })
             }
-            let head = source
-                .word(space, start)
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-                .decode_execution()
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            let tail = source
-                .word(space, start + 1)
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-                .decode_execution()
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            Ok(Some(read(
-                RegionSetTermRef {
-                    owner: self.owner,
-                    word: head,
-                    source: Some(source),
-                    _thread_bound: PhantomData,
-                },
-                RegionSetTermRef {
-                    owner: self.owner,
-                    word: tail,
-                    source: Some(source),
-                    _thread_bound: PhantomData,
-                },
-            )))
-        })
+            DecodedExecutionWord::External(reference)
+                if reference.kind() == ExternalKind::Cons =>
+            {
+                self.with_published_source(|source| {
+                    let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+                    let view = literal_area_object_view(
+                        self.owner,
+                        source,
+                        reference,
+                        ExternalKind::Cons,
+                    )?
+                    .ok_or_else(malformed)?;
+                    if view.shape() != FragmentObjectShape::Cons || view.physical_words() != 2 {
+                        return Err(malformed());
+                    }
+                    let location = RelocationWordLocation::Root(0);
+                    let head = view
+                        .public_value_at(0, location)
+                        .map_err(|_| malformed())?
+                        .ok_or_else(malformed)?;
+                    let tail = view
+                        .public_value_at(1, location)
+                        .map_err(|_| malformed())?
+                        .ok_or_else(malformed)?;
+                    Ok(Some(read(
+                        RegionSetTermRef {
+                            owner: self.owner,
+                            word: head,
+                            source: Some(source),
+                            _thread_bound: PhantomData,
+                        },
+                        RegionSetTermRef {
+                            owner: self.owner,
+                            word: tail,
+                            source: Some(source),
+                            _thread_bound: PhantomData,
+                        },
+                    )))
+                })
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Lend one list spine sequentially without exposing a resident word.
@@ -6096,18 +6192,45 @@ impl RegionSetTupleRef<'_> {
                 arity: self.arity,
             });
         }
-        let (space, start) = self
+        let coordinate = self
             .coordinate
             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let source = self
             .source
             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let stored = source
-            .word(space, start + 1 + index)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let word = stored
-            .decode_execution()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let word = match coordinate {
+            RegionSetTupleCoordinate::Direct(space, start) => source
+                .word(space, start + 1 + index)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .decode_execution()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?,
+            RegionSetTupleCoordinate::LiteralArea {
+                reference,
+                generation,
+            } => {
+                let view = literal_area_object_view(
+                    self.owner,
+                    source,
+                    reference,
+                    ExternalKind::Boxed,
+                )?
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                if view.generation() != generation
+                    || view.shape() != FragmentObjectShape::Tuple
+                    || self.arity.checked_add(1) != Some(view.physical_words())
+                {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                view.public_value_at(
+                    index
+                        .checked_add(1)
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?,
+                    RelocationWordLocation::Root(0),
+                )
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            }
+        };
         Ok(read(RegionSetTermRef {
             owner: self.owner,
             word,

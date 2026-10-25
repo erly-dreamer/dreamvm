@@ -414,6 +414,7 @@ impl RegionSetOwner {
                             placed_in_fragment: success.placed_in_fragment,
                         },
                         fragment_span: None,
+                        literal_area_admissions: success.literal_area_admissions,
                         retirement_incident: success.retirement_incident.is_some(),
                         heap_observation_workspace: success.heap_observation_workspace,
                     });
@@ -1174,8 +1175,8 @@ impl RegionSetOwner {
             let mut first_resident_miss = None;
             for (index, fragment) in sources.iter().enumerate() {
                 fragment
-                    .prepare_persistent_literal_borrowing(Some(&sources[..index]))
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    .prepare_literal_area_admissions(Some(&sources[..index]))
+                    .map_err(FragmentHeapCopyRejection::from)?;
                 faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
                     index + 1,
                 ))?;
@@ -1279,7 +1280,8 @@ impl RegionSetOwner {
                         )
                     })?;
                 copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
-                return Ok(Some((None, outputs)));
+                let literal_area_admissions = Self::reserve_literal_area_admissions(&sources)?;
+                return Ok(Some((None, outputs, literal_area_admissions)));
             }
             let mut plans = Vec::new();
             plans
@@ -1290,8 +1292,8 @@ impl RegionSetOwner {
             let mut root_count = 0usize;
             for (index, fragment) in sources.iter().enumerate() {
                 fragment
-                    .prepare_persistent_literal_borrowing(Some(&sources[..index]))
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    .prepare_literal_area_admissions(Some(&sources[..index]))
+                    .map_err(FragmentHeapCopyRejection::from)?;
                 faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
                     index + 1,
                 ))?;
@@ -1470,13 +1472,15 @@ impl RegionSetOwner {
                 })?;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
             self.reserve_selected_literal_origin_append(literal_origins.len(), &mut charge)?;
+            let literal_area_admissions = Self::reserve_literal_area_admissions(&sources)?;
             Ok(Some((
                 Some((tail, starts, private_map_starts, literal_origins)),
                 outputs,
+                literal_area_admissions,
             )))
         })();
         match attempt {
-            Ok(Some((publication, outputs))) => {
+            Ok(Some((publication, outputs, mut literal_area_admissions))) => {
                 if let Some((tail, starts, private_map_starts, literal_origins)) = publication
                     && let Err((rejection, retirement_incident)) = self
                         .commit_prepared_term_tail_with_origin_append(
@@ -1517,6 +1521,7 @@ impl RegionSetOwner {
                 if copy_faults.panics_on_source_retirement() {
                     arm_fragment_heap_copy_retire_panic_for_test();
                 }
+                Self::take_literal_area_admissions(&mut sources, &mut literal_area_admissions);
                 let mut retirement_incident = false;
                 for source in sources {
                     retirement_incident |= source.retire_contained();
@@ -1534,6 +1539,7 @@ impl RegionSetOwner {
                         placed_in_fragment: false,
                     },
                     fragment_span: None,
+                    literal_area_admissions: literal_area_admissions,
                     retirement_incident,
                     heap_observation_workspace: None,
                 }))
@@ -1850,8 +1856,8 @@ impl RegionSetOwner {
             let mut imported_allocation_words = 0usize;
             for (index, fragment) in sources.iter().enumerate() {
                 fragment
-                    .prepare_persistent_literal_borrowing(Some(&sources[..index]))
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    .prepare_literal_area_admissions(Some(&sources[..index]))
+                    .map_err(FragmentHeapCopyRejection::from)?;
                 faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
                     index + 1,
                 ))?;
@@ -2103,6 +2109,7 @@ impl RegionSetOwner {
             {
                 reserve_fragment_slot().map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             }
+            let literal_area_admissions = Self::reserve_literal_area_admissions(&sources)?;
             Ok(Some((
                 tail,
                 fragment_span,
@@ -2111,6 +2118,7 @@ impl RegionSetOwner {
                 outputs,
                 imported_allocation_words,
                 root_count,
+                literal_area_admissions,
             )))
         })();
         match attempt {
@@ -2122,6 +2130,7 @@ impl RegionSetOwner {
                 outputs,
                 imported_allocation_words,
                 root_count,
+                mut literal_area_admissions,
             ))) => {
                 let tail = PreparedTermBuildTail {
                     starts: PreparedTermTailStarts::Fragment {
@@ -2160,6 +2169,7 @@ impl RegionSetOwner {
                 let original = owned
                     .take()
                     .expect("a successful fit consumes the original batch");
+                Self::take_literal_area_admissions(&mut sources, &mut literal_area_admissions);
                 if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     drop(original);
                 })) {
@@ -2183,6 +2193,7 @@ impl RegionSetOwner {
                             && imported_allocation_words > 0,
                     },
                     fragment_span,
+                    literal_area_admissions: literal_area_admissions,
                     retirement_incident,
                     heap_observation_workspace,
                 }))
@@ -2314,6 +2325,7 @@ impl RegionSetOwner {
                     placed_in_fragment: false,
                 },
                 fragment_span: None,
+                literal_area_admissions: Vec::new(),
                 retirement_incident: false,
                 heap_observation_workspace: None,
             });
@@ -2472,6 +2484,7 @@ impl RegionSetOwner {
                             placed_in_fragment: success.placed_in_fragment,
                         },
                         fragment_span: None,
+                        literal_area_admissions: success.literal_area_admissions,
                         retirement_incident: success.retirement_incident.is_some(),
                         heap_observation_workspace: success.heap_observation_workspace,
                     });
@@ -2815,6 +2828,7 @@ impl RegionSetOwner {
                         exported_root: commit.exported_root,
                         fragment_words: 0,
                         fragment_span: None,
+                        literal_area_admissions: Vec::new(),
                         report: RegionSetFragmentInstallReport {
                             imported_allocation_words: 0,
                             exported_roots: 0,
@@ -2869,6 +2883,7 @@ impl RegionSetOwner {
                         exported_root: *exported_root,
                         fragment_words,
                         fragment_span: success.fragment_span,
+                        literal_area_admissions: success.literal_area_admissions,
                         report: RegionSetFragmentInstallReport {
                             imported_allocation_words: success.imported_allocation_words,
                             exported_roots: selected_root_count,
@@ -2984,6 +2999,41 @@ impl RegionSetOwner {
             .iter()
             .any(|source| !matches!(source, PreparedImportedTermBuildSource::ModuleLiteral(_)))
         {
+            return Ok(Err(prepared));
+        }
+        if prepared.may_admit_literal_area_admissions() {
+            let vm = lease.vm_identity_domain();
+            if prepared.imported.shared.iter().any(|source| {
+                let PreparedImportedTermBuildSource::ModuleLiteral(source) = source else {
+                    unreachable!("module literal source family was checked")
+                };
+                !source.belongs_to_vm(&vm)
+            }) {
+                return Err((
+                    prepared,
+                    RegionSetFragmentInstallRejection::SourceVmMismatch,
+                ));
+            }
+            let identity = match self.root_scan_identity(lease) {
+                Ok(identity) => identity,
+                Err(rejection) => {
+                    return Err((
+                        prepared,
+                        map_fragment_install_rejection(FragmentHeapCopyRejection::TermDomain(
+                            rejection,
+                        )),
+                    ));
+                }
+            };
+            if roots
+                .iter()
+                .any(|root| self.shallow_validate_root_word(&identity, *root).is_err())
+            {
+                return Err((
+                    prepared,
+                    map_fragment_install_rejection(FragmentHeapCopyRejection::InvalidReference),
+                ));
+            }
             return Ok(Err(prepared));
         }
         let mut sources = Vec::new();
@@ -3102,8 +3152,8 @@ impl RegionSetOwner {
             let mut constructed_objects = 1usize;
             for (index, fragment) in sources.iter().enumerate() {
                 fragment
-                    .prepare_persistent_literal_borrowing(Some(&sources[..index]))
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    .prepare_literal_area_admissions(Some(&sources[..index]))
+                    .map_err(FragmentHeapCopyRejection::from)?;
                 faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
                     index + 1,
                 ))?;
@@ -3476,6 +3526,17 @@ impl RegionSetOwner {
         plans: &mut [FragmentCopyPlan],
         record_count: usize,
     ) -> Result<Option<BuildVec<DescriptorRecordPlan>>, FragmentHeapCopyRejection> {
+        let requested_record_count = record_count;
+        FragmentCopyPlan::coalesce_literal_area_descriptors(plans, source.descriptor.cold_len)?;
+        let record_count = plans
+            .iter()
+            .try_fold(0_usize, |count, plan| {
+                count.checked_add(plan.descriptor_inputs.len())
+            })
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        if record_count > requested_record_count {
+            return Err(FragmentHeapCopyRejection::Capacity);
+        }
         let cold_slots =
             match prepare_cold_slot_append(source, record_count).map_err(|error| match error {
                 B5BuildRejection::AllocationFailure => FragmentHeapCopyRejection::Allocation,
@@ -3510,6 +3571,9 @@ impl RegionSetOwner {
                 Some(PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::BigInt(_))) => {
                     DescriptorRecordKind::ResidentBigInt
                 }
+                Some(PreparedFragmentDescriptor::Resident(
+                    ResidentDescriptorInput::LiteralArea(_),
+                )) => DescriptorRecordKind::ResidentLiteralArea,
                 _ => return Err(FragmentHeapCopyRejection::InvalidReference),
             };
             let offset = *slots
@@ -3582,7 +3646,8 @@ impl RegionSetOwner {
                         record @ (ResidentDescriptorInput::Pid(_)
                         | ResidentDescriptorInput::Ref(_)
                         | ResidentDescriptorInput::Float(_)
-                        | ResidentDescriptorInput::BigInt(_)),
+                        | ResidentDescriptorInput::BigInt(_)
+                        | ResidentDescriptorInput::LiteralArea(_)),
                     )) => record,
                     Some(PreparedFragmentDescriptor::Fun(fun)) => {
                         copy_faults.check_allocation(
@@ -4137,6 +4202,7 @@ impl RegionSetOwner {
                     placed_in_fragment: false,
                 },
                 fragment_span: None,
+                literal_area_admissions: Vec::new(),
                 retirement_incident: false,
                 heap_observation_workspace: None,
             });
@@ -4292,6 +4358,7 @@ impl RegionSetOwner {
                             placed_in_fragment: success.placed_in_fragment,
                         },
                         fragment_span: success.fragment_span,
+                        literal_area_admissions: success.literal_area_admissions,
                         retirement_incident: success.retirement_incident.is_some(),
                         heap_observation_workspace: success.heap_observation_workspace,
                     });

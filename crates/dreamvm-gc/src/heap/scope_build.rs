@@ -257,7 +257,8 @@ impl ProcessTermScope<'_> {
                 .into_exact_terms()
         };
         let mut reply_heap = ProcessHeap::new_in_term_domain(lease).map_err(Failure::Owner)?;
-        reply_heap.with_term_scope(|mut destination| {
+        let mut literal_area_admissions = ProcessLiteralAreaAdmissionCustody::default();
+        let detached = reply_heap.with_term_scope(|mut destination| {
             let mut result = destination.nil();
             let commit = destination
                 .prepare_same_vm_owned_term_term_build(
@@ -270,7 +271,8 @@ impl ProcessTermScope<'_> {
                 .map_err(Failure::Preparation)?
                 .install()
                 .map_err(Failure::Build)?;
-            let (built, _objects, _words, incident) = commit.into_parts();
+            let (mut built, _objects, _words, incident) = commit.into_parts();
+            literal_area_admissions = built.take_literal_area_admission_custody();
             built.publish_into(&mut result);
             let detached =
                 destination
@@ -280,7 +282,10 @@ impl ProcessTermScope<'_> {
                         retirement_incident: incident,
                     })?;
             Ok((detached, incident))
-        })
+        });
+        drop(reply_heap);
+        drop(literal_area_admissions);
+        detached
     }
 
     /// Prepare one complete-root active-writable append transaction.
@@ -416,6 +421,7 @@ impl ProcessTermScope<'_> {
                 fragment_words: 0,
                 fragment_span: None,
                 cohort_outputs: None,
+                literal_area_admissions: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
             },
@@ -607,6 +613,7 @@ impl ProcessTermScope<'_> {
                         fragment_words: 0,
                         fragment_span: None,
                         cohort_outputs: None,
+                        literal_area_admissions: None,
                         word: commit.exported_root,
                         _thread_bound: core::marker::PhantomData,
                     },
@@ -839,6 +846,7 @@ impl ProcessTermScope<'_> {
                 fragment_words: commit.fragment_words,
                 fragment_span: commit.fragment_span,
                 cohort_outputs: commit.cohort_outputs,
+                literal_area_admissions: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
             },
@@ -948,6 +956,7 @@ impl ProcessTermScope<'_> {
                     fragment_words: 0,
                     fragment_span: None,
                     cohort_outputs: None,
+                    literal_area_admissions: None,
                     word: commit.exported_root,
                     _thread_bound: core::marker::PhantomData,
                 }))
@@ -1048,6 +1057,7 @@ impl ProcessTermScope<'_> {
                 fragment_words: 0,
                 fragment_span: None,
                 cohort_outputs: None,
+                literal_area_admissions: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
             },
@@ -1100,6 +1110,7 @@ impl ProcessTermScope<'_> {
                             fragment_words: 0,
                             fragment_span: None,
                             cohort_outputs: None,
+                            literal_area_admissions: None,
                             word,
                             _thread_bound: core::marker::PhantomData,
                         },
@@ -1160,6 +1171,7 @@ impl ProcessTermScope<'_> {
                         fragment_words: 0,
                         fragment_span: None,
                         cohort_outputs: commit.cohort_outputs,
+                        literal_area_admissions: None,
                         word: commit.exported_root,
                         _thread_bound: core::marker::PhantomData,
                     },
@@ -1527,6 +1539,7 @@ impl ProcessTermScope<'_> {
                         fragment_words: 0,
                         fragment_span: None,
                         cohort_outputs: None,
+                        literal_area_admissions: None,
                         word: commit.exported_root,
                         _thread_bound: core::marker::PhantomData,
                     },
@@ -2422,7 +2435,77 @@ pub struct ProcessBuiltTerm {
     /// Source-qualified allocations retained by this attached fragment.
     pub(super) fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
     pub(super) cohort_outputs: Option<Box<[ExecutionWord]>>,
+    pub(super) literal_area_admissions:
+        Option<triomphe::Arc<std::cell::OnceCell<Vec<dreamvm_term::ResidentLiteralAreaAdmission>>>>,
     pub(super) _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Admission custody that must outlive an unpublished process-heap value.
+///
+/// Direct cohort installs move their tokens without allocation. Fused built
+/// outputs share a cell allocated before the RegionSet commit so split values
+/// can each retain the same move-only admissions without allocating afterward.
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "literal-area admission must remain with the value until publication"]
+pub enum ProcessLiteralAreaAdmissionCustody {
+    /// No borrowed literal area was admitted.
+    Empty,
+    /// Directly owned tokens from one cohort install.
+    Owned(Vec<dreamvm_term::ResidentLiteralAreaAdmission>),
+    /// Tokens shared by the distinct outputs of one fused build.
+    Shared(triomphe::Arc<std::cell::OnceCell<Vec<dreamvm_term::ResidentLiteralAreaAdmission>>>),
+}
+
+impl Default for ProcessLiteralAreaAdmissionCustody {
+    fn default() -> Self {
+        Self::Empty
+    }
+}
+
+impl ProcessLiteralAreaAdmissionCustody {
+    /// Retain move-only admissions from a direct cohort commit.
+    #[doc(hidden)]
+    pub fn from_owned(admissions: Vec<dreamvm_term::ResidentLiteralAreaAdmission>) -> Self {
+        if admissions.is_empty() {
+            Self::Empty
+        } else {
+            Self::Owned(admissions)
+        }
+    }
+
+    /// Whether this custody carries no outstanding literal-area claim.
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    pub(super) fn into_shared(self) -> Option<SharedLiteralAreaAdmissions> {
+        match self {
+            Self::Empty => None,
+            Self::Shared(shared) => Some(shared),
+            Self::Owned(_) => {
+                panic!("built term outputs only share preallocated admission custody")
+            }
+        }
+    }
+}
+
+pub(super) type SharedLiteralAreaAdmissions =
+    triomphe::Arc<std::cell::OnceCell<Vec<dreamvm_term::ResidentLiteralAreaAdmission>>>;
+
+pub(super) fn commit_shared_literal_area_admissions(
+    prepared: Option<SharedLiteralAreaAdmissions>,
+    admissions: Vec<dreamvm_term::ResidentLiteralAreaAdmission>,
+) -> Option<SharedLiteralAreaAdmissions> {
+    if admissions.is_empty() {
+        return None;
+    }
+    let prepared = prepared.expect("claim-capable imports preallocate their output custody");
+    prepared
+        .set(admissions)
+        .expect("one fused install fills its fresh admission custody once");
+    Some(prepared)
 }
 
 /// Why one opaque built tuple could not fill its unpublished output cohort.
@@ -2474,6 +2557,7 @@ impl ProcessBuiltTerm {
         };
         Ok(ProcessBuiltTermCohort {
             words,
+            literal_area_admissions: self.literal_area_admissions.take(),
             _thread_bound: core::marker::PhantomData,
         })
     }
@@ -2504,6 +2588,7 @@ impl ProcessBuiltTerm {
         Ok((
             ProcessBuiltTermCohort {
                 words,
+                literal_area_admissions: self.literal_area_admissions.take(),
                 _thread_bound: core::marker::PhantomData,
             },
             fragment_span,
@@ -2517,8 +2602,8 @@ impl ProcessBuiltTerm {
     /// and focused authority tests. It exposes no word by value.
     ///
     /// # Panics
-    /// Panics if an ordered graph result or attached fragment bypasses its
-    /// dedicated publication consumer.
+    /// Panics if an ordered graph result, attached fragment, or literal-area
+    /// admission bypasses its dedicated publication consumer.
     #[doc(hidden)]
     pub fn publish_into(self, slot: &mut ExecutionWord) {
         assert!(
@@ -2528,6 +2613,10 @@ impl ProcessBuiltTerm {
         assert!(
             self.fragment_span.is_none(),
             "attached fragments must publish with their source custody"
+        );
+        assert!(
+            self.literal_area_admissions.is_none(),
+            "literal-area admissions must remain with the actual publication owner"
         );
         *slot = self.word;
     }
@@ -2541,15 +2630,30 @@ impl ProcessBuiltTerm {
     /// Panics if an ordered graph result bypasses its cohort consumer.
     #[doc(hidden)]
     pub fn publish_into_with_fragment_span(
-        self,
+        mut self,
         slot: &mut ExecutionWord,
-    ) -> Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan> {
+    ) -> (
+        Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+        ProcessLiteralAreaAdmissionCustody,
+    ) {
         assert!(
             self.cohort_outputs.is_none(),
             "ordered results must publish through their cohort"
         );
         *slot = self.word;
-        self.fragment_span
+        (
+            self.fragment_span,
+            self.take_literal_area_admission_custody(),
+        )
+    }
+
+    /// Transfer the exact imported-area custody to the next publication owner.
+    #[doc(hidden)]
+    pub fn take_literal_area_admission_custody(&mut self) -> ProcessLiteralAreaAdmissionCustody {
+        self.literal_area_admissions.take().map_or(
+            ProcessLiteralAreaAdmissionCustody::Empty,
+            ProcessLiteralAreaAdmissionCustody::Shared,
+        )
     }
 }
 
@@ -2562,6 +2666,7 @@ impl ProcessBuiltTerm {
 #[must_use = "a built process term cohort must publish every ordered role"]
 pub struct ProcessBuiltTermCohort {
     pub(super) words: Box<[ExecutionWord]>,
+    pub(super) literal_area_admissions: Option<SharedLiteralAreaAdmissions>,
     pub(super) _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -2569,6 +2674,7 @@ pub struct ProcessBuiltTermCohort {
 #[doc(hidden)]
 pub struct ProcessBuiltTermCohortIter {
     words: std::vec::IntoIter<ExecutionWord>,
+    literal_area_admissions: Option<SharedLiteralAreaAdmissions>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -2591,6 +2697,7 @@ impl ProcessBuiltTermCohort {
     pub fn into_values(self) -> ProcessBuiltTermCohortIter {
         ProcessBuiltTermCohortIter {
             words: self.words.into_vec().into_iter(),
+            literal_area_admissions: self.literal_area_admissions,
             _thread_bound: core::marker::PhantomData,
         }
     }
@@ -2604,6 +2711,7 @@ impl Iterator for ProcessBuiltTermCohortIter {
             fragment_words: 0,
             fragment_span: None,
             cohort_outputs: None,
+            literal_area_admissions: self.literal_area_admissions.clone(),
             word,
             _thread_bound: core::marker::PhantomData,
         })
@@ -2766,6 +2874,7 @@ impl ProcessRegionWritableAppendInstaller<'_, '_> {
                 fragment_words: 0,
                 fragment_span: None,
                 cohort_outputs: None,
+                literal_area_admissions: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
             },
@@ -3002,6 +3111,7 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
                 fragment_words: commit.fragment_words,
                 fragment_span: commit.fragment_span,
                 cohort_outputs: commit.cohort_outputs,
+                literal_area_admissions: None,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
             },
@@ -3087,6 +3197,8 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
             prepared,
             _thread_bound: _,
         } = self;
+        let literal_area_admission_cell = heap
+            .prepare_shared_literal_area_admissions(prepared.may_admit_literal_area_admissions())?;
         let base = heap.policy.region_set_binary_vheap_base();
         let RegionSetImportedTermBuildCommit {
             rewritten_existing_roots,
@@ -3098,6 +3210,7 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
             constructed_words,
             allocation_words,
             retirement_incident,
+            literal_area_admissions,
         } = heap
             .region
             .owner_mut()
@@ -3112,6 +3225,10 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
                 fragment_words: 0,
                 fragment_span: None,
                 cohort_outputs: None,
+                literal_area_admissions: commit_shared_literal_area_admissions(
+                    literal_area_admission_cell,
+                    literal_area_admissions,
+                ),
                 word: exported_root,
                 _thread_bound: core::marker::PhantomData,
             },
@@ -3184,6 +3301,8 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
             prepared,
             _thread_bound: _,
         } = self;
+        let literal_area_admission_cell = heap
+            .prepare_shared_literal_area_admissions(prepared.may_admit_literal_area_admissions())?;
         let base = heap.policy.region_set_binary_vheap_base();
         let RegionSetImportedTermBuildCommit {
             rewritten_existing_roots,
@@ -3195,6 +3314,7 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
             constructed_words,
             allocation_words,
             retirement_incident,
+            literal_area_admissions,
         } = match ref_events {
             Some(PreparedBuildRefEvents::Message {
                 reserve_fragment_slot,
@@ -3232,6 +3352,10 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
                 fragment_words,
                 fragment_span,
                 cohort_outputs: None,
+                literal_area_admissions: commit_shared_literal_area_admissions(
+                    literal_area_admission_cell,
+                    literal_area_admissions,
+                ),
                 word: exported_root,
                 _thread_bound: core::marker::PhantomData,
             },
@@ -3300,6 +3424,18 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             retry_plan,
             _thread_bound: _,
         } = self;
+        let literal_area_admission_cell = match heap
+            .prepare_shared_literal_area_admissions(prepared.may_admit_literal_area_admissions())
+        {
+            Ok(cell) => cell,
+            Err(failure) => {
+                return Err(ProcessRecoverableOwnedTermInstallFailure {
+                    owned: retry_owned,
+                    plan: retry_plan,
+                    failure,
+                });
+            }
+        };
         let base = heap.policy.region_set_binary_vheap_base();
         let RegionSetImportedTermBuildCommit {
             rewritten_existing_roots,
@@ -3311,6 +3447,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             constructed_words,
             allocation_words,
             retirement_incident,
+            literal_area_admissions,
         } = match heap
             .region
             .owner_mut()
@@ -3334,6 +3471,10 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
                     fragment_words,
                     fragment_span,
                     cohort_outputs: None,
+                    literal_area_admissions: commit_shared_literal_area_admissions(
+                        literal_area_admission_cell,
+                        literal_area_admissions,
+                    ),
                     word: exported_root,
                     _thread_bound: core::marker::PhantomData,
                 },
@@ -3387,6 +3528,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             constructed_words,
             allocation_words,
             retirement_incident,
+            literal_area_admissions,
         } = match heap
             .region
             .owner_mut()
@@ -3405,6 +3547,9 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         heap.policy.account_constructed_words(allocation_words);
         heap.policy.settle_region_set_install_report(&report);
         drop((retry_owned, retry_plan));
+        // Keep admitted source ownership through detachment into the returned
+        // OwnedTerm. A later process import acquires its own claim or copies.
+        let _literal_area_admissions = literal_area_admissions;
         let detached = heap
             .region
             .owner_mut()
@@ -3542,6 +3687,7 @@ impl ProcessGraphCopyCommitLoan<'_> {
             fragment_span: commit.fragment_span,
             word: commit.exported_root,
             cohort_outputs: commit.cohort_outputs,
+            literal_area_admissions: None,
             _thread_bound: core::marker::PhantomData,
         })
     }
@@ -3605,6 +3751,7 @@ impl ProcessTermScope<'_> {
                         fragment_words: 0,
                         fragment_span: None,
                         cohort_outputs: commit.cohort_outputs,
+                        literal_area_admissions: None,
                         word: commit.exported_root,
                         _thread_bound: core::marker::PhantomData,
                     },

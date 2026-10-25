@@ -1107,18 +1107,21 @@ impl ProcessKernel {
             let (built, _objects, _words, retirement_incident) = commit.into_parts();
             let owner_nil = heap_scope.nil();
             let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
-            if display.is_some() {
+            let literal_area_admissions = if display.is_some() {
                 let mut roles = [owner_nil; 5];
-                heap_scope
+                let literal_area_admissions = heap_scope
                     .unpack_built_tuple_into(built, &mut roles)
                     .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
                 installed[..5].copy_from_slice(&roles);
+                literal_area_admissions
             } else {
                 built.publish_into(&mut installed[0]);
-            }
+                dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default()
+            };
             drop(retained_zero_roots);
             task.interp
                 .publish_parked_trap_exception(metadata.finish_installed(installed, owner_nil));
+            drop(literal_area_admissions);
             if display.is_some() {
                 task.interp.retire_resident_yielding_bif();
             }
@@ -1248,13 +1251,15 @@ impl ProcessKernel {
             let commit = prepared
                 .install()
                 .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))?;
-            let (built, _objects, _words, retirement_incident) = commit.into_parts();
+            let (mut built, _objects, _words, retirement_incident) = commit.into_parts();
+            let literal_area_admissions = built.take_literal_area_admission_custody();
             let owner_nil = heap_scope.nil();
             let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
             built.publish_into(&mut installed[0]);
             drop(retained_zero_roots);
             task.interp
                 .publish_parked_trap_exception(metadata.finish_installed(installed, owner_nil));
+            drop(literal_area_admissions);
             if retirement_incident {
                 tracing::error!(
                     target: "dreamvm_sched::trap_resume",

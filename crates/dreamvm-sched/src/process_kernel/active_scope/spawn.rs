@@ -584,7 +584,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             label.is_none(),
             "error spawn reply preserves its undefined token"
         );
-        if let Some(message) = message {
+        if let Some(mut message) = message {
             let mut output = Vec::new();
             output
                 .try_reserve_exact(1)
@@ -594,7 +594,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
                 self.process().effective_message_queue_data_off_heap(),
             );
-            let reservation = self
+            let mut reservation = self
                 .process_mut()
                 .inbox
                 .reserve_message_insertion_with_mode(
@@ -605,7 +605,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 )
                 .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
             let mut output = output;
+            let literal_area_admissions = message.take_literal_area_admission_custody();
             message.publish_into(&mut output[0]);
+            reservation.retain_literal_area_admissions(literal_area_admissions);
             self.process_mut()
                 .inbox
                 .publish_reserved_messages(reservation, output);
@@ -808,32 +810,35 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ))
         ) && pending.ready_failure.is_none();
         let mut output = Some(built.built);
-        let exception = if unknown_type {
+        let (exception, exception_literal_area_admissions) = if unknown_type {
             let nil = heap_scope.nil();
             let mut installed = [nil; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
             let mut roles = [nil; 4];
-            if heap_scope
-                .unpack_built_tuple_into(
-                    output.take().expect("original native exception output"),
-                    &mut roles,
-                )
-                .is_err()
-            {
-                task.pending_resident_materialization
-                    .set(Some(Purpose::NativeSpawn(pending)));
-                report_running_resident_stateless_build_retirement(
-                    built.retirement_incident,
-                    "native-spawn",
-                );
-                return Err(Failure::TerminalInstall);
-            }
+            let literal_area_admissions = match heap_scope.unpack_built_tuple_into(
+                output.take().expect("original native exception output"),
+                &mut roles,
+            ) {
+                Ok(admissions) => admissions,
+                Err(_) => {
+                    task.pending_resident_materialization
+                        .set(Some(Purpose::NativeSpawn(pending)));
+                    report_running_resident_stateless_build_retirement(
+                        built.retirement_incident,
+                        "native-spawn",
+                    );
+                    return Err(Failure::TerminalInstall);
+                }
+            };
             installed[..4].copy_from_slice(&roles);
-            Some(
+            (Some(
                 dreamvm_error::ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(0)
                     .finish_installed(installed, nil),
-            )
+            ), literal_area_admissions)
         } else {
-            None
+            (
+                None,
+                dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
+            )
         };
         let outcome = std::mem::replace(&mut pending.phase, Phase::Ready);
         let Phase::Complete(mut outcome) = outcome else {
@@ -847,6 +852,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         exception.expect("prepared unknown native exception"),
                     )
                     .expect("original native exception retains its exact call and IP");
+                drop(exception_literal_area_admissions);
             }
             Ok(claim) if pending.ready_failure.is_none() => {
                 let call = &mut pending.call;
@@ -1969,14 +1975,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         assert!(alias.commit());
                     }
                 }
-                if let Some(reservation) = reply_reservation.take() {
-                    spawn_reply
-                        .take()
-                        .expect("reserved spawn reply")
-                        .publish_into(&mut reply_output[0]);
-                    if let Some(label) = spawn_label.take() {
+                if let Some(mut reservation) = reply_reservation.take() {
+                    let mut reply = spawn_reply.take().expect("reserved spawn reply");
+                    let mut literal_area_admissions = reply.take_literal_area_admission_custody();
+                    reply.publish_into(&mut reply_output[0]);
+                    if let Some(mut label) = spawn_label.take() {
+                        let label_admissions = label.take_literal_area_admission_custody();
+                        if literal_area_admissions.is_empty() {
+                            literal_area_admissions = label_admissions;
+                        }
                         label.publish_into(&mut reply_output[1]);
                     }
+                    reservation.retain_literal_area_admissions(literal_area_admissions);
                     process
                         .inbox
                         .publish_reserved_messages(reservation, std::mem::take(&mut reply_output));

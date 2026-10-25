@@ -64,6 +64,12 @@ caller tasks. Counts, work admission and mutable visitation must describe the
 same locations. A holder's absence or source-free status is established by its
 exhaustive owner classification, not inferred from an idle-looking flag.
 
+Imported built values carry source-qualified literal-area admissions until the
+interpreter has written their words into the reserved holder and published its
+ready or terminal state. A yielded cohort value retains shared custody even if
+its iterator has been dropped. These claims do not add roots or permanent
+interpreter state.
+
 Logical Y depth differs from physical storage extent. Return and catch frames
 retain the ceiling they can restore. Deallocation and unwind clear only the
 initialized tail above all surviving ceilings. Lowered atomic tail

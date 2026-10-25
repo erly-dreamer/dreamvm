@@ -3269,26 +3269,23 @@ mod self_signal_drain_tests {
         let peer = scheduler
             .kernel
             .spawn_resident(dreamvm_process::SpawnOpts::default());
-        for signal in [
-            dreamvm_process::Signal::link(peer.clone()),
-            dreamvm_process::Signal::Exit {
-                from: peer.clone(),
-                origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
-                reason: ExitReason::Kill,
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            },
-        ] {
-            let delivery = scheduler
-                .kernel
-                .state
-                .prepare_resident_delivery_route(&pid)
-                .unwrap()
-                .unwrap()
-                .prepare_identity(signal)
-                .unwrap_or_else(|_| panic!("prepare the ordered link and direct kill"));
+        let link = scheduler
+            .kernel
+            .state
+            .prepare_resident_delivery_route(&pid)
+            .unwrap()
+            .unwrap()
+            .prepare_identity(dreamvm_process::Signal::link(peer.clone()))
+            .unwrap_or_else(|_| panic!("prepare the preceding identity link"));
+        let kill = scheduler
+            .kernel
+            .state
+            .prepare_resident_delivery_route(&pid)
+            .unwrap()
+            .unwrap()
+            .prepare_hard_purge_kill(peer.clone())
+            .unwrap_or_else(|_| panic!("prepare the typed direct kill"));
+        for delivery in [link, kill] {
             scheduler.kernel.with_resident_owner(|owner| {
                 assert!(
                     dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
