@@ -5406,7 +5406,6 @@ impl Scheduler {
                 }
             }
         }
-        debug_assert!(arguments.as_ref().is_none_or(Vec::is_empty));
         interp.ip = entry_ip;
         let reserved = ReservedBeamProcess {
             process,
@@ -5428,7 +5427,11 @@ impl Scheduler {
                 },
             ),
         };
-        match reserved.publish(&mut self.kernel) {
+        let publication = reserved.publish(&mut self.kernel);
+        // The guarded importer borrowed these originals. The reservation
+        // holds its own source claims through publication or rollback.
+        drop(arguments);
+        match publication {
             Ok(pid) => {
                 // The child is queued on this same exclusively borrowed
                 // scheduler. Its pre-reserved result route is installed before
