@@ -11,6 +11,17 @@ semantic correctness and provides the contemporary performance comparator.
 
 ## Latest focused comparison
 
+The [bound native-child comparison](runs/native-child-body-2026-10-25.md)
+measures the original external-call workload on the selected ordinary release.
+It uses 24.3% less child CPU and 31.0% fewer instructions than its published
+parent, while still costing 2.42x the pre-C1/C3 reconstruction's CPU and 1.73x
+its instructions. Append and ring controls are near flat. A gen_server CPU
+increase repeats at +1.69% and +1.41% with unchanged instructions and low
+sibling activity; that regression still needs attribution. This is a focused
+native-call improvement with an explicit control tradeoff, not full recovery.
+
+## Append recovery reference
+
 The [reader-bound forwarding comparison](runs/reader-bound-forwarding-2026-10-24.md)
 measures the selected ordinary release on the original append workloads.
 Against its published parent, 5M append uses 61.6% less child CPU and 70.4%
@@ -35,8 +46,8 @@ complete seventeen-command CPU basket on the published ordinary release,
 including BIF facts and tuple reads, physical Old-preserving Minor collection,
 owned decoding, retained logical allowance and canonical checkpoint repairs.
 All seventeen commands on that frozen source cost more CPU than the
-reconstructed coherent August 2 default. The focused comparison above
-supersedes its two append rows for the later selected source. No measured row
+reconstructed coherent August 2 default. The focused comparisons above
+supersede its append and external-call rows for their later selected sources. No measured row
 has recovered on its historical CPU metric.
 
 | Selected workload | CPU cost vs historical |

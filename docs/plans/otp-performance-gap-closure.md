@@ -40,6 +40,14 @@ still need attribution. Lower instruction counts do not establish lower CPU
 cost. Earlier instruction projections remain design hypotheses, not current
 costs or completion estimates.
 
+The selected [private native-child body](../perf/runs/native-child-body-2026-10-25.md)
+removes repeated public-entry setup through the existing binding and reader
+loan. The original external-call workload uses 24.3% less CPU and 31.0% fewer
+instructions than its parent, but remains 2.42x historical CPU. Append and ring
+controls are near flat; gen_server repeats a 1.4% to 1.7% CPU increase with
+unchanged instructions. Keep that attribution open and do not claim a general
+native or message-loop recovery.
+
 The borrowed runtime identity-owner optimization was evaluated and removed.
 Its message-loop instruction savings came with a reproducible external-call
 CPU regression. Current-slot and selected-send consumers retain their original
