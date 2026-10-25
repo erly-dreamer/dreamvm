@@ -555,7 +555,15 @@ pub(super) fn direct_flat_map_shape(
     }
     let DecodedExecutionWord::Direct(reference) = keys_tuple.decode().map_err(|_| invalid())?
     else {
-        return Err(invalid());
+        // A replacement may retain the qualified keys tuple from a literal
+        // area. Validate that original owner and its exact pair count.
+        if LiveRegionSemanticSource::direct_flat_map_keys_tuple_arity(source, keys_tuple)
+            .map_err(|_| invalid())?
+            != pair_count
+        {
+            return Err(invalid());
+        }
+        return Ok((pair_count, keys_tuple));
     };
     let (tuple_space, tuple_index, kind) = source
         .direct_coordinate(

@@ -6445,6 +6445,135 @@ fn flat_map_point_update_and_remove_materializes_canonical_direct_flat() {
     owner.close();
 }
 
+#[test]
+fn flat_replacement_detaches_with_qualified_literal_keys_tuple() {
+    let domain = Domain::new();
+    let literal = EtfTerm::Map(vec![
+        (EtfTerm::SmallInteger(1), EtfTerm::SmallInteger(10)),
+        (EtfTerm::SmallInteger(2), EtfTerm::SmallInteger(20)),
+    ]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let area = cohort.resident_literal_area().unwrap().clone();
+    area.enable_admission().unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let source = imported.exported_roots[0];
+    let key = ExecutionWord::small(1).unwrap();
+    let replacement = ExecutionWord::small(99).unwrap();
+    let receipt = owner
+        .prepare_map_update_point_receipt(
+            &domain.lease,
+            120,
+            1,
+            source,
+            2,
+            key,
+            3,
+            replacement,
+            0,
+            PreparedMapUpdatePointRoute::FlatReplace {
+                pair: 0,
+                pair_count: 2,
+            },
+        )
+        .unwrap();
+    let RegionSetMapUpdatePointCommit::Changed {
+        rewritten_existing_roots,
+        result_root_ordinal,
+        ..
+    } = owner
+        .install_prepared_map_update_point(
+            &domain.lease,
+            120,
+            Box::new([source, source, key, replacement]),
+            receipt,
+        )
+        .unwrap()
+    else {
+        panic!("the present key must publish a Flat replacement");
+    };
+    let result = rewritten_existing_roots[result_root_ordinal];
+    let live = LiveB5Source::open(&owner).unwrap();
+    let DecodedExecutionWord::Direct(reference) = result.decode().unwrap() else {
+        panic!("the replacement must own a direct FlatMap head");
+    };
+    let (space, start, _) = live
+        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    let view = DirectMapAllocationView::at(&live, space, start)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        view.kind(),
+        DirectMapAllocationKind::FlatMap { pair_count: 2 }
+    );
+    let keys_tuple = live
+        .word(space, start + 2)
+        .unwrap()
+        .decode_execution()
+        .unwrap();
+    let DecodedExecutionWord::External(keys_reference) = keys_tuple.decode().unwrap() else {
+        panic!("the replacement reuses its admitted literal keys tuple");
+    };
+    let (_, keys_area) = live
+        .literal_area_binding(keys_reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    assert!(keys_area.same_source(&area));
+
+    for copy_literals in [false, true] {
+        let detached = if copy_literals {
+            let mut session = owner
+                .start_persistent_term_root_batch_detach(&domain.lease, vec![result])
+                .unwrap();
+            finish_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
+            owner
+                .finish_fragment_root_batch_detach(&domain.lease, session)
+                .unwrap()
+        } else {
+            owner
+                .detach_fragment_root_batch(&domain.lease, &[result])
+                .unwrap()
+        };
+        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let installed = receiver
+            .install_fragment_root_batch(
+                &domain.lease,
+                Box::new([]),
+                detached.fragment,
+                1,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            resident_map_pairs(&receiver, installed.exported_roots[0]),
+            vec![
+                (key, replacement),
+                (
+                    ExecutionWord::small(2).unwrap(),
+                    ExecutionWord::small(20).unwrap(),
+                ),
+            ],
+        );
+        receiver.close();
+    }
+    drop(imported.literal_area_admissions);
+    owner.close();
+}
+
 fn point_validation_fragment(
     fragments: &HamtFragmentDomain,
     family: &str,
