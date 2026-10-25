@@ -2900,10 +2900,11 @@ impl ProcessKernel {
                 )
             },
         );
-        let Ok(Ok((reason, retirement_incident))) = built else {
+        let Ok(Ok((reason, literal_area_admissions, retirement_incident))) = built else {
             return PendingWorkOverflowReasonBuild::Retry;
         };
         selected.replace_reason(reason);
+        drop(literal_area_admissions);
         *pending_work_overflow = None;
         PendingWorkOverflowReasonBuild::Ready {
             retirement_incident,

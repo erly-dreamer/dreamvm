@@ -511,7 +511,7 @@ use dreamvm_resources::RustPanicMessage;
 #[cfg(all(test, feature = "beam"))]
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::cross_sched::{MigrationOverride, MigrationOverrideReservationError};
-#[cfg(any(feature = "beam", test))]
+#[cfg(feature = "beam")]
 use dreamvm_resources::native_message_inbox::DrainDisposition;
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
 #[cfg(feature = "beam")]
