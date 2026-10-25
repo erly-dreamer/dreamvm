@@ -3678,6 +3678,7 @@ pub(in crate::execution_word) struct ImmutableLiteralSourceOrigin {
 enum ImmutableLiteralSourceQualification {
     Module(Arc<ModuleLiteralSourceQualification>),
     PersistentValue(Arc<PersistentTermValuePublication>),
+    Area(ResidentLiteralArea),
 }
 
 impl ImmutableLiteralSourceQualification {
@@ -3685,7 +3686,26 @@ impl ImmutableLiteralSourceQualification {
         match (self, other) {
             (Self::Module(left), Self::Module(right)) => Arc::ptr_eq(left, right),
             (Self::PersistentValue(left), Self::PersistentValue(right)) => Arc::ptr_eq(left, right),
-            _ => false,
+            (Self::Area(left), Self::Area(right)) => left.same_source(right),
+            (Self::Area(area), Self::Module(origin)) | (Self::Module(origin), Self::Area(area)) => {
+                origin
+                    .resident_area()
+                    .is_some_and(|original| area.same_source(&original))
+            }
+            (Self::Area(area), Self::PersistentValue(publication))
+            | (Self::PersistentValue(publication), Self::Area(area)) => publication
+                .literal_area_for_admission()
+                .is_some_and(|original| area.same_source(original)),
+            (Self::Module(_), Self::PersistentValue(_))
+            | (Self::PersistentValue(_), Self::Module(_)) => false,
+        }
+    }
+
+    fn resident_area(&self) -> Option<ResidentLiteralArea> {
+        match self {
+            Self::Module(origin) => origin.resident_area(),
+            Self::PersistentValue(publication) => publication.literal_area_for_admission().cloned(),
+            Self::Area(area) => Some(area.clone()),
         }
     }
 }
@@ -3695,12 +3715,23 @@ impl ImmutableLiteralSourceOrigin {
         self.resident_area().is_some()
     }
 
+    #[cfg(test)]
     pub(in crate::execution_word) fn matches_persistent_source(
         &self,
         source: &Arc<PersistentTermValueSource>,
     ) -> bool {
-        matches!(&self.qualification, ImmutableLiteralSourceQualification::PersistentValue(original)
-            if Arc::ptr_eq(original, &source.publication))
+        let qualification_matches = match &self.qualification {
+            ImmutableLiteralSourceQualification::PersistentValue(original) => {
+                Arc::ptr_eq(original, &source.publication)
+            }
+            ImmutableLiteralSourceQualification::Area(area) => source
+                .publication
+                .literal_area_for_admission()
+                .is_some_and(|original| area.same_source(original)),
+            ImmutableLiteralSourceQualification::Module(_) => false,
+        };
+        qualification_matches
+            && self.fragment == source.root.fragment_identity()
             && self.vm.same_vm(source.root.vm())
     }
 
@@ -3743,10 +3774,16 @@ impl ImmutableLiteralSourceOrigin {
         vm: &VmIdentityDomain,
         fragment: UniqueFragmentIdentity,
     ) -> bool {
-        matches!(&self.qualification, ImmutableLiteralSourceQualification::Module(original)
-            if Arc::ptr_eq(original, qualification))
-            && self.vm.same_vm(vm)
-            && self.fragment == fragment
+        let qualification_matches = match &self.qualification {
+            ImmutableLiteralSourceQualification::Module(original) => {
+                Arc::ptr_eq(original, qualification)
+            }
+            ImmutableLiteralSourceQualification::Area(area) => qualification
+                .resident_area()
+                .is_some_and(|original| area.same_source(&original)),
+            ImmutableLiteralSourceQualification::PersistentValue(_) => false,
+        };
+        qualification_matches && self.vm.same_vm(vm) && self.fragment == fragment
     }
 
     pub(in crate::execution_word) fn same_source(&self, other: &Self) -> bool {
@@ -3760,25 +3797,49 @@ impl ImmutableLiteralSourceOrigin {
     }
 
     fn resident_area(&self) -> Option<ResidentLiteralArea> {
-        match &self.qualification {
-            ImmutableLiteralSourceQualification::Module(origin) => origin.resident_area(),
-            ImmutableLiteralSourceQualification::PersistentValue(publication) => {
-                publication.literal_area_for_admission().cloned()
-            }
-        }
+        self.qualification.resident_area()
     }
 
     pub(in crate::execution_word) fn matches_literal_area(
         &self,
         area: &ResidentLiteralArea,
     ) -> bool {
-        self.fragment == area.fragment_identity() && area.belongs_to_vm(&self.vm)
+        self.resident_area()
+            .is_some_and(|original| original.same_source(area))
+            && self.fragment == area.fragment_identity()
+            && area.belongs_to_vm(&self.vm)
+    }
+
+    pub(in crate::execution_word) fn published_for_private_birth(&self) -> bool {
+        match &self.qualification {
+            ImmutableLiteralSourceQualification::Area(area) => area.is_live(),
+            ImmutableLiteralSourceQualification::PersistentValue(publication) => {
+                publication.literal_area_words().is_none() || publication.is_published()
+            }
+            ImmutableLiteralSourceQualification::Module(_) => true,
+        }
+    }
+
+    pub(in crate::execution_word) fn from_resident_area(
+        area: ResidentLiteralArea,
+        source_root: ResolvedFragmentRoot,
+    ) -> Option<Self> {
+        if !area.contains_public_root(source_root) {
+            return None;
+        }
+        let selected = area.select_internal_root(source_root)?;
+        Some(Self {
+            qualification: ImmutableLiteralSourceQualification::Area(area),
+            vm: selected.vm().clone(),
+            fragment: selected.fragment_identity(),
+        })
     }
 
     pub(super) fn persistent_publication(&self) -> Option<&Arc<PersistentTermValuePublication>> {
         match &self.qualification {
             ImmutableLiteralSourceQualification::PersistentValue(publication) => Some(publication),
-            ImmutableLiteralSourceQualification::Module(_) => None,
+            ImmutableLiteralSourceQualification::Module(_)
+            | ImmutableLiteralSourceQualification::Area(_) => None,
         }
     }
 }
@@ -3884,8 +3945,10 @@ impl OwnedTermCohort {
     /// A private process birth uses this allocation-free predicate inside its
     /// directory publication loan. The cohort remains owned outside that loan
     /// and supplies the original arguments if a retired source needs copying.
-    /// Module origins and copy-only table bindings do not impose a release
-    /// dependency. This check neither upgrades an owner nor drops a term.
+    /// A detached area origin is accepted only while its exact publisher is
+    /// live; prepared imports with an acquired admission use their existing
+    /// publication path. This check does not upgrade a source owner or drop a
+    /// term.
     #[doc(hidden)]
     #[must_use]
     pub fn persistent_literals_are_published(&self) -> bool {
@@ -3900,10 +3963,7 @@ impl OwnedTermCohort {
                 .backing
                 .detached_module_literal_origins
                 .iter()
-                .filter_map(|entry| entry.origin.persistent_publication())
-                .all(|publication| {
-                    publication.literal_area_words().is_none() || publication.is_published()
-                }),
+                .all(|entry| entry.origin.published_for_private_birth()),
         })
     }
 
@@ -6746,6 +6806,7 @@ impl ResidentLiteralArea {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    #[cfg(test)]
     pub(in crate::execution_word) fn root_coordinate(
         &self,
         index: usize,
@@ -6763,6 +6824,7 @@ impl ResidentLiteralArea {
             .position(|candidate| *candidate == coordinate)
     }
 
+    #[cfg(test)]
     pub(in crate::execution_word) fn select_root(
         &self,
         index: usize,
@@ -6790,23 +6852,6 @@ impl ResidentLiteralArea {
             fragment: self.inner.fragment.clone(),
             root,
         })
-    }
-
-    pub(in crate::execution_word) fn root_word(
-        &self,
-        one_based_binding_slot: u32,
-        index: usize,
-    ) -> Option<ExecutionWord> {
-        let root = self.inner.roots.get(index)?;
-        let (segment, offset) = root.segment_offset();
-        if segment != self.inner.segment {
-            return None;
-        }
-        let kind = match root.root_shape() {
-            FragmentRootShape::Boxed => ExternalKind::Boxed,
-            FragmentRootShape::Cons => ExternalKind::Cons,
-        };
-        ExecutionWord::external(kind, one_based_binding_slot, offset.get()).ok()
     }
 
     /// Resolve an exact boxed or cons object start addressed through this

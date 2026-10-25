@@ -831,12 +831,13 @@ impl RegionSetOwner {
         }
     }
 
-    /// Consume fitting activated tuple/cons, FlatMap and external fun graphs in one tail write.
+    /// Consume fitting activated graphs and admitted public area roots in one tail write.
     ///
     /// Shape and capacity misses return the original batch for complete-root
     /// installation. Existing resident roots and descriptors retain their loci;
-    /// Flat maps and external funs occupy checked vacant slots without binary leases or
-    /// advancing the publication epoch. Refusal preserves the exact source batch.
+    /// Flat maps and external funs occupy checked vacant slots without binary leases;
+    /// area roots use a checked binding and no copied direct words. Refusal
+    /// preserves the exact source batch and publication epoch.
     #[doc(hidden)]
     #[allow(
         clippy::type_complexity,
@@ -1319,6 +1320,9 @@ impl RegionSetOwner {
                             && fun.source_children.is_empty()
                             && fun.destination_children.is_empty()
                     }
+                    Some(PreparedFragmentDescriptor::Resident(
+                        ResidentDescriptorInput::LiteralArea(_),
+                    )) => true,
                     _ => false,
                 }) || plan.binary_inputs.iter().any(|input| {
                     matches!(
@@ -1365,7 +1369,7 @@ impl RegionSetOwner {
                                     ) | (
                                         FragmentObjectShape::Fun,
                                         FragmentCopyPlacement::Cold { .. }
-                                    )
+                                    ) | (_, FragmentCopyPlacement::LiteralArea { .. })
                                 ))
                     })
                 {
@@ -1471,8 +1475,8 @@ impl RegionSetOwner {
                     )
                 })?;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
-            self.reserve_selected_literal_origin_append(literal_origins.len(), &mut charge)?;
             let literal_area_admissions = Self::reserve_literal_area_admissions(&sources)?;
+            self.reserve_selected_literal_origin_append(literal_origins.len(), &mut charge)?;
             Ok(Some((
                 Some((tail, starts, private_map_starts, literal_origins)),
                 outputs,

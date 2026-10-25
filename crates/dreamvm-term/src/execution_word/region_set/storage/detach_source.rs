@@ -1469,6 +1469,131 @@ impl RegionSetDetachSource<'_, '_> {
         };
         Ok(Some((id, entry)))
     }
+
+    pub(super) fn literal_area_manifest(
+        self,
+        node: &RegionSetDetachNode,
+        segment: SegmentId,
+        lease_word_offset: WordOffset,
+    ) -> Result<RegionSetDetachBinaryManifestEntry, RegionSetFragmentDetachRejection> {
+        use crate::execution_word::fragment_lifecycle::B5ExternalIdentityHandoff;
+        let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+        let allocation = || RegionSetFragmentDetachRejection::AllocationFailure;
+        let Self::Resident(source) = self else {
+            return Err(invalid());
+        };
+        let Some(mode) = node.manifest else {
+            return Err(invalid());
+        };
+        let RegionSetDetachCoordinate::Descriptor {
+            slot_index,
+            slot_generation,
+            ..
+        } = node.coordinate
+        else {
+            return Err(invalid());
+        };
+        let (slot, plan, _) = source.record_pointer(slot_index).map_err(|_| invalid())?;
+        if slot.generation != slot_generation
+            || plan.kind != DescriptorRecordKind::ResidentLiteralArea
+        {
+            return Err(invalid());
+        }
+        let RegionSetDetachSelection::Resident(word) = node.selection else {
+            return Err(invalid());
+        };
+        let DecodedExecutionWord::External(reference) = word.decode().map_err(|_| invalid())?
+        else {
+            return Err(invalid());
+        };
+        let view = LiteralAreaObjectView::at(source, reference, RelocationWordLocation::Root(0))
+            .map_err(|_| invalid())?;
+        if view.shape() != node.shape || view.physical_words() != node.fragment_span {
+            return Err(invalid());
+        }
+        let area = view.area();
+        let root = view.root();
+        match mode {
+            RegionSetDetachManifestMode::ExternalRef { .. } => {
+                let Some(B5ExternalIdentityHandoff::Ref(identity)) = area
+                    .clone_external_identity_for_term(root)
+                    .map_err(|_| invalid())?
+                else {
+                    return Err(invalid());
+                };
+                RegionSetDetachBinaryManifestEntry::external_ref(
+                    identity,
+                    segment,
+                    lease_word_offset,
+                )
+                .map_err(|owner| {
+                    drop(owner);
+                    allocation()
+                })
+            }
+            RegionSetDetachManifestMode::ExternalPort { .. } => {
+                let Some(B5ExternalIdentityHandoff::Port(identity)) = area
+                    .clone_external_identity_for_term(root)
+                    .map_err(|_| invalid())?
+                else {
+                    return Err(invalid());
+                };
+                RegionSetDetachBinaryManifestEntry::external_port(
+                    identity,
+                    segment,
+                    lease_word_offset,
+                )
+                .map_err(|owner| {
+                    drop(owner);
+                    allocation()
+                })
+            }
+            RegionSetDetachManifestMode::ExternalPid { .. } => {
+                let Some(B5ExternalIdentityHandoff::Pid(identity)) = area
+                    .clone_external_identity_for_term(root)
+                    .map_err(|_| invalid())?
+                else {
+                    return Err(invalid());
+                };
+                RegionSetDetachBinaryManifestEntry::external_pid(
+                    identity,
+                    segment,
+                    lease_word_offset,
+                )
+                .map_err(|owner| {
+                    drop(owner);
+                    allocation()
+                })
+            }
+            RegionSetDetachManifestMode::Resource { .. } => {
+                let resource = area
+                    .joined_resource_identity(root)
+                    .map_err(|_| invalid())?
+                    .clone_resource();
+                RegionSetDetachBinaryManifestEntry::resource(resource, segment, lease_word_offset)
+                    .map_err(|owner| {
+                        drop(owner);
+                        allocation()
+                    })
+            }
+            RegionSetDetachManifestMode::Magic { .. } => {
+                area.joined_local_magic_identity(root)
+                    .map_err(|_| invalid())?;
+                let magic = area.joined_magic_projection(root).map_err(|_| invalid())?;
+                RegionSetDetachBinaryManifestEntry::magic(
+                    magic.identity.clone(),
+                    magic.payload.clone(),
+                    segment,
+                    lease_word_offset,
+                )
+                .map_err(|parts| {
+                    drop(parts);
+                    allocation()
+                })
+            }
+            RegionSetDetachManifestMode::PersistentMap { .. } => Err(invalid()),
+        }
+    }
 }
 
 /// Borrow the existing destination publication authority. This retains no

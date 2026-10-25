@@ -153,7 +153,7 @@ use dreamvm_term::{
     RegionSetListVisit, RegionSetPinnedTerm, RegionSetTermBuildRejection,
     RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetWritableAppendMode,
     ResidentBinaryMatchFlags, ResidentProcessDictionary, ResidentProcessDictionaryCandidate,
-    ResidentProcessDictionaryEntry, SchedulerTermLease, TermBuilder,
+    SchedulerTermLease, TermBuilder,
 };
 use dreamvm_term::{AtomIndex, BifRef, Pid};
 use erly_symbols::Atom;

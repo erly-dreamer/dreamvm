@@ -1785,7 +1785,7 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
     })
     .unwrap()
     .prepare_same_vm_process_term_build(
-        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
     )
     .unwrap();
@@ -1927,6 +1927,91 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
     expected_names.push(atoms[32].atom().as_str().to_owned());
     expected_names.sort();
     assert_eq!(names, expected_names);
+    let etf_names = owner.with_owner_term_read_loan(|reader| {
+        let map = reader
+            .etf_encode_source(rewritten_existing_roots[1])
+            .unwrap();
+        let mut cursor = RegionSetEtfEncodeMapCursor::default();
+        let mut names = Vec::new();
+        while let Some((key, _)) = reader.etf_encode_map_next(&map, &mut cursor).unwrap() {
+            names.push(
+                reader
+                    .etf_encode_atom(&key)
+                    .unwrap()
+                    .unwrap()
+                    .as_str()
+                    .to_owned(),
+            );
+        }
+        names
+    });
+    assert_eq!(
+        etf_names,
+        expected_names.into_iter().rev().collect::<Vec<_>>()
+    );
+
+    let original_head = rewritten_existing_roots[1];
+    let replacement_value = ExecutionWord::small(8).unwrap();
+    let replacement = owner
+        .prepare_map_update_point_receipt(
+            &domain.lease,
+            123,
+            1,
+            rewritten_existing_roots[1],
+            2,
+            incoming_key,
+            3,
+            replacement_value,
+            9,
+            PreparedMapUpdatePointRoute::DirectHamtReplace {
+                candidate: 0,
+                pair_count: 33,
+            },
+        )
+        .unwrap();
+    let RegionSetMapUpdatePointCommit::Changed {
+        rewritten_existing_roots: retained,
+        result_root_ordinal,
+        ..
+    } = owner
+        .try_install_prepared_nonmoving_map_update_point(
+            &domain.lease,
+            123,
+            vec![
+                rewritten_existing_roots[0],
+                rewritten_existing_roots[1],
+                incoming_key,
+                replacement_value,
+            ]
+            .into_boxed_slice(),
+            replacement,
+            None,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .unwrap_or_else(|_| panic!("the second collision head fits in the same publication"))
+    else {
+        panic!("replacing one collision value publishes another direct HAMT head");
+    };
+    assert!(original_identity.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+    assert_ne!(original_head, retained[result_root_ordinal]);
+    owner.with_owner_term_read_loan(|reader| {
+        let original = reader.etf_encode_source(original_head).unwrap();
+        let other = reader
+            .etf_encode_source(retained[result_root_ordinal])
+            .unwrap();
+        let mut cursor = RegionSetEtfEncodeMapCursor::default();
+        assert!(
+            reader
+                .etf_encode_map_next(&original, &mut cursor)
+                .unwrap()
+                .is_some()
+        );
+        assert!(matches!(
+            reader.etf_encode_map_next(&other, &mut cursor),
+            Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+        ));
+    });
     owner.close();
 }
 

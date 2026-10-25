@@ -1600,35 +1600,6 @@ impl FragmentCopyPlan {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "one copy transaction retains exact mode, destination qualification, and earlier source plans"
-    )]
-    pub(super) fn prepare_qualified(
-        source: &FragmentHeapCopySource,
-        first_direct_index: usize,
-        first_descriptor_slot: usize,
-        copy_faults: &FragmentHeapCopyFaultSelector,
-        resident: &LiveB5Source<'_>,
-        vm: &crate::vm_identity::VmIdentityDomain,
-        module_literal: bool,
-        previous: Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
-    ) -> Result<Self, FragmentHeapCopyRejection> {
-        Self::prepare_qualified_with_ref_events(
-            source,
-            first_direct_index,
-            first_descriptor_slot,
-            copy_faults,
-            resident,
-            vm,
-            module_literal,
-            previous,
-            None,
-            None,
-            None,
-        )
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
         reason = "one copy transaction retains the source, resident qualification, cohort plans, and optional event consumer"
     )]
     pub(super) fn prepare_qualified_with_ref_events(
@@ -3135,7 +3106,28 @@ impl FragmentCopyPlan {
                 ref_events,
             );
         }
+        let locus = FragmentLocus::from(frame.root);
+        if frame.exit {
+            states.insert(locus, VisitState::Complete);
+            return Ok(true);
+        }
+        match states.get(&locus) {
+            Some(VisitState::Visiting) => return Err(FragmentHeapCopyRejection::Cycle),
+            Some(VisitState::EventVisiting) => return Err(FragmentHeapCopyRejection::Cycle),
+            Some(VisitState::Complete) => return Ok(true),
+            Some(VisitState::EventComplete) | None => {}
+        }
+        // A public area root needs its area record, not a copied payload, so
+        // qualify it before the direct-copy shape restriction.
+        let public_literal_area = LiveB5Source::literal_origin_for_fragment(source, frame.root)
+            .and_then(|(origin, source_root)| {
+                source
+                    .literal_area_for_origin(origin)
+                    .filter(|area| area.contains_public_root(source_root))
+                    .map(|area| (area, source_root))
+            });
         if matches!(map_mode, FragmentCopyMapMode::DirectOnly)
+            && public_literal_area.is_none()
             && !matches!(
                 frame.root.shape(),
                 FragmentObjectShape::Tuple | FragmentObjectShape::Cons
@@ -3191,17 +3183,6 @@ impl FragmentCopyPlan {
                     return Err(FragmentHeapCopyRejection::InvalidReference);
                 }
             }
-        }
-        let locus = FragmentLocus::from(frame.root);
-        if frame.exit {
-            states.insert(locus, VisitState::Complete);
-            return Ok(true);
-        }
-        match states.get(&locus) {
-            Some(VisitState::Visiting) => return Err(FragmentHeapCopyRejection::Cycle),
-            Some(VisitState::EventVisiting) => return Err(FragmentHeapCopyRejection::Cycle),
-            Some(VisitState::Complete) => return Ok(true),
-            Some(VisitState::EventComplete) | None => {}
         }
         states
             .try_reserve(1)
@@ -3275,11 +3256,7 @@ impl FragmentCopyPlan {
                 return Ok(true);
             }
         }
-        if let Some((origin, source_root)) =
-            LiveB5Source::literal_origin_for_fragment(source, frame.root)
-            && let Some(area) = source.literal_area_for_origin(origin)
-            && area.contains_public_root(source_root)
-        {
+        if let Some((area, source_root)) = public_literal_area {
             let resident_coordinate = if let Some((resident, _, _, _)) = reuse {
                 let known_slot = resident_literal_area_slots
                     .iter()
@@ -5190,22 +5167,6 @@ impl FragmentCopyPlan {
     pub(super) fn retain_only_auxiliary_objects(&mut self) {
         self.exported =
             PlanVec::new_in(AllocBox::allocator(&self.exported).clone()).into_boxed_slice();
-    }
-
-    /// Index of the planned object whose cold record sits at this slot.
-    pub(super) fn cold_object_index(&self, zero_based_slot: usize) -> Option<usize> {
-        self.objects
-            .iter()
-            .position(|object| match object.placement {
-                FragmentCopyPlacement::Cold {
-                    zero_based_slot: slot,
-                }
-                | FragmentCopyPlacement::LiteralArea {
-                    zero_based_slot: slot,
-                    ..
-                } => slot == zero_based_slot,
-                FragmentCopyPlacement::EmptyTuple | FragmentCopyPlacement::Direct { .. } => false,
-            })
     }
 
     pub(super) fn assign_cold_slots(

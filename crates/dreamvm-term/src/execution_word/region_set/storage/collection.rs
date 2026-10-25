@@ -1013,6 +1013,7 @@ impl RegionSetOwner {
         .map(PreparedB5CollectionAttempt::Ready)
     }
 
+    #[cfg(test)]
     pub(super) fn marked_collection_facts(
         &self,
         source: &LiveB5Source<'_>,
@@ -1064,6 +1065,7 @@ impl RegionSetOwner {
         clippy::too_many_arguments,
         reason = "the original retained trace selects one unpublished replacement"
     )]
+    #[cfg(test)]
     pub(super) fn finish_stopped_collection_trace(
         &self,
         lease: Option<&SchedulerTermLease>,

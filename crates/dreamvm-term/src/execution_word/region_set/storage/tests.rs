@@ -107,6 +107,53 @@ fn assert_heap_stock_matches_census(owner: &RegionSetOwner) {
     assert_eq!(owner.heap_word_observation(), census);
 }
 
+struct ClaTestCarrier {
+    span: Option<RegionSetLiteralAreaFragmentSpan>,
+    words: usize,
+    refuse_copy_preparation: bool,
+}
+
+struct ClaTestCarriers(Vec<ClaTestCarrier>);
+
+impl RegionSetLiteralMessageCarrierSource for ClaTestCarriers {
+    fn carrier(
+        &self,
+        payload_root: usize,
+    ) -> Option<(Option<&RegionSetLiteralAreaFragmentSpan>, usize)> {
+        let carrier = self.0.get(payload_root)?;
+        Some((carrier.span.as_ref(), carrier.words))
+    }
+
+    fn prepare_copy_words(
+        &mut self,
+        payload_root: usize,
+        added_words: usize,
+    ) -> Result<usize, RegionSetTermBuildRejection> {
+        let carrier = self
+            .0
+            .get(payload_root)
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        if carrier.refuse_copy_preparation {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
+        carrier
+            .words
+            .checked_add(added_words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)
+    }
+
+    fn publish_copy(
+        &mut self,
+        payload_root: usize,
+        combined: RegionSetLiteralAreaFragmentSpan,
+        total_words: usize,
+    ) {
+        let carrier = &mut self.0[payload_root];
+        carrier.span = Some(combined);
+        carrier.words = total_words;
+    }
+}
+
 #[test]
 fn committed_heap_stock_tracks_float_direct_append_and_minor_promotion() {
     let domain = Domain::new();
@@ -3327,8 +3374,8 @@ fn fused_tuple_update_relocates_existing_compound_roots_once() {
         })
         .unwrap();
     owner.close();
-    // Each selected module literal keeps its area coordinate while the
-    // enclosing tuple is built in the process owner.
+    // The fused native-record builder copies selected module literals into
+    // its direct result graph without publishing an area binding.
     for empty_map in [false, true] {
         let literal = if empty_map {
             EtfTerm::Map(Vec::new())
@@ -3509,10 +3556,11 @@ fn fused_tuple_update_relocates_existing_compound_roots_once() {
                         .is_err()
                 );
                 assert_eq!(owner_projection_state(&owner), before);
-                assert_eq!(
-                    domain.lease.fragment_lifecycle_snapshot_for_test(),
-                    lifecycle
-                );
+                let after_lifecycle = domain.lease.fragment_lifecycle_snapshot_for_test();
+                let mut expected_lifecycle = lifecycle;
+                expected_lifecycle.admission_attempts += 1;
+                expected_lifecycle.admitted_candidates += 1;
+                assert_eq!(after_lifecycle, expected_lifecycle);
                 prepared
             } else {
                 match owner.try_install_prepared_record_build(
@@ -3553,44 +3601,18 @@ fn fused_tuple_update_relocates_existing_compound_roots_once() {
                         .unwrap();
                     tuple
                         .with_tuple_element(1, |literal| {
-                            let DecodedExecutionWord::External(reference) =
-                                literal.word.decode().unwrap()
+                            let DecodedExecutionWord::Direct(_) = literal.word.decode().unwrap()
                             else {
-                                panic!("the selected module literal keeps its area coordinate")
+                                panic!("the copied module literal uses destination storage")
                             };
-                            let (_, area) = live
-                                .literal_area_binding(reference, RelocationWordLocation::Root(0))
-                                .unwrap();
-                            let coordinate = area
-                                .resolve_external_root(reference)
-                                .expect("the root names its exact public area object");
-                            assert!(area.contains_public_root(coordinate));
                             if empty_map {
-                                let Some(kind) =
-                                    super::map_allocation::LiteralAreaMapAllocationView::
-                                        public_root_kind(
-                                            &live,
-                                            reference,
-                                            RelocationWordLocation::Root(0),
-                                        )
-                                        .unwrap()
-                                else {
-                                    panic!("the literal area contains a checked map head")
-                                };
-                                let view = super::map_allocation::LiteralAreaMapAllocationView::at(
-                                    &live,
-                                    reference,
-                                    kind,
-                                    RelocationWordLocation::Root(0),
-                                )
-                                .unwrap();
                                 assert_eq!(
-                                    view.kind(),
+                                    imported_build::checked_map_root_kind(&owner, literal.word),
                                     DirectMapAllocationKind::FlatMap { pair_count: 0 }
                                 );
-                                assert_eq!(view.reference(), reference);
                                 return;
                             }
+                            assert_eq!(literal.tuple_arity().unwrap(), Some(1));
                             literal
                                 .with_tuple_element(0, |list| {
                                     let mut values = Vec::new();
@@ -4778,6 +4800,12 @@ fn native_binary_graph_fixture(domain: &Domain) -> NativeBinaryGraphFixture {
 )]
 #[derive(Debug, PartialEq, Eq)]
 enum DescriptorProjectionState {
+    Vacant {
+        slot: usize,
+        generation: DescriptorSlotGeneration,
+        age: HeapObjectAge,
+        placement: HeapObjectPlacement,
+    },
     BigInt {
         reference: DescriptorReference,
         sign: ResidentBigIntSign,
@@ -4874,6 +4902,7 @@ struct OwnerProjectionState {
     descriptor: CanonicalDescriptor,
     direct_words: Box<[(DirectSpace, usize, DirectStartShape, ObjectStorageWord)]>,
     descriptors: Box<[DescriptorProjectionState]>,
+    free_cold_slots: Box<[u32]>,
     cold_ages: Box<[HeapObjectAge]>,
 }
 
@@ -4896,6 +4925,17 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
     }
     let mut descriptors = Vec::new();
     for index in 0..source.descriptor.cold_len {
+        let (slot, plan, record) = source.record_pointer(index).unwrap();
+        if plan.kind == DescriptorRecordKind::Vacant {
+            assert!(record.is_vacant());
+            descriptors.push(DescriptorProjectionState::Vacant {
+                slot: index,
+                generation: slot.generation,
+                age: slot.age,
+                placement: slot.placement,
+            });
+            continue;
+        }
         let one_based_slot = NonZeroU32::new((index + 1) as u32).unwrap();
         let reference = owner.descriptor_reference(one_based_slot).unwrap();
         if reference.kind == DescriptorRecordKind::HamtMap {
@@ -5026,6 +5066,12 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
         descriptor: source.descriptor,
         direct_words: direct_words.into_boxed_slice(),
         descriptors: descriptors.into_boxed_slice(),
+        free_cold_slots: source
+            .core
+            .free_cold_slots
+            .as_slice()
+            .to_vec()
+            .into_boxed_slice(),
         cold_ages: (0..source.descriptor.cold_len)
             .map(|index| source.slot(index).unwrap().age)
             .collect(),
@@ -7797,7 +7843,7 @@ fn persistent_internal_pid_port_keep_their_literal_area_coordinates() {
         1
     );
     assert!(
-        source
+        !source
             .literal_origins
             .iter()
             .any(|origin| origin.word == tuple)
@@ -7890,7 +7936,7 @@ fn persistent_internal_pid_port_keep_their_literal_area_coordinates() {
 fn unread_literal_edges_append_without_recopying_message_shells() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
-    let (value, _weak) = fragments.tuple_root(&[7]);
+    let (value, probe) = fragments.tuple_root(&[7]);
     let version = publish_persistent_term_mutation(
         crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(
@@ -7944,7 +7990,13 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
         .as_ref()
         .map_or(value, |roots| roots[0]);
     let mut roots = [built.exported_root, value, value];
+    let fragment_words = built.fragment_words;
+    let fragment_span = built
+        .fragment_span
+        .expect("the incoming tuple has one attached Fragment receipt");
+    let original_ranges = fragment_span.direct_ranges().collect::<Vec<_>>();
     let before = owner.young_word_len();
+    let owner_before = owner_projection_state(&owner);
     let fragment_before = owner.heap_word_observation().young_fragment_words;
     assert_heap_stock_matches_census(&owner);
     let (_, release) = version
@@ -7953,33 +8005,81 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
         .into_parts();
     let release = release.unwrap();
     release.retire();
-    let refusal = owner
-        .copy_retired_message_literals_with_fault(
-            &domain.lease,
-            &mut roots,
-            &[(0, Some(2))],
-            &mut RegionSetFragmentInstallVHeapBase::default(),
-            &release,
-            1,
-        )
-        .err()
-        .unwrap();
+    let messages = [RegionSetLiteralMessageRoots::new(
+        RegionSetLiteralMessageLane::Ordinary,
+        RegionSetLiteralMessageOrdinal::new(1, 0),
+        0,
+        Some(2),
+        fragment_words,
+    )];
+    let mut carriers = ClaTestCarriers(vec![ClaTestCarrier {
+        span: Some(fragment_span),
+        words: fragment_words,
+        refuse_copy_preparation: true,
+    }]);
+    let original_roots = roots;
+    let mut vheap = RegionSetFragmentInstallVHeapBase::default();
+    let refusal = match owner.copy_retired_literal_area_messages(
+        &domain.lease,
+        &mut roots,
+        &messages,
+        &mut carriers,
+        || panic!("the original message already owns its fragment seat"),
+        None,
+        None,
+        &mut vheap,
+        release.area().unwrap(),
+    ) {
+        Ok(_) => panic!("carrier refusal must precede the message commit"),
+        Err(refusal) => refusal,
+    };
     assert_eq!(
-        refusal.rejection,
-        RegionSetFragmentInstallRejection::PreparationPanicked
+        refusal.failure.rejection,
+        RegionSetFragmentInstallRejection::AllocationFailure
     );
-    assert_eq!(owner.young_word_len(), before + 2);
-    assert_heap_stock_matches_census(&owner);
-    owner
-        .copy_retired_message_literals(
+    assert_eq!(refusal.message_progress.len(), 1);
+    let scanned = refusal.message_progress[0];
+    assert!(scanned.scan_committed);
+    assert!(!scanned.copy_committed);
+    assert_eq!(scanned.literal_semantic_words, 6);
+    assert_eq!(owner_projection_state(&owner), owner_before);
+    assert_eq!(roots, original_roots);
+    assert_eq!(owner.young_word_len(), before);
+    assert_eq!(
+        owner.heap_word_observation().young_fragment_words,
+        fragment_before
+    );
+    assert_eq!(vheap, RegionSetFragmentInstallVHeapBase::default());
+    let carrier = &carriers.0[0];
+    assert_eq!(carrier.words, fragment_words);
+    assert_eq!(
+        carrier
+            .span
+            .as_ref()
+            .unwrap()
+            .direct_ranges()
+            .collect::<Vec<_>>(),
+        original_ranges
+    );
+
+    carriers.0[0].refuse_copy_preparation = false;
+    let copied = owner
+        .copy_retired_literal_area_messages(
             &domain.lease,
             &mut roots,
-            &[(0, Some(2))],
-            &mut RegionSetFragmentInstallVHeapBase::default(),
-            &release,
+            &messages,
+            &mut carriers,
+            || panic!("the original message already owns its fragment seat"),
+            Some(scanned),
+            None,
+            &mut vheap,
+            release.area().unwrap(),
         )
         .unwrap();
+    assert_eq!(copied.message_progress.len(), 1);
+    assert!(copied.message_progress[0].copy_committed);
     assert_eq!(owner.young_word_len(), before + 6);
+    assert_eq!(carriers.0[0].words, fragment_words + 6);
     assert_heap_stock_matches_census(&owner);
     assert!(
         owner
@@ -8059,11 +8159,12 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
         .expect("the live label retains its exact original area offset");
     assert!(area.contains_public_root(coordinate));
     assert!(
-        source
+        !source
             .literal_origins
             .iter()
             .any(|origin| origin.word == roots[1])
     );
+    let retired_area = release.area().unwrap();
     for root in fields {
         owner
             .with_owner_term_ref(root, |tuple| {
@@ -8078,20 +8179,50 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
             })
             .unwrap();
     }
-    owner
-        .copy_retired_message_literals(
+    let words_after_copy = owner.young_word_len();
+    let owner_after_copy = owner_projection_state(&owner);
+    let roots_after_copy = roots;
+    let carrier_words_after_copy = carriers.0[0].words;
+    let rescanned_message = [RegionSetLiteralMessageRoots::new(
+        RegionSetLiteralMessageLane::Ordinary,
+        RegionSetLiteralMessageOrdinal::new(1, 0),
+        0,
+        Some(2),
+        carrier_words_after_copy,
+    )];
+    let rescanned = owner
+        .copy_retired_literal_area_messages(
             &domain.lease,
             &mut roots,
-            &[(0, Some(2))],
-            &mut RegionSetFragmentInstallVHeapBase::default(),
-            &release,
+            &rescanned_message,
+            &mut carriers,
+            || panic!("the existing message fragment already has a seat"),
+            None,
+            None,
+            &mut vheap,
+            retired_area,
         )
         .unwrap();
+    assert_eq!(rescanned.message_progress.len(), 1);
+    assert_eq!(rescanned.message_progress[0].literal_semantic_words, 0);
+    assert!(rescanned.message_progress[0].copy_committed);
+    assert_eq!(owner.young_word_len(), words_after_copy);
+    assert_eq!(owner_projection_state(&owner), owner_after_copy);
+    assert_eq!(roots, roots_after_copy);
+    assert_eq!(carriers.0[0].words, carrier_words_after_copy);
+    roots[1] = ExecutionWord::nil();
     assert_eq!(
-        owner.young_word_len(),
-        before + 6,
-        "retry must not copy the completed prefix again"
+        owner.contains_retired_persistent_literal_references(&domain.lease, &roots, &release),
+        Ok(false)
     );
+    assert_eq!(
+        owner.retire_unreferenced_literal_area_bindings(&domain.lease, &roots, retired_area),
+        Ok(false)
+    );
+    drop(release);
+    drop(version);
+    owner.close();
+    assert!(probe.upgrade().is_none());
 }
 
 #[test]
@@ -8145,7 +8276,7 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
         )
         .unwrap();
         let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-        let imported = owner
+        let mut imported = owner
             .install_prepared_same_vm_owned_term_import_batch(
                 &domain.lease,
                 Box::new([]),
@@ -8154,6 +8285,28 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
             )
             .unwrap();
         let mut roots = [imported.exported_roots[0]; 2];
+        let published_area = {
+            let source = LiveB5Source::open(&owner).unwrap();
+            let DecodedExecutionWord::External(reference) = roots[0].decode().unwrap() else {
+                panic!("published binaries retain the original literal-area root")
+            };
+            let (_, area) = source
+                .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                .unwrap();
+            let coordinate = area
+                .resolve_external_root(reference)
+                .expect("the imported root resolves to its exact public area coordinate");
+            assert!(area.contains_public_root(coordinate));
+            assert!(
+                !source
+                    .literal_origins
+                    .iter()
+                    .any(|origin| origin.word == roots[0])
+            );
+            area.clone()
+        };
+        drop(std::mem::take(&mut imported.literal_area_admissions));
+        assert_eq!(published_area.outstanding_admissions(), 0);
         let (_, release) = version
             .erase(OwnedTerm::portable_small(1).unwrap())
             .unwrap()
@@ -8165,35 +8318,93 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
             young_binary_words: 9,
             old_binary_words: 11,
         };
-        let refused = owner
-            .copy_retired_message_literals_with_fault(
-                &domain.lease,
-                &mut roots,
-                &[(0, None), (1, None)],
-                &mut vheap,
-                &release,
+        let messages = [
+            RegionSetLiteralMessageRoots::new(
+                RegionSetLiteralMessageLane::Ordinary,
+                RegionSetLiteralMessageOrdinal::new(1, 0),
+                0,
+                None,
+                0,
+            ),
+            RegionSetLiteralMessageRoots::new(
+                RegionSetLiteralMessageLane::Ordinary,
+                RegionSetLiteralMessageOrdinal::new(2, 0),
                 1,
-            )
-            .err()
-            .unwrap();
+                None,
+                0,
+            ),
+        ];
+        let mut carriers = ClaTestCarriers(vec![
+            ClaTestCarrier {
+                span: None,
+                words: 0,
+                refuse_copy_preparation: false,
+            },
+            ClaTestCarrier {
+                span: None,
+                words: 0,
+                refuse_copy_preparation: false,
+            },
+        ]);
+        let mut reservations = 0;
+        let refusal = match owner.copy_retired_literal_area_messages(
+            &domain.lease,
+            &mut roots,
+            &messages,
+            &mut carriers,
+            || {
+                reservations += 1;
+                if reservations == 1 {
+                    Ok(())
+                } else {
+                    Err(RegionSetTermBuildRejection::Allocation)
+                }
+            },
+            None,
+            None,
+            &mut vheap,
+            &published_area,
+        ) {
+            Ok(_) => panic!("the second message seat must refuse before its copy"),
+            Err(refusal) => refusal,
+        };
         assert_eq!(
-            refused.rejection,
-            RegionSetFragmentInstallRejection::PreparationPanicked
+            refusal.failure.rejection,
+            RegionSetFragmentInstallRejection::AllocationFailure
         );
+        assert_eq!(refusal.message_progress.len(), 2);
+        assert!(refusal.message_progress[0].copy_committed);
+        assert!(refusal.message_progress[1].scan_committed);
+        assert!(!refusal.message_progress[1].copy_committed);
+        assert!(carriers.0[0].span.is_some());
+        assert!(carriers.0[0].words > 0);
+        assert!(carriers.0[1].span.is_none());
+        assert_eq!(carriers.0[1].words, 0);
         assert_eq!(
             vheap.young_binary_words,
             9 + if length == 1024 { 256 } else { 0 }
         );
         assert_eq!(vheap.old_binary_words, 11);
-        owner
-            .copy_retired_message_literals(
+        assert_eq!(roots[1], imported.exported_roots[0]);
+        let copied = owner
+            .copy_retired_literal_area_messages(
                 &domain.lease,
                 &mut roots,
-                &[(0, None), (1, None)],
+                &messages[1..],
+                &mut carriers,
+                || {
+                    reservations += 1;
+                    Ok(())
+                },
+                Some(refusal.message_progress[1]),
+                None,
                 &mut vheap,
-                &release,
+                &published_area,
             )
             .unwrap();
+        assert_eq!(copied.message_progress.len(), 1);
+        assert!(copied.message_progress[0].copy_committed);
+        assert_eq!(reservations, 3);
         assert_eq!(
             vheap.young_binary_words,
             9 + if length == 1024 { 512 } else { 0 }
@@ -8290,6 +8501,17 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
                 "on-heap resident carriers remain visible after incorporation"
             );
         }
+        assert_eq!(
+            owner.contains_retired_persistent_literal_references(&domain.lease, &roots, &release),
+            Ok(false)
+        );
+        assert_eq!(
+            owner.retire_unreferenced_literal_area_bindings(&domain.lease, &roots, &published_area),
+            Ok(false)
+        );
+        drop(release);
+        drop(version);
+        owner.close();
     }
 }
 
@@ -8332,7 +8554,8 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
         // binding, rather than the import's temporary admission claim, keeps
         // the original source available until the message copy completes.
         drop(std::mem::take(&mut imported.literal_area_admissions));
-        let copies = if kind == 1 { 1 } else { 2 };
+        let copied_roots = if kind == 1 { 1 } else { 2 };
+        let initial_map_pair_count = if kind == 1 { 32 } else { 2 };
         let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
             let value = builder.existing(roots.get(0).unwrap())?;
             let result = if kind == 3 {
@@ -8354,8 +8577,7 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                 builder.native_record(module, name, true, &[(first, value), (second, value)])?
             } else {
                 let mut pairs = Vec::new();
-                let pair_count = if kind == 1 { 33 } else { copies };
-                for key in 0..pair_count {
+                for key in 0..initial_map_pair_count {
                     let key_word = builder.small(key as i64)?;
                     let value_word = if kind == 1 && key != 0 {
                         builder.small(key as i64)?
@@ -8377,7 +8599,7 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
         )
         .unwrap();
-        let plan = if kind == 4 {
+        let plan = if kind == 1 || kind == 4 {
             plan
         } else {
             plan.with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(0)))
@@ -8395,7 +8617,130 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             .as_ref()
             .map_or(value, |roots| roots[0]);
         let mut message = built.exported_root;
+        let mut fragment_words = built.fragment_words;
+        let mut fragment_span = built.fragment_span;
+        if kind == 1 {
+            let hash_store = PersistentMapStore::new_dynamic(domain.vm.clone());
+            let hashes = (0_i64..32)
+                .map(|key| {
+                    hash_store
+                        .map_update_hash_for_test(&persistent_small(key))
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let incoming_key = ExecutionWord::small(32).unwrap();
+            let incoming_value = ExecutionWord::small(32).unwrap();
+            let incoming_hash = hash_store
+                .map_update_hash_for_test(&persistent_small(32))
+                .unwrap();
+            let promotion =
+                PreparedMapUpdateFlatPromotion::new(hashes, (0_usize..33).collect(), 32).unwrap();
+            let receipt = owner
+                .prepare_map_update_point_receipt(
+                    &domain.lease,
+                    1,
+                    1,
+                    message,
+                    2,
+                    incoming_key,
+                    3,
+                    incoming_value,
+                    incoming_hash,
+                    PreparedMapUpdatePointRoute::FlatPromote {
+                        insertion: 32,
+                        pair_count: 32,
+                    },
+                )
+                .unwrap();
+            let promoted = owner
+                .install_prepared_map_update_point_with_flat_promotion(
+                    &domain.lease,
+                    1,
+                    vec![value, message, incoming_key, incoming_value].into_boxed_slice(),
+                    receipt,
+                    Some(promotion),
+                )
+                .unwrap_or_else(|failure| {
+                    panic!("the 32-pair message map promotes: {:?}", failure.rejection)
+                });
+            let RegionSetMapUpdatePointCommit::Changed {
+                rewritten_existing_roots,
+                result_root_ordinal,
+                retirement_incident,
+                ..
+            } = promoted
+            else {
+                panic!("the missing 33rd key promotes the message map")
+            };
+            assert_eq!(result_root_ordinal, 1);
+            assert!(!retirement_incident);
+            value = rewritten_existing_roots[0];
+            message = rewritten_existing_roots[result_root_ordinal];
+            let source = LiveB5Source::open(&owner).unwrap();
+            let DecodedExecutionWord::Direct(reference) = message.decode().unwrap() else {
+                panic!("the promoted message map is a direct HAMT allocation")
+            };
+            let (space, start, direct_kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .unwrap();
+            assert_eq!(direct_kind, DirectKind::Boxed);
+            let view = super::map_allocation::DirectMapAllocationView::at(&source, space, start)
+                .unwrap()
+                .expect("the promoted message map has a checked direct allocation");
+            assert!(matches!(
+                view.kind(),
+                DirectMapAllocationKind::HamtHead { map_size: 33, .. }
+            ));
+
+            // The update above promotes an ordinary resident map. Detach that
+            // exact HAMT and re-admit it as an incoming Message so its actual
+            // copied allocation carries the message fragment receipt scanned
+            // below.
+            let detached = owner
+                .detach_fragment_root_batch(&domain.lease, &[message])
+                .unwrap();
+            let owned = detached
+                .fragment
+                .into_owned_roots()
+                .unwrap()
+                .into_terms()
+                .next()
+                .expect("the promoted HAMT has one detached root");
+            let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+                vec![owned],
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap()
+            .with_incoming_message_allocation(Some(RegionSetIncomingMessageAllocation::new(0)));
+            let mut imported = owner
+                .install_prepared_same_vm_owned_term_import_batch(
+                    &domain.lease,
+                    vec![value, message].into_boxed_slice(),
+                    prepared,
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap();
+            if let Some(roots) = imported.rewritten_existing_roots.as_ref() {
+                value = roots[0];
+                message = roots[1];
+            }
+            message = imported.exported_roots[0];
+            fragment_span = imported.fragment_span;
+            fragment_words = if imported.report.placed_in_fragment {
+                imported.report.imported_allocation_words
+            } else {
+                0
+            };
+            drop(std::mem::take(&mut imported.literal_area_admissions));
+        }
         let mut roots = [message, value, message];
+        if kind == 4 {
+            assert_eq!(fragment_words, 0);
+            assert!(fragment_span.is_none());
+        } else {
+            assert!(fragment_words > 0);
+            assert!(fragment_span.is_some());
+        }
         let (_, release) = version
             .erase(OwnedTerm::portable_small(1).unwrap())
             .unwrap()
@@ -8403,27 +8748,52 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
         let release = release.unwrap();
         release.retire();
         let before = owner.young_word_len();
-        owner
-            .copy_retired_message_literals(
+        let mut carriers = ClaTestCarriers(vec![ClaTestCarrier {
+            span: fragment_span,
+            words: fragment_words,
+            refuse_copy_preparation: false,
+        }]);
+        let messages = [RegionSetLiteralMessageRoots::new(
+            RegionSetLiteralMessageLane::Ordinary,
+            RegionSetLiteralMessageOrdinal::new(1, 0),
+            0,
+            None,
+            fragment_words,
+        )];
+        let mut vheap = RegionSetFragmentInstallVHeapBase::default();
+        let copied = owner
+            .copy_retired_literal_area_messages(
                 &domain.lease,
                 &mut roots,
-                &[(0, None)],
-                &mut RegionSetFragmentInstallVHeapBase::default(),
-                &release,
+                &messages,
+                &mut carriers,
+                || panic!("the source message already owns its fragment seat"),
+                None,
+                None,
+                &mut vheap,
+                release.area().unwrap(),
             )
             .unwrap();
+        assert_eq!(copied.message_progress.len(), 1);
+        assert!(copied.message_progress[0].scan_committed);
+        assert!(copied.message_progress[0].copy_committed);
         assert_heap_stock_matches_census(&owner);
         if kind == 4 {
             assert_eq!(owner.young_word_len(), before);
+            assert!(carriers.0[0].span.is_none());
+            assert_eq!(carriers.0[0].words, 0);
             assert!(
                 owner
                     .contains_retired_persistent_literal_references(&domain.lease, &[], &release)
                     .unwrap(),
                 "allocated ordinary garbage fields still require the resident Major"
             );
+            owner.close();
             continue;
         }
-        assert_eq!(owner.young_word_len(), before + copies * 2);
+        assert_eq!(owner.young_word_len(), before + copied_roots * 2);
+        assert_eq!(carriers.0[0].words, fragment_words + copied_roots * 2);
+        assert!(carriers.0[0].span.is_some());
         assert_eq!(
             roots[0], roots[2],
             "the original container remains one alias"
@@ -8501,7 +8871,7 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                 copied.push(word);
             }
         }
-        assert_eq!(copied.len(), copies);
+        assert_eq!(copied.len(), copied_roots);
         for word in copied {
             owner
                 .with_owner_term_ref(word, |tuple| {
@@ -8547,8 +8917,33 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
                 })
                 .unwrap();
         }
+        let retired_area = release.area().unwrap();
+        let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        let DecodedExecutionWord::External(reference) = roots[1].decode().unwrap() else {
+            panic!("the retained non-message root still names the original literal area")
+        };
+        let (_, area) = source
+            .literal_area_binding(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        assert!(area.same_source(retired_area));
+        assert!(
+            !source
+                .literal_origins
+                .iter()
+                .any(|origin| origin.word == roots[1])
+        );
+        roots[1] = ExecutionWord::nil();
+        assert_eq!(
+            owner.contains_retired_persistent_literal_references(&domain.lease, &roots, &release),
+            Ok(false)
+        );
+        assert_eq!(
+            owner.retire_unreferenced_literal_area_bindings(&domain.lease, &roots, retired_area),
+            Ok(false)
+        );
         drop(release);
         drop(version);
+        owner.close();
         assert!(
             probe.upgrade().is_none(),
             "surrounding Message containers retain no original source roots"

@@ -988,6 +988,7 @@ struct ResidentFlatMapDescriptor {
 }
 
 impl ResidentFlatMapDescriptor {
+    #[cfg(test)]
     fn new(
         pair_count: usize,
         order: FlatMapPhysicalOrder,
@@ -2261,7 +2262,7 @@ struct FragmentHeapCopySuccess {
     replacement_old_binary_words: usize,
     retirement_incident: Option<B5RetirementIncident>,
     imported_allocation_words: usize,
-    literal_area_admissions: Vec<ResidentLiteralAreaAdmission>,
+    _literal_area_admissions: Vec<ResidentLiteralAreaAdmission>,
     placed_in_fragment: bool,
 }
 
@@ -8095,7 +8096,12 @@ impl<'owner> LiveB5Source<'owner> {
         let mut additional = 0usize;
         for (fragment, plan) in fragments.iter().zip(plans) {
             for object in plan.objects() {
-                if object.reused.is_some() || object.placement == FragmentCopyPlacement::EmptyTuple
+                if object.reused.is_some()
+                    || matches!(
+                        object.placement,
+                        FragmentCopyPlacement::EmptyTuple
+                            | FragmentCopyPlacement::LiteralArea { .. }
+                    )
                 {
                     continue;
                 }
@@ -8136,7 +8142,12 @@ impl<'owner> LiveB5Source<'owner> {
             .ok_or(FragmentHeapCopyRejection::Capacity)?;
         for (fragment, plan) in fragments.iter().zip(plans) {
             for object in plan.objects() {
-                if object.reused.is_some() || object.placement == FragmentCopyPlacement::EmptyTuple
+                if object.reused.is_some()
+                    || matches!(
+                        object.placement,
+                        FragmentCopyPlacement::EmptyTuple
+                            | FragmentCopyPlacement::LiteralArea { .. }
+                    )
                 {
                     continue;
                 }
@@ -8180,7 +8191,12 @@ impl<'owner> LiveB5Source<'owner> {
         for (fragment, plan) in fragments.iter().zip(plans) {
             for object in plan.objects() {
                 charge(128);
-                if object.reused.is_some() || object.placement == FragmentCopyPlacement::EmptyTuple
+                if object.reused.is_some()
+                    || matches!(
+                        object.placement,
+                        FragmentCopyPlacement::EmptyTuple
+                            | FragmentCopyPlacement::LiteralArea { .. }
+                    )
                 {
                     continue;
                 }
@@ -9498,10 +9514,15 @@ enum DirectRelocationTail {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DescriptorInputRejection {
+    #[cfg(test)]
     ChildCountOverflow,
     BigInt(BigIntPayloadRejection),
     Float(FloatPayloadRejection),
-    FlatMapChildCount { pair_count: usize, children: usize },
+    #[cfg(test)]
+    FlatMapChildCount {
+        pair_count: usize,
+        children: usize,
+    },
     MatchContext(MatchContextPayloadRejection),
     NativeRecordDefinitionMissing,
 }
@@ -10154,7 +10175,6 @@ fn test_lifecycle() -> TestLifecycleSnapshot {
 enum PreparedTermBuildTailRecord {
     PendingBigInt { node_index: usize },
     Resident(ColdRecord),
-    Hamt(HamtDescriptor),
 }
 
 // One combined admission supplies physical seats for both imported and
@@ -10205,7 +10225,6 @@ enum PreparedTermTailStarts<'plan> {
         shapes: &'plan [DirectStartShape],
         private_map_starts: &'plan [usize],
     },
-    Metadata(&'plan [DirectStartMetadata]),
     Owned(BuildVec<DirectStartMetadata>),
 }
 
@@ -10214,7 +10233,6 @@ impl PreparedTermTailStarts<'_> {
         match self {
             Self::Borrowed(starts) => starts.len(),
             Self::Fragment { shapes, .. } => shapes.len(),
-            Self::Metadata(starts) => starts.len(),
             Self::Owned(starts) => starts.len(),
         }
     }
@@ -10235,7 +10253,6 @@ impl PreparedTermTailStarts<'_> {
                     DirectStartMetadata::allocated(shape, placement)
                 }
             }
-            Self::Metadata(starts) => starts[index],
             Self::Owned(starts) => starts[index],
         }
     }
@@ -10448,34 +10465,6 @@ fn remap_prepared_term_build_tail_slots(
                 }
                 _ => {}
             },
-            PreparedTermBuildTailRecord::Hamt(record) => {
-                let mut memo = OtpHamtTopologyRewriteMemo::default();
-                let map = record
-                    .origins
-                    .map
-                    .rewrite_shared_topology(&mut memo, &mut |key, value| {
-                        let rewrite_token = |token: &ResidentMapOriginToken| -> Result<
-                            ResidentMapOriginToken,
-                            B5RelocationRejection,
-                        > {
-                            let (word, generation) = remap_cold_append_word(
-                                source,
-                                first_logical_slot,
-                                slots,
-                                token.word,
-                            )?;
-                            Ok(ResidentMapOriginToken {
-                                word,
-                                generation: generation.unwrap_or(token.generation),
-                            })
-                        };
-                        Ok((rewrite_token(key)?, rewrite_token(value)?))
-                    })
-                    .map_err(map_origin_topology_rewrite_error)
-                    .map_err(map_term_build_relocation_rejection)?;
-                let lineage = record.origins.lineage.as_ref().map(Arc::clone);
-                record.origins = Arc::new(ResidentMapOriginOverlay { map, lineage });
-            }
         }
     }
 
@@ -11000,6 +10989,7 @@ impl RegionSetOwner {
         )
     }
 
+    #[cfg(test)]
     fn copy_retired_persistent_literals_with_faults(
         &mut self,
         lease: &SchedulerTermLease,
@@ -11013,6 +11003,7 @@ impl RegionSetOwner {
         self.copy_retired_literal_area_with_faults(lease, roots, area, faults)
     }
 
+    #[cfg(test)]
     fn copy_retired_literal_area_with_faults(
         &mut self,
         lease: &SchedulerTermLease,
@@ -12922,7 +12913,6 @@ impl RegionSetOwner {
                     .expect("every prepared tail record is filled before publication")
                 {
                     PreparedTermBuildTailRecord::Resident(record) => record,
-                    PreparedTermBuildTailRecord::Hamt(record) => ColdRecord::Hamt(record),
                     PreparedTermBuildTailRecord::PendingBigInt { .. } => {
                         unreachable!("pending bigint limbs move before tail publication")
                     }
@@ -20679,6 +20669,47 @@ fn detach_descriptor_plan(
                 .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
             let shape = view.shape();
             let span = view.physical_words();
+            let area = view.area();
+            let root = view.root();
+            let manifest = match shape {
+                FragmentObjectShape::Resource => {
+                    area.joined_resource_identity(root)
+                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                    Some(RegionSetDetachManifestMode::Resource {
+                        manifest_id: next_detach_manifest_id(manifest_lease_count)?,
+                    })
+                }
+                FragmentObjectShape::MagicRef => {
+                    area.joined_local_magic_identity(root)
+                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                    Some(RegionSetDetachManifestMode::Magic {
+                        manifest_id: next_detach_manifest_id(manifest_lease_count)?,
+                    })
+                }
+                FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid
+                    if area
+                        .joined_external_identity_semantic(root)
+                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+                        .is_some() =>
+                {
+                    let manifest_id = next_detach_manifest_id(manifest_lease_count)?;
+                    Some(match shape {
+                        FragmentObjectShape::Ref => {
+                            RegionSetDetachManifestMode::ExternalRef { manifest_id }
+                        }
+                        FragmentObjectShape::Port => {
+                            RegionSetDetachManifestMode::ExternalPort { manifest_id }
+                        }
+                        FragmentObjectShape::Pid => {
+                            RegionSetDetachManifestMode::ExternalPid { manifest_id }
+                        }
+                        _ => {
+                            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                        }
+                    })
+                }
+                _ => None,
+            };
             let field_count = match shape {
                 FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {
                     let kind = LiteralAreaMapAllocationView::public_value_kind(
@@ -20718,7 +20749,7 @@ fn detach_descriptor_plan(
             Ok(RegionSetDetachDescriptorPlan {
                 shape,
                 fragment_span: span,
-                manifest: None,
+                manifest,
                 field_count,
             })
         }
@@ -21396,6 +21427,78 @@ fn select_detach_literal_origins(
     Ok(selected)
 }
 
+fn selected_detach_literal_origin<'a>(
+    source: &'a LiveB5Source<'_>,
+    nodes: &[RegionSetDetachNode],
+    selected: &[Option<usize>],
+    node_ordinal: usize,
+) -> Option<&'a ResidentLiteralOrigin> {
+    let node = nodes.get(node_ordinal)?;
+    if nodes.len() == 1 {
+        let word = node.selection.resident_word().ok()?;
+        source
+            .literal_origins
+            .iter()
+            .find(|entry| entry.word == word)
+    } else {
+        source
+            .literal_origins
+            .get(selected.get(node_ordinal).copied().flatten()?)
+    }
+}
+
+fn detached_literal_origin_candidate(
+    source: &LiveB5Source<'_>,
+    node: &RegionSetDetachNode,
+    legacy: Option<&ResidentLiteralOrigin>,
+) -> Result<
+    Option<(ImmutableLiteralSourceOrigin, ResolvedFragmentRoot)>,
+    RegionSetFragmentDetachRejection,
+> {
+    let RegionSetDetachSelection::Resident(word) = node.selection else {
+        return Ok(None);
+    };
+    if let RegionSetDetachCoordinate::Descriptor {
+        slot_index,
+        slot_generation,
+        ..
+    } = node.coordinate
+        && let Ok(DecodedExecutionWord::External(reference)) = word.decode()
+        && usize::try_from(
+            reference
+                .owner_slot()
+                .checked_sub(1)
+                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
+        )
+        .ok()
+            == Some(slot_index)
+    {
+        let (slot, plan, _) = source
+            .record_pointer(slot_index)
+            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+        if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+            if slot.generation != slot_generation
+                || RegionSetDetachCoordinate::descriptor(slot_index, slot.generation, reference)
+                    != node.coordinate
+            {
+                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+            }
+            let (_, area) = source
+                .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            let source_root = area
+                .resolve_external_root(reference)
+                .filter(|root| area.contains_public_root(*root))
+                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            let origin =
+                ImmutableLiteralSourceOrigin::from_resident_area(area.clone(), source_root)
+                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            return Ok(Some((origin, source_root)));
+        }
+    }
+    Ok(legacy.map(|entry| (entry.origin.clone(), entry.source_root)))
+}
+
 fn seal_region_set_detach_traversal(
     owner: &RegionSetOwner,
     lease: &SchedulerTermLease,
@@ -21497,21 +21600,21 @@ fn seal_region_set_detach_borrowed_source(
         None if copy_literals => BuildVec::new_in(nodes.allocator().clone()),
         None => return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
     };
-    let origin_count = if nodes.len() == 1 {
-        usize::from(
-            !copy_literals
-                && resident.is_some_and(|source| {
-                    source
-                        .literal_origins
-                        .iter()
-                        .any(|entry| nodes[0].selection.resident_word().ok() == Some(entry.word))
-                }),
-        )
+    let origin_count = if copy_literals {
+        0
     } else {
-        selected_origins
-            .iter()
-            .filter(|origin| origin.is_some())
-            .count()
+        let source = resident.ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+        let mut count = 0_usize;
+        for (node_ordinal, node) in nodes.iter().enumerate() {
+            let legacy =
+                selected_detach_literal_origin(source, &nodes, &selected_origins, node_ordinal);
+            if detached_literal_origin_candidate(source, node, legacy)?.is_some() {
+                count = count
+                    .checked_add(1)
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+            }
+        }
+        count
     };
     let allocator = nodes.allocator().clone();
     let mut literal_origins = BuildVec::new_in(allocator.clone());
@@ -21526,22 +21629,13 @@ fn seal_region_set_detach_borrowed_source(
     let vm = publication.vm();
     for (node_ordinal, node) in nodes.iter().enumerate().filter(|_| !copy_literals) {
         let source = resident.ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        let entry = if nodes.len() == 1 {
-            source
-                .literal_origins
-                .iter()
-                .find(|entry| node.selection.resident_word().ok() == Some(entry.word))
-        } else {
-            selected_origins
-                .get(node_ordinal)
-                .copied()
-                .flatten()
-                .map(|ordinal| &source.literal_origins[ordinal])
-        };
-        let Some(entry) = entry else {
+        let legacy =
+            selected_detach_literal_origin(source, &nodes, &selected_origins, node_ordinal);
+        let Some((origin, source_root)) = detached_literal_origin_candidate(source, node, legacy)?
+        else {
             continue;
         };
-        if !entry.origin.belongs_to_vm(&vm) {
+        if !origin.belongs_to_vm(&vm) {
             return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
         }
         let shape = if node.shape == FragmentObjectShape::Cons {
@@ -21555,8 +21649,8 @@ fn seal_region_set_detach_borrowed_source(
                 segment,
                 node.offset,
             ),
-            origin: entry.origin.clone(),
-            source_root: entry.source_root,
+            origin,
+            source_root,
         });
     }
     let literal_selection_vec_payload_requested_bytes_peak =
@@ -22382,6 +22476,14 @@ fn seal_region_set_detach_borrowed_source(
                         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
                     let entry = match (mode, plan.kind) {
                         (
+                            RegionSetDetachManifestMode::ExternalRef { .. }
+                            | RegionSetDetachManifestMode::ExternalPort { .. }
+                            | RegionSetDetachManifestMode::ExternalPid { .. }
+                            | RegionSetDetachManifestMode::Resource { .. }
+                            | RegionSetDetachManifestMode::Magic { .. },
+                            DescriptorRecordKind::ResidentLiteralArea,
+                        ) => source_view.literal_area_manifest(node, segment, lease_word_offset)?,
+                        (
                             RegionSetDetachManifestMode::ExternalRef { .. },
                             DescriptorRecordKind::ResidentRef,
                         ) => {
@@ -22988,13 +23090,84 @@ fn write_detached_literal_area_object(
             | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::Binary
             | FragmentObjectShape::BitBinary
+            | FragmentObjectShape::Float
+            | FragmentObjectShape::BigInt
+            | FragmentObjectShape::Ref
+            | FragmentObjectShape::Port
+            | FragmentObjectShape::Pid
+            | FragmentObjectShape::Resource
+            | FragmentObjectShape::MagicRef
     ) {
         return Ok(false);
     }
-    let (_, area) = source
-        .literal_area_binding(reference, RelocationWordLocation::Root(0))
+    let view = LiteralAreaObjectView::at(source, reference, RelocationWordLocation::Root(0))
         .map_err(|_| invalid())?;
-    let root = area.resolve_external_root(reference).ok_or_else(invalid)?;
+    if view.shape() != node.shape || view.physical_words() != node.fragment_span {
+        return Err(invalid());
+    }
+    match node.shape {
+        FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+            words.extend_from_slice(view.words());
+            return Ok(true);
+        }
+        FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid => {
+            let manifest_id = match (node.shape, node.manifest) {
+                (FragmentObjectShape::Ref, None)
+                | (FragmentObjectShape::Port, None)
+                | (FragmentObjectShape::Pid, None) => None,
+                (
+                    FragmentObjectShape::Ref,
+                    Some(RegionSetDetachManifestMode::ExternalRef { manifest_id }),
+                )
+                | (
+                    FragmentObjectShape::Port,
+                    Some(RegionSetDetachManifestMode::ExternalPort { manifest_id }),
+                )
+                | (
+                    FragmentObjectShape::Pid,
+                    Some(RegionSetDetachManifestMode::ExternalPid { manifest_id }),
+                ) => Some(manifest_id),
+                _ => return Err(invalid()),
+            };
+            if let Some(manifest_id) = manifest_id {
+                let [header, marker, _] = view.words() else {
+                    return Err(invalid());
+                };
+                words.push(*header);
+                words.push(*marker);
+                words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
+                    manifest_id.get(),
+                )));
+            } else {
+                words.extend_from_slice(view.words());
+            }
+            return Ok(true);
+        }
+        FragmentObjectShape::Resource | FragmentObjectShape::MagicRef => {
+            let manifest_id = match (node.shape, node.manifest) {
+                (
+                    FragmentObjectShape::Resource,
+                    Some(RegionSetDetachManifestMode::Resource { manifest_id }),
+                )
+                | (
+                    FragmentObjectShape::MagicRef,
+                    Some(RegionSetDetachManifestMode::Magic { manifest_id }),
+                ) => manifest_id,
+                _ => return Err(invalid()),
+            };
+            let [header, _] = view.words() else {
+                return Err(invalid());
+            };
+            words.push(*header);
+            words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
+                manifest_id.get(),
+            )));
+            return Ok(true);
+        }
+        _ => {}
+    }
+    let area = view.area();
+    let root = view.root();
     let owner = area.select_internal_root(root).ok_or_else(invalid)?;
     let (backing, projected) = owner.projection().map_err(|_| invalid())?;
     if projected != root {

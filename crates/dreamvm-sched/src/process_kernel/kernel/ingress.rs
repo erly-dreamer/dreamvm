@@ -809,8 +809,10 @@ impl ProcessKernel {
                     ResidentExecutionKind::Taskless => {
                         let mut retirement_incident = false;
                         loop {
-                            let step = lease
-                                .with_taskless_action_gc_scope(|process, mut heap_scope, store_roots, action| {
+                            let run = |process: &mut dreamvm_process::Process,
+                                       mut heap_scope: dreamvm_gc::ProcessTermScope<'_>,
+                                       store_roots: crate::resident_store::TasklessResidentStoreRootAuthority<'_>,
+                                       action: Option<crate::resident_store::CurrentPendingResidentAction<'_>>| {
                                     let mut action = action;
                                     let Some(owner) = process.take_arrival_owner_claim() else {
                                         if let Some(action) = action.take() {
@@ -1014,7 +1016,12 @@ impl ProcessKernel {
                                             }
                                         }
                                     }
-                                })
+                                };
+                            let step = if matches!(intent, ResidentStagedDrainIntent::OwnerExit) {
+                                lease.with_taskless_owner_exit_action_gc_scope(run)
+                            } else {
+                                lease.with_taskless_action_gc_scope(run)
+                            }
                                 .unwrap_or_else(|block| match block {
                                     crate::resident_store::ResidentRootAuthorityBlock::LiteralRelease =>
                                         ResidentRootedStagedDrainStep::Terminal(ResidentStagedDrainTransaction::Parked),

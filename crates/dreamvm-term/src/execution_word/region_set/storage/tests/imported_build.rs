@@ -3,7 +3,10 @@
 use super::*;
 use crate::vm_identity::LocalIdentityMaterialization;
 
-fn checked_map_root_kind(owner: &RegionSetOwner, root: ExecutionWord) -> DirectMapAllocationKind {
+pub(super) fn checked_map_root_kind(
+    owner: &RegionSetOwner,
+    root: ExecutionWord,
+) -> DirectMapAllocationKind {
     let source = LiveB5Source::open(owner).unwrap();
     let location = RelocationWordLocation::Root(0);
     match root.decode().unwrap() {
@@ -1843,7 +1846,7 @@ fn fused_module_literal_build_faults_preserve_owner_roots_and_source() {
 }
 
 #[test]
-fn fitting_cold_literal_cohorts_reuse_vacancies_and_compound_aliases() {
+fn fitting_cold_literal_cohort_uses_vacancies_and_preserves_compound_aliases() {
     use core::convert::Infallible;
 
     let domain = Domain::new();
@@ -1873,18 +1876,33 @@ fn fitting_cold_literal_cohorts_reuse_vacancies_and_compound_aliases() {
         )
         .unwrap();
     let parent = imported.exported_roots[0];
+    assert!(
+        sender.live_header().unwrap().literal_origins.is_empty(),
+        "an unpublished module area imports through owning expansion"
+    );
     let mut scalar = ExecutionWord::nil();
     sender
         .project_owner_tuple_element_into(parent, 0, &mut scalar)
         .unwrap();
-    // These separate detached values do not retain a proxy for the module
-    // literal's original child identity after ordinary ownership expansion.
+    // New persistent values use the owning-copy purpose so these independent
+    // roots do not carry the module literal's source identity.
     let mut sources = Vec::new();
     for root in [scalar, parent] {
+        let mut session = sender
+            .start_persistent_term_root_batch_detach(&domain.lease, vec![root])
+            .unwrap();
+        while step_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session) {}
+        let detached = sender
+            .finish_fragment_root_batch_detach(&domain.lease, session)
+            .unwrap();
+        assert_eq!(
+            detached
+                .report
+                .literal_origin_metadata_requested_allocations,
+            0
+        );
         sources.push(
-            sender
-                .detach_fragment_root_batch(&domain.lease, &[root])
-                .unwrap()
+            detached
                 .fragment
                 .into_owned_roots()
                 .unwrap()
@@ -1928,86 +1946,95 @@ fn fitting_cold_literal_cohorts_reuse_vacancies_and_compound_aliases() {
             .len(),
         3
     );
-    let backing = b5_families::physical_identity(&owner);
+    let backing_state = owner_projection_state(&owner);
+    let backing = backing_state.backing_identity;
     let mut results = vec![retained];
-    let mut first_scalar = None;
-    let mut first_parent = None;
-    for _ in 0..2 {
-        let prepared = PreparedTermBuildPlan::build(2, |builder, roots| {
-            let scalar = builder.existing(roots.get(0).unwrap())?;
-            let parent = builder.existing(roots.get(1).unwrap())?;
-            let result = builder.tuple(&[scalar, parent])?;
-            builder.select_result(result)
-        })
-        .unwrap()
-        .prepare_same_vm_owned_term_term_build(sources.clone(), |atom| {
-            Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+    let young_words_before = owner.heap_word_observation().young_words;
+    let prepared = PreparedTermBuildPlan::build(2, |builder, roots| {
+        let scalar = builder.existing(roots.get(0).unwrap())?;
+        let parent = builder.existing(roots.get(1).unwrap())?;
+        let result = builder.tuple(&[scalar, parent])?;
+        builder.select_result(result)
+    })
+    .unwrap()
+    .prepare_same_vm_owned_term_term_build(sources.clone(), |atom| {
+        Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+    })
+    .unwrap();
+    let commit = owner
+        .install_prepared_same_vm_owned_term_term_build(
+            &domain.lease,
+            results.clone().into_boxed_slice(),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let after_state = owner_projection_state(&owner);
+    assert_eq!(
+        b5_families::physical_identity(&owner),
+        backing,
+        "the reserved cold cohort fits without moving its B5 backing; origin capacity {} -> {}, requested bytes {} -> {}",
+        backing_state.literal_origin_capacity,
+        after_state.literal_origin_capacity,
+        backing_state.requested_bytes,
+        after_state.requested_bytes
+    );
+    assert_eq!(commit.rewritten_existing_roots.as_ref(), results.as_slice());
+    let mut selected_scalar = ExecutionWord::nil();
+    let mut selected_parent = ExecutionWord::nil();
+    owner
+        .project_owner_tuple_element_into(commit.exported_root, 0, &mut selected_scalar)
+        .unwrap();
+    owner
+        .project_owner_tuple_element_into(commit.exported_root, 1, &mut selected_parent)
+        .unwrap();
+    let mut child = ExecutionWord::nil();
+    owner
+        .project_owner_tuple_element_into(selected_parent, 0, &mut child)
+        .unwrap();
+    assert_ne!(selected_scalar, child);
+    owner
+        .with_owner_term_ref(selected_scalar, |term| {
+            assert_eq!(term.exact_f64().unwrap(), Some(1.25))
         })
         .unwrap();
-        let commit = owner
-            .install_prepared_same_vm_owned_term_term_build(
-                &domain.lease,
-                results.clone().into_boxed_slice(),
-                prepared,
-                RegionSetFragmentInstallVHeapBase::default(),
-            )
-            .unwrap();
-        assert_eq!(b5_families::physical_identity(&owner), backing);
-        assert_eq!(commit.rewritten_existing_roots.as_ref(), results.as_slice());
-        let mut selected_scalar = ExecutionWord::nil();
-        let mut selected_parent = ExecutionWord::nil();
-        owner
-            .project_owner_tuple_element_into(commit.exported_root, 0, &mut selected_scalar)
-            .unwrap();
-        owner
-            .project_owner_tuple_element_into(commit.exported_root, 1, &mut selected_parent)
-            .unwrap();
-        let mut child = ExecutionWord::nil();
-        owner
-            .project_owner_tuple_element_into(selected_parent, 0, &mut child)
-            .unwrap();
-        assert_ne!(selected_scalar, child);
-        owner
-            .with_owner_term_ref(selected_scalar, |term| {
-                assert_eq!(term.exact_f64().unwrap(), Some(1.25))
-            })
-            .unwrap();
-        owner
-            .with_owner_term_ref(child, |term| {
-                assert_eq!(term.exact_f64().unwrap(), Some(1.25))
-            })
-            .unwrap();
-        if let Some(previous) = first_scalar {
-            assert_eq!(selected_scalar, previous);
-        }
-        if let Some(previous) = first_parent {
-            assert_eq!(selected_parent, previous);
-        }
-        let nested_map = owner
-            .with_owner_term_ref(selected_parent, |parent| {
-                parent.tuple_element_word(2).unwrap().unwrap()
-            })
-            .unwrap();
-        assert!(matches!(
-            checked_map_root_kind(&owner, nested_map),
-            DirectMapAllocationKind::FlatMap { pair_count: 1 }
-        ));
-        first_scalar = Some(selected_scalar);
-        first_parent = Some(selected_parent);
-        let header = owner.live_header().unwrap();
-        assert_eq!(header.descriptor.cold_len, 3);
-        assert_eq!(header.free_cold_slots.len(), 0);
-        assert!(
-            header.literal_origins.is_empty(),
-            "ordinary expansion does not publish copied literal-origin rows"
-        );
-        results.push(commit.exported_root);
-        assert_heap_stock_matches_census(&owner);
-        assert_eq!(
-            owner.heap_word_observation().young_words,
-            2 + (results.len() - 1) * 3
-        );
-    }
+    owner
+        .with_owner_term_ref(child, |term| {
+            assert_eq!(term.exact_f64().unwrap(), Some(1.25))
+        })
+        .unwrap();
+    let nested_map = owner
+        .with_owner_term_ref(selected_parent, |parent| {
+            parent.tuple_element_word(2).unwrap().unwrap()
+        })
+        .unwrap();
+    assert!(matches!(
+        checked_map_root_kind(&owner, nested_map),
+        DirectMapAllocationKind::FlatMap { pair_count: 1 }
+    ));
+    let header = owner.live_header().unwrap();
+    assert_eq!(header.descriptor.cold_len, 3);
+    assert_eq!(header.free_cold_slots.len(), 0);
+    assert!(
+        header.literal_origins.is_empty(),
+        "ordinary expansion does not publish copied literal-origin rows"
+    );
+    results.push(commit.exported_root);
+    assert_heap_stock_matches_census(&owner);
+    // The two separately detached float roots each contribute two
+    // semantic words, and the 16-byte magnitude occupies two limbs plus
+    // its header. These cold records are not direct imported words.
+    let imported_cold_semantic_words =
+        2 * super::FLOAT_HEAP_WORDS + super::normalized_bigint_heap_words(2).unwrap();
+    assert_eq!(imported_cold_semantic_words, 7);
+    assert_eq!(
+        owner.heap_word_observation().young_words,
+        young_words_before
+            + commit.report.imported_allocation_words
+            + commit.constructed_words
+            + imported_cold_semantic_words,
+        "the owner census includes imported cold semantic words"
+    );
     let collected = owner
         .collect_stopped(results.into_boxed_slice())
         .ok()
@@ -3965,6 +3992,13 @@ fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
             |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         )
         .unwrap();
+    cohort.enable_literal_area_admission_for_test();
+    let activated = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(
+        activated.live_registrations,
+        before.live_registrations + 1,
+        "activation retains its final source after any planning scratch retires"
+    );
     assert_eq!(cohort.roles().len(), 2);
 
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -3979,9 +4013,18 @@ fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
         )
         .unwrap();
     let existing_root = existing.exported_roots[0];
+    let existing_coordinate = {
+        let source = LiveB5Source::open(&owner).unwrap();
+        let DecodedExecutionWord::Direct(reference) = existing_root.decode().unwrap() else {
+            panic!("the retained tuple starts in direct storage")
+        };
+        source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .unwrap()
+    };
 
     let prepared = prepare_module_literal_batch(&cohort, &[0], &domain.lease);
-    let installed_flat = owner
+    let mut installed_flat = owner
         .install_prepared_same_vm_module_literal_batch(
             &domain.lease,
             Box::new([existing_root]),
@@ -3990,9 +4033,18 @@ fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
         )
         .unwrap();
     let rewritten_existing = installed_flat.rewritten_existing_roots.as_ref().unwrap()[0];
-    assert_eq!(rewritten_existing, existing_root);
+    let rewritten_coordinate = {
+        let source = LiveB5Source::open(&owner).unwrap();
+        let DecodedExecutionWord::Direct(reference) = rewritten_existing.decode().unwrap() else {
+            panic!("the retained tuple remains in direct storage")
+        };
+        source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .unwrap()
+    };
+    assert_eq!(rewritten_coordinate, existing_coordinate);
     owner
-        .with_term_ref(&domain.lease, existing_root, |term| {
+        .with_term_ref(&domain.lease, rewritten_existing, |term| {
             assert_eq!(term.tuple_arity().unwrap(), Some(1));
         })
         .unwrap();
@@ -4017,9 +4069,10 @@ fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
         })
         .unwrap();
     assert_eq!(flat_values, [(1, 10), (2, 20)]);
+    drop(std::mem::take(&mut installed_flat.literal_area_admissions));
 
     let prepared = prepare_module_literal_batch(&cohort, &[1], &domain.lease);
-    let installed_hamt = owner
+    let mut installed_hamt = owner
         .install_prepared_same_vm_module_literal_batch(
             &domain.lease,
             Box::new([rewritten_existing, flat_root]),
@@ -4032,11 +4085,14 @@ fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
     assert_eq!(installed_hamt.report.imported_young_binary_leases, 0);
     let after_hamt = owner_projection_state(&owner);
     let hamt_root = installed_hamt.exported_roots[0];
+    drop(std::mem::take(&mut installed_hamt.literal_area_admissions));
     assert!(matches!(
         checked_map_root_kind(&owner, hamt_root),
         DirectMapAllocationKind::HamtHead { map_size: 33, .. }
     ));
-    assert_eq!(after_hamt.base_address, after_flat.base_address);
+    // Adding another root from the same immutable source can replace the
+    // owner's backing. The source identity and root offsets below are the
+    // stable alias contract.
     assert_eq!(after_hamt.requested_bytes, after_flat.requested_bytes);
     assert_eq!(after_hamt.direct_words, after_flat.direct_words);
     assert_eq!(
@@ -4066,7 +4122,23 @@ fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
         .literal_area_binding(hamt_reference, RelocationWordLocation::Root(0))
         .unwrap();
     assert!(flat_area.same_source(hamt_area));
-    assert!(source.literal_origins.is_empty());
+    for (root, reference) in [(flat_root, flat_reference), (hamt_root, hamt_reference)] {
+        let (_, bound_area) = source
+            .literal_area_binding(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        assert!(bound_area.same_source(flat_area));
+        let coordinate = flat_area
+            .resolve_external_root(reference)
+            .expect("each imported map retains its exact area coordinate");
+        assert!(flat_area.contains_public_root(coordinate));
+        assert!(
+            !source
+                .literal_origins
+                .iter()
+                .any(|origin| origin.word == root),
+            "the exact area binding qualifies the imported root"
+        );
+    }
     for root in installed_hamt
         .rewritten_existing_roots
         .as_ref()
@@ -4077,6 +4149,7 @@ fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
     {
         owner.with_term_ref(&domain.lease, root, |_| ()).unwrap();
     }
+    drop(source);
     let after = domain.lease.fragment_lifecycle_snapshot_for_test();
     assert_eq!(after.live_registrations, before.live_registrations + 1);
     drop(cohort);
@@ -4094,7 +4167,7 @@ fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
     owner.close();
     let retired = domain.lease.fragment_lifecycle_snapshot_for_test();
     assert_eq!(retired.live_registrations, before.live_registrations);
-    assert_eq!(retired.retirements, before.retirements + 1);
+    assert_eq!(retired.retirements, activated.retirements + 1);
 }
 
 #[test]
@@ -4127,8 +4200,15 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
             |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         )
         .unwrap();
+    cohort.enable_literal_area_admission_for_test();
+    let activated = domain.lease.fragment_lifecycle_snapshot_for_test();
+    assert_eq!(
+        activated.live_registrations,
+        before.live_registrations + 1,
+        "activation retains one final source for the outer HAMT"
+    );
     let mut first_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let first_commit = first_owner
+    let mut first_commit = first_owner
         .install_prepared_same_vm_module_literal_batch(
             &domain.lease,
             Box::new([]),
@@ -4136,6 +4216,7 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
             RegionSetFragmentInstallVHeapBase::default(),
         )
         .unwrap();
+    drop(std::mem::take(&mut first_commit.literal_area_admissions));
     assert!(matches!(
         checked_map_root_kind(&first_owner, first_commit.exported_roots[0]),
         DirectMapAllocationKind::HamtHead { map_size: 33, .. }
@@ -4145,7 +4226,7 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
         .unwrap();
 
     let mut second_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let second_commit = second_owner
+    let mut second_commit = second_owner
         .install_prepared_same_vm_module_literal_batch(
             &domain.lease,
             Box::new([]),
@@ -4153,6 +4234,7 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
             RegionSetFragmentInstallVHeapBase::default(),
         )
         .unwrap();
+    drop(std::mem::take(&mut second_commit.literal_area_admissions));
     assert!(matches!(
         checked_map_root_kind(&second_owner, second_commit.exported_roots[0]),
         DirectMapAllocationKind::HamtHead { map_size: 33, .. }
@@ -4178,8 +4260,30 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
         first_area.resolve_external_root(first_reference),
         second_area.resolve_external_root(second_reference)
     );
-    assert!(first_source.literal_origins.is_empty());
-    assert!(second_source.literal_origins.is_empty());
+    let assert_root_uses_area =
+        |source: &LiveB5Source<'_>, area: &ResidentLiteralArea, root: ExecutionWord| {
+            let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+                panic!("the imported map root retains its literal-area coordinate")
+            };
+            let (_, bound_area) = source
+                .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                .unwrap();
+            assert!(bound_area.same_source(area));
+            let coordinate = bound_area
+                .resolve_external_root(reference)
+                .expect("the root resolves in its exact area binding");
+            assert!(bound_area.contains_public_root(coordinate));
+            assert!(
+                !source
+                    .literal_origins
+                    .iter()
+                    .any(|origin| origin.word == root),
+                "the area binding qualifies the imported root without an origin row"
+            );
+        };
+    assert_root_uses_area(&first_source, first_area, first_commit.exported_roots[0]);
+    assert_root_uses_area(&second_source, second_area, second_commit.exported_roots[0]);
+    drop((first_source, second_source));
     let mut roots = vec![first_commit.exported_roots[0]];
     let mut children = [ExecutionWord::nil(); 2];
     first_owner
@@ -4265,7 +4369,7 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
     drop(cohort);
     let retired = domain.lease.fragment_lifecycle_snapshot_for_test();
     assert_eq!(retired.live_registrations, before.live_registrations);
-    assert_eq!(retired.retirements, before.retirements + 1);
+    assert_eq!(retired.retirements, activated.retirements + 1);
 }
 
 #[test]
@@ -4681,7 +4785,7 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
     let original_root_count = roots.len();
     let mut all_roots = roots.into_vec();
     all_roots.extend(commit.exported_roots.iter().copied());
-    let mut collected = owner
+    let collected = owner
         .collect_stopped(all_roots.into_boxed_slice())
         .ok()
         .expect("complete roots preserve the copied graph through collection");
@@ -4786,8 +4890,8 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
     );
     collected.owner.close();
 
-    // The ordinary Move literal contains a tuple and two distinct empty
-    // map objects. Their direct and cold tails publish together.
+    // Canonical direct maps carry their map head and key tuple in the direct
+    // tail. The external fun remains a cold descriptor.
     let empty_maps = EtfTerm::Tuple(vec![EtfTerm::Map(Vec::new()), EtfTerm::Map(Vec::new())]);
     let nonempty_map = EtfTerm::Map(vec![(
         EtfTerm::SmallInteger(0),
@@ -4817,12 +4921,18 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
         .unwrap();
     for literal_index in 0..4 {
         let faults = if literal_index == 0 {
-            vec![None, Some(FragmentHeapCopyFaultPoint::BeforeSwap)]
+            vec![
+                None,
+                Some(FragmentHeapCopyFaultPoint::AfterImportedWord(1)),
+                Some(FragmentHeapCopyFaultPoint::AfterImportedWord(9)),
+                Some(FragmentHeapCopyFaultPoint::BeforeSwap),
+            ]
         } else if literal_index == 1 {
             vec![
                 None,
                 Some(FragmentHeapCopyFaultPoint::AfterImportedWord(1)),
                 Some(FragmentHeapCopyFaultPoint::AfterImportedWord(4)),
+                Some(FragmentHeapCopyFaultPoint::AfterImportedWord(8)),
                 Some(FragmentHeapCopyFaultPoint::BeforeSwap),
             ]
         } else {
@@ -4836,13 +4946,19 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
             let refuse_before_swap = fault.is_some();
             let fixture = binary_graph_fixture(&domain);
             let descriptor = LiveB5Source::open(&fixture.owner).unwrap().descriptor;
-            // Ordinary growth reserves typed record bytes as well as cold slots.
+            let (literal_direct_words, literal_cold_slots) = match literal_index {
+                0 => (3 + 2 * 3, 0),     // tuple plus two empty FlatMaps
+                1 => (4 + 2 + 2, 0),     // one-pair map, key tuple, and list cons
+                2 => (0, 1),             // external fun descriptor
+                3 => (3 + 4 + 2 + 2, 1), // tuple, one-pair map, keys, list, fun
+                _ => unreachable!(),
+            };
             let grown = match fixture.owner.grow_stopped(
                 fixture.roots,
                 B5Growth {
-                    young_capacity: descriptor.young_capacity + 5,
+                    young_capacity: descriptor.young_capacity + literal_direct_words,
                     old_capacity: descriptor.old_capacity,
-                    cold_capacity: descriptor.cold_capacity + 2,
+                    cold_capacity: descriptor.cold_capacity + literal_cold_slots,
                 },
             ) {
                 Ok(grown) => grown,
@@ -4923,11 +5039,11 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
                 );
                 assert_eq!(
                     after.descriptor.young_len,
-                    before.descriptor.young_len + [3, 2, 0, 5][literal_index]
+                    before.descriptor.young_len + literal_direct_words
                 );
                 assert_eq!(
                     after.descriptor.cold_len,
-                    before.descriptor.cold_len + [2, 1, 1, 2][literal_index]
+                    before.descriptor.cold_len + literal_cold_slots
                 );
                 assert_eq!(
                     &after.descriptors[..before.descriptors.len()],
@@ -4978,48 +5094,75 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
             assert_eq!(commit.report.imported_young_binary_words, 0);
             assert_eq!(commit.exported_roots.len(), 2);
             assert_eq!(commit.exported_roots[0], commit.exported_roots[1]);
-            owner.with_owner_term_ref(commit.exported_roots[0], |value| {
-                if literal_index == 0 {
-                    assert_eq!(value.tuple_arity().unwrap(), Some(2));
-                    for index in 0..2 {
-                        value.with_tuple_element(index, |map| {
-                            assert!(matches!(map.external_descriptor().unwrap(),
-                                Some(ResidentDescriptorView::FlatMap(map)) if map.pair_count == 0 && map.children.slots.is_empty()));
-                        }).unwrap().unwrap();
+            let root = commit.exported_roots[0];
+            let (map_roots, fun_root) = match literal_index {
+                0 => {
+                    let maps = owner
+                        .with_owner_term_ref(root, |tuple| {
+                            assert_eq!(tuple.tuple_arity().unwrap(), Some(2));
+                            [
+                                tuple.tuple_element_word(0).unwrap().unwrap(),
+                                tuple.tuple_element_word(1).unwrap().unwrap(),
+                            ]
+                        })
+                        .unwrap();
+                    (maps.into_iter().collect::<Vec<_>>(), None)
+                }
+                1 => (vec![root], None),
+                2 => (Vec::new(), Some(root)),
+                3 => {
+                    let (map, fun) = owner
+                        .with_owner_term_ref(root, |tuple| {
+                            assert_eq!(tuple.tuple_arity().unwrap(), Some(2));
+                            (
+                                tuple.tuple_element_word(0).unwrap().unwrap(),
+                                tuple.tuple_element_word(1).unwrap().unwrap(),
+                            )
+                        })
+                        .unwrap();
+                    (vec![map], Some(fun))
+                }
+                _ => unreachable!(),
+            };
+            let expected_pairs = if literal_index == 0 { 0 } else { 1 };
+            for map_root in map_roots {
+                assert_eq!(
+                    checked_map_root_kind(&owner, map_root),
+                    DirectMapAllocationKind::FlatMap {
+                        pair_count: expected_pairs
                     }
-                } else if literal_index == 1 {
-                    let Some(ResidentDescriptorView::FlatMap(map)) = value.external_descriptor().unwrap() else {
-                        panic!("the frozen nonempty map retains its Flat descriptor");
-                    };
-                    assert_eq!(map.pair_count, 1);
-                    assert_eq!(map.children.slots[0], ExecutionWord::small(0).unwrap());
-                    owner.with_owner_term_ref(map.children.slots[1], |list| {
-                        list.with_cons(|head, tail| {
-                            assert_eq!(head.as_small(), Some(0));
-                            assert!(tail.is_nil());
-                        }).unwrap().unwrap();
-                    }).unwrap();
-                } else {
-                    let fun_word = if literal_index == 3 {
-                        assert_eq!(value.tuple_arity().unwrap(), Some(2));
-                        value.with_tuple_element(0, |map| {
-                            let Some(ResidentDescriptorView::FlatMap(map)) = map.external_descriptor().unwrap() else {
-                                panic!("the mixed literal retains its Flat map");
-                            };
-                            assert_eq!(map.pair_count, 1);
-                            assert_eq!(map.children.slots[0], ExecutionWord::small(0).unwrap());
-                            owner.with_owner_term_ref(map.children.slots[1], |list| {
-                                list.with_cons(|head, tail| {
-                                    assert_eq!(head.as_small(), Some(0));
-                                    assert!(tail.is_nil());
-                                }).unwrap().unwrap();
-                            }).unwrap();
-                        }).unwrap().unwrap();
-                        value.tuple_element_word(1).unwrap().unwrap()
-                    } else {
-                        commit.exported_roots[0]
-                    };
-                    owner.with_owner_term_ref(fun_word, |fun| {
+                );
+                let entries = owner
+                    .with_owner_term_ref(map_root, |map| {
+                        let mut entries = Vec::new();
+                        assert_eq!(
+                            map.visit_map_entries(|key, value| {
+                                entries.push((key.as_small().unwrap(), value.word));
+                                true
+                            })
+                            .unwrap(),
+                            Some(expected_pairs)
+                        );
+                        entries
+                    })
+                    .unwrap();
+                if expected_pairs == 1 {
+                    assert_eq!(entries[0].0, 0);
+                    owner
+                        .with_owner_term_ref(entries[0].1, |list| {
+                            list.with_cons(|head, tail| {
+                                assert_eq!(head.as_small(), Some(0));
+                                assert!(tail.is_nil());
+                            })
+                            .unwrap()
+                            .unwrap();
+                        })
+                        .unwrap();
+                }
+            }
+            if let Some(fun_root) = fun_root {
+                owner
+                    .with_owner_term_ref(fun_root, |fun| {
                         let Some(fun) = fun.fun_metadata().unwrap() else {
                             panic!("the literal retains its external fun descriptor");
                         };
@@ -5032,9 +5175,9 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
                         assert!(fun.new_uniq.is_none());
                         assert_eq!(fun.fun_label, u32::MAX);
                         assert_eq!((fun.index, fun.old_index, fun.old_uniq), (0, 0, 0));
-                    }).unwrap();
-                }
-            }).unwrap();
+                    })
+                    .unwrap();
+            }
             owner.close();
         }
     }
@@ -5054,8 +5197,9 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
             |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         )
         .unwrap();
+    cohort.enable_literal_area_admission_for_test();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let installed = owner
+    let mut installed = owner
         .install_prepared_same_vm_module_literal_batch(
             &domain.lease,
             Box::new([]),
@@ -5063,11 +5207,64 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
             RegionSetFragmentInstallVHeapBase::default(),
         )
         .unwrap();
-    let origins = owner.live_header().unwrap().literal_origins.len();
-    assert_eq!(origins, 3);
+    let root = installed.exported_roots[0];
+    drop(std::mem::take(&mut installed.literal_area_admissions));
+    let children = owner
+        .with_owner_term_ref(root, |tuple| {
+            assert_eq!(tuple.tuple_arity().unwrap(), Some(2));
+            [
+                tuple.tuple_element_word(0).unwrap().unwrap(),
+                tuple.tuple_element_word(1).unwrap().unwrap(),
+            ]
+        })
+        .unwrap();
+    owner
+        .with_owner_term_ref(children[0], |float| {
+            assert_eq!(float.exact_f64().unwrap(), Some(1.25));
+        })
+        .unwrap();
+    owner
+        .with_owner_term_ref(children[1], |binary| {
+            assert_eq!(binary.as_binary_bytes().unwrap(), Some(vec![7; 80]));
+        })
+        .unwrap();
+    let source = LiveB5Source::open(&owner).unwrap();
+    let root_words = [root, children[0], children[1]];
+    let DecodedExecutionWord::External(root_reference) = root_words[0].decode().unwrap() else {
+        panic!("admitted mixed literal roots retain the original area")
+    };
+    let (_, area) = source
+        .literal_area_binding(root_reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    let tuple_coordinate = area
+        .resolve_external_root(root_reference)
+        .expect("the selected tuple resolves to its original area coordinate");
+    for word in root_words {
+        let DecodedExecutionWord::External(reference) = word.decode().unwrap() else {
+            panic!("each mixed literal object retains its original area root")
+        };
+        let (_, bound_area) = source
+            .literal_area_binding(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        assert!(bound_area.same_source(area));
+        let coordinate = bound_area
+            .resolve_external_root(reference)
+            .expect("the imported coordinate names an exact public object start");
+        assert!(bound_area.contains_public_root(coordinate));
+        if word != root_words[0] {
+            assert_ne!(coordinate, tuple_coordinate);
+        }
+        assert!(
+            !source
+                .literal_origins
+                .iter()
+                .any(|origin| origin.word == word),
+            "the exact public area coordinate qualifies every imported object"
+        );
+    }
     let detached = owner
-        .detach_fragment_root_batch(&domain.lease, &installed.exported_roots)
-        .expect("non-container literal origins remain valid on detach");
+        .detach_fragment_root_batch(&domain.lease, &[root])
+        .expect("the exact public area root remains valid on detach");
     assert_eq!(
         detached
             .report
@@ -5101,6 +5298,7 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
             |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         )
         .unwrap();
+    cohort.enable_literal_area_admission_for_test();
     let fixture = binary_graph_fixture(&domain);
     let descriptor = LiveB5Source::open(&fixture.owner).unwrap().descriptor;
     let grown = match fixture.owner.grow_stopped(
@@ -5120,7 +5318,6 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
     let before = owner_projection_state(&owner);
     for fault in [
         FragmentHeapCopyFaultPoint::AfterPlanning,
-        FragmentHeapCopyFaultPoint::AfterImportedWord(1),
         FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
         FragmentHeapCopyFaultPoint::AfterImportedSlot(1),
         FragmentHeapCopyFaultPoint::AfterCandidateValidation,
@@ -5144,7 +5341,7 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
         );
         assert_eq!(owner_projection_state(&owner), before);
     }
-    let commit = owner
+    let mut commit = owner
         .install_prepared_same_vm_module_literal_batch(
             &domain.lease,
             roots.clone(),
@@ -5156,7 +5353,15 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
         )
         .unwrap();
     let after = owner_projection_state(&owner);
-    assert_eq!(after.base_address, before.base_address);
+    assert_eq!(
+        after.base_address,
+        before.base_address,
+        "the pre-grown empty-map import moved the core; origin capacity {} -> {}, requested bytes {} -> {}",
+        before.literal_origin_capacity,
+        after.literal_origin_capacity,
+        before.requested_bytes,
+        after.requested_bytes
+    );
     assert_eq!(after.requested_bytes, before.requested_bytes);
     assert_eq!(
         after.requested_bytes,
@@ -5203,6 +5408,8 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
     assert_eq!(commit.report.replacement_old_binary_words, base.old_words);
     assert_eq!(commit.report.imported_young_binary_words, 0);
     assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len + 1);
+    drop(std::mem::take(&mut commit.literal_area_admissions));
+    drop(source);
     let prepared = prepare_module_literal_batch(&cohort, &[0], &domain.lease);
     // Leave the admitted source as the final literal owner so the fault
     // observes retirement inside the selected installation terminal.
@@ -5256,8 +5463,8 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
 fn activated_module_literal_hamt_faults_retire_temporary_stores_atomically() {
     for fault in [
         FragmentHeapCopyFaultPoint::AfterPlanning,
-        FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
-        FragmentHeapCopyFaultPoint::AfterImportedSlot(1),
+        FragmentHeapCopyFaultPoint::AfterImportedWord(1),
+        FragmentHeapCopyFaultPoint::AfterImportedWord(189),
         FragmentHeapCopyFaultPoint::AfterCandidateValidation,
         FragmentHeapCopyFaultPoint::BeforeFinalMatch,
         FragmentHeapCopyFaultPoint::BeforeSwap,
@@ -5554,11 +5761,23 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
     let before = owner_projection_state(&owner);
     let original_roots = roots.clone();
     let physical_young = LiveB5Source::open(&owner).unwrap().descriptor.young_len;
+    let source = LiveB5Source::open(&owner).unwrap();
+    let DecodedExecutionWord::External(reference) = roots[0].decode().unwrap() else {
+        panic!("the persistent value retains its original area coordinate")
+    };
+    let (_, area) = source
+        .literal_area_binding(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    assert!(area.same_source(release.area().unwrap()));
+    let coordinate = area
+        .resolve_external_root(reference)
+        .expect("the retained root resolves in the retired source area");
+    assert!(area.contains_public_root(coordinate));
     assert!(
-        !LiveB5Source::open(&owner)
-            .unwrap()
+        !source
             .literal_origins
-            .is_empty()
+            .iter()
+            .any(|origin| origin.word == roots[0])
     );
     // A real activated persistent literal requires allocating literal marks.
     // Original max-heap refusal must precede that post-admission work, as
@@ -5598,13 +5817,14 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
             assert_eq!(test_lifecycle().allocation_attempts, 0);
             assert_eq!(owner_projection_state(&owner), before);
             assert_eq!(roots, original_roots);
-            // Once allowed, the same marks prove that literal direct words
-            // contribute to the physical floor but not semantic occupancy.
+            // The retired value is borrowed from its literal area, so the
+            // ordinary one-element tuple is both the semantic heap and the
+            // physical young floor in this fixture.
             let facts = owner
                 .marked_collection_facts(&LiveB5Source::open(&owner).unwrap(), &mut trace)
                 .unwrap();
             assert_eq!(facts.destination_young_words, physical_young);
-            assert!(facts.heap_words_after.young_words < physical_young);
+            assert_eq!(facts.heap_words_after.young_words, physical_young);
         }
     }
     for fault in [
@@ -5664,10 +5884,11 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
         assert_eq!(source.descriptor.young_len, 2);
         assert_eq!(source.descriptor.young_survivor_words, 2);
         assert!(
-            source
+            !source
                 .literal_origins
                 .iter()
-                .all(|entry| { !entry.origin.matches_persistent_source(release.source()) })
+                .any(|entry| entry.word == roots[0] || entry.word == roots[1]),
+            "area-qualified imports do not carry inherited origin rows"
         );
     }
     let physical = owner.scan_binary_vheap(&roots).unwrap();
@@ -5705,47 +5926,6 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
     assert_eq!((physical.young_words, physical.old_words), (128, 0));
     assert_eq!(roots[0], roots[1]);
     owner.close();
-}
-
-struct ClaTestCarrier {
-    span: Option<RegionSetLiteralAreaFragmentSpan>,
-    words: usize,
-}
-
-struct ClaTestCarriers(Vec<ClaTestCarrier>);
-
-impl RegionSetLiteralMessageCarrierSource for ClaTestCarriers {
-    fn carrier(
-        &self,
-        payload_root: usize,
-    ) -> Option<(Option<&RegionSetLiteralAreaFragmentSpan>, usize)> {
-        let carrier = self.0.get(payload_root)?;
-        Some((carrier.span.as_ref(), carrier.words))
-    }
-
-    fn prepare_copy_words(
-        &mut self,
-        payload_root: usize,
-        added_words: usize,
-    ) -> Result<usize, RegionSetTermBuildRejection> {
-        self.0
-            .get(payload_root)
-            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?
-            .words
-            .checked_add(added_words)
-            .ok_or(RegionSetTermBuildRejection::Capacity)
-    }
-
-    fn publish_copy(
-        &mut self,
-        payload_root: usize,
-        combined: RegionSetLiteralAreaFragmentSpan,
-        total_words: usize,
-    ) {
-        let carrier = &mut self.0[payload_root];
-        carrier.span = Some(combined);
-        carrier.words = total_words;
-    }
 }
 
 fn cla_literal_fixture(
@@ -5791,11 +5971,22 @@ fn cla_literal_fixture(
         .unwrap();
     let roots = imported.exported_roots.into_vec();
     let source = LiveB5Source::open(&owner).unwrap();
+    let DecodedExecutionWord::External(reference) = roots[0].decode().unwrap() else {
+        panic!("the live publication borrows its exact area root")
+    };
+    let (_, area) = source
+        .literal_area_binding(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    assert!(area.same_source(&published_area));
+    let coordinate = area
+        .resolve_external_root(reference)
+        .expect("the live binding names the exact public root");
+    assert!(area.contains_public_root(coordinate));
     assert!(
-        source.literal_origins.iter().any(|entry| {
-            entry.word == roots[0] && entry.origin.matches_literal_area(&published_area)
-        }),
-        "the live publication admits an actual borrowed resident root"
+        !source
+            .literal_origins
+            .iter()
+            .any(|entry| entry.word == roots[0])
     );
     // This Term fixture has made the owner roots visible and now models the
     // publication boundary releasing its source-admission custody.
@@ -5904,6 +6095,7 @@ fn cla_spanless_copy_reserves_first_fragment_before_owner_swap() {
     let mut carriers = ClaTestCarriers(vec![ClaTestCarrier {
         span: None,
         words: 0,
+        refuse_copy_preparation: false,
     }]);
     let messages = [RegionSetLiteralMessageRoots::new(
         RegionSetLiteralMessageLane::Ordinary,
@@ -5991,10 +6183,12 @@ fn cla_second_copy_refusal_keeps_first_message_and_its_fragment() {
         ClaTestCarrier {
             span: None,
             words: 0,
+            refuse_copy_preparation: false,
         },
         ClaTestCarrier {
             span: None,
             words: 0,
+            refuse_copy_preparation: false,
         },
     ]);
     let messages = [
@@ -6125,16 +6319,28 @@ fn cla_copies_selected_area_edges_in_unreachable_attached_allocations() {
         .unwrap()
         .decode_execution()
         .unwrap();
+    let DecodedExecutionWord::External(child_reference) = original_child.decode().unwrap() else {
+        panic!("the attached shell retains the original area child")
+    };
+    let (_, child_area) = source
+        .literal_area_binding(child_reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    assert!(child_area.same_source(&published_area));
+    let child_coordinate = child_area
+        .resolve_external_root(child_reference)
+        .expect("the attached child retains its exact public source coordinate");
+    assert!(child_area.contains_public_root(child_coordinate));
     assert!(
-        source.literal_origins.iter().any(|entry| {
-            entry.word == original_child && entry.origin.matches_literal_area(&published_area)
-        }),
-        "the garbage shell retains the published area's borrowed origin"
+        !source
+            .literal_origins
+            .iter()
+            .any(|entry| entry.word == original_child)
     );
     let mut roots = vec![payload];
     let mut carriers = ClaTestCarriers(vec![ClaTestCarrier {
         span: Some(span),
         words: original_words,
+        refuse_copy_preparation: false,
     }]);
     let messages = [RegionSetLiteralMessageRoots::new(
         RegionSetLiteralMessageLane::Ordinary,
@@ -6174,6 +6380,10 @@ fn cla_copies_selected_area_edges_in_unreachable_attached_allocations() {
         .decode_execution()
         .unwrap();
     assert_ne!(copied_child, original_child);
+    assert!(matches!(
+        copied_child.decode().unwrap(),
+        DecodedExecutionWord::Direct(_)
+    ));
     owner
         .with_owner_term_ref(copied_child, |term| {
             assert_eq!(term.tuple_arity().unwrap(), Some(1));
@@ -6284,8 +6494,10 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
             RegionSetFragmentInstallVHeapBase::default(),
         )
         .unwrap();
-    // The sender's published bindings now retain both imported sources.
+    // The persistent imports publish an area binding. The module-literal
+    // input uses the copy-only path, so it adds no area source claim.
     drop(std::mem::take(&mut imported.literal_area_admissions));
+    drop(std::mem::take(&mut module.literal_area_admissions));
     let mut roots = module.rewritten_existing_roots.unwrap().into_vec();
     roots.push(module.exported_roots[0]);
     let plan = PreparedTermBuildPlan::build(3, |builder, roots| {
@@ -6321,7 +6533,6 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
         .into_terms()
         .collect();
     sender.close();
-    drop(std::mem::take(&mut module.literal_area_admissions));
     let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let mut roots = Vec::new();
     for arrival in 0..2 {
@@ -6384,21 +6595,40 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
         );
     }
     assert_eq!(children[0], children[1]);
+    assert!(matches!(
+        children[0].decode().unwrap(),
+        DecodedExecutionWord::Direct(_)
+    ));
+    let DecodedExecutionWord::External(published_reference) = children[2].decode().unwrap() else {
+        panic!("the still-published persistent value keeps its area root")
+    };
+    let (_, published_area) = source
+        .literal_area_binding(published_reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    let published_coordinate = published_area
+        .resolve_external_root(published_reference)
+        .expect("the persistent root resolves in its admitted source area");
+    assert!(published_area.contains_public_root(published_coordinate));
+    assert!(!published_area.same_source(release.area().unwrap()));
     assert!(
-        source
+        !source
             .literal_origins
             .iter()
-            .all(|origin| !origin.origin.matches_persistent_source(release.source()))
+            .any(|origin| origin.word == children[2])
     );
-    for child in &children[2..4] {
-        assert!(
-            source
-                .literal_origins
-                .iter()
-                .any(|origin| origin.word == *child),
-            "unrelated published and module origins remain qualified"
-        );
-    }
+    assert!(matches!(
+        children[3].decode().unwrap(),
+        DecodedExecutionWord::Direct(_)
+    ));
+    receiver
+        .with_owner_term_ref(children[3], |module| {
+            assert_eq!(module.tuple_arity().unwrap(), Some(1));
+            module
+                .with_tuple_element(0, |value| assert_eq!(value.as_small(), Some(37)))
+                .unwrap()
+                .unwrap();
+        })
+        .unwrap();
     for root in &roots {
         receiver
             .with_owner_term_ref(*root, |shell| {
@@ -6432,7 +6662,6 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
     let physical = receiver.scan_binary_vheap(&roots).unwrap();
     assert_eq!((physical.young_words, physical.old_words), (256, 128));
     receiver.close();
-    sender.close();
 }
 
 #[test]
@@ -8141,7 +8370,7 @@ fn incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit() {
 }
 
 #[test]
-fn copy_only_binding_masks_its_inherited_literal_origins() {
+fn ordinary_detach_transports_area_provenance_to_a_fresh_binding() {
     use crate::ResidentPersistentTermStoreVersion;
     use core::convert::Infallible;
 
@@ -8204,14 +8433,44 @@ fn copy_only_binding_masks_its_inherited_literal_origins() {
                 .unwrap()
                 .exported_roots[0]
         };
+        let previous_area = {
+            let source = LiveB5Source::open(&original).unwrap();
+            let area = match root.decode().unwrap() {
+                DecodedExecutionWord::External(reference) => {
+                    let (_, area) = source
+                        .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                        .unwrap();
+                    let coordinate = area
+                        .resolve_external_root(reference)
+                        .expect("the imported root resolves in its exact area binding");
+                    assert!(area.contains_public_root(coordinate));
+                    Some(area.clone())
+                }
+                DecodedExecutionWord::Direct(_) => None,
+                _ => panic!("the selected literal root is direct or area-bound"),
+            };
+            assert!(
+                !source
+                    .literal_origins
+                    .iter()
+                    .any(|origin| origin.word == root)
+            );
+            area
+        };
+        assert_eq!(
+            previous_area.is_some(),
+            persistent,
+            "only the published persistent input is area-bound"
+        );
         let detached = original
             .detach_fragment_root_batch(&domain.lease, &[root])
             .unwrap();
-        assert_ne!(
+        assert_eq!(
             detached
                 .report
                 .literal_origin_metadata_requested_allocations,
-            0
+            usize::from(previous_area.is_some()),
+            "ordinary detach copies the admitted area root's exact provenance"
         );
         let value = detached
             .fragment
@@ -8238,7 +8497,7 @@ fn copy_only_binding_masks_its_inherited_literal_origins() {
             |_| -> Result<AtomIndex, Infallible> { unreachable!() },
         )
         .unwrap();
-        let imported = original
+        let mut imported = original
             .install_prepared_same_vm_owned_term_import_batch(
                 &domain.lease,
                 Box::new([root]),
@@ -8246,26 +8505,54 @@ fn copy_only_binding_masks_its_inherited_literal_origins() {
                 RegionSetFragmentInstallVHeapBase::default(),
             )
             .unwrap();
+        drop(std::mem::take(&mut imported.literal_area_admissions));
         let retained = imported.rewritten_existing_roots.unwrap();
-        if persistent {
-            assert_eq!(
-                imported.exported_roots[0], retained[0],
-                "a repeated import reuses the same admitted area binding"
-            );
-        } else {
-            assert_ne!(
-                imported.exported_roots[0], retained[0],
-                "a copied module literal does not become the later area binding"
-            );
-        }
+        assert_ne!(
+            imported.exported_roots[0], retained[0],
+            "the fresh persistent binding has a different root from the retained source"
+        );
         assert_eq!(imported.exported_roots[0], imported.exported_roots[1]);
         let source = LiveB5Source::open(&original).unwrap();
+        if let Some(previous_area) = previous_area.as_ref() {
+            let DecodedExecutionWord::External(retained_reference) = retained[0].decode().unwrap()
+            else {
+                panic!("the retained persistent root keeps its original area coordinate")
+            };
+            let (_, retained_area) = source
+                .literal_area_binding(retained_reference, RelocationWordLocation::Root(0))
+                .unwrap();
+            assert!(retained_area.same_source(previous_area));
+            let coordinate = retained_area
+                .resolve_external_root(retained_reference)
+                .expect("the retained root keeps its exact area coordinate");
+            assert!(retained_area.contains_public_root(coordinate));
+        } else {
+            assert!(matches!(
+                retained[0].decode().unwrap(),
+                DecodedExecutionWord::Direct(_)
+            ));
+        }
+        let DecodedExecutionWord::External(reference) =
+            imported.exported_roots[0].decode().unwrap()
+        else {
+            panic!("the newly published persistent value uses its literal area")
+        };
+        let (_, current_area) = source
+            .literal_area_binding(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        let current_coordinate = current_area
+            .resolve_external_root(reference)
+            .expect("the imported root resolves in the current binding area");
+        assert!(current_area.contains_public_root(current_coordinate));
         assert!(
-            source
+            !source
                 .literal_origins
                 .iter()
-                .all(|origin| origin.word != imported.exported_roots[0])
+                .any(|origin| origin.word == imported.exported_roots[0])
         );
+        if let Some(previous_area) = previous_area.as_ref() {
+            assert!(!current_area.same_source(previous_area));
+        }
         original
             .with_owner_term_ref(imported.exported_roots[0], |value| {
                 assert_eq!(
@@ -8888,9 +9175,9 @@ fn incoming_identity_message_copies_shells_and_strict_fit() {
 fn generic_store_map_fields_share_original_external_roots_in_both_orders() {
     for external_first in [false, true] {
         let domain = Domain::new();
-        // Activated roles belong to one admitted original backing. The two
-        // equal binaries have distinct loci; repeated field roles name only
-        // the first locus through the qualified shared-cohort constructor.
+        // The copy-only Fragment source contains two equal binaries at
+        // distinct loci. Repeated field roles name only the first locus
+        // through the qualified shared-cohort constructor.
         let image = domain
             .lease
             .activate_module_literal_image(
@@ -9041,15 +9328,14 @@ fn generic_store_map_fields_share_original_external_roots_in_both_orders() {
             assert_eq!(count, Some(40));
             assert_eq!(seen, 3);
             let binaries = owner.scan_binary_vheap(&roots).unwrap();
-            // These exact source binaries belong to the admitted literal
-            // area. Shared and distinct literal loci add no process vheap
-            // charge; ordinary copied-binary accounting is covered above.
+            // The repeated map fields share one copied shell, while the
+            // distinct equal-bytes locus retains its own copied shell.
             assert_eq!(
                 (
                     binaries.young_words + binaries.old_words,
                     binaries.young_leases + binaries.old_leases
                 ),
-                (0, 0)
+                (256, 2)
             );
         }
         owner.close();

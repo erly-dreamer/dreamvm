@@ -1273,12 +1273,13 @@ BEAM capability. The accepted task retains its completed Major; relocation
 refreshes the original roots and postcollection holders without counting
 another GC or settling OLD binary credit.
 
-Unread persistent literal copying uses the existing Message append writer.
-Every committed edge updates the same original import vheap base from its
-allocation report. Both success and later refusal publish the complete roots
-and postcollection holders, and settle the accepted prefix before retry. This
-preserves the original arrival-time policy credit; it does not qualify binary
-pressure timing before message consumption.
+Unread persistent literal copying uses one Message transaction per original
+carrier. A committed message updates the same original import vheap base from
+its allocation report. Success and refusal publish the complete roots and
+postcollection holders; a refusal retains earlier committed messages and the
+scan receipt for the uncommitted message. This preserves the original
+arrival-time policy credit; it does not qualify binary pressure timing before
+message consumption.
 The CLA handler can stop after a successfully copied message crosses its
 original raw-unit limit. The same Message writer publishes that prefix and
 returns a budget-yield receipt, while the process retains the next unread

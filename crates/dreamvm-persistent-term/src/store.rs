@@ -87,10 +87,9 @@ impl PersistentTermState {
             }
         });
         let candidate_publisher = match (candidate_area, reservation) {
-            (Some(area), Some(reservation)) => Some(reservation.publish(
-                area,
-                RuntimeLiteralReleaseKind::PersistentTerm,
-            )),
+            (Some(area), Some(reservation)) => {
+                Some(reservation.publish(area, RuntimeLiteralReleaseKind::PersistentTerm))
+            }
             (Some(area), None) => {
                 area.close_admission();
                 None
@@ -232,9 +231,9 @@ impl PersistentTermTable {
         };
         let mut first = None;
         for publisher in publishers {
-            if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(publisher)
-            })) {
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(publisher)))
+            {
                 if first.is_none() {
                     first = Some(incident);
                 } else if let Err(nested) =
@@ -338,9 +337,8 @@ impl PersistentTermTable {
         let candidate_area = mutation.candidate_literal_area().cloned();
         let unused = mutation.take_unused_inputs();
         let (replacement, release) = mutation.into_parts();
-        let retired = replacement.map(|replacement| {
-            current.publish(replacement, release, candidate_area, reservation)
-        });
+        let retired = replacement
+            .map(|replacement| current.publish(replacement, release, candidate_area, reservation));
         drop(current);
         retire_publication(retired, unused)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
@@ -368,18 +366,17 @@ impl PersistentTermTable {
         let reservation = match current.reserve_release() {
             Ok(reservation) => reservation,
             Err(()) => {
-                return Err(ResidentPersistentTermCohortMutationFailure::allocation_refused(
-                    cohort,
-                ));
+                return Err(
+                    ResidentPersistentTermCohortMutationFailure::allocation_refused(cohort),
+                );
             }
         };
         let mut mutation = current.version.put_cohort(cohort)?;
         let candidate_area = mutation.candidate_literal_area().cloned();
         let unused = mutation.take_unused_inputs();
         let (replacement, release) = mutation.into_parts();
-        let retired = replacement.map(|replacement| {
-            current.publish(replacement, release, candidate_area, reservation)
-        });
+        let retired = replacement
+            .map(|replacement| current.publish(replacement, release, candidate_area, reservation));
         drop(current);
         retire_publication(retired, unused)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
@@ -431,9 +428,8 @@ impl PersistentTermTable {
         let candidate_area = mutation.candidate_literal_area().cloned();
         let unused = mutation.take_unused_inputs();
         let (replacement, release) = mutation.into_parts();
-        let retired = replacement.map(|replacement| {
-            current.publish(replacement, release, candidate_area, reservation)
-        });
+        let retired = replacement
+            .map(|replacement| current.publish(replacement, release, candidate_area, reservation));
         drop(current);
         retire_publication(retired, unused)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
@@ -470,9 +466,8 @@ impl PersistentTermTable {
         let candidate_area = mutation.candidate_literal_area().cloned();
         let unused = mutation.take_unused_inputs();
         let (replacement, release) = mutation.into_parts();
-        let retired = replacement.map(|replacement| {
-            current.publish(replacement, release, candidate_area, reservation)
-        });
+        let retired = replacement
+            .map(|replacement| current.publish(replacement, release, candidate_area, reservation));
         drop(current);
         retire_publication(retired, unused)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
@@ -506,9 +501,9 @@ impl PersistentTermTable {
         let reservation = match current.reserve_release() {
             Ok(reservation) => reservation,
             Err(()) => {
-                return Err(ResidentPersistentTermCohortMutationFailure::allocation_refused(
-                    cohort,
-                ));
+                return Err(
+                    ResidentPersistentTermCohortMutationFailure::allocation_refused(cohort),
+                );
             }
         };
         let mut mutation = current.version.put_new_cohort(cohort)?;
@@ -516,9 +511,8 @@ impl PersistentTermTable {
         let candidate_area = mutation.candidate_literal_area().cloned();
         let unused = mutation.take_unused_inputs();
         let (replacement, release) = mutation.into_parts();
-        let retired = replacement.map(|replacement| {
-            current.publish(replacement, release, candidate_area, reservation)
-        });
+        let retired = replacement
+            .map(|replacement| current.publish(replacement, release, candidate_area, reservation));
         drop(current);
         retire_publication(retired, unused)
             .unwrap_or_else(|incident| std::panic::resume_unwind(incident));
@@ -556,7 +550,7 @@ impl PersistentTermTable {
     /// Returns a storage rejection before publication or binding retirement.
     pub fn erase_all(&self) -> Result<(), ResidentPersistentTermRejection> {
         let mut current = self.write();
-        let mut releases = current.version.prepare_all_releases()?;
+        let releases = current.version.prepare_all_releases()?;
         for release in &releases {
             release.retire();
         }
@@ -615,7 +609,10 @@ mod tests {
 
     fn runtime_table(
         publication: FragmentVmDomain,
-    ) -> (PersistentTermTable, std::sync::Arc<RuntimeLiteralReleaseQueue>) {
+    ) -> (
+        PersistentTermTable,
+        std::sync::Arc<RuntimeLiteralReleaseQueue>,
+    ) {
         let queue = RuntimeLiteralReleaseQueue::new();
         (
             PersistentTermTable::new_runtime_in_domain(publication, std::sync::Arc::clone(&queue)),

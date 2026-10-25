@@ -1233,6 +1233,12 @@ impl PublicationTargetReceipt {
             && self.epoch == other.epoch
     }
 
+    pub(super) fn matches_marker(&self, marker: &PublicationTargetMarker) -> bool {
+        Weak::ptr_eq(&self.domain, &marker.domain)
+            && self.generation == marker.generation
+            && self.epoch == marker.epoch
+    }
+
     #[cfg(test)]
     pub(super) fn domain_strong_count(&self) -> usize {
         self.domain.strong_count()

@@ -2687,28 +2687,30 @@ impl ProcessKernel {
                 let term_lease = state.term_domain_lease();
                 let atom_table = state.atom_table();
                 let state_roots = state.gc_root_authorities();
-                let built = lease.with_taskless_gc_scope(|process, mut heap_scope, store_roots| {
-                    let root_plan = RootCountPlan::taskless(process);
-                    let root_map = root_plan.terminal_term_build_root_map().map_err(|_| ())?;
-                    let authorities = TasklessResidentRootAuthorities {
-                        state: state_roots,
-                        store: store_roots,
-                    };
-                    let scope = RootScope::split_taskless(
-                        process,
-                        authorities,
-                        TasklessNativeOwnerAuthority { absence },
-                    );
-                    let inventory = RunningRootInventory::new(scope, root_plan);
-                    build_pending_work_overflow_reason(
-                        &mut heap_scope,
-                        term_lease,
-                        atom_table,
-                        root_map,
-                        source,
-                        |admission| inventory.admit(admission),
-                    )
-                });
+                let built = lease.with_taskless_owner_exit_gc_scope(
+                    |process, mut heap_scope, store_roots| {
+                        let root_plan = RootCountPlan::taskless(process);
+                        let root_map = root_plan.terminal_term_build_root_map().map_err(|_| ())?;
+                        let authorities = TasklessResidentRootAuthorities {
+                            state: state_roots,
+                            store: store_roots,
+                        };
+                        let scope = RootScope::split_taskless(
+                            process,
+                            authorities,
+                            TasklessNativeOwnerAuthority { absence },
+                        );
+                        let inventory = RunningRootInventory::new(scope, root_plan);
+                        build_pending_work_overflow_reason(
+                            &mut heap_scope,
+                            term_lease,
+                            atom_table,
+                            root_map,
+                            source,
+                            |admission| inventory.admit(admission),
+                        )
+                    },
+                );
                 let built = match built {
                     Ok(Ok(built)) => built,
                     Ok(Err(())) | Err(_) => return PendingWorkOverflowReasonBuild::Retry,
@@ -2738,7 +2740,7 @@ impl ProcessKernel {
                 let term_lease = state.term_domain_lease();
                 let atom_table = state.atom_table();
                 let state_roots = state.gc_root_authorities();
-                let built = lease.with_rust_host_gc_scope(
+                let built = lease.with_rust_host_owner_exit_gc_scope(
                     key,
                     |process, mut heap_scope, mut store_roots| {
                         let root_plan = RootCountPlan::rust_host(process);

@@ -481,6 +481,11 @@ completion so fragment credit survives the sweep.
 Process limits, heap sizing and combined BEAM heap/stack accounting remain
 owner-enforced bounds. Max-heap termination may mark Exiting before selecting
 its terminal; that status alone does not own exit fanout or skip cleanup.
+An accepted persistent-literal copy freezes ordinary Taskless and Rust-host
+heap mutation. Once an exact owner exit is selected, its terminal prefix and
+reason construction may still use the complete root inventory to finish the
+irreversible close. The release request and receipt remain pending until close
+drops the heap and publishes the exact resident generation as Dead.
 Unread mailbox storage, detached message roles and shared backings must retain
 truthful accounting through collection, transfer and final release. Broader
 cold-family and literal-copy parity obligations remain open below.

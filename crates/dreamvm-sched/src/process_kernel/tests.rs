@@ -60,6 +60,97 @@ fn drive_original_kernel_terminal(kernel: &mut ProcessKernel) {
     }
 }
 
+#[cfg(feature = "beam")]
+fn assert_pending_messages_overflow_reason(reason: &OwnedTerm, limit: i64) {
+    use dreamvm_term::{OwnedTermVisitEvent, OwnedTermVisitor};
+
+    #[derive(Default)]
+    struct ReasonVisitor {
+        tuple_arity: Option<usize>,
+        atom: Option<erly_symbols::Atom>,
+        limit: Option<i64>,
+    }
+
+    impl OwnedTermVisitor for ReasonVisitor {
+        type Error = ();
+
+        fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+            match event {
+                OwnedTermVisitEvent::BeginTuple { arity } => self.tuple_arity = Some(arity),
+                OwnedTermVisitEvent::Atom(atom) => self.atom = Some(atom),
+                OwnedTermVisitEvent::Small(limit) => self.limit = Some(limit),
+                OwnedTermVisitEvent::End => {}
+                _ => return Err(()),
+            }
+            Ok(())
+        }
+    }
+
+    let mut visitor = ReasonVisitor::default();
+    reason
+        .clone()
+        .visit_consuming(&mut visitor)
+        .unwrap_or_else(|_| panic!("the built overflow reason has a closed semantic projection"));
+    assert_eq!(visitor.tuple_arity, Some(2));
+    assert_eq!(
+        visitor.atom.as_ref().map(erly_symbols::Atom::as_str),
+        Some("message_queue_overflow")
+    );
+    assert_eq!(visitor.limit, Some(limit));
+}
+
+#[cfg(feature = "beam")]
+fn drive_frozen_pending_messages_overflow_to_dead(
+    kernel: &mut ProcessKernel,
+    pid: &DreamPid,
+    queue: &dreamvm_process::RuntimeLiteralReleaseQueue,
+) {
+    let mut prepared = false;
+    // Admission reparks once; Prepare folds the terminal prefix and builds
+    // the retained overflow reason under the exact resident roots.
+    for _ in 0..2 {
+        if !kernel.resident_has_pending_owner_exit(pid) {
+            break;
+        }
+        let Some(due) = kernel.pending_owner_exit_retry_deadline() else {
+            break;
+        };
+        match kernel.drive_due_pending_owner_exit(due) {
+            Some(PendingSelectedOwnerExitDrive::Prepared(terminal)) => {
+                assert_pending_messages_overflow_reason(terminal.reason(), 17);
+                // The prepared terminal owns the withdrawn body. Its accepted
+                // release receipt is pending, so driving the queue must retain
+                // the source while that body is still held.
+                assert!(kernel.drive_persistent_literal_releases());
+                assert!(
+                    queue.has_releases(),
+                    "the source remains queued while the terminal body is held"
+                );
+                kernel.finish_prepared_selected_resident_terminal(terminal);
+                prepared = true;
+                break;
+            }
+            Some(PendingSelectedOwnerExitDrive::Contained(_)) => {
+                panic!("a valid frozen-root overflow reason does not require containment")
+            }
+            Some(PendingSelectedOwnerExitDrive::Reparked) => {}
+            Some(PendingSelectedOwnerExitDrive::Deferred) | None => {
+                panic!("the selected overflow reason finishes within its terminal phases")
+            }
+        }
+    }
+    assert!(
+        prepared,
+        "the exact overflow terminal reaches close preparation"
+    );
+    assert!(!kernel.resident_is_alive(pid));
+    assert!(!kernel.resident_has_pending_owner_exit(pid));
+    assert!(
+        queue.has_releases(),
+        "source retirement can observe Dead only after close drops the heap"
+    );
+}
+
 /// This is a custody control: the peer owns actual routed frames but does
 /// not execute a driver. The CLI oracle separately executes file output.
 #[cfg(feature = "beam")]
@@ -1687,30 +1778,6 @@ fn real_beam_body_flight_crosses_thread_and_preserves_pending_source_rollback() 
 #[cfg(feature = "beam")]
 #[test]
 fn selected_pending_work_overflow_retries_inventory_then_closes_with_exact_reason() {
-    use dreamvm_term::{OwnedTermVisitEvent, OwnedTermVisitor};
-
-    #[derive(Default)]
-    struct ReasonVisitor {
-        tuple_arity: Option<usize>,
-        atom: Option<erly_symbols::Atom>,
-        limit: Option<i64>,
-    }
-
-    impl OwnedTermVisitor for ReasonVisitor {
-        type Error = ();
-
-        fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
-            match event {
-                OwnedTermVisitEvent::BeginTuple { arity } => self.tuple_arity = Some(arity),
-                OwnedTermVisitEvent::Atom(atom) => self.atom = Some(atom),
-                OwnedTermVisitEvent::Small(limit) => self.limit = Some(limit),
-                OwnedTermVisitEvent::End => {}
-                _ => return Err(()),
-            }
-            Ok(())
-        }
-    }
-
     let mut kernel = claimed_kernel();
     let pid = kernel.spawn_resident(SpawnOpts::default());
     let limit = dreamvm_process::PendingWorkLimit::new(17).expect("positive limit");
@@ -1747,18 +1814,7 @@ fn selected_pending_work_overflow_retries_inventory_then_closes_with_exact_reaso
         | Some(PendingSelectedOwnerExitDrive::Reparked)
         | None => panic!("the released overflow reason becomes terminal-ready"),
     };
-    let mut visitor = ReasonVisitor::default();
-    prepared
-        .reason()
-        .clone()
-        .visit_consuming(&mut visitor)
-        .unwrap_or_else(|_| panic!("the built reason has a closed semantic projection"));
-    assert_eq!(visitor.tuple_arity, Some(2));
-    assert_eq!(
-        visitor.atom.as_ref().map(erly_symbols::Atom::as_str),
-        Some("message_queue_overflow")
-    );
-    assert_eq!(visitor.limit, Some(17));
+    assert_pending_messages_overflow_reason(prepared.reason(), 17);
     kernel.finish_prepared_selected_resident_terminal(prepared);
     assert!(!kernel.contains_resident(&pid));
     assert_eq!(kernel.pending_owner_exit_retry_len(), 0);
@@ -8257,8 +8313,14 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
         Copy,
         MaxHeapKill,
         DirectKill,
+        PendingMessagesOverflow,
     }
-    for finish in [Finish::Copy, Finish::MaxHeapKill, Finish::DirectKill] {
+    for finish in [
+        Finish::Copy,
+        Finish::MaxHeapKill,
+        Finish::DirectKill,
+        Finish::PendingMessagesOverflow,
+    ] {
         let mut kernel = claimed_kernel();
         let callbacks = Arc::new(AtomicUsize::new(0));
         let pid = kernel
@@ -8441,7 +8503,7 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 let mut outputs = built.into_cohort().unwrap().into_values();
                 for ordinal in 0..candidate.changed_bucket_count() {
                     let mut root = heap.nil();
-                    let mut output = outputs.next().unwrap();
+                    let output = outputs.next().unwrap();
                     output.publish_into(&mut root);
                     candidate.publish_changed_root(ordinal, root).unwrap();
                 }
@@ -8617,6 +8679,7 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 assert!(before.young_contiguous_len > 0);
                 assert_eq!(before.young_survivor_len, before.young_contiguous_len);
                 assert!(before.young_contiguous_len < before.young_len);
+                let unread_fragment_words = before.young_len - before.young_contiguous_len;
                 assert!(process.flags.message_queue_data_off_heap);
                 assert_eq!(
                     process.literal_area_fragment_span_counts(),
@@ -8651,11 +8714,11 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 drop(zero);
                 assert!(before.young_len > 0);
                 assert_eq!(
-                    observed.young_len, 0,
-                    "unread copies stay excluded after the actual Major incorporates them"
+                    observed.young_len, before.young_contiguous_len,
+                    "off-heap unread fragments are excluded while resident survivors remain visible"
                 );
-                assert_eq!(observed.young_survivor_len, 0);
-                assert_eq!(observed.fragment_words, 0);
+                assert_eq!(observed.young_survivor_len, before.young_survivor_len);
+                assert_eq!(observed.fragment_words, unread_fragment_words);
                 assert_eq!(observed.young_limit, before.young_limit);
                 assert_eq!(observed.old_limit, before.old_limit);
                 assert_eq!(heap.observation(), before);
@@ -8775,6 +8838,21 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                     !kernel.resident_is_alive(&pid) || kernel.resident_has_pending_owner_exit(&pid)
                 );
                 drive_original_kernel_terminal(&mut kernel);
+            }
+            Finish::PendingMessagesOverflow => {
+                assert!(queue.has_releases());
+                assert!(matches!(
+                    kernel.select_pending_work_overflow_exit(
+                        &pid,
+                        dreamvm_process::PendingWorkKind::PendingMessages,
+                        dreamvm_process::PendingWorkLimit::new(17).expect("positive limit"),
+                    ),
+                    Ok(ResidentTerminalStart::Deferred)
+                ));
+                assert!(kernel.resident_has_pending_owner_exit(&pid));
+                assert!(queue.has_releases());
+                assert!(kernel.gc_source_is_frozen(&pid));
+                drive_frozen_pending_messages_overflow_to_dead(&mut kernel, &pid, &queue);
             }
         }
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
@@ -12376,7 +12454,17 @@ fn selected_native_timer_owner_exit_retires_prepared_and_published_payloads() {
 #[test]
 fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
     use dreamvm_process::PersistentLiteralReleaseNativePhase as Phase;
-    for kill in [false, true] {
+    #[derive(Clone, Copy)]
+    enum Finish {
+        Copy,
+        DirectKill,
+        PendingMessagesOverflow,
+    }
+    for finish in [
+        Finish::Copy,
+        Finish::DirectKill,
+        Finish::PendingMessagesOverflow,
+    ] {
         let mut kernel = claimed_kernel();
         let reservation = kernel.state.pid_directory_handle().reserve_fresh().unwrap();
         let pid = reservation.pid().clone();
@@ -12460,7 +12548,7 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
                 let mut zero_roots = None;
                 let (mut built, _, _, incident) = heap
                     .prepare_same_vm_owned_term_term_build(
-                        term_lease,
+                        state.term_domain_lease(),
                         vec![version.lookup(key()).unwrap().unwrap()],
                         plan,
                         |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
@@ -12504,6 +12592,7 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
         resident.restore_origin().unwrap();
         drop(dictionary_admissions);
 
+        let term_lease = kernel.state.term_domain_lease();
         let mut literal_area_admissions = dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
         let shell = source_heap.with_term_scope(|mut heap| {
             let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
@@ -12568,6 +12657,12 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
             lease.with_taskless_gc_scope(|_, _, _| panic!("frozen ordinary scope")),
             Err::<(), _>(crate::resident_store::ResidentRootAuthorityBlock::LiteralRelease)
         );
+        assert_eq!(
+            lease.with_taskless_action_gc_scope(|_, _, _, _| {
+                panic!("frozen ordinary action scope")
+            }),
+            Err::<(), _>(crate::resident_store::ResidentRootAuthorityBlock::LiteralRelease)
+        );
         lease
             .with_taskless_literal_release_scope(|process, mut heap, _| {
                 let before = heap.observation();
@@ -12621,12 +12716,63 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
             })
             .unwrap();
         lease.restore_origin().unwrap();
-        if kill {
+        if matches!(finish, Finish::DirectKill) {
+            assert!(
+                queue.has_releases(),
+                "the source waits for this resident's receipt or exact Dead route"
+            );
             kernel.exit_process(&pid, ExitReason::Killed);
             assert!(
                 !kernel.resident_is_alive(&pid) || kernel.resident_has_pending_owner_exit(&pid)
             );
-            drive_original_kernel_terminal(&mut kernel);
+            // The selected exit may need its admission and prepare handoffs.
+            // Its terminal prefix must finish within those finite phases.
+            for _ in 0..2 {
+                if !kernel.resident_has_pending_owner_exit(&pid) {
+                    break;
+                }
+                let Some(due) = kernel.pending_owner_exit_retry_deadline() else {
+                    break;
+                };
+                match kernel.drive_due_pending_owner_exit(due) {
+                    Some(
+                        PendingSelectedOwnerExitDrive::Prepared(terminal)
+                        | PendingSelectedOwnerExitDrive::Contained(terminal),
+                    ) => {
+                        assert!(
+                            queue.has_releases(),
+                            "the release waits until close drops the heap and publishes Dead"
+                        );
+                        kernel.finish_prepared_selected_resident_terminal(terminal);
+                        break;
+                    }
+                    Some(PendingSelectedOwnerExitDrive::Reparked) => {}
+                    Some(PendingSelectedOwnerExitDrive::Deferred) | None => break,
+                }
+            }
+            assert!(!kernel.resident_is_alive(&pid));
+            assert!(!kernel.resident_has_pending_owner_exit(&pid));
+            assert!(
+                queue.has_releases(),
+                "the dead route now permits source retirement"
+            );
+        } else if matches!(finish, Finish::PendingMessagesOverflow) {
+            assert!(
+                queue.has_releases(),
+                "the source waits for this resident's receipt or exact Dead route"
+            );
+            assert!(matches!(
+                kernel.select_pending_work_overflow_exit(
+                    &pid,
+                    dreamvm_process::PendingWorkKind::PendingMessages,
+                    dreamvm_process::PendingWorkLimit::new(17).expect("positive limit"),
+                ),
+                Ok(ResidentTerminalStart::Deferred)
+            ));
+            assert!(kernel.resident_has_pending_owner_exit(&pid));
+            assert!(queue.has_releases());
+            assert!(kernel.gc_source_is_frozen(&pid));
+            drive_frozen_pending_messages_overflow_to_dead(&mut kernel, &pid, &queue);
         } else {
             assert_eq!(
                 kernel.complete_native_persistent_literal_release(&pid),

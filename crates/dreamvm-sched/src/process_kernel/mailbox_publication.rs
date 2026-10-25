@@ -1374,7 +1374,8 @@ pub(crate) struct InstalledMailboxMessage {
     pub(crate) retirement_incident: bool,
     pub(crate) fragment_words: u32,
     pub(crate) fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
-    pub(crate) literal_area_admission_custody: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
+    // Keep source admission alive through the actual Inbox append.
+    pub(crate) _literal_area_admission_custody: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
 }
 
 #[cfg(feature = "beam")]
@@ -1384,7 +1385,7 @@ impl InstalledMailboxMessage {
             retirement_incident: commit.retirement_incident,
             fragment_words: u32::try_from(commit.fragment_words).unwrap_or(u32::MAX),
             fragment_span: commit.fragment_span,
-            literal_area_admission_custody:
+            _literal_area_admission_custody:
                 dreamvm_gc::ProcessLiteralAreaAdmissionCustody::from_owned(
                     commit.literal_area_admissions,
                 ),
@@ -1401,7 +1402,7 @@ impl InstalledMailboxMessage {
             retirement_incident,
             fragment_words: u32::try_from(fragment_words).unwrap_or(u32::MAX),
             fragment_span,
-            literal_area_admission_custody,
+            _literal_area_admission_custody: literal_area_admission_custody,
         }
     }
 }

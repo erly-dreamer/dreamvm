@@ -3379,45 +3379,6 @@ impl CanonicalFragmentMapSchedule {
             .pair(physical)
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)
     }
-
-    pub(super) fn ordered_copy_pair(
-        &self,
-        source: &FragmentHeapCopySource,
-        object: ResolvedFragmentRoot,
-        index: usize,
-    ) -> Result<(FragmentStorageWord, FragmentStorageWord), PersistentMapRejection> {
-        if source.fragment_identity() != self.identity {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        }
-        if !source.uses_loader_flat_map_order(object)? {
-            return self.ordered_pair(source, object, index);
-        }
-        let map = self
-            .map_index(object)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        let order = self
-            .order(map)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        if index >= order.pair_count {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        }
-        // Copying publishes a runtime Flat descriptor. Its atom keys use
-        // the prepared registry order, rather than semantic name order.
-        let physical = *self
-            .loader_pair_indices
-            .get(
-                order
-                    .order_start
-                    .checked_add(index)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?,
-            )
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        source
-            .fragment_backing()?
-            .structural_map_projection(object)?
-            .pair(physical)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
-    }
 }
 
 impl CanonicalFragmentMapScheduleReport {
@@ -9195,6 +9156,7 @@ impl PersistentSemanticForest {
 
     /// Project original Entry/Fragment roles before the semantic reader can
     /// replace boxed scalars or physical map heads with their semantic values.
+    #[cfg(test)]
     pub(super) fn literal_object_field_projection(
         &self,
         object: PreparedSemanticObject,

@@ -7919,7 +7919,13 @@ fn check_flat_map_head_detach(
                 |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
             )
             .unwrap();
-        // This standalone image intentionally remains copy-only.
+        // The selected map must retain its literal-area binding so persistent
+        // detach sees two occurrences of the same literal head.
+        cohort
+            .resident_literal_area()
+            .expect("the activated map has one immutable literal area")
+            .enable_admission()
+            .unwrap();
         let imported = sender
             .install_prepared_same_vm_module_literal_batch(
                 &domain.lease,
@@ -8222,8 +8228,8 @@ fn check_flat_map_head_detach(
     if !small_control {
         assert_eq!(
             raw == nested,
-            !literal && !literal_descendant,
-            "runtime map heads alias and literal occurrences retain their copying path"
+            !literal,
+            "runtime map heads alias while literal heads copy by occurrence"
         );
     }
     for copied in [raw, nested] {
@@ -8263,7 +8269,7 @@ fn check_flat_map_head_detach(
             .prepare_map_update_point_receipt(
                 &domain.lease,
                 92,
-                raw_ordinal,
+                0,
                 raw,
                 3,
                 key,

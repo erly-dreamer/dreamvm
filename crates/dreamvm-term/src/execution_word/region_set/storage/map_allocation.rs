@@ -382,6 +382,7 @@ pub(super) struct LiteralAreaMapAllocationView<'area> {
     area: &'area ResidentLiteralArea,
     binding_slot: u32,
     generation: DescriptorSlotGeneration,
+    #[cfg(test)]
     reference: ExternalReference,
     kind: DirectMapAllocationKind,
     root: ResolvedFragmentRoot,
@@ -409,18 +410,28 @@ pub(super) struct DirectHamtPairCursor {
     depth: usize,
     emitted: usize,
     map_size: usize,
+    direction: PersistentMapSnapshotDirection,
     finished: bool,
     entered_internal_bitmaps: usize,
 }
 
 impl DirectHamtPairCursor {
     pub(super) const fn new(map_size: usize) -> Self {
+        Self::with_direction(map_size, PersistentMapSnapshotDirection::Forward)
+    }
+
+    pub(super) const fn new_reverse(map_size: usize) -> Self {
+        Self::with_direction(map_size, PersistentMapSnapshotDirection::Reverse)
+    }
+
+    const fn with_direction(map_size: usize, direction: PersistentMapSnapshotDirection) -> Self {
         Self {
             path: [0; 17],
             next_child: [0; 17],
             depth: 0,
             emitted: 0,
             map_size,
+            direction,
             finished: false,
             entered_internal_bitmaps: 0,
         }
@@ -473,10 +484,14 @@ impl DirectHamtPairCursor {
                 continue;
             }
 
-            let ordinal = self.next_child[self.depth];
-            self.next_child[self.depth] = ordinal
+            let position = self.next_child[self.depth];
+            self.next_child[self.depth] = position
                 .checked_add(1)
                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            let ordinal = match self.direction {
+                PersistentMapSnapshotDirection::Forward => position,
+                PersistentMapSnapshotDirection::Reverse => child_count - position - 1,
+            };
             let child = direct_hamt_child(source, parent, ordinal)?;
             match node_kind(child) {
                 DirectMapAllocationKind::Leaf => {
@@ -1746,6 +1761,7 @@ impl<'area> LiteralAreaMapAllocationView<'area> {
             area,
             binding_slot: reference.owner_slot(),
             generation: slot.generation,
+            #[cfg(test)]
             reference,
             kind,
             root,
@@ -1753,6 +1769,7 @@ impl<'area> LiteralAreaMapAllocationView<'area> {
         })
     }
 
+    #[cfg(test)]
     pub(super) const fn binding_slot(&self) -> u32 {
         self.binding_slot
     }
@@ -1761,6 +1778,7 @@ impl<'area> LiteralAreaMapAllocationView<'area> {
         self.generation
     }
 
+    #[cfg(test)]
     pub(super) const fn reference(&self) -> ExternalReference {
         self.reference
     }

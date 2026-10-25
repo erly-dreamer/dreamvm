@@ -442,8 +442,7 @@ impl ProcessKernel {
                 Err(failure) => Err(failure),
                 Ok(prefix) => {
                     self.with_process_apply_scope(pid, |scope, term_lease, roots, plan| {
-                        let mut literal_area_admissions =
-                            dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
+                        let literal_area_admissions;
                         let output_count = if prefix.is_some() { 3 } else { arity };
                         let mut interp =
                             dreamvm_interp::ProcessImpl::prepare_selected_spawn_in_term_scope(
@@ -664,8 +663,7 @@ impl ProcessKernel {
             );
             let atoms = Arc::clone(&self.atom_table);
             self.with_process_apply_scope(pid, |scope, term_lease, roots, plan| {
-                let mut literal_area_admissions =
-                    dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
+                let literal_area_admissions;
                 let mut interp = dreamvm_interp::ProcessImpl::prepare_selected_spawn_in_term_scope(
                     pid.clone(),
                     scope,

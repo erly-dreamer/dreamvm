@@ -2298,7 +2298,7 @@ impl ProcessKernel {
                 let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
                     resident.process().effective_message_queue_data_off_heap(),
                 );
-                let mut reservation = match resident
+                let reservation = match resident
                     .process_mut()
                     .inbox
                     .reserve_message_insertion_with_mode(

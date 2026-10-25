@@ -340,7 +340,14 @@ the source claims in ordinary and fused import commits before retiring the
 source carriers. Cross-crate qualification remains required: GC, Process and
 Scheduler must retain those claims through mailbox or process-birth
 publication. The module qualification keeps Arc identity and only a weak link
-to the area; detached provenance retains the original source locus.
+to the area. An admitted area binding supplies each public object's original
+locus without a per-root resident provenance row. Ordinary detach records that
+locus and retains the original area from its distinct detached backing, including
+extracted interior objects. It never adds a strong backedge to the area's own
+backing. Reimport acquires admission from the original area or owns a copy;
+fresh persistent publication strips inherited provenance before creating its
+area. Unclaimed process births check area liveness, while acquired claims
+retain their permission to publish after admission closes.
 
 Immutable module and supported persistent-value imports can retain borrowed
 binary leases with zero process binary-vheap charge, independently of their
@@ -352,23 +359,25 @@ and Full recomputes usage. General map and native-containing release graphs
 remain unqualified and use owning-copy imports.
 
 Unread literal release preserves message shells, order and placement. Each
-safe rewritten prefix publishes complete roots before another fallible edge;
-a later refusal retains that prefix and its import accounting. Residual checks
-inspect actual roots and allocated fields, including garbage, while skipping
-immutable-origin bodies. Origin metadata alone cannot establish completion.
+message's matching literal edges are imported in one owner transaction. A
+refusal leaves that message's roots, carrier and allocation accounting
+unchanged; earlier committed messages retain their roots and import accounting.
+Residual checks inspect actual roots and allocated fields, including garbage,
+while skipping immutable-origin bodies. Origin metadata alone cannot establish
+completion.
 For a retiring literal area, the original Message copy scans every allocation
 in its attached Fragment receipt as well as the payload and label roots. The
 checked field roles distinguish public values from private HAMT links. One
-source-qualified copy cohort preserves aliases, and its new Fragment extent is
+source-qualified copy cohort imports the matching edges, and its new Fragment extent is
 prepared and attached to the same Message carrier before the owner swap. The
 carrier receipt keeps each appended hfrag boundary and exact cold-slot
 generation, including reused lower slot indices. GC-need charges those
 components in order and stops at the first matching component. Combined
 mailbox, collector-adapter and runtime qualification remains required before
 this selected area release is accepted as complete.
-The separate persistent-term unread path can retain an unread Fragment Hamt
-token to an older resident MapOrigin.
-The literal-copy walk follows that token without filtering by age, then may
+An unread Fragment with a retained cold HAMT token can still reference an
+older resident MapOrigin. The typed allocation walk follows that token without
+filtering by age, then may
 rewrite the old origin's child to the new Fragment copy. Minor currently keeps
 and traces old MapOrigin records implicitly; this edge means physical Old
 preservation can retain that conservative trace, while a young-only Minor

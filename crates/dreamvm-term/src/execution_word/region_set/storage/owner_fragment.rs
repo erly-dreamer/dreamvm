@@ -1455,7 +1455,7 @@ impl RegionSetOwner {
             replacement_old_binary_words,
             retirement_incident: retirement_incident.or(source_incident),
             placed_in_fragment,
-            literal_area_admissions,
+            _literal_area_admissions: literal_area_admissions,
         })
     }
 
@@ -2058,7 +2058,9 @@ impl RegionSetOwner {
             matches!(
                 input,
                 Some(PreparedFragmentDescriptor::Resident(
-                    ResidentDescriptorInput::Pid(_) | ResidentDescriptorInput::Ref(_)
+                    ResidentDescriptorInput::Pid(_)
+                        | ResidentDescriptorInput::Ref(_)
+                        | ResidentDescriptorInput::LiteralArea(_)
                 ))
             )
         }) && plan.binary_inputs.iter().all(Option::is_none)
@@ -2095,7 +2097,7 @@ impl RegionSetOwner {
                             ) | (
                                 FragmentObjectShape::Pid | FragmentObjectShape::Ref,
                                 FragmentCopyPlacement::Cold { .. }
-                            )
+                            ) | (_, FragmentCopyPlacement::LiteralArea { .. })
                         ))
             })
     }
@@ -2232,6 +2234,11 @@ impl RegionSetOwner {
             let plan_start = words.len();
             for (object_ordinal, object) in plan.objects().iter().enumerate() {
                 if object.reused.is_some() {
+                    continue;
+                }
+                // An admitted public root needs its checked cold area binding,
+                // but contributes no words to this process's direct tail.
+                if matches!(object.placement, FragmentCopyPlacement::LiteralArea { .. }) {
                     continue;
                 }
                 if matches!(object.placement, FragmentCopyPlacement::Cold { .. }) {

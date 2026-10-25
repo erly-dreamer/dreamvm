@@ -5349,7 +5349,7 @@ impl ProcessImpl {
             base_candidates,
         } = stage
         {
-            let (current_role, current, key_role, hash, operation, receipt, base_semantic_len) = {
+            let (current_role, current, key_role, operation, receipt, base_semantic_len) = {
                 let holder = self
                     .resident_map_update
                     .as_ref()
@@ -5377,7 +5377,6 @@ impl ProcessImpl {
                     current_role,
                     holder.current_result_word()?,
                     key_role,
-                    hash,
                     holder.operation,
                     receipt,
                     base_semantic_len,

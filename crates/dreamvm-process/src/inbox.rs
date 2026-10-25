@@ -432,6 +432,7 @@ impl PreparedInboxMessageQueueDataConversion<'_> {
     }
 }
 
+/// One ordered entry in a process inbox.
 #[derive(Debug)]
 pub enum InboxEntry {
     /// A plain message delivered by `send`, with its optional seq_trace token.
@@ -5083,13 +5084,6 @@ impl Inbox {
             queued_fragment_span_count,
             queued_fragment_spans,
         }
-    }
-
-    /// Reserve matched-fragment custody for one incoming message whose exact
-    /// destination placement has already selected Fragment storage.
-    #[doc(hidden)]
-    pub(crate) fn try_reserve_next_matched_fragment_slot(&mut self) -> Result<(), ()> {
-        self.try_reserve_next_matched_fragment_slot_with_pending(0)
     }
 
     pub(crate) fn try_reserve_next_matched_fragment_slot_with_pending(

@@ -9899,6 +9899,20 @@ impl<'store> RunLease<'store> {
         self.with_taskless_gc_scope_inner(true, run)
     }
 
+    /// Finish an already selected owner exit through the same complete
+    /// taskless root projection while literal copying freezes ordinary work.
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_taskless_owner_exit_gc_scope<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            TasklessResidentStoreRootAuthority<'scope>,
+        ) -> R,
+    ) -> Result<R, ResidentRootAuthorityBlock> {
+        self.with_taskless_gc_scope_inner(true, run)
+    }
+
     #[cfg(feature = "beam")]
     fn validate_taskless_literal_release_access(&self) -> Result<(), ResidentRootAuthorityBlock> {
         if self.process().persistent_literal_release_freezes_source()
@@ -9915,14 +9929,14 @@ impl<'store> RunLease<'store> {
     #[cfg(feature = "beam")]
     fn with_taskless_gc_scope_inner<R>(
         &mut self,
-        literal_release: bool,
+        skip_literal_release_guard: bool,
         run: impl for<'scope> FnOnce(
             &'scope mut Process,
             ProcessTermScope<'scope>,
             TasklessResidentStoreRootAuthority<'scope>,
         ) -> R,
     ) -> Result<R, ResidentRootAuthorityBlock> {
-        if !literal_release {
+        if !skip_literal_release_guard {
             self.validate_taskless_literal_release_access()?;
         }
         self.validate_gc_root_authority()?;
@@ -10002,7 +10016,38 @@ impl<'store> RunLease<'store> {
             Option<CurrentPendingResidentAction<'scope>>,
         ) -> R,
     ) -> Result<R, ResidentRootAuthorityBlock> {
-        self.validate_taskless_literal_release_access()?;
+        self.with_taskless_action_gc_scope_inner(false, run)
+    }
+
+    /// Fold a prefix only after exact owner-exit selection has made further
+    /// source mutation irreversible. Ordinary Action scopes stay frozen.
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_taskless_owner_exit_action_gc_scope<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            TasklessResidentStoreRootAuthority<'scope>,
+            Option<CurrentPendingResidentAction<'scope>>,
+        ) -> R,
+    ) -> Result<R, ResidentRootAuthorityBlock> {
+        self.with_taskless_action_gc_scope_inner(true, run)
+    }
+
+    #[cfg(feature = "beam")]
+    fn with_taskless_action_gc_scope_inner<R>(
+        &mut self,
+        skip_literal_release_guard: bool,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            TasklessResidentStoreRootAuthority<'scope>,
+            Option<CurrentPendingResidentAction<'scope>>,
+        ) -> R,
+    ) -> Result<R, ResidentRootAuthorityBlock> {
+        if !skip_literal_release_guard {
+            self.validate_taskless_literal_release_access()?;
+        }
         self.validate_gc_root_authority()?;
         if self.body().execution.kind() != ResidentExecutionKind::Taskless {
             return Err(ResidentRootAuthorityBlock::Execution(
@@ -10074,18 +10119,33 @@ impl<'store> RunLease<'store> {
         self.with_rust_host_gc_scope_inner(expected, true, run)
     }
 
+    /// Finish a selected owner exit under its exact attachment while literal
+    /// copying freezes ordinary Rust-host heap mutation.
     #[cfg(feature = "beam")]
-    fn with_rust_host_gc_scope_inner<R>(
+    pub(crate) fn with_rust_host_owner_exit_gc_scope<R>(
         &mut self,
         expected: HostAttachmentKey,
-        literal_release: bool,
         run: impl for<'scope> FnOnce(
             &'scope mut Process,
             ProcessTermScope<'scope>,
             RustHostResidentStoreRootAuthority<'scope>,
         ) -> R,
     ) -> Result<R, ResidentRootAuthorityBlock> {
-        if !literal_release
+        self.with_rust_host_gc_scope_inner(expected, true, run)
+    }
+
+    #[cfg(feature = "beam")]
+    fn with_rust_host_gc_scope_inner<R>(
+        &mut self,
+        expected: HostAttachmentKey,
+        skip_literal_release_guard: bool,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            RustHostResidentStoreRootAuthority<'scope>,
+        ) -> R,
+    ) -> Result<R, ResidentRootAuthorityBlock> {
+        if !skip_literal_release_guard
             && self.process().persistent_literal_release_freezes_source()
             && !matches!(
                 self.process().status,

@@ -4764,12 +4764,6 @@ impl ResidentSignalFoldHolder {
         (message_data.fragment_words != 0)
             .then_some((message_data.fragment_words, message_data.data_mode))
     }
-
-    fn visit_roots_mut<'roots>(&'roots mut self, mut visit: impl FnMut(&'roots mut ExecutionWord)) {
-        if let ResidentSignalFoldSource::Resident(signal) = &mut self.signal {
-            signal.visit_execution_roots_mut(|_, slot| visit(slot));
-        }
-    }
 }
 
 type NativeDictionaryStorage = Box<[dreamvm_term::ResidentProcessDictionary; 1]>;

@@ -107,6 +107,7 @@ impl RegionSetLiteralAreaFragmentSpan {
         self.0.layout_generation
     }
 
+    #[cfg(test)]
     pub(super) fn direct_range(&self) -> (usize, usize) {
         (self.0.direct_start, self.0.direct_end)
     }

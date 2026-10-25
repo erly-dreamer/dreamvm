@@ -196,6 +196,7 @@ pub struct RegionSetEtfEncodeMapCursor {
     previous: Option<crate::otp_hamt::OtpHamtCursorCheckpoint>,
     entered_internal_bitmaps: usize,
     direct_hamt: Option<DirectHamtPairCursor>,
+    direct_map: Option<(ExecutionWord, PublicationTargetReceipt)>,
 }
 
 #[derive(Clone, Copy)]
@@ -224,11 +225,33 @@ impl Default for RegionSetEtfEncodeMapCursor {
             previous: None,
             entered_internal_bitmaps: 0,
             direct_hamt: None,
+            direct_map: None,
         }
     }
 }
 
 impl RegionSetEtfEncodeMapCursor {
+    fn bind_direct_map(
+        &mut self,
+        word: ExecutionWord,
+        marker: &PublicationTargetMarker,
+    ) -> Result<(), RegionSetTermProjectionRejection> {
+        match &self.direct_map {
+            Some((bound, publication)) if *bound == word && publication.matches_marker(marker) => {
+                Ok(())
+            }
+            None if matches!(
+                self.phase,
+                MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial)
+            ) =>
+            {
+                self.direct_map = Some((word, marker.pin_receipt()));
+                Ok(())
+            }
+            _ => Err(invalid()),
+        }
+    }
+
     /// Consume actual internal bitmap descents selected by the preceding step.
     /// Provider heads, overlay bookkeeping and collisions are never debits.
     #[doc(hidden)]
@@ -1251,6 +1274,9 @@ impl RegionSetTermReadLoan<'_> {
     > {
         self.with_encode_read(value, |read| match read {
             EncodeRead::Resident(term) => {
+                if cursor.direct_map.is_some() {
+                    cursor.bind_direct_map(term.word, term.source.ok_or_else(invalid)?.marker())?;
+                }
                 if let DecodedExecutionWord::Direct(reference) =
                     term.word.decode().map_err(|_| invalid())?
                 {
@@ -1265,6 +1291,7 @@ impl RegionSetTermReadLoan<'_> {
                         if view.is_private() {
                             return Err(invalid());
                         }
+                        cursor.bind_direct_map(term.word, live.marker())?;
                         match view.kind() {
                             DirectMapAllocationKind::FlatMap { pair_count } => {
                                 let index = match cursor.phase {
@@ -1314,7 +1341,8 @@ impl RegionSetTermReadLoan<'_> {
                                     cursor.phase,
                                     MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial)
                                 ) {
-                                    cursor.direct_hamt = Some(DirectHamtPairCursor::new(map_size));
+                                    cursor.direct_hamt =
+                                        Some(DirectHamtPairCursor::new_reverse(map_size));
                                     cursor.phase = MapPhase::DirectHamt;
                                 }
                                 if !matches!(cursor.phase, MapPhase::DirectHamt) {
@@ -1408,6 +1436,9 @@ impl RegionSetTermReadLoan<'_> {
                 }
             }
             EncodeRead::Persistent(source) => {
+                if cursor.direct_map.is_some() {
+                    return Err(invalid());
+                }
                 let SemanticValue::Object(object) = source
                     .root_value()
                     .map_err(term_ref::map_live_semantic_rejection)?

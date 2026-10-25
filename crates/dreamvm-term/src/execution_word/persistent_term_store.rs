@@ -201,6 +201,7 @@ impl core::fmt::Debug for ResidentPersistentTermRelease {
 }
 
 impl ResidentPersistentTermRelease {
+    #[cfg(test)]
     pub(super) fn source(&self) -> &Arc<PersistentTermValueSource> {
         &self.source
     }

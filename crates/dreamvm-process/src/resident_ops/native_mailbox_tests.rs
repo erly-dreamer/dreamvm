@@ -825,7 +825,7 @@ fn install_repeated_value_dictionary(
     let (built, _, _, incident) = commit.into_parts();
     assert!(!incident);
     assert_eq!(built.cohort_len(), Some(SLOTS));
-    heap.with_term_scope(|mut scope| {
+    heap.with_term_scope(|scope| {
         let mut outputs = built
             .into_cohort()
             .expect("fixture produces ordered bucket roots")

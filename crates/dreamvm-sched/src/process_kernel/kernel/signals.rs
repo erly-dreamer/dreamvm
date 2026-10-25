@@ -1472,7 +1472,7 @@ impl ProcessKernel {
         )
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", test))]
     // The progress channel records accepted or consumed source work. The
     // Boolean return also reports attempted trace service and is not a retry
     // admission witness.
@@ -3282,8 +3282,8 @@ impl ProcessKernel {
         &mut self,
         resident_pid: &DreamPid,
         allow_selected_system_task_service: bool,
-        #[cfg(feature = "beam")] mut service_progress: Option<&mut bool>,
-        #[cfg(feature = "beam")] mut port_table: Option<&mut dreamvm_port::PortTable>,
+        #[cfg(feature = "beam")] service_progress: Option<&mut bool>,
+        #[cfg(feature = "beam")] port_table: Option<&mut dreamvm_port::PortTable>,
         #[cfg(feature = "beam")] deliveries: Option<
             &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
         >,
