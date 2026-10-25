@@ -20,6 +20,24 @@ impl<'area> LiteralAreaObjectView<'area> {
         location: RelocationWordLocation,
     ) -> Result<Self, B5RelocationRejection> {
         let (slot, area) = source.literal_area_binding(reference, location)?;
+        Self::from_binding(slot, area, reference, location)
+    }
+
+    pub(super) fn at_draft(
+        draft: &'area B5Draft,
+        reference: ExternalReference,
+        location: RelocationWordLocation,
+    ) -> Result<Self, B5RelocationRejection> {
+        let (slot, area) = draft.literal_area_binding(reference, location)?;
+        Self::from_binding(slot, area, reference, location)
+    }
+
+    fn from_binding(
+        slot: ColdDescriptorSlot,
+        area: &'area ResidentLiteralArea,
+        reference: ExternalReference,
+        location: RelocationWordLocation,
+    ) -> Result<Self, B5RelocationRejection> {
         let root = area
             .resolve_external_root(reference)
             .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;

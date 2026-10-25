@@ -237,8 +237,9 @@ larger windows retain their full backing extent. Captured source values may
 retain their original descriptor even when small. Whole native resource
 binaries retain the resource association; checked ordinary subranges follow
 the ordinary small-copy rule. Large BEAM match views preserve original bit
-offsets across Fragment detachment; portable host range projection normalizes
-unaligned bytes separately.
+offsets across Fragment detachment. Retained literal-area binaries use the same
+exact source window and remain ordinary binaries without a match cursor;
+portable host range projection normalizes unaligned bytes separately.
 
 Writable binaries have one descriptor-owned writer epoch. Append prepares
 copy-on-write whenever backing is shared, even if capacity fits. A projected

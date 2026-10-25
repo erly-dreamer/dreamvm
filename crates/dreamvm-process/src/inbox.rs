@@ -363,7 +363,7 @@ impl PreparedInboxMessageQueueDataConversion<'_> {
         }
         let fragment_words = u32::try_from(fragment_words)
             .map_err(|_| InboxMessageConversionPrepareError::CapacityOverflow)?;
-        if (fragment_words != 0) != has_fragment_span {
+        if fragment_words != 0 && !has_fragment_span {
             return Err(InboxMessageConversionPrepareError::InvalidFragmentSpan);
         }
         let (queued_fragment_words, queued_fragment_span_count) = if has_fragment_span {
@@ -408,7 +408,11 @@ impl PreparedInboxMessageQueueDataConversion<'_> {
         assert_eq!(*self.data_mode, InboxMessageDataMode::OnHeap);
         assert!(self.fragment_span.is_none());
         assert_eq!(self.source_label.is_some(), label.is_some());
-        assert_eq!(fragment_span.is_some(), prepared.fragment_words != 0);
+        assert_eq!(
+            fragment_span.is_some(),
+            prepared.queued_fragment_span_count.is_some(),
+            "the attached Fragment span owns its preadmitted Inbox credit"
+        );
         *self.payload = payload;
         if let (Some(destination), Some(label)) = (self.label, label) {
             *destination = label;
@@ -1992,8 +1996,14 @@ impl Inbox {
         }
     }
 
-    fn add_queued_fragment_words(&mut self, words: u32, data_mode: InboxMessageDataMode) {
-        if words == 0 {
+    fn add_queued_fragment_words(
+        &mut self,
+        words: u32,
+        data_mode: InboxMessageDataMode,
+        has_fragment_span: bool,
+    ) {
+        if !has_fragment_span {
+            assert_eq!(words, 0, "fragment words retain their attached span");
             return;
         }
         self.add_queued_fragment_span(words);
@@ -2008,20 +2018,15 @@ impl Inbox {
     }
 
     fn add_queued_fragment_span(&mut self, words: u32) {
-        if words == 0 {
-            return;
-        }
         let state = self
             .fragment_state
             .as_mut()
             .expect("an attached fragment retains its admitted owner");
         state.queued_fragment_words = state.queued_fragment_words.saturating_add(words);
-        {
-            state.queued_fragment_span_count = state
-                .queued_fragment_span_count
-                .checked_add(1)
-                .expect("queued fragment count fits the Inbox length");
-        }
+        state.queued_fragment_span_count = state
+            .queued_fragment_span_count
+            .checked_add(1)
+            .expect("queued fragment count fits the Inbox length");
     }
 
     fn queued_signal_fragment_state(signal: &Signal) -> Option<(u32, InboxMessageDataMode)> {
@@ -2033,12 +2038,13 @@ impl Inbox {
             } => &message.message_data,
             _ => return None,
         };
-        assert_eq!(
-            message_data.fragment_span.is_some(),
-            message_data.fragment_words != 0,
-            "a signal message retains its exact nonempty Fragment source"
+        assert!(
+            message_data.fragment_words == 0 || message_data.fragment_span.is_some(),
+            "fragment words retain their exact Fragment source"
         );
-        (message_data.fragment_words != 0)
+        message_data
+            .fragment_span
+            .is_some()
             .then_some((message_data.fragment_words, message_data.data_mode))
     }
 
@@ -2057,12 +2063,16 @@ impl Inbox {
         }
     }
 
-    fn remove_queued_fragment_words(&mut self, words: u32, data_mode: InboxMessageDataMode) {
-        if words == 0 {
-            return;
+    fn remove_queued_fragment_words(
+        &mut self,
+        words: u32,
+        data_mode: InboxMessageDataMode,
+        has_fragment_span: bool,
+    ) {
+        if has_fragment_span || words != 0 {
+            self.remove_queued_fragment_span(words);
         }
-        self.remove_queued_fragment_span(words);
-        if data_mode == InboxMessageDataMode::OnHeap {
+        if words != 0 && data_mode == InboxMessageDataMode::OnHeap {
             let state = self
                 .fragment_state
                 .as_mut()
@@ -2073,20 +2083,15 @@ impl Inbox {
     }
 
     fn remove_queued_fragment_span(&mut self, words: u32) {
-        if words == 0 {
-            return;
-        }
         let state = self
             .fragment_state
             .as_mut()
             .expect("an attached fragment retains its admitted owner");
         state.queued_fragment_words = state.queued_fragment_words.saturating_sub(words);
-        {
-            state.queued_fragment_span_count = state
-                .queued_fragment_span_count
-                .checked_sub(1)
-                .expect("queued fragment count tracks attached Inbox rows");
-        }
+        state.queued_fragment_span_count = state
+            .queued_fragment_span_count
+            .checked_sub(1)
+            .expect("queued fragment count tracks attached Inbox rows");
     }
 
     #[cfg(test)]
@@ -4139,11 +4144,12 @@ impl Inbox {
             unreachable!("the committed mailbox-await candidate remains a message")
         };
         self.add_received_fragment_words(fragment_words);
+        let has_fragment_span = fragment_span.is_some();
         self.retain_matched_fragment(
             fragment_span,
             usize::try_from(fragment_words).unwrap_or(usize::MAX),
         );
-        self.remove_queued_fragment_words(fragment_words, data_mode);
+        self.remove_queued_fragment_words(fragment_words, data_mode, has_fragment_span);
         token
     }
 
@@ -4418,11 +4424,12 @@ impl Inbox {
             unreachable!("the committed receive candidate remains a message")
         };
         self.add_received_fragment_words(fragment_words);
+        let has_fragment_span = fragment_span.is_some();
         self.retain_matched_fragment(
             fragment_span,
             usize::try_from(fragment_words).unwrap_or(usize::MAX),
         );
-        self.remove_queued_fragment_words(fragment_words, data_mode);
+        self.remove_queued_fragment_words(fragment_words, data_mode, has_fragment_span);
         token.into_seq_trace_token()
     }
 
@@ -5130,9 +5137,6 @@ impl Inbox {
         pending_fragment_spans: usize,
         materializes_message: bool,
     ) -> Result<(), ()> {
-        if fragment_words == 0 {
-            return Err(());
-        }
         let state = Self::ensure_fragment_state(&mut self.fragment_state)?;
         state
             .queued_fragment_words
@@ -5255,12 +5259,13 @@ impl Inbox {
                 token,
                 data_mode,
                 fragment_words,
+                fragment_span,
                 ..
             } = removed
             else {
                 unreachable!("the matching priority DOWN remains a message")
             };
-            self.remove_queued_fragment_words(fragment_words, data_mode);
+            self.remove_queued_fragment_words(fragment_words, data_mode, fragment_span.is_some());
             self.remove_message_counts(1, message_gc_root_count(&token));
             self.bump_receive_generation()
                 .expect("resident inbox receive generation exhausted");
@@ -5382,12 +5387,17 @@ impl Inbox {
                     token,
                     data_mode,
                     fragment_words,
+                    fragment_span,
                     ..
                 } = entry
                 else {
                     unreachable!("the selected priority lane contains only messages")
                 };
-                self.remove_queued_fragment_words(fragment_words, data_mode);
+                self.remove_queued_fragment_words(
+                    fragment_words,
+                    data_mode,
+                    fragment_span.is_some(),
+                );
                 self.remove_message_counts(1, message_gc_root_count(&token));
                 self.adjust_receive_for_priority_removal(prepared.priority_kept.len());
                 removed += 1;
@@ -5406,12 +5416,17 @@ impl Inbox {
                     token,
                     data_mode,
                     fragment_words,
+                    fragment_span,
                     ..
                 } = entry
                 else {
                     unreachable!("a selected flush never removes a signal")
                 };
-                self.remove_queued_fragment_words(fragment_words, data_mode);
+                self.remove_queued_fragment_words(
+                    fragment_words,
+                    data_mode,
+                    fragment_span.is_some(),
+                );
                 self.remove_message_counts(1, message_gc_root_count(&token));
                 self.adjust_receive_for_ordinary_removal(prepared.ordinary_kept.len());
                 removed += 1;
@@ -5580,10 +5595,11 @@ impl Inbox {
             token,
             data_mode,
             fragment_words,
+            fragment_span,
             ..
         } = &entry
         {
-            self.remove_queued_fragment_words(*fragment_words, *data_mode);
+            self.remove_queued_fragment_words(*fragment_words, *data_mode, fragment_span.is_some());
             self.remove_message_counts(1, message_gc_root_count(token));
         } else if let InboxEntry::Signal(signal) = &entry {
             self.remove_queued_signal_fragment_words(signal);

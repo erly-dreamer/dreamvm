@@ -1163,11 +1163,16 @@ impl<'source> ResidentNativeRecordDefinition<'source> {
         let DecodedExecutionWord::External(reference) = word.decode().map_err(|_| ())? else {
             return Ok(None);
         };
-        let NativeRecordDefinitionSource::Live(source) = self.source else {
-            return Err(());
-        };
-        let view = LiteralAreaObjectView::at(source, reference, RelocationWordLocation::Root(0))
-            .map_err(|_| ())?;
+        let location = RelocationWordLocation::Root(0);
+        let view = match self.source {
+            NativeRecordDefinitionSource::Live(source) => {
+                LiteralAreaObjectView::at(source, reference, location)
+            }
+            NativeRecordDefinitionSource::Draft(draft) => {
+                LiteralAreaObjectView::at_draft(draft, reference, location)
+            }
+        }
+        .map_err(|_| ())?;
         if view.shape() != FragmentObjectShape::Tuple {
             return Err(());
         }
@@ -3209,6 +3214,125 @@ pub struct RetainedBinaryRange {
     byte_end: usize,
 }
 
+fn validate_fragment_binary_projection(
+    projection: &crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection<'_>,
+) -> Result<(ObjectKind, u64), RegionSetTermBuildRejection> {
+    use crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection;
+
+    let (kind, bit_len) = match projection {
+        JoinedFragmentBinaryProjection::Inline {
+            kind,
+            bit_len,
+            data,
+        } => {
+            if !matches!(kind, ObjectKind::Binary | ObjectKind::BitBinary)
+                || (*kind == ObjectKind::Binary) != bit_len.is_multiple_of(8)
+            {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+            if *bit_len > BINARY_SYSTEM_LIMIT_BITS {
+                return Err(RegionSetTermBuildRejection::Capacity);
+            }
+            if *bit_len > BINARY_INLINE_BITS_LIMIT {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+            let data_words = usize::try_from(bit_len.div_ceil(64))
+                .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+            if data.len() != data_words {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+            let tail_bits = bit_len % 64;
+            if tail_bits != 0
+                && data
+                    .last()
+                    .is_none_or(|word| word.scalar_payload_bits() & (u64::MAX >> tail_bits) != 0)
+            {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+            (*kind, *bit_len)
+        }
+        JoinedFragmentBinaryProjection::Leased {
+            kind,
+            bit_len,
+            bit_start,
+            owner,
+            ..
+        } => {
+            if !matches!(kind, ObjectKind::Binary | ObjectKind::BitBinary)
+                || (*kind == ObjectKind::Binary) != bit_len.is_multiple_of(8)
+            {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+            if *bit_len > BINARY_SYSTEM_LIMIT_BITS {
+                return Err(RegionSetTermBuildRejection::Capacity);
+            }
+            let bit_end = bit_start
+                .checked_add(*bit_len)
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            if bit_end
+                > owner
+                    .accessible_bit_len()
+                    .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?
+            {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+            (*kind, *bit_len)
+        }
+    };
+    Ok((kind, bit_len))
+}
+
+fn prepared_resident_binary_match_source_from_fragment_projection(
+    projection: crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection<'_>,
+) -> Result<PreparedResidentBinaryMatchSource, RegionSetTermBuildRejection> {
+    use crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection;
+
+    let (_, bit_len) = validate_fragment_binary_projection(&projection)?;
+    let backing = match projection {
+        JoinedFragmentBinaryProjection::Inline { data, .. } => {
+            let byte_len = usize::try_from(bit_len.div_ceil(8))
+                .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(byte_len)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for word in data {
+                let packed = word.scalar_payload_bits().to_be_bytes();
+                let remaining = byte_len - bytes.len();
+                bytes.extend_from_slice(&packed[..remaining.min(packed.len())]);
+            }
+            if bytes.len() != byte_len {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+            PreparedResidentBinaryMatchBacking::Inline(OwnedBinaryBytes::from_vec(bytes))
+        }
+        JoinedFragmentBinaryProjection::Leased {
+            bit_start, owner, ..
+        } => {
+            let owner = owner
+                .clone_pinned_exact()
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            PreparedResidentBinaryMatchBacking::Leased {
+                descriptor: BinaryMatchLease::Owned(
+                    ResidentBinaryLeaseDescriptor::from_validated_owner(
+                        BinaryLeaseGeneration::Young,
+                        owner,
+                    ),
+                ),
+                bit_start,
+            }
+        }
+    };
+    Ok(ResidentBinaryMatchSource {
+        root_alias_eligible: false,
+        original_context_cursor: None,
+        backing,
+        bit_len,
+        bit_position: 0,
+        bit_end: bit_len,
+    })
+}
+
 impl RetainedBinaryRange {
     /// Number of visible bits.
     pub fn bit_len(&self) -> u64 {
@@ -3391,62 +3515,8 @@ impl RetainedBinaryRange {
     pub(in crate::execution_word) fn from_fragment_projection(
         projection: crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection<'_>,
     ) -> Result<Self, RegionSetTermBuildRejection> {
-        use crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection;
-        let (backing, bit_len) = match projection {
-            JoinedFragmentBinaryProjection::Inline { bit_len, data, .. } => {
-                let len = usize::try_from(bit_len.div_ceil(8))
-                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-                let mut bytes = Vec::new();
-                bytes
-                    .try_reserve_exact(len)
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                for word in data {
-                    let packed = word.scalar_payload_bits().to_be_bytes();
-                    let remaining = len - bytes.len();
-                    bytes.extend_from_slice(&packed[..remaining.min(packed.len())]);
-                }
-                if bytes.len() != len {
-                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                }
-                (
-                    PreparedResidentBinaryMatchBacking::Inline(OwnedBinaryBytes::from_vec(bytes)),
-                    bit_len,
-                )
-            }
-            JoinedFragmentBinaryProjection::Leased {
-                bit_len,
-                bit_start,
-                owner,
-                ..
-            } => {
-                let owner = owner
-                    .clone_pinned_exact()
-                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-                (
-                    PreparedResidentBinaryMatchBacking::Leased {
-                        descriptor: BinaryMatchLease::Owned(
-                            ResidentBinaryLeaseDescriptor::from_validated_owner(
-                                BinaryLeaseGeneration::Young,
-                                owner,
-                            ),
-                        ),
-                        bit_start,
-                    },
-                    bit_len,
-                )
-            }
-        };
-        Self::from_source(
-            RetainedBinaryRangeOrigin::Source,
-            PreparedResidentBinaryMatchSource {
-                root_alias_eligible: false,
-                original_context_cursor: None,
-                backing,
-                bit_len,
-                bit_position: 0,
-                bit_end: bit_len,
-            },
-        )
+        let source = prepared_resident_binary_match_source_from_fragment_projection(projection)?;
+        Self::from_source(RetainedBinaryRangeOrigin::Source, source)
     }
 
     fn from_storage(
@@ -10506,6 +10576,57 @@ impl B5Draft {
         self.core
             .as_deref()
             .expect("a private draft retains its core")
+    }
+
+    fn literal_area_binding(
+        &self,
+        reference: ExternalReference,
+        location: RelocationWordLocation,
+    ) -> Result<(ColdDescriptorSlot, &ResidentLiteralArea), B5RelocationRejection> {
+        let index = usize::try_from(
+            reference
+                .owner_slot()
+                .checked_sub(1)
+                .ok_or(B5RelocationRejection::ExternalSlotOutOfBounds { location })?,
+        )
+        .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
+        if index >= self.core().descriptor.cold_len {
+            return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
+        }
+        let slot = self
+            .core()
+            .cold
+            .get(index)
+            .ok_or(B5ProjectionRejection::SlotOutOfBounds)?;
+        let plan = self
+            .plan
+            .records
+            .get(index)
+            .ok_or(B5ProjectionRejection::SlotOutOfBounds)?;
+        if plan.index != index
+            || plan.kind != DescriptorRecordKind::ResidentLiteralArea
+            || slot.record.kind() != DescriptorRecordKind::ResidentLiteralArea
+        {
+            return Err(B5RelocationRejection::ExternalShapeMismatch { location });
+        }
+        let area = slot.record.literal_area();
+        let root = area.resolve_external_root(reference).ok_or(
+            B5RelocationRejection::ExternalOffsetNotRoot {
+                location,
+                offset: reference.word_offset(),
+            },
+        )?;
+        if !area.contains_public_root(root) {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+        }
+        Ok((
+            ColdDescriptorSlot {
+                generation: slot.generation,
+                age: slot.age,
+                placement: slot.placement,
+            },
+            area,
+        ))
     }
 
     fn core_mut(&mut self) -> &mut RegionSetCore {

@@ -72,6 +72,38 @@ fn literal_area_object_view<'source>(
         .map_err(|_| malformed())
 }
 
+fn literal_area_binary_match_kind(view: &LiteralAreaObjectView<'_>) -> Option<ObjectKind> {
+    match view.shape() {
+        FragmentObjectShape::Binary => Some(ObjectKind::Binary),
+        FragmentObjectShape::BitBinary => Some(ObjectKind::BitBinary),
+        _ => None,
+    }
+}
+
+fn literal_area_binary_match_bit_len(
+    view: &LiteralAreaObjectView<'_>,
+) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+    let Some(expected_kind) = literal_area_binary_match_kind(view) else {
+        return Ok(None);
+    };
+    let root = view
+        .area()
+        .select_internal_root(view.root())
+        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+    let projection = root
+        .joined_binary_projection(view.root())
+        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+    let (kind, bit_len) =
+        validate_fragment_binary_projection(&projection).map_err(|rejection| match rejection {
+            RegionSetTermBuildRejection::Allocation => RegionSetTermProjectionRejection::Allocation,
+            _ => RegionSetTermProjectionRejection::OwnerStorageMalformed,
+        })?;
+    if kind != expected_kind {
+        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+    }
+    Ok(Some(bit_len))
+}
+
 fn with_literal_area_binary_window<R>(
     view: &LiteralAreaObjectView<'_>,
     requested_start: usize,
@@ -3270,6 +3302,13 @@ impl<'owner> RegionSetTermRef<'owner> {
                         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                     return Ok(false);
                 }
+                DescriptorRecordKind::ResidentLiteralArea => {
+                    let view =
+                        literal_area_object_view(self.owner, source, reference, reference.kind())?
+                            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let _ = literal_area_binary_match_kind(&view);
+                    return Ok(false);
+                }
                 _ => {}
             }
             // Other descriptor families retain the original type-query path.
@@ -3324,6 +3363,13 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .owner
                 .descriptor_reference_in_source(slot, Some(source))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if qualified.kind == DescriptorRecordKind::ResidentLiteralArea {
+                let view =
+                    literal_area_object_view(self.owner, source, reference, reference.kind())?
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let _ = literal_area_binary_match_bit_len(&view)?;
+                return Ok(false);
+            }
             let ResidentDescriptorView::MatchContext(context) = self
                 .owner
                 .project_descriptor_in_source(qualified, Some(source))
@@ -3360,6 +3406,12 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .owner
                 .descriptor_reference_in_source(one_based_slot, Some(source))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if qualified.kind == DescriptorRecordKind::ResidentLiteralArea {
+                let view =
+                    literal_area_object_view(self.owner, source, reference, reference.kind())?
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                return Ok(literal_area_binary_match_bit_len(&view)?.map(|_| 0));
+            }
             let ResidentDescriptorView::MatchContext(context) = self
                 .owner
                 .project_descriptor_in_source(qualified, Some(source))
@@ -3452,7 +3504,9 @@ impl<'owner> RegionSetTermRef<'owner> {
     pub fn prepare_match_context_source(
         &self,
     ) -> Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermProjectionRejection> {
-        if !matches!(self.word.decode(), Ok(DecodedExecutionWord::External(_))) {
+        if !matches!(self.word.decode(), Ok(DecodedExecutionWord::External(_)))
+            || !self.is_binary_match_context()?
+        {
             return Ok(None);
         }
         self.prepare_binary_match_source()
@@ -3559,6 +3613,30 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .owner
                 .descriptor_reference_in_source(one_based_slot, Some(source))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if qualified.kind == DescriptorRecordKind::ResidentLiteralArea {
+                let view =
+                    literal_area_object_view(self.owner, source, reference, reference.kind())?
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                if literal_area_binary_match_kind(&view).is_none() {
+                    return Ok(None);
+                }
+                let root = view
+                    .area()
+                    .select_internal_root(view.root())
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let projection = root
+                    .joined_binary_projection(view.root())
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let prepared =
+                    prepared_resident_binary_match_source_from_fragment_projection(projection)
+                        .map_err(|rejection| match rejection {
+                            RegionSetTermBuildRejection::Allocation => {
+                                RegionSetTermProjectionRejection::Allocation
+                            }
+                            _ => RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                        })?;
+                return Ok(Some(prepared));
+            }
             // Detached Fun and HAMT descriptors require typed projection,
             // even for a non-match answer. Keep their payload validation;
             // private map-origin descriptors still fail external validation.

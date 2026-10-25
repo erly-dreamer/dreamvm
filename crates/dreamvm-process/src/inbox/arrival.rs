@@ -1006,7 +1006,7 @@ impl PreparedSameOwnerInboxArrival<'_> {
         reason = "every reservation refusal takes the same allocation-free retry path"
     )]
     pub fn try_reserve_fragment_slot(&mut self, fragment_words: usize) -> Result<(), ()> {
-        if fragment_words == 0 || self.prepared_fragment_words.is_some() {
+        if self.prepared_fragment_words.is_some() {
             return Err(());
         }
         let fragment_words = u32::try_from(fragment_words).map_err(|_| ())?;
@@ -1064,16 +1064,15 @@ impl PreparedSameOwnerInboxArrival<'_> {
         let literal_area_admissions = value.take_literal_area_admission_custody();
         value.publish_into(self.payload);
         *self.fragment_words = fragment_words;
-        assert_eq!(
-            fragment_span.is_some(),
-            fragment_words != 0,
-            "one same-owner attached message retains its exact Fragment span"
+        assert!(
+            fragment_words == 0 || fragment_span.is_some(),
+            "fragment words retain their exact Fragment span"
         );
         if fragment_span.is_some() {
             assert_eq!(
                 self.prepared_fragment_words,
                 Some(fragment_words),
-                "Fragment words and matched custody are preadmitted before the owner commit"
+                "Fragment span and matched custody are preadmitted before the owner commit"
             );
             let state = self
                 .fragment_state
@@ -3912,11 +3911,12 @@ impl Inbox {
             .expect("the selected same-owner row remains installed");
         assert_eq!(slot.generation, arrival.generation);
         assert!(slot.installed && slot.payload.is_some());
-        (
-            slot.data_mode,
-            slot.fragment_words,
-            slot.fragment_span.take(),
-        )
+        let data_mode = slot.data_mode;
+        let fragment_words = slot.fragment_words;
+        let fragment_span = slot.fragment_span.take();
+        slot.fragment_words = 0;
+        self.remove_queued_fragment_words(fragment_words, data_mode, fragment_span.is_some());
+        (data_mode, fragment_words, fragment_span)
     }
 
     pub(super) fn same_owner_arrival_fragment_words_at(&self, slot: usize) -> u32 {
@@ -3932,7 +3932,7 @@ impl Inbox {
             .recv_markers
             .as_ref()
             .and_then(|table| table.same_owner_latest_live_ordinal);
-        let (fragment_words, data_mode, retired_latest) = {
+        let (fragment_words, data_mode, fragment_span_present, retired_latest) = {
             let slot = self
                 .same_owner_arrivals
                 .get_mut(arrival.slot)
@@ -3942,6 +3942,7 @@ impl Inbox {
             let metadata = (
                 slot.fragment_words,
                 slot.data_mode,
+                slot.fragment_span.is_some(),
                 latest == Some(slot.ordinal),
             );
             slot.payload = None;
@@ -3953,7 +3954,7 @@ impl Inbox {
         if retired_latest {
             self.refresh_same_owner_latest_live_ordinal();
         }
-        self.remove_queued_fragment_words(fragment_words, data_mode);
+        self.remove_queued_fragment_words(fragment_words, data_mode, fragment_span_present);
     }
 }
 

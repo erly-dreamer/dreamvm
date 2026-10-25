@@ -7327,3 +7327,207 @@ fn collection_refusal_precedes_fallible_planner_buffers() {
     assert_eq!(owner_projection_state(&owner), before);
     assert_eq!(test_lifecycle().allocation_attempts, 0);
 }
+
+#[test]
+fn literal_area_binary_match_source_retains_exact_window_after_area_retirement() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let proof = execution_word_proof();
+    let segment = SegmentId::new(1).unwrap();
+    let carrier_bytes: Arc<[u8]> = vec![0xb6, 0x6d]
+        .into_iter()
+        .cycle()
+        .take(300)
+        .collect::<Vec<_>>()
+        .into();
+    let carrier_pointer = carrier_bytes.as_ptr();
+    let carrier_weak = Arc::downgrade(&carrier_bytes);
+    let binary_source = fragments
+        .fragment_domain
+        .begin_binary_source(BinaryStorage::ordinary(carrier_bytes.clone()))
+        .map_err(|failure| failure.rejection)
+        .unwrap();
+    let mut manifest = fragments.fragment_domain.begin_manifest().unwrap();
+    let lease_id = manifest
+        .acquire(&binary_source, segment, WordOffset::new(4).unwrap())
+        .unwrap();
+    drop(binary_source);
+    drop(carrier_bytes);
+
+    // The alias object at word 5 selects an unaligned window in the carrier
+    // at word 0; the inline object at word 10 checks the bounded copy path.
+    let alias_bit_len = 2045_u64;
+    let alias_bit_start = 3_u64;
+    let inline_bytes = [0x5a_u8; 64];
+    let mut words = vec![
+        proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
+        proof.fragment_bigint_limb(BINARY_WINDOW_LEASED),
+        proof.fragment_bigint_limb(2400),
+        proof.fragment_bigint_limb(0),
+        proof.fragment_bigint_limb(u64::from(lease_id.get().get())),
+        proof.fragment_header(ObjectKind::BitBinary, 4).unwrap(),
+        proof.fragment_bigint_limb(BINARY_WINDOW_ALIAS),
+        proof.fragment_bigint_limb(alias_bit_len),
+        proof.fragment_bigint_limb(alias_bit_start),
+        proof.fragment_local(
+            FragmentReferenceKind::Boxed,
+            segment,
+            WordOffset::new(0).unwrap(),
+        ),
+        proof.fragment_header(ObjectKind::Binary, 10).unwrap(),
+        proof.fragment_bigint_limb(BINARY_WINDOW_INLINE),
+        proof.fragment_bigint_limb(512),
+    ];
+    for bytes in inline_bytes.chunks_exact(8) {
+        words.push(proof.fragment_bigint_limb(u64::from_be_bytes(bytes.try_into().unwrap())));
+    }
+    let structural = proof.structural_fragment_segment(
+        segment,
+        WordCount::new(21).unwrap(),
+        words,
+        vec![
+            proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Binary),
+            proof
+                .fragment_object_start(WordOffset::new(5).unwrap(), FragmentObjectShape::BitBinary),
+            proof.fragment_object_start(WordOffset::new(10).unwrap(), FragmentObjectShape::Binary),
+        ],
+    );
+    let roots = [5, 10].map(|offset| {
+        proof.fragment_root_location(
+            FragmentRootShape::Boxed,
+            segment,
+            WordOffset::new(offset).unwrap(),
+        )
+    });
+    let candidate = proof.fragment_storage_seal_candidate(vec![structural], roots.into());
+    let (storage, _) = candidate.seal().unwrap().into_parts();
+    let shared = fragments
+        .fragment_domain
+        .begin_local(storage, manifest.seal())
+        .unwrap()
+        .seal()
+        .unwrap()
+        .into_shared()
+        .unwrap();
+    let mut roots = shared.publish_roots().unwrap().into_roots();
+    drop(shared);
+    let alias_root = roots.remove(0);
+    let inline_root = roots.remove(0);
+    let semantic = PersistentSemanticForest::from_module_literal_roots(
+        vec![
+            PersistentRoot::from_module_literal_fragment(alias_root.clone()),
+            PersistentRoot::from_module_literal_fragment(inline_root.clone()),
+        ],
+        &[],
+    )
+    .unwrap();
+    let area_words =
+        crate::execution_word::persistent_map_store::module_literal_area_words(&semantic)
+            .unwrap()
+            .unwrap();
+    let root_words = (0..2)
+        .map(|index| {
+            crate::execution_word::persistent_map_store::module_literal_root_words(&semantic, index)
+                .unwrap()
+                .unwrap()
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let area = ResidentLiteralArea::from_roots(
+        vec![alias_root.clone(), inline_root.clone()],
+        area_words,
+        root_words,
+    )
+    .unwrap();
+    area.enable_admission().unwrap();
+    drop(semantic);
+    drop((alias_root, inline_root, roots));
+
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(ResidentDescriptorInput::LiteralArea(area.clone()))]
+                .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 1,
+        },
+    )
+    .unwrap();
+    let alias_word = ExecutionWord::external(ExternalKind::Boxed, 1, 5).unwrap();
+    let inline_word = ExecutionWord::external(ExternalKind::Boxed, 1, 10).unwrap();
+    let (alias_is_context, alias_position, alias_updated, context_source, mut alias_source) = owner
+        .with_owner_term_ref(alias_word, |term| {
+            (
+                term.is_binary_match_context().unwrap(),
+                term.binary_match_position().unwrap(),
+                term.set_binary_match_position(1).unwrap(),
+                term.prepare_match_context_source().unwrap(),
+                term.prepare_binary_match_source().unwrap().unwrap(),
+            )
+        })
+        .unwrap();
+    assert!(!alias_is_context);
+    assert_eq!(alias_position, Some(0));
+    assert!(!alias_updated);
+    assert!(context_source.is_none());
+    assert_eq!(alias_source.bit_len, alias_bit_len);
+    assert_eq!(alias_source.bit_position, 0);
+    assert_eq!(alias_source.bit_end, alias_bit_len);
+    assert!(!alias_source.root_alias_eligible);
+    assert_eq!(alias_source.original_context_cursor, None);
+    let PreparedResidentBinaryMatchBacking::Leased {
+        descriptor: BinaryMatchLease::Owned(descriptor),
+        bit_start,
+    } = &alias_source.backing
+    else {
+        panic!("an area alias retains its exact leased carrier")
+    };
+    assert_eq!(*bit_start, alias_bit_start);
+    assert_eq!(
+        descriptor.owner.accessible_bytes().as_ptr(),
+        carrier_pointer
+    );
+
+    let (inline_is_context, inline_position, inline_updated, inline_context, mut inline_source) =
+        owner
+            .with_owner_term_ref(inline_word, |term| {
+                (
+                    term.is_binary_match_context().unwrap(),
+                    term.binary_match_position().unwrap(),
+                    term.set_binary_match_position(1).unwrap(),
+                    term.prepare_match_context_source().unwrap(),
+                    term.prepare_binary_match_source().unwrap().unwrap(),
+                )
+            })
+            .unwrap();
+    assert!(!inline_is_context);
+    assert_eq!(inline_position, Some(0));
+    assert!(!inline_updated);
+    assert!(inline_context.is_none());
+    assert_eq!(inline_source.bit_len, 512);
+    assert_eq!(inline_source.bit_position, 0);
+    assert_eq!(inline_source.bit_end, 512);
+    assert!(!inline_source.root_alias_eligible);
+    assert_eq!(inline_source.original_context_cursor, None);
+    let PreparedResidentBinaryMatchBacking::Inline(bytes) = &inline_source.backing else {
+        panic!("a bounded literal-area binary is copied inline")
+    };
+    assert_eq!(bytes.bytes.as_slice(), &inline_bytes[..]);
+
+    owner.close();
+    drop(area);
+    drop(fragments);
+    assert!(carrier_weak.upgrade().is_some());
+    assert!(matches!(
+        alias_source.get_integer(8, ResidentBinaryMatchFlags::default()),
+        Some(PreparedResidentBinaryMatchValue::Small(0xb3))
+    ));
+    assert!(matches!(
+        inline_source.get_integer(8, ResidentBinaryMatchFlags::default()),
+        Some(PreparedResidentBinaryMatchValue::Small(0x5a))
+    ));
+    drop(alias_source);
+    assert!(carrier_weak.upgrade().is_none());
+}

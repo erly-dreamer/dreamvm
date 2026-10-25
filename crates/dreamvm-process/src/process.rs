@@ -4760,12 +4760,13 @@ impl ResidentSignalFoldHolder {
         else {
             return None;
         };
-        assert_eq!(
-            message_data.fragment_span.is_some(),
-            message_data.fragment_words != 0,
-            "a folded alias retains its exact nonempty Fragment source"
+        assert!(
+            message_data.fragment_words == 0 || message_data.fragment_span.is_some(),
+            "fragment words retain their exact Fragment source"
         );
-        (message_data.fragment_words != 0)
+        message_data
+            .fragment_span
+            .is_some()
             .then_some((message_data.fragment_words, message_data.data_mode))
     }
 }

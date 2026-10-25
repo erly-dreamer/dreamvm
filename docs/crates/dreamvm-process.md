@@ -470,9 +470,10 @@ young/old limits, binary-vheap policy and physical requested bytes are distinct.
 
 Inbox fragment accounting distinguishes consumed fragments awaiting absorption
 and queued on-heap fragments; `mbuf_words()` reports both. Its vector and
-physical counters share one lazy owner, admitted only for a real nonempty
-fragment attachment. Nil sends, receives, conversions and ordinary root visits
-do not create it; literal-release collection admits it before visiting message
+physical counters share one lazy owner. An attached literal-area span admits
+that owner even when its semantic word total is zero; nonzero semantic fragment
+word accounting also admits it. Empty messages and ordinary root visits do not
+create it; literal-release collection admits it before visiting message
 carriers. Each queued message retains the storage mode selected when it was
 published, so changing the process mode affects later messages without
 reclassifying unread ones. A

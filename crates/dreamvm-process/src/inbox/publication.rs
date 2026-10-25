@@ -908,7 +908,7 @@ impl PreparedOwnerLocalAliasSignal<'_> {
         reason = "every reservation refusal takes the same allocation-free retry path"
     )]
     pub fn try_reserve_fragment_slot(&mut self, fragment_words: usize) -> Result<(), ()> {
-        if fragment_words == 0 || self.prepared_fragment_words.is_some() {
+        if self.prepared_fragment_words.is_some() {
             return Err(());
         }
         let fragment_words = u32::try_from(fragment_words).map_err(|_| ())?;
@@ -958,14 +958,12 @@ impl PreparedOwnerLocalAliasSignal<'_> {
         let mut value = cohort.into_values().next().expect("one copied output");
         credit.literal_area_admissions = value.take_literal_area_admission_custody();
         value.publish_into(&mut root);
-        assert_eq!(
-            fragment_span.is_some(),
-            fragment_words != 0,
-            "one alias signal retains its exact attached Fragment source"
+        assert!(
+            fragment_words == 0 || fragment_span.is_some(),
+            "fragment words retain their exact attached Fragment source"
         );
-        if fragment_words == 0 {
-            assert!(prepared_fragment_words.is_none());
-        } else {
+        assert_eq!(prepared_fragment_words.is_some(), fragment_span.is_some());
+        if fragment_span.is_some() {
             assert_eq!(prepared_fragment_words, Some(fragment_words));
         }
         let mut signal = target.install([root, dreamvm_term::execution_word_proof().non_value()]);
@@ -3274,6 +3272,7 @@ impl Inbox {
             crate::signal_queue::ResidentSignalMessageData::empty(reservation.data_mode)
         });
         let fragment_words = message_data.fragment_words;
+        let has_fragment_span = message_data.fragment_span.is_some();
         **signal = Signal::DeferredMessage {
             id,
             publication: Some(DeferredSignalMessage {
@@ -3283,7 +3282,9 @@ impl Inbox {
                 epoch: reservation.reservation.epoch,
             }),
         };
-        self.add_queued_fragment_span(fragment_words);
+        if has_fragment_span {
+            self.add_queued_fragment_span(fragment_words);
+        }
         self.message_counts = self
             .message_counts
             .checked_add(1, 0)
@@ -3322,6 +3323,7 @@ impl Inbox {
         let message_data = message_data.unwrap_or_else(|| {
             crate::signal_queue::ResidentSignalMessageData::empty(reservation.data_mode)
         });
+        let has_fragment_span = message_data.fragment_span.is_some();
         let entry = InboxEntry::Message {
             term,
             token: match reservation.monitor_down {
@@ -3375,7 +3377,11 @@ impl Inbox {
             priority_insert_count_units != 0,
             "priority publication owns its one marker scan and insertion unit"
         );
-        self.add_queued_fragment_words(message_data.fragment_words, message_data.data_mode);
+        self.add_queued_fragment_words(
+            message_data.fragment_words,
+            message_data.data_mode,
+            has_fragment_span,
+        );
         let final_state = reservation.final_state;
         reservation.reservation.finish();
         self.save_ptr = final_state.save_ptr;
@@ -3778,10 +3784,9 @@ impl Inbox {
             }
             None => token,
         };
-        assert_eq!(
-            fragment_span.is_some(),
-            fragment_words != 0,
-            "one nonempty attached message retains its exact Fragment span"
+        assert!(
+            fragment_words == 0 || fragment_span.is_some(),
+            "fragment words retain their exact attached Fragment span"
         );
         self.publish_reserved_message_entry(
             credit,
@@ -3857,6 +3862,7 @@ impl Inbox {
         if let Some(service) = &self.seq_trace_generation {
             token.admit_seq_trace_destination(service);
         }
+        let has_fragment_span = fragment_span.is_some();
         let entry = InboxEntry::Message {
             term,
             token,
@@ -3883,7 +3889,7 @@ impl Inbox {
             priority_insert_count_units != 0,
             "priority publication owns its one marker scan and insertion unit"
         );
-        self.add_queued_fragment_words(fragment_words, credit.data_mode);
+        self.add_queued_fragment_words(fragment_words, credit.data_mode, has_fragment_span);
         let final_state = credit.final_state;
         credit.reservation.finish();
         self.save_ptr = final_state.save_ptr;
@@ -4573,13 +4579,14 @@ impl Inbox {
                 {
                     token.admit_seq_trace_destination(service);
                 }
-                let (fragment_words, data_mode) = match &entry {
+                let (fragment_words, data_mode, has_fragment_span) = match &entry {
                     InboxEntry::Message {
                         fragment_words,
                         data_mode,
+                        fragment_span,
                         ..
-                    } => (*fragment_words, *data_mode),
-                    _ => (0, InboxMessageDataMode::OnHeap),
+                    } => (*fragment_words, *data_mode, fragment_span.is_some()),
+                    _ => (0, InboxMessageDataMode::OnHeap, false),
                 };
                 if priority {
                     let priority_epoch = Self::priority_message_epoch(&entry);
@@ -4597,7 +4604,7 @@ impl Inbox {
                     priority_insert_count_units != 0,
                     "postcommit priority publication owns its one marker scan and insertion unit"
                 );
-                self.add_queued_fragment_words(fragment_words, data_mode);
+                self.add_queued_fragment_words(fragment_words, data_mode, has_fragment_span);
                 let final_state = credit.final_state;
                 credit.reservation.finish();
                 literal_area_admissions = std::mem::take(&mut credit.literal_area_admissions);
