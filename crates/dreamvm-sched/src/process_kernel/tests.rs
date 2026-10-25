@@ -578,33 +578,45 @@ fn drive_literal_release_to_target(
     desired: &DreamPid,
     targets: &[&DreamPid],
 ) {
+    let mut desired_boundary_seen = false;
     for _ in 0..targets.len().saturating_mul(4).saturating_add(8) {
         assert!(queue.has_releases(), "the published source is queued");
         kernel.drive_persistent_literal_releases();
         for target in targets {
-            if !matches!(
-                kernel.drain_selected_resident_staging(target, None),
-                ResidentStagedDrainOutcome::SignalBoundary { .. }
-            ) {
-                continue;
-            }
+            let outcome = kernel.drain_selected_resident_staging(target, None);
             if *target == desired {
+                desired_boundary_seen |=
+                    matches!(outcome, ResidentStagedDrainOutcome::SignalBoundary { .. });
+            }
+        }
+        let Some(service) = kernel.pending_resident_service_due(u64::MAX) else {
+            continue;
+        };
+        let service_pid = service.pid().clone();
+        assert!(
+            targets.iter().any(|target| **target == service_pid),
+            "literal release service belongs to one captured target"
+        );
+        if &service_pid == desired && desired_boundary_seen {
+            let release_service_pending = kernel.with_resident(desired, |process| {
+                matches!(
+                    process.inbox.signal_iter().next(),
+                    Some(Signal::LiteralRelease { .. })
+                ) || process.has_pending_persistent_literal_release()
+            });
+            if release_service_pending == Some(true) {
                 return;
             }
-
-            let service = kernel.pending_resident_service_due(u64::MAX).unwrap();
-            assert_eq!(service.pid(), *target);
-            kernel.drain_native_process_signals_with_service(target, true, None, None, None);
-            assert!(kernel.complete_pending_resident_service(&service).unwrap());
-            assert_eq!(
-                kernel.with_resident(target, |process| {
-                    process.has_pending_persistent_literal_release()
-                }),
-                Some(false),
-                "an unrelated fixture target finishes its real release task"
-            );
-            break;
         }
+        kernel.drain_native_process_signals_with_service(&service_pid, true, None, None, None);
+        assert!(kernel.complete_pending_resident_service(&service).unwrap());
+        assert_eq!(
+            kernel.with_resident(&service_pid, |process| {
+                process.has_pending_persistent_literal_release()
+            }),
+            Some(false),
+            "the serviced target has no pending literal-release task"
+        );
     }
     panic!("the selected captured target receives its queued release");
 }
@@ -621,18 +633,25 @@ fn finish_literal_release_fanout(
         }
         kernel.drive_persistent_literal_releases();
         for target in targets {
-            if !matches!(
-                kernel.drain_selected_resident_staging(target, None),
-                ResidentStagedDrainOutcome::SignalBoundary { .. }
-            ) {
-                continue;
-            }
-            let service = kernel.pending_resident_service_due(u64::MAX).unwrap();
-            assert_eq!(service.pid(), *target);
-            kernel.drain_native_process_signals_with_service(target, true, None, None, None);
-            assert!(kernel.complete_pending_resident_service(&service).unwrap());
-            break;
+            let _ = kernel.drain_selected_resident_staging(target, None);
         }
+        let Some(service) = kernel.pending_resident_service_due(u64::MAX) else {
+            continue;
+        };
+        let service_pid = service.pid().clone();
+        assert!(
+            targets.iter().any(|target| **target == service_pid),
+            "literal release service belongs to one captured target"
+        );
+        kernel.drain_native_process_signals_with_service(&service_pid, true, None, None, None);
+        assert!(kernel.complete_pending_resident_service(&service).unwrap());
+        assert_eq!(
+            kernel.with_resident(&service_pid, |process| {
+                process.has_pending_persistent_literal_release()
+            }),
+            Some(false),
+            "the serviced target completes its release task"
+        );
     }
     assert!(
         !queue.has_releases(),
@@ -8345,6 +8364,51 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 })
                 .unwrap()
                 .into_transaction_plan();
+                let mut imported_value = heap.nil();
+                let mut zero = None;
+                // Import the table value as one ordinary heap root, then pin
+                // that root for the dictionary's existing-root cohort build.
+                // The pin keeps both dictionary entries on the same literal
+                // value while the complete process inventory remains intact.
+                let imported = heap
+                    .prepare_same_vm_owned_term_import_batch_install(
+                        state.term_domain_lease(),
+                        vec![value],
+                        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                        std::slice::from_mut(&mut imported_value),
+                        |admission| {
+                            let counts = RootCountPlan::rust_host(process);
+                            let scope = RootScope::split_rust_host(
+                                process,
+                                RustHostResidentRootAuthorities {
+                                    state: state.gc_root_authorities(),
+                                    store: store.reborrow(),
+                                },
+                                native.reborrow(),
+                            );
+                            let inventory = RustHostRootInventory::new(scope, counts);
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, retained) = inventory.into_process_region_install_parts();
+                            zero = Some(retained);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                        },
+                    )
+                    .unwrap()
+                    .install_import_batch()
+                    .unwrap();
+                assert!(!imported.retirement_incident);
+                let literal_area_admissions =
+                    dreamvm_gc::ProcessLiteralAreaAdmissionCustody::from_owned(
+                        imported.literal_area_admissions,
+                    );
+                assert!(
+                    !literal_area_admissions.is_empty(),
+                    "the dictionary value imports from its live persistent literal area"
+                );
+                drop(zero);
+                let pin = heap
+                    .with_term_ref(imported_value, |value| value.pin().unwrap())
+                    .unwrap();
                 let counts = RootCountPlan::rust_host(process);
                 let scope = RootScope::split_rust_host(
                     process,
@@ -8357,10 +8421,10 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 let inventory = RustHostRootInventory::new(scope, counts);
                 let mut zero = None;
                 let prepared = heap
-                    .prepare_same_vm_owned_term_term_build(
+                    .prepare_term_build_with_pins(
                         state.term_domain_lease(),
-                        vec![value],
                         plan,
+                        vec![pin],
                         |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
                         |admission| {
                             let inventory = inventory.admit(admission)?;
@@ -8370,20 +8434,22 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                         },
                     )
                     .unwrap();
-                let (built, _, _, incident) = prepared.install().unwrap().into_parts();
+                let (built, _, _, incident) = prepared.build().unwrap().into_parts();
                 assert!(!incident);
                 drop(zero);
                 assert_eq!(built.cohort_len(), Some(changed_buckets.len()));
                 let mut outputs = built.into_cohort().unwrap().into_values();
                 for ordinal in 0..candidate.changed_bucket_count() {
                     let mut root = heap.nil();
-                    outputs.next().unwrap().publish_into(&mut root);
+                    let mut output = outputs.next().unwrap();
+                    output.publish_into(&mut root);
                     candidate.publish_changed_root(ordinal, root).unwrap();
                 }
                 assert!(outputs.next().is_none());
                 let dictionary = process.native_process_dictionary_mut().unwrap();
                 candidate.ready_for(dictionary).unwrap();
                 candidate.commit(dictionary).unwrap();
+                drop(literal_area_admissions);
                 // Literal release must dominate an already queued Minor request.
                 process.request_gc(dreamvm_process::GcRequest::Minor);
             })
@@ -8548,8 +8614,15 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
             .with_rust_host_literal_release_scope(attachment, |process, mut heap, mut store| {
                 let before = heap.observation();
                 assert_eq!(before.old_len, 0);
-                assert_eq!(before.young_survivor_len, before.young_len);
+                assert!(before.young_contiguous_len > 0);
+                assert_eq!(before.young_survivor_len, before.young_contiguous_len);
+                assert!(before.young_contiguous_len < before.young_len);
                 assert!(process.flags.message_queue_data_off_heap);
+                assert_eq!(
+                    process.literal_area_fragment_span_counts(),
+                    (1, 0),
+                    "literal release attaches one fragment to the unread mailbox message"
+                );
                 let plan = RootCountPlan::rust_host(process);
                 let scope = RootScope::split_rust_host(
                     process,
@@ -12355,6 +12428,83 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
         table.put(key(), value).unwrap();
         let version = table.snapshot_version();
 
+        // Keep an actual taskless resident dictionary edge into the same
+        // persistent literal area. The unread message below exercises copy
+        // semantics, while this independently rooted entry makes the GC need
+        // scan retain the source through the completed Major.
+        let (state, residents, absence) = kernel.split_resident_gc_owner(&pid).unwrap();
+        let mut resident = residents.lease_pid(&pid).unwrap().unwrap();
+        let dictionary_admissions = resident
+            .with_taskless_gc_scope(|process, mut heap, store| {
+                process.prepare_native_process_dictionary().unwrap();
+                const DICTIONARY_SLOTS: usize = 8;
+                let dictionary_key = heap.small(2).unwrap();
+                let hash = heap.process_dictionary_key_hash(dictionary_key).unwrap();
+                let bucket = dreamvm_term::ResidentProcessDictionary::index_for_slots(
+                    DICTIONARY_SLOTS,
+                    hash,
+                )
+                .unwrap();
+                let mut candidate = process
+                    .native_process_dictionary_mut()
+                    .unwrap()
+                    .prepare_candidate(heap.nil(), DICTIONARY_SLOTS, 1, &[bucket])
+                    .unwrap();
+                let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+                    let value = builder.existing(roots.first().unwrap())?;
+                    let key = builder.small(2)?;
+                    let entry = builder.tuple(&[key, value])?;
+                    builder.select_result(entry)
+                })
+                .unwrap();
+                let mut zero_roots = None;
+                let (mut built, _, _, incident) = heap
+                    .prepare_same_vm_owned_term_term_build(
+                        term_lease,
+                        vec![version.lookup(key()).unwrap().unwrap()],
+                        plan,
+                        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                        |admission| {
+                            let plan = crate::root_inventory::RootCountPlan::taskless(process);
+                            let scope = crate::root_inventory::RootScope::split_taskless(
+                                process,
+                                crate::process_kernel::TasklessResidentRootAuthorities {
+                                    state: state.gc_root_authorities(),
+                                    store,
+                                },
+                                crate::process_kernel::TasklessNativeOwnerAuthority {
+                                    absence: absence.reborrow(),
+                                },
+                            );
+                            let inventory =
+                                crate::root_inventory::RunningRootInventory::new(scope, plan);
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero) = inventory.into_process_region_install_parts();
+                            zero_roots = Some(zero);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                        },
+                    )
+                    .unwrap()
+                    .install()
+                    .unwrap()
+                    .into_parts();
+                assert!(!incident);
+                drop(zero_roots);
+                let admissions = built.take_literal_area_admission_custody();
+                let mut root = heap.nil();
+                built.publish_into(&mut root);
+                candidate.publish_changed_root(0, root).unwrap();
+                let dictionary = process.native_process_dictionary_mut().unwrap();
+                candidate.ready_for(dictionary).unwrap();
+                candidate.commit(dictionary).unwrap();
+                assert_eq!(dictionary.len(), 1);
+                admissions
+            })
+            .unwrap();
+        resident.restore_origin().unwrap();
+        drop(dictionary_admissions);
+
+        let mut literal_area_admissions = dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
         let shell = source_heap.with_term_scope(|mut heap| {
             let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
                 let child = builder.existing(roots.first().unwrap())?;
@@ -12371,8 +12521,9 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
                     |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
                 )
                 .unwrap();
-            let (built, _, _, incident) = prepared.install().unwrap().into_parts();
+            let (mut built, _, _, incident) = prepared.install().unwrap().into_parts();
             assert!(!incident);
+            literal_area_admissions = built.take_literal_area_admission_custody();
             let mut word = heap.nil();
             built.publish_into(&mut word);
             heap.detach_owned_term(term_lease, word).unwrap()
@@ -12389,6 +12540,9 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
             )
             .unwrap()
             .unwrap();
+        // The mailbox append now owns the detached value's publication. The
+        // earlier heap import can release its admission after that append.
+        drop(literal_area_admissions);
         let source = withdraw_runtime_persistent_term_binding(&table, key());
         assert!(queue.has_releases());
         drop((version, source_heap));
@@ -12417,6 +12571,13 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
         lease
             .with_taskless_literal_release_scope(|process, mut heap, _| {
                 let before = heap.observation();
+                let dictionary = process
+                    .native_process_dictionary()
+                    .expect("the taskless dictionary retains its imported source root");
+                assert_eq!(dictionary.len(), 1);
+                let roots = (0..dictionary.used_slots())
+                    .map(|slot| dictionary.bucket_root(slot).unwrap())
+                    .collect::<Vec<_>>();
                 let allocation = heap
                     .prepare_retired_persistent_literal_allocation(
                         &source,
@@ -12447,6 +12608,15 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
                     ))
                 ));
                 assert_eq!(heap.observation(), before);
+                let current_roots = process
+                    .native_process_dictionary()
+                    .map(|dictionary| {
+                        (0..dictionary.used_slots())
+                            .map(|slot| dictionary.bucket_root(slot).unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                assert_eq!(current_roots, roots);
                 assert!(process.persistent_literal_release_freezes_source());
             })
             .unwrap();
@@ -12468,10 +12638,36 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
                     .has_pending_persistent_literal_release()),
                 Some(false)
             );
-            let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            let (state, residents, absence) = kernel.split_resident_gc_owner(&pid).unwrap();
+            let mut lease = residents.lease_pid(&pid).unwrap().unwrap();
             lease
-                .with_taskless_gc_scope(|process, mut heap, _| {
+                .with_taskless_gc_scope(|process, mut heap, store| {
                     assert_eq!(process.inbox.message_len(), 1);
+                    let dictionary = process
+                        .native_process_dictionary()
+                        .expect("the copied resident dictionary remains installed");
+                    assert_eq!(dictionary.len(), 1);
+                    let mut pairs = Vec::new();
+                    pairs.try_reserve_exact(dictionary.len()).unwrap();
+                    heap.visit_process_dictionary_pairs(dictionary, |_, key, value| {
+                        pairs.push((key, value));
+                        Ok::<_, core::convert::Infallible>(())
+                    })
+                    .unwrap();
+                    assert_eq!(pairs.len(), 1);
+                    assert_eq!(
+                        heap.with_term_ref(pairs[0].0, |key| key.as_small())
+                            .unwrap(),
+                        Some(2)
+                    );
+                    heap.with_term_ref(pairs[0].1, |value| {
+                        assert_eq!(value.tuple_arity().unwrap(), Some(1));
+                        assert_eq!(
+                            value.with_tuple_element(0, |item| item.as_small()).unwrap(),
+                            Some(Some(7))
+                        );
+                    })
+                    .unwrap();
                     let mut payload = None;
                     {
                         let _authority = process.inbox.visit_roots_mut(|kind, word| {
@@ -12496,6 +12692,29 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
                             .unwrap();
                     })
                     .unwrap();
+                    let plan = crate::root_inventory::RootCountPlan::taskless(process);
+                    let scope = crate::root_inventory::RootScope::split_taskless(
+                        process,
+                        crate::process_kernel::TasklessResidentRootAuthorities {
+                            state: state.gc_root_authorities(),
+                            store,
+                        },
+                        crate::process_kernel::TasklessNativeOwnerAuthority {
+                            absence: absence.reborrow(),
+                        },
+                    );
+                    let inventory = crate::root_inventory::RunningRootInventory::new(scope, plan);
+                    let need = heap
+                        .inspect_retired_literal_area_gc_need(
+                            state.term_domain_lease(),
+                            source.area().unwrap(),
+                            |admission| inventory.admit(admission),
+                        )
+                        .unwrap();
+                    assert!(
+                        !need.needs_gc,
+                        "the copied message and dictionary no longer reference the retired area"
+                    );
                     assert!(heap.observation().old_len > 0);
                     assert!(!heap.has_persistent_literal_origins());
                 })

@@ -63,6 +63,8 @@ pub struct ProcessRegionLiteralMessageFragmentAccounting<'roots> {
     pub queued_words: &'roots mut u32,
     /// Attached semantic words in queued on-heap-mode messages.
     pub queued_on_heap_words: &'roots mut u32,
+    /// Number of queued message carriers with an attached Fragment.
+    pub queued_span_count: &'roots mut usize,
 }
 
 /// Exact process policy supplied at the original collection boundary.
@@ -1433,6 +1435,13 @@ impl dreamvm_term::RegionSetLiteralMessageCarrierSource for ProcessRegionPostCol
             .queued_words
             .checked_add(added)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let already_attached = *carrier.fragment_words != 0 || carrier.source.is_some();
+        if !already_attached {
+            accounting
+                .queued_span_count
+                .checked_add(1)
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        }
         if !carrier.off_heap {
             accounting
                 .queued_on_heap_words
@@ -1460,6 +1469,7 @@ impl dreamvm_term::RegionSetLiteralMessageCarrierSource for ProcessRegionPostCol
         let added = total
             .checked_sub(*carrier.fragment_words)
             .expect("an appended fragment extends its original carrier");
+        let already_attached = *carrier.fragment_words != 0 || carrier.source.is_some();
         let accounting = self
             .literal_message_fragment_accounting
             .as_mut()
@@ -1473,6 +1483,12 @@ impl dreamvm_term::RegionSetLiteralMessageCarrierSource for ProcessRegionPostCol
                 .queued_on_heap_words
                 .checked_add(added)
                 .expect("copy preparation checked the on-heap fragment bound");
+        }
+        if !already_attached {
+            *accounting.queued_span_count = accounting
+                .queued_span_count
+                .checked_add(1)
+                .expect("copy preparation checked the queued carrier-count bound");
         }
         *carrier.source = Some(combined);
         *carrier.fragment_words = total;

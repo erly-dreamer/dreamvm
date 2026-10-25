@@ -195,6 +195,7 @@ pub struct RegionSetEtfEncodeMapCursor {
     phase: MapPhase,
     previous: Option<crate::otp_hamt::OtpHamtCursorCheckpoint>,
     entered_internal_bitmaps: usize,
+    direct_hamt: Option<DirectHamtPairCursor>,
 }
 
 #[derive(Clone, Copy)]
@@ -205,6 +206,7 @@ enum MapPhase {
         origin: OriginProgress,
     },
     Indexed(usize),
+    DirectHamt,
     Complete,
 }
 
@@ -221,6 +223,7 @@ impl Default for RegionSetEtfEncodeMapCursor {
             phase: MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial),
             previous: None,
             entered_internal_bitmaps: 0,
+            direct_hamt: None,
         }
     }
 }
@@ -1248,6 +1251,113 @@ impl RegionSetTermReadLoan<'_> {
     > {
         self.with_encode_read(value, |read| match read {
             EncodeRead::Resident(term) => {
+                if let DecodedExecutionWord::Direct(reference) =
+                    term.word.decode().map_err(|_| invalid())?
+                {
+                    let live = term.source.ok_or_else(invalid)?;
+                    let (space, start, kind) = live
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| invalid())?;
+                    if kind == DirectKind::Boxed
+                        && let Some(view) = DirectMapAllocationView::at(live, space, start)
+                            .map_err(|_| invalid())?
+                    {
+                        if view.is_private() {
+                            return Err(invalid());
+                        }
+                        match view.kind() {
+                            DirectMapAllocationKind::FlatMap { pair_count } => {
+                                let index = match cursor.phase {
+                                    MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial) => 0,
+                                    MapPhase::Indexed(index) => index,
+                                    MapPhase::Complete => return Ok(None),
+                                    _ => return Err(invalid()),
+                                };
+                                if index == pair_count {
+                                    cursor.phase = MapPhase::Complete;
+                                    return Ok(None);
+                                }
+                                let semantic = LiveRegionSemanticSource::from_open_source(
+                                    term.owner, live, term.word,
+                                )
+                                .map_err(map_live_semantic_rejection)?;
+                                let SemanticValue::Object(LiveSemanticObject::Resident(object)) =
+                                    semantic.root_value().map_err(map_live_semantic_rejection)?
+                                else {
+                                    return Err(invalid());
+                                };
+                                let value_field =
+                                    pair_count.checked_add(index).ok_or_else(invalid)?;
+                                let key = semantic
+                                    .resident_loader_field_word(object, index)
+                                    .map_err(map_live_semantic_rejection)?;
+                                let item = semantic
+                                    .resident_loader_field_word(object, value_field)
+                                    .map_err(map_live_semantic_rejection)?;
+                                term.owner
+                                    .validate_owner_term_word(key)
+                                    .map_err(|_| invalid())?;
+                                term.owner
+                                    .validate_owner_term_word(item)
+                                    .map_err(|_| invalid())?;
+                                cursor.phase = MapPhase::Indexed(index + 1);
+                                return Ok(Some((
+                                    RegionSetEtfEncodeValue::resident(key),
+                                    RegionSetEtfEncodeValue::resident(item),
+                                )));
+                            }
+                            DirectMapAllocationKind::HamtHead { map_size, .. } => {
+                                if matches!(cursor.phase, MapPhase::Complete) {
+                                    return Ok(None);
+                                }
+                                if matches!(
+                                    cursor.phase,
+                                    MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial)
+                                ) {
+                                    cursor.direct_hamt = Some(DirectHamtPairCursor::new(map_size));
+                                    cursor.phase = MapPhase::DirectHamt;
+                                }
+                                if !matches!(cursor.phase, MapPhase::DirectHamt) {
+                                    return Err(invalid());
+                                }
+                                let root = DirectHamtNodeRef::Process {
+                                    space,
+                                    start,
+                                    kind: view.kind(),
+                                };
+                                let selected = cursor
+                                    .direct_hamt
+                                    .as_mut()
+                                    .ok_or_else(invalid)?
+                                    .next_pair(live, root)
+                                    .map_err(|_| invalid())?;
+                                let Some([key, item]) = selected else {
+                                    cursor.phase = MapPhase::Complete;
+                                    cursor.direct_hamt = None;
+                                    return Ok(None);
+                                };
+                                term.owner
+                                    .validate_owner_term_word(key)
+                                    .map_err(|_| invalid())?;
+                                term.owner
+                                    .validate_owner_term_word(item)
+                                    .map_err(|_| invalid())?;
+                                cursor.entered_internal_bitmaps = cursor
+                                    .direct_hamt
+                                    .as_mut()
+                                    .ok_or_else(invalid)?
+                                    .take_internal_bitmap_work();
+                                return Ok(Some((
+                                    RegionSetEtfEncodeValue::resident(key),
+                                    RegionSetEtfEncodeValue::resident(item),
+                                )));
+                            }
+                            DirectMapAllocationKind::Bitmap { .. }
+                            | DirectMapAllocationKind::Leaf
+                            | DirectMapAllocationKind::Collision { .. } => return Err(invalid()),
+                        }
+                    }
+                }
                 if let DecodedExecutionWord::External(reference) =
                     term.word.decode().map_err(|_| invalid())?
                 {

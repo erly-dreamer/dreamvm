@@ -3,12 +3,24 @@
 use super::*;
 
 impl ProcessTermScope<'_> {
-    /// Skip a private birth's reachable-root detach when no persistent origin
-    /// has ever been installed. Metadata presence alone grants no eligibility.
+    /// Whether installed metadata may retain a literal-area-backed term.
+    ///
+    /// This is only a fast rejection before exact reachable-root detachment;
+    /// metadata presence does not prove reachability or publication eligibility.
     #[doc(hidden)]
     #[must_use]
     pub fn has_persistent_literal_origins(&self) -> bool {
         self.region.owner().has_persistent_literal_origins()
+    }
+
+    /// Whether installed metadata may reference this exact literal area.
+    ///
+    /// This is only a fast negative for a caller without a complete root
+    /// inventory. A positive does not prove reachability.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn may_reference_literal_area(&self, area: &dreamvm_term::ResidentLiteralArea) -> bool {
+        self.region.owner().may_reference_literal_area(area)
     }
 
     /// Inspect OTP's ordered semantic spans for references to one retired

@@ -78,6 +78,12 @@ fn with_literal_area_binary_window<R>(
     requested_len: Option<usize>,
     read: impl FnOnce(&[u8]) -> R,
 ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+    if !matches!(
+        view.shape(),
+        FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+    ) {
+        return Ok(None);
+    }
     let binary = view
         .area()
         .joined_binary_semantic_view(view.root())
@@ -534,7 +540,7 @@ fn visit_internal_refs_in_source(
                     continue;
                 }
                 let (slot, _) = source
-                    .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                    .literal_area_map_binding(reference, kind, RelocationWordLocation::Root(0))
                     .map_err(|_| malformed())?;
                 if slot.generation != generation {
                     return Err(malformed());
@@ -556,8 +562,9 @@ fn visit_internal_refs_in_source(
                             }
                             LiteralAreaMapAllocationField::PrivateMapLink { reference, kind } => {
                                 let (slot, _) = source
-                                    .literal_area_binding(
+                                    .literal_area_map_binding(
                                         reference,
+                                        kind,
                                         RelocationWordLocation::Root(0),
                                     )
                                     .map_err(|_| {
@@ -2683,8 +2690,11 @@ impl<'owner> RegionSetTermRef<'owner> {
             let word = record
                 .value_word(index)?
                 .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let decoded = word
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             self.owner
-                .validate_owner_term_word(word)
+                .validate_decoded_owner_term_in_source(decoded, Some(record.source))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             Ok(Some(read(RegionSetTermRef {
                 owner: self.owner,
@@ -2719,8 +2729,11 @@ impl<'owner> RegionSetTermRef<'owner> {
             let word = record
                 .value_word(value_index)?
                 .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let decoded = word
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             self.owner
-                .validate_owner_term_word(word)
+                .validate_decoded_owner_term_in_source(decoded, Some(record.source))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             Ok(Some(read(RegionSetTermRef {
                 owner: self.owner,
@@ -3900,8 +3913,11 @@ impl<'owner> RegionSetTermRef<'owner> {
                 }
                 _ => return Ok(None),
             };
+            let decoded = child
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             self.owner
-                .validate_owner_term_word(child)
+                .validate_decoded_owner_term_in_source(decoded, Some(source))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             Ok(Some(child))
         })

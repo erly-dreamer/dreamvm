@@ -222,11 +222,11 @@ fn shared_copy_words_excludes_published_literal_area() {
             |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         )
         .unwrap();
-    cohort
+    let area = cohort
         .resident_literal_area()
         .expect("the module image owns a literal area")
-        .enable_admission()
-        .unwrap();
+        .clone();
+    area.enable_admission().unwrap();
     let base = RegionSetFragmentInstallVHeapBase::default();
     let root = sender
         .install_prepared_same_vm_module_literal_batch(
@@ -237,6 +237,21 @@ fn shared_copy_words_excludes_published_literal_area() {
         )
         .unwrap()
         .exported_roots[0];
+    {
+        let source = LiveB5Source::open_region_set_detach(&sender).unwrap();
+        assert_eq!(source.descriptor.cold_len, 1);
+        let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+            panic!("the published tuple root uses its area's cold binding");
+        };
+        let (_, bound_area) = source
+            .literal_area_binding(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        assert!(bound_area.same_source(&area));
+        let coordinate = bound_area
+            .resolve_external_root(reference)
+            .expect("the checked word names the public tuple root");
+        assert_eq!(bound_area.root_coordinate(0), Some(coordinate));
+    }
 
     let shared = sender
         .with_term_ref(&domain.lease, root, |term| term.shared_copy_words())
@@ -276,6 +291,77 @@ fn shared_copy_words_excludes_published_literal_area() {
     assert_eq!(shared_env, 3);
     // Flat size includes the literal tuple (3 + 3 = 6 words).
     assert_eq!(flat_env, 6);
+}
+
+#[test]
+fn shared_copy_words_skips_literal_area_cons_under_runtime_tuple() {
+    let domain = Domain::new();
+    let literal = EtfTerm::List {
+        elements: vec![EtfTerm::SmallInteger(7), EtfTerm::SmallInteger(9)],
+        tail: Box::new(EtfTerm::Nil),
+    };
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    cohort
+        .resident_literal_area()
+        .expect("the activated list retains its immutable area")
+        .enable_admission()
+        .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let list = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    let DecodedExecutionWord::External(reference) = list.decode().unwrap() else {
+        panic!("the admitted list uses its literal-area binding");
+    };
+    assert_eq!(reference.kind(), ExternalKind::Cons);
+    assert_eq!(
+        owner
+            .with_term_ref(&domain.lease, list, |term| term.shared_copy_words())
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let list = builder.existing(roots.get(0).unwrap())?;
+        let envelope = builder.tuple(&[list, list])?;
+        builder.select_result(envelope)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+    )
+    .unwrap();
+    let envelope = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([list]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    assert_eq!(
+        owner
+            .with_term_ref(&domain.lease, envelope, |term| term.shared_copy_words())
+            .unwrap()
+            .unwrap(),
+        3
+    );
+    owner.close();
 }
 
 #[test]

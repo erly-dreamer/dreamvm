@@ -3629,135 +3629,144 @@ impl ProcessKernel {
             return;
         };
         let term_lease = state.term_domain_lease();
-        let collected = lease.with_rust_host_gc_scope(key, |process, mut heap, mut store| {
-            if process.flags.gc_request.is_none()
-                || (!literal_release
-                    && (process.inbox.message_len() != 0
-                        || process.ready_persistent_literal_release().is_some()))
-                || process.has_deferred_message_builders()
-                || matches!(
-                    process.status,
-                    ProcessStatus::Exiting(_) | ProcessStatus::Exited
-                )
-            {
-                return None;
-            }
-            let min_heap_size = process.flags.min_heap_size;
-            let exclude_mailbox = literal_release && process.flags.message_queue_data_off_heap;
-            let plan = RootCountPlan::rust_host(process);
-            let authorities = RustHostResidentRootAuthorities {
-                state: state.gc_root_authorities(),
-                store: store.reborrow(),
-            };
-            let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
-            let inventory = RustHostRootInventory::new(scope, plan);
-            let commit = {
-                let mut zero_roots = None;
-                let commit = heap.collect_with_region_root_inventory_and_max_heap_semantics(
-                    term_lease,
-                    dreamvm_term::RegionSetCollectionKind::Full,
-                    min_heap_size,
-                    dreamvm_gc::ProcessRegionCollectionCapacity::default(),
-                    |admission| {
-                        let inventory = inventory.admit(admission)?;
-                        let excluded =
-                            exclude_mailbox.then(|| inventory.selected_mailbox_root_range());
-                        let (roots, zero, post_collection) =
-                            inventory.into_process_region_collection_parts();
-                        zero_roots = Some(zero);
-                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
-                            roots,
-                            post_collection,
-                            excluded,
-                        ))
-                    },
-                );
-                match commit {
-                    Ok(commit) => commit,
-                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Collection(
-                        dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
-                    )) => return None,
-                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
-                        crate::root_inventory::RootInventoryAdmissionError::Allocation,
-                    )) => return None,
-                    Err(failure) => return Some(Err(failure)),
-                }
-            };
-            process
-                .inbox
-                .collection_completed(process.flags.message_queue_data_off_heap);
-            let _ = process.take_gc_request();
-            if literal_release {
-                process.set_persistent_literal_release_native_phase(
-                    dreamvm_process::PersistentLiteralReleaseNativePhase::Copy {
-                        max_heap_reported: false,
-                    },
-                );
-            }
-            let observation = heap.observation();
-            let max_heap = process.flags.max_heap_size.and_then(|limit| {
-                let excluded = commit.excluded;
-                let off_heap = process.flags.message_queue_data_off_heap;
-                let excluded_before = if off_heap {
-                    excluded
-                        .young_direct_words_before
-                        .saturating_add(excluded.old_direct_words_before)
-                } else {
-                    0
-                };
-                let excluded_after = if off_heap {
-                    excluded
-                        .young_direct_words_after
-                        .saturating_add(excluded.old_direct_words_after)
-                } else {
-                    0
-                };
-                let peak = commit
-                    .stats
-                    .young_kept
-                    .saturating_add(commit.stats.young_dropped)
-                    .saturating_add(commit.stats.old_kept)
-                    .saturating_add(commit.stats.old_dropped)
-                    .saturating_sub(excluded_before);
-                let live = observation
-                    .young_len
-                    .saturating_add(observation.old_len)
-                    .saturating_sub(excluded_after);
-                let logical = live.max(peak).saturating_add(RUST_HOST_GC_RESERVED_WORDS);
-                let reservation = if off_heap {
-                    observation.max_heap_young_limit.saturating_add(
-                        observation
-                            .old_len
-                            .saturating_sub(excluded.old_direct_words_after),
+        let collect =
+            |process: &mut dreamvm_process::Process,
+             mut heap: dreamvm_gc::ProcessTermScope<'_>,
+             mut store: crate::resident_store::RustHostResidentStoreRootAuthority<'_>| {
+                if process.flags.gc_request.is_none()
+                    || (!literal_release
+                        && (process.inbox.message_len() != 0
+                            || process.ready_persistent_literal_release().is_some()))
+                    || process.has_deferred_message_builders()
+                    || matches!(
+                        process.status,
+                        ProcessStatus::Exiting(_) | ProcessStatus::Exited
                     )
-                } else {
-                    0
-                };
-                let mut total = reservation.max(logical);
-                // Literal Major also retains unread mailbox roots through
-                // this same complete inventory and its original exclusions.
-                if process.flags.max_heap_size_include_shared_binaries {
-                    let shared = observation
-                        .bin_vheap
-                        .saturating_add(observation.bin_old_vheap)
-                        .saturating_sub(if off_heap {
-                            excluded
-                                .young_binary_words_after
-                                .saturating_add(excluded.old_binary_words_after)
-                        } else {
-                            0
-                        });
-                    total = total.saturating_add(shared);
+                {
+                    return None;
                 }
-                (total > limit).then_some((
-                    total,
-                    limit,
-                    process.flags.max_heap_size_error_logger,
-                    process.flags.max_heap_size_kill,
-                ))
-            });
-            Some(Ok((commit.stats, commit.retirement_incident, max_heap)))
-        });
+                let min_heap_size = process.flags.min_heap_size;
+                let exclude_mailbox = literal_release && process.flags.message_queue_data_off_heap;
+                let plan = RootCountPlan::rust_host(process);
+                let authorities = RustHostResidentRootAuthorities {
+                    state: state.gc_root_authorities(),
+                    store: store.reborrow(),
+                };
+                let scope =
+                    RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+                let inventory = RustHostRootInventory::new(scope, plan);
+                let commit = {
+                    let mut zero_roots = None;
+                    let commit = heap.collect_with_region_root_inventory_and_max_heap_semantics(
+                        term_lease,
+                        dreamvm_term::RegionSetCollectionKind::Full,
+                        min_heap_size,
+                        dreamvm_gc::ProcessRegionCollectionCapacity::default(),
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let excluded =
+                                exclude_mailbox.then(|| inventory.selected_mailbox_root_range());
+                            let (roots, zero, post_collection) =
+                                inventory.into_process_region_collection_parts();
+                            zero_roots = Some(zero);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                roots,
+                                post_collection,
+                                excluded,
+                            ))
+                        },
+                    );
+                    match commit {
+                        Ok(commit) => commit,
+                        Err(dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                            dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                        )) => return None,
+                        Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                            crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                        )) => return None,
+                        Err(failure) => return Some(Err(failure)),
+                    }
+                };
+                process
+                    .inbox
+                    .collection_completed(process.flags.message_queue_data_off_heap);
+                let _ = process.take_gc_request();
+                if literal_release {
+                    process.set_persistent_literal_release_native_phase(
+                        dreamvm_process::PersistentLiteralReleaseNativePhase::Copy {
+                            max_heap_reported: false,
+                        },
+                    );
+                }
+                let observation = heap.observation();
+                let max_heap = process.flags.max_heap_size.and_then(|limit| {
+                    let excluded = commit.excluded;
+                    let off_heap = process.flags.message_queue_data_off_heap;
+                    let excluded_before = if off_heap {
+                        excluded
+                            .young_direct_words_before
+                            .saturating_add(excluded.old_direct_words_before)
+                    } else {
+                        0
+                    };
+                    let excluded_after = if off_heap {
+                        excluded
+                            .young_direct_words_after
+                            .saturating_add(excluded.old_direct_words_after)
+                    } else {
+                        0
+                    };
+                    let peak = commit
+                        .stats
+                        .young_kept
+                        .saturating_add(commit.stats.young_dropped)
+                        .saturating_add(commit.stats.old_kept)
+                        .saturating_add(commit.stats.old_dropped)
+                        .saturating_sub(excluded_before);
+                    let live = observation
+                        .young_len
+                        .saturating_add(observation.old_len)
+                        .saturating_sub(excluded_after);
+                    let logical = live.max(peak).saturating_add(RUST_HOST_GC_RESERVED_WORDS);
+                    let reservation = if off_heap {
+                        observation.max_heap_young_limit.saturating_add(
+                            observation
+                                .old_len
+                                .saturating_sub(excluded.old_direct_words_after),
+                        )
+                    } else {
+                        0
+                    };
+                    let mut total = reservation.max(logical);
+                    // Literal Major also retains unread mailbox roots through
+                    // this same complete inventory and its original exclusions.
+                    if process.flags.max_heap_size_include_shared_binaries {
+                        let shared = observation
+                            .bin_vheap
+                            .saturating_add(observation.bin_old_vheap)
+                            .saturating_sub(if off_heap {
+                                excluded
+                                    .young_binary_words_after
+                                    .saturating_add(excluded.old_binary_words_after)
+                            } else {
+                                0
+                            });
+                        total = total.saturating_add(shared);
+                    }
+                    (total > limit).then_some((
+                        total,
+                        limit,
+                        process.flags.max_heap_size_error_logger,
+                        process.flags.max_heap_size_kill,
+                    ))
+                });
+                Some(Ok((commit.stats, commit.retirement_incident, max_heap)))
+            };
+        let collected = if literal_release {
+            lease.with_rust_host_literal_release_scope(key, collect)
+        } else {
+            lease.with_rust_host_gc_scope(key, collect)
+        };
         lease
             .restore_origin()
             .expect("host collection restores its exact membership");

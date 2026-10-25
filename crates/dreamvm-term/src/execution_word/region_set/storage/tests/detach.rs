@@ -29,11 +29,11 @@ fn persistent_detach_flattens_literal_edges_and_preserves_runtime_aliases() {
             |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         )
         .unwrap();
-    cohort
+    let area = cohort
         .resident_literal_area()
         .expect("the activated module owns one immutable literal area")
-        .enable_admission()
-        .unwrap();
+        .clone();
+    area.enable_admission().unwrap();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let literal = owner
         .install_prepared_same_vm_module_literal_batch(
@@ -44,6 +44,20 @@ fn persistent_detach_flattens_literal_edges_and_preserves_runtime_aliases() {
         )
         .unwrap()
         .exported_roots[0];
+    {
+        let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        let DecodedExecutionWord::External(reference) = literal.decode().unwrap() else {
+            panic!("the published literal root uses its area's cold binding");
+        };
+        let (_, bound_area) = source
+            .literal_area_binding(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        assert!(bound_area.same_source(&area));
+        let coordinate = bound_area
+            .resolve_external_root(reference)
+            .expect("the checked word names the public literal tuple");
+        assert_eq!(bound_area.root_coordinate(0), Some(coordinate));
+    }
     let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
         let literal = builder.existing(roots.get(0).unwrap())?;
         let small = builder.small(37)?;
@@ -161,6 +175,182 @@ fn persistent_detach_flattens_literal_edges_and_preserves_runtime_aliases() {
             }
         }
     }
+}
+
+#[test]
+fn persistent_area_bit_window_detach_keeps_carrier_and_runtime_aliases() {
+    use crate::ResidentPersistentTermStoreVersion;
+
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let bytes: Arc<[u8]> = Arc::from(vec![0xa5; 65]);
+    let value = fragments
+        .sealed_leased_binary(
+            BinaryStorage::ordinary(Arc::clone(&bytes)),
+            ObjectKind::BitBinary,
+            513,
+            7,
+            1,
+        )
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let key = || OwnedTerm::portable_small(1).unwrap();
+    let version = publish_persistent_term_mutation(
+        ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(key(), value)
+            .unwrap(),
+    );
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![version.lookup(key()).unwrap().unwrap()],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut imported = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let binary = imported.exported_roots[0];
+    assert!(matches!(
+        binary.decode(),
+        Ok(DecodedExecutionWord::External(_))
+    ));
+    assert!(owner.live_header().unwrap().literal_origins.is_empty());
+    assert!(owner.has_persistent_literal_origins());
+    drop(std::mem::take(&mut imported.literal_area_admissions));
+
+    let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let binary = builder.existing(roots.get(0).unwrap())?;
+        let shell = builder.tuple(&[binary])?;
+        let envelope = builder.tuple(&[shell, shell])?;
+        builder.select_result(envelope)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+    )
+    .unwrap();
+    let built = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([binary]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    let mut roots = built.rewritten_existing_roots.unwrap().into_vec();
+    roots.push(built.exported_root);
+    let before = owner_projection_state(&owner);
+    for fault in [
+        Some(RegionSetFragmentDetachFaultPoint::AfterManifestOwnerClone(
+            1,
+        )),
+        None,
+    ] {
+        let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        let traversal = trace_region_set_detach_cohort(
+            &source,
+            &[roots[1]],
+            RegionSetFragmentDetachFaultSelector::default(),
+            true,
+        )
+        .unwrap();
+        let detached = seal_region_set_detach_traversal(
+            &owner,
+            &domain.lease,
+            &[roots[1]],
+            traversal,
+            fault.map_or_else(
+                RegionSetFragmentDetachFaultSelector::default,
+                RegionSetFragmentDetachFaultSelector::selected,
+            ),
+        );
+        assert_eq!(owner_projection_state(&owner), before);
+        if fault.is_some() {
+            assert!(matches!(
+                detached,
+                Err(RegionSetFragmentDetachRejection::AllocationFailure)
+            ));
+            continue;
+        }
+        let detached = detached.unwrap();
+        assert_eq!(detached.report.manifest_leases, 1);
+        let terms = detached
+            .fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .collect();
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+            terms,
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap();
+        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let copied = receiver
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap()
+            .exported_roots[0];
+        let (left, right) = receiver
+            .with_owner_term_ref(copied, |term| {
+                (
+                    term.tuple_element_word(0).unwrap().unwrap(),
+                    term.tuple_element_word(1).unwrap().unwrap(),
+                )
+            })
+            .unwrap();
+        assert_eq!(left, right);
+        let binary = receiver
+            .with_owner_term_ref(left, |term| term.tuple_element_word(0).unwrap().unwrap())
+            .unwrap();
+        receiver
+            .with_owner_term_ref(binary, |term| {
+                let window = term.prepare_binary_match_source().unwrap().unwrap();
+                assert_eq!(window.bit_len, 513);
+                assert_eq!(window.backing_bit_start(), 7);
+                assert!(std::ptr::eq(window.bytes(), bytes.as_ref()));
+            })
+            .unwrap();
+        receiver.close();
+    }
+
+    let (_, release) = version.erase(key()).unwrap().into_parts();
+    let release = release.unwrap();
+    let unrelated = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&EtfTerm::Tuple(vec![
+                EtfTerm::SmallInteger(9),
+            ]))],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    assert!(owner.may_reference_literal_area(release.area().unwrap()));
+    assert!(!owner.may_reference_literal_area(unrelated.resident_literal_area().unwrap()));
+    release.retire();
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+        .unwrap();
+    owner
+        .copy_retired_persistent_literals(&domain.lease, &mut roots, &release)
+        .unwrap();
+    assert!(!owner.has_persistent_literal_origins());
+    assert!(!owner.may_reference_literal_area(release.area().unwrap()));
+    owner.close();
 }
 
 #[test]
@@ -2311,7 +2501,7 @@ fn production_fragment_batch_import_vheap_preserves_base_and_rejects_overflow() 
 fn module_literal_area_binds_all_public_roots_through_one_cold_record() {
     let domain = Domain::new();
     let literals: Vec<_> = (0..17)
-        .map(|ordinal| EtfTerm::Tuple(vec![EtfTerm::Integer(i32::try_from(ordinal).unwrap())]))
+        .map(|ordinal| EtfTerm::Tuple(vec![EtfTerm::SmallInteger(u8::try_from(ordinal).unwrap())]))
         .collect();
     let inputs: Vec<_> = literals.iter().map(ModuleLiteralInput::etf).collect();
     let cohort = domain
@@ -2399,16 +2589,17 @@ fn literal_area_detach_expected_words(
         }
 }
 
-// A real module publisher admits the area before the process borrows roots.
-// Runtime tuple aliases and the selected root vary independently.
+// An admitted module area supplies the same source and cold binding used by
+// runtime imports. Runtime tuple aliases and the selected root vary
+// independently.
 fn literal_area_detach_fixture(
     domain: &Domain,
-    area_roots: usize,
+    literal_roots: usize,
     runtime_nodes: usize,
     selected: Option<usize>,
 ) -> (RegionSetOwner, ExecutionWord) {
-    let literals: Vec<_> = (0..area_roots)
-        .map(|ordinal| EtfTerm::Tuple(vec![EtfTerm::Integer(i32::try_from(ordinal).unwrap())]))
+    let literals: Vec<_> = (0..literal_roots)
+        .map(|ordinal| EtfTerm::Tuple(vec![EtfTerm::SmallInteger(u8::try_from(ordinal).unwrap())]))
         .collect();
     let inputs: Vec<_> = literals.iter().map(ModuleLiteralInput::etf).collect();
     let cohort = domain
@@ -2417,7 +2608,7 @@ fn literal_area_detach_fixture(
             Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
         })
         .unwrap();
-    let area = if area_roots == 0 {
+    let area = if literal_roots == 0 {
         None
     } else {
         let area = cohort
@@ -2427,10 +2618,9 @@ fn literal_area_detach_fixture(
         area.enable_admission().unwrap();
         Some(area)
     };
-
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let ordinals: Vec<_> = (0..area_roots).collect();
-    let roots = if area_roots == 0 {
+    let ordinals: Vec<_> = (0..literal_roots).collect();
+    let roots = if literal_roots == 0 {
         Box::<[ExecutionWord]>::default()
     } else {
         owner
@@ -2446,7 +2636,17 @@ fn literal_area_detach_fixture(
 
     if let Some(area) = area.as_ref() {
         let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
-        assert_eq!(source.descriptor.cold_len, 1);
+        assert_eq!(source.literal_origins.len(), literal_roots);
+        assert_eq!(
+            (0..source.descriptor.cold_len)
+                .filter(|index| {
+                    source.record_pointer(*index).is_ok_and(|(_, plan, _)| {
+                        plan.kind == DescriptorRecordKind::ResidentLiteralArea
+                    })
+                })
+                .count(),
+            1
+        );
         let mut binding_slot = None;
         let mut offsets = std::collections::HashSet::new();
         for (ordinal, root) in roots.iter().copied().enumerate() {
@@ -2459,7 +2659,7 @@ fn literal_area_detach_fixture(
             assert!(bound_area.same_source(area));
             let coordinate = bound_area
                 .resolve_external_root(reference)
-                .expect("the checked external word names a public area root");
+                .expect("the checked word names a public area root");
             assert_eq!(bound_area.root_coordinate(ordinal), Some(coordinate));
             assert!(offsets.insert(reference.word_offset()));
             if let Some(slot) = binding_slot {
@@ -2467,12 +2667,19 @@ fn literal_area_detach_fixture(
             } else {
                 binding_slot = Some(reference.owner_slot());
             }
+            assert!(
+                source
+                    .literal_origins
+                    .iter()
+                    .any(|origin| origin.word == root)
+            );
         }
-        assert_eq!(offsets.len(), area_roots);
+        assert_eq!(offsets.len(), literal_roots);
         assert!(binding_slot.is_some());
+        drop(source);
     }
 
-    let plan = PreparedTermBuildPlan::build(area_roots, |builder, roots| {
+    let plan = PreparedTermBuildPlan::build(literal_roots, |builder, roots| {
         let mut root = match selected {
             Some(ordinal) => builder.existing(roots.get(ordinal).unwrap())?,
             None => builder.small(37)?,
@@ -2486,8 +2693,8 @@ fn literal_area_detach_fixture(
     .prepare_same_vm_process_term_build(
         |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
         TermBuildRootMap::from_complete_inventory_ordinals(
-            area_roots,
-            (0..area_roots).collect::<Vec<_>>().into_boxed_slice(),
+            literal_roots,
+            (0..literal_roots).collect::<Vec<_>>().into_boxed_slice(),
         )
         .unwrap(),
     )
@@ -2502,6 +2709,81 @@ fn literal_area_detach_fixture(
         .unwrap()
         .exported_root;
     (owner, root)
+}
+
+#[test]
+fn module_literal_copy_detach_unpublished_area_stays_copy_only() {
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(37)]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let area = cohort
+        .resident_literal_area()
+        .expect("the module image has an immutable literal area");
+    assert!(!area.is_live(), "a standalone area has no publisher");
+
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let first_commit = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert!(first_commit.literal_area_admissions.is_empty());
+    let first = first_commit.exported_roots[0];
+    assert!(matches!(
+        first.decode(),
+        Ok(DecodedExecutionWord::Direct(_))
+    ));
+    assert!(owner.live_header().unwrap().literal_origins.is_empty());
+
+    let second_commit = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([first]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert!(second_commit.literal_area_admissions.is_empty());
+    let retained = second_commit
+        .rewritten_existing_roots
+        .as_ref()
+        .map_or(first, |roots| roots[0]);
+    let second = second_commit.exported_roots[0];
+    assert!(matches!(
+        second.decode(),
+        Ok(DecodedExecutionWord::Direct(_))
+    ));
+    assert_ne!(retained, second);
+    assert!(owner.live_header().unwrap().literal_origins.is_empty());
+    owner
+        .with_owner_term_ref_pair(retained, second, |left, right| {
+            assert!(left.exact_equal(&right).unwrap());
+            assert!(!left.same_tagged_word(&right).unwrap());
+        })
+        .unwrap();
+
+    let detached = owner
+        .detach_fragment_root_batch(&domain.lease, &[retained, second])
+        .unwrap();
+    assert_eq!(
+        detached
+            .report
+            .literal_origin_metadata_requested_allocations,
+        0
+    );
+    owner.close();
 }
 
 #[test]
@@ -2568,7 +2850,7 @@ fn literal_area_detach_preserves_first_match_vm_rejection() {
 #[test]
 fn literal_area_detach_scratch_refusal_and_skips() {
     let domain = Domain::new();
-    for (area_roots, runtime_nodes, selected, copy_literals) in [
+    for (literal_roots, runtime_nodes, selected, copy_literals) in [
         (3, 2, Some(1), false),
         (3, 1, None, false),
         (3, 0, Some(1), false),
@@ -2577,7 +2859,7 @@ fn literal_area_detach_scratch_refusal_and_skips() {
         (3, 2, Some(1), true),
     ] {
         let (owner, root) =
-            literal_area_detach_fixture(&domain, area_roots, runtime_nodes, selected);
+            literal_area_detach_fixture(&domain, literal_roots, runtime_nodes, selected);
         let before = owner_projection_state(&owner);
         let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
         let mut traversal = trace_region_set_detach_cohort(
@@ -2591,7 +2873,7 @@ fn literal_area_detach_scratch_refusal_and_skips() {
         let fault = RegionSetFragmentDetachFaultSelector::selected(
             RegionSetFragmentDetachFaultPoint::LiteralOriginSelectionAllocation,
         );
-        let needs_scratch = !copy_literals && area_roots != 0 && traversal.nodes.len() > 1;
+        let needs_scratch = !copy_literals && literal_roots != 0 && traversal.nodes.len() > 1;
         let selection = select_detach_literal_origins(
             &source,
             &traversal.nodes,
@@ -2619,15 +2901,19 @@ fn literal_area_detach_scratch_refusal_and_skips() {
 fn literal_area_detach_fixed_work_consumer() {
     let domain = Domain::new();
     for runtime_nodes in [0, 1, 8] {
-        for area_roots in [0_usize, 1, 17] {
+        for literal_roots in [0_usize, 1, 17] {
             for selected in [
                 None,
-                (area_roots != 0).then_some(0),
-                area_roots.checked_sub(1),
+                (literal_roots != 0).then_some(0),
+                literal_roots.checked_sub(1),
             ] {
                 for copy_literals in [false, true] {
-                    let (owner, root) =
-                        literal_area_detach_fixture(&domain, area_roots, runtime_nodes, selected);
+                    let (owner, root) = literal_area_detach_fixture(
+                        &domain,
+                        literal_roots,
+                        runtime_nodes,
+                        selected,
+                    );
                     let before = owner_projection_state(&owner);
                     let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
                     let mut traversal = trace_region_set_detach_cohort(

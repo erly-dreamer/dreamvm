@@ -200,6 +200,9 @@ and overlay populations. Physical Flat order is distinct from canonical term
 order and packed HAMT paths. Exact full-hash collisions retain all remaining
 routing levels before the collision tuple. Routing uses the current
 DREAM-local semantic mixer; it does not establish OTP internal route identity.
+Structural Fragment HAMT heads and bitmap nodes store their bitmaps as raw
+scalar words; heads store the pair count the same way. Their child links
+retain private map allocation roles.
 
 Native records retain the actual definition tuple as their sole metadata
 owner, including field order, portable hash, module, name, export flag and

@@ -1245,10 +1245,11 @@ pub(super) fn direct_allocation_contains_area_reference(
                         super::DirectMapAllocationLink::LiteralArea {
                             reference,
                             generation,
-                            ..
+                            kind,
                         },
                 } => {
-                    let (slot, binding) = source.literal_area_binding(reference, location)?;
+                    let (slot, binding) =
+                        source.literal_area_map_binding(reference, kind, location)?;
                     if slot.generation != generation {
                         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                     }

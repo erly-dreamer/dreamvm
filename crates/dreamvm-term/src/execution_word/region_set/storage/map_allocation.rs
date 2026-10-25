@@ -410,6 +410,7 @@ pub(super) struct DirectHamtPairCursor {
     emitted: usize,
     map_size: usize,
     finished: bool,
+    entered_internal_bitmaps: usize,
 }
 
 impl DirectHamtPairCursor {
@@ -421,7 +422,12 @@ impl DirectHamtPairCursor {
             emitted: 0,
             map_size,
             finished: false,
+            entered_internal_bitmaps: 0,
         }
+    }
+
+    pub(super) fn take_internal_bitmap_work(&mut self) -> usize {
+        std::mem::take(&mut self.entered_internal_bitmaps)
     }
 
     /// Return the next key/value pair from a freshly qualified public head.
@@ -430,6 +436,7 @@ impl DirectHamtPairCursor {
         source: &LiveB5Source<'_>,
         root: DirectHamtNodeRef,
     ) -> Result<Option<[ExecutionWord; 2]>, B5RelocationRejection> {
+        self.entered_internal_bitmaps = 0;
         if self.finished {
             return Ok(None);
         }
@@ -490,7 +497,10 @@ impl DirectHamtPairCursor {
                         .filter(|depth| *depth < self.path.len())
                         .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
                     match node_kind(child) {
-                        DirectMapAllocationKind::Bitmap { .. } if child_depth < 16 => {}
+                        DirectMapAllocationKind::Bitmap { .. } if child_depth < 16 => {
+                            self.entered_internal_bitmaps =
+                                self.entered_internal_bitmaps.saturating_add(1);
+                        }
                         DirectMapAllocationKind::Collision { .. } if child_depth == 16 => {}
                         _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
                     }
@@ -1519,7 +1529,7 @@ pub(super) fn direct_hamt_child(
             }
             match view.field_at(field_offset, location)? {
                 Some(LiteralAreaMapAllocationField::PrivateMapLink { reference, kind }) => {
-                    let (slot, _) = source.literal_area_binding(reference, location)?;
+                    let (slot, _) = source.literal_area_map_binding(reference, kind, location)?;
                     DirectMapAllocationLink::LiteralArea {
                         reference,
                         generation: slot.generation,
@@ -1724,7 +1734,7 @@ impl<'area> LiteralAreaMapAllocationView<'area> {
         kind: DirectMapAllocationKind,
         location: RelocationWordLocation,
     ) -> Result<Self, B5RelocationRejection> {
-        let (slot, area) = source.literal_area_binding(reference, location)?;
+        let (slot, area) = source.literal_area_map_binding(reference, kind, location)?;
         let root = area
             .resolve_external_root(reference)
             .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
@@ -2201,7 +2211,9 @@ impl<'source, 'owner> DirectMapAllocationView<'source, 'owner> {
                     }
                 }
                 DecodedExecutionWord::External(reference) => {
-                    let (slot, area) = self.source.literal_area_binding(reference, location)?;
+                    let (slot, area) = self
+                        .source
+                        .literal_area_private_map_binding(reference, location)?;
                     let kind = literal_area_private_link_kind(area, reference, location)?;
                     if matches!(self.kind, DirectMapAllocationKind::Collision { .. })
                         && kind != DirectMapAllocationKind::Leaf

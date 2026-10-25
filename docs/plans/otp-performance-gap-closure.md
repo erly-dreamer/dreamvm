@@ -166,14 +166,17 @@ independent execution tier and oracle.
 
 ## Remaining data-operation work
 
-The active map/literal cut is not yet an integrated candidate. Direct and
-literal-area semantic readers compile, but focused import controls expose
-remaining legacy descriptor-map serialization and materialization. Complete
-canonical Fragment transport and remove those live producers with their
-consumers. Queue conversion's complete-root growth and exact shared
-signal-cost settlement are implemented but still need joined runtime
-qualification, including a settled Fiber apply that retains its original
-BEAM task until conversion finishes. Permanent copy refusal must select the
+The active map/literal cut is not yet an integrated candidate. Canonical
+Fragment transport and direct/literal-area readers pass nested-map, private
+node and multi-root area-import controls. Remaining detach and binary-owner
+consumers, map/cold accounting and legacy producer deletion still need
+completion. Flat merge must retain the original right head for a left-key
+subset and co-age an equal-key literal keys tuple with an Old target.
+Queue conversion's complete-root growth and exact shared signal-cost
+settlement are implemented. The real Fiber apply and direct-kill controls
+pass; complete joined runtime qualification remains required. A settled
+Fiber retains its original BEAM task until conversion finishes.
+Permanent copy refusal must select the
 existing process terminal after lease restoration; allocation refusal remains
 retryable. Live successor accounting must retain original signal order
 without rescanning accepted lane prefixes on every adjustment slice.

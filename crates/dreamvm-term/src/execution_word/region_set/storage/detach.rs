@@ -43,6 +43,20 @@ impl RegionSetDetachNode {
         if slot.generation != slot_generation {
             return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
         }
+        if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+            let DecodedExecutionWord::External(reference) = self
+                .selection
+                .resident_word()?
+                .decode()
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+            else {
+                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+            };
+            source
+                .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            return Ok(true);
+        }
         if plan.kind == DescriptorRecordKind::ResidentFun {
             let fun = record.fun();
             fun.validate_marker(source.marker())

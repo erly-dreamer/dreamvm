@@ -929,9 +929,11 @@ impl RegionSetOwner {
         if plan.kind != DescriptorRecordKind::ResidentLiteralArea {
             return Ok(());
         }
-        let (binding, area) = source
-            .literal_area_binding(reference, location)
-            .map_err(map_fragment_relocation_rejection)?;
+        let (binding, area) = match private_link {
+            Some((_, kind)) => source.literal_area_map_binding(reference, kind, location),
+            None => source.literal_area_binding(reference, location),
+        }
+        .map_err(map_fragment_relocation_rejection)?;
         if !area.same_source(selected_area) {
             return Ok(());
         }

@@ -1229,23 +1229,44 @@ fn lexical_peer_message_copy_copies_unpublished_module_literal() {
         .unwrap();
     for allocation in [None, Some(RegionSetIncomingMessageAllocation::new(64))] {
         let mut retained = Some(vec![owned.clone()]);
-        let original_seat = retained.as_ref().unwrap().as_ptr();
+        let commit = receiver
+            .try_install_same_vm_incoming_message_batch(
+                &domain.lease,
+                &mut retained,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                allocation,
+                base,
+            )
+            .unwrap()
+            .unwrap()
+            .expect("the ordinary tuple copy fits the receiver's vacant tail");
         assert!(
-            receiver
-                .try_install_same_vm_incoming_message_batch(
-                    &domain.lease,
-                    &mut retained,
-                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-                    allocation,
-                    base,
-                )
-                .unwrap()
-                .unwrap()
-                .is_none()
+            retained.is_none(),
+            "a committed copy consumes its source batch"
         );
-        assert_eq!(retained.as_ref().unwrap().as_ptr(), original_seat);
+        assert_eq!(commit.exported_roots.len(), 1);
+        let copied = commit.exported_roots[0];
+        assert!(matches!(
+            copied.decode(),
+            Ok(DecodedExecutionWord::Direct(_))
+        ));
+        receiver
+            .with_owner_term_ref(copied, |term| {
+                assert_eq!(term.tuple_arity().unwrap(), Some(2));
+                assert_eq!(
+                    term.with_tuple_element(0, |value| value.as_small())
+                        .unwrap(),
+                    Some(Some(7))
+                );
+                assert_eq!(
+                    term.with_tuple_element(1, |value| value.as_small())
+                        .unwrap(),
+                    Some(Some(9))
+                );
+            })
+            .unwrap();
     }
-    assert_eq!(owner_projection_state(&receiver), before);
+    assert_ne!(owner_projection_state(&receiver), before);
     assert_eq!(owner_projection_state(&sender), source_before);
     sender.close();
     receiver.close();

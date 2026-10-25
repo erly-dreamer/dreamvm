@@ -139,6 +139,9 @@ fn literal_copy_keeps_zero_binary_credit_until_full_collection() {
         .unwrap();
     assert_eq!(imported.report.replacement_young_binary_words, 0);
     let mut values = imported.exported_roots.into_vec();
+    // The test's values vector is now the root holder. Release admission before
+    // retiring the persistent source, as the runtime does after publication.
+    drop(imported.literal_area_admissions);
     let (_replacement, release) = version
         .erase(dreamvm_term::OwnedTerm::portable_small(1).unwrap())
         .unwrap()

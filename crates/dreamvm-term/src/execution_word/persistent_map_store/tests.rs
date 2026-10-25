@@ -2443,10 +2443,8 @@ impl TestDomains {
                         )
                     },
                     proof.fragment_header(ObjectKind::HamtMap, 3).unwrap(),
-                    proof
-                        .fragment_small(i64::try_from(bitmap).unwrap())
-                        .unwrap(),
-                    proof.fragment_small(1).unwrap(),
+                    FragmentStorageWord::from_region_set_scalar(bitmap),
+                    FragmentStorageWord::from_region_set_scalar(1),
                     proof.fragment_local(
                         FragmentReferenceKind::Cons,
                         segment,
@@ -3144,7 +3142,8 @@ fn encode_test_fragment_hamt_map(
                         u64::try_from(children.len() + 1).unwrap(),
                     )
                     .unwrap();
-                words[*offset + 1] = proof.fragment_small(i64::from(*bitmap)).unwrap();
+                words[*offset + 1] =
+                    FragmentStorageWord::from_region_set_scalar(u64::from(*bitmap));
                 for (ordinal, child) in children.iter().enumerate() {
                     words[*offset + 2 + ordinal] =
                         write_node(proof, segment, entries, child, words);
@@ -3200,10 +3199,10 @@ fn encode_test_fragment_hamt_map(
             u64::try_from(layout.children.len() + 2).unwrap(),
         )
         .unwrap();
-    words[layout.head_offset + 1] = proof.fragment_small(i64::from(layout.bitmap)).unwrap();
-    words[layout.head_offset + 2] = proof
-        .fragment_small(i64::try_from(entries.len()).unwrap())
-        .unwrap();
+    words[layout.head_offset + 1] =
+        FragmentStorageWord::from_region_set_scalar(u64::from(layout.bitmap));
+    words[layout.head_offset + 2] =
+        FragmentStorageWord::from_region_set_scalar(u64::try_from(entries.len()).unwrap());
     let starts = layout
         .starts
         .iter()
@@ -6043,7 +6042,12 @@ fn literal_area_size_preserves_shared_store_and_fragment_hamt_allocations() {
             {
                 public_tuples += 1;
             }
-            for word in words {
+            let fields = if object.shape() == FragmentObjectShape::HamtMap {
+                backing.object_fields(object).unwrap()
+            } else {
+                words
+            };
+            for word in fields {
                 if let DecodedFragmentStorageWord::Local(reference) = word.decode().unwrap() {
                     pending.push(backing.resolve_reference(reference).unwrap());
                 }

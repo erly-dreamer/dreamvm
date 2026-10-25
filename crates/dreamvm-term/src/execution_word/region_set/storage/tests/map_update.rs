@@ -1450,30 +1450,63 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
     let hash_store = persistent_store(&domain);
 
     for insertion in [0_usize, 32] {
-        let mut children = Vec::new();
-        for key in 0_i64..32 {
-            children.push(ExecutionWord::small(key).unwrap());
-            children.push(ExecutionWord::small(key + 100).unwrap());
-        }
-        let descriptor = ResidentFlatMapDescriptor::new(
-            32,
-            FlatMapPhysicalOrder::CanonicalAtBuild,
-            children.into_boxed_slice(),
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let mut pairs = Vec::new();
+            for key in 0_i64..32 {
+                pairs.push((builder.small(key)?, builder.small(key + 100)?));
+            }
+            let map = builder.canonical_map(
+                &pairs,
+                CanonicalMapBuildBudget::new(64, 4096, 16384, 1 << 20),
+            )?;
+            builder.select_result(map)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
         )
         .unwrap();
+        const FLAT_MAP_WORDS: usize = 68;
         let mut owner = RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
-                young: FreshDirectInput::empty(),
+                young: direct_input_with_capacity(0, FLAT_MAP_WORDS, DirectStartShape::Boxed),
                 old: FreshDirectInput::empty(),
-                resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(descriptor))]
-                    .into_boxed_slice(),
+                resident_descriptors: Box::new([]),
                 hamt_descriptors: Box::new([]),
-                descriptor_capacity: if insertion == 32 { 1 } else { 40 },
+                descriptor_capacity: 0,
             },
         )
         .unwrap();
-        let mut source = external_word(1);
+        let initial = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        assert_eq!(initial.constructed_words, FLAT_MAP_WORDS);
+        let mut source = initial.exported_root;
+        let initial_source = LiveB5Source::open(&owner).unwrap();
+        let DecodedExecutionWord::Direct(initial_reference) = source.decode().unwrap() else {
+            panic!("the source FlatMap is a direct allocation")
+        };
+        let (initial_space, initial_start, initial_kind) = initial_source
+            .direct_coordinate(initial_reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        assert_eq!(initial_kind, DirectKind::Boxed);
+        let initial_view =
+            DirectMapAllocationView::at(&initial_source, initial_space, initial_start)
+                .unwrap()
+                .expect("the source has a checked direct FlatMap allocation");
+        assert_eq!(
+            initial_view.kind(),
+            DirectMapAllocationKind::FlatMap { pair_count: 32 }
+        );
+        assert_eq!(initial_source.descriptor.young_len, FLAT_MAP_WORDS);
+        assert_eq!(initial_source.descriptor.young_capacity, FLAT_MAP_WORDS);
         let incoming_value = ExecutionWord::small(999).unwrap();
         let incoming_value_after = ExecutionWord::small(1_000).unwrap();
         let incoming_number = if insertion == 0 { -1 } else { 32 };
@@ -1575,16 +1608,17 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
             );
             assert_eq!(receipt.update_generation, 120);
             let promotion = receipt.take_flat_promotion().unwrap();
-            // Reserve actual typed cold seats through stopped growth. The
-            // refused promotion keeps its exact witness until retry.
+            // Reserve an actual direct young tail through stopped growth.
+            // The refused promotion keeps its exact witness until retry.
+            let before_growth = LiveB5Source::open(&owner).unwrap().descriptor;
             let grown = owner
                 .grow_stopped_inner(
                     Some(&domain.lease),
                     roots,
                     B5Growth {
-                        young_capacity: 0,
+                        young_capacity: before_growth.young_capacity + 256,
                         old_capacity: 0,
-                        cold_capacity: 40,
+                        cold_capacity: before_growth.cold_capacity,
                     },
                     RelocationFaultSelector::default(),
                 )
@@ -1594,7 +1628,16 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
             owner = grown.owner;
             let roots = grown.roots;
             source = roots[0];
-            assert_eq!(super::b5_families::remaining_cold_slots(&owner), 39);
+            let grown_source = LiveB5Source::open(&owner).unwrap();
+            assert_eq!(grown_source.descriptor.young_len, before_growth.young_len);
+            assert_eq!(
+                grown_source.descriptor.young_capacity,
+                before_growth.young_capacity + 256
+            );
+            assert_eq!(
+                grown_source.descriptor.cold_capacity, before_growth.cold_capacity,
+                "direct HAMT promotion reserves young words, not descriptor seats"
+            );
             original_identity = owner.root_scan_identity(&domain.lease).unwrap();
             original_allocation = super::b5_families::physical_identity(&owner);
             let receipt = owner
@@ -1624,7 +1667,7 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
                     RegionSetFragmentInstallVHeapBase::default(),
                 )
                 .unwrap()
-                .unwrap_or_else(|_| panic!("the reserved cold seats fit promotion"))
+                .unwrap_or_else(|_| panic!("the reserved direct tail fits promotion"))
         };
         let RegionSetMapUpdatePointCommit::Changed {
             rewritten_existing_roots,
@@ -1637,6 +1680,22 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
         };
         assert_eq!(result_root_ordinal, 1);
         assert!(!retirement_incident);
+        let live_source = LiveB5Source::open(&owner).unwrap();
+        let DecodedExecutionWord::Direct(reference) = rewritten_existing_roots[1].decode().unwrap()
+        else {
+            panic!("the promoted map is a checked direct HAMT head")
+        };
+        let (space, start, direct_kind) = live_source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        assert_eq!(direct_kind, DirectKind::Boxed);
+        let promoted = DirectMapAllocationView::at(&live_source, space, start)
+            .unwrap()
+            .expect("the promoted root has a checked direct map allocation");
+        assert!(matches!(
+            promoted.kind(),
+            DirectMapAllocationKind::HamtHead { map_size: 33, .. }
+        ));
         if insertion == 32 {
             assert!(
                 original_identity
@@ -1650,18 +1709,25 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
             assert_eq!(rewritten_existing_roots[2], incoming_key);
             assert_eq!(rewritten_existing_roots[3], incoming_value);
         }
-        let promoted = owner
-            .map_update_hamt_descriptor(rewritten_existing_roots[1])
-            .expect("the threshold result is HAMT-backed");
-        assert_eq!(promoted.store.len(), 0);
-        assert_eq!(promoted.origins.len(), 33);
-
-        let route = promoted
-            .origins
-            .map
-            .prepare_query_route(MapKeyHash64::from_raw(incoming_hash))
-            .unwrap();
-        assert_eq!(route.candidate_count(), 1);
+        let mut promoted_pairs = super::resident_map_pairs(&owner, rewritten_existing_roots[1])
+            .into_iter()
+            .map(|(key, value)| {
+                let DecodedExecutionWord::Small(key) = key.decode().unwrap() else {
+                    panic!("the promoted fixture has small integer keys")
+                };
+                let DecodedExecutionWord::Small(value) = value.decode().unwrap() else {
+                    panic!("the promoted fixture has small integer values")
+                };
+                (Some(key), Some(value))
+            })
+            .collect::<Vec<_>>();
+        promoted_pairs.sort_unstable();
+        let mut expected_pairs = (0_i64..32)
+            .map(|key| (Some(key), Some(key + 100)))
+            .collect::<Vec<_>>();
+        expected_pairs.push((Some(incoming_number), Some(999)));
+        expected_pairs.sort_unstable();
+        assert_eq!(promoted_pairs, expected_pairs);
         let replacement = owner
             .prepare_map_update_point_receipt(
                 &domain.lease,
@@ -1673,7 +1739,10 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
                 3,
                 incoming_value_after,
                 incoming_hash,
-                PreparedMapUpdatePointRoute::Overlay { candidate: 0 },
+                PreparedMapUpdatePointRoute::DirectHamtReplace {
+                    candidate: 0,
+                    pair_count: 33,
+                },
             )
             .unwrap();
         let replacement = owner
@@ -1703,60 +1772,81 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
         .collect::<Vec<_>>();
     atoms.sort_by_key(AtomIndex::index);
     assert!(atoms.windows(2).any(|pair| pair[0].atom() > pair[1].atom()));
-    let mut children = Vec::new();
-    for atom in &atoms[..32] {
-        children.push(ExecutionWord::atom(atom.index()).unwrap());
-        children.push(ExecutionWord::small(1).unwrap());
-    }
-    let descriptor = ResidentFlatMapDescriptor::new(
-        32,
-        FlatMapPhysicalOrder::CanonicalAtBuild,
-        children.into_boxed_slice(),
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut pairs = Vec::new();
+        for atom in &atoms[..32] {
+            pairs.push((builder.atom(atom.atom().clone())?, builder.small(1)?));
+        }
+        let map = builder.canonical_map(
+            &pairs,
+            CanonicalMapBuildBudget::new(64, 4096, 1 << 20, 1 << 20),
+        )?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
     )
     .unwrap();
     let mut owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
-            young: FreshDirectInput::empty(),
+            young: direct_input_with_capacity(0, 512, DirectStartShape::Boxed),
             old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(descriptor))]
-                .into_boxed_slice(),
+            resident_descriptors: Box::new([]),
             hamt_descriptors: Box::new([]),
-            descriptor_capacity: 40,
+            descriptor_capacity: 0,
         },
     )
     .unwrap();
-    let source = external_word(1);
-    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-        let value = builder.small(17)?;
-        let tuple = builder.tuple(&[value])?;
-        builder.select_result(tuple)
-    })
-    .unwrap()
-    .prepare_same_vm_process_term_build(
-        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([])).unwrap(),
-    )
-    .unwrap();
-    let warm = owner
+    let initial = owner
         .install_prepared_term_build(
             &domain.lease,
-            Box::new([source]),
+            Box::new([]),
             RegionSetFragmentInstallVHeapBase::default(),
             plan,
         )
         .unwrap();
-    let source = warm
-        .rewritten_existing_roots
-        .expect("the empty young space moves for the tuple")[0];
+    assert_eq!(initial.constructed_words, 68);
+    let source = initial.exported_root;
+    let initial_source = LiveB5Source::open(&owner).unwrap();
+    let DecodedExecutionWord::Direct(initial_reference) = source.decode().unwrap() else {
+        panic!("the collision source FlatMap is a direct allocation")
+    };
+    let (initial_space, initial_start, initial_kind) = initial_source
+        .direct_coordinate(initial_reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    assert_eq!(initial_kind, DirectKind::Boxed);
+    let initial_view = DirectMapAllocationView::at(&initial_source, initial_space, initial_start)
+        .unwrap()
+        .expect("the collision source has a checked direct FlatMap allocation");
     assert_eq!(
-        LiveB5Source::open(&owner).unwrap().descriptor.cold_capacity,
-        40
+        initial_view.kind(),
+        DirectMapAllocationKind::FlatMap { pair_count: 32 }
     );
+    assert_eq!(initial_source.descriptor.young_len, 68);
+    assert_eq!(initial_source.descriptor.young_capacity, 512);
     let incoming_key = ExecutionWord::atom(atoms[32].index()).unwrap();
     let value = ExecutionWord::small(7).unwrap();
+    let source_names = super::resident_map_pairs(&owner, source)
+        .into_iter()
+        .map(|(key, _)| {
+            let DecodedExecutionWord::Atom(index) = key.decode().unwrap() else {
+                panic!("the direct FlatMap retains each atom key")
+            };
+            atom_registry::resolve(index).unwrap().name().to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(source_names.len(), 32);
     let mut exact_order = (0_usize..33).collect::<Vec<_>>();
-    exact_order.sort_by(|left, right| atoms[*left].atom().cmp(atoms[*right].atom()));
+    exact_order.sort_by_key(|ordinal| {
+        if *ordinal == 32 {
+            atoms[32].atom().as_str().to_owned()
+        } else {
+            source_names[*ordinal].clone()
+        }
+    });
     assert_ne!(exact_order, (0_usize..33).collect::<Vec<_>>());
     let promotion = PreparedMapUpdateFlatPromotion::new(vec![9; 32], exact_order, 32).unwrap();
     let receipt = owner
@@ -1804,24 +1894,25 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
     assert_eq!(rewritten_existing_roots[0], source);
     assert_eq!(rewritten_existing_roots[2], incoming_key);
     assert_eq!(rewritten_existing_roots[3], value);
-    let promoted = owner
-        .map_update_hamt_descriptor(rewritten_existing_roots[1])
+    let source = LiveB5Source::open(&owner).unwrap();
+    let DecodedExecutionWord::Direct(reference) = rewritten_existing_roots[1].decode().unwrap()
+    else {
+        panic!("the collision map is a checked direct HAMT head")
+    };
+    let (space, start, direct_kind) = source
+        .direct_coordinate(reference, RelocationWordLocation::Root(0))
         .unwrap();
-    let live = LiveB5Source::open(&owner).unwrap();
-    let names = promoted
-        .origins
-        .map
-        .iter()
-        .map(|entry| {
-            let qualified = live
-                .qualify_resident_map_origin(
-                    promoted,
-                    *entry.key(),
-                    ResidentMapOriginRole::Key,
-                    RelocationWordLocation::Root(1),
-                )
-                .unwrap();
-            let word = qualified.descriptor.child(qualified.offset).unwrap();
+    assert_eq!(direct_kind, DirectKind::Boxed);
+    let promoted = DirectMapAllocationView::at(&source, space, start)
+        .unwrap()
+        .expect("the collision root has a checked direct map allocation");
+    assert!(matches!(
+        promoted.kind(),
+        DirectMapAllocationKind::HamtHead { map_size: 33, .. }
+    ));
+    let names = super::resident_map_pairs(&owner, rewritten_existing_roots[1])
+        .into_iter()
+        .map(|(word, _)| {
             let DecodedExecutionWord::Atom(index) = word.decode().unwrap() else {
                 panic!("every forced collision key remains an atom")
             };
@@ -1829,6 +1920,13 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
         })
         .collect::<Vec<_>>();
     assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+    let mut expected_names = source_names
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<Vec<_>>();
+    expected_names.push(atoms[32].atom().as_str().to_owned());
+    expected_names.sort();
+    assert_eq!(names, expected_names);
     owner.close();
 }
 

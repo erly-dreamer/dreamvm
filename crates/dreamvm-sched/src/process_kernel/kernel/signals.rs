@@ -959,10 +959,13 @@ impl ProcessKernel {
             if !process.advance_persistent_literal_release_dependency(None) {
                 return Ok(None);
             }
-            // An inactive host has no root capability yet. No installed
-            // persistent origin proves absence; any metadata retains this
-            // same front until independent activation exposes full roots.
-            if heap.has_persistent_literal_origins() {
+            // This execution owner has no complete root capability here.
+            // Keep the release front while metadata may name its exact source,
+            // then let the owner scope expose the complete roots.
+            let source = process
+                .ready_persistent_literal_release()
+                .expect("the original release remains ready after dependency admission");
+            if heap.may_reference_literal_area(source) {
                 return Err(());
             }
             Ok(Some(

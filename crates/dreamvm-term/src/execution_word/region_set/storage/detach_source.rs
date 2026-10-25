@@ -188,13 +188,11 @@ impl<'forest> RegionSetOriginalDetachSource<'forest> {
             expected: usize,
         }
         let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
-        let small = |value: usize| {
-            let value =
-                i64::try_from(value).map_err(|_| RegionSetFragmentDetachRejection::Capacity)?;
-            FragmentStorageWord::from_region_set_immediate(
-                ExecutionWord::small(value).map_err(|_| invalid())?,
-            )
-            .map_err(RegionSetFragmentDetachRejection::Word)
+        // HAMT bitmap and size words use the scanner's raw scalar format.
+        let scalar = |value: usize| {
+            u64::try_from(value)
+                .map(FragmentStorageWord::from_region_set_scalar)
+                .map_err(|_| RegionSetFragmentDetachRejection::Capacity)
         };
         let header = |kind, fields: usize| {
             FragmentStorageWord::from_region_set_header(kind, fields as u64)
@@ -215,8 +213,8 @@ impl<'forest> RegionSetOriginalDetachSource<'forest> {
                     false,
                     [
                         Some(header(ObjectKind::HamtMap, child_count + 2)?),
-                        Some(small(usize::from(bitmap))?),
-                        Some(small(store.len())?),
+                        Some(scalar(usize::from(bitmap))?),
+                        Some(scalar(store.len())?),
                     ],
                     child_count,
                 ),
@@ -225,8 +223,8 @@ impl<'forest> RegionSetOriginalDetachSource<'forest> {
                     false,
                     [
                         Some(header(ObjectKind::HamtMap, child_count + 2)?),
-                        Some(small(usize::from(u16::MAX))?),
-                        Some(small(store.len())?),
+                        Some(scalar(usize::from(u16::MAX))?),
+                        Some(scalar(store.len())?),
                     ],
                     child_count,
                 ),
@@ -239,7 +237,7 @@ impl<'forest> RegionSetOriginalDetachSource<'forest> {
                     true,
                     [
                         Some(header(ObjectKind::HamtMap, child_count + 1)?),
-                        Some(small(usize::from(bitmap))?),
+                        Some(scalar(usize::from(bitmap))?),
                         None,
                     ],
                     child_count,
@@ -534,7 +532,7 @@ impl<'source, 'owner> RegionSetDetachSource<'source, 'owner> {
                             return Err(invalid());
                         }
                         let (slot, _) = source
-                            .literal_area_binding(reference, location)
+                            .literal_area_map_binding(reference, kind, location)
                             .map_err(|_| invalid())?;
                         let view =
                             LiteralAreaMapAllocationView::at(source, reference, kind, location)
@@ -914,7 +912,7 @@ fn literal_area_detach_field(
         ),
         LiteralAreaMapAllocationField::PrivateMapLink { reference, kind } => {
             let (slot, _) = source
-                .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                .literal_area_map_binding(reference, kind, RelocationWordLocation::Root(0))
                 .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
             (
                 RegionSetDetachSelection::PrivateMap(DirectMapAllocationLink::LiteralArea {

@@ -846,6 +846,20 @@ impl RegionSetOwner {
             source: Some(&source),
             _thread_bound: PhantomData,
         };
+        let Some(metadata) = term
+            .fun_metadata()
+            .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(false);
+        };
+        if index >= metadata.environment_len() {
+            return Err(
+                RegionSetFunEnvironmentProjectionRejection::IndexOutOfBounds {
+                    index,
+                    environment_len: metadata.environment_len(),
+                },
+            );
+        }
         let Some(child) = term
             .fun_environment_element(index)
             .map_err(|_| RegionSetFunEnvironmentProjectionRejection::OwnerStorageMalformed)?

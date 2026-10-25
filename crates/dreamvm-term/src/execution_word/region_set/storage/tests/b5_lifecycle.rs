@@ -3605,9 +3605,12 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
     }
 
     assert_eq!(report.roots_rewritten, 16);
-    assert_eq!(report.interior_words_rewritten, 19);
-    assert_eq!(report.direct_references_rewritten, 12);
-    assert_eq!(report.cold_references_validated, 18);
+    // The added keys tuple and direct FlatMap contribute six payload words.
+    // Its tuple edge and the young tuple's map edge are direct references;
+    // that map edge replaces one former cold reference.
+    assert_eq!(report.interior_words_rewritten, 25);
+    assert_eq!(report.direct_references_rewritten, 14);
+    assert_eq!(report.cold_references_validated, 17);
     assert_eq!(report.region_set_allocations_live_before_swap, 2);
     let snapshot = test_lifecycle();
     assert_eq!(snapshot.allocation_attempts, 1);

@@ -342,9 +342,6 @@ fn traverse(
                         }
                     }
                     DecodedExecutionWord::External(reference) => {
-                        if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
-                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
-                        }
                         let slot_num = reference.owner_slot();
                         let one_based_slot = NonZeroU32::new(slot_num)
                             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
@@ -353,13 +350,24 @@ fn traverse(
                         if index >= source.descriptor.cold_len {
                             return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
                         }
+                        let (_slot, plan, record) = source
+                            .record_pointer(index)
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+                            source
+                                .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                                .map_err(|_| {
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                })?;
+                            continue;
+                        }
+                        if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
                         let locus = SharedSizeLocus::Descriptor(one_based_slot);
                         if literal_coords.contains(&locus) || !visited.insert(locus) {
                             continue;
                         }
-                        let (_slot, plan, record) = source
-                            .record_pointer(index)
-                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                         match plan.kind {
                             DescriptorRecordKind::ResidentBigInt => {
                                 if count_words {

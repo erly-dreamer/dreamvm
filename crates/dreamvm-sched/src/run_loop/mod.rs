@@ -5177,7 +5177,10 @@ impl Scheduler {
                 | Err(_) => return Err(DirectSpawnError::SystemLimit),
             }
         }
-        debug_assert!(arguments.as_ref().is_none_or(Vec::is_empty));
+        // An admitted literal import can leave the guarded originals in place:
+        // the private reservation already owns their source claims before this
+        // local input carrier is retired.
+        drop(arguments);
         process.prepare_beam_entry_initial_call(initial_module, function, arity);
         interp.ip = entry_ip;
         let task = dreamvm_alloc::with_current_category(
@@ -16219,7 +16222,7 @@ mod persistent_literal_birth_tests {
                     assert!(!before.as_ref().unwrap().persistent_literals_are_published());
                     let mut snapshotted = false;
                     let queue = Arc::clone(&environment.literal_release_queue);
-                    let _ =
+                    let first_snapshot =
                         queue
                             .with_next_target(
                                 || {
@@ -16227,10 +16230,7 @@ mod persistent_literal_birth_tests {
                                         .kernel
                                         .state()
                                         .try_snapshot_literal_release_targets()?;
-                                    assert_eq!(
-                                        targets.iter().any(|target| target.pid() == &pid),
-                                        publish_before_retirement,
-                                    );
+                                    assert!(targets.iter().any(|target| target.pid() == &pid));
                                     snapshotted = true;
                                     Ok(targets)
                                 },
@@ -16239,8 +16239,18 @@ mod persistent_literal_birth_tests {
                                 },
                             )
                             .unwrap();
-                    assert!(snapshotted);
-                    if !publish_before_retirement {
+                    if publish_before_retirement {
+                        assert!(snapshotted);
+                        assert!(matches!(
+                            first_snapshot,
+                            dreamvm_process::RuntimeLiteralReleaseFanout::Target(())
+                        ));
+                    } else {
+                        assert!(matches!(
+                            first_snapshot,
+                            dreamvm_process::RuntimeLiteralReleaseFanout::Waiting
+                        ));
+                        assert!(!snapshotted);
                         assert_eq!(
                             reserved
                                 .take()
@@ -16249,6 +16259,27 @@ mod persistent_literal_birth_tests {
                                 .unwrap(),
                             pid
                         );
+                        let after_publication = queue
+                            .with_next_target(
+                                || {
+                                    let targets = scheduler
+                                        .kernel
+                                        .state()
+                                        .try_snapshot_literal_release_targets()?;
+                                    assert!(targets.iter().any(|target| target.pid() == &pid));
+                                    snapshotted = true;
+                                    Ok(targets)
+                                },
+                                |_, _, _, _, _| {
+                                    dreamvm_process::RuntimeLiteralReleaseAttempt::Retry(())
+                                },
+                            )
+                            .unwrap();
+                        assert!(snapshotted);
+                        assert!(matches!(
+                            after_publication,
+                            dreamvm_process::RuntimeLiteralReleaseFanout::Target(())
+                        ));
                         scheduler.kernel.claim_resident_home().unwrap();
                         let mut lease =
                             scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
@@ -16263,7 +16294,10 @@ mod persistent_literal_birth_tests {
                                                 words,
                                             )
                                             .unwrap();
-                                        assert!(copied.persistent_literals_are_published());
+                                        assert!(
+                                            !copied.persistent_literals_are_published(),
+                                            "the erased source stays closed after its target snapshot"
+                                        );
                                         heap.with_term_ref(words[0], |root| {
                                             assert_eq!(root.tuple_arity().unwrap(), Some(2));
                                             for index in 0..2 {

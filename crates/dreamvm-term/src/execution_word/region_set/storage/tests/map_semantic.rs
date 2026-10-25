@@ -2481,7 +2481,10 @@ fn detached_head_reuses_resident_literal_after_graft_discovery() {
                 sender_roots.len() - 1,
                 child,
                 hash,
-                PreparedMapUpdatePointRoute::Missing { insertion: 0 },
+                PreparedMapUpdatePointRoute::FlatInsert {
+                    insertion: 0,
+                    pair_count: 0,
+                },
             )
             .unwrap();
         let RegionSetMapUpdatePointCommit::Changed {
@@ -6623,6 +6626,32 @@ fn point_validation_direct(
     let key_index = roots.len();
     roots.push(key);
     let hash = rooted_hash_for_detach_test(&owner, domain, key);
+    let live = LiveB5Source::open_region_set_detach(&owner).unwrap();
+    let DecodedExecutionWord::Direct(reference) = map.decode().unwrap() else {
+        panic!("the builder publishes one direct Flat map");
+    };
+    let (space, start, _) = live
+        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    let view = DirectMapAllocationView::at(&live, space, start)
+        .unwrap()
+        .unwrap();
+    let DirectMapAllocationKind::FlatMap { pair_count } = view.kind() else {
+        panic!("the 33-pair builder map retains Flat physical order");
+    };
+    assert_eq!(pair_count, 33);
+    let hashes = (0..pair_count)
+        .map(|number| {
+            rooted_hash_for_detach_test(
+                &owner,
+                domain,
+                ExecutionWord::small(number as i64).unwrap(),
+            )
+        })
+        .collect();
+    let promotion =
+        PreparedMapUpdateFlatPromotion::new(hashes, (0..=pair_count).collect(), pair_count)
+            .unwrap();
     let receipt = owner
         .prepare_map_update_point_receipt(
             &domain.lease,
@@ -6634,7 +6663,10 @@ fn point_validation_direct(
             value_index,
             value,
             hash,
-            PreparedMapUpdatePointRoute::Missing { insertion: 33 },
+            PreparedMapUpdatePointRoute::FlatPromote {
+                insertion: pair_count,
+                pair_count,
+            },
         )
         .unwrap();
     let RegionSetMapUpdatePointCommit::Changed {
@@ -6642,7 +6674,13 @@ fn point_validation_direct(
         result_root_ordinal,
         ..
     } = owner
-        .install_prepared_map_update_point(&domain.lease, 900, roots.into_boxed_slice(), receipt)
+        .install_prepared_map_update_point_with_flat_promotion(
+            &domain.lease,
+            900,
+            roots.into_boxed_slice(),
+            receipt,
+            Some(promotion),
+        )
         .unwrap()
     else {
         panic!("a missing key must update the canonical direct map");
@@ -7626,6 +7664,11 @@ fn copied_literal_map_heads_remain_distinct_after_fragment_import() {
             |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         )
         .unwrap();
+    let area = cohort
+        .resident_literal_area()
+        .expect("the module image owns the source literal area")
+        .clone();
+    area.enable_admission().unwrap();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let installed = owner
         .install_prepared_same_vm_module_literal_batch(
@@ -7636,6 +7679,21 @@ fn copied_literal_map_heads_remain_distinct_after_fragment_import() {
         )
         .unwrap();
     let root = installed.exported_roots[0];
+    {
+        let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        assert_eq!(source.descriptor.cold_len, 1);
+        let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+            panic!("a published module map uses its area's cold binding");
+        };
+        let (_, bound_area) = source
+            .literal_area_binding(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        assert!(bound_area.same_source(&area));
+        let coordinate = bound_area
+            .resolve_external_root(reference)
+            .expect("the checked word names the public map root");
+        assert_eq!(bound_area.root_coordinate(0), Some(coordinate));
+    }
     for copy_literals in [false, true] {
         let live = LiveB5Source::open(&owner).unwrap();
         let source = RegionSetDetachSource::Resident(&live);
@@ -7681,6 +7739,121 @@ fn copied_literal_map_heads_remain_distinct_after_fragment_import() {
             .unwrap();
         imported.owner.close();
     }
+    owner.close();
+}
+
+#[test]
+fn literal_area_private_hamt_links_stay_out_of_public_values() {
+    let domain = Domain::new();
+    let map = EtfTerm::Map(
+        (0_u8..40)
+            .map(|key| (EtfTerm::SmallInteger(key), EtfTerm::SmallInteger(key + 1)))
+            .collect(),
+    );
+    let tuple = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(1), EtfTerm::SmallInteger(2)]);
+    let literal = EtfTerm::Tuple(vec![map, tuple]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    cohort
+        .resident_literal_area()
+        .expect("the activation retains one immutable literal area")
+        .enable_admission()
+        .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let installed = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let root = installed.exported_roots[0];
+    let (map_root, tuple_root) = owner
+        .with_owner_term_ref(root, |term| {
+            (
+                term.tuple_element_word(0).unwrap().unwrap(),
+                term.tuple_element_word(1).unwrap().unwrap(),
+            )
+        })
+        .unwrap();
+    assert_eq!(resident_map_pairs(&owner, map_root).len(), 40);
+    owner
+        .with_owner_term_ref(tuple_root, |term| {
+            assert_eq!(term.tuple_arity().unwrap(), Some(2));
+        })
+        .unwrap();
+
+    let private_word = {
+        let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        let DecodedExecutionWord::External(map_reference) = map_root.decode().unwrap() else {
+            panic!("the nested map retains its exact public area coordinate");
+        };
+        let root_location = RelocationWordLocation::Root(0);
+        let root_kind =
+            LiteralAreaMapAllocationView::public_root_kind(&source, map_reference, root_location)
+                .unwrap()
+                .expect("the public literal root is a map head");
+        assert!(matches!(
+            root_kind,
+            DirectMapAllocationKind::HamtHead { .. }
+        ));
+        let head =
+            LiteralAreaMapAllocationView::at(&source, map_reference, root_kind, root_location)
+                .unwrap();
+        let LiteralAreaMapAllocationField::PrivateMapLink {
+            reference: private_reference,
+            kind: private_kind,
+        } = head.field_at(3, root_location).unwrap().unwrap()
+        else {
+            panic!("HAMT head children remain typed private links");
+        };
+        let private = LiteralAreaMapAllocationView::at(
+            &source,
+            private_reference,
+            private_kind,
+            root_location,
+        )
+        .unwrap();
+        assert_eq!(private.generation(), head.generation());
+        assert!(
+            source
+                .literal_area_binding(private_reference, root_location)
+                .is_err()
+        );
+        assert!(
+            source
+                .literal_area_map_binding(private_reference, private_kind, root_location)
+                .is_ok()
+        );
+
+        let DecodedExecutionWord::External(tuple_reference) = tuple_root.decode().unwrap() else {
+            panic!("the ordinary tuple remains a public area value");
+        };
+        assert!(
+            LiteralAreaMapAllocationView::at(
+                &source,
+                tuple_reference,
+                DirectMapAllocationKind::Collision { entry_count: 2 },
+                root_location,
+            )
+            .is_err()
+        );
+        ExecutionWord::external(
+            private_reference.kind(),
+            private_reference.owner_slot(),
+            private_reference.word_offset(),
+        )
+        .unwrap()
+    };
+    assert!(owner.with_owner_term_ref(private_word, |_| ()).is_err());
+    drop(installed.literal_area_admissions);
     owner.close();
 }
 
@@ -7903,7 +8076,10 @@ fn check_flat_map_head_detach(
             shell_index,
             sender_roots[shell_index],
             hash,
-            PreparedMapUpdatePointRoute::Missing { insertion: 0 },
+            PreparedMapUpdatePointRoute::FlatInsert {
+                insertion: 0,
+                pair_count: 0,
+            },
         )
         .unwrap();
     let RegionSetMapUpdatePointCommit::Changed {

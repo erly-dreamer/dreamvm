@@ -2685,15 +2685,11 @@ where
             .checked_add(2)
             .ok_or(ModuleLiteralActivationRejection::Capacity)?;
         self.header(head, ObjectKind::HamtMap, fields)?;
-        self.words[head + 1] = execution_word_proof()
-            .fragment_small(i64::from(layout.bitmap))
-            .map_err(ModuleLiteralActivationRejection::Word)?;
-        self.words[head + 2] = execution_word_proof()
-            .fragment_small(
-                i64::try_from(pairs.len())
-                    .map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
-            )
-            .map_err(ModuleLiteralActivationRejection::Word)?;
+        self.words[head + 1] =
+            FragmentStorageWord::from_region_set_scalar(u64::from(layout.bitmap));
+        self.words[head + 2] = FragmentStorageWord::from_region_set_scalar(
+            u64::try_from(pairs.len()).map_err(|_| ModuleLiteralActivationRejection::Capacity)?,
+        );
         for (index, child) in layout.children.iter().enumerate() {
             self.words[head + 3 + index] = module_hamt_node_word(base, child)?;
         }
@@ -2729,9 +2725,8 @@ where
                         .checked_add(1)
                         .ok_or(ModuleLiteralActivationRejection::Capacity)?,
                 )?;
-                self.words[start + 1] = execution_word_proof()
-                    .fragment_small(i64::from(*bitmap))
-                    .map_err(ModuleLiteralActivationRejection::Word)?;
+                self.words[start + 1] =
+                    FragmentStorageWord::from_region_set_scalar(u64::from(*bitmap));
                 for (index, child) in children.iter().enumerate() {
                     self.words[start + 2 + index] = module_hamt_node_word(base, child)?;
                 }

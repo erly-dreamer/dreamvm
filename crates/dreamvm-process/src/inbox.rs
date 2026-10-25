@@ -1365,6 +1365,7 @@ pub struct InboxFragmentRootAuthority<'inbox> {
     matched_fragments: Option<&'inbox mut Vec<InboxFragmentSpan>>,
     queued_fragment_words: Option<&'inbox mut u32>,
     queued_on_heap_fragment_words: Option<&'inbox mut u32>,
+    queued_fragment_span_count: Option<&'inbox mut usize>,
     queued_fragment_spans: usize,
 }
 
@@ -1387,6 +1388,7 @@ impl<'inbox> InboxFragmentRootAuthority<'inbox> {
         self.matched_fragments = Some(&mut state.matched_fragments);
         self.queued_fragment_words = Some(&mut state.queued_fragment_words);
         self.queued_on_heap_fragment_words = Some(&mut state.queued_on_heap_fragment_words);
+        self.queued_fragment_span_count = Some(&mut state.queued_fragment_span_count);
         Ok(())
     }
 
@@ -1451,7 +1453,7 @@ impl<'inbox> InboxFragmentRootAuthority<'inbox> {
         Some((&fragment.source, fragment.semantic_words))
     }
 
-    /// Transfer both queued-fragment totals to the selected collection.
+    /// Transfer queued-fragment accounting to the selected collection.
     ///
     /// The references are moved out of the Inbox authority so they can be
     /// retained beside the collector's carrier loans without borrowing the
@@ -1467,6 +1469,10 @@ impl<'inbox> InboxFragmentRootAuthority<'inbox> {
                 .expect("literal message accounting was preadmitted before the root walk"),
             queued_on_heap_words: self
                 .queued_on_heap_fragment_words
+                .take()
+                .expect("literal message accounting was preadmitted before the root walk"),
+            queued_span_count: self
+                .queued_fragment_span_count
                 .take()
                 .expect("literal message accounting was preadmitted before the root walk"),
         }
@@ -5055,6 +5061,7 @@ impl Inbox {
             matched_fragments,
             queued_fragment_words,
             queued_on_heap_fragment_words,
+            queued_fragment_span_count,
         ) = match fragment_state {
             Some(state) => {
                 let state: &mut InboxFragmentState = state;
@@ -5063,15 +5070,17 @@ impl Inbox {
                     Some(&mut state.matched_fragments),
                     Some(&mut state.queued_fragment_words),
                     Some(&mut state.queued_on_heap_fragment_words),
+                    Some(&mut state.queued_fragment_span_count),
                 )
             }
-            None => (Some(fragment_state), None, None, None),
+            None => (Some(fragment_state), None, None, None, None),
         };
         InboxFragmentRootAuthority {
             fragment_state_slot,
             matched_fragments,
             queued_fragment_words,
             queued_on_heap_fragment_words,
+            queued_fragment_span_count,
             queued_fragment_spans,
         }
     }

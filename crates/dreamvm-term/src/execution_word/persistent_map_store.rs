@@ -9060,16 +9060,7 @@ impl PersistentSemanticForest {
                 .map_err(|_| PersistentMapRejection::InvalidFragmentProjection);
         }
         if object.shape() == FragmentObjectShape::HamtMap {
-            let prefix = if backing.is_private_map_allocation(object)? {
-                2
-            } else {
-                3
-            };
-            return backing
-                .detach_object_words(object)?
-                .len()
-                .checked_sub(prefix)
-                .ok_or(PersistentMapRejection::InvalidFragmentProjection);
+            return Ok(backing.object_fields(object)?.len());
         }
         if object.shape() == FragmentObjectShape::NativeRecord {
             return Ok(backing
@@ -9104,17 +9095,9 @@ impl PersistentSemanticForest {
             return self.literal_fragment_word_projection(SemanticFragmentOwnerLocus(owner), word);
         }
         if object.shape() == FragmentObjectShape::HamtMap {
-            let prefix: usize = if backing.is_private_map_allocation(object)? {
-                2
-            } else {
-                3
-            };
-            let field = prefix
-                .checked_add(index)
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
             let word = *backing
-                .detach_object_words(object)?
-                .get(field)
+                .object_fields(object)?
+                .get(index)
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
             self.literal_fragment_word_projection(SemanticFragmentOwnerLocus(owner), word)
         } else {
@@ -12759,7 +12742,8 @@ impl OwnedSemanticMapDiscovery {
         let kind = if matches!(
             object.shape(),
             FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
-        ) {
+        ) && !edge.fragment_backing()?.is_private_map_allocation(object)?
+        {
             if edge.is_opaque_persistent_map(object)? {
                 OwnedSemanticMapKind::Opaque(
                     edge.clone_opaque_persistent_map(object)?
@@ -16779,6 +16763,9 @@ fn fragment_object_field_count(
         }
         FragmentObjectShape::NativeRecord => {
             Ok(backing.native_record_projection(object)?.field_count())
+        }
+        FragmentObjectShape::HamtMap if backing.is_private_map_allocation(object)? => {
+            Ok(backing.object_fields(object)?.len())
         }
         FragmentObjectShape::HamtMap if owner.is_opaque_persistent_map(object)? => Ok(0),
         FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => backing

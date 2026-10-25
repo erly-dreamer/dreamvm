@@ -2896,7 +2896,7 @@ fn enqueue_private_literal_map_link(
     direct_words: usize,
     forwarding: &mut LiteralAreaForwarding,
 ) -> Result<(), B5RelocationRejection> {
-    let (slot, area) = source.literal_area_binding(reference, location)?;
+    let (slot, area) = source.literal_area_map_binding(reference, kind, location)?;
     if slot.generation != expected_generation {
         return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
     }
@@ -2927,7 +2927,7 @@ fn enqueue_literal_map_allocation(
     direct_words: usize,
     forwarding: &mut LiteralAreaForwarding,
 ) -> Result<(), B5RelocationRejection> {
-    let (slot, area) = source.literal_area_binding(reference, location)?;
+    let (slot, area) = source.literal_area_map_binding(reference, kind, location)?;
     if !area.same_source(selected)
         || expected_generation.is_some_and(|generation| generation != slot.generation)
     {
@@ -3786,9 +3786,9 @@ pub(super) fn rewrite_relocated_direct_map_field(
                 DirectMapAllocationLink::LiteralArea {
                     reference,
                     generation,
-                    ..
+                    kind,
                 } => {
-                    let (slot, _) = source.literal_area_binding(reference, location)?;
+                    let (slot, _) = source.literal_area_map_binding(reference, kind, location)?;
                     if slot.generation != generation {
                         return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
                     }
@@ -3910,7 +3910,8 @@ fn rewrite_collected_direct_map_field(
                     generation,
                     kind,
                 } => {
-                    let (slot, area) = source.literal_area_binding(reference, location)?;
+                    let (slot, area) =
+                        source.literal_area_map_binding(reference, kind, location)?;
                     if slot.generation != generation {
                         return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
                     }

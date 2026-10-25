@@ -1613,9 +1613,18 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                     FragmentObjectShape::Cons
                     | FragmentObjectShape::Tuple
                     | FragmentObjectShape::Fun => {
+                        let first = match root.shape() {
+                            FragmentObjectShape::Cons => 0,
+                            FragmentObjectShape::Tuple => 1,
+                            FragmentObjectShape::Fun => 1 + FRAGMENT_FUN_METADATA_WORDS,
+                            _ => unreachable!("the outer match selected a sequence object"),
+                        };
+                        let physical = first
+                            .checked_add(index)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
                         LiteralAreaObjectView::at(&self.source, reference, location)
                             .and_then(|view| {
-                                view.public_value_at(index, location)?
+                                view.public_value_at(physical, location)?
                                     .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)
                             })
                             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)

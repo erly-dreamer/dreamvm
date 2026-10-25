@@ -1532,13 +1532,6 @@ fn fragment_flat_map_shape(payload: &[FragmentStorageWord]) -> bool {
     }
 }
 
-fn fragment_small_unsigned(word: FragmentStorageWord) -> Option<u64> {
-    match word.decode().ok()? {
-        DecodedFragmentStorageWord::Small(value) if value >= 0 => u64::try_from(value).ok(),
-        _ => None,
-    }
-}
-
 fn fragment_hamt_payload_layout(
     payload: &[FragmentStorageWord],
     private_bitmap: bool,
@@ -1547,7 +1540,7 @@ fn fragment_hamt_payload_layout(
     if payload.len() <= control_words {
         return None;
     }
-    let bitmap = u16::try_from(fragment_small_unsigned(*payload.first()?)?).ok()?;
+    let bitmap = u16::try_from(payload.first()?.scalar_payload_bits()).ok()?;
     if bitmap == 0 {
         return None;
     }
@@ -1556,7 +1549,7 @@ fn fragment_hamt_payload_layout(
         return None;
     }
     if !private_bitmap {
-        let map_size = fragment_small_unsigned(*payload.get(1)?)?;
+        let map_size = payload.get(1)?.scalar_payload_bits();
         if map_size == 0 {
             return None;
         }
@@ -2445,6 +2438,18 @@ impl FragmentBackingV1 {
                     .words
                     .get(first..end)
                     .ok_or(FragmentProjectionRejection::MalformedObject)?;
+                if resolved.shape == FragmentObjectShape::HamtMap {
+                    // The bitmap and head count are raw controls. Only links
+                    // belong to term-field consumers.
+                    let (controls, children) = fragment_hamt_payload_layout(
+                        fields,
+                        self.is_private_map_allocation(resolved)?,
+                    )
+                    .ok_or(FragmentProjectionRejection::MalformedObject)?;
+                    return fields
+                        .get(controls..controls + children)
+                        .ok_or(FragmentProjectionRejection::MalformedObject);
+                }
                 if resolved.shape == FragmentObjectShape::FlatMap {
                     if !fragment_flat_map_shape(fields) {
                         return Err(FragmentProjectionRejection::MalformedObject);
@@ -2656,11 +2661,8 @@ impl FragmentBackingV1 {
         if payload.len() != child_count + 2 {
             return Err(FragmentProjectionRejection::MalformedObject);
         }
-        let pair_count = usize::try_from(
-            fragment_small_unsigned(payload[1])
-                .ok_or(FragmentProjectionRejection::MalformedObject)?,
-        )
-        .map_err(|_| FragmentProjectionRejection::MalformedObject)?;
+        let pair_count = usize::try_from(payload[1].scalar_payload_bits())
+            .map_err(|_| FragmentProjectionRejection::MalformedObject)?;
         if pair_count == 0 {
             return Err(FragmentProjectionRejection::MalformedObject);
         }
@@ -2685,26 +2687,13 @@ impl FragmentBackingV1 {
                 {
                     return Err(FragmentProjectionRejection::MalformedObject);
                 }
-                let segment = self.segment_for(node)?;
-                let offset = usize::try_from(node.word_offset())
-                    .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
-                let payload = boxed_payload(segment, offset, ObjectKind::HamtMap)?;
-                let (_, child_count) = fragment_hamt_payload_layout(payload, false)
-                    .ok_or(FragmentProjectionRejection::MalformedObject)?;
-                payload
-                    .get(2..2 + child_count)
-                    .ok_or(FragmentProjectionRejection::MalformedObject)
+                self.object_fields(node)
             }
             FragmentStructuralHamtFrameKind::Bitmap => {
                 if self.fragment_map_allocation_role(node)? != FragmentMapAllocationRole::Bitmap {
                     return Err(FragmentProjectionRejection::MalformedObject);
                 }
-                let fields = self.object_fields(node)?;
-                let (_, child_count) = fragment_hamt_payload_layout(fields, true)
-                    .ok_or(FragmentProjectionRejection::MalformedObject)?;
-                fields
-                    .get(1..1 + child_count)
-                    .ok_or(FragmentProjectionRejection::MalformedObject)
+                self.object_fields(node)
             }
             FragmentStructuralHamtFrameKind::Collision => {
                 if self.fragment_map_allocation_role(node)? != FragmentMapAllocationRole::Collision
@@ -4022,12 +4011,10 @@ fn validate_hamt_cardinalities(
             continue;
         }
         let expected = usize::try_from(
-            fragment_small_unsigned(
-                *payload
-                    .get(1)
-                    .ok_or(StructuralFragmentSealRejection::MalformedWord)?,
-            )
-            .ok_or(StructuralFragmentSealRejection::MalformedWord)?,
+            payload
+                .get(1)
+                .ok_or(StructuralFragmentSealRejection::MalformedWord)?
+                .scalar_payload_bits(),
         )
         .map_err(|_| StructuralFragmentSealRejection::CounterOverflow)?;
         if expected != sealed_hamt_pair_count(index, 0, objects, adjacency)? {
@@ -6175,12 +6162,12 @@ mod tests {
         let proof = super::super::execution_word_proof();
         let words = vec![
             proof.fragment_header(ObjectKind::HamtMap, 4).unwrap(),
-            proof.fragment_small(3).unwrap(),
-            proof.fragment_small(2).unwrap(),
+            FragmentStorageWord::from_region_set_scalar(3),
+            FragmentStorageWord::from_region_set_scalar(2),
             local(&proof, 1, 5, FragmentRootShape::Boxed),
             local(&proof, 1, 10, FragmentRootShape::Cons),
             proof.fragment_header(ObjectKind::HamtMap, 2).unwrap(),
-            proof.fragment_small(1).unwrap(),
+            FragmentStorageWord::from_region_set_scalar(1),
             local(&proof, 1, 8, FragmentRootShape::Cons),
             proof.fragment_small(11).unwrap(),
             proof.fragment_small(111).unwrap(),
@@ -6209,6 +6196,14 @@ mod tests {
         let root = backing
             .resolve_location(roots.location(NonZeroU32::MIN).unwrap())
             .unwrap();
+        let head_links = backing.object_fields(root).unwrap();
+        assert_eq!(head_links.len(), 2);
+        let DecodedFragmentStorageWord::Local(bitmap_reference) = head_links[0].decode().unwrap()
+        else {
+            panic!("the HAMT head must retain a bitmap link");
+        };
+        let bitmap = backing.resolve_reference(bitmap_reference).unwrap();
+        assert_eq!(backing.object_fields(bitmap).unwrap().len(), 1);
         let projection = backing.structural_map_projection(root).unwrap();
         assert_eq!(projection.pair_count(), 2);
         assert_eq!(

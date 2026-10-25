@@ -2838,10 +2838,10 @@ impl FragmentCopyPlan {
                     .storage()
                     .object_fields(object.root)
                     .map_err(FragmentHeapCopyRejection::Projection)?;
-                let Some(DecodedFragmentStorageWord::Local(reference)) =
-                    fields.first().and_then(|field| field.decode().ok())
-                else {
-                    return Err(FragmentHeapCopyRejection::InvalidReference);
+                let reference = match fields.first().and_then(|field| field.decode().ok()) {
+                    Some(DecodedFragmentStorageWord::EmptyTuple) if order.is_empty() => continue,
+                    Some(DecodedFragmentStorageWord::Local(reference)) => reference,
+                    _ => return Err(FragmentHeapCopyRejection::InvalidReference),
                 };
                 let keys = source
                     .storage()
@@ -4069,6 +4069,13 @@ impl FragmentCopyPlan {
                 {
                     continue;
                 }
+                if source
+                    .storage()
+                    .is_private_map_allocation(root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?
+                {
+                    continue;
+                }
                 if root.shape() == FragmentObjectShape::FlatMap
                     && source
                         .storage()
@@ -4426,7 +4433,18 @@ impl FragmentCopyPlan {
                     words: fields
                         .len()
                         .checked_add(match object.root.shape() {
-                            FragmentObjectShape::Tuple | FragmentObjectShape::HamtMap => 1,
+                            FragmentObjectShape::Tuple => 1,
+                            FragmentObjectShape::HamtMap => {
+                                if source
+                                    .storage()
+                                    .is_private_map_allocation(object.root)
+                                    .map_err(FragmentHeapCopyRejection::Projection)?
+                                {
+                                    2
+                                } else {
+                                    3
+                                }
+                            }
                             FragmentObjectShape::FlatMap => 2,
                             _ => 0,
                         })
@@ -4566,7 +4584,18 @@ impl FragmentCopyPlan {
                     words: fields
                         .len()
                         .checked_add(match object.root.shape() {
-                            FragmentObjectShape::Tuple | FragmentObjectShape::HamtMap => 1,
+                            FragmentObjectShape::Tuple => 1,
+                            FragmentObjectShape::HamtMap => {
+                                if source
+                                    .storage()
+                                    .is_private_map_allocation(object.root)
+                                    .map_err(FragmentHeapCopyRejection::Projection)?
+                                {
+                                    2
+                                } else {
+                                    3
+                                }
+                            }
                             FragmentObjectShape::FlatMap => 2,
                             _ => 0,
                         })
@@ -4576,6 +4605,17 @@ impl FragmentCopyPlan {
                         .checked_add(match object.root.shape() {
                             FragmentObjectShape::Tuple => 1,
                             FragmentObjectShape::FlatMap => 2,
+                            FragmentObjectShape::HamtMap => {
+                                if source
+                                    .storage()
+                                    .is_private_map_allocation(object.root)
+                                    .map_err(FragmentHeapCopyRejection::Projection)?
+                                {
+                                    1
+                                } else {
+                                    2
+                                }
+                            }
                             _ => 0,
                         })
                         .ok_or(FragmentHeapCopyRejection::Capacity)?,
@@ -4839,7 +4879,18 @@ impl FragmentCopyPlan {
                 let width = fields
                     .len()
                     .checked_add(match object.root.shape() {
-                        FragmentObjectShape::Tuple | FragmentObjectShape::HamtMap => 1,
+                        FragmentObjectShape::Tuple => 1,
+                        FragmentObjectShape::HamtMap => {
+                            if source
+                                .storage()
+                                .is_private_map_allocation(object.root)
+                                .map_err(FragmentHeapCopyRejection::Projection)?
+                            {
+                                2
+                            } else {
+                                3
+                            }
+                        }
                         FragmentObjectShape::FlatMap => 2,
                         FragmentObjectShape::Cons => 0,
                         _ => usize::from(kind == DirectKind::Boxed),
@@ -5820,10 +5871,14 @@ impl RegionSetOwner {
         work.try_reserve(roots)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         // Distinct source roots can retain the same immutable Fragment
-        // backing. Keep one destination representative for each original
-        // allocation locus across the complete import cohort.
+        // backing. A persistent binding can change its nested map edges, so
+        // only roots with the same binding may share a copied allocation.
         let mut allocation_memo: PlanMap<
-            (crate::execution_word::UniqueFragmentIdentity, FragmentLocus),
+            (
+                crate::execution_word::UniqueFragmentIdentity,
+                FragmentLocus,
+                Option<usize>,
+            ),
             (usize, ResolvedFragmentRoot),
         > = plan_map(&allocator);
         allocation_memo
@@ -5840,7 +5895,13 @@ impl RegionSetOwner {
         while let Some(frame) = work.pop() {
             let source = frame.source;
             let locus = FragmentLocus::from(frame.root);
-            let allocation_key = (sources[source].fragment_identity(), locus);
+            let allocation_key = (
+                sources[source].fragment_identity(),
+                locus,
+                sources[source]
+                    .persistent_value_source()
+                    .map(|binding| Arc::as_ptr(binding).addr()),
+            );
             let origin = if frame.exit || discoveries[source].states.contains_key(&locus) {
                 None
             } else if let Some((prior, root)) = allocation_memo
