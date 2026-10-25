@@ -578,7 +578,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             output.push(heap_scope.non_value());
             let mut output = output.into_boxed_slice();
             let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-                self.process().flags.message_queue_data_off_heap,
+                self.process().effective_message_queue_data_off_heap(),
             );
             let reservation = self
                 .process_mut()

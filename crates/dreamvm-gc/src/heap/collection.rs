@@ -574,7 +574,7 @@ impl ProcessTermScope<'_> {
             .map_err(ProcessRegionCollectionFailure::TermDomain)?;
         let mut admission =
             ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
-        let (mut roots, post) =
+        let (mut roots, mut post) =
             build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
         drop(admission);
         let mut words = Vec::new();
@@ -585,10 +585,13 @@ impl ProcessTermScope<'_> {
         })?;
         words.extend(roots.iter().copied());
         self.with_parts(|heap| {
-            let commit = heap
+            let mut commit = heap
                 .region_set
-                .copy_retired_literal_area(lease, &mut words, area)
+                .copy_retired_literal_area_with_fragment_source(lease, &mut words, area, &post)
                 .map_err(ProcessRegionCollectionFailure::Collection)?;
+            post.publish_retained_fragment_spans(core::mem::take(
+                &mut commit.retained_fragment_spans,
+            ));
             heap.policy.old_limit = allocation.extra_old_words;
             heap.policy.max_heap_limits.old = allocation.extra_old_words;
             heap.policy.cold_collection_baseline_words =
@@ -1079,7 +1082,7 @@ impl ProcessTermScope<'_> {
             .map_err(ProcessRegionCollectionFailure::TermDomain)?;
         let mut admission =
             ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
-        let (roots, post, excluded) =
+        let (roots, post, _excluded) =
             build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
         drop(admission);
         let mut words = Vec::new();
@@ -1092,7 +1095,12 @@ impl ProcessTermScope<'_> {
         let (visible, fragment_words, excluded_binary) = self
             .region
             .owner()
-            .heap_word_observation_for_roots(lease, &words, excluded)
+            .heap_word_observation_for_roots_with_placements(
+                lease,
+                &words,
+                post.heap_root_placements.as_deref(),
+                &post,
+            )
             .map_err(ProcessRegionCollectionFailure::Collection)?;
         let mut observation = self.observation().with_heap_words(visible);
         observation.fragment_words = fragment_words;
@@ -1349,10 +1357,31 @@ pub struct ProcessRegionPostCollection<'roots> {
     message_send_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
     message_receive_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
     queued_fragments: Option<AllocatorVec<ProcessRegionQueuedFragment<'roots>, OriginAllocator>>,
+    heap_root_placements:
+        Option<AllocatorVec<dreamvm_term::RegionSetHeapRootPlacement, OriginAllocator>>,
     literal_message_carriers:
         Option<AllocatorVec<ProcessRegionLiteralMessageCarrier<'roots>, OriginAllocator>>,
     literal_message_fragment_accounting:
         Option<ProcessRegionLiteralMessageFragmentAccounting<'roots>>,
+}
+
+impl dreamvm_term::RegionSetRetainedFragmentSource for ProcessRegionPostCollection<'_> {
+    fn retained_fragment_count(&self) -> usize {
+        self.queued_fragments
+            .as_ref()
+            .map_or(0, |fragments| fragments.len())
+    }
+
+    fn retained_fragment_span(
+        &self,
+        index: usize,
+    ) -> Option<&dreamvm_term::RegionSetLiteralAreaFragmentSpan> {
+        self.queued_fragments
+            .as_ref()?
+            .get(index)?
+            .source
+            .as_deref()
+    }
 }
 
 impl dreamvm_term::RegionSetLiteralMessageCarrierSource for ProcessRegionPostCollection<'_> {
@@ -1587,6 +1616,7 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             message_send_semantic_pair: None,
             message_receive_semantic_pair: None,
             queued_fragments: None,
+            heap_root_placements: None,
             literal_message_carriers: None,
             literal_message_fragment_accounting: None,
         }
@@ -1603,8 +1633,11 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
     pub fn with_queued_fragments(
         mut self,
         mut fragments: AllocatorVec<ProcessRegionQueuedFragment<'roots>, OriginAllocator>,
+        placements: Option<AllocatorVec<dreamvm_term::RegionSetHeapRootPlacement, OriginAllocator>>,
     ) -> Self {
         assert!(self.queued_fragments.is_none());
+        assert!(self.heap_root_placements.is_none());
+        self.heap_root_placements = placements;
         // Literal scans already used message order. Collection and its remap
         // use the same loan vector in root order, without a second index.
         fragments.sort_unstable_by_key(|fragment| fragment.payload_root_ordinal);
@@ -1635,6 +1668,14 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
         self.literal_message_carriers = Some(carriers);
         self.literal_message_fragment_accounting = Some(accounting);
         self
+    }
+
+    fn retained_fragment_root_selection(
+        &self,
+    ) -> Option<dreamvm_term::RegionSetCollectionRootSelection<'_>> {
+        self.heap_root_placements
+            .as_ref()
+            .map(|mask| dreamvm_term::RegionSetCollectionRootSelection::Placements(mask.as_slice()))
     }
 
     fn publish_retained_fragment_spans(
@@ -1710,6 +1751,7 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             message_send_semantic_pair: None,
             message_receive_semantic_pair: None,
             queued_fragments: None,
+            heap_root_placements: None,
             literal_message_carriers: None,
             literal_message_fragment_accounting: None,
         }
@@ -2177,11 +2219,12 @@ impl HeapParts<'_> {
         let mut selected_limits = None;
         let commit = self
             .region_set
-            .compact_stopped_roots_with_admitted_layout(
+            .compact_stopped_roots_with_admitted_layout_and_fragments(
                 lease,
                 kind,
                 &mut words,
-                excluded_roots,
+                post_collection.retained_fragment_root_selection(),
+                &post_collection,
                 |_| true,
                 |facts| {
                     let limits = select_collection_limits(before, facts);
@@ -2191,6 +2234,7 @@ impl HeapParts<'_> {
             )?
             .expect("unconditional original collection admission cannot defer");
         let limits = selected_limits.expect("the original marks select collection geometry once");
+        let committed_excluded = commit.report.excluded;
         self.finish_region_set_collection(
             lease,
             kind,
@@ -2226,7 +2270,7 @@ impl HeapParts<'_> {
                     excluded_roots,
                     started,
                 },
-                commit.report.excluded,
+                committed_excluded,
             ),
         )
     }
@@ -2242,7 +2286,7 @@ impl HeapParts<'_> {
         min_heap_size: usize,
         capacity: ProcessRegionCollectionCapacity,
         roots: &mut Rootset<'_>,
-        post_collection: ProcessRegionPostCollection<'_>,
+        mut post_collection: ProcessRegionPostCollection<'_>,
         yielding_map_capability: Option<
             &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
         >,
@@ -2252,10 +2296,12 @@ impl HeapParts<'_> {
         old_before: usize,
         heap_before: dreamvm_term::RegionSetHeapWordObservation,
         binary_young_before: usize,
-        commit: dreamvm_term::RegionSetCollectionCommit,
+        mut commit: dreamvm_term::RegionSetCollectionCommit,
         limits: SelectedCollectionLimits,
         admission: ProcessRegionMaxHeapAdmission,
     ) -> Result<RegionSetGcCommit, RegionSetCollectionRejection> {
+        post_collection
+            .publish_retained_fragment_spans(core::mem::take(&mut commit.retained_fragment_spans));
         self.policy.cold_collection_baseline_words = self.region_set.occupied_cold_record_words();
         self.policy.has_collected = true;
         roots.publish_rewritten(self.region_set, lease, words);
@@ -2410,32 +2456,35 @@ impl HeapParts<'_> {
                 let mut original_excluded = None;
                 let mut selected_limits = None;
                 let preliminary = request.max_heap.check_minor_before_full;
-                match self.region_set.compact_stopped_roots_with_admitted_layout(
-                    lease,
-                    request.kind,
-                    &mut words,
-                    excluded_roots,
-                    |excluded| {
-                        let mut phase_before = before;
-                        if preliminary {
-                            phase_before.request.kind = RegionSetCollectionKind::Minor;
-                        }
-                        let selected = collection_max_heap_admission(phase_before, excluded);
-                        let allow = !preliminary
-                            && request
-                                .max_heap
-                                .limit
-                                .is_none_or(|limit| selected.total_words <= limit);
-                        admission = Some(selected);
-                        original_excluded = Some(excluded);
-                        allow
-                    },
-                    |facts| {
-                        let limits = select_collection_limits(before, facts);
-                        selected_limits = Some(limits);
-                        limits.physical_young_floor(request.kind, facts)
-                    },
-                ) {
+                match self
+                    .region_set
+                    .compact_stopped_roots_with_admitted_layout_and_fragments(
+                        lease,
+                        request.kind,
+                        &mut words,
+                        post_collection.retained_fragment_root_selection(),
+                        &post_collection,
+                        |excluded| {
+                            let mut phase_before = before;
+                            if preliminary {
+                                phase_before.request.kind = RegionSetCollectionKind::Minor;
+                            }
+                            let selected = collection_max_heap_admission(phase_before, excluded);
+                            let allow = !preliminary
+                                && request
+                                    .max_heap
+                                    .limit
+                                    .is_none_or(|limit| selected.total_words <= limit);
+                            admission = Some(selected);
+                            original_excluded = Some(excluded);
+                            allow
+                        },
+                        |facts| {
+                            let limits = select_collection_limits(before, facts);
+                            selected_limits = Some(limits);
+                            limits.physical_young_floor(request.kind, facts)
+                        },
+                    ) {
                     Ok(Ok(commit)) => (
                         commit,
                         selected_limits
@@ -2487,16 +2536,19 @@ impl HeapParts<'_> {
                     ));
                 }
                 let mut selected_limits = None;
-                match self.region_set.resume_deferred_collection_with_layout(
-                    lease,
-                    &mut words,
-                    term,
-                    |facts| {
-                        let limits = select_collection_limits(before, facts);
-                        selected_limits = Some(limits);
-                        limits.physical_young_floor(request.kind, facts)
-                    },
-                ) {
+                match self
+                    .region_set
+                    .resume_deferred_collection_with_layout_and_fragments(
+                        lease,
+                        &mut words,
+                        term,
+                        &post_collection,
+                        |facts| {
+                            let limits = select_collection_limits(before, facts);
+                            selected_limits = Some(limits);
+                            limits.physical_young_floor(request.kind, facts)
+                        },
+                    ) {
                     Ok(commit) => (
                         commit,
                         selected_limits.expect("admitted deferred marks select geometry once"),

@@ -228,18 +228,33 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 (prior, PreparedSelectedProcessFlag::Plain(flag))
             }
-            dreamvm_process::SelectedProcessFlag::MessageQueueDataOffHeap(value) => (
-                Prior::Atom(erly_symbols::Atom::known(
+            dreamvm_process::SelectedProcessFlag::MessageQueueDataOffHeap(value) => {
+                let prior = Prior::Atom(erly_symbols::Atom::known(
                     if self.process().flags.message_queue_data_off_heap {
                         "off_heap"
                     } else {
                         "on_heap"
                     },
-                )),
-                PreparedSelectedProcessFlag::Plain(
-                    dreamvm_process::SelectedProcessFlag::MessageQueueDataOffHeap(value),
-                ),
-            ),
+                ));
+                let conversion = if value
+                    && !self.process().flags.message_queue_data_off_heap
+                    && !self
+                        .process()
+                        .has_pending_message_queue_data_conversion()
+                {
+                    Some(
+                        self.process_mut()
+                            .prepare_message_queue_data_conversion()
+                            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?,
+                    )
+                } else {
+                    None
+                };
+                (
+                    prior,
+                    PreparedSelectedProcessFlag::MessageQueueDataOffHeap { value, conversion },
+                )
+            }
             dreamvm_process::SelectedProcessFlag::Sensitive(value) => {
                 force_yield = true;
                 (
@@ -427,18 +442,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     flags.max_heap_size_error_logger = error_logger;
                     flags.max_heap_size_include_shared_binaries = include_shared_binaries;
                 }
-                Flag::MessageQueueDataOffHeap(value) => {
-                    self.process_mut().flags.message_queue_data_off_heap = value;
-                }
                 Flag::Sensitive(value) => self.process_mut().flags.sensitive = value,
                 Flag::Scheduler(_)
                 | Flag::ErrorHandler(_)
                 | Flag::MonitorNodes { .. }
                 | Flag::SaveCalls(_)
+                | Flag::MessageQueueDataOffHeap(_)
                 | Flag::MaxHeapSize { .. } => {
                     unreachable!("special selected process flags are prepared separately")
                 }
             },
+            PreparedSelectedProcessFlag::MessageQueueDataOffHeap { value, conversion } => {
+                let process = self.process_mut();
+                if let Some(conversion) = conversion {
+                    process.commit_message_queue_data_conversion(conversion);
+                }
+                process.flags.message_queue_data_off_heap = value;
+            }
         }
     }
 

@@ -1104,6 +1104,41 @@ pub struct PendingSystemCodeCheck {
     pub module: AtomIndex,
 }
 
+/// Frozen source-lane progress for one message-queue placement conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct MessageQueueDataConversionScanState {
+    /// Message ends captured when the original Inbox marker reaches service.
+    pub frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+    /// Lane-local entries whose placement copy has already committed.
+    pub cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+}
+
+/// Work available from the original message-queue conversion marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum MessageQueueDataConversionWork {
+    /// The latest request selected on-heap before this ordered transition ran.
+    Cancel,
+    /// Copy the next unconverted source prefix using this frozen cursor.
+    Copy(MessageQueueDataConversionScanState),
+}
+
+/// The existing ordered internal task that converts unread on-heap messages.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct PendingMessageQueueDataConversion {
+    /// `None` means the original Inbox marker has not reached service yet.
+    pub(crate) frontier: Option<[Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3]>,
+    pub(crate) cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+}
+
+/// Capacity and marker reserved before publishing the requested queue mode.
+#[doc(hidden)]
+pub struct PreparedMessageQueueDataConversion {
+    marker: crate::inbox::PreparedMessageQueueDataConversionMarker,
+}
+
 /// One accepted rootless system task in original target arrival order.
 #[derive(Debug)]
 #[doc(hidden)]
@@ -1116,6 +1151,8 @@ pub enum PendingInternalSystemTask {
     CodeCheck(PendingInternalSystemCodeCheck),
     /// Retired persistent literal area awaiting its original target operation.
     LiteralRelease(PendingPersistentLiteralRelease),
+    /// Requested off-heap mode waiting at its original Inbox position.
+    MessageQueueDataConversion(PendingMessageQueueDataConversion),
 }
 
 impl PendingInternalSystemTask {
@@ -1125,6 +1162,7 @@ impl PendingInternalSystemTask {
         match self {
             Self::CodeCheck(request) => request.public_predecessors,
             Self::LiteralRelease(request) => request.public_predecessors,
+            Self::MessageQueueDataConversion(_) => 0,
         }
     }
 
@@ -1132,6 +1170,10 @@ impl PendingInternalSystemTask {
         match self {
             Self::CodeCheck(request) => request.public_predecessors = count,
             Self::LiteralRelease(request) => request.public_predecessors = count,
+            Self::MessageQueueDataConversion(_) => assert_eq!(
+                count, 0,
+                "queue conversion has no public signal-task predecessors"
+            ),
         }
     }
 
@@ -1158,6 +1200,14 @@ impl PendingInternalSystemTask {
                 let _: &PersistentLiteralReleaseDependency = dependency;
                 let _: &PersistentLiteralReleaseNativePhase = native_phase;
                 let _: &usize = public_predecessors;
+            }
+            Self::MessageQueueDataConversion(request) => {
+                let _: &Option<[
+                    Option<dreamvm_term::RegionSetLiteralMessageOrdinal>;
+                    3
+                ]> = &request.frontier;
+                let _: &[Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3] =
+                    &request.cursors;
             }
         }
     }
@@ -6873,8 +6923,9 @@ impl Process {
         if self.try_attach_staged_down_tag(&mut front).is_err() {
             return crate::ResidentStagedFrontPreparation::Retry(front);
         }
-        let data_mode =
-            crate::InboxMessageDataMode::from_off_heap(self.flags.message_queue_data_off_heap);
+        let data_mode = crate::InboxMessageDataMode::from_off_heap(
+            self.effective_message_queue_data_off_heap(),
+        );
         self.inbox
             .prepare_selected_guarded_staged_publication(placeholder, front, data_mode)
     }
@@ -6910,8 +6961,9 @@ impl Process {
         placeholder: ExecutionWord,
         message: ResidentStagedMessage,
     ) -> Result<PreparedResidentInboxPublication, ResidentInboxPublicationPreparationError> {
-        let data_mode =
-            crate::InboxMessageDataMode::from_off_heap(self.flags.message_queue_data_off_heap);
+        let data_mode = crate::InboxMessageDataMode::from_off_heap(
+            self.effective_message_queue_data_off_heap(),
+        );
         self.inbox
             .prepare_resident_message_publication(placeholder, message, data_mode)
     }
@@ -7924,8 +7976,9 @@ impl Process {
                 has_trace_label,
             },
         });
-        let data_mode =
-            crate::InboxMessageDataMode::from_off_heap(self.flags.message_queue_data_off_heap);
+        let data_mode = crate::InboxMessageDataMode::from_off_heap(
+            self.effective_message_queue_data_off_heap(),
+        );
         let Ok(publication) = self
             .inbox
             .prepare_deferred_owned_arrival(id, priority, data_mode)
@@ -8279,8 +8332,9 @@ impl Process {
         if has_attached_fragment {
             self.inbox.try_reserve_next_matched_fragment_slot()?;
         }
-        let data_mode =
-            crate::InboxMessageDataMode::from_off_heap(self.flags.message_queue_data_off_heap);
+        let data_mode = crate::InboxMessageDataMode::from_off_heap(
+            self.effective_message_queue_data_off_heap(),
+        );
         self.inbox
             .reserve_resident_signal_fold_publication_with_data_mode(
                 request.generation,
@@ -10806,6 +10860,14 @@ impl Process {
             .next_signal_is_selected_internal_system_task(encode_fenced)
     }
 
+    /// Whether the ordered queue-mode conversion marker can start or resume.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn next_signal_is_selected_message_queue_conversion(&self, encode_fenced: bool) -> bool {
+        self.inbox
+            .next_signal_is_selected_message_queue_conversion(encode_fenced)
+    }
+
     /// Describe the target storage needed by the next selected monitor signal.
     #[must_use]
     #[doc(hidden)]
@@ -11834,6 +11896,180 @@ impl Process {
         })
     }
 
+    /// Effective sender placement includes a retained on-heap conversion.
+    /// The requested process flag remains the user-visible authority; this
+    /// derived value only prevents later arrivals from creating an uncovered
+    /// on-heap suffix while the accepted conversion is still pending.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn effective_message_queue_data_off_heap(&self) -> bool {
+        self.flags.message_queue_data_off_heap
+            || self.has_pending_message_queue_data_conversion()
+    }
+
+    /// Whether the existing internal-task FIFO owns a queue conversion.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn has_pending_message_queue_data_conversion(&self) -> bool {
+        self.rare_opt().is_some_and(|rare| {
+            rare.pending_internal_system_tasks.iter().any(|task| {
+                matches!(task, PendingInternalSystemTask::MessageQueueDataConversion(_))
+            })
+        })
+    }
+
+    /// Reserve the ordered continuation and task slot before changing the
+    /// requested mode. A failed admission leaves both the flag and Inbox
+    /// unchanged.
+    #[doc(hidden)]
+    pub fn prepare_message_queue_data_conversion(
+        &mut self,
+    ) -> Result<PreparedMessageQueueDataConversion, ()> {
+        if self.has_pending_message_queue_data_conversion() {
+            return Err(());
+        }
+        self.rare_mut()
+            .pending_internal_system_tasks
+            .try_reserve(1)
+            .map_err(|_| ())?;
+        let marker = self
+            .inbox
+            .try_prepare_message_queue_data_conversion_marker()?;
+        Ok(PreparedMessageQueueDataConversion { marker })
+    }
+
+    /// Commit the preadmitted ordered anchor and its sole task owner.
+    #[doc(hidden)]
+    pub fn commit_message_queue_data_conversion(
+        &mut self,
+        prepared: PreparedMessageQueueDataConversion,
+    ) {
+        assert!(
+            !self.has_pending_message_queue_data_conversion(),
+            "one process owns at most one active queue-mode conversion"
+        );
+        self.inbox
+            .commit_message_queue_data_conversion_marker(prepared.marker);
+        self.rare_mut()
+            .pending_internal_system_tasks
+            .push(PendingInternalSystemTask::MessageQueueDataConversion(
+                PendingMessageQueueDataConversion {
+                    frontier: None,
+                    cursors: [None; 3],
+                },
+            ));
+    }
+
+    /// Capture the lane frontier only after the ordered marker reaches service.
+    /// Earlier signals have then settled into their original message lanes.
+    #[doc(hidden)]
+    pub fn message_queue_data_conversion_work(
+        &mut self,
+        encode_fenced: bool,
+    ) -> Option<MessageQueueDataConversionWork> {
+        if !self
+            .inbox
+            .next_signal_is_selected_message_queue_conversion(encode_fenced)
+        {
+            return None;
+        }
+        let Some(rare) = self.rare_opt_mut() else {
+            panic!("the queue-mode marker retains its pending task owner");
+        };
+        if !matches!(
+            rare.pending_internal_system_tasks.first(),
+            Some(PendingInternalSystemTask::MessageQueueDataConversion(_))
+        ) {
+            // Earlier internal work remains ahead of the conversion in its
+            // existing FIFO. Its original marker stays installed meanwhile.
+            return None;
+        }
+        if !self.flags.message_queue_data_off_heap {
+            return Some(MessageQueueDataConversionWork::Cancel);
+        }
+        let frontier = self.inbox.literal_release_message_frontier();
+        let Some(PendingInternalSystemTask::MessageQueueDataConversion(request)) =
+            self.rare_opt_mut()
+                .and_then(|rare| rare.pending_internal_system_tasks.first_mut())
+        else {
+            unreachable!("the queue conversion remains first after its frontier read");
+        };
+        let frozen_frontier = *request.frontier.get_or_insert(frontier);
+        Some(MessageQueueDataConversionWork::Copy(
+            MessageQueueDataConversionScanState {
+                frontier: frozen_frontier,
+                cursors: request.cursors,
+            },
+        ))
+    }
+
+    /// Advance one lane cursor after its complete message and placement commit.
+    #[doc(hidden)]
+    pub fn commit_message_queue_data_conversion_cursor(
+        &mut self,
+        lane: dreamvm_term::RegionSetLiteralMessageLane,
+        ordinal: dreamvm_term::RegionSetLiteralMessageOrdinal,
+    ) {
+        let lane = match lane {
+            dreamvm_term::RegionSetLiteralMessageLane::SameOwner => 0,
+            dreamvm_term::RegionSetLiteralMessageLane::Priority => 1,
+            dreamvm_term::RegionSetLiteralMessageLane::Ordinary => 2,
+        };
+        let Some(PendingInternalSystemTask::MessageQueueDataConversion(request)) = self
+            .rare_opt_mut()
+            .and_then(|rare| rare.pending_internal_system_tasks.first_mut())
+        else {
+            panic!("conversion progress belongs to its original FIFO task");
+        };
+        let frontier = request
+            .frontier
+            .expect("conversion progress follows marker activation");
+        let cutoff = frontier[lane].expect("converted message belongs to the frozen prefix");
+        assert!(
+            ordinal.sequence() < cutoff.sequence()
+                || (ordinal.sequence() == cutoff.sequence() && ordinal.part() <= cutoff.part()),
+            "conversion progress cannot pass its original lane frontier"
+        );
+        request.cursors[lane] = Some(ordinal);
+    }
+
+    /// Select the next original message row in the conversion's frozen lane
+    /// prefixes. OffHeap rows are returned too so callers can advance over
+    /// them without repeatedly rescanning the same prefix.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn next_message_queue_data_conversion_candidate(
+        &self,
+        scan: MessageQueueDataConversionScanState,
+    ) -> Option<crate::InboxMessageConversionCandidate> {
+        self.inbox
+            .next_message_queue_conversion_candidate(scan.frontier, scan.cursors)
+    }
+
+    /// Retire the marker and its task only after completion or latest-mode
+    /// cancellation. Successfully converted entries remain OffHeap until an
+    /// actual OnHeap collection incorporates them.
+    #[doc(hidden)]
+    pub fn finish_message_queue_data_conversion(&mut self) {
+        let rare = self
+            .rare_opt()
+            .expect("the active queue conversion retains its rare owner");
+        assert!(matches!(
+            rare.pending_internal_system_tasks.first(),
+            Some(PendingInternalSystemTask::MessageQueueDataConversion(_))
+        ));
+        self.inbox.retire_message_queue_data_conversion_marker();
+        let removed = self
+            .rare_opt_mut()
+            .expect("the conversion task remains resident after marker retirement")
+            .pending_internal_system_tasks
+            .remove(0);
+        assert!(matches!(
+            removed,
+            PendingInternalSystemTask::MessageQueueDataConversion(_)
+        ));
+    }
+
     /// Whether selected introspection ingress awaits off-slot owner folding.
     #[must_use]
     #[doc(hidden)]
@@ -11966,7 +12202,8 @@ impl Process {
                     PendingInternalSystemTask::LiteralRelease(request) => {
                         Some(request.public_predecessors)
                     }
-                    PendingInternalSystemTask::CodeCheck(_) => None,
+                    PendingInternalSystemTask::CodeCheck(_)
+                    | PendingInternalSystemTask::MessageQueueDataConversion(_) => None,
                 })
                 .unwrap_or(rare.pending_system_code_checks.len())
         })
@@ -16491,3 +16728,7 @@ mod alias_entry_tests {
         assert!(entries.get_key_value(&foreign).is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "message_queue_data_conversion_tests.rs"]
+mod message_queue_data_conversion_tests;

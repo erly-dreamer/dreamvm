@@ -230,6 +230,7 @@ impl RegionSetOwner {
                         retirement_incident,
                         message_progress: message_progress.into_boxed_slice(),
                         budget_yield: true,
+                        retained_fragment_spans: Box::new([]),
                     });
                 }
                 continue;
@@ -382,6 +383,7 @@ impl RegionSetOwner {
                     retirement_incident,
                     message_progress: message_progress.into_boxed_slice(),
                     budget_yield: true,
+                    retained_fragment_spans: Box::new([]),
                 });
             }
         }
@@ -390,6 +392,7 @@ impl RegionSetOwner {
             retirement_incident,
             message_progress: message_progress.into_boxed_slice(),
             budget_yield: false,
+            retained_fragment_spans: Box::new([]),
         })
     }
 
@@ -700,6 +703,7 @@ impl RegionSetOwner {
                 retirement_incident,
                 message_progress: Box::new([]),
                 budget_yield: false,
+                retained_fragment_spans: Box::new([]),
             }),
             Ok(Err(mut failure)) => {
                 failure.retirement_incident |= retirement_incident;

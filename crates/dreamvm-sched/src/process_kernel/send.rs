@@ -902,12 +902,10 @@ pub(crate) fn commit_owner_local_alias_copy(
                     let Some(stack_words) = stopped_stack_words else {
                         return (false, false);
                     };
-                    let incoming = target.incoming_message_allocation(
-                        !peer.flags.message_queue_data_off_heap,
-                        stack_words,
-                    );
+                    let off_heap = peer.effective_message_queue_data_off_heap();
+                    let incoming = target.incoming_message_allocation(!off_heap, stack_words);
                     let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-                        peer.flags.message_queue_data_off_heap,
+                        off_heap,
                     );
                     if !ready {
                         return (false, false);
@@ -999,7 +997,7 @@ fn try_dispatcher_self_send(
         return Outcome::Miss;
     }
     let process = resident.process_mut();
-    if process.flags.message_queue_data_off_heap
+    if process.effective_message_queue_data_off_heap()
         || process.has_selected_receive_trace_holder()
         || process.has_pending_signals()
         || process.trap_wants_mailbox
@@ -1037,7 +1035,7 @@ fn try_dispatcher_self_send(
     }
     let placeholder = source.nil();
     let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-        process.flags.message_queue_data_off_heap,
+        process.effective_message_queue_data_off_heap(),
     );
     let accepted = source
         .with_term_ref(message, |term| {
@@ -1111,10 +1109,8 @@ pub(crate) fn commit_owner_local_send_copy(
                 let Some(stack_words) = stopped_stack_words else {
                     return (false, false);
                 };
-                let incoming = target.incoming_message_allocation(
-                    !peer.flags.message_queue_data_off_heap,
-                    stack_words,
-                );
+                let off_heap = peer.effective_message_queue_data_off_heap();
+                let incoming = target.incoming_message_allocation(!off_heap, stack_words);
                 let placeholder = target.nil();
                 let direct = peer.with_empty_owner_local_arrival_frontier(|peer| {
                     match try_commit_owner_local_direct_message(
@@ -1157,7 +1153,7 @@ pub(crate) fn commit_owner_local_send_copy(
                     priority,
                     dreamvm_resources::SelectedMessageFrom::Process(sender.clone()),
                     dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-                        peer.flags.message_queue_data_off_heap,
+                        off_heap,
                     ),
                 ) else {
                     return (false, false);
@@ -1302,7 +1298,7 @@ pub(crate) fn try_commit_owner_local_direct_message(
         return OwnerLocalDirectMessageAttempt::Ineligible;
     }
     let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-        process.flags.message_queue_data_off_heap,
+        process.effective_message_queue_data_off_heap(),
     );
     let mut prepared =
         match process

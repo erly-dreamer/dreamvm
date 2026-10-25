@@ -123,6 +123,10 @@ pub(crate) enum PreparedSelectedProcessFlag {
         nomination: Option<DreamPid>,
     },
     Plain(dreamvm_process::SelectedProcessFlag),
+    MessageQueueDataOffHeap {
+        value: bool,
+        conversion: Option<dreamvm_process::PreparedMessageQueueDataConversion>,
+    },
     ErrorHandler(dreamvm_term::AtomIndex),
     MonitorNodes {
         enabled: bool,

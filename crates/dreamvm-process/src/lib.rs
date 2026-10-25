@@ -198,7 +198,9 @@ pub use inbox::{Inbox, StagedEntry, StagedSignal};
 #[doc(hidden)]
 pub use inbox::{InboxFragmentRootAuthority, InboxRootKind};
 #[doc(hidden)]
-pub use inbox::{InboxLiteralMessageCarrier, InboxMessageDataMode};
+pub use inbox::{
+    InboxLiteralMessageCarrier, InboxMessageConversionCandidate, InboxMessageDataMode,
+};
 
 #[doc(hidden)]
 pub use inbox::{
@@ -274,8 +276,10 @@ pub use pid_route::{PidRouteRelation, RoutedPidSignal, RoutedPidSignalError};
 #[doc(hidden)]
 pub use process::{
     PendingInternalSystemCodeCheck, PendingInternalSystemTask, PendingPersistentLiteralRelease,
-    PersistentLiteralReleaseDependency, PersistentLiteralReleaseNativePhase,
-    PersistentLiteralReleaseScanState, PreparedInternalSystemCodeChecks,
+    MessageQueueDataConversionScanState, MessageQueueDataConversionWork,
+    PendingMessageQueueDataConversion, PersistentLiteralReleaseDependency,
+    PersistentLiteralReleaseNativePhase, PersistentLiteralReleaseScanState,
+    PreparedInternalSystemCodeChecks, PreparedMessageQueueDataConversion,
 };
 
 #[doc(hidden)]

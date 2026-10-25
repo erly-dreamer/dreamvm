@@ -1004,6 +1004,14 @@ pub(crate) enum DeferredMessageTermBuildRootMapRejection {
     Map(TermBuildRootMapRejection),
 }
 
+/// Failure binding one prepared mailbox candidate to the admitted categories.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MessageTermBuildRootMapRejection {
+    OrdinalOutOfRange,
+    Allocation,
+    Map(TermBuildRootMapRejection),
+}
+
 /// Why continuation-local yielding roots could not join the complete
 /// category-major inventory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2357,6 +2365,9 @@ pub(crate) struct RootInventory<'roots> {
     argument_register_count: Option<usize>,
     stack_semantic_words: usize,
     literal_area_fragment_roots: LiteralAreaFragmentRoots<'roots>,
+    retain_off_heap_messages: bool,
+    heap_root_placements:
+        Option<AllocatorVec<dreamvm_term::RegionSetHeapRootPlacement, OriginAllocator>>,
     literal_message_carriers: Option<
         AllocatorVec<dreamvm_gc::ProcessRegionLiteralMessageCarrier<'roots>, OriginAllocator>,
     >,
@@ -6198,6 +6209,7 @@ impl<'roots> RootInventory<'roots> {
         let (lifecycle, x_extent, y_extent) = scope.metadata();
         let argument_register_count = scope.argument_register_prefix();
         let stack_semantic_words = scope.otp_stack_scan_words();
+        let retain_off_heap_messages = scope.process.process.flags.message_queue_data_off_heap;
         let (mbuf_fragment_count, matched_fragment_count) =
             scope.process.process.literal_area_fragment_span_counts();
         let mut literal_area_fragment_roots = LiteralAreaFragmentRoots::new(mbuf_fragment_count)?;
@@ -6246,6 +6258,60 @@ impl<'roots> RootInventory<'roots> {
         let zero_categories = zero_roots.categories();
         let verified = seal.finish(lifecycle, x_extent, y_extent, zero_categories)?;
         let (adapter, ranges, report) = CollectorRootsetAdapter::from_verified(verified);
+        let mut heap_root_placements =
+            None::<AllocatorVec<dreamvm_term::RegionSetHeapRootPlacement, OriginAllocator>>;
+        for fragment in &mut literal_area_fragment_roots.mbuf {
+            use dreamvm_gc::ProcessRegionQueuedFragmentKind as Kind;
+            let (payload_category, label_category) = match fragment.kind {
+                Kind::Message => (RootCategory::InboxMessage, RootCategory::InboxSeqTraceLabel),
+                Kind::AliasSignal => (
+                    RootCategory::InboxSignalAliasMessage,
+                    RootCategory::InboxSignalAliasSeqTraceLabel,
+                ),
+                Kind::DeferredSignal => (
+                    RootCategory::DeferredMessage,
+                    RootCategory::InboxSignalSeqTraceLabel,
+                ),
+                Kind::FoldedAliasSignal => (
+                    RootCategory::ResidentSignalFold,
+                    RootCategory::ResidentSignalFold,
+                ),
+            };
+            let payloads = ranges.ranges[payload_category.index()];
+            assert!(fragment.payload_root_ordinal < payloads.len);
+            fragment.payload_root_ordinal += payloads.start;
+            if let Some(label) = &mut fragment.label_root_ordinal {
+                let labels = ranges.ranges[label_category.index()];
+                assert!(*label < labels.len);
+                *label += labels.start;
+            }
+            let retained = fragment.kind != dreamvm_gc::ProcessRegionQueuedFragmentKind::Message
+                || (retain_off_heap_messages && fragment.off_heap);
+            if heap_root_placements.is_none() {
+                let mut placements = AllocatorVec::new_in(capture_allocator());
+                placements
+                    .try_reserve_exact(adapter.roots.len())
+                    .map_err(|_| RootInventoryAdmissionError::Allocation)?;
+                placements.resize(
+                    adapter.roots.len(),
+                    dreamvm_term::RegionSetHeapRootPlacement::Ordinary,
+                );
+                heap_root_placements = Some(placements);
+            }
+            let placements = heap_root_placements
+                .as_mut()
+                .expect("attached fragments have root placements");
+            let placement = if retained {
+                dreamvm_term::RegionSetHeapRootPlacement::OffHeap
+            } else {
+                dreamvm_term::RegionSetHeapRootPlacement::OnHeapFragment
+            };
+            placements[fragment.payload_root_ordinal] = placement;
+            if let Some(label) = fragment.label_root_ordinal {
+                placements[label] = placement;
+            }
+        }
+
         #[cfg(not(feature = "test-observability"))]
         let _ = report;
         Ok(Self {
@@ -6255,6 +6321,8 @@ impl<'roots> RootInventory<'roots> {
             argument_register_count,
             stack_semantic_words,
             literal_area_fragment_roots,
+            retain_off_heap_messages,
+            heap_root_placements,
             literal_message_carriers,
             #[cfg(feature = "test-observability")]
             report,
@@ -6301,6 +6369,35 @@ impl<'roots> RootInventory<'roots> {
             label_count, labels.len,
             "the original message traversal covers every verified live label"
         );
+    }
+
+    /// Bind one original message candidate only when its copy needs the
+    /// complete-root growth path. Fitting copies use their current source loan.
+    pub(crate) fn message_term_build_root_map(
+        &self,
+        payload_ordinal: usize,
+        label_ordinal: Option<usize>,
+    ) -> Result<TermBuildRootMap, MessageTermBuildRootMapRejection> {
+        let payload = self
+            .category_global_ordinal(RootCategory::InboxMessage, payload_ordinal)
+            .ok_or(MessageTermBuildRootMapRejection::OrdinalOutOfRange)?;
+        let label = label_ordinal
+            .map(|ordinal| {
+                self.category_global_ordinal(RootCategory::InboxSeqTraceLabel, ordinal)
+                    .ok_or(MessageTermBuildRootMapRejection::OrdinalOutOfRange)
+            })
+            .transpose()?;
+        let mut ordinals = Vec::new();
+        ordinals
+            .try_reserve_exact(1 + usize::from(label.is_some()))
+            .map_err(|_| MessageTermBuildRootMapRejection::Allocation)?;
+        ordinals.push(payload);
+        ordinals.extend(label);
+        TermBuildRootMap::from_complete_inventory_ordinals(
+            self.adapter.roots.len(),
+            ordinals.into_boxed_slice(),
+        )
+        .map_err(MessageTermBuildRootMapRejection::Map)
     }
 
     /// Convert the original message inventory into the still-live portion of
@@ -6430,6 +6527,8 @@ impl<'roots> RootInventory<'roots> {
             argument_register_count: _,
             stack_semantic_words: _,
             literal_area_fragment_roots,
+            retain_off_heap_messages,
+            heap_root_placements,
             literal_message_carriers,
             #[cfg(feature = "test-observability")]
                 report: _,
@@ -6515,36 +6614,10 @@ impl<'roots> RootInventory<'roots> {
         let payload_range = ranges.ranges[RootCategory::InboxMessage.index()];
         let mut fragments = literal_area_fragment_roots.mbuf;
         fragments.retain(|fragment| {
-            fragment.off_heap
+            (retain_off_heap_messages && fragment.off_heap)
                 || fragment.kind != dreamvm_gc::ProcessRegionQueuedFragmentKind::Message
         });
-        for fragment in &mut fragments {
-            use dreamvm_gc::ProcessRegionQueuedFragmentKind as Kind;
-            let (payload_category, label_category) = match fragment.kind {
-                Kind::Message => (RootCategory::InboxMessage, RootCategory::InboxSeqTraceLabel),
-                Kind::AliasSignal => (
-                    RootCategory::InboxSignalAliasMessage,
-                    RootCategory::InboxSignalAliasSeqTraceLabel,
-                ),
-                Kind::DeferredSignal => (
-                    RootCategory::DeferredMessage,
-                    RootCategory::InboxSignalSeqTraceLabel,
-                ),
-                Kind::FoldedAliasSignal => (
-                    RootCategory::ResidentSignalFold,
-                    RootCategory::ResidentSignalFold,
-                ),
-            };
-            let payloads = ranges.ranges[payload_category.index()];
-            assert!(fragment.payload_root_ordinal < payloads.len);
-            fragment.payload_root_ordinal += payloads.start;
-            if let Some(label) = &mut fragment.label_root_ordinal {
-                let labels = ranges.ranges[label_category.index()];
-                assert!(*label < labels.len);
-                *label += labels.start;
-            }
-        }
-        post_collection = post_collection.with_queued_fragments(fragments);
+        post_collection = post_collection.with_queued_fragments(fragments, heap_root_placements);
         if let Some(carriers) = literal_message_carriers {
             post_collection = post_collection.with_literal_message_carriers(
                 carriers,

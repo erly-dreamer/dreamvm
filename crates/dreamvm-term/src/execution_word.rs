@@ -206,6 +206,7 @@ pub use region_set::{
     RegionSetBinarySizeInteger, RegionSetBoundedMapProjection, RegionSetCollectionCommit,
     RegionSetCollectionExcludedReachability, RegionSetCollectionKind,
     RegionSetCollectionMarkedFacts, RegionSetCollectionRejection, RegionSetCollectionRootRange,
+    RegionSetCollectionRootSelection,
     RegionSetDeferredCollection, RegionSetDetachedMailboxCohort, RegionSetDetachedMessageCommit,
     RegionSetDetachedTermDetachRejection, RegionSetEtfEncodeIdentity, RegionSetEtfEncodeMapCursor,
     RegionSetEtfEncodeOutputSource, RegionSetEtfEncodeValue, RegionSetFragmentDetachCancellation,
@@ -216,12 +217,13 @@ pub use region_set::{
     RegionSetFragmentInstallFailure, RegionSetFragmentInstallRejection,
     RegionSetFragmentInstallReport, RegionSetFragmentInstallVHeapBase,
     RegionSetFunEnvironmentProjectionRejection, RegionSetFunMetadata, RegionSetGraphCopyCommitLoan,
-    RegionSetHeapWordObservation, RegionSetImportedTermBuildCommit,
+    RegionSetHeapRootPlacement, RegionSetHeapWordObservation, RegionSetImportedTermBuildCommit,
     RegionSetIncomingMessageAllocation, RegionSetInlineMapKey, RegionSetInlineMapQuery,
     RegionSetIntegerSignMagnitude, RegionSetListItem, RegionSetListVisit,
     RegionSetLiteralAreaFragmentScan, RegionSetLiteralAreaFragmentSpan, RegionSetLiteralAreaGcNeed,
     RegionSetLiteralAreaGcNeedRootSource, RegionSetLiteralAreaGcNeedRootSpan,
     RegionSetLiteralMessageBudget, RegionSetLiteralMessageCarrierSource,
+    RegionSetRetainedFragmentSource,
     RegionSetLiteralMessageCopyFailure, RegionSetLiteralMessageLane,
     RegionSetLiteralMessageOrdinal, RegionSetLiteralMessageProgress, RegionSetLiteralMessageRoots,
     RegionSetLiteralReleaseCommit, RegionSetMapLookupRejection, RegionSetMapUpdatePointCommit,
@@ -448,7 +450,7 @@ impl DirectReference {
 
 /// Structurally decoded external owner-relative reference.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ExternalReference {
     kind: ExternalKind,
     owner_slot: u32,

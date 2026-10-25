@@ -227,6 +227,120 @@ impl RegionSetLiteralAreaFragmentSpan {
             .map(Self)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)
     }
+
+    /// Prepare this carrier's replacement coordinates from the same physical
+    /// collection plan that writes the candidate. Each original component
+    /// remains a separate hfrag boundary. Cold slots may move in any order.
+    pub(super) fn prepare_collection_remap(
+        &self,
+        source: &LiveB5Source<'_>,
+        destination: &RegionSetCore,
+        collection: &B5CollectionPlan,
+    ) -> Result<Self, B5RelocationRejection> {
+        if source.marker().generation() != self.owner_generation()
+            || source.core.layout_generation != self.layout_generation()
+        {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        visit_fragment_allocations(source, self, |error| error, |_| Ok(()))?;
+        let retained = collection.retained_fragments.as_ref();
+        let mut additional = BuildVec::new_in(capture_allocator());
+        additional
+            .try_reserve_exact(self.component_count() - 1)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        let mut cold_loci = BuildVec::new_in(capture_allocator());
+        cold_loci
+            .try_reserve_exact(self.cold_loci().len())
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        let mut first = None;
+        for component in self.components() {
+            let mut source_index = component.direct_start;
+            let mut direct_start = None;
+            let mut direct_end = 0;
+            while source_index < component.direct_end {
+                let retained =
+                    retained.ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                let end = super::direct_object_end(source, DirectSpace::Young, source_index)?;
+                if end > component.direct_end
+                    || source_index < retained.source_start
+                    || source_index >= retained.source_end
+                {
+                    return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                }
+                let mapped =
+                    retained.destination_by_source_start[source_index - retained.source_start];
+                if mapped == COLLECTION_UNMAPPED
+                    || direct_start.is_some_and(|_| mapped != direct_end)
+                {
+                    return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                }
+                direct_start.get_or_insert(mapped);
+                direct_end = mapped
+                    .checked_add(end - source_index)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                source_index = end;
+            }
+            for &(source_slot, generation) in self
+                .cold_loci()
+                .get(component.cold_start..component.cold_end)
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?
+            {
+                if source.slot(source_slot)?.generation != generation
+                    || collection.retained_fragment_cold.get(source_slot).copied() != Some(1)
+                {
+                    return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                }
+                let destination_slot = *collection
+                    .cold
+                    .destination_by_source_slot
+                    .get(source_slot)
+                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                if destination_slot == COLLECTION_UNMAPPED {
+                    return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                }
+                cold_loci.push((
+                    destination_slot,
+                    *collection
+                        .cold
+                        .destination_generations
+                        .get(destination_slot)
+                        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+                ));
+            }
+            let mapped = FragmentSpanComponent {
+                direct_start: direct_start.unwrap_or(0),
+                direct_end: if direct_start.is_some() {
+                    direct_end
+                } else {
+                    0
+                },
+                cold_start: component.cold_start,
+                cold_end: component.cold_end,
+            };
+            if first.is_none() {
+                first = Some(mapped);
+            } else {
+                additional.push(mapped);
+            }
+        }
+        let first = first.ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+        let additional_components = finish_exact_build_box(additional, self.component_count() - 1)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        let cold_loci = finish_exact_build_box(cold_loci, self.cold_loci().len())
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        let data = RegionSetLiteralAreaFragmentSpanData {
+            owner_generation: destination.marker.generation(),
+            layout_generation: destination.layout_generation,
+            direct_start: first.direct_start,
+            direct_end: first.direct_end,
+            first_cold_end: first.cold_end,
+            additional_components,
+            cold_loci,
+        };
+        ControlBox::try_new_in(data, allocator_api2::alloc::Global)
+            .map(Self)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)
+    }
 }
 
 /// Exact semantic extent and area-reference result for one attached fragment.
@@ -274,6 +388,41 @@ pub trait RegionSetLiteralAreaGcNeedRootSource {
         _ordinal: usize,
     ) -> Option<(&RegionSetLiteralAreaFragmentSpan, usize)> {
         None
+    }
+}
+
+/// Exact attached Fragment allocations that remain outside the process heap
+/// through this collection. The caller selects carriers from their committed
+/// placement and mailbox policy before lending the existing receipt vector.
+/// This physical source is independent of the semantic GC-need scan.
+#[doc(hidden)]
+pub trait RegionSetRetainedFragmentSource {
+    /// Number of selected attached carrier receipts in publication order.
+    fn retained_fragment_count(&self) -> usize;
+
+    /// Borrow the exact receipt at one selected carrier position.
+    fn retained_fragment_span(&self, index: usize) -> Option<&RegionSetLiteralAreaFragmentSpan>;
+}
+
+pub(super) struct NoRetainedFragments;
+
+impl RegionSetRetainedFragmentSource for NoRetainedFragments {
+    fn retained_fragment_count(&self) -> usize {
+        0
+    }
+
+    fn retained_fragment_span(&self, _index: usize) -> Option<&RegionSetLiteralAreaFragmentSpan> {
+        None
+    }
+}
+
+impl RegionSetRetainedFragmentSource for Box<[RegionSetLiteralAreaFragmentSpan]> {
+    fn retained_fragment_count(&self) -> usize {
+        self.len()
+    }
+
+    fn retained_fragment_span(&self, index: usize) -> Option<&RegionSetLiteralAreaFragmentSpan> {
+        self.as_ref().get(index)
     }
 }
 

@@ -684,7 +684,7 @@ impl ProcessKernel {
                     return Err(ResidentMailboxPublicationFailure::RootInventory);
                 }
                 let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-                    process.flags.message_queue_data_off_heap,
+                    process.effective_message_queue_data_off_heap(),
                 );
                 let mut reservation = match monitor_down {
                     Some(reference) => process
@@ -724,7 +724,7 @@ impl ProcessKernel {
 
                 let destination = process.pid.clone();
                 let incoming_message_allocation = heap_scope
-                    .incoming_message_allocation(!process.flags.message_queue_data_off_heap, 0);
+                    .incoming_message_allocation(!process.effective_message_queue_data_off_heap(), 0);
                 let plan = RootCountPlan::rust_host(process);
                 let authorities = RustHostResidentRootAuthorities {
                     state: state_roots,

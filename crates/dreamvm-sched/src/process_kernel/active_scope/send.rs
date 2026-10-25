@@ -854,7 +854,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return false;
                         };
                         let incoming = target.incoming_message_allocation(
-                            !peer.flags.message_queue_data_off_heap,
+                            !peer.effective_message_queue_data_off_heap(),
                             stack_words,
                         );
                         let Some((locator, batch)) = peer.inbox.prepare_same_owner_arrival(
@@ -862,7 +862,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             priority,
                             from,
                             dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-                                peer.flags.message_queue_data_off_heap,
+                                peer.effective_message_queue_data_off_heap(),
                             ),
                         ) else {
                             return false;

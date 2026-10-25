@@ -666,7 +666,7 @@ impl ProcessKernel {
                                 let incoming_message_allocation =
                                     matches!(&publication, PrevalidatedResidentStagedPublication::Message(_))
                                         .then(|| heap_scope.incoming_message_allocation(
-                                            !resident.process().flags.message_queue_data_off_heap,
+                                            !resident.process().effective_message_queue_data_off_heap(),
                                             task.interp.stack_words,
                                         ))
                                         .flatten();
@@ -897,7 +897,7 @@ impl ProcessKernel {
                                     let incoming_message_allocation =
                                         matches!(&publication, PrevalidatedResidentStagedPublication::Message(_))
                                             .then(|| heap_scope.incoming_message_allocation(
-                                                !process.flags.message_queue_data_off_heap,
+                                                !process.effective_message_queue_data_off_heap(),
                                                 0,
                                             ))
                                             .flatten();
@@ -1188,7 +1188,7 @@ impl ProcessKernel {
                                     let incoming_message_allocation =
                                         matches!(&publication, PrevalidatedResidentStagedPublication::Message(_))
                                             .then(|| heap_scope.incoming_message_allocation(
-                                                !process.flags.message_queue_data_off_heap,
+                                                !process.effective_message_queue_data_off_heap(),
                                                 0,
                                             ))
                                             .flatten();

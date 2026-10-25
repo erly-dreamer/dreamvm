@@ -2338,6 +2338,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     owner,
                     source: LiveRegionSemanticStorage::Borrowed(opened),
                     root: parent_word,
+                    direct_hamt_pair_cache: std::cell::RefCell::new(HashMap::new()),
                     wire_identity: std::cell::OnceCell::from(Ok(identity.clone())),
                 };
                 let project_parent = || {
@@ -2671,6 +2672,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                     owner,
                                     source: LiveRegionSemanticStorage::Borrowed(opened),
                                     root: sibling_parent_word,
+                                    direct_hamt_pair_cache: std::cell::RefCell::new(HashMap::new()),
                                     wire_identity: std::cell::OnceCell::from(Ok(identity.clone())),
                                 };
                                 let (parent, _) =

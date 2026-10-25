@@ -7350,6 +7350,7 @@ fn complete_internal_system_task_on_exit(
             // destroyed the process heap.
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(request)))
         }
+        PendingInternalSystemTask::MessageQueueDataConversion(_) => Ok(()),
     }
 }
 

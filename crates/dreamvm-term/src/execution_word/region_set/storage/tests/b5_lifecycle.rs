@@ -1377,11 +1377,13 @@ fn b5_owner_moves_across_threads_with_all_admitted_storage() {
             roots,
             report,
             retirement_incident,
+            retained_fragment_spans,
         } = owner
             .collect_stopped(roots)
             .ok()
             .expect("the moved owner collects its complete admitted graph");
         assert_eq!(retirement_incident, None);
+        assert!(retained_fragment_spans.is_empty());
         assert_eq!(
             report.reachable_descriptors,
             DescriptorRecordKind::ALL[1..].len() - 1
@@ -3082,17 +3084,19 @@ fn collection_exclusion_accepts_empty_ranges_and_rejects_invalid_ranges_before_w
     let original = roots.clone();
 
     assert_eq!(
-        owner.compact_stopped_roots_with_excluded_range(
-            &domain.lease,
-            RegionSetCollectionKind::Full,
-            &mut roots,
-            Some(RegionSetCollectionRootRange::new(1, 1)),
-        ),
-        Err(RegionSetCollectionRejection::RootRange {
+        owner
+            .compact_stopped_roots_with_excluded_range(
+                &domain.lease,
+                RegionSetCollectionKind::Full,
+                &mut roots,
+                Some(RegionSetCollectionRootRange::new(1, 1)),
+            )
+            .unwrap_err(),
+        RegionSetCollectionRejection::RootRange {
             start: 1,
             len: 1,
             roots: 1,
-        })
+        }
     );
     assert_eq!(roots, original, "range rejection cannot rewrite a root");
 

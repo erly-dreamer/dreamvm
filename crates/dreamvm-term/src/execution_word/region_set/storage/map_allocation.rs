@@ -385,6 +385,116 @@ pub(super) struct DirectHamtPointRoute {
     path_len: usize,
 }
 
+/// Source-free progress for sequential resident HAMT iteration.
+///
+/// The cursor retains child ordinals only. Each step requalifies the current
+/// root and follows those ordinals through its typed links, so a scheduler may
+/// retain this value across collection without keeping process coordinates or
+/// private execution words alive.
+pub(super) struct DirectHamtPairCursor {
+    path: [usize; 17],
+    next_child: [usize; 17],
+    depth: usize,
+    emitted: usize,
+    map_size: usize,
+    finished: bool,
+}
+
+impl DirectHamtPairCursor {
+    pub(super) const fn new(map_size: usize) -> Self {
+        Self {
+            path: [0; 17],
+            next_child: [0; 17],
+            depth: 0,
+            emitted: 0,
+            map_size,
+            finished: false,
+        }
+    }
+
+    /// Return the next key/value pair from a freshly qualified public head.
+    pub(super) fn next_pair(
+        &mut self,
+        source: &LiveB5Source<'_>,
+        root: DirectHamtNodeRef,
+    ) -> Result<Option<[ExecutionWord; 2]>, B5RelocationRejection> {
+        if self.finished {
+            return Ok(None);
+        }
+        if !matches!(
+            node_kind(root),
+            DirectMapAllocationKind::HamtHead { map_size, .. } if map_size == self.map_size
+        ) {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+
+        loop {
+            let mut parent = root;
+            for path_index in 0..self.depth {
+                parent = direct_hamt_child(source, parent, self.path[path_index])?;
+            }
+            let child_count = match node_kind(parent) {
+                DirectMapAllocationKind::HamtHead { bitmap, .. }
+                | DirectMapAllocationKind::Bitmap { bitmap } => bitmap.count_ones() as usize,
+                DirectMapAllocationKind::Collision { entry_count } => entry_count,
+                DirectMapAllocationKind::Leaf | DirectMapAllocationKind::FlatMap { .. } => {
+                    return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                }
+            };
+
+            if self.next_child[self.depth] >= child_count {
+                if self.depth == 0 {
+                    self.finished = true;
+                    if self.emitted != self.map_size {
+                        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                    }
+                    return Ok(None);
+                }
+                self.depth -= 1;
+                continue;
+            }
+
+            let ordinal = self.next_child[self.depth];
+            self.next_child[self.depth] = ordinal
+                .checked_add(1)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            let child = direct_hamt_child(source, parent, ordinal)?;
+            match node_kind(child) {
+                DirectMapAllocationKind::Leaf => {
+                    if self.emitted >= self.map_size {
+                        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                    }
+                    self.emitted = self
+                        .emitted
+                        .checked_add(1)
+                        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                    return direct_hamt_leaf_pair(source, child).map(Some);
+                }
+                DirectMapAllocationKind::Bitmap { .. }
+                | DirectMapAllocationKind::Collision { .. } => {
+                    let child_depth = self
+                        .depth
+                        .checked_add(1)
+                        .filter(|depth| *depth < self.path.len())
+                        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                    match node_kind(child) {
+                        DirectMapAllocationKind::Bitmap { .. } if child_depth < 16 => {}
+                        DirectMapAllocationKind::Collision { .. } if child_depth == 16 => {}
+                        _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
+                    }
+                    self.path[self.depth] = ordinal;
+                    self.next_child[child_depth] = 0;
+                    self.depth = child_depth;
+                }
+                DirectMapAllocationKind::FlatMap { .. }
+                | DirectMapAllocationKind::HamtHead { .. } => {
+                    return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct DirectHamtPathStep {
     pub(super) parent: DirectHamtNodeRef,
@@ -435,7 +545,7 @@ pub(super) enum DirectHamtPointTerminal {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum DirectHamtNodeRef {
     Process {
         space: DirectSpace,
@@ -526,6 +636,15 @@ impl DirectHamtPointRoute {
             }
         }
     }
+
+    pub(super) fn candidate_value(
+        &self,
+        source: &LiveB5Source<'_>,
+        candidate: usize,
+    ) -> Result<ExecutionWord, B5RelocationRejection> {
+        let leaf = self.candidate_leaf(source, candidate)?;
+        direct_hamt_leaf_pair(source, leaf).map(|pair| pair[1])
+    }
 }
 
 /// Rebuild the exact nibble path from a public direct Hamt head. Private nodes
@@ -541,11 +660,59 @@ pub(super) fn direct_hamt_point_route(
     if !matches!(root.kind(), DirectMapAllocationKind::HamtHead { .. }) || root.is_private() {
         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
     }
-    let mut node = DirectHamtNodeRef::Process {
-        space: root_space,
-        start: root_start,
-        kind: root.kind(),
+    direct_hamt_point_route_from_node(
+        source,
+        DirectHamtNodeRef::Process {
+            space: root_space,
+            start: root_start,
+            kind: root.kind(),
+        },
+        hash,
+    )
+}
+
+pub(super) fn direct_hamt_point_route_from_node(
+    source: &LiveB5Source<'_>,
+    root: DirectHamtNodeRef,
+    hash: MapKeyHash64,
+) -> Result<DirectHamtPointRoute, B5RelocationRejection> {
+    let root_kind = match root {
+        DirectHamtNodeRef::Process { space, start, kind } => {
+            let view = DirectMapAllocationView::at(source, space, start)?
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+            if view.kind() != kind || view.is_private() {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            view.kind()
+        }
+        DirectHamtNodeRef::LiteralArea {
+            reference,
+            generation,
+            kind,
+        } => {
+            let location = node_location(root);
+            let (slot, _) = source.literal_area_binding(reference, location)?;
+            if slot.generation != generation
+                || !matches!(kind, DirectMapAllocationKind::HamtHead { .. })
+            {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            let public_kind = LiteralAreaMapAllocationView::public_value_kind(
+                source,
+                reference,
+                location,
+            )?
+            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+            if public_kind != kind {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            kind
+        }
     };
+    if !matches!(root_kind, DirectMapAllocationKind::HamtHead { .. }) {
+        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+    }
+    let mut node = root;
     let mut depth = 0_usize;
     let mut path = [None; 16];
     loop {
@@ -1152,67 +1319,83 @@ impl<'a> DirectHamtPointBuilder<'a> {
     }
 }
 
-fn direct_hamt_child(
+pub(super) fn direct_hamt_child(
     source: &LiveB5Source<'_>,
     node: DirectHamtNodeRef,
     ordinal: usize,
 ) -> Result<DirectHamtNodeRef, B5RelocationRejection> {
-    let mut selected = None;
-    let mut seen = 0_usize;
-    let mut visit = |field| {
-        if seen == ordinal {
-            if let DirectMapAllocationField::PrivateMapLink { target, .. } = field {
-                selected = Some(target);
+    let child_offset = match node_kind(node) {
+        DirectMapAllocationKind::HamtHead { bitmap, .. }
+        | DirectMapAllocationKind::Bitmap { bitmap } => {
+            let child_count = bitmap.count_ones() as usize;
+            if ordinal >= child_count {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
             }
+            ordinal
         }
-        seen = seen
-            .checked_add(1)
-            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-        Ok(())
+        DirectMapAllocationKind::Collision { entry_count } => {
+            if ordinal >= entry_count {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            ordinal
+        }
+        DirectMapAllocationKind::FlatMap { .. } | DirectMapAllocationKind::Leaf => {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
     };
-    match node {
+    let field_offset: usize = match node_kind(node) {
+        DirectMapAllocationKind::HamtHead { .. } => 3_usize,
+        DirectMapAllocationKind::Bitmap { .. } => 2_usize,
+        DirectMapAllocationKind::Collision { .. } => 1_usize,
+        DirectMapAllocationKind::FlatMap { .. } | DirectMapAllocationKind::Leaf => {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+    }
+    .checked_add(child_offset)
+    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+    let target = match node {
         DirectHamtNodeRef::Process { space, start, .. } => {
-            DirectMapAllocationView::at(source, space, start)?
+            let field_index = start
+                .checked_add(field_offset)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            match DirectMapAllocationView::at(source, space, start)?
                 .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?
-                .visit_fields(&mut visit)?;
+                .field_at(field_index)?
+            {
+                Some(DirectMapAllocationField::PrivateMapLink { target, .. }) => target,
+                _ => {
+                    return Err(B5RelocationRejection::PrivateDescriptorEscaped {
+                        location: RelocationWordLocation::Direct {
+                            space,
+                            index: field_index,
+                        },
+                    });
+                }
+            }
         }
         DirectHamtNodeRef::LiteralArea {
             reference,
             generation,
             kind,
         } => {
-            let view =
-                LiteralAreaMapAllocationView::at(source, reference, kind, node_location(node))?;
+            let location = node_location(node);
+            let view = LiteralAreaMapAllocationView::at(source, reference, kind, location)?;
             if view.generation() != generation {
-                return Err(B5RelocationRejection::PrivateDescriptorEscaped {
-                    location: node_location(node),
-                });
+                return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
             }
-            view.visit_fields(
-                &mut |field| {
-                    if seen == ordinal {
-                        if let LiteralAreaMapAllocationField::PrivateMapLink { reference, kind } =
-                            field
-                        {
-                            let (slot, _) =
-                                source.literal_area_binding(reference, node_location(node))?;
-                            selected = Some(DirectMapAllocationLink::LiteralArea {
-                                reference,
-                                generation: slot.generation,
-                                kind,
-                            });
-                        }
+            match view.field_at(field_offset, location)? {
+                Some(LiteralAreaMapAllocationField::PrivateMapLink { reference, kind }) => {
+                    let (slot, _) = source.literal_area_binding(reference, location)?;
+                    DirectMapAllocationLink::LiteralArea {
+                        reference,
+                        generation: slot.generation,
+                        kind,
                     }
-                    seen = seen
-                        .checked_add(1)
-                        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-                    Ok(())
-                },
-                node_location(node),
-            )?;
+                }
+                _ => return Err(B5RelocationRejection::PrivateDescriptorEscaped { location }),
+            }
         }
-    }
-    let target = selected.ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+    };
     let child = match target {
         DirectMapAllocationLink::Process { space, start, kind } => {
             let view = DirectMapAllocationView::at(source, space, start)?.ok_or(
@@ -1246,7 +1429,7 @@ fn direct_hamt_child(
     Ok(child)
 }
 
-fn node_kind(node: DirectHamtNodeRef) -> DirectMapAllocationKind {
+pub(super) fn node_kind(node: DirectHamtNodeRef) -> DirectMapAllocationKind {
     match node {
         DirectHamtNodeRef::Process { kind, .. } | DirectHamtNodeRef::LiteralArea { kind, .. } => {
             kind
@@ -1378,7 +1561,7 @@ fn direct_hamt_node_child_word(
     }
 }
 
-fn direct_hamt_leaf_pair(
+pub(super) fn direct_hamt_leaf_pair(
     source: &LiveB5Source<'_>,
     leaf: DirectHamtNodeRef,
 ) -> Result<[ExecutionWord; 2], B5RelocationRejection> {

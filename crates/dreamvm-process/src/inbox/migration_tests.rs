@@ -1240,8 +1240,27 @@ fn monitor_ref(domain: &dreamvm_term::VmIdentityDomain, value: u32) -> Ref {
 }
 
 fn publish_reserved_message(inbox: &mut Inbox, value: i64, priority: bool) {
+    publish_reserved_message_with_mode(
+        inbox,
+        value,
+        priority,
+        InboxMessageDataMode::OnHeap,
+    );
+}
+
+fn publish_reserved_message_with_mode(
+    inbox: &mut Inbox,
+    value: i64,
+    priority: bool,
+    data_mode: InboxMessageDataMode,
+) {
     let reservation = inbox
-        .reserve_message_insertion(InboxMessageTokenPurpose::Preserve, priority, 1)
+        .reserve_message_insertion_with_mode(
+            InboxMessageTokenPurpose::Preserve,
+            priority,
+            1,
+            data_mode,
+        )
         .expect("the fixture reserves one ordinary message");
     inbox.publish_reserved_messages(
         reservation,
@@ -1252,6 +1271,79 @@ fn publish_reserved_message(inbox: &mut Inbox, value: i64, priority: bool) {
         ]
         .into_boxed_slice(),
     );
+}
+
+#[test]
+fn conversion_candidate_walks_each_frozen_lane_and_keeps_committed_modes() {
+    let mut inbox = Inbox::new();
+    publish_reserved_message_with_mode(
+        &mut inbox,
+        10,
+        false,
+        InboxMessageDataMode::OnHeap,
+    );
+    publish_reserved_message_with_mode(
+        &mut inbox,
+        20,
+        true,
+        InboxMessageDataMode::OffHeap,
+    );
+    publish_reserved_message_with_mode(
+        &mut inbox,
+        30,
+        false,
+        InboxMessageDataMode::OnHeap,
+    );
+
+    let frontier = inbox.literal_release_message_frontier();
+    let mut cursors = [None; 3];
+    let first = inbox
+        .next_message_queue_conversion_candidate(frontier, cursors)
+        .expect("the frozen priority lane is selected first");
+    assert_eq!(first.lane, dreamvm_term::RegionSetLiteralMessageLane::Priority);
+    assert_eq!(first.data_mode, InboxMessageDataMode::OffHeap);
+    cursors[1] = Some(first.ordinal);
+
+    let second = inbox
+        .next_message_queue_conversion_candidate(frontier, cursors)
+        .expect("the first ordinary row follows the completed priority lane");
+    assert_eq!(second.lane, dreamvm_term::RegionSetLiteralMessageLane::Ordinary);
+    assert_eq!(second.data_mode, InboxMessageDataMode::OnHeap);
+    cursors[2] = Some(second.ordinal);
+
+    let third = inbox
+        .next_message_queue_conversion_candidate(frontier, cursors)
+        .expect("the second ordinary row remains in the same frozen prefix");
+    assert_eq!(third.lane, dreamvm_term::RegionSetLiteralMessageLane::Ordinary);
+    assert!(third.ordinal.sequence() > second.ordinal.sequence());
+    assert_eq!(third.data_mode, InboxMessageDataMode::OnHeap);
+    cursors[2] = Some(third.ordinal);
+    assert_eq!(
+        inbox.next_message_queue_conversion_candidate(frontier, cursors),
+        None,
+        "all three original lane cursors have reached their frozen frontiers"
+    );
+}
+
+#[test]
+fn conversion_waits_for_an_accepted_same_owner_slot_to_install() {
+    let mut inbox = Inbox::new();
+    let (_locator, batch) = inbox
+        .prepare_same_owner_arrival(
+            dreamvm_term::execution_word_proof().nil(),
+            false,
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+            InboxMessageDataMode::OnHeap,
+        )
+        .expect("the accepted same-owner arrival retains its original root slot");
+    let frontier = inbox.literal_release_message_frontier();
+    let candidate = inbox
+        .next_message_queue_conversion_candidate(frontier, [None; 3])
+        .expect("the reserved source remains inside the original prefix");
+    assert_eq!(candidate.lane, dreamvm_term::RegionSetLiteralMessageLane::SameOwner);
+    assert!(!candidate.installed);
+    assert_eq!(candidate.ordinal.sequence(), 0);
+    drop(batch);
 }
 
 fn publish_monitor_down(

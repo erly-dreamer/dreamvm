@@ -2421,8 +2421,10 @@ fn production_fragment_batch_and_collection_allocation_faults_restore_exact_inpu
         let owner_before = owner_projection_state(&owner);
         arm_exact_box_overcapacity_fault();
         assert_eq!(
-            owner.compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots,),
-            Err(RegionSetCollectionRejection::AllocationFailure)
+            owner
+                .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots,)
+                .unwrap_err(),
+            RegionSetCollectionRejection::AllocationFailure
         );
         assert_eq!(roots, roots_before);
         assert_eq!(owner_projection_state(&owner), owner_before);

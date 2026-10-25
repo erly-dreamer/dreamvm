@@ -752,6 +752,7 @@ pub(super) fn compare_flat_lookup_immediate_word(
         owner,
         source: LiveRegionSemanticStorage::Borrowed(source),
         root: map_word,
+        direct_hamt_pair_cache: std::cell::RefCell::new(HashMap::new()),
         wire_identity: std::cell::OnceCell::from(Ok(wire_identity.clone())),
     };
     let Ok(DecodedExecutionWord::External(reference)) = map_word.decode() else {

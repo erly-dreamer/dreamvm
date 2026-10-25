@@ -332,7 +332,7 @@ fn moving_message_fragment_reserves_cold_custody_before_commit() {
         assert_eq!(reservations, usize::from(allocation.is_none()));
         assert_eq!(commit.report.placed_in_fragment, allocation.is_none());
         let source = LiveB5Source::open(&receiver).unwrap();
-        if let Some(span) = commit.fragment_span {
+        if let Some(span) = commit.fragment_span.as_ref() {
             assert_eq!(span.owner_generation(), source.marker().generation());
             assert_eq!(span.layout_generation(), source.core.layout_generation);
             assert_eq!(span.direct_range(), (4, 6));
@@ -351,6 +351,107 @@ fn moving_message_fragment_reserves_cold_custody_before_commit() {
             owner_projection_state(&receiver).base_address,
             before.base_address
         );
+        if let Some(span) = commit.fragment_span {
+            // The imported tuple and its float lease are deliberately absent
+            // from the collection roots. Their original hfrag receipt still
+            // retains both allocations through every physical mode.
+            let mut live_roots = commit
+                .rewritten_existing_roots
+                .map_or_else(|| vec![existing_root], Box::into_vec);
+            live_roots.push(receiver.small_word(7).unwrap());
+            let placements = [
+                RegionSetHeapRootPlacement::Ordinary,
+                RegionSetHeapRootPlacement::OffHeap,
+            ];
+            let mut spans = vec![span].into_boxed_slice();
+            let gross = receiver.heap_word_observation();
+            let (visible, _, _) = receiver
+                .heap_word_observation_for_roots_with_placements(
+                    &domain.lease,
+                    &live_roots,
+                    Some(&placements),
+                    &spans,
+                )
+                .unwrap();
+            assert_eq!(gross.young_words - visible.young_words, 4);
+            for kind in [
+                RegionSetCollectionKind::Minor,
+                RegionSetCollectionKind::Full,
+                RegionSetCollectionKind::Hibernate,
+            ] {
+                let previous = LiveB5Source::open(&receiver)
+                    .unwrap()
+                    .core
+                    .layout_generation;
+                let collection = if kind == RegionSetCollectionKind::Minor {
+                    let before_refusal = owner_projection_state(&receiver);
+                    let deferred = receiver
+                        .compact_stopped_roots_with_admitted_layout_and_fragments(
+                            &domain.lease,
+                            kind,
+                            &mut live_roots,
+                            Some(RegionSetCollectionRootSelection::Placements(&placements)),
+                            &spans,
+                            |excluded| {
+                                assert_eq!(excluded.young_fragment_words_before, 4);
+                                false
+                            },
+                            |_| unreachable!("refused collection has no layout"),
+                        )
+                        .unwrap()
+                        .unwrap_err();
+                    assert_eq!(owner_projection_state(&receiver), before_refusal);
+                    receiver
+                        .resume_deferred_collection_with_layout_and_fragments(
+                            &domain.lease,
+                            &mut live_roots,
+                            deferred,
+                            &spans,
+                            |_| 0,
+                        )
+                        .unwrap()
+                } else {
+                    receiver
+                        .compact_stopped_roots_with_admitted_layout_and_fragments(
+                            &domain.lease,
+                            kind,
+                            &mut live_roots,
+                            Some(RegionSetCollectionRootSelection::Placements(&placements)),
+                            &spans,
+                            |_| true,
+                            |_| 0,
+                        )
+                        .unwrap()
+                        .unwrap()
+                };
+                spans = collection.retained_fragment_spans;
+                assert_eq!(spans.len(), 1);
+                let after = LiveB5Source::open(&receiver).unwrap();
+                assert_eq!(after.core.layout_generation, previous + 1);
+                assert_eq!(spans[0].layout_generation(), after.core.layout_generation);
+                let mut direct = 0;
+                let mut cold = 0;
+                literal_area_scan::visit_fragment_allocations(
+                    &after,
+                    &spans[0],
+                    |error| error,
+                    |allocation| {
+                        match allocation {
+                            literal_area_scan::FragmentAllocation::Direct { .. } => direct += 1,
+                            literal_area_scan::FragmentAllocation::Cold { .. } => cold += 1,
+                        }
+                        Ok::<_, B5RelocationRejection>(())
+                    },
+                )
+                .unwrap();
+                assert_eq!((direct, cold), (1, 1));
+                assert_eq!(after.descriptor.young_fragment_words, 2);
+                assert_eq!(
+                    after.descriptor.young_survivor_words + 2,
+                    after.descriptor.young_len
+                );
+            }
+        }
         receiver.close();
         sender.close();
     }

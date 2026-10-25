@@ -1655,7 +1655,7 @@ impl ProcessKernel {
                         output.push(heap_scope.non_value());
                         let mut output = output.into_boxed_slice();
                         let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-                            resident.process().flags.message_queue_data_off_heap,
+                            resident.process().effective_message_queue_data_off_heap(),
                         );
                         let reservation = match resident
                             .process_mut()
@@ -1784,7 +1784,7 @@ impl ProcessKernel {
                         output.push(heap_scope.non_value());
                         let mut output = output.into_boxed_slice();
                         let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-                            process.flags.message_queue_data_off_heap,
+                            process.effective_message_queue_data_off_heap(),
                         );
                         let reservation = match process.inbox.reserve_message_insertion_with_mode(
                             dreamvm_process::InboxMessageTokenPurpose::Preserve,
@@ -2293,7 +2293,7 @@ impl ProcessKernel {
                 output.resize(output_arity, heap_scope.non_value());
                 let mut output = output.into_boxed_slice();
                 let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-                    resident.process().flags.message_queue_data_off_heap,
+                    resident.process().effective_message_queue_data_off_heap(),
                 );
                 let reservation = match resident
                     .process_mut()
@@ -2734,7 +2734,7 @@ impl ProcessKernel {
                             return Err(ResidentMailboxPublicationFailure::RootInventory);
                         }
                         let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-                            resident.process().flags.message_queue_data_off_heap,
+                            resident.process().effective_message_queue_data_off_heap(),
                         );
                         let mut reservation = match monitor_down {
                             Some(reference) => resident
@@ -2772,7 +2772,7 @@ impl ProcessKernel {
 
                         let target = resident.process().pid.clone();
                         let incoming_message_allocation = heap_scope.incoming_message_allocation(
-                            !resident.process().flags.message_queue_data_off_heap,
+                            !resident.process().effective_message_queue_data_off_heap(),
                             task.interp.stack_words,
                         );
                         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
@@ -2934,7 +2934,7 @@ impl ProcessKernel {
                             return Err(ResidentMailboxPublicationFailure::RootInventory);
                         }
                         let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-                            process.flags.message_queue_data_off_heap,
+                            process.effective_message_queue_data_off_heap(),
                         );
                         let mut reservation = match monitor_down {
                             Some(reference) => process
@@ -2968,7 +2968,7 @@ impl ProcessKernel {
 
                         let target = process.pid.clone();
                         let incoming_message_allocation = heap_scope.incoming_message_allocation(
-                            !process.flags.message_queue_data_off_heap,
+                            !process.effective_message_queue_data_off_heap(),
                             0,
                         );
                         let plan = RootCountPlan::taskless(process);

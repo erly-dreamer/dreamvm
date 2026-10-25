@@ -5585,6 +5585,91 @@ fn cla_literal_fixture(
 }
 
 #[test]
+fn retired_area_old_copy_preserves_an_unreachable_attached_fragment() {
+    let domain = Domain::new();
+    let (mut owner, roots, release) = cla_literal_fixture(&domain, 1);
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let ordinary = fragments
+        .sealed_tuple(&[42])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![ordinary],
+        |_| -> Result<AtomIndex, core::convert::Infallible> {
+            unreachable!("the tuple has no atoms")
+        },
+    )
+    .unwrap()
+    .with_incoming_message_allocation(None);
+    let original_roots = roots.clone();
+    let copied = owner
+        .install_prepared_same_vm_owned_term_import_batch_with_fragment_slot(
+            &domain.lease,
+            roots.into_boxed_slice(),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+            || Ok(()),
+        )
+        .unwrap();
+    let mut roots = copied
+        .rewritten_existing_roots
+        .map_or(original_roots, Box::into_vec);
+    let mut spans =
+        vec![copied.fragment_span.expect("the message owns one hfrag")].into_boxed_slice();
+    // The off-heap tuple is not among the semantic roots. Full collection
+    // must still retain its original attached allocation before Old copy.
+    let full = owner
+        .compact_stopped_roots_with_admitted_layout_and_fragments(
+            &domain.lease,
+            RegionSetCollectionKind::Full,
+            &mut roots,
+            None,
+            &spans,
+            |_| true,
+            |_| 0,
+        )
+        .unwrap()
+        .unwrap();
+    spans = full.retained_fragment_spans;
+    let previous_layout = LiveB5Source::open(&owner).unwrap().core.layout_generation;
+    let area = release
+        .area()
+        .expect("the fixture retains one retiring area");
+    let copy = owner
+        .copy_retired_literal_area_with_fragment_source(&domain.lease, &mut roots, area, &spans)
+        .unwrap();
+    assert_eq!(copy.retained_fragment_spans.len(), 1);
+    let after = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(after.core.layout_generation, previous_layout + 1);
+    let mut attached = 0;
+    literal_area_scan::visit_fragment_allocations(
+        &after,
+        &copy.retained_fragment_spans[0],
+        |error| error,
+        |allocation| {
+            if matches!(
+                allocation,
+                literal_area_scan::FragmentAllocation::Direct { .. }
+            ) {
+                attached += 1;
+            }
+            Ok::<_, B5RelocationRejection>(())
+        },
+    )
+    .unwrap();
+    assert_eq!(attached, 1);
+    assert_eq!(
+        owner.contains_retired_persistent_literal_references(&domain.lease, &roots, &release),
+        Ok(false)
+    );
+    owner.close();
+}
+
+#[test]
 fn cla_spanless_copy_reserves_first_fragment_before_owner_swap() {
     let domain = Domain::new();
     let (mut owner, mut roots, release) = cla_literal_fixture(&domain, 1);

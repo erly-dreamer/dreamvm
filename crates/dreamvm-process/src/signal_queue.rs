@@ -502,6 +502,12 @@ pub enum Signal {
     #[doc(hidden)]
     LiteralReleaseContinuation,
 
+    /// Rootless ordered anchor for the selected message-queue placement
+    /// conversion. The pending internal task owns its cursor; this slot keeps
+    /// signals that arrived later behind the original conversion boundary.
+    #[doc(hidden)]
+    MessageQueueDataConversionContinuation,
+
     /// Ordered liveness request for selected `erlang:is_process_alive/1`.
     ///
     /// Draining this rootless request after every older signal proves that the
@@ -880,6 +886,7 @@ impl Signal {
                 let _: &crate::LiteralReleaseCompletionReceipt = completion;
             }
             Self::LiteralReleaseContinuation => {}
+            Self::MessageQueueDataConversionContinuation => {}
             Self::SelectedTraceChange { request } => {
                 let _: &crate::SelectedTraceChangeRequest = request;
             }
@@ -1032,6 +1039,7 @@ impl Signal {
             | Self::InternalSystemTask { .. }
             | Self::LiteralRelease { .. }
             | Self::LiteralReleaseContinuation
+            | Self::MessageQueueDataConversionContinuation
             | Self::GroupLeaderRequest { .. }
             | Self::SelectedTraceChange { .. }
             | Self::ProcessBooleanQuery { .. }
@@ -1160,6 +1168,7 @@ impl Signal {
             | Self::InternalSystemTask { .. }
             | Self::LiteralRelease { .. }
             | Self::LiteralReleaseContinuation
+            | Self::MessageQueueDataConversionContinuation
             | Self::GroupLeaderRequest { .. }
             | Self::SelectedTraceChange { .. }
             | Self::ProcessBooleanQuery { .. }

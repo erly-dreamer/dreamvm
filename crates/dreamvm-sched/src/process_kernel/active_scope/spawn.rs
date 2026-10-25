@@ -58,7 +58,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             };
             let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-                self.process().flags.message_queue_data_off_heap,
+                self.process().effective_message_queue_data_off_heap(),
             );
             let reservation = match self
                 .process_mut()
@@ -111,7 +111,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 task.parked_apply_task(),
             );
             let incoming_message_allocation = heap_scope.incoming_message_allocation(
-                !self.process().flags.message_queue_data_off_heap,
+                !self.process().effective_message_queue_data_off_heap(),
                 task.interp.stack_words,
             );
             let installed = self.with_running_root_inventory(
@@ -592,7 +592,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             output.push(heap_scope.non_value());
             let output = output.into_boxed_slice();
             let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-                self.process().flags.message_queue_data_off_heap,
+                self.process().effective_message_queue_data_off_heap(),
             );
             let reservation = self
                 .process_mut()
@@ -1853,7 +1853,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 dreamvm_process::InboxMessageTokenPurpose::Reset
             };
             let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
-                parent.process().flags.message_queue_data_off_heap,
+                parent.process().effective_message_queue_data_off_heap(),
             );
             Some(
                 parent

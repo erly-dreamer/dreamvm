@@ -63,7 +63,8 @@ mod persistent_literal_copy;
 pub use inline_exact::{RegionSetInlineMapKey, RegionSetInlineMapQuery};
 mod map_allocation;
 use map_allocation::{
-    DirectHamtBuildEntry, DirectHamtPointChange, DirectHamtPointTerminal, DirectMapAllocationField,
+    DirectHamtBuildEntry, DirectHamtNodeRef, DirectHamtPairCursor, DirectHamtPointChange,
+    DirectHamtPointRoute, DirectHamtPointTerminal, DirectMapAllocationField,
     DirectMapAllocationKind, DirectMapAllocationLink, DirectMapAllocationView,
     LiteralAreaMapAllocationField, LiteralAreaMapAllocationView, build_direct_hamt,
     build_direct_hamt_point_change, direct_hamt_point_route, prepare_direct_hamt_route,
@@ -75,7 +76,7 @@ mod literal_area_scan;
 pub use literal_area_scan::{
     RegionSetLiteralAreaFragmentScan, RegionSetLiteralAreaFragmentSpan, RegionSetLiteralAreaGcNeed,
     RegionSetLiteralAreaGcNeedRootSource, RegionSetLiteralAreaGcNeedRootSpan,
-    RegionSetLiteralMessageCarrierSource,
+    RegionSetLiteralMessageCarrierSource, RegionSetRetainedFragmentSource,
 };
 mod map_update;
 mod message_map_copy;
@@ -2262,6 +2263,7 @@ struct B5CollectionSuccess {
     roots: Box<[ExecutionWord]>,
     report: B5CollectionReport,
     retirement_incident: Option<B5RetirementIncident>,
+    retained_fragment_spans: Box<[RegionSetLiteralAreaFragmentSpan]>,
 }
 
 #[cfg_attr(
@@ -2367,6 +2369,8 @@ pub struct RegionSetLiteralReleaseCommit {
     pub message_progress: Box<[RegionSetLiteralMessageProgress]>,
     /// A successful unread prefix stopped at the original CLA raw-unit limit.
     pub budget_yield: bool,
+    /// Refreshed receipts for the retained off-heap carriers, in source order.
+    pub retained_fragment_spans: Box<[RegionSetLiteralAreaFragmentSpan]>,
 }
 
 /// The remaining raw allowance of one original CLA handler slice.
@@ -2652,6 +2656,43 @@ impl RegionSetCollectionRootRange {
     }
 }
 
+/// One original semantic root selection. The borrowed placements are used for
+/// initial attribution; a deferred collection retains its checked marks and
+/// scalar exclusion result, not another mailbox ownership index.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum RegionSetCollectionRootSelection<'a> {
+    /// Existing contiguous exclusive-root category.
+    Range(RegionSetCollectionRootRange),
+    /// Exact current placement for every root in the sealed inventory.
+    Placements(&'a [RegionSetHeapRootPlacement]),
+}
+
+impl RegionSetCollectionRootSelection<'_> {
+    fn contains(self, index: usize) -> bool {
+        match self {
+            Self::Range(range) => index >= range.start && index < range.start + range.len,
+            Self::Placements(placements) => {
+                placements[index] == RegionSetHeapRootPlacement::OffHeap
+            }
+        }
+    }
+}
+
+/// Current placement of one sealed semantic root. Signal-held Fragment roots
+/// remain `OffHeap` until their actual Message conversion or terminal event.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RegionSetHeapRootPlacement {
+    /// An ordinary process-owned root.
+    #[default]
+    Ordinary,
+    /// A queued on-heap Message with an attached Fragment.
+    OnHeapFragment,
+    /// A queued off-heap Message or signal-held Fragment root.
+    OffHeap,
+}
+
 /// Exact direct-word and binary-payload reachability attributable only to one
 /// selected root subrange.
 ///
@@ -2696,7 +2737,7 @@ pub struct RegionSetCollectionExcludedReachability {
 }
 
 /// Irreversible successful RegionSet collection publication.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 #[doc(hidden)]
 pub struct RegionSetCollectionCommit {
     /// Exact generation, graph, root, and virtual-heap observations.
@@ -2704,6 +2745,8 @@ pub struct RegionSetCollectionCommit {
     /// Retirement of an unreachable contained payload panicked after the
     /// replacement owner became authoritative.
     pub retirement_incident: bool,
+    /// Refreshed receipts for the retained off-heap carriers, in source order.
+    pub retained_fragment_spans: Box<[RegionSetLiteralAreaFragmentSpan]>,
 }
 
 /// Typed terminal for one stopped RegionSet compaction.
@@ -6808,6 +6851,8 @@ struct PreparedB5CollectionTrace {
     // sizing keeps every marked family charge; committed occupancy keeps the
     // existing ordinary census families.
     marked_geometry: Option<B5MarkedCollectionGeometry>,
+    retained_fragment_starts: Vec<u8>,
+    retained_fragment_cold: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -6851,6 +6896,7 @@ struct PreparedB5Collection {
     report: B5CollectionReport,
     retirement: B5RetirementPlan,
     in_place_minor: Option<PreparedB5Minor>,
+    retained_fragment_spans: Box<[RegionSetLiteralAreaFragmentSpan]>,
 }
 
 struct PreparedB5Minor {
@@ -7129,12 +7175,14 @@ struct ColdCollectionPlan {
 struct B5CollectionPlan {
     young_survivors: DirectCollectionPlan,
     young_allocations: DirectCollectionPlan,
+    retained_fragments: Option<DirectCollectionPlan>,
     old: DirectCollectionPlan,
     cold: ColdCollectionPlan,
     mode: B5CollectionMode,
     literal_release: Option<LiteralReleaseSelection>,
     literal_area_forwarding: collection::LiteralAreaForwarding,
     preserve_old: bool,
+    retained_fragment_cold: Vec<u8>,
 }
 
 struct LiteralReleaseSelection {
@@ -8185,15 +8233,20 @@ impl<'owner> LiveB5Source<'owner> {
         })
     }
 
-    /// Lend an existing old cold allocation to the stopped collector.
-    /// Private support records retain their own typed child boundary rather
-    /// than becoming external BEAM roots.
-    fn implicit_old_cold_root(
+    /// Use the same typed cold boundary for implicit Old roots and exact
+    /// attached Fragment allocations. Private lease and map-origin records
+    /// must never be manufactured as public External roots.
+    fn cold_collection_root(
         &self,
         index: usize,
+        age: HeapObjectAge,
+        placement: Option<HeapObjectPlacement>,
     ) -> Result<Option<ImplicitOldColdRoot>, B5RelocationRejection> {
         let (slot, plan, record) = self.record_pointer(index)?;
-        if plan.kind == DescriptorRecordKind::Vacant || slot.age != HeapObjectAge::Old {
+        if plan.kind == DescriptorRecordKind::Vacant
+            || slot.age != age
+            || placement.is_some_and(|expected| slot.placement != expected)
+        {
             return Ok(None);
         }
         let root = match plan.kind {
@@ -10689,10 +10742,30 @@ impl RegionSetOwner {
         roots: &mut [ExecutionWord],
         area: &ResidentLiteralArea,
     ) -> Result<RegionSetLiteralReleaseCommit, RegionSetCollectionRejection> {
-        self.copy_retired_literal_area_with_faults(
+        self.copy_retired_literal_area_with_fragment_source(
             lease,
             roots,
             area,
+            &literal_area_scan::NoRetainedFragments,
+        )
+    }
+
+    /// Preserve every selected off-heap carrier's attached allocations while
+    /// materializing this retired area. Refreshed receipts publish with the
+    /// same owner commit and retain their original carrier order.
+    #[doc(hidden)]
+    pub fn copy_retired_literal_area_with_fragment_source(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &mut [ExecutionWord],
+        area: &ResidentLiteralArea,
+        fragments: &dyn RegionSetRetainedFragmentSource,
+    ) -> Result<RegionSetLiteralReleaseCommit, RegionSetCollectionRejection> {
+        self.copy_retired_literal_area_with_fragments_and_faults(
+            lease,
+            roots,
+            area,
+            fragments,
             &RelocationFaultSelector::default(),
         )
     }
@@ -10717,6 +10790,23 @@ impl RegionSetOwner {
         area: &ResidentLiteralArea,
         faults: &RelocationFaultSelector,
     ) -> Result<RegionSetLiteralReleaseCommit, RegionSetCollectionRejection> {
+        self.copy_retired_literal_area_with_fragments_and_faults(
+            lease,
+            roots,
+            area,
+            &literal_area_scan::NoRetainedFragments,
+            faults,
+        )
+    }
+
+    fn copy_retired_literal_area_with_fragments_and_faults(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &mut [ExecutionWord],
+        area: &ResidentLiteralArea,
+        fragments: &dyn RegionSetRetainedFragmentSource,
+        faults: &RelocationFaultSelector,
+    ) -> Result<RegionSetLiteralReleaseCommit, RegionSetCollectionRejection> {
         let identity = self
             .root_scan_identity(lease)
             .map_err(RegionSetCollectionRejection::TermDomain)?;
@@ -10731,15 +10821,19 @@ impl RegionSetOwner {
                 .map_err(|rejection| RegionSetCollectionRejection::Root { index, rejection })?;
         }
         if self.is_empty() == Ok(true) {
+            if fragments.retained_fragment_count() != 0 {
+                return Err(RegionSetCollectionRejection::LiteralSourceNotReady);
+            }
             return Ok(RegionSetLiteralReleaseCommit {
                 retirement_incident: false,
                 message_progress: Box::new([]),
                 budget_yield: false,
+                retained_fragment_spans: Box::new([]),
             });
         }
         let source = LiveB5Source::open(self).map_err(map_production_collection_rejection)?;
         if source.descriptor.old_len != 0
-            || source.descriptor.young_survivor_words != source.descriptor.young_len
+            || source.descriptor.young_survivor_words > source.descriptor.young_len
         {
             return Err(RegionSetCollectionRejection::LiteralSourceNotReady);
         }
@@ -10759,13 +10853,14 @@ impl RegionSetOwner {
             PreparedB5CollectionAttempt::Ready(_) => unreachable!("literal copy retains its trace"),
         };
         let prepared = self
-            .finish_stopped_collection_trace(
+            .finish_stopped_collection_trace_with_fragments(
                 Some(lease),
                 roots,
                 source,
                 &mut trace,
                 0,
                 Some(area),
+                fragments,
                 faults,
             )
             .map_err(map_production_collection_rejection)?;
@@ -10776,6 +10871,7 @@ impl RegionSetOwner {
                 retirement_incident: success.retirement_incident.is_some(),
                 message_progress: Box::new([]),
                 budget_yield: false,
+                retained_fragment_spans: success.retained_fragment_spans,
             });
             (success.owner, result)
         })
@@ -10869,14 +10965,55 @@ impl RegionSetOwner {
         Result<RegionSetCollectionCommit, RegionSetDeferredCollection>,
         RegionSetCollectionRejection,
     > {
-        if let Some(range) = excluded
-            && range.checked_end(roots.len()).is_none()
-        {
-            return Err(RegionSetCollectionRejection::RootRange {
-                start: range.start,
-                len: range.len,
-                roots: roots.len(),
-            });
+        self.compact_stopped_roots_with_admitted_layout_and_fragments(
+            lease,
+            kind,
+            roots,
+            excluded.map(RegionSetCollectionRootSelection::Range),
+            &literal_area_scan::NoRetainedFragments,
+            admit,
+            select_layout,
+        )
+    }
+
+    /// Run the original collection with a semantic root selection and exact
+    /// off-heap carrier receipts. The selected roots affect only exclusive
+    /// admission; the receipts retain whole attached allocation components.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments, reason = "the original collection has separate semantic and physical sources")]
+    pub fn compact_stopped_roots_with_admitted_layout_and_fragments(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        roots: &mut [ExecutionWord],
+        excluded: Option<RegionSetCollectionRootSelection<'_>>,
+        fragments: &dyn RegionSetRetainedFragmentSource,
+        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+        select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
+    ) -> Result<
+        Result<RegionSetCollectionCommit, RegionSetDeferredCollection>,
+        RegionSetCollectionRejection,
+    > {
+        match excluded {
+            Some(RegionSetCollectionRootSelection::Range(range))
+                if range.checked_end(roots.len()).is_none() =>
+            {
+                return Err(RegionSetCollectionRejection::RootRange {
+                    start: range.start,
+                    len: range.len,
+                    roots: roots.len(),
+                });
+            }
+            Some(RegionSetCollectionRootSelection::Placements(placements))
+                if placements.len() != roots.len() =>
+            {
+                return Err(RegionSetCollectionRejection::RootRange {
+                    start: 0,
+                    len: placements.len(),
+                    roots: roots.len(),
+                });
+            }
+            _ => {}
         }
         let identity = self
             .root_scan_identity(lease)
@@ -10897,12 +11034,13 @@ impl RegionSetOwner {
             .map_err(|_| RegionSetCollectionRejection::AllocationFailure)?;
 
         self.with_owned(|owner| {
-            match owner.collect_stopped_inner_with_admission(
+            match owner.collect_stopped_inner_with_fragments(
                 Some(lease),
                 input,
                 kind.into(),
                 excluded,
                 RelocationFaultSelector::default(),
+                fragments,
                 admit,
                 select_layout,
             ) {
@@ -10925,6 +11063,7 @@ impl RegionSetOwner {
                     let result = Ok(Ok(RegionSetCollectionCommit {
                         report,
                         retirement_incident: success.retirement_incident.is_some(),
+                        retained_fragment_spans: success.retained_fragment_spans,
                     }));
                     (success.owner, result)
                 }
@@ -10989,7 +11128,30 @@ impl RegionSetOwner {
         &mut self,
         lease: &SchedulerTermLease,
         roots: &mut [ExecutionWord],
+        deferred: RegionSetDeferredCollection,
+        select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
+    ) -> Result<
+        RegionSetCollectionCommit,
+        (RegionSetDeferredCollection, RegionSetCollectionRejection),
+    > {
+        self.resume_deferred_collection_with_layout_and_fragments(
+            lease,
+            roots,
+            deferred,
+            &literal_area_scan::NoRetainedFragments,
+            select_layout,
+        )
+    }
+
+    /// Resume the original frozen mark trace with current exact carrier loans.
+    /// The source and every root must remain quiescent since first admission.
+    #[doc(hidden)]
+    pub fn resume_deferred_collection_with_layout_and_fragments(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &mut [ExecutionWord],
         mut deferred: RegionSetDeferredCollection,
+        fragments: &dyn RegionSetRetainedFragmentSource,
         select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
     ) -> Result<
         RegionSetCollectionCommit,
@@ -11018,18 +11180,19 @@ impl RegionSetOwner {
                     RegionSetCollectionRejection::DeferredSourceChanged,
                 ));
             }
-            let facts = match self.marked_collection_facts(&source, trace) {
+            let facts = match self.marked_collection_facts_with_fragments(&source, trace, fragments) {
                 Ok(facts) => facts,
                 Err(error) => return Err((deferred, map_production_collection_rejection(error))),
             };
             let floor = select_layout(facts);
-            match self.finish_stopped_collection_trace(
+            match self.finish_stopped_collection_trace_with_fragments(
                 Some(lease),
                 roots,
                 source,
                 trace,
                 floor,
                 None,
+                fragments,
                 &RelocationFaultSelector::default(),
             ) {
                 Ok(prepared) => Some(prepared),
@@ -11041,6 +11204,9 @@ impl RegionSetOwner {
                     deferred,
                     RegionSetCollectionRejection::DeferredSourceChanged,
                 ));
+            }
+            if fragments.retained_fragment_count() != 0 {
+                return Err((deferred, RegionSetCollectionRejection::DeferredSourceChanged));
             }
             let floor = select_layout(RegionSetCollectionMarkedFacts::default());
             if floor != 0
@@ -11110,6 +11276,7 @@ impl RegionSetOwner {
                     excluded: success.report.excluded,
                 },
                 retirement_incident: success.retirement_incident.is_some(),
+                retained_fragment_spans: success.retained_fragment_spans,
             });
             (success.owner, result)
         })
@@ -14791,6 +14958,15 @@ fn begin_stopped_replacement(
     #[cfg(test)]
     update_test_lifecycle(|snapshot| snapshot.allocation_attempts += 1);
     let mut draft = B5Draft::new(plan, marker, source.core.young.words.allocator().clone())?;
+    draft.core_mut().layout_generation = if collection.is_some() {
+        source
+            .core
+            .layout_generation
+            .checked_add(1)
+            .ok_or(B5BuildRejection::InvalidAllocationLayout)?
+    } else {
+        source.core.layout_generation
+    };
     let mut literal_origins = source.prepare_literal_origin_relocation(draft.core(), collection)?;
     if let Some((fragments, plans)) = imports {
         let lease = lease.expect("literal registration retains its qualified destination lease");
@@ -15346,6 +15522,11 @@ struct LiveRegionSemanticSource<'owner> {
     owner: &'owner RegionSetOwner,
     source: LiveRegionSemanticStorage<'owner>,
     root: ExecutionWord,
+    // OTP's generic internal-hash reader asks for map fields by ordinal.
+    // Materialize only those direct HAMTs once per immutable source loan;
+    // stream-oriented consumers use DirectHamtPairCursor instead.
+    direct_hamt_pair_cache:
+        std::cell::RefCell<HashMap<(DirectSpace, usize), Vec<[ExecutionWord; 2]>>>,
     // This VM's wire identity, read the first time an identity-bearing value
     // needs it. Class, shape and element reads never do (the identity is a
     // dynamic observation, not part of the heap).
@@ -16132,7 +16313,7 @@ fn initialize_relocated_descriptors(
             collection.relocated_age(source_index, source_slot.age)
         });
         let destination_placement = collection.map_or(source_slot.placement, |collection| {
-            source_slot.placement.after_collection(collection.mode)
+            collection.relocated_placement(source_index, source_slot.placement)
         });
         if source_plan.kind == DescriptorRecordKind::ResidentLiteralArea {
             let source_area = source_record.literal_area();
@@ -23332,12 +23513,12 @@ fn push_b5_map_link_work(
 
 fn reachable_cold_heap_words(
     source: &LiveB5Source<'_>,
-    reachability: &B5Reachability,
+    descriptor_marks: &[u8],
     literal_marks: Option<&B5Reachability>,
 ) -> Result<B5ReachableColdHeapWords, B5RelocationRejection> {
     let mut cold = B5ReachableColdHeapWords::default();
     for index in 0..source.descriptor.cold_len {
-        let is_marked = reachability.descriptors.get(index).copied().unwrap_or(0) == 1;
+        let is_marked = descriptor_marks.get(index).copied().unwrap_or(0) == 1;
         let is_literal = literal_marks
             .is_some_and(|marks| marks.descriptors.get(index).copied().unwrap_or(0) != 0)
             || source.literal_origins.iter().any(|origin| {

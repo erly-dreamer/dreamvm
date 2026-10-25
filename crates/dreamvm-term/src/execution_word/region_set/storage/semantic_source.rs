@@ -186,6 +186,7 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             owner,
             source: LiveRegionSemanticStorage::Owned(source),
             root,
+            direct_hamt_pair_cache: std::cell::RefCell::new(HashMap::new()),
             wire_identity: std::cell::OnceCell::new(),
         })
     }
@@ -199,6 +200,7 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             owner,
             source: LiveRegionSemanticStorage::Borrowed(source),
             root,
+            direct_hamt_pair_cache: std::cell::RefCell::new(HashMap::new()),
             wire_identity: std::cell::OnceCell::new(),
         })
     }
@@ -214,6 +216,75 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             })
             .clone()
             .map_err(|()| PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    fn direct_hamt_pair(
+        &self,
+        space: DirectSpace,
+        start: usize,
+        pair_index: usize,
+    ) -> Result<[ExecutionWord; 2], PersistentMapRejection> {
+        let key = (space, start);
+        if let Some(pair) = self
+            .direct_hamt_pair_cache
+            .borrow()
+            .get(&key)
+            .and_then(|pairs| pairs.get(pair_index))
+            .copied()
+        {
+            return Ok(pair);
+        }
+
+        if !self.direct_hamt_pair_cache.borrow().contains_key(&key) {
+            let view = DirectMapAllocationView::at(&self.source, space, start)
+                .map_err(map_direct_hamt_semantic_rejection)?
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let DirectMapAllocationKind::HamtHead { map_size, .. } = view.kind() else {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            };
+            let mut pairs = Vec::new();
+            pairs.try_reserve_exact(map_size).map_err(|_| PersistentMapRejection::Storage {
+                stage: "direct HAMT indexed semantic fields",
+            })?;
+            let root = DirectHamtNodeRef::Process {
+                space,
+                start,
+                kind: view.kind(),
+            };
+            let mut cursor = DirectHamtPairCursor::new(map_size);
+            while let Some(pair) = cursor
+                .next_pair(&self.source, root)
+                .map_err(map_direct_hamt_semantic_rejection)?
+            {
+                pairs.push(pair);
+            }
+            if pairs.len() != map_size {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+            let mut cache = self.direct_hamt_pair_cache.borrow_mut();
+            cache.try_reserve(1).map_err(|_| PersistentMapRejection::Storage {
+                stage: "direct HAMT indexed semantic fields",
+            })?;
+            cache.entry(key).or_insert(pairs);
+        }
+
+        self.direct_hamt_pair_cache
+            .borrow()
+            .get(&key)
+            .and_then(|pairs| pairs.get(pair_index))
+            .copied()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+}
+
+fn map_direct_hamt_semantic_rejection(
+    rejection: B5RelocationRejection,
+) -> PersistentMapRejection {
+    match rejection {
+        B5RelocationRejection::TraversalAllocationFailure => PersistentMapRejection::Storage {
+            stage: "direct HAMT semantic traversal",
+        },
+        _ => PersistentMapRejection::InvalidFragmentProjection,
     }
 }
 
@@ -392,6 +463,21 @@ impl<'source> LiveRegionSemanticSource<'source> {
                         let header = Self::direct_header(&self.source, space, start)?;
                         match header.kind() {
                             ObjectKind::Tuple | ObjectKind::FlatMap => {
+                                Ok(SemanticValue::Object(LiveSemanticObject::Resident(
+                                    LiveResidentSemanticObject::Direct { space, start },
+                                )))
+                            }
+                            ObjectKind::HamtMap => {
+                                let view = DirectMapAllocationView::at(&self.source, space, start)
+                                    .map_err(map_direct_hamt_semantic_rejection)?
+                                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                                if !matches!(
+                                    view.kind(),
+                                    DirectMapAllocationKind::HamtHead { .. }
+                                ) || view.is_private()
+                                {
+                                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                                }
                                 Ok(SemanticValue::Object(LiveSemanticObject::Resident(
                                     LiveResidentSemanticObject::Direct { space, start },
                                 )))
@@ -645,6 +731,22 @@ impl<'source> LiveRegionSemanticSource<'source> {
                                 Ok(SemanticObjectHeader::Map {
                                     pair_count,
                                     field_count: pair_count
+                                        .checked_mul(2)
+                                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                                })
+                            }
+                            ObjectKind::HamtMap => {
+                                let view = DirectMapAllocationView::at(&self.source, space, start)
+                                    .map_err(map_direct_hamt_semantic_rejection)?
+                                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                                let DirectMapAllocationKind::HamtHead { map_size, .. } =
+                                    view.kind()
+                                else {
+                                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                                };
+                                Ok(SemanticObjectHeader::Map {
+                                    pair_count: map_size,
+                                    field_count: map_size
                                         .checked_mul(2)
                                         .ok_or(PersistentMapRejection::CounterOverflow)?,
                                 })
@@ -950,6 +1052,29 @@ impl<'source> LiveRegionSemanticSource<'source> {
                                 index,
                                 loader_order,
                             );
+                        }
+                        if header.kind() == ObjectKind::HamtMap {
+                            let view = DirectMapAllocationView::at(&self.source, space, start)
+                                .map_err(map_direct_hamt_semantic_rejection)?
+                                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                            let DirectMapAllocationKind::HamtHead { map_size, .. } = view.kind()
+                            else {
+                                return Err(PersistentMapRejection::InvalidFragmentProjection);
+                            };
+                            let field_count = map_size
+                                .checked_mul(2)
+                                .ok_or(PersistentMapRejection::CounterOverflow)?;
+                            if index >= field_count {
+                                return Err(PersistentMapRejection::InvalidFragmentProjection);
+                            }
+                            let (pair_index, value) = if index < map_size {
+                                (index, false)
+                            } else {
+                                (index - map_size, true)
+                            };
+                            return self
+                                .direct_hamt_pair(space, start, pair_index)
+                                .map(|pair| pair[usize::from(value)]);
                         }
                         if header.kind() != ObjectKind::Tuple {
                             return Err(PersistentMapRejection::InvalidFragmentProjection);
@@ -1520,6 +1645,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                 owner,
                 source: LiveRegionSemanticStorage::Borrowed(source),
                 root: word,
+                direct_hamt_pair_cache: std::cell::RefCell::new(HashMap::new()),
                 wire_identity: std::cell::OnceCell::from(Ok(wire_identity.clone())),
             },
             roots,

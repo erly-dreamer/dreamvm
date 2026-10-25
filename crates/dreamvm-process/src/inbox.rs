@@ -232,6 +232,27 @@ pub enum InboxLiteralMessageCarrier<'roots> {
     MatchedFragment { semantic_words: usize },
 }
 
+/// Root coordinates and committed placement for one message in a frozen
+/// queue-mode conversion prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct InboxMessageConversionCandidate {
+    /// Original append-only source lane.
+    pub lane: dreamvm_term::RegionSetLiteralMessageLane,
+    /// Stable publication epoch and deferred-part ordinal.
+    pub ordinal: dreamvm_term::RegionSetLiteralMessageOrdinal,
+    /// Payload index in the Process message root category.
+    pub payload_root_index: usize,
+    /// Live label index in the corresponding Process label category.
+    pub label_root_index: Option<usize>,
+    /// Placement committed when the message entered this inbox.
+    pub data_mode: InboxMessageDataMode,
+    /// Same-owner arrival slots are visible roots before installation. Such
+    /// a row must be awaited rather than copied until its original publication
+    /// installs the source value or retires the reservation.
+    pub installed: bool,
+}
+
 #[derive(Debug)]
 pub enum InboxEntry {
     /// A plain message delivered by `send`, with its optional seq_trace token.
@@ -264,6 +285,14 @@ pub enum InboxEntry {
     },
     /// A typed control signal awaiting the receiver's next drain.
     Signal(Box<Signal>),
+}
+
+/// Fallibly prepared capacity and the rootless marker for one queue-mode
+/// transition. The marker is published only with its pending task.
+#[doc(hidden)]
+pub struct PreparedMessageQueueDataConversionMarker {
+    signal: Box<Signal>,
+    next_signal_count: usize,
 }
 
 /// One actual attached message-fragment source moved from its queued message
@@ -1974,6 +2003,7 @@ impl Inbox {
             Signal::DeferredMessage { .. }
                 | Signal::ImplicitReceiveMarker { .. }
                 | Signal::LiteralReleaseContinuation
+                | Signal::MessageQueueDataConversionContinuation
         )
     }
 
@@ -2191,6 +2221,7 @@ impl Inbox {
                         | Signal::DeferredMessage { .. }
                         | Signal::ResidentSignalFold { .. }
                         | Signal::LiteralReleaseContinuation
+                        | Signal::MessageQueueDataConversionContinuation
                 )
             })
     }
@@ -2502,6 +2533,29 @@ impl Inbox {
             usize,
         ),
     ) {
+        self.visit_message_root_cohorts_with_data_mode(
+            |lane, ordinal, payload, label, fragment_words, _, _| {
+                visit(lane, ordinal, payload, label, fragment_words);
+            },
+        );
+    }
+
+    /// Visit exact message roots, attached extents and the placement committed
+    /// for each message. This is the shared source for frozen conversion work;
+    /// ordinary root-cohort callers keep the smaller callback above.
+    #[doc(hidden)]
+    pub fn visit_message_root_cohorts_with_data_mode(
+        &self,
+        mut visit: impl FnMut(
+            dreamvm_term::RegionSetLiteralMessageLane,
+            dreamvm_term::RegionSetLiteralMessageOrdinal,
+            usize,
+            Option<usize>,
+            usize,
+            InboxMessageDataMode,
+            bool,
+        ),
+    ) {
         let mut payloads = 0usize;
         let mut labels = 0usize;
         for (slot_index, arrival) in self.same_owner_arrivals.iter().enumerate() {
@@ -2513,6 +2567,8 @@ impl Inbox {
                     None,
                     usize::try_from(self.same_owner_arrival_fragment_words_at(slot_index))
                         .unwrap_or(usize::MAX),
+                    arrival.data_mode,
+                    arrival.is_installed(),
                 );
                 payloads += 1;
             }
@@ -2535,7 +2591,7 @@ impl Inbox {
                         token,
                         publication_epoch,
                         fragment_words,
-                        fragment_span,
+                        data_mode,
                         ..
                     } => {
                         let sequence = publication_epoch
@@ -2560,6 +2616,8 @@ impl Inbox {
                             payloads,
                             label,
                             usize::try_from(*fragment_words).unwrap_or(usize::MAX),
+                            *data_mode,
+                            true,
                         );
                         payloads += 1;
                     }
@@ -2575,6 +2633,78 @@ impl Inbox {
             self.resident_root_counts(),
             "message cohorts retain the original complete root category counts"
         );
+    }
+
+    /// Return the earliest unprocessed row in the frozen three-lane prefix.
+    /// The service advances across already-OffHeap rows as well as copied rows,
+    /// so an active conversion scans each original lane prefix once.
+    #[doc(hidden)]
+    pub fn next_message_queue_conversion_candidate(
+        &self,
+        frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+        cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+    ) -> Option<InboxMessageConversionCandidate> {
+        use dreamvm_term::{RegionSetLiteralMessageLane as Lane, RegionSetLiteralMessageOrdinal};
+
+        fn lane_index(lane: Lane) -> usize {
+            match lane {
+                Lane::SameOwner => 0,
+                Lane::Priority => 1,
+                Lane::Ordinary => 2,
+            }
+        }
+
+        fn is_after(
+            candidate: RegionSetLiteralMessageOrdinal,
+            prior: RegionSetLiteralMessageOrdinal,
+        ) -> bool {
+            candidate.sequence() > prior.sequence()
+                || (candidate.sequence() == prior.sequence() && candidate.part() > prior.part())
+        }
+
+        fn is_at_or_before(
+            candidate: RegionSetLiteralMessageOrdinal,
+            cutoff: RegionSetLiteralMessageOrdinal,
+        ) -> bool {
+            candidate.sequence() < cutoff.sequence()
+                || (candidate.sequence() == cutoff.sequence() && candidate.part() <= cutoff.part())
+        }
+
+        let mut selected = None;
+        self.visit_message_root_cohorts_with_data_mode(
+            |lane,
+             ordinal,
+             payload_root_index,
+             label_root_index,
+             _,
+             data_mode,
+             installed| {
+                let index = lane_index(lane);
+                let Some(cutoff) = frontier[index] else {
+                    return;
+                };
+                if !is_at_or_before(ordinal, cutoff)
+                    || cursors[index].is_some_and(|cursor| !is_after(ordinal, cursor))
+                {
+                    return;
+                }
+                let candidate = InboxMessageConversionCandidate {
+                    lane,
+                    ordinal,
+                    payload_root_index,
+                    label_root_index,
+                    data_mode,
+                    installed,
+                };
+                if selected.is_none_or(|prior: InboxMessageConversionCandidate| {
+                    lane_index(prior.lane) > index
+                        || (lane_index(prior.lane) == index && is_after(prior.ordinal, ordinal))
+                }) {
+                    selected = Some(candidate);
+                }
+            },
+        );
+        selected
     }
 
     /// Count every resident signal root by its exact inbox role.
@@ -4151,6 +4281,86 @@ impl Inbox {
         self.signal_count += 1;
     }
 
+    /// Reserve the exact Inbox position used by one queue-mode conversion.
+    #[doc(hidden)]
+    pub(crate) fn try_prepare_message_queue_data_conversion_marker(
+        &mut self,
+    ) -> Result<PreparedMessageQueueDataConversionMarker, ()> {
+        let next_signal_count = self.signal_count.checked_add(1).ok_or(())?;
+        self.entries.try_reserve(1).map_err(|_| ())?;
+        Ok(PreparedMessageQueueDataConversionMarker {
+            signal: Box::new(Signal::MessageQueueDataConversionContinuation),
+            next_signal_count,
+        })
+    }
+
+    /// Publish the marker into the preadmitted Inbox tail.
+    #[doc(hidden)]
+    pub(crate) fn commit_message_queue_data_conversion_marker(
+        &mut self,
+        marker: PreparedMessageQueueDataConversionMarker,
+    ) {
+        assert!(
+            self.entries.len() < self.entries.capacity(),
+            "the queue-mode continuation retains its preadmitted Inbox seat"
+        );
+        self.entries.push_back(InboxEntry::Signal(marker.signal));
+        self.signal_count = marker.next_signal_count;
+    }
+
+    /// Whether this conversion's original ordered marker is the next selected
+    /// signal. An earlier deferred message builder must finish before it.
+    #[doc(hidden)]
+    pub(crate) fn message_queue_data_conversion_marker_is_ready(
+        &self,
+        encode_fenced: bool,
+    ) -> bool {
+        let Some((marker_index, signal)) = self
+            .entries
+            .iter()
+            .enumerate()
+            .skip(self.signal_floor)
+            .find_map(|(index, entry)| match entry {
+                InboxEntry::Signal(signal) if is_selected_signal_front(signal, encode_fenced) => {
+                    Some((index, signal.as_ref()))
+                }
+                _ => None,
+            })
+        else {
+            return false;
+        };
+        matches!(signal, Signal::MessageQueueDataConversionContinuation)
+            && !self.entries.iter().take(marker_index).any(|entry| {
+                matches!(entry, InboxEntry::Signal(signal)
+                    if matches!(signal.as_ref(), Signal::DeferredMessage { publication: Some(_), .. }))
+            })
+    }
+
+    /// Remove the conversion marker after completion or latest-mode
+    /// cancellation. It remains in its original signal position while work is
+    /// sliced, so following controls cannot pass it.
+    #[doc(hidden)]
+    pub(crate) fn retire_message_queue_data_conversion_marker(&mut self) {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| {
+                matches!(entry, InboxEntry::Signal(signal)
+                    if matches!(signal.as_ref(), Signal::MessageQueueDataConversionContinuation))
+            })
+            .expect("the pending queue-mode conversion retains its Inbox marker");
+        let marker = self.remove_entry(index);
+        assert!(
+            matches!(marker, InboxEntry::Signal(signal)
+                if matches!(signal.as_ref(), Signal::MessageQueueDataConversionContinuation)),
+            "the queue-mode conversion retires its original marker"
+        );
+        self.signal_count = self
+            .signal_count
+            .checked_sub(1)
+            .expect("the queue-mode continuation remains in the signal count");
+    }
+
     pub(crate) fn capture_literal_release_frontier(&self, signal: &mut Signal) {
         if let Signal::LiteralRelease { frontier, .. } = signal
             && frontier.is_none()
@@ -4246,7 +4456,8 @@ impl Inbox {
         // (remove_entry's `i < floor` adjust does not fire -- floor <= i).
         self.signal_floor = first_signal.unwrap_or(i);
         if matches!(self.entries.get(i), Some(InboxEntry::Signal(signal))
-            if matches!(signal.as_ref(), Signal::LiteralReleaseContinuation))
+            if matches!(signal.as_ref(), Signal::LiteralReleaseContinuation
+                | Signal::MessageQueueDataConversionContinuation))
         {
             return None;
         }
@@ -4326,6 +4537,7 @@ impl Inbox {
                     | Signal::InternalSystemTask { .. }
                     | Signal::LiteralRelease { .. }
                     | Signal::LiteralReleaseContinuation
+                    | Signal::MessageQueueDataConversionContinuation
             )
         })
     }
@@ -4365,7 +4577,8 @@ impl Inbox {
         // An earlier accepted data builder retains its physical position.
         self.signal_floor = first_signal.unwrap_or(i);
         if matches!(self.entries.get(i), Some(InboxEntry::Signal(signal))
-            if matches!(signal.as_ref(), Signal::LiteralReleaseContinuation))
+            if matches!(signal.as_ref(), Signal::LiteralReleaseContinuation
+                | Signal::MessageQueueDataConversionContinuation))
         {
             return None;
         }
@@ -4610,6 +4823,16 @@ impl Inbox {
             self.front_signal(encode_fenced),
             Some(Signal::InternalSystemTask { .. } | Signal::LiteralRelease { .. })
         )
+    }
+
+    /// Whether the ordered queue-mode conversion marker is the selected signal.
+    #[must_use]
+    #[doc(hidden)]
+    pub(crate) fn next_signal_is_selected_message_queue_conversion(
+        &self,
+        encode_fenced: bool,
+    ) -> bool {
+        self.message_queue_data_conversion_marker_is_ready(encode_fenced)
     }
 
     /// Describe the next selected incoming-monitor storage requirement.
@@ -5147,7 +5370,8 @@ impl Inbox {
         let mut index = self.signal_floor;
         while index < self.entries.len() {
             if matches!(self.entries.get(index), Some(InboxEntry::Signal(signal))
-                if matches!(signal.as_ref(), Signal::LiteralReleaseContinuation))
+                if matches!(signal.as_ref(), Signal::LiteralReleaseContinuation
+                    | Signal::MessageQueueDataConversionContinuation))
             {
                 break;
             }

@@ -644,6 +644,7 @@ pub(super) enum StagedSignalKind {
         completion: crate::LiteralReleaseCompletionReceipt,
     },
     LiteralReleaseContinuation,
+    MessageQueueDataConversionContinuation,
 
     IntrospectRequest {
         items: dreamvm_resources::IntrospectItems,
@@ -919,6 +920,9 @@ impl StagedSignal {
             StagedSignalKind::LiteralReleaseContinuation => {
                 ResidentStagedSignal::Identity(Signal::LiteralReleaseContinuation)
             }
+            StagedSignalKind::MessageQueueDataConversionContinuation => {
+                ResidentStagedSignal::Identity(Signal::MessageQueueDataConversionContinuation)
+            }
             StagedSignalKind::IntrospectRequest {
                 items,
                 reply,
@@ -1077,6 +1081,9 @@ impl StagedSignal {
                 completion,
             },
             Signal::LiteralReleaseContinuation => StagedSignalKind::LiteralReleaseContinuation,
+            Signal::MessageQueueDataConversionContinuation => {
+                StagedSignalKind::MessageQueueDataConversionContinuation
+            }
             Signal::IntrospectRequest {
                 items,
                 reply,
