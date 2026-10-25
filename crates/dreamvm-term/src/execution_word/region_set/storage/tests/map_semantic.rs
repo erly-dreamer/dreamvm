@@ -8001,6 +8001,13 @@ fn persistent_detach_keeps_literal_flat_map_occurrence_copying() {
 }
 
 #[test]
+fn persistent_detach_counts_only_visited_literal_hamt_roots() {
+    for child_first in [false, true] {
+        check_flat_map_head_detach(40, child_first, true, false, false);
+    }
+}
+
+#[test]
 fn persistent_detach_keeps_runtime_flat_map_literal_descendant_copying() {
     for child_first in [false, true] {
         check_flat_map_head_detach(2, child_first, false, true, false);
@@ -8259,9 +8266,42 @@ fn check_flat_map_head_detach(
         assert_eq!(map_keys(&sender, roots[raw_index]), expected_keys);
         assert_eq!(original_words, 2 * pair_count as u64 + 4);
     }
+    let check_private_roots = literal && pair_count > 32;
+    if check_private_roots {
+        let mut ordinary_session = sender
+            .start_fragment_root_batch_detach(&domain.lease, cohort.clone())
+            .unwrap();
+        assert!(
+            ordinary_session
+                .traversal
+                .nodes
+                .iter()
+                .any(|node| node.selection.resident_word().is_err()),
+            "the literal HAMT fixture must contain nonresident private nodes"
+        );
+        let ordinary_declared = ordinary_session.root_count();
+        let mut ordinary_observed = 0;
+        ordinary_session.visit_roots_mut(|_| ordinary_observed += 1);
+        assert_eq!(ordinary_declared, ordinary_observed);
+    }
+
     let mut session = sender
         .start_persistent_term_root_batch_detach(&domain.lease, cohort)
         .unwrap();
+    if check_private_roots {
+        assert!(
+            session
+                .traversal
+                .nodes
+                .iter()
+                .any(|node| node.selection.resident_word().is_err()),
+            "the literal HAMT fixture must contain nonresident private nodes"
+        );
+        let persistent_declared = session.root_count();
+        let mut persistent_observed = 0;
+        session.visit_roots_mut(|_| persistent_observed += 1);
+        assert_eq!(persistent_declared, persistent_observed);
+    }
     if literal_descendant {
         let source_raw = session.roots[raw_ordinal];
         let node = session
@@ -8607,6 +8647,283 @@ fn flat_binary_probe_bounds_work_and_keeps_canonical_ordinals() {
             "a non-map descriptor cannot enter the Flat probe"
         );
         assert_eq!(work, 0);
+    }
+    owner.close();
+}
+
+#[test]
+fn flat_snapshot_reads_direct_area_and_cold_roots_across_collection() {
+    let domain = Domain::new();
+    let map = EtfTerm::Map(vec![
+        (EtfTerm::SmallInteger(1), EtfTerm::SmallInteger(10)),
+        (EtfTerm::SmallInteger(2), EtfTerm::SmallInteger(20)),
+    ]);
+    let qualification = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&map)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let capability = qualification.lexical_semantic_capability();
+    qualification
+        .resident_literal_area()
+        .expect("the map has an immutable literal area")
+        .enable_admission()
+        .unwrap();
+
+    for source in ["direct", "area", "cold"] {
+        let mut owner = if source == "cold" {
+            RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young: FreshDirectInput::empty(),
+                    old: FreshDirectInput::empty(),
+                    resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(
+                        ResidentFlatMapDescriptor::new(
+                            2,
+                            FlatMapPhysicalOrder::CanonicalAtBuild,
+                            vec![
+                                ExecutionWord::small(1).unwrap(),
+                                ExecutionWord::small(10).unwrap(),
+                                ExecutionWord::small(2).unwrap(),
+                                ExecutionWord::small(20).unwrap(),
+                            ]
+                            .into_boxed_slice(),
+                        )
+                        .unwrap(),
+                    ))]
+                    .into_boxed_slice(),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 1,
+                },
+            )
+            .unwrap()
+        } else {
+            RegionSetOwner::build_empty(&domain.lease).unwrap()
+        };
+        let mut root = match source {
+            "direct" => {
+                let mut roots = Vec::new();
+                let index = append_canonical_direct_map(
+                    &mut owner,
+                    &domain,
+                    &mut roots,
+                    &[(1, 10), (2, 20)],
+                );
+                roots[index]
+            }
+            "area" => {
+                owner
+                    .install_prepared_same_vm_module_literal_batch(
+                        &domain.lease,
+                        Box::new([]),
+                        prepare_module_literal_batch(&qualification, &[0], &domain.lease),
+                        RegionSetFragmentInstallVHeapBase::default(),
+                    )
+                    .unwrap()
+                    .exported_roots[0]
+            }
+            "cold" => external_word(1),
+            _ => unreachable!(),
+        };
+        for order in [
+            PreparedResidentMapSnapshotOrder::Representation,
+            PreparedResidentMapSnapshotOrder::ExactKey,
+        ] {
+            for direction in [
+                RegionSetPersistentMapSnapshotDirection::Forward,
+                RegionSetPersistentMapSnapshotDirection::Reverse,
+            ] {
+                for role in [
+                    RegionSetPersistentMapSnapshotRole::Association,
+                    RegionSetPersistentMapSnapshotRole::Key,
+                    RegionSetPersistentMapSnapshotRole::Value,
+                ] {
+                    let mut roots = vec![root];
+                    let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+                    let mut rejected_bind = true;
+                    let mut collected_pending_need = true;
+                    for position in 0..2 {
+                        let PreparedResidentMapSnapshotProgress::Ready {
+                            entry, has_more, ..
+                        } = finish_resident_snapshot_entry_for_test(
+                            &mut owner,
+                            &domain.lease,
+                            &capability,
+                            300,
+                            &mut workspace,
+                            &mut roots,
+                            position,
+                            direction,
+                            role,
+                            order,
+                            &mut rejected_bind,
+                            &mut collected_pending_need,
+                        )
+                        else {
+                            panic!("{source} flat snapshot should select a pair");
+                        };
+                        assert_eq!(has_more, position == 0);
+                        assert_eq!(entry.base_checkpoint(), None);
+                        let selected = match direction {
+                            RegionSetPersistentMapSnapshotDirection::Forward => position,
+                            RegionSetPersistentMapSnapshotDirection::Reverse => 1 - position,
+                        };
+                        if let Some(key_role) = entry.key_role() {
+                            assert_eq!(
+                                roots[key_role].decode().unwrap(),
+                                DecodedExecutionWord::Small(selected as i64 + 1),
+                            );
+                        }
+                        if let Some(value_role) = entry.value_role() {
+                            assert_eq!(
+                                roots[value_role].decode().unwrap(),
+                                DecodedExecutionWord::Small((selected as i64 + 1) * 10),
+                            );
+                        }
+                        if position == 0 {
+                            owner
+                                .compact_stopped_roots(
+                                    &domain.lease,
+                                    RegionSetCollectionKind::Full,
+                                    &mut roots,
+                                )
+                                .unwrap();
+                            owner
+                                .refresh_lexical_map_update_candidate_semantics_after_collection(
+                                    &domain.lease,
+                                    &capability,
+                                    300,
+                                    &mut workspace,
+                                    &roots,
+                                    &[],
+                                )
+                                .unwrap();
+                        }
+                    }
+                    assert!(matches!(
+                        owner
+                            .start_or_resume_resident_map_snapshot(
+                                &domain.lease,
+                                300,
+                                &mut workspace,
+                                PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                                &capability,
+                                0,
+                                2,
+                                direction,
+                                role,
+                                order,
+                                1,
+                            )
+                            .unwrap(),
+                        PreparedResidentMapSnapshotProgress::End { work_charged: 0 }
+                    ));
+                    root = roots[0];
+                    workspace.clear();
+                    assert!(workspace.is_clear());
+                }
+            }
+        }
+        owner.close();
+    }
+}
+
+#[test]
+fn literal_area_flat_snapshot_separates_representation_and_exact_key_order() {
+    let domain = Domain::new();
+    let later_name = Atom::from_utf8(b"zz_flat_snapshot_area_atom").unwrap();
+    let earlier_name = Atom::from_utf8(b"aa_flat_snapshot_area_atom").unwrap();
+    let later = atom_registry::intern_atom(&later_name);
+    let earlier = atom_registry::intern_atom(&earlier_name);
+    assert!(later.index() < earlier.index());
+    let map = EtfTerm::Map(vec![
+        (EtfTerm::Atom(later_name), EtfTerm::SmallInteger(20)),
+        (EtfTerm::Atom(earlier_name), EtfTerm::SmallInteger(10)),
+    ]);
+    let qualification = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&map)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let capability = qualification.lexical_semantic_capability();
+    qualification
+        .resident_literal_area()
+        .expect("the map has an immutable literal area")
+        .enable_admission()
+        .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let installed = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&qualification, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    // The ETF keeps the authored physical order. ExactKey follows the
+    // module area's qualified canonical lineage instead.
+    for (order, expected) in [
+        (
+            PreparedResidentMapSnapshotOrder::Representation,
+            [(later.index(), 20), (earlier.index(), 10)],
+        ),
+        (
+            PreparedResidentMapSnapshotOrder::ExactKey,
+            [(earlier.index(), 10), (later.index(), 20)],
+        ),
+    ] {
+        for direction in [
+            RegionSetPersistentMapSnapshotDirection::Forward,
+            RegionSetPersistentMapSnapshotDirection::Reverse,
+        ] {
+            let mut roots = vec![installed.exported_roots[0]];
+            let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+            let mut rejected_bind = true;
+            let mut collected_pending_need = true;
+            for position in 0..2 {
+                let PreparedResidentMapSnapshotProgress::Ready {
+                    entry, has_more, ..
+                } = finish_resident_snapshot_entry_for_test(
+                    &mut owner,
+                    &domain.lease,
+                    &capability,
+                    301,
+                    &mut workspace,
+                    &mut roots,
+                    position,
+                    direction,
+                    RegionSetPersistentMapSnapshotRole::Association,
+                    order,
+                    &mut rejected_bind,
+                    &mut collected_pending_need,
+                )
+                else {
+                    panic!("the literal map has a selected association");
+                };
+                assert_eq!(has_more, position == 0);
+                let selected = match direction {
+                    RegionSetPersistentMapSnapshotDirection::Forward => position,
+                    RegionSetPersistentMapSnapshotDirection::Reverse => 1 - position,
+                };
+                let (expected_key, expected_value) = expected[selected];
+                assert_eq!(
+                    roots[entry.key_role().unwrap()],
+                    ExecutionWord::atom(expected_key).unwrap()
+                );
+                assert_eq!(
+                    roots[entry.value_role().unwrap()].decode().unwrap(),
+                    DecodedExecutionWord::Small(expected_value)
+                );
+            }
+            workspace.clear();
+            assert!(workspace.is_clear());
+        }
     }
     owner.close();
 }

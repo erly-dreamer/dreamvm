@@ -210,6 +210,61 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
         })
     }
 
+    /// Qualify a public FlatMap root across direct, literal-area, and cold storage.
+    /// The exact typed map header supplies the pair count after its family is known.
+    pub(super) fn flat_map_root_pair_count(&self) -> Result<Option<usize>, PersistentMapRejection> {
+        let flat = match self
+            .root
+            .decode()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+        {
+            DecodedExecutionWord::Direct(reference) => {
+                let (space, start, _) = self
+                    .source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                matches!(
+                    DirectMapAllocationView::at(&self.source, space, start)
+                        .map_err(map_direct_hamt_semantic_rejection)?
+                        .map(|view| view.kind()),
+                    Some(DirectMapAllocationKind::FlatMap { .. })
+                )
+            }
+            DecodedExecutionWord::External(reference) => {
+                if let Some((_, _, root)) = self.literal_area_binding(reference)? {
+                    if root.shape() == FragmentObjectShape::FlatMap {
+                        matches!(
+                            LiteralAreaMapAllocationView::public_value_kind(
+                                &self.source,
+                                reference,
+                                RelocationWordLocation::Root(reference.word_offset() as usize),
+                            )
+                            .map_err(map_direct_hamt_semantic_rejection)?,
+                            Some(DirectMapAllocationKind::FlatMap { .. })
+                        )
+                    } else {
+                        false
+                    }
+                } else {
+                    self.qualified_descriptor_view(reference)?.0.kind
+                        == DescriptorRecordKind::ResidentFlatMap
+                }
+            }
+            _ => false,
+        };
+        if !flat {
+            return Ok(None);
+        }
+        let SemanticValue::Object(LiveSemanticObject::Resident(object)) = self.root_value()? else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let SemanticObjectHeader::Map { pair_count, .. } = self.resident_object_header(object)?
+        else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        Ok(Some(pair_count))
+    }
+
     /// This VM's wire identity, read on first use and kept for the operation.
     fn local_wire_identity(&self) -> Result<(Atom, u32), PersistentMapRejection> {
         self.wire_identity

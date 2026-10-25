@@ -667,18 +667,21 @@ impl PreparedMapUpdateResidentSemanticRootNeed {
                         parent_role: left_parent,
                         pair: left_pair,
                         pair_count: left_count,
+                        order: left_order,
                         side: left_side,
                     },
                     PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry {
                         parent_role: right_parent,
                         pair: right_pair,
                         pair_count: right_count,
+                        order: right_order,
                         side: right_side,
                     },
                 ) => {
                     left_parent == right_parent
                         && left_pair == right_pair
                         && left_count == right_count
+                        && left_order == right_order
                         && left_side == right_side
                 }
                 (
@@ -1248,11 +1251,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         if let Some(entry) = self.flat_snapshot_entry {
             let valid = roots
                 .word(entry.parent_role)
-                .and_then(|word| owner.map_update_flat_descriptor(word))
-                .is_some_and(|(_, descriptor)| {
-                    descriptor.order == FlatMapPhysicalOrder::CanonicalAtBuild
-                        && descriptor.pair_count == entry.pair_count
-                        && entry.pair < entry.pair_count
+                .and_then(|word| LiveRegionSemanticSource::new(owner, word).ok())
+                .and_then(|source| source.flat_map_root_pair_count().ok().flatten())
+                .is_some_and(|pair_count| {
+                    pair_count == entry.pair_count && entry.pair < pair_count
                 });
             if !valid {
                 return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
@@ -1376,6 +1378,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         pair: usize,
         pair_count: usize,
         role: RegionSetPersistentMapSnapshotRole,
+        order: PreparedResidentMapSnapshotOrder,
         has_more: bool,
     ) -> Result<PreparedResidentMapSnapshotProgress, PreparedMapUpdateSemanticPlanRejection> {
         if pair >= pair_count
@@ -1386,7 +1389,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
         }
         let same_entry = self.flat_snapshot_entry.is_some_and(|entry| {
-            entry.parent_role == parent_role && entry.pair == pair && entry.pair_count == pair_count
+            entry.parent_role == parent_role
+                && entry.pair == pair
+                && entry.pair_count == pair_count
+                && entry.order == order
         });
         if !same_entry {
             if self.pending_resident_root.is_some() || self.pending_resident_role.is_some() {
@@ -1396,6 +1402,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 parent_role,
                 pair,
                 pair_count,
+                order,
                 key_role: None,
                 value_role: None,
             });
@@ -1426,6 +1433,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     parent_role,
                     pair,
                     pair_count,
+                    order,
                     side,
                 },
             };
@@ -2977,6 +2985,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             parent_role,
             pair,
             pair_count,
+            order,
             side,
         } = &need.locus
         {
@@ -2987,6 +2996,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     entry.parent_role == *parent_role
                         && entry.pair == *pair
                         && entry.pair_count == *pair_count
+                        && entry.order == *order
                 })
                 .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
             let role = entry.role_mut(*side);
@@ -3361,6 +3371,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             parent_role,
             pair,
             pair_count,
+            order,
             side,
         }) = self.pending_resident_root.as_ref().map(|need| &need.locus)
         {
@@ -3368,6 +3379,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 entry.parent_role == *parent_role
                     && entry.pair == *pair
                     && entry.pair_count == *pair_count
+                    && entry.order == *order
             }) else {
                 return false;
             };

@@ -339,7 +339,12 @@ impl RegionSetFragmentDetachSession {
     #[must_use]
     pub fn root_count(&self) -> usize {
         self.roots.len()
-            + self.traversal.nodes.len()
+            + self
+                .traversal
+                .nodes
+                .iter()
+                .filter(|node| node.selection.resident_word().is_ok())
+                .count()
             + self.hybrid.current.as_ref().map_or(0, |current| {
                 current.semantic_roots.len()
                     + current.entry.as_ref().map_or(0, |entry| {

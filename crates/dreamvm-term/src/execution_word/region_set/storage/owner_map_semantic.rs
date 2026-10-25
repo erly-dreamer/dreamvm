@@ -1616,17 +1616,36 @@ impl RegionSetOwner {
                     work_charged,
                 )
             })?;
-            if let Some((_, descriptor)) =
-                self.map_update_flat_descriptor_with_open_source(source, &mut open_source)
-            {
-                if descriptor.order != FlatMapPhysicalOrder::CanonicalAtBuild {
+            if open_source.is_none() {
+                open_source = Some(LiveB5Source::open_region_set_detach(self).map_err(|_| {
                     workspace.clear();
-                    return Err(fail(
-                        PreparedMapUpdateSemanticPlanRejection::SourceChanged,
+                    fail(
+                        map_map_update_plan_rejection(
+                            PersistentMapRejection::InvalidFragmentProjection,
+                        ),
                         work_charged,
-                    ));
-                }
-                let pair_count = descriptor.pair_count;
+                    )
+                })?);
+            }
+            let pair_count = LiveRegionSemanticSource::from_open_source(
+                self,
+                open_source
+                    .as_ref()
+                    .expect("the map snapshot opened its source"),
+                source,
+            )
+            .and_then(|semantic| semantic.flat_map_root_pair_count())
+            .map_err(|rejection| {
+                workspace.clear();
+                let rejection =
+                    if matches!(rejection, PersistentMapRejection::SemanticContract { .. }) {
+                        PreparedMapUpdateSemanticPlanRejection::SourceChanged
+                    } else {
+                        map_map_update_plan_rejection(rejection)
+                    };
+                fail(rejection, work_charged)
+            })?;
+            if let Some(pair_count) = pair_count {
                 if position == pair_count {
                     return Ok(PreparedResidentMapSnapshotProgress::End { work_charged });
                 }
@@ -1648,6 +1667,7 @@ impl RegionSetOwner {
                         pair,
                         pair_count,
                         role,
+                        order,
                         position + 1 < pair_count,
                     )
                     .map_err(|rejection| {
@@ -4608,9 +4628,18 @@ impl RegionSetOwner {
                 } else {
                     *pair
                 };
-                semantic
-                    .resident_loader_field_word(map, field)
-                    .map_err(map_map_update_plan_rejection)?
+                let word = if matches!(
+                    &need.locus,
+                    PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry {
+                        order: PreparedResidentMapSnapshotOrder::ExactKey,
+                        ..
+                    }
+                ) {
+                    semantic.resident_field_word(map, field)
+                } else {
+                    semantic.resident_loader_field_word(map, field)
+                };
+                word.map_err(map_map_update_plan_rejection)?
             }
         };
         *placeholder = word;

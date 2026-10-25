@@ -5315,6 +5315,7 @@ struct PreparedMapUpdateFlatSnapshotEntry {
     parent_role: usize,
     pair: usize,
     pair_count: usize,
+    order: PreparedResidentMapSnapshotOrder,
     key_role: Option<usize>,
     value_role: Option<usize>,
 }
@@ -5403,6 +5404,7 @@ enum PreparedMapUpdateResidentSemanticRootLocus {
         parent_role: usize,
         pair: usize,
         pair_count: usize,
+        order: PreparedResidentMapSnapshotOrder,
         side: PreparedMapUpdateHybridEntrySide,
     },
     FlatEntry {
