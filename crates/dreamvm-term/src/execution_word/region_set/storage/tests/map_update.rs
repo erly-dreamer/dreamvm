@@ -1255,14 +1255,22 @@ fn stopped_map_remove_point_reuses_complete_roots_and_preserves_missing_no_op() 
 #[test]
 fn stopped_flat_map_remove_point_deletes_exact_pair() {
     let domain = Domain::new();
+    let later_name = Atom::from_utf8(b"zz_cold_flat_remove_atom").unwrap();
+    let earlier_name = Atom::from_utf8(b"aa_cold_flat_remove_atom").unwrap();
+    let later = atom_registry::intern_atom(&later_name);
+    let earlier = atom_registry::intern_atom(&earlier_name);
+    assert!(later.index() < earlier.index());
+    assert!(later.atom().as_str() > earlier.atom().as_str());
+    let later_word = ExecutionWord::atom(later.index()).unwrap();
+    let earlier_word = ExecutionWord::atom(earlier.index()).unwrap();
     let descriptor = ResidentFlatMapDescriptor::new(
         2,
         FlatMapPhysicalOrder::CanonicalAtBuild,
         vec![
-            ExecutionWord::small(1).unwrap(),
-            ExecutionWord::small(10).unwrap(),
-            ExecutionWord::small(3).unwrap(),
+            later_word,
             ExecutionWord::small(30).unwrap(),
+            earlier_word,
+            ExecutionWord::small(10).unwrap(),
         ]
         .into_boxed_slice(),
     )
@@ -1280,7 +1288,7 @@ fn stopped_flat_map_remove_point_deletes_exact_pair() {
     )
     .unwrap();
     let source = external_word(1);
-    let key = ExecutionWord::small(1).unwrap();
+    let key = earlier_word;
     let receipt = owner
         .prepare_map_remove_point_receipt(
             &domain.lease,
@@ -1314,10 +1322,7 @@ fn stopped_flat_map_remove_point_deletes_exact_pair() {
     assert_eq!(roots[0].raw(), source.raw());
     assert_eq!(
         resident_map_pairs(&owner, roots[1]),
-        vec![(
-            ExecutionWord::small(3).unwrap(),
-            ExecutionWord::small(30).unwrap(),
-        )]
+        vec![(later_word, ExecutionWord::small(30).unwrap())]
     );
     owner.close();
 }
@@ -1772,23 +1777,35 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
         .collect::<Vec<_>>();
     atoms.sort_by_key(AtomIndex::index);
     assert!(atoms.windows(2).any(|pair| pair[0].atom() > pair[1].atom()));
-    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-        let mut pairs = Vec::new();
-        for atom in &atoms[..32] {
-            pairs.push((builder.atom(atom.atom().clone())?, builder.small(1)?));
-        }
-        let map = builder.canonical_map(
-            &pairs,
-            CanonicalMapBuildBudget::new(64, 4096, 1 << 20, 1 << 20),
-        )?;
-        builder.select_result(map)
-    })
-    .unwrap()
-    .prepare_same_vm_process_term_build(
-        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
-        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
-    )
-    .unwrap();
+    let incoming_atom = atoms[16].clone();
+    let source_atoms = atoms
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != 16)
+        .map(|(_, atom)| atom.clone())
+        .collect::<Vec<_>>();
+    let literal = EtfTerm::Map(
+        source_atoms
+            .iter()
+            .enumerate()
+            .map(|(ordinal, atom)| {
+                (
+                    EtfTerm::Atom(atom.atom().clone()),
+                    EtfTerm::SmallInteger(u8::try_from(100 + ordinal).unwrap()),
+                )
+            })
+            .collect(),
+    );
+    let qualification = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let literal_area = qualification.resident_literal_area().unwrap().clone();
+    literal_area.enable_admission().unwrap();
     let mut owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
@@ -1800,55 +1817,127 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
         },
     )
     .unwrap();
-    let initial = owner
-        .install_prepared_term_build(
+    let imported = owner
+        .install_prepared_same_vm_module_literal_batch(
             &domain.lease,
             Box::new([]),
+            prepare_module_literal_batch(&qualification, &[0], &domain.lease),
             RegionSetFragmentInstallVHeapBase::default(),
-            plan,
         )
         .unwrap();
-    assert_eq!(initial.constructed_words, 68);
-    let source = initial.exported_root;
-    let initial_source = LiveB5Source::open(&owner).unwrap();
-    let DecodedExecutionWord::Direct(initial_reference) = source.decode().unwrap() else {
-        panic!("the collision source FlatMap is a direct allocation")
-    };
-    let (initial_space, initial_start, initial_kind) = initial_source
-        .direct_coordinate(initial_reference, RelocationWordLocation::Root(0))
-        .unwrap();
-    assert_eq!(initial_kind, DirectKind::Boxed);
-    let initial_view = DirectMapAllocationView::at(&initial_source, initial_space, initial_start)
-        .unwrap()
-        .expect("the collision source has a checked direct FlatMap allocation");
+    let source = imported.exported_roots[0];
     assert_eq!(
-        initial_view.kind(),
-        DirectMapAllocationKind::FlatMap { pair_count: 32 }
+        owner.map_update_source_kind(&domain.lease, source).unwrap(),
+        PreparedMapUpdateSourceKind::Flat
     );
-    assert_eq!(initial_source.descriptor.young_len, 68);
-    assert_eq!(initial_source.descriptor.young_capacity, 512);
-    let incoming_key = ExecutionWord::atom(atoms[32].index()).unwrap();
+    assert_eq!(
+        owner
+            .map_update_flat_pair_count(&domain.lease, source)
+            .unwrap(),
+        32
+    );
+    let incoming_key = ExecutionWord::atom(incoming_atom.index()).unwrap();
     let value = ExecutionWord::small(7).unwrap();
-    let source_names = super::resident_map_pairs(&owner, source)
-        .into_iter()
+    let source_pairs = super::resident_map_pairs(&owner, source);
+    assert_eq!(source_pairs.len(), 32);
+    let source_names = source_pairs
+        .iter()
         .map(|(key, _)| {
             let DecodedExecutionWord::Atom(index) = key.decode().unwrap() else {
-                panic!("the direct FlatMap retains each atom key")
+                panic!("the literal FlatMap retains each atom key")
             };
             atom_registry::resolve(index).unwrap().name().to_owned()
         })
         .collect::<Vec<_>>();
-    assert_eq!(source_names.len(), 32);
-    let mut exact_order = (0_usize..33).collect::<Vec<_>>();
-    exact_order.sort_by_key(|ordinal| {
-        if *ordinal == 32 {
-            atoms[32].atom().as_str().to_owned()
-        } else {
-            source_names[*ordinal].clone()
-        }
-    });
-    assert_ne!(exact_order, (0_usize..33).collect::<Vec<_>>());
-    let promotion = PreparedMapUpdateFlatPromotion::new(vec![9; 32], exact_order, 32).unwrap();
+    assert!(source_names.windows(2).all(|pair| pair[0] < pair[1]));
+    let source_values = source_pairs
+        .iter()
+        .map(|(_, value)| {
+            let DecodedExecutionWord::Small(value) = value.decode().unwrap() else {
+                panic!("the literal FlatMap retains each distinct small value")
+            };
+            value
+        })
+        .collect::<Vec<_>>();
+    assert!(source_values.windows(2).all(|pair| pair[0] != pair[1]));
+    let source_reader = LiveB5Source::open(&owner).unwrap();
+    let DecodedExecutionWord::External(area_reference) = source.decode().unwrap() else {
+        panic!("the source remains in its actual module literal area")
+    };
+    let location = RelocationWordLocation::Root(0);
+    let area_kind =
+        LiteralAreaMapAllocationView::public_value_kind(&source_reader, area_reference, location)
+            .unwrap()
+            .unwrap();
+    let area_map =
+        LiteralAreaMapAllocationView::at(&source_reader, area_reference, area_kind, location)
+            .unwrap();
+    let key_tuple = match area_map.field_at(2, location).unwrap().unwrap() {
+        LiteralAreaMapAllocationField::PublicValue { value } => value,
+        _ => panic!("the FlatMap's keys tuple is a public value"),
+    };
+    let DecodedExecutionWord::External(tuple_reference) = key_tuple.decode().unwrap() else {
+        panic!("the source key tuple remains in its immutable literal area")
+    };
+    let tuple = LiteralAreaObjectView::at(&source_reader, tuple_reference, location).unwrap();
+    let first_physical_key = tuple
+        .public_value_at(1, location)
+        .unwrap()
+        .expect("the first tuple element is a key");
+    let DecodedExecutionWord::Atom(first_index) = first_physical_key.decode().unwrap() else {
+        panic!("the physical tuple begins with an atom")
+    };
+    assert_eq!(
+        atom_registry::resolve(first_index).unwrap().name(),
+        source_atoms[0].atom().as_str(),
+        "the fixture's physical atom order is registry order, reversed from semantic order"
+    );
+    assert_ne!(
+        atom_registry::resolve(first_index).unwrap().name(),
+        source_names[0],
+        "the test exercises a nonidentity canonical-to-physical mapping"
+    );
+    let source_physical_pairs = (0..32)
+        .map(|pair| {
+            let key = tuple
+                .public_value_at(pair + 1, location)
+                .unwrap()
+                .expect("each physical keys-tuple slot is a key");
+            let value = match area_map.field_at(3 + pair, location).unwrap().unwrap() {
+                LiteralAreaMapAllocationField::PublicValue { value } => value,
+                _ => panic!("each physical Flat value is public"),
+            };
+            (key, value)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(source_physical_pairs.len(), 32);
+
+    let hashes = source_physical_pairs
+        .iter()
+        .map(|(key, _)| {
+            let DecodedExecutionWord::Atom(index) = key.decode().unwrap() else {
+                panic!("the promotion source keys are atoms")
+            };
+            let atom = atom_registry::resolve(index).unwrap();
+            hash_store
+                .map_update_hash_for_test(&PersistentRoot::inline(PortableImmediate::atom(
+                    atom.atom_index().atom().clone(),
+                )))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let incoming_hash = hash_store
+        .map_update_hash_for_test(&PersistentRoot::inline(PortableImmediate::atom(
+            incoming_atom.atom().clone(),
+        )))
+        .unwrap();
+    let insertion = source_atoms
+        .iter()
+        .take_while(|atom| atom.index() < incoming_atom.index())
+        .count();
+    assert_eq!(insertion, 16);
+    let exact_order = (0_usize..33).collect::<Vec<_>>();
+    let promotion = PreparedMapUpdateFlatPromotion::new(hashes.clone(), exact_order, 32).unwrap();
     let receipt = owner
         .prepare_map_update_point_receipt(
             &domain.lease,
@@ -1859,9 +1948,9 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
             incoming_key,
             3,
             value,
-            9,
+            incoming_hash,
             PreparedMapUpdatePointRoute::FlatPromote {
-                insertion: 32,
+                insertion,
                 pair_count: 32,
             },
         )
@@ -1910,23 +1999,80 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
         promoted.kind(),
         DirectMapAllocationKind::HamtHead { map_size: 33, .. }
     ));
-    let names = super::resident_map_pairs(&owner, rewritten_existing_roots[1])
+    let promoted_word = rewritten_existing_roots[1];
+    for ((key, _), hash) in source_physical_pairs.iter().zip(&hashes) {
+        let route = owner
+            .prepare_direct_hamt_point_candidates(&domain.lease, promoted_word, 124, 1, *hash)
+            .unwrap();
+        assert_eq!(route.pair_count(), 33);
+        let hash_selects_source_key = (0..route.candidate_count()).any(|candidate| {
+            owner
+                .direct_hamt_point_candidate_key(
+                    &domain.lease,
+                    promoted_word,
+                    124,
+                    1,
+                    &route,
+                    candidate,
+                )
+                .unwrap()
+                .raw()
+                == key.raw()
+        });
+        assert!(
+            hash_selects_source_key,
+            "each physical source hash still selects its key after promotion"
+        );
+    }
+    let incoming_route = owner
+        .prepare_direct_hamt_point_candidates(&domain.lease, promoted_word, 124, 1, incoming_hash)
+        .unwrap();
+    assert!(
+        (0..incoming_route.candidate_count()).any(|candidate| {
+            owner
+                .direct_hamt_point_candidate_key(
+                    &domain.lease,
+                    promoted_word,
+                    124,
+                    1,
+                    &incoming_route,
+                    candidate,
+                )
+                .unwrap()
+                .raw()
+                == incoming_key.raw()
+        }),
+        "the incoming key remains selectable by its actual hash"
+    );
+    let promoted_pairs = super::resident_map_pairs(&owner, rewritten_existing_roots[1])
         .into_iter()
-        .map(|(word, _)| {
+        .map(|(word, value)| {
             let DecodedExecutionWord::Atom(index) = word.decode().unwrap() else {
-                panic!("every forced collision key remains an atom")
+                panic!("every promoted key remains an atom")
             };
-            atom_registry::resolve(index).unwrap().name().to_owned()
+            let DecodedExecutionWord::Small(value) = value.decode().unwrap() else {
+                panic!("every promoted value remains a distinct small")
+            };
+            (
+                atom_registry::resolve(index).unwrap().name().to_owned(),
+                value,
+            )
         })
         .collect::<Vec<_>>();
-    assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
-    let mut expected_names = source_names
+    let physical_names = promoted_pairs
         .iter()
-        .map(|name| (*name).to_owned())
+        .map(|(name, _)| name.clone())
         .collect::<Vec<_>>();
-    expected_names.push(atoms[32].atom().as_str().to_owned());
-    expected_names.sort();
-    assert_eq!(names, expected_names);
+    let mut unordered_promoted_pairs = promoted_pairs.clone();
+    unordered_promoted_pairs.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let mut expected_pairs = source_names
+        .iter()
+        .zip(&source_values)
+        .map(|(name, value)| (name.clone(), *value))
+        .collect::<Vec<_>>();
+    expected_pairs.push((incoming_atom.atom().as_str().to_owned(), 7));
+    expected_pairs.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(unordered_promoted_pairs, expected_pairs);
     let etf_names = owner.with_owner_term_read_loan(|reader| {
         let map = reader
             .etf_encode_source(rewritten_existing_roots[1])
@@ -1947,7 +2093,7 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
     });
     assert_eq!(
         etf_names,
-        expected_names.into_iter().rev().collect::<Vec<_>>()
+        physical_names.into_iter().rev().collect::<Vec<_>>()
     );
 
     let original_head = rewritten_existing_roots[1];
@@ -1962,7 +2108,7 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
             incoming_key,
             3,
             replacement_value,
-            9,
+            incoming_hash,
             PreparedMapUpdatePointRoute::DirectHamtReplace {
                 candidate: 0,
                 pair_count: 33,
@@ -2012,6 +2158,139 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
             Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
         ));
     });
+    // Keep the former forced-collision control on this same real literal-area
+    // source. Distinct actual hashes above check physical source/hash pairing;
+    // this run checks the collision list's exact order and reverse ETF walk.
+    let mut collision_owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(0, 512, DirectStartShape::Boxed),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let collision_imported = collision_owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&qualification, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let collision_source = collision_imported.exported_roots[0];
+    let collision_source_physical_names = source_physical_pairs
+        .iter()
+        .map(|(key, _)| {
+            let DecodedExecutionWord::Atom(index) = key.decode().unwrap() else {
+                panic!("the literal FlatMap physical key is an atom")
+            };
+            atom_registry::resolve(index).unwrap().name().to_owned()
+        })
+        .collect::<Vec<_>>();
+    let mut collision_order = (0_usize..=32).collect::<Vec<_>>();
+    collision_order.sort_unstable_by_key(|output_pair| {
+        if *output_pair == insertion {
+            incoming_atom.atom().as_str().to_owned()
+        } else {
+            let source_pair = if *output_pair > insertion {
+                *output_pair - 1
+            } else {
+                *output_pair
+            };
+            collision_source_physical_names[source_pair].clone()
+        }
+    });
+    let collision_promotion =
+        PreparedMapUpdateFlatPromotion::new(vec![9; 32], collision_order, 32).unwrap();
+    let collision_receipt = collision_owner
+        .prepare_map_update_point_receipt(
+            &domain.lease,
+            125,
+            1,
+            collision_source,
+            2,
+            incoming_key,
+            3,
+            value,
+            9,
+            PreparedMapUpdatePointRoute::FlatPromote {
+                insertion,
+                pair_count: 32,
+            },
+        )
+        .unwrap();
+    let collision_commit = collision_owner
+        .try_install_prepared_nonmoving_map_update_point(
+            &domain.lease,
+            125,
+            vec![collision_source, collision_source, incoming_key, value].into_boxed_slice(),
+            collision_receipt,
+            Some(collision_promotion),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .unwrap_or_else(|_| panic!("the forced collision promotion fits its reserved tail"));
+    let RegionSetMapUpdatePointCommit::Changed {
+        rewritten_existing_roots: collision_roots,
+        ..
+    } = collision_commit
+    else {
+        panic!("the forced collision promotion publishes its HAMT")
+    };
+    assert_eq!(collision_roots[0], collision_source);
+    let collision_pairs = super::resident_map_pairs(&collision_owner, collision_roots[1])
+        .into_iter()
+        .map(|(word, value)| {
+            let DecodedExecutionWord::Atom(index) = word.decode().unwrap() else {
+                panic!("the forced collision retains atom keys")
+            };
+            let DecodedExecutionWord::Small(value) = value.decode().unwrap() else {
+                panic!("the forced collision retains small values")
+            };
+            (
+                atom_registry::resolve(index).unwrap().name().to_owned(),
+                value,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut expected_collision_pairs = source_names
+        .iter()
+        .zip(&source_values)
+        .map(|(name, value)| (name.clone(), *value))
+        .collect::<Vec<_>>();
+    expected_collision_pairs.push((incoming_atom.atom().as_str().to_owned(), 7));
+    expected_collision_pairs.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(collision_pairs, expected_collision_pairs);
+    let collision_names = collision_pairs
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    let collision_etf_names = collision_owner.with_owner_term_read_loan(|reader| {
+        let map = reader.etf_encode_source(collision_roots[1]).unwrap();
+        let mut cursor = RegionSetEtfEncodeMapCursor::default();
+        let mut names = Vec::new();
+        while let Some((key, _)) = reader.etf_encode_map_next(&map, &mut cursor).unwrap() {
+            names.push(
+                reader
+                    .etf_encode_atom(&key)
+                    .unwrap()
+                    .unwrap()
+                    .as_str()
+                    .to_owned(),
+            );
+        }
+        names
+    });
+    assert_eq!(
+        collision_etf_names,
+        collision_names.into_iter().rev().collect::<Vec<_>>()
+    );
+    drop(collision_imported.literal_area_admissions);
+    collision_owner.close();
+    drop(imported.literal_area_admissions);
     owner.close();
 }
 

@@ -204,6 +204,12 @@ Structural Fragment HAMT heads and bitmap nodes store their bitmaps as raw
 scalar words; heads store the pair count the same way. Their child links
 retain private map allocation roles.
 
+Flat replacement and removal receipts retain canonical membership ordinals.
+The stopped writer resolves the selected source key to its physical slot
+before indexing values. Insertion positions and promotion hashes retain
+physical loader order. Replacement preserves the original keys tuple,
+including a tuple retained in a literal area.
+
 Native records retain the actual definition tuple as their sole metadata
 owner, including field order, portable hash, module, name, export flag and
 keys. Public enumeration retains declaration ordinals, including repeated

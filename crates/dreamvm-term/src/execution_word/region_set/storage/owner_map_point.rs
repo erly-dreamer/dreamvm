@@ -9,6 +9,9 @@ struct DirectFlatMapUpdateView {
     pair_count: usize,
     keys_tuple: Option<ExecutionWord>,
     descriptor_reference: Option<DescriptorReference>,
+    // Keys and values stay in physical source order. Membership routes retain
+    // their selected physical slot separately from the canonical route ordinal.
+    membership_physical_pair: Option<usize>,
     keys: Vec<ExecutionWord>,
     values: Vec<ExecutionWord>,
 }
@@ -408,6 +411,7 @@ impl RegionSetOwner {
     fn map_update_direct_flat_view(
         &self,
         source_word: ExecutionWord,
+        membership_pair: Option<usize>,
     ) -> Result<Option<DirectFlatMapUpdateView>, PreparedMapUpdateSemanticPlanRejection> {
         let Some(shape) = self.map_update_direct_flat_shape(source_word)? else {
             return Ok(None);
@@ -441,11 +445,25 @@ impl RegionSetOwner {
                     .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?,
             );
         }
+        // Membership ordinals use semantic order. Resolve only the selected
+        // source key back to its slot in the physical loader-order view.
+        let membership_physical_pair = membership_pair
+            .filter(|pair| *pair < shape.pair_count)
+            .map(|pair| {
+                let semantic_key = semantic
+                    .resident_field_word(map, pair)
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                keys.iter()
+                    .position(|key| key.raw() == semantic_key.raw())
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)
+            })
+            .transpose()?;
         Ok(Some(DirectFlatMapUpdateView {
             source_word: shape.source_word,
             pair_count: shape.pair_count,
             keys_tuple: Some(shape.keys_tuple),
             descriptor_reference: None,
+            membership_physical_pair,
             keys,
             values,
         }))
@@ -2050,8 +2068,13 @@ impl RegionSetOwner {
             .get(receipt.current_map_role)
             .copied()
             .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
+        let membership_pair = match receipt.route {
+            PreparedMapUpdatePointRoute::FlatReplace { pair, .. }
+            | PreparedMapUpdatePointRoute::FlatRemove { pair, .. } => Some(pair),
+            _ => None,
+        };
         if let Some(view) = self
-            .map_update_direct_flat_view(current_map)
+            .map_update_direct_flat_view(current_map, membership_pair)
             .map_err(|rejection| match rejection {
                 PreparedMapUpdateSemanticPlanRejection::Allocation => {
                     RegionSetMapUpdatePointRejection::Allocation
@@ -2096,26 +2119,24 @@ impl RegionSetOwner {
         values
             .try_reserve_exact(descriptor.pair_count)
             .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
-        for canonical_pair in 0..descriptor.pair_count {
-            let physical_pair =
-                LiveRegionSemanticSource::flat_map_physical_pair(descriptor, canonical_pair)
-                    .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
-            let offset = physical_pair
-                .checked_mul(2)
-                .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
+        let membership_physical_pair = membership_pair
+            .filter(|pair| *pair < descriptor.pair_count)
+            .map(|pair| {
+                LiveRegionSemanticSource::flat_map_physical_pair(descriptor, pair)
+                    .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)
+            })
+            .transpose()?;
+        for physical_pair in 0..descriptor.pair_count {
             keys.push(
-                *descriptor
-                    .children
-                    .slots
-                    .get(offset)
-                    .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?,
+                LiveRegionSemanticSource::flat_map_loader_field_word(descriptor, physical_pair)
+                    .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?,
             );
             values.push(
-                *descriptor
-                    .children
-                    .slots
-                    .get(offset + 1)
-                    .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?,
+                LiveRegionSemanticSource::flat_map_loader_field_word(
+                    descriptor,
+                    descriptor.pair_count + physical_pair,
+                )
+                .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?,
             );
         }
         let view = DirectFlatMapUpdateView {
@@ -2123,6 +2144,7 @@ impl RegionSetOwner {
             pair_count: descriptor.pair_count,
             keys_tuple: None,
             descriptor_reference: Some(reference),
+            membership_physical_pair,
             keys,
             values,
         };
@@ -2171,15 +2193,21 @@ impl RegionSetOwner {
             PreparedMapUpdatePointRoute::FlatReplace { pair, pair_count }
                 if pair_count == view.pair_count && pair < pair_count =>
             {
-                if incoming_value.raw() == view.values[pair].raw() {
+                let physical_pair = view
+                    .membership_physical_pair
+                    .ok_or(RegionSetMapUpdatePointRejection::RouteChanged)?;
+                if incoming_value.raw() == view.values[physical_pair].raw() {
                     return Ok(PreparedRegionSetMapUpdatePoint::NoOp);
                 }
-                (true, false, pair, pair_count)
+                (true, false, physical_pair, pair_count)
             }
             PreparedMapUpdatePointRoute::FlatRemove { pair, pair_count }
                 if pair_count == view.pair_count && pair < pair_count =>
             {
-                (false, true, pair, pair_count - 1)
+                let physical_pair = view
+                    .membership_physical_pair
+                    .ok_or(RegionSetMapUpdatePointRejection::RouteChanged)?;
+                (false, true, physical_pair, pair_count - 1)
             }
             PreparedMapUpdatePointRoute::FlatInsert {
                 insertion,

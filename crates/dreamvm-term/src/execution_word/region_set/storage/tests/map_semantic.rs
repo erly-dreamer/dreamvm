@@ -6369,8 +6369,8 @@ fn flat_map_point_update_and_remove_materializes_canonical_direct_flat() {
     assert_eq!(
         direct_pairs(&owner, updated_map_word),
         vec![
-            (a_word, new_val),
             (b_word, ExecutionWord::small(10).unwrap()),
+            (a_word, new_val),
         ]
     );
 
@@ -6570,6 +6570,274 @@ fn flat_replacement_detaches_with_qualified_literal_keys_tuple() {
         );
         receiver.close();
     }
+    drop(imported.literal_area_admissions);
+    owner.close();
+}
+
+#[test]
+fn flat_area_point_updates_translate_canonical_pair_ordinals() {
+    fn keys_tuple(owner: &RegionSetOwner, map: ExecutionWord) -> ExecutionWord {
+        let source = LiveB5Source::open(owner).unwrap();
+        match map.decode().unwrap() {
+            DecodedExecutionWord::Direct(reference) => {
+                let (space, start, _) = source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .unwrap();
+                source
+                    .word(space, start + 2)
+                    .unwrap()
+                    .decode_execution()
+                    .unwrap()
+            }
+            DecodedExecutionWord::External(reference) => {
+                let location = RelocationWordLocation::Root(0);
+                let kind =
+                    LiteralAreaMapAllocationView::public_value_kind(&source, reference, location)
+                        .unwrap()
+                        .expect("the source remains a public literal FlatMap");
+                let view =
+                    LiteralAreaMapAllocationView::at(&source, reference, kind, location).unwrap();
+                match view.field_at(2, location).unwrap().unwrap() {
+                    LiteralAreaMapAllocationField::PublicValue { value } => value,
+                    _ => panic!("the FlatMap's key tuple is a public value"),
+                }
+            }
+            _ => panic!("the FlatMap head is boxed"),
+        }
+    }
+
+    let domain = Domain::new();
+    let later_name = Atom::from_utf8(b"zz_flat_point_area_atom").unwrap();
+    let earlier_name = Atom::from_utf8(b"aa_flat_point_area_atom").unwrap();
+    let later = atom_registry::intern_atom(&later_name);
+    let earlier = atom_registry::intern_atom(&earlier_name);
+    assert!(later.index() < earlier.index());
+    assert!(later.atom().as_str() > earlier.atom().as_str());
+    let later_word = ExecutionWord::atom(later.index()).unwrap();
+    let earlier_word = ExecutionWord::atom(earlier.index()).unwrap();
+    let literal = EtfTerm::Map(vec![
+        (EtfTerm::Atom(later_name), EtfTerm::SmallInteger(20)),
+        (EtfTerm::Atom(earlier_name), EtfTerm::SmallInteger(10)),
+    ]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let area = cohort.resident_literal_area().unwrap().clone();
+    area.enable_admission().unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let source = imported.exported_roots[0];
+    let original_keys_tuple = keys_tuple(&owner, source);
+    let live = LiveB5Source::open(&owner).unwrap();
+    let DecodedExecutionWord::External(map_reference) = source.decode().unwrap() else {
+        panic!("the source map remains in its admitted literal area");
+    };
+    let location = RelocationWordLocation::Root(0);
+    let kind = LiteralAreaMapAllocationView::public_value_kind(&live, map_reference, location)
+        .unwrap()
+        .unwrap();
+    let map = LiteralAreaMapAllocationView::at(&live, map_reference, kind, location).unwrap();
+    let tuple_word = match map.field_at(2, location).unwrap().unwrap() {
+        LiteralAreaMapAllocationField::PublicValue { value } => value,
+        _ => panic!("the FlatMap key tuple is public"),
+    };
+    assert_eq!(tuple_word, original_keys_tuple);
+    let DecodedExecutionWord::External(tuple_reference) = tuple_word.decode().unwrap() else {
+        panic!("the literal keys tuple retains its area coordinate");
+    };
+    let tuple = LiteralAreaObjectView::at(&live, tuple_reference, location).unwrap();
+    assert_eq!(
+        tuple.public_value_at(1, location).unwrap(),
+        Some(later_word),
+        "the physical tuple starts with the later atom"
+    );
+    assert_eq!(
+        tuple.public_value_at(2, location).unwrap(),
+        Some(earlier_word),
+        "the physical tuple ends with the earlier atom"
+    );
+    assert_eq!(
+        resident_map_pairs(&owner, source),
+        vec![
+            (earlier_word, ExecutionWord::small(10).unwrap()),
+            (later_word, ExecutionWord::small(20).unwrap()),
+        ]
+    );
+
+    let update = |owner: &mut RegionSetOwner, generation, map, key, value, route| {
+        let receipt = owner
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                generation,
+                1,
+                map,
+                2,
+                key,
+                3,
+                value,
+                0,
+                route,
+            )
+            .unwrap();
+        match owner
+            .install_prepared_map_update_point(
+                &domain.lease,
+                generation,
+                Box::new([map, map, key, value]),
+                receipt,
+            )
+            .unwrap()
+        {
+            RegionSetMapUpdatePointCommit::NoOp {
+                rewritten_existing_roots,
+                result_root_ordinal,
+            }
+            | RegionSetMapUpdatePointCommit::Changed {
+                rewritten_existing_roots,
+                result_root_ordinal,
+                ..
+            } => (
+                rewritten_existing_roots[0],
+                rewritten_existing_roots[result_root_ordinal],
+            ),
+        }
+    };
+
+    let (source, unchanged) = update(
+        &mut owner,
+        130,
+        source,
+        earlier_word,
+        ExecutionWord::small(10).unwrap(),
+        PreparedMapUpdatePointRoute::FlatReplace {
+            pair: 0,
+            pair_count: 2,
+        },
+    );
+    assert_eq!(unchanged, source, "the canonical first pair is a no-op");
+    let replacement = ExecutionWord::small(99).unwrap();
+    let (_, area_updated) = update(
+        &mut owner,
+        131,
+        source,
+        earlier_word,
+        replacement,
+        PreparedMapUpdatePointRoute::FlatReplace {
+            pair: 0,
+            pair_count: 2,
+        },
+    );
+    assert_eq!(keys_tuple(&owner, area_updated), original_keys_tuple);
+    assert_eq!(
+        resident_map_pairs(&owner, area_updated),
+        vec![
+            (later_word, ExecutionWord::small(20).unwrap()),
+            (earlier_word, replacement),
+        ]
+    );
+
+    let later_replacement = ExecutionWord::small(21).unwrap();
+    let (_, direct_updated) = update(
+        &mut owner,
+        132,
+        area_updated,
+        later_word,
+        later_replacement,
+        PreparedMapUpdatePointRoute::FlatReplace {
+            pair: 1,
+            pair_count: 2,
+        },
+    );
+    assert_eq!(keys_tuple(&owner, direct_updated), original_keys_tuple);
+    assert_eq!(
+        resident_map_pairs(&owner, direct_updated),
+        vec![(later_word, later_replacement), (earlier_word, replacement)]
+    );
+
+    let (_, removed) = update(
+        &mut owner,
+        133,
+        direct_updated,
+        earlier_word,
+        ExecutionWord::nil(),
+        PreparedMapUpdatePointRoute::FlatRemove {
+            pair: 0,
+            pair_count: 2,
+        },
+    );
+    assert_eq!(
+        resident_map_pairs(&owner, removed),
+        vec![(later_word, later_replacement)]
+    );
+
+    let middle_name = Atom::from_utf8(b"mm_flat_point_area_atom").unwrap();
+    let middle = ExecutionWord::atom(atom_registry::intern_atom(&middle_name).index()).unwrap();
+    let inserted_value = ExecutionWord::small(40).unwrap();
+    let (_, inserted) = update(
+        &mut owner,
+        134,
+        direct_updated,
+        middle,
+        inserted_value,
+        PreparedMapUpdatePointRoute::FlatInsert {
+            insertion: 2,
+            pair_count: 2,
+        },
+    );
+    assert_eq!(
+        resident_map_pairs(&owner, inserted),
+        vec![
+            (later_word, later_replacement),
+            (earlier_word, replacement),
+            (middle, inserted_value),
+        ]
+    );
+    let inserted_source = LiveB5Source::open(&owner).unwrap();
+    let DecodedExecutionWord::Direct(tuple_reference) =
+        keys_tuple(&owner, inserted).decode().unwrap()
+    else {
+        panic!("the direct insert creates a direct keys tuple");
+    };
+    let (space, tuple_start, _) = inserted_source
+        .direct_coordinate(tuple_reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    let physical_names = (0..3)
+        .map(|offset| {
+            let DecodedExecutionWord::Atom(index) = inserted_source
+                .word(space, tuple_start + 1 + offset)
+                .unwrap()
+                .decode_execution()
+                .unwrap()
+                .decode()
+                .unwrap()
+            else {
+                panic!("every inserted tuple slot remains an atom");
+            };
+            atom_registry::resolve(index).unwrap().name().to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        physical_names,
+        vec![
+            "zz_flat_point_area_atom".to_owned(),
+            "aa_flat_point_area_atom".to_owned(),
+            "mm_flat_point_area_atom".to_owned(),
+        ],
+        "Flat insertion retains the source's physical loader order"
+    );
+
     drop(imported.literal_area_admissions);
     owner.close();
 }

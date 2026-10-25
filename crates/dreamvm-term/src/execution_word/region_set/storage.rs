@@ -4882,10 +4882,14 @@ pub enum PreparedDirectHamtInsertRoute {
 
 /// Source-free logical route for one postvalidation point mutation.
 ///
-/// Candidate ordinals and the missing-key insertion position are qualified
-/// only by the route counts and depths retained beside the receipt. The
-/// stopped installer rebuilds those routes from the current inventoried map
-/// and creates every physical path copy before publishing one owner swap.
+/// Replace and remove pair ordinals come from canonical semantic membership.
+/// Flat insertion and promotion positions follow the source's physical loader
+/// order, as do promotion hashes and source-pair ordinals. The stopped writer
+/// translates only membership-selected pairs before indexing physical Flat
+/// storage. Other candidate ordinals are qualified by the route counts and
+/// depths retained beside the receipt. The stopped installer rebuilds those
+/// routes from the current inventoried map and creates every physical path
+/// copy before publishing one owner swap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum PreparedMapUpdatePointRoute {
@@ -4899,19 +4903,22 @@ pub enum PreparedMapUpdatePointRoute {
     Missing {
         insertion: usize,
     },
+    /// Replace the pair selected by canonical semantic map membership.
     FlatReplace {
         pair: usize,
         pair_count: usize,
     },
+    /// Insert at one candidate position in the physical Flat loader order.
     FlatInsert {
         insertion: usize,
         pair_count: usize,
     },
+    /// Promote using the physical Flat insertion position and pair order.
     FlatPromote {
         insertion: usize,
         pair_count: usize,
     },
-    /// Remove one selected Flat-map pair after exact key matching.
+    /// Remove the pair selected by canonical semantic map membership.
     FlatRemove {
         pair: usize,
         pair_count: usize,
@@ -4942,8 +4949,9 @@ pub enum PreparedMapUpdatePointRoute {
 
 /// Move-only exact hashes for the resident keys in one Flat-to-HAMT point.
 ///
-/// The holder computes one hash per bounded semantic slice and transfers the
-/// complete vector only while the stopped point transaction is in flight.
+/// The holder computes one hash per bounded source pair in physical Flat
+/// order and transfers the complete vector only while the stopped point
+/// transaction is in flight.
 /// Allocation rejection returns this value unchanged for exact retry.
 #[derive(Debug, PartialEq, Eq)]
 #[doc(hidden)]
