@@ -18,10 +18,11 @@ use crate::inbox_directory::InboxDirectory;
 #[cfg(feature = "test-observability")]
 use crate::live_set::LifecycleObservation;
 use crate::live_set::{
-    CapturedPidTarget, ClosingProcessPublication, DirectoryGeneration, GenerationCellClaim, PreparedInitialRoute,
-    PreparedPendingSpawnActivation, PreparedProcessPublication, PreparedRouteMigrationActivation,
-    PreparedRouteMigrationRestoration, PublicationPhase, ResolvedRoute, ResolvedRoutePhase,
-    RouteEpoch, SharedLiveSet, StartedRouteMigration, new_shared,
+    CapturedPidTarget, ClosingProcessPublication, DirectoryGeneration, GenerationCellClaim,
+    PreparedInitialRoute, PreparedPendingSpawnActivation, PreparedProcessPublication,
+    PreparedRouteMigrationActivation, PreparedRouteMigrationRestoration, PublicationPhase,
+    ResolvedRoute, ResolvedRoutePhase, RouteEpoch, SharedLiveSet, StartedRouteMigration,
+    new_shared,
 };
 
 /// The owning resident's unique authority over one published PID generation.
@@ -972,6 +973,16 @@ impl ResolvedPidRoute {
     #[must_use]
     pub const fn key(&self) -> &ExactRouteKey {
         &self.key
+    }
+
+    /// Whether this route observation matches one captured release target.
+    ///
+    /// The arrival-cell owner performs the exact private-cell comparison so
+    /// directory callers never inspect or expose its backing pointer.
+    pub(crate) fn matches_captured_target(&self, target: &CapturedPidTarget) -> bool {
+        self.key.pid == *target.pid()
+            && self.key.directory_generation == target.generation()
+            && self.route.matches_captured_target(target)
     }
 
     /// Exhaustive visible phase selected by the arrival cell.

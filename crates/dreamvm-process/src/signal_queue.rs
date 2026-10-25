@@ -680,17 +680,32 @@ impl Signal {
     pub const fn otp_selected_outer_count_units(&self) -> u64 {
         match self {
             Self::Exit { .. }
+            | Self::Down { .. }
+            | Self::TimeOffsetChange { .. }
+            | Self::PortExit { .. }
             | Self::Monitor { .. }
             | Self::Demonitor { .. }
             | Self::Link { .. }
             | Self::Unlink { .. }
             | Self::UnlinkAck { .. }
+            | Self::SetGroupLeader { .. }
+            | Self::GroupLeaderRequest { .. }
             | Self::SystemTask { .. }
             | Self::ProcessFlagRequest { .. }
+            | Self::IntrospectRequest { .. }
+            | Self::ProcessSuspensionRequest { .. }
+            | Self::ImplicitReceiveMarker { .. }
             | Self::ProcessBooleanQuery {
                 query: crate::ProcessBooleanQuery::Alive,
                 ..
             } => 1,
+            Self::AliasMsg { .. } => 1,
+            Self::SelectedTraceChange { request } => match &request.request.target {
+                dreamvm_error::YieldingTraceTarget::Port(_)
+                | dreamvm_error::YieldingTraceTarget::Ports { .. }
+                | dreamvm_error::YieldingTraceTarget::NewPorts => 0,
+                _ => 1,
+            },
             _ => 0,
         }
     }

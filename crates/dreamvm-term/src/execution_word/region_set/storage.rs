@@ -63,8 +63,7 @@ mod persistent_literal_copy;
 pub use inline_exact::{RegionSetInlineMapKey, RegionSetInlineMapQuery};
 mod map_allocation;
 use map_allocation::{
-    DirectHamtBuildEntry, DirectHamtNodeRef, DirectHamtPointBuild, DirectHamtPointChange,
-    DirectHamtPointRoute, DirectHamtPointTerminal, DirectMapAllocationField,
+    DirectHamtBuildEntry, DirectHamtPointChange, DirectHamtPointTerminal, DirectMapAllocationField,
     DirectMapAllocationKind, DirectMapAllocationLink, DirectMapAllocationView,
     LiteralAreaMapAllocationField, LiteralAreaMapAllocationView, build_direct_hamt,
     build_direct_hamt_point_change, direct_hamt_physical_words, direct_hamt_point_route,
@@ -88,12 +87,12 @@ mod owner_term_build;
 mod physical;
 mod portable_hash;
 mod process_dictionary;
+use physical::{ColdRecord, RegionSetCore};
 pub use process_dictionary::{
     ResidentProcessDictionary, ResidentProcessDictionaryCandidate,
     ResidentProcessDictionaryCandidateRejection, ResidentProcessDictionaryEntry,
     ResidentProcessDictionaryReadError,
 };
-use physical::{ColdRecord, RegionSetCore};
 mod segment;
 mod semantic_pair;
 use segment::SegmentGeometry;
@@ -110,10 +109,9 @@ use collection::{
 };
 use detach::{
     advance_detach_hybrid_materializer, detach_binary_mode, detach_direct_plan,
-    detach_private_map_plan,
-    detach_hybrid_generation, detach_region_set_root_batch, detach_vec_payload_bytes,
-    encode_detached_execution_word_with_occurrence, next_detach_manifest_id,
-    prepare_detach_hybrid_materializer, qualify_detach_flat_map_heads,
+    detach_hybrid_generation, detach_private_map_plan, detach_region_set_root_batch,
+    detach_vec_payload_bytes, encode_detached_execution_word_with_occurrence,
+    next_detach_manifest_id, prepare_detach_hybrid_materializer, qualify_detach_flat_map_heads,
     refresh_detach_traversal_after_collection, reserve_detach_vec, trace_region_set_detach_cohort,
     validate_detach_binary_lease_key,
 };
@@ -2366,6 +2364,16 @@ pub struct RegionSetLiteralReleaseCommit {
     pub retirement_incident: bool,
     /// Semantic message work completed or attempted by an unread-message pass.
     pub message_progress: Box<[RegionSetLiteralMessageProgress]>,
+    /// A successful unread prefix stopped at the original CLA raw-unit limit.
+    pub budget_yield: bool,
+}
+
+/// The remaining raw allowance of one original CLA handler slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct RegionSetLiteralMessageBudget {
+    pub remaining_raw_units: u64,
+    pub scanned_messages_in_slice: usize,
 }
 
 /// Stable lane for one message in a frozen unread-literal pass.
@@ -6900,6 +6908,7 @@ struct PreparedDirectFragmentAppend {
     literal_origins: Option<Vec<ResidentLiteralOrigin>>,
     tail: PreparedTermBuildTail<'static>,
     starts: Box<[DirectStartShape]>,
+    private_map_starts: Box<[usize]>,
     exported_roots: Box<[ExecutionWord]>,
     binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     imported_allocation_words: usize,
@@ -9932,6 +9941,10 @@ struct QualifiedBinaryMatchSource<'loan, 'owner> {
 
 enum PreparedTermTailStarts<'plan> {
     Borrowed(&'plan [DirectStartShape]),
+    Fragment {
+        shapes: &'plan [DirectStartShape],
+        private_map_starts: &'plan [usize],
+    },
     Metadata(&'plan [DirectStartMetadata]),
     Owned(BuildVec<DirectStartMetadata>),
 }
@@ -9940,6 +9953,7 @@ impl PreparedTermTailStarts<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Borrowed(starts) => starts.len(),
+            Self::Fragment { shapes, .. } => shapes.len(),
             Self::Metadata(starts) => starts.len(),
             Self::Owned(starts) => starts.len(),
         }
@@ -9950,6 +9964,17 @@ impl PreparedTermTailStarts<'_> {
     fn metadata_at(&self, index: usize, placement: HeapObjectPlacement) -> DirectStartMetadata {
         match self {
             Self::Borrowed(starts) => DirectStartMetadata::allocated(starts[index], placement),
+            Self::Fragment {
+                shapes,
+                private_map_starts,
+            } => {
+                let shape = shapes[index];
+                if private_map_starts.binary_search(&index).is_ok() {
+                    DirectStartMetadata::private_map_allocation(shape, placement)
+                } else {
+                    DirectStartMetadata::allocated(shape, placement)
+                }
+            }
             Self::Metadata(starts) => starts[index],
             Self::Owned(starts) => starts[index],
         }
@@ -10702,6 +10727,7 @@ impl RegionSetOwner {
             return Ok(RegionSetLiteralReleaseCommit {
                 retirement_incident: false,
                 message_progress: Box::new([]),
+                budget_yield: false,
             });
         }
         let source = LiveB5Source::open(self).map_err(map_production_collection_rejection)?;
@@ -10742,6 +10768,7 @@ impl RegionSetOwner {
             let result = Ok(RegionSetLiteralReleaseCommit {
                 retirement_incident: success.retirement_incident.is_some(),
                 message_progress: Box::new([]),
+                budget_yield: false,
             });
             (success.owner, result)
         })
@@ -15383,9 +15410,9 @@ fn initialize_relocated_direct_space(
     let mut index = 0_usize;
     while index < live_len {
         let start = source.start(space, index)?;
-        if let Some(end) = collection::relocate_direct_map_allocation(
-            draft, source, space, index, faults, work,
-        )? {
+        if let Some(end) =
+            collection::relocate_direct_map_allocation(draft, source, space, index, faults, work)?
+        {
             index = end;
             continue;
         }
@@ -18834,53 +18861,245 @@ fn initialize_fragment_copy_objects(
                     .object_fields(object.root)
                     .map_err(FragmentHeapCopyRejection::Projection)?;
                 match kind {
-                    DirectKind::Boxed => {
-                        let header = ObjectStorageWord::header(
-                            ObjectKind::Tuple,
-                            u64::try_from(fields.len())
-                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
-                        )
-                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-                        write_relocated_direct_word(
-                            draft,
-                            DirectSpace::Young,
-                            index,
-                            header,
-                            &RelocationFaultSelector::default(),
-                        )
-                        .map_err(map_fragment_relocation_rejection)?;
-                        copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
-                            index
-                                .checked_sub(source.descriptor.young_len)
-                                .and_then(|index| index.checked_add(1))
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                        ))?;
-                        for (offset, field) in fields.iter().enumerate() {
-                            let word = fragment_message_field_word(
-                                fragment,
-                                plan,
-                                object_index,
-                                offset,
-                                *field,
-                                draft.core(),
-                            )?;
+                    DirectKind::Boxed => match object.root.shape() {
+                        FragmentObjectShape::HamtMap => {
+                            let raw = fragment
+                                .storage()
+                                .detach_object_words(object.root)
+                                .map_err(FragmentHeapCopyRejection::Projection)?;
+                            let links = fragment
+                                .storage()
+                                .hamt_node_children(object.root)
+                                .map_err(FragmentHeapCopyRejection::Projection)?;
+                            let private = fragment
+                                .storage()
+                                .is_private_map_allocation(object.root)
+                                .map_err(FragmentHeapCopyRejection::Projection)?;
+                            let controls = if private { 1 } else { 2 };
+                            let expected_words = links
+                                .len()
+                                .checked_add(controls)
+                                .and_then(|words| words.checked_add(1))
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            if raw.len() != expected_words || raw.get(1 + controls..) != Some(links)
+                            {
+                                return Err(FragmentHeapCopyRejection::InvalidReference);
+                            }
+                            let payload_words = u64::try_from(raw.len() - 1)
+                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                            let header =
+                                ObjectStorageWord::header(ObjectKind::HamtMap, payload_words)
+                                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
                             write_relocated_direct_word(
                                 draft,
                                 DirectSpace::Young,
-                                index + offset + 1,
-                                ObjectStorageWord::execution(word),
+                                index,
+                                header,
                                 &RelocationFaultSelector::default(),
                             )
                             .map_err(map_fragment_relocation_rejection)?;
                             copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
                                 index
                                     .checked_sub(source.descriptor.young_len)
-                                    .and_then(|index| index.checked_add(offset))
-                                    .and_then(|index| index.checked_add(2))
+                                    .and_then(|index| index.checked_add(1))
                                     .ok_or(FragmentHeapCopyRejection::Capacity)?,
                             ))?;
+                            for (offset, control) in
+                                raw[1..1 + controls].iter().copied().enumerate()
+                            {
+                                let destination = index
+                                    .checked_add(offset)
+                                    .and_then(|index| index.checked_add(1))
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                                write_relocated_direct_word(
+                                    draft,
+                                    DirectSpace::Young,
+                                    destination,
+                                    ObjectStorageWord::from_raw(control.raw()),
+                                    &RelocationFaultSelector::default(),
+                                )
+                                .map_err(map_fragment_relocation_rejection)?;
+                                copy_faults.check(
+                                    FragmentHeapCopyFaultPoint::AfterImportedWord(
+                                        destination
+                                            .checked_sub(source.descriptor.young_len)
+                                            .and_then(|index| index.checked_add(1))
+                                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                                    ),
+                                )?;
+                            }
+                            for (offset, field) in links.iter().copied().enumerate() {
+                                let field_index = controls
+                                    .checked_add(offset)
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                                let word = fragment_message_field_word(
+                                    fragment,
+                                    plan,
+                                    object_index,
+                                    field_index,
+                                    field,
+                                    draft.core(),
+                                )?;
+                                let destination = index
+                                    .checked_add(controls)
+                                    .and_then(|index| index.checked_add(1))
+                                    .and_then(|index| index.checked_add(offset))
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                                write_relocated_direct_word(
+                                    draft,
+                                    DirectSpace::Young,
+                                    destination,
+                                    ObjectStorageWord::execution(word),
+                                    &RelocationFaultSelector::default(),
+                                )
+                                .map_err(map_fragment_relocation_rejection)?;
+                                copy_faults.check(
+                                    FragmentHeapCopyFaultPoint::AfterImportedWord(
+                                        destination
+                                            .checked_sub(source.descriptor.young_len)
+                                            .and_then(|index| index.checked_add(1))
+                                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                                    ),
+                                )?;
+                            }
                         }
-                    }
+                        FragmentObjectShape::FlatMap => {
+                            let pair_count = fragment
+                                .storage()
+                                .structural_map_projection(object.root)
+                                .map_err(FragmentHeapCopyRejection::Projection)?
+                                .pair_count();
+                            if fields.len() != pair_count.saturating_add(1) {
+                                return Err(FragmentHeapCopyRejection::InvalidReference);
+                            }
+                            let payload_words = fields
+                                .len()
+                                .checked_add(1)
+                                .and_then(|words| u64::try_from(words).ok())
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            let header =
+                                ObjectStorageWord::header(ObjectKind::FlatMap, payload_words)
+                                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                            write_relocated_direct_word(
+                                draft,
+                                DirectSpace::Young,
+                                index,
+                                header,
+                                &RelocationFaultSelector::default(),
+                            )
+                            .map_err(map_fragment_relocation_rejection)?;
+                            copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
+                                index
+                                    .checked_sub(source.descriptor.young_len)
+                                    .and_then(|index| index.checked_add(1))
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                            ))?;
+                            let count = i64::try_from(pair_count)
+                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                            let count = ExecutionWord::small(count)
+                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                            let count_index = index
+                                .checked_add(1)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            write_relocated_direct_word(
+                                draft,
+                                DirectSpace::Young,
+                                count_index,
+                                ObjectStorageWord::execution(count),
+                                &RelocationFaultSelector::default(),
+                            )
+                            .map_err(map_fragment_relocation_rejection)?;
+                            copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
+                                count_index
+                                    .checked_sub(source.descriptor.young_len)
+                                    .and_then(|index| index.checked_add(1))
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                            ))?;
+                            for (offset, field) in fields.iter().copied().enumerate() {
+                                let word = fragment_message_field_word(
+                                    fragment,
+                                    plan,
+                                    object_index,
+                                    offset,
+                                    field,
+                                    draft.core(),
+                                )?;
+                                let destination = index
+                                    .checked_add(2)
+                                    .and_then(|index| index.checked_add(offset))
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                                write_relocated_direct_word(
+                                    draft,
+                                    DirectSpace::Young,
+                                    destination,
+                                    ObjectStorageWord::execution(word),
+                                    &RelocationFaultSelector::default(),
+                                )
+                                .map_err(map_fragment_relocation_rejection)?;
+                                copy_faults.check(
+                                    FragmentHeapCopyFaultPoint::AfterImportedWord(
+                                        destination
+                                            .checked_sub(source.descriptor.young_len)
+                                            .and_then(|index| index.checked_add(1))
+                                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                                    ),
+                                )?;
+                            }
+                        }
+                        FragmentObjectShape::Tuple => {
+                            let header = ObjectStorageWord::header(
+                                ObjectKind::Tuple,
+                                u64::try_from(fields.len())
+                                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                            )
+                            .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                            write_relocated_direct_word(
+                                draft,
+                                DirectSpace::Young,
+                                index,
+                                header,
+                                &RelocationFaultSelector::default(),
+                            )
+                            .map_err(map_fragment_relocation_rejection)?;
+                            copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
+                                index
+                                    .checked_sub(source.descriptor.young_len)
+                                    .and_then(|index| index.checked_add(1))
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                            ))?;
+                            for (offset, field) in fields.iter().enumerate() {
+                                let word = fragment_message_field_word(
+                                    fragment,
+                                    plan,
+                                    object_index,
+                                    offset,
+                                    *field,
+                                    draft.core(),
+                                )?;
+                                let destination = index
+                                    .checked_add(offset)
+                                    .and_then(|index| index.checked_add(1))
+                                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                                write_relocated_direct_word(
+                                    draft,
+                                    DirectSpace::Young,
+                                    destination,
+                                    ObjectStorageWord::execution(word),
+                                    &RelocationFaultSelector::default(),
+                                )
+                                .map_err(map_fragment_relocation_rejection)?;
+                                copy_faults.check(
+                                    FragmentHeapCopyFaultPoint::AfterImportedWord(
+                                        destination
+                                            .checked_sub(source.descriptor.young_len)
+                                            .and_then(|index| index.checked_add(1))
+                                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                                    ),
+                                )?;
+                            }
+                        }
+                        _ => return Err(FragmentHeapCopyRejection::InvalidReference),
+                    },
                     DirectKind::Cons => {
                         for (offset, field) in fields.iter().enumerate() {
                             let word = fragment_message_field_word(
@@ -19173,8 +19392,23 @@ fn initialize_multi_fragment_starts(
         / STARTS_PER_BYTE;
     let mut imported_starts = plans
         .iter()
-        .flat_map(|plan| plan.direct_starts.iter())
-        .chain(additional_starts.iter());
+        .flat_map(|plan| {
+            plan.direct_starts
+                .iter()
+                .enumerate()
+                .map(|(offset, shape)| {
+                    (
+                        *shape,
+                        plan.private_map_starts.binary_search(&offset).is_ok(),
+                    )
+                })
+        })
+        .chain(
+            additional_starts
+                .iter()
+                .copied()
+                .map(|shape| (shape, false)),
+        );
     for byte_index in 0..draft.core().young.starts.len() {
         let packed = pack_start_byte(byte_index, |index| {
             if index >= young_capacity {
@@ -19185,11 +19419,14 @@ fn initialize_multi_fragment_starts(
                     .start_metadata(DirectSpace::Young, index)
                     .map_err(map_fragment_relocation_rejection)?
             } else if index < young_len {
-                imported_starts
+                let (shape, private_map_allocation) = imported_starts
                     .next()
-                    .copied()
-                    .map(|shape| DirectStartMetadata::allocated(shape, draft.new_object_placement))
-                    .ok_or(FragmentHeapCopyRejection::Capacity)?
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                if private_map_allocation {
+                    DirectStartMetadata::private_map_allocation(shape, draft.new_object_placement)
+                } else {
+                    DirectStartMetadata::allocated(shape, draft.new_object_placement)
+                }
             } else {
                 DirectStartMetadata::heap(DirectStartShape::Vacant)
             };
@@ -19991,10 +20228,8 @@ fn detach_descriptor_plan(
                     )
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
                     .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                    let _ = LiteralAreaMapAllocationView::at(
-                        source, reference, kind, location,
-                    )
-                    .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                    let _ = LiteralAreaMapAllocationView::at(source, reference, kind, location)
+                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
                     match kind {
                         DirectMapAllocationKind::FlatMap { pair_count } => pair_count
                             .checked_add(1)
@@ -20372,7 +20607,8 @@ fn trace_region_set_detach_source(
                 for child_index in (0..nodes[ordinal].field_count).rev() {
                     let (child, child_location) =
                         source_view.field(&nodes[ordinal], child_index)?;
-                    if matches!(child, RegionSetDetachSelection::Resident(word) if is_immediate_execution_word(word)) {
+                    if matches!(child, RegionSetDetachSelection::Resident(word) if is_immediate_execution_word(word))
+                    {
                         continue;
                     }
                     reserve_detach_vec(
@@ -20381,11 +20617,7 @@ fn trace_region_set_detach_source(
                         faults,
                         RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
                     )?;
-                    work.push((
-                        child,
-                        child_location,
-                        Some(ordinal),
-                    ));
+                    work.push((child, child_location, Some(ordinal)));
                 }
                 if hybrid {
                     // SAFETY: `hybrid` was derived from this exact initialized
@@ -20513,7 +20745,8 @@ fn trace_region_set_detach_source(
                 for child_index in (0..nodes[ordinal].field_count).rev() {
                     let (child, child_location) =
                         source_view.field(&nodes[ordinal], child_index)?;
-                    if matches!(child, RegionSetDetachSelection::Resident(word) if is_immediate_execution_word(word)) {
+                    if matches!(child, RegionSetDetachSelection::Resident(word) if is_immediate_execution_word(word))
+                    {
                         continue;
                     }
                     reserve_detach_vec(
@@ -20522,11 +20755,7 @@ fn trace_region_set_detach_source(
                         faults,
                         RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
                     )?;
-                    work.push((
-                        child,
-                        child_location,
-                        Some(ordinal),
-                    ));
+                    work.push((child, child_location, Some(ordinal)));
                 }
                 work_peak_len = work_peak_len.max(work.len());
             }
@@ -21962,8 +22191,8 @@ fn resident_detach_map_kind(
         }
         RegionSetDetachSelection::Resident(word) => {
             if let RegionSetDetachCoordinate::Direct { space, index } = node.coordinate
-                && let Some(view) = DirectMapAllocationView::at(source, space, index)
-                    .map_err(|_| invalid())?
+                && let Some(view) =
+                    DirectMapAllocationView::at(source, space, index).map_err(|_| invalid())?
             {
                 if view.is_private() {
                     return Err(invalid());
@@ -21978,8 +22207,7 @@ fn resident_detach_map_kind(
             else {
                 return Ok(None);
             };
-            let DecodedExecutionWord::External(reference) =
-                word.decode().map_err(|_| invalid())?
+            let DecodedExecutionWord::External(reference) = word.decode().map_err(|_| invalid())?
             else {
                 return Ok(None);
             };
@@ -22023,9 +22251,13 @@ fn write_detached_map_node(
             pair_count
                 .checked_add(2)
                 .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
-            [Some(u64::try_from(pair_count).map_err(|_| {
-                RegionSetFragmentDetachRejection::Capacity
-            })?), None],
+            [
+                Some(
+                    u64::try_from(pair_count)
+                        .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                ),
+                None,
+            ],
             pair_count
                 .checked_add(1)
                 .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
@@ -22076,8 +22308,7 @@ fn write_detached_map_node(
         words.push(FragmentStorageWord::from_region_set_scalar(scalar));
     }
     for field in 0..node.field_count {
-        let (selection, location) =
-            RegionSetDetachSource::Resident(source).field(node, field)?;
+        let (selection, location) = RegionSetDetachSource::Resident(source).field(node, field)?;
         let occurrence = bindings.and_then(|bindings| bindings.child(node_ordinal, field));
         words.push(detach::encode_detached_selection_with_occurrence(
             RegionSetDetachSource::Resident(source),
@@ -22128,15 +22359,16 @@ fn write_detached_literal_area_fun_or_native(
     {
         return Ok(false);
     }
-    if !matches!(node.shape, FragmentObjectShape::Fun | FragmentObjectShape::NativeRecord) {
+    if !matches!(
+        node.shape,
+        FragmentObjectShape::Fun | FragmentObjectShape::NativeRecord
+    ) {
         return Ok(false);
     }
     let (_, area) = source
         .literal_area_binding(reference, RelocationWordLocation::Root(0))
         .map_err(|_| invalid())?;
-    let root = area
-        .resolve_external_root(reference)
-        .ok_or_else(invalid)?;
+    let root = area.resolve_external_root(reference).ok_or_else(invalid)?;
     let owner = area.select_internal_root(root).ok_or_else(invalid)?;
     let (backing, projected) = owner.projection().map_err(|_| invalid())?;
     if projected != root {
@@ -22171,19 +22403,18 @@ fn write_detached_literal_area_fun_or_native(
             words.extend_from_slice(&fun.metadata[1..]);
         }
         FragmentObjectShape::NativeRecord => {
-            let projection = backing.native_record_projection(root).map_err(|_| invalid())?;
+            let projection = backing
+                .native_record_projection(root)
+                .map_err(|_| invalid())?;
             if projection.physical_children.len() != node.field_count {
                 return Err(invalid());
             }
-            let header = *LiteralAreaObjectView::at(
-                source,
-                reference,
-                RelocationWordLocation::Root(0),
-            )
-            .map_err(|_| invalid())?
-            .words()
-            .first()
-            .ok_or_else(invalid)?;
+            let header =
+                *LiteralAreaObjectView::at(source, reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| invalid())?
+                    .words()
+                    .first()
+                    .ok_or_else(invalid)?;
             words.push(header);
         }
         _ => return Ok(false),
@@ -22924,7 +23155,7 @@ fn trace_direct_map_fields(
 /// Mark and visit typed private map allocations without manufacturing public
 /// ExecutionWords for their starts. Public fields join the ordinary trace
 /// queue, while private links remain source-qualified work.
-pub(super) fn extend_b5_private_map_roots(
+fn extend_b5_private_map_roots(
     source: &LiveB5Source<'_>,
     reachability: &mut B5Reachability,
     pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,

@@ -1533,6 +1533,14 @@ pub(crate) struct ResolvedRoute {
     cell: Arc<ArrivalCell>,
 }
 
+impl ResolvedRoute {
+    pub(crate) fn matches_captured_target(&self, target: &CapturedPidTarget) -> bool {
+        self.cell.key == target.key
+            && self.generation == target.generation
+            && Arc::ptr_eq(&self.cell, &target.cell)
+    }
+}
+
 /// Exact published generation retained by a literal-release snapshot.
 ///
 /// Unlike `LiveSet`, this observation includes `Closing` so retirement waits
@@ -1575,11 +1583,7 @@ impl CapturedPidTarget {
     /// Whether a later live route still resolves through this exact cell.
     #[must_use]
     pub fn matches_route(&self, route: &ResolvedPidRoute, pid: &Pid) -> bool {
-        route.key.pid == *pid
-            && route.key.directory_generation == self.generation
-            && route.route.cell.key == self.key
-            && route.route.generation == self.generation
-            && Arc::ptr_eq(&route.route.cell, &self.cell)
+        route.key().pid() == pid && route.matches_captured_target(self)
     }
 }
 

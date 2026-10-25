@@ -1106,8 +1106,47 @@ pub struct RecvMarkerSlot {
     pub ordinary_watermark: usize,
     /// Priority message queue watermark when reserved.
     pub priority_watermark: usize,
+    /// Whether this marker reference has occurred in the current priority
+    /// message queue.
+    pub in_priority_queue: bool,
     /// Monotonic sequence number for LRU eviction when all slots are occupied.
     pub alloc_order: u64,
+}
+
+/// Stack-only candidate state for OTP's priority-message receive-marker scan.
+///
+/// The term owner reports checked internal references while it traverses the
+/// incoming message. The inbox commits the observed mask only after that term
+/// import succeeds, immediately before publishing the message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct InboxPriorityMessageMarkerScan {
+    markers: [Option<([u32; 3], bool)>; RECV_MARKER_BLOCK_SIZE],
+    clear_existing: bool,
+    matched: u8,
+}
+
+impl InboxPriorityMessageMarkerScan {
+    /// Visit active marker references without allocating a second marker list.
+    #[doc(hidden)]
+    pub fn visit_marker_references(&self, mut visit: impl FnMut([u32; 3])) {
+        for (reference, _) in self.markers.into_iter().flatten() {
+            visit(reference);
+        }
+    }
+
+    /// Record one checked internal reference observed in the candidate term.
+    #[doc(hidden)]
+    pub fn observe_internal_reference(&mut self, reference: [u32; 3]) {
+        for (index, marker) in self.markers.iter().enumerate() {
+            if let Some((marker_reference, already_seen)) = marker
+                && *marker_reference == reference
+                && !*already_seen
+            {
+                self.matched |= 1 << index;
+            }
+        }
+    }
 }
 
 /// Table of selective receive markers for one process.
@@ -2957,6 +2996,77 @@ impl Inbox {
 
     // -- selective receive marker optimization (OTP parity) ----------------
 
+    /// Capture the active receive markers for one priority-message term scan.
+    ///
+    /// This returns a fixed-size stack value. A new priority queue starts with
+    /// no markers observed, even if an earlier queue was emptied since the
+    /// markers were reserved.
+    #[doc(hidden)]
+    pub fn prepare_priority_message_marker_scan(&self) -> InboxPriorityMessageMarkerScan {
+        let clear_existing = self.priority_messages.is_empty();
+        let mut markers = [None; RECV_MARKER_BLOCK_SIZE];
+        if let Some(table) = &self.recv_markers {
+            for (index, slot) in table.slots.iter().enumerate() {
+                let reference = match slot.state {
+                    RecvMarkerState::Bound { ref_words }
+                    | RecvMarkerState::RequiredPending { ref_words }
+                    | RecvMarkerState::RequiredReady { ref_words } => Some(ref_words),
+                    RecvMarkerState::Free | RecvMarkerState::Reserved { .. } => None,
+                };
+                if let Some(reference) = reference {
+                    markers[index] = Some((reference, slot.in_priority_queue && !clear_existing));
+                }
+            }
+        }
+        InboxPriorityMessageMarkerScan {
+            markers,
+            clear_existing,
+            matched: 0,
+        }
+    }
+
+    /// Commit the marker matches after a priority message has been installed.
+    ///
+    /// Returns OTP's insertion work: one unit for the insertion and four for
+    /// each newly encountered active receive marker.
+    #[doc(hidden)]
+    pub fn commit_priority_message_marker_scan(
+        &mut self,
+        scan: InboxPriorityMessageMarkerScan,
+    ) -> u64 {
+        if scan.clear_existing {
+            for slot in self
+                .recv_markers
+                .iter_mut()
+                .flat_map(|table| table.slots.iter_mut())
+            {
+                slot.in_priority_queue = false;
+            }
+        }
+        if let Some(table) = self.recv_markers.as_mut() {
+            for (index, slot) in table.slots.iter_mut().enumerate() {
+                if scan.matched & (1 << index) == 0 {
+                    continue;
+                }
+                let current_reference = match slot.state {
+                    RecvMarkerState::Bound { ref_words }
+                    | RecvMarkerState::RequiredPending { ref_words }
+                    | RecvMarkerState::RequiredReady { ref_words } => Some(ref_words),
+                    RecvMarkerState::Free | RecvMarkerState::Reserved { .. } => None,
+                };
+                assert_eq!(
+                    current_reference,
+                    scan.markers[index].map(|(reference, _)| reference),
+                    "receive-marker state cannot change during one message installation"
+                );
+                slot.in_priority_queue = true;
+            }
+        } else {
+            assert_eq!(scan.matched, 0);
+        }
+        1 + 4 * u64::from(scan.matched.count_ones())
+    }
+
     /// Reserve a receive marker slot at current queue watermarks.
     ///
     /// Fast path: returns `None` if both queues are currently empty, allowing
@@ -3009,6 +3119,7 @@ impl Inbox {
             state: RecvMarkerState::Reserved { token },
             ordinary_watermark: self.entries.len(),
             priority_watermark: self.priority_messages.len(),
+            in_priority_queue: false,
             alloc_order,
         };
 
@@ -4303,7 +4414,10 @@ impl Inbox {
                     native_phase: crate::PersistentLiteralReleaseNativePhase::Major,
                     public_predecessors: usize::MAX,
                     unread_cursors: [None; 3],
-                    unread_scanned_messages: 0,
+                    unread_slice_messages: 0,
+                    unread_slice_raw_units: 1,
+                    unread_slice_raw_limit: None,
+                    unread_slice_open: true,
                     unread_partial: None,
                     unread_gc_need: None,
                     release_gc_reductions: None,

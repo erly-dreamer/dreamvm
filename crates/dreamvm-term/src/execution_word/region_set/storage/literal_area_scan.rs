@@ -15,7 +15,7 @@ pub enum RegionSetLiteralAreaGcNeedRootSpan {
     Stack,
     /// The abandoned heap capacity, if the selected process owns one.
     AbandonedHeap,
-    /// One process dictionary span, in key/value insertion order.
+    /// The actual process dictionary bucket array, in storage order.
     Dictionary,
     /// One process message fragment.
     MbufFragment,
@@ -117,7 +117,7 @@ pub struct RegionSetLiteralAreaFragmentScan {
 /// `inspect_span` call returns the full semantic length even when
 /// `is_area_reference` returns true before the end of the span. The inventory
 /// visitor may stop checking terms at that first match. It must preserve the
-/// original pair ordering for dictionaries and expose each fragment as its
+/// original bucket ordering for dictionaries and expose each fragment as its
 /// own span.
 #[doc(hidden)]
 pub trait RegionSetLiteralAreaGcNeedRootSource {

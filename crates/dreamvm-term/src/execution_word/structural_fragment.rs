@@ -474,17 +474,18 @@ pub(super) enum FragmentBinaryProjection<'backing> {
 /// B5 publication.
 #[derive(Clone, Copy)]
 pub(super) struct FragmentStructuralMapProjection<'backing> {
+    backing: &'backing FragmentBackingV1,
     fields: FragmentStructuralMapFields<'backing>,
 }
 
 #[derive(Clone, Copy)]
 enum FragmentStructuralMapFields<'backing> {
     Flat {
+        root: ResolvedFragmentRoot,
         keys: &'backing [FragmentStorageWord],
         values: &'backing [FragmentStorageWord],
     },
     Hamt {
-        backing: &'backing FragmentBackingV1,
         root: ResolvedFragmentRoot,
         pair_count: usize,
     },
@@ -504,13 +505,11 @@ struct FragmentStructuralHamtFrame {
     next_child: usize,
 }
 
-enum FragmentStructuralMapCursorFields<'backing> {
+enum FragmentStructuralMapCursorFields {
     Flat {
-        keys: &'backing [FragmentStorageWord],
-        values: &'backing [FragmentStorageWord],
+        root: ResolvedFragmentRoot,
     },
     Hamt {
-        backing: &'backing FragmentBackingV1,
         frames: [Option<FragmentStructuralHamtFrame>; 18],
         depth: usize,
     },
@@ -518,45 +517,53 @@ enum FragmentStructuralMapCursorFields<'backing> {
 
 /// Allocation-free ordered traversal of one sealed Fragment map.
 ///
-/// The cursor follows the canonical bitmap and collision links once, so a
-/// complete map walk remains linear in its physical node count.
-pub(super) struct FragmentStructuralMapCursor<'backing> {
-    fields: FragmentStructuralMapCursorFields<'backing>,
+/// The cursor keeps only source-qualified coordinates and traversal progress.
+/// A caller can retain it across bounded resumptions, then resolve the current
+/// words from the still-rooted backing without retaining heap borrows.
+pub(super) struct FragmentStructuralMapCursor {
+    fields: FragmentStructuralMapCursorFields,
     pair_count: usize,
     emitted: usize,
 }
 
-impl FragmentStructuralMapCursor<'_> {
+impl FragmentStructuralMapCursor {
     pub(super) const fn pair_count(&self) -> usize {
         self.pair_count
     }
 
     pub(super) fn next_pair(
         &mut self,
+        backing: &FragmentBackingV1,
     ) -> Result<Option<(FragmentStorageWord, FragmentStorageWord)>, FragmentProjectionRejection> {
         match &mut self.fields {
-            FragmentStructuralMapCursorFields::Flat { keys, values } => {
+            FragmentStructuralMapCursorFields::Flat { root } => {
                 if self.emitted == self.pair_count {
                     return Ok(None);
                 }
+                let projection = backing.structural_map_projection(*root)?;
+                let FragmentStructuralMapFields::Flat { keys, values, .. } = projection.fields
+                else {
+                    return Err(FragmentProjectionRejection::MalformedObject);
+                };
+                if keys.len() != self.pair_count || values.len() != self.pair_count {
+                    return Err(FragmentProjectionRejection::MalformedObject);
+                }
                 let index = self.emitted;
-                let pair = (*keys
-                    .get(index)
-                    .ok_or(FragmentProjectionRejection::MalformedObject)?,
+                let pair = (
+                    *keys
+                        .get(index)
+                        .ok_or(FragmentProjectionRejection::MalformedObject)?,
                     *values
                         .get(index)
-                        .ok_or(FragmentProjectionRejection::MalformedObject)?);
+                        .ok_or(FragmentProjectionRejection::MalformedObject)?,
+                );
                 self.emitted = self
                     .emitted
                     .checked_add(1)
                     .ok_or(FragmentProjectionRejection::MalformedObject)?;
                 Ok(Some(pair))
             }
-            FragmentStructuralMapCursorFields::Hamt {
-                backing,
-                frames,
-                depth,
-            } => loop {
+            FragmentStructuralMapCursorFields::Hamt { frames, depth } => loop {
                 if *depth == 0 {
                     if self.emitted != self.pair_count {
                         return Err(FragmentProjectionRejection::MalformedObject);
@@ -656,7 +663,7 @@ fn push_fragment_hamt_frame(
         .get_mut(*depth)
         .ok_or(FragmentProjectionRejection::MalformedObject)?;
     *slot = Some(frame);
-    *depth = depth
+    *depth = (*depth)
         .checked_add(1)
         .ok_or(FragmentProjectionRejection::MalformedObject)?;
     Ok(())
@@ -672,38 +679,35 @@ impl<'backing> FragmentStructuralMapProjection<'backing> {
 
     pub(super) fn pair(self, index: usize) -> Option<(FragmentStorageWord, FragmentStorageWord)> {
         match self.fields {
-            FragmentStructuralMapFields::Flat { keys, values } => {
+            FragmentStructuralMapFields::Flat { keys, values, .. } => {
                 Some((*keys.get(index)?, *values.get(index)?))
             }
             FragmentStructuralMapFields::Hamt { .. } => {
+                let target = index.checked_add(1)?;
+                if index >= self.pair_count() {
+                    return None;
+                }
                 let mut cursor = self.cursor().ok()?;
-                for _ in 0..=index {
-                    let pair = cursor.next_pair().ok()??;
-                    if cursor.emitted == index + 1 {
+                loop {
+                    let pair = cursor.next_pair(self.backing).ok()??;
+                    if cursor.emitted == target {
                         return Some(pair);
                     }
                 }
-                None
             }
         }
     }
 
-    pub(super) fn cursor(
-        self,
-    ) -> Result<FragmentStructuralMapCursor<'backing>, FragmentProjectionRejection> {
+    pub(super) fn cursor(self) -> Result<FragmentStructuralMapCursor, FragmentProjectionRejection> {
         match self.fields {
-            FragmentStructuralMapFields::Flat { keys, values } => {
+            FragmentStructuralMapFields::Flat { root, keys, .. } => {
                 Ok(FragmentStructuralMapCursor {
-                    fields: FragmentStructuralMapCursorFields::Flat { keys, values },
+                    fields: FragmentStructuralMapCursorFields::Flat { root },
                     pair_count: keys.len(),
                     emitted: 0,
                 })
             }
-            FragmentStructuralMapFields::Hamt {
-                backing,
-                root,
-                pair_count,
-            } => {
+            FragmentStructuralMapFields::Hamt { root, pair_count } => {
                 let mut frames = [None; 18];
                 frames[0] = Some(FragmentStructuralHamtFrame {
                     node: root,
@@ -711,11 +715,7 @@ impl<'backing> FragmentStructuralMapProjection<'backing> {
                     next_child: 0,
                 });
                 Ok(FragmentStructuralMapCursor {
-                    fields: FragmentStructuralMapCursorFields::Hamt {
-                        backing,
-                        frames,
-                        depth: 1,
-                    },
+                    fields: FragmentStructuralMapCursorFields::Hamt { frames, depth: 1 },
                     pair_count,
                     emitted: 0,
                 })
@@ -2614,7 +2614,12 @@ impl FragmentBackingV1 {
                 keys
             };
             return Ok(FragmentStructuralMapProjection {
-                fields: FragmentStructuralMapFields::Flat { keys, values },
+                backing: self,
+                fields: FragmentStructuralMapFields::Flat {
+                    root: resolved,
+                    keys,
+                    values,
+                },
             });
         }
         let segment = self.segment_for(resolved)?;
@@ -2637,153 +2642,75 @@ impl FragmentBackingV1 {
             return Err(FragmentProjectionRejection::MalformedObject);
         }
         Ok(FragmentStructuralMapProjection {
+            backing: self,
             fields: FragmentStructuralMapFields::Hamt {
-                backing: self,
                 root: resolved,
                 pair_count,
             },
         })
     }
 
-    fn structural_hamt_pair(
-        &self,
-        root: ResolvedFragmentRoot,
-        index: usize,
-    ) -> Result<(FragmentStorageWord, FragmentStorageWord), FragmentProjectionRejection> {
-        let projection = self.structural_map_projection(root)?;
-        if index >= projection.pair_count() {
-            return Err(FragmentProjectionRejection::MalformedObject);
-        }
-        let segment = self.segment_for(root)?;
-        let offset = usize::try_from(root.word_offset())
-            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
-        let payload = boxed_payload(segment, offset, ObjectKind::HamtMap)?;
-        let (_, child_count) = fragment_hamt_payload_layout(payload, false)
-            .ok_or(FragmentProjectionRejection::MalformedObject)?;
-        let children = payload
-            .get(2..2 + child_count)
-            .ok_or(FragmentProjectionRejection::MalformedObject)?;
-        let mut remaining = index;
-        for word in children {
-            let child = self.fragment_map_child(*word, None)?;
-            let count = self.structural_hamt_node_pair_count(child, 1)?;
-            if remaining < count {
-                return self.structural_hamt_node_pair(child, remaining, 1);
-            }
-            remaining = remaining
-                .checked_sub(count)
-                .ok_or(FragmentProjectionRejection::MalformedObject)?;
-        }
-        Err(FragmentProjectionRejection::MalformedObject)
-    }
-
-    fn structural_hamt_node_pair_count(
+    fn structural_hamt_children(
         &self,
         node: ResolvedFragmentRoot,
-        depth: usize,
-    ) -> Result<usize, FragmentProjectionRejection> {
-        if depth > 17 {
-            return Err(FragmentProjectionRejection::MalformedObject);
-        }
-        match self.fragment_map_allocation_role(node)? {
-            FragmentMapAllocationRole::Leaf => {
-                if self.object_fields(node)?.len() != 2 {
+        kind: FragmentStructuralHamtFrameKind,
+    ) -> Result<&[FragmentStorageWord], FragmentProjectionRejection> {
+        match kind {
+            FragmentStructuralHamtFrameKind::Head => {
+                if node.shape() != FragmentObjectShape::HamtMap
+                    || self.is_private_map_allocation(node)?
+                {
                     return Err(FragmentProjectionRejection::MalformedObject);
                 }
-                Ok(1)
+                let segment = self.segment_for(node)?;
+                let offset = usize::try_from(node.word_offset())
+                    .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+                let payload = boxed_payload(segment, offset, ObjectKind::HamtMap)?;
+                let (_, child_count) = fragment_hamt_payload_layout(payload, false)
+                    .ok_or(FragmentProjectionRejection::MalformedObject)?;
+                payload
+                    .get(2..2 + child_count)
+                    .ok_or(FragmentProjectionRejection::MalformedObject)
             }
-            FragmentMapAllocationRole::Collision => {
+            FragmentStructuralHamtFrameKind::Bitmap => {
+                if self.fragment_map_allocation_role(node)? != FragmentMapAllocationRole::Bitmap {
+                    return Err(FragmentProjectionRejection::MalformedObject);
+                }
+                let fields = self.object_fields(node)?;
+                let (_, child_count) = fragment_hamt_payload_layout(fields, true)
+                    .ok_or(FragmentProjectionRejection::MalformedObject)?;
+                fields
+                    .get(1..1 + child_count)
+                    .ok_or(FragmentProjectionRejection::MalformedObject)
+            }
+            FragmentStructuralHamtFrameKind::Collision => {
+                if self.fragment_map_allocation_role(node)?
+                    != FragmentMapAllocationRole::Collision
+                {
+                    return Err(FragmentProjectionRejection::MalformedObject);
+                }
                 let fields = self.object_fields(node)?;
                 if fields.len() < 2 {
                     return Err(FragmentProjectionRejection::MalformedObject);
                 }
-                for field in fields {
-                    let leaf = self.fragment_map_child(*field, Some(FragmentReferenceKind::Cons))?;
-                    if self.fragment_map_allocation_role(leaf)?
-                        != FragmentMapAllocationRole::Leaf
-                    {
-                        return Err(FragmentProjectionRejection::MalformedObject);
-                    }
-                }
-                Ok(fields.len())
-            }
-            FragmentMapAllocationRole::Bitmap => {
-                let fields = self.object_fields(node)?;
-                let (_, child_count) = fragment_hamt_payload_layout(fields, true)
-                    .ok_or(FragmentProjectionRejection::MalformedObject)?;
-                let children = fields
-                    .get(1..1 + child_count)
-                    .ok_or(FragmentProjectionRejection::MalformedObject)?;
-                let mut count = 0_usize;
-                for word in children {
-                    let child = self.fragment_map_child(*word, None)?;
-                    count = count
-                        .checked_add(self.structural_hamt_node_pair_count(child, depth + 1)?)
-                        .ok_or(FragmentProjectionRejection::MalformedObject)?;
-                }
-                Ok(count)
-            }
-            FragmentMapAllocationRole::Head => {
-                Err(FragmentProjectionRejection::MalformedObject)
+                Ok(fields)
             }
         }
     }
 
-    fn structural_hamt_node_pair(
+    pub(super) fn hamt_node_children(
         &self,
         node: ResolvedFragmentRoot,
-        index: usize,
-        depth: usize,
-    ) -> Result<(FragmentStorageWord, FragmentStorageWord), FragmentProjectionRejection> {
-        if depth > 17 {
+    ) -> Result<&[FragmentStorageWord], FragmentProjectionRejection> {
+        if node.shape() != FragmentObjectShape::HamtMap {
             return Err(FragmentProjectionRejection::MalformedObject);
         }
-        match self.fragment_map_allocation_role(node)? {
-            FragmentMapAllocationRole::Leaf => {
-                if index != 0 {
-                    return Err(FragmentProjectionRejection::MalformedObject);
-                }
-                let fields = self.object_fields(node)?;
-                Ok((
-                    *fields.first().ok_or(FragmentProjectionRejection::MalformedObject)?,
-                    *fields.get(1).ok_or(FragmentProjectionRejection::MalformedObject)?,
-                ))
-            }
-            FragmentMapAllocationRole::Collision => {
-                let fields = self.object_fields(node)?;
-                let leaf_word = *fields
-                    .get(index)
-                    .ok_or(FragmentProjectionRejection::MalformedObject)?;
-                let leaf = self.fragment_map_child(leaf_word, Some(FragmentReferenceKind::Cons))?;
-                if self.fragment_map_allocation_role(leaf)? != FragmentMapAllocationRole::Leaf {
-                    return Err(FragmentProjectionRejection::MalformedObject);
-                }
-                self.structural_hamt_node_pair(leaf, 0, depth + 1)
-            }
-            FragmentMapAllocationRole::Bitmap => {
-                let fields = self.object_fields(node)?;
-                let (_, child_count) = fragment_hamt_payload_layout(fields, true)
-                    .ok_or(FragmentProjectionRejection::MalformedObject)?;
-                let children = fields
-                    .get(1..1 + child_count)
-                    .ok_or(FragmentProjectionRejection::MalformedObject)?;
-                let mut remaining = index;
-                for word in children {
-                    let child = self.fragment_map_child(*word, None)?;
-                    let count = self.structural_hamt_node_pair_count(child, depth + 1)?;
-                    if remaining < count {
-                        return self.structural_hamt_node_pair(child, remaining, depth + 1);
-                    }
-                    remaining = remaining
-                        .checked_sub(count)
-                        .ok_or(FragmentProjectionRejection::MalformedObject)?;
-                }
-                Err(FragmentProjectionRejection::MalformedObject)
-            }
-            FragmentMapAllocationRole::Head => {
-                Err(FragmentProjectionRejection::MalformedObject)
-            }
-        }
+        let kind = if self.is_private_map_allocation(node)? {
+            FragmentStructuralHamtFrameKind::Bitmap
+        } else {
+            FragmentStructuralHamtFrameKind::Head
+        };
+        self.structural_hamt_children(node, kind)
     }
 
     fn fragment_map_child(
@@ -6230,6 +6157,11 @@ mod tests {
             Some((proof.fragment_small(22).unwrap(), proof.fragment_small(222).unwrap()))
         );
         assert_eq!(projection.pair(2), None);
+        let mut cursor = projection.cursor().unwrap();
+        assert_eq!(cursor.pair_count(), 2);
+        assert_eq!(cursor.next_pair(&backing).unwrap(), projection.pair(0));
+        assert_eq!(cursor.next_pair(&backing).unwrap(), projection.pair(1));
+        assert_eq!(cursor.next_pair(&backing).unwrap(), None);
     }
 
     #[test]

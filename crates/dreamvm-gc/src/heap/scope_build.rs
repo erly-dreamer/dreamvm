@@ -2369,14 +2369,39 @@ impl ProcessBuiltTerm {
     /// and focused authority tests. It exposes no word by value.
     ///
     /// # Panics
-    /// Panics if an ordered graph result bypasses its cohort consumer.
+    /// Panics if an ordered graph result or attached fragment bypasses its
+    /// dedicated publication consumer.
     #[doc(hidden)]
     pub fn publish_into(self, slot: &mut ExecutionWord) {
         assert!(
             self.cohort_outputs.is_none(),
             "ordered results must publish through their cohort"
         );
+        assert!(
+            self.fragment_span.is_none(),
+            "attached fragments must publish with their source custody"
+        );
         *slot = self.word;
+    }
+
+    /// Publish one mailbox value and transfer its attached fragment custody.
+    ///
+    /// The caller installs the returned receipt in the same Inbox carrier as
+    /// this word before making that carrier visible.
+    ///
+    /// # Panics
+    /// Panics if an ordered graph result bypasses its cohort consumer.
+    #[doc(hidden)]
+    pub fn publish_into_with_fragment_span(
+        self,
+        slot: &mut ExecutionWord,
+    ) -> Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan> {
+        assert!(
+            self.cohort_outputs.is_none(),
+            "ordered results must publish through their cohort"
+        );
+        *slot = self.word;
+        self.fragment_span
     }
 }
 

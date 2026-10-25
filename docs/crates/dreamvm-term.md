@@ -61,6 +61,16 @@ execution owner. Registers, stopped tasks, messages, signals, traps, module
 literals and detached metadata remain rooted by their owning layers. A term
 operation cannot invent an empty inventory for an already published process.
 
+`ResidentProcessDictionary` is the move-only owner of one process's actual
+linear-hash bucket roots. Its used-slot extent comes from the bucket vector;
+live key/value tuples and collision conses are ordinary direct heap objects.
+Checked entry readers bind every tuple and cons to the original RegionSet.
+Dictionary-specific private edits require the mutable owner and heap: an
+immediate replacement changes only a tuple value, while an interior collision
+unlink points to the existing older suffix. A preallocated candidate publishes
+changed bucket roots and entry count after the same cohort build has produced
+the BIF result and rewritten the complete inventory.
+
 Fitting nonmoving construction validates the source cohort and prepares every
 word, typed record, output and fallible reservation before publishing the tail.
 Existing roots and publication identity remain unchanged. A capacity or shape

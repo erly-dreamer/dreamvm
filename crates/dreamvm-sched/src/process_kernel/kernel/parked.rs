@@ -2760,7 +2760,7 @@ impl ProcessKernel {
                         let mut zero = None;
                         let outcome = authority.consume(|capability| {
                             heap.copy_retired_literal_area_messages_lexical(
-                                state.term_domain_lease(), &capability, &source, scan.partial, |admission| {
+                                state.term_domain_lease(), &capability, &source, scan.partial, scan.budget, |admission| {
                                     let inventory = inventory.admit(admission)?;
                                     let messages = inventory.qualify_retired_literal_message_roots(
                                         &mut messages,
@@ -2779,7 +2779,7 @@ impl ProcessKernel {
                                 resident.process_mut().record_persistent_literal_release_message_progress(
                                     &failure.message_progress,
                                 );
-                                if failure.retirement_incident { unread_incident = true; }
+                                if failure.failure.retirement_incident { unread_incident = true; }
                                 return None;
                             }
                             Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageReferences {
@@ -2798,6 +2798,13 @@ impl ProcessKernel {
                         resident.process_mut().record_persistent_literal_release_message_progress(
                             &commit.message_progress,
                         );
+                        if commit.budget_yield {
+                            resident
+                                .process_mut()
+                                .finish_persistent_literal_release_semantic_slice();
+                            if commit.retirement_incident { unread_incident = true; }
+                            return None;
+                        }
                         if commit.retirement_incident {
                             unread_incident = true;
                             return None;
@@ -3355,7 +3362,7 @@ impl ProcessKernel {
                             off_heap_mailbox: flags.message_queue_data_off_heap,
                             check_minor_before_full: false,
                         };
-                        let Ok(Some(admitted)) =
+                        let Ok(admitted) =
                             heap.prepare_retired_literal_area_allocation(&source.source, policy)
                         else {
                             task.pending_post_dispatch_gc = Some(seat);

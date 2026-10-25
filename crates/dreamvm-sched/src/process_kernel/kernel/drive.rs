@@ -341,6 +341,7 @@ impl ProcessKernel {
             persistent_term_table,
             #[cfg(feature = "beam")]
             code_server,
+            literal_release_queue: _,
 
             exclusive_trace_probe: _,
             selected_tracer_runtime,
@@ -733,6 +734,7 @@ impl ProcessKernel {
                 dist_outbox_publisher: _,
             #[cfg(feature = "beam")]
                 retained_spawn_child_request: _,
+            literal_release_queue: _,
         } = self;
         #[cfg(test)]
         {

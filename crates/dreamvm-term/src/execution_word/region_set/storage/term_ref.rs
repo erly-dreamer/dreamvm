@@ -4,6 +4,461 @@
 
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum InternalRefWalkKey {
+    Direct(DirectSpace, usize),
+    External(u8, u32, u64),
+    DirectMap(DirectSpace, usize, DirectMapAllocationKind),
+    LiteralMap(u32, u64, DirectMapAllocationKind),
+}
+
+#[derive(Clone, Copy)]
+enum InternalRefWalkFrame {
+    Value {
+        word: ExecutionWord,
+        root: bool,
+    },
+    DirectMap {
+        space: DirectSpace,
+        start: usize,
+        kind: DirectMapAllocationKind,
+    },
+    LiteralMap {
+        reference: ExternalReference,
+        generation: DescriptorSlotGeneration,
+        kind: DirectMapAllocationKind,
+    },
+}
+
+fn internal_ref_external_kind_key(kind: ExternalKind) -> u8 {
+    match kind {
+        ExternalKind::Boxed => 0,
+        ExternalKind::Cons => 1,
+    }
+}
+
+fn map_internal_ref_walk_rejection(
+    rejection: B5RelocationRejection,
+) -> RegionSetTermProjectionRejection {
+    match rejection {
+        B5RelocationRejection::TraversalAllocationFailure => {
+            RegionSetTermProjectionRejection::Allocation
+        }
+        _ => RegionSetTermProjectionRejection::OwnerStorageMalformed,
+    }
+}
+
+fn insert_internal_ref_key(
+    visited: &mut HashSet<InternalRefWalkKey>,
+    key: InternalRefWalkKey,
+) -> Result<bool, RegionSetTermProjectionRejection> {
+    if visited.contains(&key) {
+        return Ok(false);
+    }
+    visited
+        .try_reserve(1)
+        .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+    Ok(visited.insert(key))
+}
+
+fn visit_internal_refs_in_source(
+    owner: &RegionSetOwner,
+    source: &LiveB5Source<'_>,
+    root: ExecutionWord,
+    mut visit: impl FnMut([u32; 3]),
+) -> Result<(), RegionSetTermProjectionRejection> {
+    let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+    let mut stack = Vec::new();
+    stack
+        .try_reserve(1)
+        .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+    stack.push(InternalRefWalkFrame::Value {
+        word: root,
+        root: true,
+    });
+    let mut visited = HashSet::new();
+
+    let push_word = |stack: &mut Vec<InternalRefWalkFrame>,
+                     word: ExecutionWord,
+                     root: bool|
+     -> Result<(), RegionSetTermProjectionRejection> {
+        stack
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+        stack.push(InternalRefWalkFrame::Value { word, root });
+        Ok(())
+    };
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            InternalRefWalkFrame::Value {
+                word,
+                root: is_root,
+            } => match word.decode().map_err(|_| malformed())? {
+                DecodedExecutionWord::Direct(reference) => {
+                    let (space, start, kind) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| malformed())?;
+                    if !insert_internal_ref_key(
+                        &mut visited,
+                        InternalRefWalkKey::Direct(space, start),
+                    )? {
+                        continue;
+                    }
+                    if let Some(view) = DirectMapAllocationView::at(source, space, start)
+                        .map_err(|_| malformed())?
+                    {
+                        view.visit_fields(|field| {
+                            match field {
+                                DirectMapAllocationField::PublicValue { value, .. } => {
+                                    push_word(&mut stack, value, false).map_err(|_| {
+                                        B5RelocationRejection::TraversalAllocationFailure
+                                    })?;
+                                }
+                                DirectMapAllocationField::PrivateMapLink { target, .. } => {
+                                    match target {
+                                        DirectMapAllocationLink::Process { space, start, kind } => {
+                                            stack.try_reserve(1).map_err(|_| {
+                                                B5RelocationRejection::TraversalAllocationFailure
+                                            })?;
+                                            stack.push(InternalRefWalkFrame::DirectMap {
+                                                space,
+                                                start,
+                                                kind,
+                                            });
+                                        }
+                                        DirectMapAllocationLink::LiteralArea {
+                                            reference,
+                                            generation,
+                                            kind,
+                                        } => {
+                                            stack.try_reserve(1).map_err(|_| {
+                                                B5RelocationRejection::TraversalAllocationFailure
+                                            })?;
+                                            stack.push(InternalRefWalkFrame::LiteralMap {
+                                                reference,
+                                                generation,
+                                                kind,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })
+                        .map_err(|_| malformed())?;
+                        continue;
+                    }
+                    if kind == DirectKind::Cons {
+                        for index in (0..2).rev() {
+                            let child = source
+                                .word(space, start + index)
+                                .and_then(|word| word.decode_execution())
+                                .map_err(|_| malformed())?;
+                            push_word(&mut stack, child, false)?;
+                        }
+                        continue;
+                    }
+                    let header = match source
+                        .word(space, start)
+                        .and_then(|word| word.decode_control())
+                        .map_err(|_| malformed())?
+                    {
+                        ObjectStorageControl::Header(header) => header,
+                        _ => return Err(malformed()),
+                    };
+                    if header.kind() != ObjectKind::Tuple {
+                        return Err(malformed());
+                    }
+                    let arity = usize::try_from(header.payload_words()).map_err(|_| malformed())?;
+                    for index in (0..arity).rev() {
+                        let child = source
+                            .word(space, start + 1 + index)
+                            .and_then(|word| word.decode_execution())
+                            .map_err(|_| malformed())?;
+                        push_word(&mut stack, child, false)?;
+                    }
+                }
+                DecodedExecutionWord::External(reference) => {
+                    let slot = NonZeroU32::new(reference.owner_slot()).ok_or_else(malformed)?;
+                    let qualified = owner
+                        .descriptor_reference_in_source(slot, Some(source))
+                        .map_err(|_| malformed())?;
+                    if qualified.kind == DescriptorRecordKind::ResidentLiteralArea {
+                        let (area_slot, _) = source
+                            .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                            .map_err(|_| malformed())?;
+                        let key = InternalRefWalkKey::External(
+                            internal_ref_external_kind_key(reference.kind()),
+                            reference.owner_slot(),
+                            reference.word_offset(),
+                        );
+                        if !insert_internal_ref_key(&mut visited, key)? {
+                            continue;
+                        }
+                        let map_kind = if is_root {
+                            LiteralAreaMapAllocationView::public_root_kind(
+                                source,
+                                reference,
+                                RelocationWordLocation::Root(0),
+                            )
+                        } else {
+                            LiteralAreaMapAllocationView::public_value_kind(
+                                source,
+                                reference,
+                                RelocationWordLocation::Root(0),
+                            )
+                        }
+                        .map_err(|_| malformed())?;
+                        if let Some(kind) = map_kind {
+                            stack
+                                .try_reserve(1)
+                                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                            stack.push(InternalRefWalkFrame::LiteralMap {
+                                reference,
+                                generation: area_slot.generation,
+                                kind,
+                            });
+                            continue;
+                        }
+                        let view = LiteralAreaObjectView::at(
+                            source,
+                            reference,
+                            RelocationWordLocation::Root(0),
+                        )
+                        .map_err(|_| malformed())?;
+                        for index in (0..view.physical_words()).rev() {
+                            if let Some(child) = view
+                                .public_value_at(index, RelocationWordLocation::Root(0))
+                                .map_err(|_| malformed())?
+                            {
+                                push_word(&mut stack, child, false)?;
+                            }
+                        }
+                        continue;
+                    }
+                    source
+                        .validate_external(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| malformed())?;
+                    let key = InternalRefWalkKey::External(
+                        internal_ref_external_kind_key(reference.kind()),
+                        reference.owner_slot(),
+                        reference.word_offset(),
+                    );
+                    if !visited.insert(key) {
+                        continue;
+                    }
+                    match qualified.kind {
+                        DescriptorRecordKind::ResidentRef => {
+                            let ResidentDescriptorView::Ref(descriptor) = owner
+                                .project_descriptor_in_source(qualified, Some(source))
+                                .map_err(|_| malformed())?
+                            else {
+                                return Err(malformed());
+                            };
+                            if descriptor.identity.is_internal() {
+                                visit(descriptor.identity.words());
+                            }
+                        }
+                        DescriptorRecordKind::ResidentFlatMap => {
+                            let ResidentDescriptorView::FlatMap(map) = owner
+                                .project_descriptor_in_source(qualified, Some(source))
+                                .map_err(|_| malformed())?
+                            else {
+                                return Err(malformed());
+                            };
+                            if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
+                                return Err(malformed());
+                            }
+                            for child in map.children.slots.iter().rev().copied() {
+                                push_word(&mut stack, child, false)?;
+                            }
+                        }
+                        DescriptorRecordKind::HamtMap => {
+                            let descriptor = owner
+                                .project_hamt_descriptor_in_source(qualified, Some(source))
+                                .map_err(|_| malformed())?;
+                            descriptor
+                                .validate_vm(source.marker())
+                                .map_err(|_| malformed())?;
+                            for entry in descriptor.origins.entries() {
+                                for (token, role) in [
+                                    (*entry.value(), ResidentMapOriginRole::Value),
+                                    (*entry.key(), ResidentMapOriginRole::Key),
+                                ] {
+                                    let qualified = source
+                                        .qualify_resident_map_origin(
+                                            descriptor,
+                                            token,
+                                            role,
+                                            RelocationWordLocation::Root(0),
+                                        )
+                                        .map_err(|_| malformed())?;
+                                    let child = qualified
+                                        .descriptor
+                                        .child(qualified.offset)
+                                        .ok_or_else(malformed)?;
+                                    push_word(&mut stack, child, false)?;
+                                }
+                            }
+                        }
+                        DescriptorRecordKind::ResidentFun => {
+                            let projection = owner
+                                .project_fun_descriptor_in_source(qualified, Some(source))
+                                .map_err(|_| malformed())?;
+                            for child in projection.environment.iter().rev().copied() {
+                                push_word(&mut stack, child, false)?;
+                            }
+                        }
+                        DescriptorRecordKind::ResidentNativeRecord => {
+                            let ResidentDescriptorView::NativeRecord(record) = owner
+                                .project_descriptor_in_source(qualified, Some(source))
+                                .map_err(|_| malformed())?
+                            else {
+                                return Err(malformed());
+                            };
+                            for child in record.values().iter().rev().copied() {
+                                push_word(&mut stack, child, false)?;
+                            }
+                            push_word(&mut stack, record.definition(), false)?;
+                        }
+                        DescriptorRecordKind::ResidentMatchContext => {
+                            let ResidentDescriptorView::MatchContext(context) = owner
+                                .project_descriptor_in_source(qualified, Some(source))
+                                .map_err(|_| malformed())?
+                            else {
+                                return Err(malformed());
+                            };
+                            push_word(&mut stack, context.source, false)?;
+                        }
+                        DescriptorRecordKind::Vacant
+                        | DescriptorRecordKind::ResidentBigInt
+                        | DescriptorRecordKind::ResidentFloat
+                        | DescriptorRecordKind::ResidentMagicRef
+                        | DescriptorRecordKind::ResidentPort
+                        | DescriptorRecordKind::ResidentResource
+                        | DescriptorRecordKind::ResidentPid
+                        | DescriptorRecordKind::ResidentBinaryLease
+                        | DescriptorRecordKind::ResidentMapOrigin
+                        | DescriptorRecordKind::ResidentLiteralArea => {}
+                    }
+                }
+                DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::Nil
+                | DecodedExecutionWord::EmptyTuple => {}
+                DecodedExecutionWord::NonValue => return Err(malformed()),
+            },
+            InternalRefWalkFrame::DirectMap { space, start, kind } => {
+                let key = InternalRefWalkKey::DirectMap(space, start, kind);
+                if !insert_internal_ref_key(&mut visited, key)? {
+                    continue;
+                }
+                let view = DirectMapAllocationView::at(source, space, start)
+                    .map_err(|_| malformed())?
+                    .ok_or_else(malformed)?;
+                if view.kind() != kind || !view.is_private() {
+                    return Err(malformed());
+                }
+                view.visit_fields(|field| {
+                    match field {
+                        DirectMapAllocationField::PublicValue { value, .. } => {
+                            push_word(&mut stack, value, false)
+                                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+                        }
+                        DirectMapAllocationField::PrivateMapLink { target, .. } => match target {
+                            DirectMapAllocationLink::Process { space, start, kind } => {
+                                stack.try_reserve(1).map_err(|_| {
+                                    B5RelocationRejection::TraversalAllocationFailure
+                                })?;
+                                stack.push(InternalRefWalkFrame::DirectMap { space, start, kind });
+                            }
+                            DirectMapAllocationLink::LiteralArea {
+                                reference,
+                                generation,
+                                kind,
+                            } => {
+                                stack.try_reserve(1).map_err(|_| {
+                                    B5RelocationRejection::TraversalAllocationFailure
+                                })?;
+                                stack.push(InternalRefWalkFrame::LiteralMap {
+                                    reference,
+                                    generation,
+                                    kind,
+                                });
+                            }
+                        },
+                    }
+                    Ok(())
+                })
+                .map_err(map_internal_ref_walk_rejection)?;
+            }
+            InternalRefWalkFrame::LiteralMap {
+                reference,
+                generation,
+                kind,
+            } => {
+                let key = InternalRefWalkKey::LiteralMap(
+                    reference.owner_slot(),
+                    reference.word_offset(),
+                    kind,
+                );
+                if !visited.insert(key) {
+                    continue;
+                }
+                let (slot, _) = source
+                    .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| malformed())?;
+                if slot.generation != generation {
+                    return Err(malformed());
+                }
+                let view = LiteralAreaMapAllocationView::at(
+                    source,
+                    reference,
+                    kind,
+                    RelocationWordLocation::Root(0),
+                )
+                .map_err(|_| malformed())?;
+                view.visit_fields(
+                    |field| {
+                        match field {
+                            LiteralAreaMapAllocationField::PublicValue { value } => {
+                                push_word(&mut stack, value, false).map_err(|_| {
+                                    B5RelocationRejection::TraversalAllocationFailure
+                                })?;
+                            }
+                            LiteralAreaMapAllocationField::PrivateMapLink { reference, kind } => {
+                                let (slot, _) = source
+                                    .literal_area_binding(
+                                        reference,
+                                        RelocationWordLocation::Root(0),
+                                    )
+                                    .map_err(|_| {
+                                        B5RelocationRejection::PrivateDescriptorEscaped {
+                                            location: RelocationWordLocation::Root(0),
+                                        }
+                                    })?;
+                                stack.try_reserve(1).map_err(|_| {
+                                    B5RelocationRejection::TraversalAllocationFailure
+                                })?;
+                                stack.push(InternalRefWalkFrame::LiteralMap {
+                                    reference,
+                                    generation: slot.generation,
+                                    kind,
+                                });
+                            }
+                        }
+                        Ok(())
+                    },
+                    RelocationWordLocation::Root(0),
+                )
+                .map_err(map_internal_ref_walk_rejection)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl<'owner> RegionSetTermReadLoan<'owner> {
     /// Capture one tuple child for the fenced ETF encoder.
     ///
@@ -1121,9 +1576,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                                 .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
                                 .raw();
                             if u64::try_from(pair_count).ok() != Some(stored_count) {
-                                return Err(
-                                    PersistentMapRejection::InvalidFragmentProjection,
-                                );
+                                return Err(PersistentMapRejection::InvalidFragmentProjection);
                             }
                             LexicalTermClass::Map { pairs: pair_count }
                         }
@@ -4424,6 +4877,27 @@ impl<'owner> RegionSetTermRef<'owner> {
             }
             _ => None,
         }
+    }
+
+    /// Visit every internal ordinary reference in this retained term graph.
+    ///
+    /// Direct private HAMT links and immutable literal-area map links are
+    /// followed through their checked typed allocation views. The callback
+    /// receives only local three-word reference identities; external and
+    /// payload-bearing MagicRef values are excluded.
+    ///
+    /// # Errors
+    ///
+    /// Returns OwnerStorageMalformed for a stale source, invalid typed link,
+    /// malformed public field, or unsupported owner record.
+    #[doc(hidden)]
+    pub fn visit_internal_refs(
+        &self,
+        mut visit: impl FnMut([u32; 3]),
+    ) -> Result<(), RegionSetTermProjectionRejection> {
+        self.with_published_source(|source| {
+            visit_internal_refs_in_source(self.owner, source, self.word, &mut visit)
+        })
     }
 
     /// Lend one payload-bearing reference shell inside this exact owner borrow.

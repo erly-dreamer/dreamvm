@@ -16,6 +16,31 @@ struct MessageLiteralGraft {
     source_root: ResolvedFragmentRoot,
 }
 
+fn completed_message_reaches_budget(
+    progress: RegionSetLiteralMessageProgress,
+    previously_scanned: bool,
+    has_more: bool,
+    budget: &mut Option<RegionSetLiteralMessageBudget>,
+    raw_spent: &mut u64,
+) -> bool {
+    let Some(budget) = budget else {
+        return false;
+    };
+    if !previously_scanned {
+        budget.scanned_messages_in_slice = budget.scanned_messages_in_slice.saturating_add(1);
+        *raw_spent = (*raw_spent).saturating_add((progress.scanned_fragment_words / 128) as u64);
+        if budget.scanned_messages_in_slice % 25 == 0 {
+            *raw_spent = (*raw_spent).saturating_add(1);
+        }
+    }
+    if progress.literal_semantic_words != 0 {
+        *raw_spent = (*raw_spent)
+            .saturating_add((progress.scanned_fragment_words / 128) as u64)
+            .saturating_add((progress.literal_semantic_words / 16) as u64);
+    }
+    has_more && *raw_spent > budget.remaining_raw_units
+}
+
 impl RegionSetOwner {
     /// Copy a frozen set of unread messages from one retired literal area.
     ///
@@ -31,6 +56,7 @@ impl RegionSetOwner {
         roots: &mut [ExecutionWord],
         messages: &[RegionSetLiteralMessageRoots],
         already_scanned: Option<RegionSetLiteralMessageProgress>,
+        budget: Option<RegionSetLiteralMessageBudget>,
         vheap: &mut RegionSetFragmentInstallVHeapBase,
         area: &ResidentLiteralArea,
     ) -> Result<RegionSetLiteralReleaseCommit, RegionSetLiteralMessageCopyFailure> {
@@ -107,6 +133,8 @@ impl RegionSetOwner {
         }
 
         let mut retirement_incident = false;
+        let mut budget = budget;
+        let mut raw_spent = 0;
         for (message_index, message) in messages.iter().copied().enumerate() {
             let (grafts, literal_semantic_words) =
                 match self.prepare_unread_literal_area_grafts(roots, message, area) {
@@ -162,6 +190,19 @@ impl RegionSetOwner {
             progress.copy_committed = grafts.is_empty();
             if grafts.is_empty() {
                 message_progress.push(progress);
+                if completed_message_reaches_budget(
+                    progress,
+                    message_index == 0 && already_scanned.is_some(),
+                    message_index + 1 < messages.len(),
+                    &mut budget,
+                    &mut raw_spent,
+                ) {
+                    return Ok(RegionSetLiteralReleaseCommit {
+                        retirement_incident,
+                        message_progress: message_progress.into_boxed_slice(),
+                        budget_yield: true,
+                    });
+                }
                 continue;
             }
 
@@ -301,11 +342,25 @@ impl RegionSetOwner {
             }
             progress.copy_committed = true;
             message_progress.push(progress);
+            if completed_message_reaches_budget(
+                progress,
+                message_index == 0 && already_scanned.is_some(),
+                message_index + 1 < messages.len(),
+                &mut budget,
+                &mut raw_spent,
+            ) {
+                return Ok(RegionSetLiteralReleaseCommit {
+                    retirement_incident,
+                    message_progress: message_progress.into_boxed_slice(),
+                    budget_yield: true,
+                });
+            }
         }
 
         Ok(RegionSetLiteralReleaseCommit {
             retirement_incident,
             message_progress: message_progress.into_boxed_slice(),
+            budget_yield: false,
         })
     }
 
@@ -673,6 +728,7 @@ impl RegionSetOwner {
             Ok(Ok(())) => Ok(RegionSetLiteralReleaseCommit {
                 retirement_incident,
                 message_progress: Box::new([]),
+                budget_yield: false,
             }),
             Ok(Err(mut failure)) => {
                 failure.retirement_incident |= retirement_incident;

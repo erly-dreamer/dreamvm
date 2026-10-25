@@ -2182,7 +2182,7 @@ impl TestDomains {
         let proof = execution_word_proof();
         let segment = SegmentId::new(1).unwrap();
         let mut native_starts = Vec::new();
-        let (mut words, map_offset, root_shape) = match container {
+        let (mut words, map_offset, root_shape): (_, usize, _) = match container {
             FragmentObjectShape::Tuple => (
                 vec![
                     proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
@@ -2266,7 +2266,7 @@ impl TestDomains {
             native_starts.push(proof.fragment_object_start(WordOffset::new(0).unwrap(), container));
         }
         native_starts.push(proof.fragment_object_start(
-            WordOffset::new(map_offset).unwrap(),
+            WordOffset::new(u64::try_from(map_offset).unwrap()).unwrap(),
             FragmentObjectShape::FlatMap,
         ));
         if !pairs.is_empty() {

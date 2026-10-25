@@ -136,23 +136,23 @@ use dreamvm_term::{
     ActivatedModuleLiteralSelection, ActivatedModuleLiteralSemanticCapability,
     ActivatedModuleLiteralTermRef, BinaryBuilder, BuiltTerm, CanonicalMapBuildBudget,
     DecodedExecutionWord, ExecutionWord, LexicalFconvF64, LexicalFunctionArityArgument,
-    LexicalTermClass,
-    ModuleLiteralValueBatchPreparationRejection, OwnedBinaryBytes, OwnedBitstringBytes, OwnedTerm,
+    LexicalTermClass, ModuleLiteralValueBatchPreparationRejection, OwnedBinaryBytes,
+    OwnedBitstringBytes, OwnedTerm, PreparedDirectHamtInsertRoute,
+    PreparedDirectHamtPointCandidates, PreparedDirectHamtPointTerminal,
     PreparedGetMapElementsSelectionBatch, PreparedLexicalSemanticOperandRef,
     PreparedLexicalSemanticPurpose, PreparedLexicalSemanticResult,
     PreparedLexicalSemanticWorkspace, PreparedLexicalSemanticWorkspaceProgress,
-    PreparedLexicalSemanticWorkspaceRejection, PreparedMapUpdateCandidateSemanticProgress,
-    PreparedMapUpdateCandidateSemanticWorkspace, PreparedMapUpdateFlatPromotion,
-    PreparedMapUpdatePointRoute, PreparedMapUpdateResidentRootSet,
+    PreparedLexicalSemanticWorkspaceRejection, PreparedMapUpdateCandidateSemanticFailure,
+    PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticWorkspace,
+    PreparedMapUpdateFlatPromotion, PreparedMapUpdatePointRoute, PreparedMapUpdateResidentRootSet,
     PreparedMapUpdateResidentSemanticRootNeed, PreparedMapUpdateSemanticPlanReceipt,
     PreparedMapUpdateSemanticPlanRejection, PreparedMapUpdateSourceKind,
     PreparedModuleLiteralValueBatch, PreparedResidentBinaryMatchSource,
     PreparedResidentBinaryMatchValue, PreparedTermBuildCohortPlan, PreparedTermBuildPlan,
-    RegionSetExactImmediate,
-    RegionSetExactProbe, RegionSetFunMetadata, RegionSetListItem, RegionSetListVisit,
-    RegionSetPinnedTerm, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-    RegionSetTermRef, RegionSetWritableAppendMode, ResidentBinaryMatchFlags,
-    ResidentProcessDictionary, ResidentProcessDictionaryCandidate,
+    RegionSetExactImmediate, RegionSetExactProbe, RegionSetFunMetadata, RegionSetListItem,
+    RegionSetListVisit, RegionSetPinnedTerm, RegionSetTermBuildRejection,
+    RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetWritableAppendMode,
+    ResidentBinaryMatchFlags, ResidentProcessDictionary, ResidentProcessDictionaryCandidate,
     ResidentProcessDictionaryEntry, SchedulerTermLease, TermBuilder,
 };
 use dreamvm_term::{AtomIndex, BifRef, Pid};
@@ -7045,7 +7045,10 @@ impl ProcessImpl {
             }
         }
         self.pdict.visit_roots_mut(|bucket| {
-            visit(InterpreterExecutionRootRole::ProcessDictionaryBucket, bucket);
+            visit(
+                InterpreterExecutionRootRole::ProcessDictionaryBucket,
+                bucket,
+            );
         });
 
         if let Some(source) = self.resident_introspect_source.as_mut() {
@@ -19474,25 +19477,21 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         .saved_otp_argument_register_count_on_trap
                         .unwrap_or(holder.arguments.len());
                     match holder.site {
-                    ResidentStatelessBifSite::CallExt
-                    | ResidentStatelessBifSite::CallExtOnly
-                    | ResidentStatelessBifSite::TailApply
-                    | ResidentStatelessBifSite::NifStartBifIntercept => {
-                        self.bif_trap_step(
-                            future,
-                            holder.tail,
-                            saved_argument_register_count,
-                        )
-                    }
-                    ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => {
-                        self.process.record_saved_otp_argument_register_count(
-                            saved_argument_register_count,
-                        );
-                        Err(InterpError::Trapped {
-                            resume_ip: self.process.ip + 1,
-                            future: DebugFuture(future),
-                        })
-                    }
+                        ResidentStatelessBifSite::CallExt
+                        | ResidentStatelessBifSite::CallExtOnly
+                        | ResidentStatelessBifSite::TailApply
+                        | ResidentStatelessBifSite::NifStartBifIntercept => {
+                            self.bif_trap_step(future, holder.tail, saved_argument_register_count)
+                        }
+                        ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => {
+                            self.process.record_saved_otp_argument_register_count(
+                                saved_argument_register_count,
+                            );
+                            Err(InterpError::Trapped {
+                                resume_ip: self.process.ip + 1,
+                                future: DebugFuture(future),
+                            })
+                        }
                     }
                 }
                 ResidentStatelessBifTerminal::Yielding(start) => {
@@ -20792,12 +20791,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         } else {
             Some(selected_bif_arity)
         };
-        if let Some(holder) = self
-            .process
-            .gates
-            .resident_stateless_bif_mut()
-            .as_mut()
-        {
+        if let Some(holder) = self.process.gates.resident_stateless_bif_mut().as_mut() {
             holder.saved_otp_argument_register_count_on_trap = saved_argument_register_count;
         }
         self.finish_resident_stateless_bif_replay()

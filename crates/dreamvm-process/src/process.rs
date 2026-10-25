@@ -1207,8 +1207,15 @@ pub struct PendingPersistentLiteralRelease {
     pub(crate) unread_frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
     /// Next source-lane ordinal whose literal edges remain to be copied.
     pub(crate) unread_cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
-    /// Number of original messages whose semantic scan has committed.
-    pub(crate) unread_scanned_messages: usize,
+    /// Per-handle_cla message cadence, retained on physical retry and reset
+    /// only after a genuine semantic budget slice.
+    pub(crate) unread_slice_messages: usize,
+    /// Raw work in the current handle_cla call, including its entry unit.
+    pub(crate) unread_slice_raw_units: u64,
+    /// Chosen handler-local allowance, separate from the outer signal limit.
+    pub(crate) unread_slice_raw_limit: Option<u64>,
+    /// A Service retry preserves this handler invocation and its entry unit.
+    pub(crate) unread_slice_open: bool,
     /// A scanned message whose literal copy refused before publication.
     pub(crate) unread_partial: Option<dreamvm_term::RegionSetLiteralMessageProgress>,
     /// Result of the one post-unread OTP literal-area GC-need check.
@@ -1229,6 +1236,9 @@ pub struct PersistentLiteralReleaseScanState {
     pub cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
     /// A scan-only message whose copy must resume without rescanning.
     pub partial: Option<dreamvm_term::RegionSetLiteralMessageProgress>,
+    /// Handler-local budget left after semantic work already committed in
+    /// this same slice. Native homes have no BEAM quota.
+    pub budget: Option<dreamvm_term::RegionSetLiteralMessageBudget>,
 }
 
 impl PendingPersistentLiteralRelease {
@@ -1268,8 +1278,8 @@ impl PendingPersistentLiteralRelease {
             if item.scan_committed && !completed_before && !partial_before {
                 let scanned_units = (item.scanned_fragment_words / 128) as u64;
                 added_units = added_units.saturating_add(scanned_units);
-                self.unread_scanned_messages = self.unread_scanned_messages.saturating_add(1);
-                if self.unread_scanned_messages % 25 == 0 {
+                self.unread_slice_messages = self.unread_slice_messages.saturating_add(1);
+                if self.unread_slice_messages % 25 == 0 {
                     added_units = added_units.saturating_add(1);
                 }
             }
@@ -1288,6 +1298,7 @@ impl PendingPersistentLiteralRelease {
                 self.unread_partial = Some(*item);
             }
         }
+        self.unread_slice_raw_units = self.unread_slice_raw_units.saturating_add(added_units);
         added_units
     }
 }
@@ -4637,6 +4648,60 @@ impl ResidentSignalFoldHolder {
 
 type NativeDictionaryStorage = Box<[dreamvm_term::ResidentProcessDictionary; 1]>;
 
+const OTP_SIGNAL_CONTEXT_REDS: u64 = 4_000;
+
+/// The logical Task allowance at the start of one selected signal pass.
+/// Native homes supply no limit because they have no BEAM reduction turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct SignalInvocationLimit {
+    pub preferred_reductions: u32,
+    pub absolute_reductions: u32,
+    pub receive_fetch: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SignalInvocationBudget {
+    current_raw_limit: u64,
+    absolute_raw_limit: u64,
+    max_reductions: u32,
+    receive_fetch: bool,
+    forced_yield: bool,
+    slice_yield: bool,
+}
+
+impl SignalInvocationBudget {
+    fn new(limit: SignalInvocationLimit) -> Self {
+        let absolute_raw_limit = u64::from(limit.absolute_reductions).saturating_mul(4);
+        Self {
+            current_raw_limit: u64::from(limit.preferred_reductions)
+                .saturating_mul(4)
+                .min(absolute_raw_limit),
+            absolute_raw_limit,
+            max_reductions: limit.absolute_reductions,
+            receive_fetch: limit.receive_fetch,
+            forced_yield: false,
+            slice_yield: false,
+        }
+    }
+}
+
+/// A true signal-handler budget boundary, separate from a physical Service
+/// retry. Only a forced handler yield consumes the remaining virtual budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct SignalInvocationYield {
+    pub forced: bool,
+    pub absolute_reductions: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct SignalInvocationCharge {
+    pub visible_reductions: u32,
+    pub virtual_remainder: u32,
+}
+
 /// The cold half of a process's state, allocated on first use.
 ///
 /// A `Process` is one of the most numerous objects in a running VM, so state
@@ -4722,6 +4787,12 @@ pub struct ProcessRareState {
     /// Committed raw units shared by one selected OTP signal-fold invocation.
     /// Zero means no BEAM signal-count receipt is open.
     signal_count_units: u64,
+    /// Limit extension earned by committed adjustment work in this receipt.
+    /// It also survives a late BEAM Task binding after cold admission.
+    signal_adjustment_raw_units: u64,
+    /// The original Task allowance for this open signal invocation. A
+    /// physical Service retry keeps the same limit and raw-count receipt.
+    signal_invocation: Option<SignalInvocationBudget>,
     /// Monotonic identity for one selected native mailbox await.
     selected_mailbox_await_generation: u64,
     /// Exact selected mailbox-await lifecycle, including its sole temporary
@@ -5006,6 +5077,8 @@ impl ProcessRareState {
 
             resident_signal_fold,
             signal_count_units,
+            signal_adjustment_raw_units,
+            signal_invocation,
 
             selected_mailbox_await_generation,
 
@@ -5092,6 +5165,8 @@ impl ProcessRareState {
 
         let _: &Option<ResidentSignalFoldHolder> = resident_signal_fold;
         let _: &u64 = signal_count_units;
+        let _: &u64 = signal_adjustment_raw_units;
+        let _: &Option<SignalInvocationBudget> = signal_invocation;
 
         let _: &u64 = selected_mailbox_await_generation;
 
@@ -5207,6 +5282,8 @@ impl ProcessRareState {
 
             resident_signal_fold: None,
             signal_count_units: 0,
+            signal_adjustment_raw_units: 0,
+            signal_invocation: None,
 
             selected_mailbox_await_generation: 0,
 
@@ -6982,9 +7059,7 @@ impl Process {
 
     /// Borrow the dictionary parked under this process's original heap roots.
     #[doc(hidden)]
-    pub fn native_process_dictionary(
-        &self,
-    ) -> Option<&dreamvm_term::ResidentProcessDictionary> {
+    pub fn native_process_dictionary(&self) -> Option<&dreamvm_term::ResidentProcessDictionary> {
         self.rare_opt()
             .and_then(|rare| rare.parked_process_dictionary.as_ref())
             .map(|slot| &slot[0])
@@ -8143,15 +8218,16 @@ impl Process {
         &mut self,
         request: ResidentSignalFoldRequest,
         priority: bool,
-    ) -> Result<crate::inbox::SelectedInboxMessageBookmark, ()> {
+    ) -> Result<(crate::inbox::SelectedInboxMessageBookmark, u64), ()> {
         let message = self.with_resident_signal_fold(request, |signal| match signal {
             Signal::AliasMsg { msg, .. } => Ok(msg.word()),
             _ => Err(()),
         })??;
         let publication = self.reserve_resident_signal_fold_publication(request, priority, None)?;
         let bookmark = publication.selected_message_bookmark();
-        self.publish_resident_signal_fold(request, publication, message);
-        Ok(bookmark)
+        let priority_insert_count_units =
+            self.publish_resident_signal_fold(request, publication, message);
+        Ok((bookmark, priority_insert_count_units))
     }
 
     /// Cancel one unchanged message terminal reservation.
@@ -8172,7 +8248,7 @@ impl Process {
         request: ResidentSignalFoldRequest,
         reservation: ResidentSignalFoldPublicationReservation,
         message: ExecutionWord,
-    ) {
+    ) -> u64 {
         let rare = self
             .rare
             .as_deref_mut()
@@ -8191,7 +8267,7 @@ impl Process {
         };
         let token = self.take_converted_signal_token(signal);
         self.inbox
-            .publish_resident_signal_fold(reservation, message, token);
+            .publish_resident_signal_fold(reservation, message, token)
     }
 
     fn take_converted_signal_token(&mut self, signal: Signal) -> ResidentInboxMsgToken {
@@ -8414,18 +8490,22 @@ impl Process {
         &mut self,
         request: ResidentSignalFoldRequest,
     ) -> Result<ResidentSignalFoldSource, ()> {
-        let count_outer_signal_unit =
-            self.resident_signal_fold_snapshot(request)
-                .is_ok_and(|snapshot| {
-                    matches!(
-                        snapshot,
-                        ResidentSignalFoldSnapshot::TimeOffsetChange { .. }
-                            | ResidentSignalFoldSnapshot::Down { .. }
-                            | ResidentSignalFoldSnapshot::Exit { .. }
-                            | ResidentSignalFoldSnapshot::PortExit { .. }
-                            | ResidentSignalFoldSnapshot::AliasMessage { .. }
-                    )
-                });
+        let count_outer_signal_unit = self
+            .with_resident_signal_fold(request, Signal::otp_selected_outer_count_units)
+            .map(|units| units != 0)
+            .unwrap_or_else(|_| {
+                self.resident_signal_fold_snapshot(request)
+                    .is_ok_and(|snapshot| {
+                        matches!(
+                            snapshot,
+                            ResidentSignalFoldSnapshot::TimeOffsetChange { .. }
+                                | ResidentSignalFoldSnapshot::Down { .. }
+                                | ResidentSignalFoldSnapshot::Exit { .. }
+                                | ResidentSignalFoldSnapshot::PortExit { .. }
+                                | ResidentSignalFoldSnapshot::AliasMessage { .. }
+                        )
+                    })
+            });
         let rare = self.rare.as_deref_mut().ok_or(())?;
         if rare
             .resident_signal_fold
@@ -8449,6 +8529,22 @@ impl Process {
             self.add_signal_count_units(1);
         }
         Ok(signal)
+    }
+
+    /// Remove one discarded signal and commit its selected-handler units.
+    ///
+    /// The outer signal unit is recorded by
+    /// [`Self::take_discarded_resident_signal_fold`]. Callers supply only the
+    /// additional units earned by the concrete OTP handler branch.
+    #[doc(hidden)]
+    pub fn take_discarded_resident_signal_fold_with_additional_units(
+        &mut self,
+        request: ResidentSignalFoldRequest,
+        additional_units: u64,
+    ) -> Result<ResidentSignalFoldSource, ()> {
+        let source = self.take_discarded_resident_signal_fold(request)?;
+        self.add_signal_count_units(additional_units);
+        Ok(source)
     }
 
     /// Prepare one selected exit trace token without advancing process state.
@@ -8602,7 +8698,7 @@ impl Process {
                 }
             }
             if let Some(dictionary) = rare.parked_process_dictionary.as_mut() {
-                dictionary[0].visit_roots_mut(|bucket| {
+                dictionary[0].visit_roots_mut(|bucket: &'roots mut ExecutionWord| {
                     visit(ProcessExecutionRootKind::ProcessDictionaryBucket, bucket);
                     visited.increment(ProcessExecutionRootKind::ProcessDictionaryBucket);
                 });
@@ -9134,6 +9230,97 @@ impl Process {
         }
     }
 
+    /// Bind an open BEAM Task's original allowance to the existing cold
+    /// receipt. Reentry after physical Service refusal retains its first
+    /// limit and committed raw count. A process without counted signal work
+    /// never allocates cold state to begin an invocation.
+    #[doc(hidden)]
+    pub fn begin_signal_invocation(&mut self, limit: Option<SignalInvocationLimit>) {
+        let (Some(limit), Some(rare)) = (limit, self.rare_opt_mut()) else {
+            return;
+        };
+        let extension = rare.signal_adjustment_raw_units;
+        rare.signal_invocation.get_or_insert_with(|| {
+            let mut budget = SignalInvocationBudget::new(limit);
+            budget.current_raw_limit = budget.current_raw_limit.saturating_add(extension);
+            budget.absolute_raw_limit = budget.absolute_raw_limit.max(budget.current_raw_limit);
+            budget
+        });
+    }
+
+    /// The adjustment handler's committed raw work stretches the same outer
+    /// invocation limit. It does not create a second count receipt.
+    fn extend_signal_adjustment_limit(&mut self, units: u64) {
+        let Some(rare) = self.rare_opt_mut() else {
+            return;
+        };
+        rare.signal_adjustment_raw_units = rare.signal_adjustment_raw_units.saturating_add(units);
+        if let Some(budget) = rare.signal_invocation.as_mut() {
+            budget.current_raw_limit = budget.current_raw_limit.saturating_add(units);
+            budget.absolute_raw_limit = budget.absolute_raw_limit.max(budget.current_raw_limit);
+        }
+    }
+
+    /// Check the OTP post-signal `cnt > limit` boundary. A receive helper may
+    /// stretch by one hundred reductions only while its save position has no
+    /// inspectable message and another signal can make one available.
+    #[doc(hidden)]
+    pub fn signal_invocation_yield(
+        &mut self,
+        more_signals: bool,
+        receive_save_has_message: bool,
+    ) -> Option<SignalInvocationYield> {
+        let rare = self.rare_opt_mut()?;
+        let budget = rare.signal_invocation.as_mut()?;
+        if rare.signal_count_units == 0 {
+            return None;
+        }
+        if budget.forced_yield {
+            return Some(SignalInvocationYield {
+                forced: true,
+                absolute_reductions: budget.max_reductions,
+            });
+        }
+        if budget.slice_yield {
+            return Some(SignalInvocationYield {
+                forced: false,
+                absolute_reductions: budget.max_reductions,
+            });
+        }
+        if !more_signals {
+            return None;
+        }
+        if rare.signal_count_units <= budget.current_raw_limit {
+            return None;
+        }
+        if budget.receive_fetch
+            && !receive_save_has_message
+            && budget.current_raw_limit < budget.absolute_raw_limit
+        {
+            budget.current_raw_limit = budget
+                .current_raw_limit
+                .saturating_add(400)
+                .min(budget.absolute_raw_limit);
+            return None;
+        }
+        Some(SignalInvocationYield {
+            forced: false,
+            absolute_reductions: budget.max_reductions,
+        })
+    }
+
+    /// A handler's explicit OTP yield exhausts its remaining logical
+    /// allowance virtually after publishing only the visible raw work.
+    #[doc(hidden)]
+    pub fn force_signal_invocation_yield(&mut self) {
+        if let Some(budget) = self
+            .rare_opt_mut()
+            .and_then(|rare| rare.signal_invocation.as_mut())
+        {
+            budget.forced_yield = true;
+        }
+    }
+
     /// Admit cold signal-count storage before the selected signal is removed
     /// or its target effect commits.
     #[doc(hidden)]
@@ -9168,11 +9355,24 @@ impl Process {
     /// Consume the committed raw units at one actual signal-fold boundary and
     /// apply OTP's single outer `/ 4 + 1` fold conversion.
     #[doc(hidden)]
-    pub fn take_signal_count_reductions(&mut self) -> Option<u32> {
-        let raw_units = self
-            .rare_opt_mut()
-            .map_or(0, |rare| std::mem::take(&mut rare.signal_count_units));
-        (raw_units != 0).then(|| u32::try_from(raw_units / 4 + 1).unwrap_or(u32::MAX))
+    pub fn take_signal_count_reductions(&mut self) -> Option<SignalInvocationCharge> {
+        let rare = self.rare_opt_mut()?;
+        let raw_units = std::mem::take(&mut rare.signal_count_units);
+        rare.signal_adjustment_raw_units = 0;
+        let budget = rare.signal_invocation.take();
+        if raw_units == 0 {
+            return None;
+        }
+        let visible_reductions = u32::try_from(raw_units / 4 + 1).unwrap_or(u32::MAX);
+        let virtual_remainder = budget
+            .filter(|budget| budget.forced_yield)
+            .map_or(0, |budget| {
+                budget.max_reductions.saturating_sub(visible_reductions)
+            });
+        Some(SignalInvocationCharge {
+            visible_reductions,
+            virtual_remainder,
+        })
     }
 
     #[doc(hidden)]
@@ -11247,6 +11447,7 @@ impl Process {
             // handle_cla's entry and its enclosing incoming-signal arm each
             // contribute one raw unit before the unread-message loop.
             self.add_signal_count_units(2);
+            self.extend_signal_adjustment_limit(1);
         }
         true
     }
@@ -11885,6 +12086,70 @@ impl Process {
         }
     }
 
+    /// Begin or resume one semantic CLA handler slice. The caller supplies
+    /// whether the retained signal has any later OTP message-queue entry at
+    /// this invocation, matching `sig->next` in the adjustment arm.
+    #[doc(hidden)]
+    pub fn begin_persistent_literal_release_semantic_slice(&mut self, has_following_entry: bool) {
+        let Some(rare) = self.rare_opt_mut() else {
+            return;
+        };
+        let Some(PendingInternalSystemTask::LiteralRelease(request)) =
+            rare.pending_internal_system_tasks.first_mut()
+        else {
+            return;
+        };
+        if !request.unread_slice_open {
+            request.unread_slice_open = true;
+            request.unread_slice_raw_units = 1;
+            request.unread_slice_messages = 0;
+            // A true budget slice reenters handle_cla and its enclosing
+            // non-message arm. Physical retries leave both entry units in
+            // the original receipt instead.
+            rare.signal_count_units = rare.signal_count_units.saturating_add(2);
+            rare.signal_adjustment_raw_units = rare.signal_adjustment_raw_units.saturating_add(1);
+            if let Some(budget) = rare.signal_invocation.as_mut() {
+                budget.current_raw_limit = budget.current_raw_limit.saturating_add(1);
+                budget.absolute_raw_limit = budget.absolute_raw_limit.max(budget.current_raw_limit);
+            }
+        }
+        if request.unread_slice_raw_limit.is_none() {
+            if let Some(budget) = rare.signal_invocation {
+                let minimum = 4 * OTP_SIGNAL_CONTEXT_REDS / 6;
+                let remaining = budget
+                    .current_raw_limit
+                    .saturating_sub(rare.signal_count_units)
+                    .saturating_add(1);
+                request.unread_slice_raw_limit = Some(if has_following_entry {
+                    minimum
+                } else {
+                    remaining.max(minimum)
+                });
+            }
+        }
+    }
+
+    /// Complete only the CLA semantic slice that reached its real raw limit.
+    /// The frozen message cursor remains on the same original request.
+    #[doc(hidden)]
+    pub fn finish_persistent_literal_release_semantic_slice(&mut self) {
+        let Some(rare) = self.rare_opt_mut() else {
+            panic!("CLA budget yield belongs to the original release request");
+        };
+        let Some(PendingInternalSystemTask::LiteralRelease(request)) =
+            rare.pending_internal_system_tasks.first_mut()
+        else {
+            panic!("CLA budget yield belongs to the original release request");
+        };
+        request.unread_slice_open = false;
+        request.unread_slice_raw_limit = None;
+        request.unread_slice_raw_units = 0;
+        request.unread_slice_messages = 0;
+        if let Some(budget) = rare.signal_invocation.as_mut() {
+            budget.slice_yield = true;
+        }
+    }
+
     /// Frozen message-lane progress for the same original release signal.
     #[must_use]
     #[doc(hidden)]
@@ -11900,6 +12165,12 @@ impl Process {
             frontier: request.unread_frontier,
             cursors: request.unread_cursors,
             partial: request.unread_partial,
+            budget: request.unread_slice_raw_limit.map(|limit| {
+                dreamvm_term::RegionSetLiteralMessageBudget {
+                    remaining_raw_units: limit.saturating_sub(request.unread_slice_raw_units),
+                    scanned_messages_in_slice: request.unread_slice_messages,
+                }
+            }),
         };
         if !request.unread_started {
             let Some(PendingInternalSystemTask::LiteralRelease(request)) = self
@@ -11929,6 +12200,7 @@ impl Process {
         };
         let added = request.record_message_progress(progress);
         rare.signal_count_units = rare.signal_count_units.saturating_add(added);
+        self.extend_signal_adjustment_limit(added);
     }
 
     /// Whether the original unread pass already completed the semantic
@@ -11977,6 +12249,7 @@ impl Process {
             .signal_count_units
             .saturating_add(1)
             .saturating_add(check_units);
+        self.extend_signal_adjustment_limit(1 + check_units);
     }
 
     /// Native progress of the same ready request, without moving its source.
@@ -12989,6 +13262,8 @@ struct ProcessRareOwnerFlight {
     resident_signal_fold_generation: u64,
     resident_signal_fold: Option<ResidentSignalFoldHolder>,
     signal_count_units: u64,
+    signal_adjustment_raw_units: u64,
+    signal_invocation: Option<SignalInvocationBudget>,
     selected_mailbox_await_generation: u64,
     selected_mailbox_await: Option<SelectedMailboxAwaitState>,
     selected_receive_trace: Option<SelectedPendingReceiveTrace>,
@@ -13123,6 +13398,8 @@ impl ProcessRareStateBox {
             resident_signal_fold_generation,
             resident_signal_fold,
             signal_count_units,
+            signal_adjustment_raw_units,
+            signal_invocation,
             selected_mailbox_await_generation,
             selected_mailbox_await,
             selected_receive_trace,
@@ -13206,6 +13483,8 @@ impl ProcessRareStateBox {
             resident_signal_fold_generation,
             resident_signal_fold,
             signal_count_units,
+            signal_adjustment_raw_units,
+            signal_invocation,
             selected_mailbox_await_generation,
             selected_mailbox_await,
             selected_receive_trace,
@@ -13318,6 +13597,8 @@ impl ProcessRareOwnerFlight {
             resident_signal_fold_generation,
             resident_signal_fold,
             signal_count_units,
+            signal_adjustment_raw_units,
+            signal_invocation,
             selected_mailbox_await_generation,
             selected_mailbox_await,
             selected_receive_trace,
@@ -13400,6 +13681,8 @@ impl ProcessRareOwnerFlight {
             resident_signal_fold_generation,
             resident_signal_fold,
             signal_count_units,
+            signal_adjustment_raw_units,
+            signal_invocation,
             selected_mailbox_await_generation,
             selected_mailbox_await,
             selected_receive_trace,

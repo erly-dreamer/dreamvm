@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-24T12:53:46Z"
-git_commit       = "af8092459df42f0b75029658bda0d7fc15728501"
+generated_at     = "2026-10-25T01:32:26Z"
+git_commit       = "3f8a8036bac5723f4ecfad44b7017439dd18af4d"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -432,7 +432,7 @@ selected_mesh_monitor = "ee762294cfd1b61816f6da723db4d245f88404f5c3cf5ec102a5deb
 selected_name_export_observation = "4ca26f3b78ed61225430052ad59f54261917158d4dda1764dd3b8cf09faa9e0a"
 selected_persistent_term_hybrid_detach = "1743c2cc341157c7aa47be6e70f928454cbdde8a53ad7ac4a894425c05456202"
 selected_port_build_retirement = "98b5cf467764d98cc25e1e8ae0664d07a000dfff56e29eaca7f4864262b737ad"
-selected_process_dictionary = "37093b08fe1106f2a6125d93a3f403d79b89e09a01b112582e92bcb197033958"
+selected_process_dictionary = "6f068b727b528f1fb1972979207d6e7cc19042afd80093cf2bd5126f63d1e2f8"
 selected_receive_candidate_source_stability = "e03bf347c03b80f56e345eeea007d338068f3ee3c6197cce8267e1a195c4b780"
 selected_self_gc_settlement = "70ff5115f4800bd5261fbbe5529ece71cf3d9bd40f48102c61b60772275d7539"
 selected_send_destinations = "90fa17d5a8689224504528ef311f04a1f3d89092aae28a33978d3fb891ca849a"

@@ -1114,6 +1114,7 @@ impl RegionSetOwner {
                 module_literal_hamt_state,
                 &copy_faults,
                 &OwnedTermImportBatchFaultSelector::default(),
+                None,
             )
         })) {
             Ok(Ok((prepared, _source_root_counts))) => prepared,
@@ -1252,13 +1253,35 @@ impl RegionSetOwner {
         )
     }
 
+    pub(super) fn install_multi_fragment_copy_with_output_with_fragment_slot(
+        self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        transits: Vec<FragmentHeapCopyTransit>,
+        output_plan: MultiFragmentOutputPlan,
+        binary_heap_base: RegionSetFragmentInstallVHeapBase,
+        import_faults: &OwnedTermImportBatchFaultSelector,
+        reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
+    ) -> Result<MultiFragmentHeapCopySuccess, MultiFragmentHeapCopyFailure> {
+        self.install_multi_fragment_copy_with_output_with_fragment_slot_and_ref_events(
+            lease,
+            existing_roots,
+            transits,
+            output_plan,
+            binary_heap_base,
+            import_faults,
+            reserve_fragment_slot,
+            None,
+        )
+    }
+
     #[allow(
         clippy::unnecessary_fold,
         clippy::result_large_err,
         clippy::too_many_arguments,
-        reason = "source retirement and precommit fragment custody join the same import transaction"
+        reason = "source retirement, fragment custody, and optional reference events share one import transaction"
     )]
-    pub(super) fn install_multi_fragment_copy_with_output_with_fragment_slot(
+    pub(super) fn install_multi_fragment_copy_with_output_with_fragment_slot_and_ref_events(
         mut self,
         lease: &SchedulerTermLease,
         existing_roots: Box<[ExecutionWord]>,
@@ -1269,6 +1292,7 @@ impl RegionSetOwner {
         mut reserve_fragment_slot: Option<
             &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
         >,
+        mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
     ) -> Result<MultiFragmentHeapCopySuccess, MultiFragmentHeapCopyFailure> {
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.fragment_copy_attempts += 1);
@@ -1326,6 +1350,7 @@ impl RegionSetOwner {
         }
 
         let copy_faults = import_faults.copy_selector();
+        let ref_events_for_prepare = ref_events.take();
         let prepared = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.prepare_multi_fragment_heap_copy(
                 lease,
@@ -1338,6 +1363,7 @@ impl RegionSetOwner {
                 None,
                 &copy_faults,
                 import_faults,
+                ref_events_for_prepare,
             )
         })) {
             Ok(Ok(prepared)) => prepared,
@@ -1639,7 +1665,10 @@ impl RegionSetOwner {
             }
             PreparedFragmentCopy::DirectGraphAppend(prepared) => {
                 let tail = PreparedTermBuildTail {
-                    starts: PreparedTermTailStarts::Borrowed(&prepared.starts),
+                    starts: PreparedTermTailStarts::Fragment {
+                        shapes: &prepared.starts,
+                        private_map_starts: &prepared.private_map_starts,
+                    },
                     ..prepared.tail
                 };
                 let heap_observation_workspace = match self
@@ -1737,6 +1766,12 @@ impl RegionSetOwner {
                                     ..
                                 }
                             ) | (
+                                FragmentObjectShape::HamtMap,
+                                FragmentCopyPlacement::Direct {
+                                    kind: DirectKind::Boxed,
+                                    ..
+                                }
+                            ) | (
                                 FragmentObjectShape::Cons,
                                 FragmentCopyPlacement::Direct {
                                     kind: DirectKind::Cons,
@@ -1770,6 +1805,12 @@ impl RegionSetOwner {
                                 }
                             ) | (
                                 FragmentObjectShape::FlatMap,
+                                FragmentCopyPlacement::Direct {
+                                    kind: DirectKind::Boxed,
+                                    ..
+                                }
+                            ) | (
+                                FragmentObjectShape::HamtMap,
                                 FragmentCopyPlacement::Direct {
                                     kind: DirectKind::Boxed,
                                     ..
@@ -1833,6 +1874,12 @@ impl RegionSetOwner {
                                     ..
                                 }
                             ) | (
+                                FragmentObjectShape::HamtMap,
+                                FragmentCopyPlacement::Direct {
+                                    kind: DirectKind::Boxed,
+                                    ..
+                                }
+                            ) | (
                                 FragmentObjectShape::Pid
                                     | FragmentObjectShape::Ref
                                     | FragmentObjectShape::Float
@@ -1872,6 +1919,7 @@ impl RegionSetOwner {
         (
             PreparedTermBuildTail<'static>,
             Box<[DirectStartShape]>,
+            Box<[usize]>,
             Box<[ExecutionWord]>,
         ),
         FragmentHeapCopyRejection,
@@ -1899,6 +1947,16 @@ impl RegionSetOwner {
         let mut starts = Vec::new();
         starts
             .try_reserve_exact(added_words)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let private_start_count = plans
+            .iter()
+            .try_fold(0_usize, |count, plan| {
+                count.checked_add(plan.private_map_starts.len())
+            })
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        let mut private_map_starts = Vec::new();
+        private_map_starts
+            .try_reserve_exact(private_start_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         for (fragment, plan) in fragments.iter().zip(plans) {
             let plan_start = words.len();
@@ -2004,6 +2062,85 @@ impl RegionSetOwner {
                     .storage()
                     .object_fields(object.root)
                     .map_err(FragmentHeapCopyRejection::Projection)?;
+                let first_plan_word = source
+                    .descriptor
+                    .young_len
+                    .checked_add(plan_start)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                let local_start = index
+                    .checked_sub(first_plan_word)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                if object.root.shape() == FragmentObjectShape::HamtMap {
+                    if kind != DirectKind::Boxed {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
+                    let links = fragment
+                        .storage()
+                        .hamt_node_children(object.root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?;
+                    let raw = fragment
+                        .storage()
+                        .detach_object_words(object.root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?;
+                    let private = fragment
+                        .storage()
+                        .is_private_map_allocation(object.root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?;
+                    let control_words = if private { 1 } else { 2 };
+                    let width = links
+                        .len()
+                        .checked_add(control_words)
+                        .and_then(|width| width.checked_add(1))
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    if raw.len() != width {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
+                    if raw.get(1 + control_words..) != Some(links) {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
+                    let local_end = local_start
+                        .checked_add(width)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let object_starts = plan
+                        .direct_starts
+                        .get(local_start..local_end)
+                        .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                    if object_starts.first() != Some(&DirectStartShape::Boxed)
+                        || object_starts[1..]
+                            .iter()
+                            .any(|shape| *shape != DirectStartShape::Interior)
+                    {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
+                    match raw[0].decode().map_err(FragmentHeapCopyRejection::Word)? {
+                        DecodedFragmentStorageWord::Header(header)
+                            if header.kind() == ObjectKind::HamtMap
+                                && usize::try_from(header.payload_words()).ok()
+                                    == Some(raw.len() - 1) => {}
+                        _ => return Err(FragmentHeapCopyRejection::InvalidReference),
+                    }
+                    for word in raw.iter().take(1 + control_words).copied() {
+                        words.push(ObjectStorageWord::from_raw(word.raw()));
+                        copy_faults
+                            .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
+                    }
+                    for (field_index, field) in links.iter().copied().enumerate() {
+                        let source_field_index = control_words
+                            .checked_add(field_index)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        words.push(ObjectStorageWord::execution(fragment_message_field_word(
+                            fragment,
+                            plan,
+                            object_ordinal,
+                            source_field_index,
+                            field,
+                            source.core,
+                        )?));
+                        copy_faults
+                            .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
+                    }
+                    continue;
+                }
                 let flat_map_pair_count = if object.root.shape() == FragmentObjectShape::FlatMap {
                     let pair_count = fragment
                         .storage()
@@ -2019,7 +2156,7 @@ impl RegionSetOwner {
                 };
                 let start = match kind {
                     DirectKind::Boxed => {
-                        let (kind, payload_words) = if flat_map_pair_count.is_some() {
+                        let (object_kind, payload_words) = if flat_map_pair_count.is_some() {
                             (
                                 ObjectKind::FlatMap,
                                 fields
@@ -2035,15 +2172,17 @@ impl RegionSetOwner {
                         let payload_words = u64::try_from(payload_words)
                             .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
                         words.push(
-                            ObjectStorageWord::header(kind, payload_words)
+                            ObjectStorageWord::header(object_kind, payload_words)
                                 .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
                         );
                         copy_faults
                             .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
                         if let Some(pair_count) = flat_map_pair_count {
-                            let pair_count = u64::try_from(pair_count)
+                            let pair_count = i64::try_from(pair_count)
                                 .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-                            words.push(ObjectStorageWord::from_raw(pair_count));
+                            let pair_count = ExecutionWord::small(pair_count)
+                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                            words.push(ObjectStorageWord::execution(pair_count));
                             copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
                                 words.len(),
                             ))?;
@@ -2053,14 +2192,6 @@ impl RegionSetOwner {
                     DirectKind::Cons if fields.len() == 2 => DirectStartShape::Cons,
                     _ => return Err(FragmentHeapCopyRejection::InvalidReference),
                 };
-                let first_plan_word = source
-                    .descriptor
-                    .young_len
-                    .checked_add(plan_start)
-                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                let local_start = index
-                    .checked_sub(first_plan_word)
-                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
                 let width = fields
                     .len()
                     .checked_add(usize::from(kind == DirectKind::Boxed))
@@ -2096,6 +2227,14 @@ impl RegionSetOwner {
             if words.len().checked_sub(plan_start) != Some(plan.direct_words) {
                 return Err(FragmentHeapCopyRejection::InvalidReference);
             }
+            let private_start_base = starts.len();
+            for &private_start in &plan.private_map_starts {
+                private_map_starts.push(
+                    private_start_base
+                        .checked_add(private_start)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                );
+            }
             starts.extend_from_slice(&plan.direct_starts);
             for index in plan.exported() {
                 let object = plan
@@ -2124,6 +2263,8 @@ impl RegionSetOwner {
         }
         let starts = finish_exact_box(starts, added_words)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let private_map_starts = finish_exact_box(private_map_starts, private_start_count)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         let exported_roots = finish_exact_box(exported_roots, output_root_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
@@ -2139,6 +2280,7 @@ impl RegionSetOwner {
                 records: BuildVec::new_in(capture_allocator()),
             },
             starts,
+            private_map_starts,
             exported_roots,
         ))
     }
@@ -2159,6 +2301,7 @@ impl RegionSetOwner {
         selected_literal_state: Option<Option<usize>>,
         copy_faults: &FragmentHeapCopyFaultSelector,
         import_faults: &OwnedTermImportBatchFaultSelector,
+        mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
     ) -> Result<(PreparedFragmentCopy, Box<[usize]>), FragmentHeapCopyRejection> {
         copy_faults.check(FragmentHeapCopyFaultPoint::BeforePlanning)?;
         if fragments.is_empty()
@@ -2292,7 +2435,19 @@ impl RegionSetOwner {
                     return Err(FragmentHeapCopyRejection::InvalidRoot);
                 }
 
-                let mut plan = FragmentCopyPlan::prepare_qualified(
+                let payload_ordinal = incoming_message_copy.and_then(|message| {
+                    message
+                        .payload
+                        .and_then(|(source, root)| (source == source_index).then_some(root))
+                });
+                let payload_root = payload_ordinal
+                    .map(|root| {
+                        fragment
+                            .resolve_root(root)
+                            .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)
+                    })
+                    .transpose()?;
+                let mut plan = FragmentCopyPlan::prepare_qualified_with_ref_events(
                     fragment,
                     next_direct,
                     next_descriptor,
@@ -2301,16 +2456,19 @@ impl RegionSetOwner {
                     &lease.vm_identity_domain(),
                     fragment.module_literal_hamt_states().is_some(),
                     Some((&fragments[..source_index], &plans)),
+                    payload_root,
+                    if payload_root.is_some() {
+                        ref_events.take()
+                    } else {
+                        None
+                    },
                 )?;
                 if let Some(message) = incoming_message_copy {
-                    let payload_root = message
-                        .payload
-                        .and_then(|(source, root)| (source == source_index).then_some(root));
                     let expanded = plan.expand_direct_message_occurrences(
                         fragment,
                         next_direct,
                         next_descriptor,
-                        payload_root,
+                        payload_ordinal,
                     )?;
                     message_copy_complete &= expanded;
                     if expanded {
@@ -2647,14 +2805,15 @@ impl RegionSetOwner {
                     .try_reserve_exact(generated_records.len())
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                 records.extend(generated_records);
-                let (mut tail, starts, _imported_exports) = Self::prepare_direct_fragment_tail(
-                    &source,
-                    fragments,
-                    &plans,
-                    fragment_direct_end,
-                    exported_root_count,
-                    copy_faults,
-                )?;
+                let (mut tail, starts, private_map_starts, _imported_exports) =
+                    Self::prepare_direct_fragment_tail(
+                        &source,
+                        fragments,
+                        &plans,
+                        fragment_direct_end,
+                        exported_root_count,
+                        copy_faults,
+                    )?;
                 tail.words
                     .try_reserve_exact(stage.words.len())
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -2683,6 +2842,7 @@ impl RegionSetOwner {
                         literal_origins,
                         tail,
                         starts,
+                        private_map_starts,
                         exported_roots: outputs,
                         binary_vheap_base,
                         imported_allocation_words,
@@ -2703,14 +2863,15 @@ impl RegionSetOwner {
             && plans.iter().all(Self::is_direct_fragment_graph)
         {
             import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
-            let (mut tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
-                &source,
-                fragments,
-                &plans,
-                next_direct,
-                exported_root_count,
-                copy_faults,
-            )?;
+            let (mut tail, starts, private_map_starts, exported_roots) =
+                Self::prepare_direct_fragment_tail(
+                    &source,
+                    fragments,
+                    &plans,
+                    next_direct,
+                    exported_root_count,
+                    copy_faults,
+                )?;
             tail.placement = new_placement;
             let source_root_counts = finish_exact_box(root_counts, source_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -2721,6 +2882,7 @@ impl RegionSetOwner {
                         .prepare_nonmoving_literal_origins(lease, fragments, &plans)?,
                     tail,
                     starts,
+                    private_map_starts,
                     exported_roots,
                     binary_vheap_base,
                 }),
@@ -2754,14 +2916,15 @@ impl RegionSetOwner {
                 &record_plans,
                 copy_faults,
             )?;
-            let (mut tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
-                &source,
-                fragments,
-                &plans,
-                next_direct,
-                exported_root_count,
-                copy_faults,
-            )?;
+            let (mut tail, starts, private_map_starts, exported_roots) =
+                Self::prepare_direct_fragment_tail(
+                    &source,
+                    fragments,
+                    &plans,
+                    next_direct,
+                    exported_root_count,
+                    copy_faults,
+                )?;
             tail.records = records;
             tail.cold_end = cold_end;
             let source_root_counts = finish_exact_box(root_counts, source_count)
@@ -2772,6 +2935,7 @@ impl RegionSetOwner {
                     literal_origins,
                     tail,
                     starts,
+                    private_map_starts,
                     exported_roots,
                     binary_vheap_base,
                 }),
@@ -2840,7 +3004,7 @@ impl RegionSetOwner {
                 &record_plans,
                 copy_faults,
             )?;
-            let (mut tail, starts, _) = Self::prepare_direct_fragment_tail(
+            let (mut tail, starts, private_map_starts, _) = Self::prepare_direct_fragment_tail(
                 &source,
                 fragments,
                 &plans,
@@ -2859,6 +3023,7 @@ impl RegionSetOwner {
                     literal_origins,
                     tail,
                     starts,
+                    private_map_starts,
                     exported_roots,
                     binary_vheap_base,
                 }),

@@ -203,13 +203,14 @@ Complete projection, hashing, point updates, collection, detach/import and
 release consumers before removing the legacy resident map paths or ordinary
 Minor's conservative Old traversal. This implementation is not yet qualified.
 
-The literal-release scan also exposes a dictionary resource gap. Current
-`put/2` stores key/value words in a Rust pair vector without the heap-owned
-tuples and collision cells allocated by OTP's `erl_process_dict.c`. Its root
-count cannot supply OTP's history-dependent bucket-array scan extent. Resolve
-the actual dictionary owner, heap allocation, native/BEAM transfer and root
-consumers together; synthetic charges or a mirrored bucket counter would
-leave that producer gap intact.
+The dictionary resource cut now uses one move-only bucket-root owner for
+native and interpreted processes. `put/2` builds heap-owned key/value tuples
+and collision conses, and the real bucket vector length supplies the scan
+extent retained after `erase/1`. The BIF result and changed heads share one
+fallible build cohort; native and BEAM custody move the same owner. Qualify
+the complete producer and consumer boundary with pinned-OTP BIF behavior,
+moving GC, binary/resource retention, native handoff and release accounting
+before treating this cut as complete.
 
 ## Startup and local costs
 

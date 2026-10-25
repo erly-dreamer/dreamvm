@@ -661,6 +661,7 @@ impl ProcessImpl {
             pair_scratch,
             selections,
             semantic_plan: None,
+            direct_hamt_candidates: None,
             source_kind: None,
             candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
             resident_candidate_root: None,

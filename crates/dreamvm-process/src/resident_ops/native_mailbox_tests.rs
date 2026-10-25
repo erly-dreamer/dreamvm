@@ -697,6 +697,160 @@ fn install_plan_with_process_roots(
     output
 }
 
+fn install_repeated_value_dictionary(
+    process: &mut Process,
+    heap: &mut ProcessHeap,
+    lease: &SchedulerTermLease,
+    value: ExecutionWord,
+    entries: usize,
+) {
+    const SLOTS: usize = 8;
+    process
+        .prepare_native_process_dictionary()
+        .expect("native dictionary custody is preadmitted");
+    let proof = dreamvm_term::execution_word_proof();
+    let mut buckets_by_key = Vec::new();
+    buckets_by_key
+        .try_reserve_exact(entries)
+        .expect("the fixture reserves its key routing scratch");
+    let mut bucket_counts = [0usize; SLOTS];
+    heap.with_term_scope(|mut scope| {
+        for key in 0..entries {
+            let key_word = proof.small(key as i64).expect("fixture key is immediate");
+            let hash = scope
+                .process_dictionary_key_hash(key_word)
+                .expect("fixture key hashing");
+            let bucket = dreamvm_term::ResidentProcessDictionary::index_for_slots(SLOTS, hash)
+                .expect("fixture bucket extent");
+            buckets_by_key.push(bucket);
+            bucket_counts[bucket] += 1;
+        }
+    });
+    let changed_buckets = (0..SLOTS).collect::<Vec<_>>();
+    let mut candidate = process
+        .native_process_dictionary_mut()
+        .expect("native dictionary owner remains installed")
+        .prepare_candidate(proof.nil(), SLOTS, entries, &changed_buckets)
+        .expect("fixture bucket capacity");
+
+    let mut source_ordinal = None;
+    let mut ordinal = 0usize;
+    process
+        .visit_execution_roots_mut(|_, root| {
+            if source_ordinal.is_none() && *root == value {
+                source_ordinal = Some(ordinal);
+            }
+            ordinal += 1;
+        })
+        .retain_selected();
+    let source_ordinal = source_ordinal.expect("the dictionary value is already a process root");
+    let root_count = process.execution_root_counts().total();
+
+    let plan = dreamvm_term::PreparedTermBuildCohortPlan::build(1, move |builder, roots| {
+        let value = builder.existing(
+            roots
+                .get(0)
+                .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+        )?;
+        let mut entries_by_bucket = Vec::new();
+        entries_by_bucket
+            .try_reserve_exact(SLOTS)
+            .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+        entries_by_bucket.resize_with(SLOTS, Vec::new);
+        for (bucket, count) in entries_by_bucket.iter_mut().zip(bucket_counts) {
+            bucket
+                .try_reserve_exact(count)
+                .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+        }
+        for (key, bucket) in buckets_by_key.into_iter().enumerate() {
+            let key = builder.small(key as i64)?;
+            let tuple = builder.tuple(&[key, value])?;
+            entries_by_bucket[bucket].push(tuple);
+        }
+        let mut outputs = Vec::new();
+        outputs
+            .try_reserve_exact(SLOTS)
+            .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+        for mut bucket in entries_by_bucket {
+            let root = match bucket.len() {
+                0 => builder.nil()?,
+                1 => bucket.pop().expect("one fixture dictionary entry"),
+                _ => {
+                    let mut list = builder.nil()?;
+                    while let Some(tuple) = bucket.pop() {
+                        list = builder.cons(tuple, list)?;
+                    }
+                    list
+                }
+            };
+            outputs.push(root);
+        }
+        builder.select_cohort_results(&outputs)
+    })
+    .expect("fixture cohort plan")
+    .into_transaction_plan();
+    let root_map =
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([source_ordinal]))
+            .expect("fixture source maps to one complete process root");
+    let commit = heap.with_term_scope(|mut scope| {
+        scope
+            .prepare_term_build(
+                lease,
+                plan,
+                root_map,
+                |atom| Ok::<AtomIndex, Infallible>(dreamvm_term::atom_registry::intern_atom(&atom)),
+                |admission| {
+                    let mut roots = Rootset::with_capacity(root_count);
+                    let mut rejection = None;
+                    let census = process.visit_execution_roots_mut(|_, root| {
+                        if rejection.is_none() {
+                            if let Err(error) = admission.admit(*root) {
+                                rejection = Some(error);
+                            } else {
+                                roots.push(root);
+                            }
+                        }
+                    });
+                    census.retain_selected();
+                    if let Some(error) = rejection {
+                        return Err(error);
+                    }
+                    Ok(roots)
+                },
+            )
+            .expect("fixture term-build admission")
+            .build()
+            .expect("fixture dictionary graph build")
+    });
+    let (built, _, _, incident) = commit.into_parts();
+    assert!(!incident);
+    assert_eq!(built.cohort_len(), Some(SLOTS));
+    heap.with_term_scope(|mut scope| {
+        let mut outputs = built
+            .into_cohort()
+            .expect("fixture produces ordered bucket roots")
+            .into_values();
+        for bucket in 0..candidate.changed_bucket_count() {
+            let mut root = scope.nil();
+            outputs
+                .next()
+                .expect("fixture produces each bucket")
+                .publish_into(&mut root);
+            candidate
+                .publish_changed_root(bucket, root)
+                .expect("fixture bucket publication seat");
+        }
+        assert!(outputs.next().is_none());
+        let dictionary = process
+            .native_process_dictionary_mut()
+            .expect("native dictionary owner remains installed");
+        candidate
+            .ready_for(dictionary)
+            .expect("fixture owner is current");
+        candidate.commit(dictionary).expect("fixture bucket commit");
+    });
+}
+
 fn install_compound(heap: &mut ProcessHeap, lease: &SchedulerTermLease) -> ExecutionWord {
     let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
         assert!(roots.is_empty());
@@ -2181,13 +2335,7 @@ fn native_sys_metadata_refreshes_and_cancels_without_consuming_the_inbox() {
             InboxMessageTokenPurpose::Reset,
             false,
         );
-        process.prepare_native_process_dictionary().unwrap();
-        let proof = dreamvm_term::execution_word_proof();
-        process.restore_native_process_dictionary(
-            (0..128)
-                .map(|key| (proof.small(key).unwrap(), payload))
-                .collect(),
-        );
+        install_repeated_value_dictionary(&mut process, &mut heap, lease, payload, 128);
         let parent = table.identity_domain().mint_pid(72, 0).unwrap();
         process.parent = Some(parent.clone());
         let before = process.inbox.native_receive_snapshot_for_test();
@@ -2211,7 +2359,13 @@ fn native_sys_metadata_refreshes_and_cancels_without_consuming_the_inbox() {
         ));
         collect_process_roots(&mut process, &mut heap, lease);
         assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
-        assert_eq!(process.native_process_dictionary().len(), 128);
+        assert_eq!(
+            process
+                .native_process_dictionary()
+                .expect("native dictionary remains allocated")
+                .len(),
+            128
+        );
         if cancel {
             let request = process.resident_native_mailbox_detach_request().unwrap();
             assert!(process.cancel_resident_native_mailbox_detach(request));
@@ -2246,7 +2400,13 @@ fn native_sys_metadata_refreshes_and_cancels_without_consuming_the_inbox() {
         }
         assert!(process.resident_native_mailbox_detach_request().is_none());
         assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
-        assert_eq!(process.native_process_dictionary().len(), 128);
+        assert_eq!(
+            process
+                .native_process_dictionary()
+                .expect("native dictionary remains allocated")
+                .len(),
+            128
+        );
         let dictionary = process.take_native_process_dictionary();
         match step(&mut process, &mut heap).unwrap() {
             Some(NativeMailboxTaken::Metadata(empty)) => {

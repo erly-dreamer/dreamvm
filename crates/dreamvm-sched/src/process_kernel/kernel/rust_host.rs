@@ -112,6 +112,7 @@ impl ProcessKernel {
                 dist_outbox_publisher: _,
             #[cfg(feature = "beam")]
                 retained_spawn_child_request: _,
+            literal_release_queue: _,
         } = self;
         #[cfg(test)]
         {
@@ -3242,6 +3243,7 @@ impl ProcessKernel {
                         term_lease,
                         &source,
                         scan.partial,
+                        scan.budget,
                         |admission| {
                             let inventory = inventory.admit(admission)?;
                             let messages = inventory.qualify_retired_literal_message_roots(
@@ -3262,6 +3264,16 @@ impl ProcessKernel {
                             process.record_persistent_literal_release_message_progress(
                                 &commit.message_progress,
                             );
+                            if commit.budget_yield {
+                                process.finish_persistent_literal_release_semantic_slice();
+                                return (
+                                    false,
+                                    None,
+                                    None,
+                                    false,
+                                    commit.retirement_incident,
+                                );
+                            }
                             let needs_gc = if let Some(needs_gc) =
                                 process.persistent_literal_release_gc_need()
                             {
@@ -3386,7 +3398,7 @@ impl ProcessKernel {
                             process.record_persistent_literal_release_message_progress(
                                 &failure.message_progress,
                             );
-                            return (false, None, None, false, failure.retirement_incident);
+                            return (false, None, None, false, failure.failure.retirement_incident);
                         }
                         Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageReferences {
                             retirement_incident,
@@ -3419,7 +3431,7 @@ impl ProcessKernel {
                     off_heap_mailbox: flags.message_queue_data_off_heap,
                     check_minor_before_full: false,
                 };
-                let Ok(Some(allocation)) =
+                let Ok(allocation) =
                     heap.prepare_retired_literal_area_allocation(&source, policy)
                 else {
                     return (false, None, None, false, false);

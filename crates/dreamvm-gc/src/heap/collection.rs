@@ -551,14 +551,12 @@ impl ProcessTermScope<'_> {
         area: &dreamvm_term::ResidentLiteralArea,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<(Rootset<'roots>, ProcessRegionPostCollection<'roots>), InventoryError>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
     ) -> Result<bool, ProcessRegionCollectionFailure<InventoryError>> {
-        self.retire_unreferenced_literal_area_bindings_inner(
-            lease,
-            Some(capability),
-            area,
-            build,
-        )
+        self.retire_unreferenced_literal_area_bindings_inner(lease, Some(capability), area, build)
     }
 
     /// Remove unused bindings to one retired literal area after its semantic
@@ -570,7 +568,10 @@ impl ProcessTermScope<'_> {
         area: &dreamvm_term::ResidentLiteralArea,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<(Rootset<'roots>, ProcessRegionPostCollection<'roots>), InventoryError>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
     ) -> Result<bool, ProcessRegionCollectionFailure<InventoryError>> {
         self.retire_unreferenced_literal_area_bindings_inner(lease, None, area, build)
     }
@@ -582,7 +583,10 @@ impl ProcessTermScope<'_> {
         area: &dreamvm_term::ResidentLiteralArea,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<(Rootset<'roots>, ProcessRegionPostCollection<'roots>), InventoryError>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
     ) -> Result<bool, ProcessRegionCollectionFailure<InventoryError>> {
         if self.is_encode_fenced() {
             return Err(ProcessRegionCollectionFailure::Collection(
@@ -810,6 +814,7 @@ impl ProcessTermScope<'_> {
         capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
         area: &dreamvm_term::ResidentLiteralArea,
         already_scanned: Option<dreamvm_term::RegionSetLiteralMessageProgress>,
+        budget: Option<dreamvm_term::RegionSetLiteralMessageBudget>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<
@@ -834,6 +839,7 @@ impl ProcessTermScope<'_> {
             Some(capability),
             area,
             already_scanned,
+            budget,
             build,
         )
     }
@@ -849,6 +855,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         area: &dreamvm_term::ResidentLiteralArea,
         already_scanned: Option<dreamvm_term::RegionSetLiteralMessageProgress>,
+        budget: Option<dreamvm_term::RegionSetLiteralMessageBudget>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<
@@ -868,7 +875,14 @@ impl ProcessTermScope<'_> {
                 RegionSetCollectionRejection::EncodeFenced,
             ));
         }
-        self.copy_retired_literal_area_messages_inner(lease, None, area, already_scanned, build)
+        self.copy_retired_literal_area_messages_inner(
+            lease,
+            None,
+            area,
+            already_scanned,
+            budget,
+            build,
+        )
     }
 
     #[allow(
@@ -881,6 +895,7 @@ impl ProcessTermScope<'_> {
         capability: Option<&dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>>,
         area: &dreamvm_term::ResidentLiteralArea,
         already_scanned: Option<dreamvm_term::RegionSetLiteralMessageProgress>,
+        budget: Option<dreamvm_term::RegionSetLiteralMessageBudget>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<
@@ -924,6 +939,7 @@ impl ProcessTermScope<'_> {
                 &mut words,
                 &messages,
                 already_scanned,
+                budget,
                 &mut binary_base,
                 area,
             );
@@ -932,6 +948,7 @@ impl ProcessTermScope<'_> {
                 binary_base.old_binary_words,
             );
             let result = match copied {
+                Ok(commit) if commit.budget_yield => Ok((commit, true)),
                 Ok(commit) => match heap
                     .region_set
                     .contains_retired_literal_area_references(lease, &words, area)

@@ -237,16 +237,16 @@ pub use inbox::{
 #[doc(hidden)]
 pub use inbox_directory::InboxDirectory;
 #[doc(hidden)]
-pub use live_set::DirectoryGeneration;
-#[doc(hidden)]
-pub use live_set::RouteEpoch;
-pub use live_set::{CapturedPidTarget, LiveSet, SharedLiveSet};
-#[doc(hidden)]
 pub use literal_release::{
     LiteralReleaseCompletion, LiteralReleaseCompletionReceipt, LiteralReleaseTarget,
     RuntimeLiteralPublisherGuard, RuntimeLiteralReleaseAttempt, RuntimeLiteralReleaseFanout,
     RuntimeLiteralReleaseKind, RuntimeLiteralReleaseQueue, RuntimeLiteralReleaseReservation,
 };
+#[doc(hidden)]
+pub use live_set::DirectoryGeneration;
+#[doc(hidden)]
+pub use live_set::RouteEpoch;
+pub use live_set::{CapturedPidTarget, LiveSet, SharedLiveSet};
 pub use name_registry::{NameRegistry, SharedNameRegistry};
 #[doc(hidden)]
 pub use pending::{PendingMessage, PendingMessageTracker};
@@ -273,8 +273,7 @@ pub use pid_route::{PidRouteRelation, RoutedPidSignal, RoutedPidSignalError};
 pub use process::{
     PendingInternalSystemCodeCheck, PendingInternalSystemTask, PendingPersistentLiteralRelease,
     PersistentLiteralReleaseDependency, PersistentLiteralReleaseNativePhase,
-    PersistentLiteralReleaseScanState,
-    PreparedInternalSystemCodeChecks,
+    PersistentLiteralReleaseScanState, PreparedInternalSystemCodeChecks,
 };
 
 #[doc(hidden)]
@@ -313,6 +312,8 @@ pub use process::{
 };
 #[doc(hidden)]
 pub use process::{ProcessHeapObservation, ProcessRareState};
+#[doc(hidden)]
+pub use process::{SignalInvocationCharge, SignalInvocationLimit, SignalInvocationYield};
 
 #[doc(hidden)]
 pub use process::{
@@ -455,19 +456,19 @@ pub use table::{
 pub use table::{
     DeferredTimeOffsetDelivery, PendingDistGroupLeader, PendingOwnedDistSend,
     PreparedDirectPidDeliveryRoute, PreparedDistNameMonitorBindFailure,
-    PreparedLiteralReleaseRoute,
-    PreparedDistRelationshipNoproc, PreparedOwnedDistExitAdmission, PreparedOwnedDistSendAdmission,
-    PreparedResidentCallTraceFailure, PreparedResidentDeliveryCommit,
-    PreparedResidentDeliveryRoute, PreparedResidentExitTraceFailure,
-    PreparedResidentLinkDeliveryCommit, PreparedResidentPortExit, PreparedResidentPortExitCommit,
-    PreparedResidentPortExitDelivery, PreparedResidentPostleaseReconcile,
-    PreparedResidentSendTraceFailure, PreparedResidentSeqTraceReceiveFailure,
-    PreparedResidentSeqTraceSendFailure, PreparedResidentSignalDelivery,
-    PreparedResidentSystemTaskReplyFailure, PreparedSelectedChannelMonitorDown,
-    PreparedSelectedDistDemonitorAdmission, PreparedSelectedDistLinkAdmission,
-    PreparedSelectedDistMonitorAdmission, PreparedSelectedDistSpawnLateReply,
-    PreparedSelectedDistSpawnReply, PreparedSelectedDistUnlinkAdmission, PreparedSelectedOwnerExit,
-    PreparedTimeOffsetDelivery, ResidentPostleaseReconcileCause, SameOwnerMessageArrivalCommitLoan,
+    PreparedDistRelationshipNoproc, PreparedLiteralReleaseRoute, PreparedOwnedDistExitAdmission,
+    PreparedOwnedDistSendAdmission, PreparedResidentCallTraceFailure,
+    PreparedResidentDeliveryCommit, PreparedResidentDeliveryRoute,
+    PreparedResidentExitTraceFailure, PreparedResidentLinkDeliveryCommit, PreparedResidentPortExit,
+    PreparedResidentPortExitCommit, PreparedResidentPortExitDelivery,
+    PreparedResidentPostleaseReconcile, PreparedResidentSendTraceFailure,
+    PreparedResidentSeqTraceReceiveFailure, PreparedResidentSeqTraceSendFailure,
+    PreparedResidentSignalDelivery, PreparedResidentSystemTaskReplyFailure,
+    PreparedSelectedChannelMonitorDown, PreparedSelectedDistDemonitorAdmission,
+    PreparedSelectedDistLinkAdmission, PreparedSelectedDistMonitorAdmission,
+    PreparedSelectedDistSpawnLateReply, PreparedSelectedDistSpawnReply,
+    PreparedSelectedDistUnlinkAdmission, PreparedSelectedOwnerExit, PreparedTimeOffsetDelivery,
+    ResidentPostleaseReconcileCause, SameOwnerMessageArrivalCommitLoan,
     SelectedDistSpawnReplyAdmission, SelectedExitTraceRequest, SelectedFiberEvalFreshRootAuthority,
     SelectedFiberResolverFreshRootAuthority, SelectedInboundAliasExitTarget,
     SelectedMonitoredChannelAliasAdmissionFailure, SelectedOwnerExitDetachRequest,

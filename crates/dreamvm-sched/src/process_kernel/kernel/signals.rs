@@ -19,6 +19,15 @@ enum LiteralReleaseTargetAttempt {
     Delivery(dreamvm_process::PreparedResidentSignalDelivery),
     Incident(crate::host_attachment::HostPanic),
 }
+
+#[cfg(feature = "beam")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectedSignalDrainOutcome {
+    Drained,
+    Retry,
+    BudgetYield(dreamvm_process::SignalInvocationYield),
+    Terminated,
+}
 impl ProcessKernel {
     pub(crate) fn resident_encode_fenced(&self, pid: &DreamPid) -> Option<bool> {
         self.residents
@@ -97,6 +106,7 @@ impl ProcessKernel {
                         term_lease,
                         &source,
                         scan.partial,
+                        scan.budget,
                         |admission| {
                             let inventory = inventory.admit(admission)?;
                             let messages = inventory.qualify_retired_literal_message_roots(
@@ -117,6 +127,16 @@ impl ProcessKernel {
                             process.record_persistent_literal_release_message_progress(
                                 &commit.message_progress,
                             );
+                            if commit.budget_yield {
+                                process.finish_persistent_literal_release_semantic_slice();
+                                return (
+                                    false,
+                                    None,
+                                    None,
+                                    false,
+                                    commit.retirement_incident,
+                                );
+                            }
                             let needs_gc = if let Some(needs_gc) =
                                 process.persistent_literal_release_gc_need()
                             {
@@ -245,7 +265,7 @@ impl ProcessKernel {
                             process.record_persistent_literal_release_message_progress(
                                 &failure.message_progress,
                             );
-                            return (false, None, None, false, failure.retirement_incident);
+                            return (false, None, None, false, failure.failure.retirement_incident);
                         }
                         Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageReferences {
                             retirement_incident,
@@ -278,7 +298,7 @@ impl ProcessKernel {
                     off_heap_mailbox: flags.message_queue_data_off_heap,
                     check_minor_before_full: false,
                 };
-                let Ok(Some(allocation)) =
+                let Ok(allocation) =
                     heap.prepare_retired_literal_area_allocation(&source, policy)
                 else {
                     return (false, None, None, false, false);
@@ -618,8 +638,11 @@ impl ProcessKernel {
         let Some(request) = request else {
             return Ok(false);
         };
-        request.completion.complete();
-        drop(request);
+        let dreamvm_process::PendingPersistentLiteralRelease {
+            source, completion, ..
+        } = request;
+        drop(source);
+        completion.complete();
         Ok(true)
     }
 
@@ -1127,6 +1150,45 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    pub(crate) fn drain_selected_signals_with_budget(
+        &mut self,
+        pid: &DreamPid,
+        ports: &mut dreamvm_port::PortTable,
+        deliveries: &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+        progress: &mut bool,
+        limit: Option<dreamvm_process::SignalInvocationLimit>,
+    ) -> SelectedSignalDrainOutcome {
+        if self.resident_has_pending_owner_exit(pid) {
+            return SelectedSignalDrainOutcome::Terminated;
+        }
+        self.with_resident_mut(pid, |process| process.begin_signal_invocation(limit));
+        let mut budget_yield = None;
+        self.drain_native_process_signals_with_service_budget(
+            pid,
+            true,
+            Some(progress),
+            Some(ports),
+            Some(deliveries),
+            limit,
+            &mut budget_yield,
+        );
+        if self.resident_has_pending_owner_exit(pid) || !self.resident_is_alive(pid) {
+            SelectedSignalDrainOutcome::Terminated
+        } else if let Some(yielded) = budget_yield {
+            SelectedSignalDrainOutcome::BudgetYield(yielded)
+        } else if self
+            .with_resident(pid, |process| {
+                process.has_pending_signals() || process.resident_signal_fold_request().is_some()
+            })
+            .unwrap_or(false)
+        {
+            SelectedSignalDrainOutcome::Retry
+        } else {
+            SelectedSignalDrainOutcome::Drained
+        }
+    }
+
+    #[cfg(feature = "beam")]
     pub(crate) fn drive_selected_deferred_message(
         &mut self,
         pid: &DreamPid,
@@ -1328,6 +1390,8 @@ impl ProcessKernel {
         request: ResidentSignalFoldRequest,
         priority: bool,
         monitor_ref: Option<DreamRef>,
+        signal_count_units: u64,
+        count_priority_insert: bool,
     ) -> ResidentSignalFoldSliceOutcome {
         let Some(kind) = self.resident_execution_kind(pid) else {
             return ResidentSignalFoldSliceOutcome::Absent;
@@ -1421,8 +1485,21 @@ impl ProcessKernel {
                     _ => unreachable!(),
                 };
                 let _ = lease.restore_origin();
-                if matches!(&outcome, ResidentSignalFoldSliceOutcome::Installed { .. }) {
-                    self.with_resident_mut(pid, |process| process.add_signal_count_units(1));
+                if let ResidentSignalFoldSliceOutcome::Installed {
+                    priority_insert_count_units,
+                    ..
+                } = &outcome
+                {
+                    self.with_resident_mut(pid, |process| {
+                        process.add_signal_count_units(
+                            signal_count_units
+                                + if count_priority_insert {
+                                    *priority_insert_count_units
+                                } else {
+                                    0
+                                },
+                        )
+                    });
                 }
                 outcome
             }
@@ -1465,6 +1542,22 @@ impl ProcessKernel {
                     })
                     .unwrap_or(ResidentSignalFoldSliceOutcome::Retry);
                 let _ = lease.restore_origin();
+                if let ResidentSignalFoldSliceOutcome::Installed {
+                    priority_insert_count_units,
+                    ..
+                } = &outcome
+                {
+                    self.with_resident_mut(pid, |process| {
+                        process.add_signal_count_units(
+                            signal_count_units
+                                + if count_priority_insert {
+                                    *priority_insert_count_units
+                                } else {
+                                    0
+                                },
+                        )
+                    });
+                }
                 outcome
             }
             ResidentExecutionKind::PendingSpawn | ResidentExecutionKind::Fiber => {
@@ -1484,6 +1577,8 @@ impl ProcessKernel {
         request: ResidentSignalFoldRequest,
         priority: bool,
         monitor_ref: Option<DreamRef>,
+        signal_count_units: u64,
+        count_priority_insert: bool,
     ) -> ResidentSignalFoldSliceOutcome {
         let Some(message_plan) = self
             .with_resident(pid, |process| {
@@ -1647,7 +1742,7 @@ impl ProcessKernel {
                 // End the inventory loan before publishing into the resident.
                 #[allow(clippy::drop_non_drop)]
                 drop(retained_zero_roots);
-                process.publish_resident_signal_fold(
+                let priority_insert_count_units = process.publish_resident_signal_fold(
                     request,
                     publication
                         .take()
@@ -1656,13 +1751,27 @@ impl ProcessKernel {
                 );
                 ResidentSignalFoldSliceOutcome::Installed {
                     retirement_incident,
+                    priority_insert_count_units,
                 }
             },
         );
         lease.finish_parked();
         let outcome = result.unwrap_or(ResidentSignalFoldSliceOutcome::Retry);
-        if matches!(&outcome, ResidentSignalFoldSliceOutcome::Installed { .. }) {
-            self.with_resident_mut(pid, |process| process.add_signal_count_units(1));
+        if let ResidentSignalFoldSliceOutcome::Installed {
+            priority_insert_count_units,
+            ..
+        } = &outcome
+        {
+            self.with_resident_mut(pid, |process| {
+                process.add_signal_count_units(
+                    signal_count_units
+                        + if count_priority_insert {
+                            *priority_insert_count_units
+                        } else {
+                            0
+                        },
+                )
+            });
         }
         outcome
     }
@@ -2353,15 +2462,25 @@ impl ProcessKernel {
                 };
                 if !subscribed {
                     let _ = self.with_resident_mut(pid, |process| {
-                        process.take_discarded_resident_signal_fold(request)
+                        if process
+                            .take_discarded_resident_signal_fold_with_additional_units(request, 2)
+                            .is_ok()
+                        {
+                            // PERSISTENT_MON_MSG charges its entry and stale
+                            // lookup, while the discard records the common
+                            // outer signal unit.
+                        }
                     });
                     return SelectedSignalFoldService::Progressed;
                 }
-                match self.drive_selected_signal_fold_message(pid, request, priority, None) {
+                match self
+                    .drive_selected_signal_fold_message(pid, request, priority, None, 2, false)
+                {
                     ResidentSignalFoldSliceOutcome::Absent
                     | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
                     ResidentSignalFoldSliceOutcome::Installed {
                         retirement_incident,
+                        ..
                     } => {
                         if retirement_incident {
                             self.exit_process(resident_pid, ExitReason::SystemLimit);
@@ -2398,11 +2517,17 @@ impl ProcessKernel {
                     request,
                     priority,
                     Some(ref_id.clone()),
+                    // convert_to_down_message charges four units to build
+                    // the DOWN tuple. Priority insertion adds its own base
+                    // and receive-marker work in the committed Inbox path.
+                    if priority { 5 } else { 9 },
+                    true,
                 ) {
                     ResidentSignalFoldSliceOutcome::Absent
                     | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
                     ResidentSignalFoldSliceOutcome::Installed {
                         retirement_incident,
+                        ..
                     } => {
                         let removed_alias = self
                             .with_resident_mut(pid, |process| {
@@ -2451,7 +2576,8 @@ impl ProcessKernel {
                 };
                 if !source_is_valid {
                     let _ = self.with_resident_mut(pid, |process| {
-                        process.take_discarded_resident_signal_fold(request)
+                        process
+                            .take_discarded_resident_signal_fold_with_additional_units(request, 2)
                     });
                     return SelectedSignalFoldService::Progressed;
                 }
@@ -2466,7 +2592,9 @@ impl ProcessKernel {
                             .filter(|(owner, _)| owner == pid)
                         else {
                             let _ = self.with_resident_mut(pid, |process| {
-                                process.take_discarded_resident_signal_fold(request)
+                                process.take_discarded_resident_signal_fold_with_additional_units(
+                                    request, 2,
+                                )
                             });
                             return SelectedSignalFoldService::Progressed;
                         };
@@ -2496,7 +2624,8 @@ impl ProcessKernel {
                 };
                 if !active_link {
                     let _ = self.with_resident_mut(pid, |process| {
-                        process.take_discarded_resident_signal_fold(request)
+                        process
+                            .take_discarded_resident_signal_fold_with_additional_units(request, 2)
                     });
                     self.with_resident_mut(pid, |process| {
                         let rare = process.rare_mut();
@@ -2514,11 +2643,14 @@ impl ProcessKernel {
                         request,
                         link_priority || alias_priority,
                         None,
+                        2,
+                        true,
                     ) {
                         ResidentSignalFoldSliceOutcome::Absent
                         | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
                         ResidentSignalFoldSliceOutcome::Installed {
                             retirement_incident,
+                            ..
                         } => {
                             if link_exit {
                                 self.with_resident_mut(pid, |process| {
@@ -2537,7 +2669,8 @@ impl ProcessKernel {
                     }
                 } else if reason == ResidentSignalFoldReason::Normal && !normal_kills {
                     let discarded = self.with_resident_mut(pid, |process| {
-                        process.take_discarded_resident_signal_fold(request)
+                        process
+                            .take_discarded_resident_signal_fold_with_additional_units(request, 2)
                     });
                     if !matches!(
                         discarded,
@@ -2559,7 +2692,9 @@ impl ProcessKernel {
                 } else {
                     let source = self
                         .with_resident_mut(pid, |process| {
-                            process.take_discarded_resident_signal_fold(request)
+                            process.take_discarded_resident_signal_fold_with_additional_units(
+                                request, 2,
+                            )
                         })
                         .and_then(Result::ok);
                     if link_exit {
@@ -2609,11 +2744,14 @@ impl ProcessKernel {
                     .with_resident(pid, |process| process.selected_port_link_priority(&from))
                     .unwrap_or(false);
                 if trapping {
-                    match self.drive_selected_signal_fold_message(pid, request, priority, None) {
+                    match self
+                        .drive_selected_signal_fold_message(pid, request, priority, None, 2, true)
+                    {
                         ResidentSignalFoldSliceOutcome::Absent
                         | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
                         ResidentSignalFoldSliceOutcome::Installed {
                             retirement_incident,
+                            ..
                         } => {
                             if retirement_incident {
                                 self.exit_process(resident_pid, ExitReason::SystemLimit);
@@ -2630,7 +2768,8 @@ impl ProcessKernel {
                     }
                 } else if reason == ResidentSignalFoldReason::Normal {
                     let consumed = self.with_resident_mut(pid, |process| {
-                        process.take_discarded_resident_signal_fold(request)
+                        process
+                            .take_discarded_resident_signal_fold_with_additional_units(request, 2)
                     });
                     if matches!(consumed, Some(Ok(_))) {
                         self.with_resident_mut(pid, |process| {
@@ -2643,7 +2782,9 @@ impl ProcessKernel {
                 } else {
                     let source = self
                         .with_resident_mut(pid, |process| {
-                            process.take_discarded_resident_signal_fold(request)
+                            process.take_discarded_resident_signal_fold_with_additional_units(
+                                request, 2,
+                            )
                         })
                         .and_then(Result::ok);
                     match source {
@@ -2670,7 +2811,8 @@ impl ProcessKernel {
             } => {
                 if self.state().resolve_alias(&alias).as_ref() != Some(resident_pid) {
                     let _ = self.with_resident_mut(pid, |process| {
-                        process.take_discarded_resident_signal_fold(request)
+                        process
+                            .take_discarded_resident_signal_fold_with_additional_units(request, 2)
                     });
                     return SelectedSignalFoldService::Progressed;
                 }
@@ -2692,9 +2834,10 @@ impl ProcessKernel {
                         #[cfg(not(feature = "beam"))]
                         let routes = Vec::new();
                         process.defer_alias_signal_fold_message(request, priority, from, routes)?;
-                        return Ok::<(), ()>(());
+                        return Ok::<Option<u64>, ()>(None);
                     }
-                    let bookmark = process.publish_resident_alias_signal_fold(request, priority)?;
+                    let (bookmark, priority_insert_count_units) =
+                        process.publish_resident_alias_signal_fold(request, priority)?;
                     #[cfg(feature = "beam")]
                     if !routes.is_empty() {
                         process.install_selected_receive_trace_holder(
@@ -2709,11 +2852,14 @@ impl ProcessKernel {
                     }
                     #[cfg(not(feature = "beam"))]
                     let _ = bookmark;
-                    Ok::<(), ()>(())
+                    Ok::<Option<u64>, ()>(Some(priority_insert_count_units))
                 }) {
-                    Some(Ok(())) => ResidentSignalFoldSliceOutcome::Installed {
-                        retirement_incident: false,
-                    },
+                    Some(Ok(priority_insert_count_units)) => {
+                        ResidentSignalFoldSliceOutcome::Installed {
+                            retirement_incident: false,
+                            priority_insert_count_units: priority_insert_count_units.unwrap_or(0),
+                        }
+                    }
                     Some(Err(())) => ResidentSignalFoldSliceOutcome::Retry,
                     None => ResidentSignalFoldSliceOutcome::Absent,
                 };
@@ -2722,8 +2868,11 @@ impl ProcessKernel {
                     | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
                     ResidentSignalFoldSliceOutcome::Installed {
                         retirement_incident,
+                        priority_insert_count_units,
                     } => {
-                        self.with_resident_mut(pid, |process| process.add_signal_count_units(1));
+                        self.with_resident_mut(pid, |process| {
+                            process.add_signal_count_units(2 + priority_insert_count_units)
+                        });
                         if let Some(reply_demonitor) = reply_demonitor
                             && let Err(incident) =
                                 self.commit_selected_reply_demonitor(pid, &alias, reply_demonitor)
@@ -2798,6 +2947,40 @@ impl ProcessKernel {
         >,
     ) -> bool {
         #[cfg(feature = "beam")]
+        {
+            let mut budget_yield = None;
+            return self.drain_native_process_signals_with_service_budget(
+                resident_pid,
+                allow_selected_system_task_service,
+                service_progress,
+                port_table,
+                deliveries,
+                None,
+                &mut budget_yield,
+            );
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            self.drain_native_process_signals_with_service_budget(
+                resident_pid,
+                allow_selected_system_task_service,
+            )
+        }
+    }
+
+    fn drain_native_process_signals_with_service_budget(
+        &mut self,
+        resident_pid: &DreamPid,
+        allow_selected_system_task_service: bool,
+        #[cfg(feature = "beam")] mut service_progress: Option<&mut bool>,
+        #[cfg(feature = "beam")] mut port_table: Option<&mut dreamvm_port::PortTable>,
+        #[cfg(feature = "beam")] deliveries: Option<
+            &Arc<dreamvm_resources::socket_delivery::SocketDeliveryRegistry>,
+        >,
+        #[cfg(feature = "beam")] invocation_limit: Option<dreamvm_process::SignalInvocationLimit>,
+        #[cfg(feature = "beam")] budget_yield: &mut Option<dreamvm_process::SignalInvocationYield>,
+    ) -> bool {
+        #[cfg(feature = "beam")]
         if self.gc_source_is_frozen(resident_pid)
             && !self.literal_release_signal_check_complete(resident_pid)
         {
@@ -2836,6 +3019,10 @@ impl ProcessKernel {
         };
         let pid = pid_key;
         let mut progressed = false;
+        #[cfg(feature = "beam")]
+        self.with_resident_mut(pid, |process| {
+            process.begin_signal_invocation(invocation_limit)
+        });
         #[cfg(feature = "beam")]
         if self.has_required_inbox_prefix(pid)
             && self
@@ -2932,6 +3119,26 @@ impl ProcessKernel {
                 // reply before consuming another resident control or payload.
                 // Existing terminal signal precedence remains eligible.
                 break;
+            }
+            #[cfg(feature = "beam")]
+            {
+                // The first counted front may have admitted the cold receipt
+                // during the preceding iteration. Bind the same Task limit
+                // lazily, then test the post-signal boundary before another
+                // eligible front is consumed.
+                if let Some(yielded) = self
+                    .with_resident_mut(pid, |process| {
+                        process.begin_signal_invocation(invocation_limit);
+                        process.signal_invocation_yield(
+                            process.has_pending_signals(),
+                            process.inbox.has_private_receive_candidate(),
+                        )
+                    })
+                    .flatten()
+                {
+                    *budget_yield = Some(yielded);
+                    break;
+                }
             }
             // A socket can be handed to a Rust host, lifecycle-only process, or
             // fiber. Those owners have no Dispatcher slot, so advance the same
@@ -3113,6 +3320,22 @@ impl ProcessKernel {
                 if !allow_selected_system_task_service {
                     break;
                 }
+                let signal_count_receipt_needed = self
+                    .with_resident(pid, |process| {
+                        process
+                            .inbox
+                            .next_signal_needs_otp_count_receipt(encode_fenced)
+                    })
+                    .unwrap_or(false);
+                if signal_count_receipt_needed
+                    && self
+                        .with_resident_mut(pid, |process| process.try_prepare_signal_count_units())
+                        .is_none_or(|result| result.is_err())
+                {
+                    // Keep the exact PROCESS_INFO request in its arrival slot
+                    // until its shared signal-fold receipt is admitted.
+                    break;
+                }
                 match self.with_resident_owner(|owner| {
                     ResidentCallbackContext::admit_next_selected_introspect_with_fence(
                         owner,
@@ -3121,6 +3344,7 @@ impl ProcessKernel {
                     )
                 }) {
                     dreamvm_process::SelectedSignalAdmission::Accepted => {
+                        self.with_resident_mut(pid, |process| process.add_signal_count_units(1));
                         progressed = true;
                         if let Some(progress) = service_progress.as_deref_mut() {
                             *progress = true;
@@ -3266,13 +3490,14 @@ impl ProcessKernel {
             }
 
             #[cfg(feature = "beam")]
-            if self
+            let selected_trace_change_front = self
                 .with_resident(pid, |process| {
                     process
                         .inbox
                         .next_signal_is_selected_trace_change(encode_fenced)
                 })
-                .unwrap_or(false)
+                .unwrap_or(false);
+            if selected_trace_change_front
                 && self
                     .with_beam_task_mut(pid, |task| {
                         matches!(task.pending_resident_materialization.as_ref(),
@@ -3283,6 +3508,24 @@ impl ProcessKernel {
             {
                 // PID trace/3 takes target MAIN in OTP-29.0.5. It cannot mutate
                 // this source while its original link BIF is awaiting callbacks.
+                break;
+            }
+
+            let trace_signal_count_receipt_needed = selected_trace_change_front
+                && self
+                    .with_resident(pid, |process| {
+                        process
+                            .inbox
+                            .next_signal_needs_otp_count_receipt(encode_fenced)
+                    })
+                    .unwrap_or(false);
+            if trace_signal_count_receipt_needed
+                && self
+                    .with_resident_mut(pid, |process| process.try_prepare_signal_count_units())
+                    .is_none_or(|result| result.is_err())
+            {
+                // Trace mutation may remove the signal only after the shared
+                // raw-count receipt has been admitted.
                 break;
             }
 
@@ -3422,9 +3665,15 @@ impl ProcessKernel {
                     .with_resident_mut(pid, |process| process.next_signal(encode_fenced))
                     .flatten()
                     .expect("the target transaction retains its exact front request");
+                let signal_outer_count_units = signal.otp_selected_outer_count_units();
                 let Signal::SelectedTraceChange { request: transfer } = signal else {
                     unreachable!("target-owner settlement cannot replace its arrival slot")
                 };
+                if signal_outer_count_units != 0 {
+                    self.with_resident_mut(pid, |process| {
+                        process.add_signal_count_units(signal_outer_count_units)
+                    });
+                }
                 // Both resident visits and the registry guard have ended.
                 // Retire owned tracer state before waking its unique caller.
                 let dreamvm_process::SelectedTraceChangeRequest {
@@ -3663,7 +3912,7 @@ impl ProcessKernel {
                 .unwrap_or(false);
             if needs_signal_count_receipt
                 && self
-                    .with_resident_mut(pid, Process::try_prepare_signal_count_units)
+                    .with_resident_mut(pid, |process| process.try_prepare_signal_count_units())
                     .is_none_or(|result| result.is_err())
             {
                 // The source still occupies its original inbox slot. Retry
@@ -3991,7 +4240,7 @@ impl ProcessKernel {
                     };
                 }
                 #[cfg(feature = "beam")]
-                Signal::InternalSystemTask { .. } | Signal::PersistentTermRelease { .. } => {
+                Signal::InternalSystemTask { .. } => {
                     unreachable!(
                         "selected native drains preclassify internal tasks under Service authority"
                     )
@@ -4032,6 +4281,13 @@ impl ProcessKernel {
                     }
                 }
 
+                Signal::SetGroupLeader { new_leader } => {
+                    self.with_resident_mut(pid, |process| {
+                        process.group_leader = Some(new_leader);
+                        process.add_signal_count_units(signal_outer_count_units);
+                    });
+                }
+
                 Signal::GroupLeaderRequest {
                     new_leader,
                     mut reply,
@@ -4048,6 +4304,9 @@ impl ProcessKernel {
                             true
                         })
                         .unwrap_or(false);
+                    self.with_resident_mut(pid, |process| {
+                        process.add_signal_count_units(signal_outer_count_units);
+                    });
                     if changed {
                         reply.select_suspension_tag_status(erly_symbols::Atom::known("true"));
                     }
@@ -4313,6 +4572,7 @@ impl ProcessKernel {
                         .expect("an implicit receive retains its original VM-minted reference");
                     self.with_resident_mut(pid, |process| {
                         process.inbox.apply_required_recv_marker(words);
+                        process.add_signal_count_units(signal_outer_count_units);
                     });
                 }
 

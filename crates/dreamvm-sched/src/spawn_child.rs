@@ -5607,9 +5607,11 @@ mod tests {
         assert_eq!(kernel.resident_memory_stats().total_heap_words, 0);
         kernel
             .with_resident(receipt.pid(), |process| {
-                assert!(process
-                    .native_process_dictionary()
-                    .is_none_or(dreamvm_term::ResidentProcessDictionary::is_empty));
+                assert!(
+                    process
+                        .native_process_dictionary()
+                        .is_none_or(dreamvm_term::ResidentProcessDictionary::is_empty)
+                );
                 assert!(process.initial_call.is_some());
             })
             .expect("original pending resident");

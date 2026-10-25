@@ -17,6 +17,7 @@ pub struct DeferredMessagePublicationReservation {
     id: u64,
     message_count: usize,
     priority: bool,
+    priority_marker_scan: Option<InboxPriorityMessageMarkerScan>,
 }
 
 /// The original selected receive participating in one monitor-flush terminal.
@@ -99,6 +100,7 @@ pub struct ResidentSignalFoldPublicationReservation {
     generation: core::num::NonZeroU64,
     monitor_down: Option<ResidentMonitorDownMessageBox>,
     priority: bool,
+    priority_marker_scan: Option<InboxPriorityMessageMarkerScan>,
     root_count: usize,
 }
 
@@ -110,6 +112,38 @@ impl ResidentSignalFoldPublicationReservation {
             priority: self.priority,
             epoch: self.reservation.epoch,
         }
+    }
+
+    /// Add a checked candidate-term reference to the prepublication marker
+    /// scan. Nonpriority publications have no marker scan.
+    #[doc(hidden)]
+    pub fn observe_priority_marker_reference(&mut self, reference: [u32; 3]) {
+        if let Some(scan) = &mut self.priority_marker_scan {
+            scan.observe_internal_reference(reference);
+        }
+    }
+
+    /// Whether this reservation publishes into the priority queue.
+    #[doc(hidden)]
+    pub const fn is_priority(&self) -> bool {
+        self.priority
+    }
+}
+
+impl DeferredMessagePublicationReservation {
+    /// Add a checked candidate-term reference to the prepublication marker
+    /// scan. Nonpriority publications have no marker scan.
+    #[doc(hidden)]
+    pub fn observe_priority_marker_reference(&mut self, reference: [u32; 3]) {
+        if let Some(scan) = &mut self.priority_marker_scan {
+            scan.observe_internal_reference(reference);
+        }
+    }
+
+    /// Whether the original deferred source occupies the priority lane.
+    #[doc(hidden)]
+    pub const fn is_priority(&self) -> bool {
+        self.priority
     }
 }
 
@@ -743,6 +777,7 @@ pub(super) struct ResidentInboxPublicationCredit {
     pub(super) reservation: InboxPublicationReservation,
     pub(super) after_counts: u64,
     pub(super) final_state: InboxPublicationSnapshot,
+    pub(super) priority_marker_scan: Option<InboxPriorityMessageMarkerScan>,
 }
 
 /// Allocation-complete slot for one scheduler-built mailbox message.
@@ -779,6 +814,13 @@ impl PreparedOwnerLocalDirectMessage {
     #[doc(hidden)]
     pub fn selected_message_bookmark(&self) -> SelectedInboxMessageBookmark {
         self.reservation.selected_message_bookmark()
+    }
+
+    /// Add a checked source-term reference to the prepublication marker scan.
+    #[doc(hidden)]
+    pub fn observe_priority_marker_reference(&mut self, reference: [u32; 3]) {
+        self.reservation
+            .observe_priority_marker_reference(reference);
     }
 
     /// Consume the one-root graph-copy result into its reserved final root.
@@ -862,13 +904,14 @@ impl PreparedOwnerLocalAliasSignal<'_> {
             .publish_into(&mut root);
         let signal = target.install([root, dreamvm_term::execution_word_proof().non_value()]);
         credit.reservation.arm_postcommit();
-        let incident = inbox.publish_scheduler_resident_inbox_postcommit(
+        let (incident, priority_insert_count_units) = inbox.publish_scheduler_resident_inbox_postcommit(
             SchedulerResidentInboxPostcommitPublication {
                 kind: SchedulerResidentInboxPostcommitKind::Signal { credit, signal },
                 retirement_incident: false,
                 _thread_bound: std::marker::PhantomData,
             },
         );
+        assert_eq!(priority_insert_count_units, 0);
         assert!(!incident, "a lexical alias copy retires no imported source");
         Ok(())
     }
@@ -881,6 +924,15 @@ impl InboxMessageInsertionReservation {
         SelectedInboxMessageBookmark {
             priority: self.priority,
             epoch: self.credit.reservation.epoch,
+        }
+    }
+
+    /// Add a checked candidate-term reference to the prepublication marker
+    /// scan. Nonpriority publications have no marker scan.
+    #[doc(hidden)]
+    pub fn observe_priority_marker_reference(&mut self, reference: [u32; 3]) {
+        if let Some(scan) = &mut self.credit.priority_marker_scan {
+            scan.observe_internal_reference(reference);
         }
     }
 }
@@ -897,6 +949,16 @@ pub struct PrevalidatedResidentInboxPublication {
     priority: bool,
     from: dreamvm_resources::SelectedMessageFrom,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl PrevalidatedResidentInboxPublication {
+    /// Add a checked source-term reference to the prepublication marker scan.
+    #[doc(hidden)]
+    pub fn observe_priority_marker_reference(&mut self, reference: [u32; 3]) {
+        if let Some(scan) = &mut self.credit.priority_marker_scan {
+            scan.observe_internal_reference(reference);
+        }
+    }
 }
 
 /// Installed inbox payload owned only by the scheduler's mandatory terminal.
@@ -982,7 +1044,7 @@ pub struct PreparedSchedulerResidentInboxPostcommitPublication<'inbox> {
 impl PreparedSchedulerResidentInboxPostcommitPublication<'_> {
     /// Publish the installed message or signal without allocation or failure.
     #[doc(hidden)]
-    pub fn publish(self) -> bool {
+    pub fn publish(self) -> (bool, u64) {
         let Self { inbox, publication } = self;
         inbox.publish_scheduler_resident_inbox_postcommit(publication)
     }
@@ -1445,6 +1507,7 @@ impl PrevalidatedResidentInboxPublication {
         };
         let mut fragment_words = 0usize;
         let mut fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan> = None;
+        let mut marker_scan = credit.priority_marker_scan;
         let retirement_incident = match source {
             ResidentStagedMessageSource::NativeRecipe(recipe) => {
                 let source = ResidentStagedMessageSource::NativeRecipe(recipe.clone());
@@ -1491,12 +1554,60 @@ impl PrevalidatedResidentInboxPublication {
                     .map_err(ResidentInboxPublicationInstallFailure::Install)?;
                 let (built, _objects, _words, retirement_incident) = commit.into_parts();
                 built.publish_into(&mut payload);
+                if priority {
+                    match heap.with_term_ref(payload, |term| {
+                        term.visit_internal_refs(|reference| {
+                            if let Some(scan) = &mut marker_scan {
+                                scan.observe_internal_reference(reference);
+                            }
+                        })
+                    }) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => {
+                            return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                                failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                                message: restore_prevalidated_message(
+                                    credit, source, token, priority, from,
+                                ),
+                            });
+                        }
+                        Err(_) | Ok(Err(_)) => {
+                            return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
+                        }
+                    }
+                }
                 retirement_incident
             }
-            ResidentStagedMessageSource::SameOwner(_) => {
-                if !matches!(token, ResidentInboxMsgToken::Nil)
-                    || heap.with_term_ref(payload, |_| ()).is_err()
-                {
+            ResidentStagedMessageSource::SameOwner(arrival) => {
+                if !matches!(token, ResidentInboxMsgToken::Nil) {
+                    return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
+                }
+                if priority {
+                    match heap.with_term_ref(payload, |term| {
+                        term.visit_internal_refs(|reference| {
+                            if let Some(scan) = &mut marker_scan {
+                                scan.observe_internal_reference(reference);
+                            }
+                        })
+                    }) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => {
+                            return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                                failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                                message: restore_prevalidated_message(
+                                    credit,
+                                    ResidentStagedMessageSource::SameOwner(arrival),
+                                    token,
+                                    priority,
+                                    from,
+                                ),
+                            });
+                        }
+                        Err(_) | Ok(Err(_)) => {
+                            return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
+                        }
+                    }
+                } else if heap.with_term_ref(payload, |_| ()).is_err() {
                     return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
                 }
                 false
@@ -1506,15 +1617,23 @@ impl PrevalidatedResidentInboxPublication {
                 let owner_nil = heap.nil();
                 let mut outputs = [owner_nil; 2];
                 let root_count = 1 + usize::from(token.live_label().is_some());
-                let commit = match heap
-                    .try_install_nonmoving_incoming_message_batch_with_fragment_slot(
+                let fast_install = {
+                    let mut ref_event = |reference| {
+                        if let Some(scan) = &mut marker_scan {
+                            scan.observe_internal_reference(reference);
+                        }
+                    };
+                    heap.try_install_nonmoving_incoming_message_batch_with_fragment_slot_and_ref_events(
                         lease,
                         &mut roles,
                         |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
                         incoming_message_allocation,
                         &mut outputs[..root_count],
                         &mut reserve_fragment_slot,
-                    ) {
+                        priority.then_some(&mut ref_event as &mut dyn FnMut([u32; 3])),
+                    )
+                };
+                let commit = match fast_install {
                     Ok(Ok(Some(commit))) => commit,
                     Ok(Ok(None)) => {
                         let installer = match heap.prepare_guarded_owned_term_import_batch_install(
@@ -1572,10 +1691,23 @@ impl PrevalidatedResidentInboxPublication {
                         return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
                     }
                 };
-                        match installer
-                            .with_incoming_message_allocation(incoming_message_allocation)
-                            .install_import_batch_with_fragment_slot(&mut reserve_fragment_slot)
-                        {
+                        marker_scan = credit.priority_marker_scan;
+                        let guarded_install = {
+                            let mut ref_event = |reference| {
+                                if let Some(scan) = &mut marker_scan {
+                                    scan.observe_internal_reference(reference);
+                                }
+                            };
+                            installer
+                                .with_incoming_message_allocation(incoming_message_allocation)
+                                .install_import_batch_with_fragment_slot_and_ref_events(
+                                    &mut reserve_fragment_slot,
+                                    priority.then_some(
+                                        &mut ref_event as &mut dyn FnMut([u32; 3]),
+                                    ),
+                                )
+                        };
+                        match guarded_install {
                             Ok(commit) => commit,
                             Err(failure) => {
                                 if fragment_slot_reservation_refused.get()
@@ -1629,9 +1761,11 @@ impl PrevalidatedResidentInboxPublication {
                 }
                 fragment_words = commit.fragment_words;
                 fragment_span = commit.fragment_span;
+                credit.priority_marker_scan = marker_scan;
                 commit.retirement_incident
             }
         };
+        credit.priority_marker_scan = marker_scan;
         let publication_epoch = credit.reservation.epoch;
         credit.reservation.arm_postcommit();
         Ok(SchedulerResidentInboxPostcommitPublication {
@@ -2569,6 +2703,7 @@ impl Inbox {
             id,
             message_count,
             priority,
+            priority_marker_scan: priority.then(|| self.prepare_priority_message_marker_scan()),
         })
     }
 
@@ -2596,7 +2731,7 @@ impl Inbox {
         &mut self,
         reservation: DeferredMessagePublicationReservation,
         messages: &[ExecutionWord],
-    ) -> Option<SelectedInboxMessageBookmark> {
+    ) -> (Option<SelectedInboxMessageBookmark>, u64) {
         self.publish_deferred_message_outputs(reservation, messages, None)
     }
 
@@ -2606,16 +2741,16 @@ impl Inbox {
         reservation: DeferredMessagePublicationReservation,
         message: ExecutionWord,
         label: Option<ExecutionWord>,
-    ) -> Option<SelectedInboxMessageBookmark> {
+    ) -> (Option<SelectedInboxMessageBookmark>, u64) {
         self.publish_deferred_message_outputs(reservation, &[message], label)
     }
 
     fn publish_deferred_message_outputs(
         &mut self,
-        reservation: DeferredMessagePublicationReservation,
+        mut reservation: DeferredMessagePublicationReservation,
         messages: &[ExecutionWord],
         label: Option<ExecutionWord>,
-    ) -> Option<SelectedInboxMessageBookmark> {
+    ) -> (Option<SelectedInboxMessageBookmark>, u64) {
         assert_eq!(messages.len(), reservation.message_count);
         reservation
             .reservation
@@ -2710,6 +2845,16 @@ impl Inbox {
             );
             self.adjust_receive_for_ordinary_insertion(reservation.index + offset);
         }
+        let priority_insert_count_units = reservation
+            .priority_marker_scan
+            .take()
+            .map(|scan| self.commit_priority_message_marker_scan(scan))
+            .unwrap_or(0);
+        assert_eq!(
+            reservation.priority,
+            priority_insert_count_units != 0,
+            "deferred priority publication owns its one marker scan and insertion unit"
+        );
         let final_state = reservation.final_state;
         reservation.reservation.finish();
         self.save_ptr = final_state.save_ptr;
@@ -2723,7 +2868,7 @@ impl Inbox {
         self.signal_count = final_state.signal_count;
         self.signal_floor = final_state.signal_floor;
         self.removals = final_state.removals;
-        bookmark
+        (bookmark, priority_insert_count_units)
     }
 
     /// Reserve the exact message conversion of one resident signal marker.
@@ -2830,6 +2975,7 @@ impl Inbox {
             generation,
             monitor_down,
             priority,
+            priority_marker_scan: priority.then(|| self.prepare_priority_message_marker_scan()),
             root_count,
         })
     }
@@ -2917,10 +3063,10 @@ impl Inbox {
     /// Replace one exact signal-fold marker with its built resident message.
     pub(crate) fn publish_resident_signal_fold(
         &mut self,
-        reservation: ResidentSignalFoldPublicationReservation,
+        mut reservation: ResidentSignalFoldPublicationReservation,
         term: ExecutionWord,
         token: ResidentInboxMsgToken,
-    ) {
+    ) -> u64 {
         assert_eq!(
             reservation.root_count,
             message_gc_root_count(&token),
@@ -2976,6 +3122,16 @@ impl Inbox {
         } else {
             self.entries[reservation.index] = entry;
         }
+        let priority_insert_count_units = reservation
+            .priority_marker_scan
+            .take()
+            .map(|scan| self.commit_priority_message_marker_scan(scan))
+            .unwrap_or(0);
+        assert_eq!(
+            reservation.priority,
+            priority_insert_count_units != 0,
+            "priority publication owns its one marker scan and insertion unit"
+        );
         let final_state = reservation.final_state;
         reservation.reservation.finish();
         self.save_ptr = final_state.save_ptr;
@@ -2989,6 +3145,7 @@ impl Inbox {
         self.signal_count = final_state.signal_count;
         self.signal_floor = final_state.signal_floor;
         self.removals = final_state.removals;
+        priority_insert_count_units
     }
 
     /// Remove one exact signal-fold marker after a non-converting terminal.
@@ -3153,6 +3310,7 @@ impl Inbox {
             reservation: reservation.seal(snapshot),
             after_counts: after.0,
             final_state,
+            priority_marker_scan: priority.then(|| self.prepare_priority_message_marker_scan()),
         })
     }
 
@@ -3278,7 +3436,7 @@ impl Inbox {
         &mut self,
         reservation: InboxMessageInsertionReservation,
         roots: Box<[ExecutionWord]>,
-    ) {
+    ) -> u64 {
         let InboxMessageInsertionReservation {
             credit,
             token: token_purpose,
@@ -3304,7 +3462,7 @@ impl Inbox {
             }
             None => token,
         };
-        self.publish_reserved_message_entry(credit, priority, term, token, 0, None);
+        self.publish_reserved_message_entry(credit, priority, term, token, 0, None)
     }
 
     /// Publish one inline owner-local root into its exact preadmitted lane.
@@ -3312,7 +3470,7 @@ impl Inbox {
     pub fn publish_owner_local_direct_message(
         &mut self,
         prepared: PreparedOwnerLocalDirectMessage,
-    ) -> SelectedInboxMessageBookmark {
+    ) -> (SelectedInboxMessageBookmark, u64) {
         let PreparedOwnerLocalDirectMessage {
             reservation,
             payload,
@@ -3336,7 +3494,7 @@ impl Inbox {
         assert_eq!(root_count, 1);
         assert!(matches!(token, InboxMessageTokenPurpose::Reset));
         assert!(monitor_down.is_none());
-        self.publish_reserved_message_entry(
+        let priority_insert_count_units = self.publish_reserved_message_entry(
             credit,
             priority,
             payload,
@@ -3344,18 +3502,18 @@ impl Inbox {
             fragment_words,
             fragment_span,
         );
-        bookmark
+        (bookmark, priority_insert_count_units)
     }
 
     fn publish_reserved_message_entry(
         &mut self,
-        credit: ResidentInboxPublicationCredit,
+        mut credit: ResidentInboxPublicationCredit,
         priority: bool,
         term: ExecutionWord,
         mut token: ResidentInboxMsgToken,
         fragment_words: u32,
         fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
-    ) {
+    ) -> u64 {
         credit
             .reservation
             .validate(
@@ -3383,6 +3541,16 @@ impl Inbox {
         } else {
             self.entries.push_back(entry);
         }
+        let priority_insert_count_units = credit
+            .priority_marker_scan
+            .take()
+            .map(|scan| self.commit_priority_message_marker_scan(scan))
+            .unwrap_or(0);
+        assert_eq!(
+            priority,
+            priority_insert_count_units != 0,
+            "priority publication owns its one marker scan and insertion unit"
+        );
         self.queued_on_heap_fragment_words = self
             .queued_on_heap_fragment_words
             .saturating_add(fragment_words);
@@ -3399,6 +3567,7 @@ impl Inbox {
         self.signal_count = final_state.signal_count;
         self.signal_floor = final_state.signal_floor;
         self.removals = final_state.removals;
+        priority_insert_count_units
     }
 
     #[doc(hidden)]
@@ -4009,12 +4178,13 @@ impl Inbox {
     fn publish_scheduler_resident_inbox_postcommit(
         &mut self,
         publication: SchedulerResidentInboxPostcommitPublication,
-    ) -> bool {
+    ) -> (bool, u64) {
         let SchedulerResidentInboxPostcommitPublication {
             kind,
             retirement_incident,
             _thread_bound: _,
         } = publication;
+        let mut priority_insert_count_units = 0;
         let final_state = match kind {
             SchedulerResidentInboxPostcommitKind::Message {
                 credit,
@@ -4038,7 +4208,7 @@ impl Inbox {
                     // publication seat without applying the insertion counts.
                     credit.reservation.finish();
                     drop(entry);
-                    return retirement_incident;
+                    return (retirement_incident, 0);
                 }
                 if let (Some(service), InboxEntry::Message { token, .. }) =
                     (&self.seq_trace_generation, &mut entry)
@@ -4054,6 +4224,15 @@ impl Inbox {
                 } else {
                     self.entries.push_back(entry);
                 }
+                priority_insert_count_units = credit
+                    .priority_marker_scan
+                    .map(|scan| self.commit_priority_message_marker_scan(scan))
+                    .unwrap_or(0);
+                assert_eq!(
+                    priority,
+                    priority_insert_count_units != 0,
+                    "postcommit priority publication owns its one marker scan and insertion unit"
+                );
                 self.queued_on_heap_fragment_words = self
                     .queued_on_heap_fragment_words
                     .saturating_add(fragment_words);
@@ -4111,7 +4290,7 @@ impl Inbox {
         self.signal_count = final_state.signal_count;
         self.signal_floor = final_state.signal_floor;
         self.removals = final_state.removals;
-        retirement_incident
+        (retirement_incident, priority_insert_count_units)
     }
 
     pub(super) fn validate_resident_mailbox_await_candidate(

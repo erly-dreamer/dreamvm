@@ -4763,12 +4763,60 @@ fn selected_pdict_tail_replay_restores_the_exact_caller_owner() {
     assert!(process.call_stack.is_empty());
 }
 
-/// Preparation distinguishes replacement from insertion before reserving
-/// growth, and repeating a prepublication preparation cannot mutate the
-/// dictionary, destination, instruction position, or reductions.
+/// Preparation distinguishes replacement from insertion, and repeating a
+/// prepublication preparation cannot mutate dictionary roots or execution.
 #[cfg(target_pointer_width = "64")]
 #[test]
-fn selected_pdict_put_preparation_reserves_only_for_an_absent_key() {
+fn selected_pdict_put_preparation_retains_bucket_owner_until_commit() {
+    fn seed_dictionary(
+        process: &mut Process,
+        heap: &mut dreamvm_gc::ProcessHeap,
+        lease: &dreamvm_term::SchedulerTermLease,
+        key: i64,
+        value: i64,
+    ) {
+        let proof = dreamvm_term::execution_word_proof();
+        let key_word = proof.small(key).unwrap();
+        let hash = heap
+            .with_term_scope(|scope| scope.process_dictionary_key_hash(key_word))
+            .expect("seed key hashes in the original heap");
+        let bucket = dreamvm_term::ResidentProcessDictionary::index_for_slots(8, hash).unwrap();
+        let mut candidate = process
+            .pdict
+            .prepare_candidate(proof.nil(), 8, 1, &[bucket])
+            .expect("seed reserves one bucket");
+        let plan = dreamvm_term::PreparedTermBuildCohortPlan::build(0, |builder, _| {
+            let key = builder.small(key)?;
+            let value = builder.small(value)?;
+            let tuple = builder.tuple(&[key, value])?;
+            builder.select_cohort_results(&[tuple])
+        })
+        .unwrap()
+        .into_transaction_plan();
+        let root = heap.with_term_scope(|mut scope| {
+            let built = scope
+                .prepare_same_vm_owned_term_term_build(
+                    lease,
+                    Vec::new(),
+                    plan,
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .install()
+                .unwrap()
+                .into_parts()
+                .0;
+            let mut outputs = built.into_cohort().unwrap().into_values();
+            let mut root = scope.nil();
+            outputs.next().unwrap().publish_into(&mut root);
+            assert!(outputs.next().is_none());
+            root
+        });
+        candidate.publish_changed_root(0, root).unwrap();
+        candidate.commit(&mut process.pdict).unwrap();
+    }
+
     fn reserve_put(
         process: &mut Process,
         module: &Arc<ActivatedExecutionModule>,
@@ -4803,7 +4851,6 @@ fn selected_pdict_put_preparation_reserves_only_for_an_absent_key() {
     let module = minimal_module(vec![Instruction::Return]);
     let proof = dreamvm_term::execution_word_proof();
     let key = proof.small(47).unwrap();
-    let old = proof.small(53).unwrap();
     let new = proof.small(59).unwrap();
     let destination = proof.small(61).unwrap();
     let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
@@ -4814,17 +4861,18 @@ fn selected_pdict_put_preparation_reserves_only_for_an_absent_key() {
         dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).expect("one test process heap");
 
     let mut replacement = make_process();
-    replacement.pdict = Vec::with_capacity(1);
-    replacement.pdict.push((key, old));
-    replacement.pdict.shrink_to_fit();
+    seed_dictionary(&mut replacement, &mut heap, &lease, 47, 53);
     replacement.x_regs[4] = destination;
     let request = reserve_put(&mut replacement, &module, &bifs, key, new);
     let target = replacement
         .prepare_resident_stateless_bif(&request)
         .expect("replacement holder validates");
+    let before_roots = (0..replacement.pdict.used_slots())
+        .map(|index| replacement.pdict.bucket_root(index))
+        .collect::<Vec<_>>();
     let before = (
-        replacement.pdict.clone(),
-        replacement.pdict.capacity(),
+        replacement.pdict.used_slots(),
+        replacement.pdict.len(),
         replacement.x_regs[4],
         replacement.ip,
         replacement.fcalls,
@@ -4835,44 +4883,62 @@ fn selected_pdict_put_preparation_reserves_only_for_an_absent_key() {
             let prepared = replacement
                 .prepare_resident_process_dictionary(target, &terms)
                 .expect("existing-key preparation needs no dictionary growth");
-            assert_eq!(prepared.target.matched, Some(0));
-            assert_eq!(prepared.roots(), &[ProcessDictionaryBuildRoot::Value(0)]);
+            assert_eq!(
+                prepared.target.matched.map(|(_, position)| position),
+                Some(0)
+            );
+            assert!(prepared.target.candidate.is_none());
         }
     });
     assert_eq!(
         (
-            replacement.pdict.clone(),
-            replacement.pdict.capacity(),
+            replacement.pdict.used_slots(),
+            replacement.pdict.len(),
             replacement.x_regs[4],
             replacement.ip,
             replacement.fcalls,
         ),
         before,
     );
+    assert_eq!(
+        (0..replacement.pdict.used_slots())
+            .map(|index| replacement.pdict.bucket_root(index))
+            .collect::<Vec<_>>(),
+        before_roots,
+    );
 
-    let other_key = proof.small(67).unwrap();
     let mut insertion = make_process();
-    insertion.pdict = Vec::with_capacity(1);
-    insertion.pdict.push((other_key, old));
-    insertion.pdict.shrink_to_fit();
+    let mut insertion_heap =
+        dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).expect("one insertion heap");
+    seed_dictionary(&mut insertion, &mut insertion_heap, &lease, 67, 53);
     insertion.x_regs[4] = destination;
     let request = reserve_put(&mut insertion, &module, &bifs, key, new);
     let target = insertion
         .prepare_resident_stateless_bif(&request)
         .expect("insertion holder validates");
-    let before_dictionary = insertion.pdict.clone();
-    let before_capacity = insertion.pdict.capacity();
+    let before_dictionary = (insertion.pdict.used_slots(), insertion.pdict.len());
+    let before_roots = (0..insertion.pdict.used_slots())
+        .map(|index| insertion.pdict.bucket_root(index))
+        .collect::<Vec<_>>();
     let before_execution = (insertion.x_regs[4], insertion.ip, insertion.fcalls);
-    heap.with_term_scope(|mut scope| {
+    insertion_heap.with_term_scope(|mut scope| {
         let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
         let prepared = insertion
             .prepare_resident_process_dictionary(target, &terms)
             .expect("absent-key preparation reserves before publication");
         assert_eq!(prepared.target.matched, None);
-        assert!(prepared.roots().is_empty());
+        assert!(prepared.target.candidate.is_some());
     });
-    assert_eq!(insertion.pdict, before_dictionary);
-    assert!(insertion.pdict.capacity() > before_capacity);
+    assert_eq!(
+        (insertion.pdict.used_slots(), insertion.pdict.len()),
+        before_dictionary
+    );
+    assert_eq!(
+        (0..insertion.pdict.used_slots())
+            .map(|index| insertion.pdict.bucket_root(index))
+            .collect::<Vec<_>>(),
+        before_roots,
+    );
     assert_eq!(
         (insertion.x_regs[4], insertion.ip, insertion.fcalls),
         before_execution,

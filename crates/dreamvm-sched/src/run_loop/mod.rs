@@ -782,7 +782,7 @@ impl PendingSystemTaskGcPurpose {
 
     pub(crate) fn complete_literal_release(&mut self) {
         let Self::LiteralRelease {
-            request: Some(request),
+            request,
             copied: true,
             hibernate_reductions: Some(_),
             ..
@@ -790,10 +790,17 @@ impl PendingSystemTaskGcPurpose {
         else {
             return;
         };
-        let request = request
-            .take()
-            .expect("a completed literal copy retains its original receipt");
-        request.completion.complete();
+        let Some(request) = request.take() else {
+            return;
+        };
+        let dreamvm_process::PendingPersistentLiteralRelease {
+            source, completion, ..
+        } = request;
+        let incident = crate::process_kernel::retire_selected_send_values(source);
+        completion.complete();
+        if let Some(incident) = incident {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
     }
 }
 
@@ -1944,7 +1951,15 @@ impl SelectedNativeCrashReportEncode {
     ) -> Result<Self, ()> {
         let mut initial_call = None;
         let mut ancestors = OwnedTerm::portable_nil();
-        for &(key, value) in task.interp.process_dictionary_for_home() {
+        let dictionary = task.interp.process_dictionary_for_home();
+        let mut pairs = Vec::new();
+        pairs.try_reserve_exact(dictionary.len()).map_err(|_| ())?;
+        heap.visit_process_dictionary_pairs(dictionary, |_, key, value| {
+            pairs.push((key, value));
+            Ok::<_, core::convert::Infallible>(())
+        })
+        .map_err(|_| ())?;
+        for (key, value) in pairs {
             let name = heap
                 .with_term_ref(key, |term| {
                     let Some(index) = term.atom_registry_index() else {

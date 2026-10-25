@@ -313,6 +313,18 @@ async BIF. A parked native mailbox await retains watched references, deadline,
 module and resume offset together. Signal interruption and fatal-exit handling
 belong to the scheduler's parked-service contract.
 
+## Process dictionary
+
+The process dictionary moves unchanged between the interpreted task and its
+native Process home. It owns actual heap tuple and collision-cons roots under
+that process's original heap. Point BIFs hash the key and read one bucket;
+`get/0`, `get_keys/0`, value filtering and `erase/0` traverse the full owner.
+`get/0` copies key/value tuples because future `put/2` may update private
+ones. `erase/0` transfers the original tuples into its result only after the
+dictionary owner clears. New bucket heads and the BIF result are built as one
+fallible cohort, with source pins retained across complete-root collection.
+The owner and holder publish only after the build and route checks succeed.
+
 ## Hibernate lifecycle
 
 `hibernate/0` preserves the caller stack and higher-order continuation, makes

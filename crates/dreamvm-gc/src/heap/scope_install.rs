@@ -518,6 +518,41 @@ impl ProcessTermScope<'_> {
         Result<Option<ProcessRegionOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>,
         dreamvm_term::OwnedTermImportBatchPreparationRejection<ResolveError>,
     > {
+        self.try_install_nonmoving_incoming_message_batch_with_fragment_slot_and_ref_events(
+            lease,
+            owned,
+            resolve_atom,
+            allocation,
+            output_slots,
+            reserve_fragment_slot,
+            None,
+        )
+    }
+
+    /// Observe ordinary internal references in the incoming payload when needed.
+    ///
+    /// Events belong to a caller-owned provisional scan, committed only with
+    /// mailbox publication. `None` preserves the ordinary copy fast path.
+    ///
+    /// # Errors
+    /// Returns original source or prepublication copy refusal.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub fn try_install_nonmoving_incoming_message_batch_with_fragment_slot_and_ref_events<
+        ResolveError,
+    >(
+        &mut self,
+        lease: &SchedulerTermLease,
+        owned: &mut Option<Vec<OwnedTerm>>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
+        allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
+        output_slots: &mut [ExecutionWord],
+        reserve_fragment_slot: impl FnMut() -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
+    ) -> Result<
+        Result<Option<ProcessRegionOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>,
+        dreamvm_term::OwnedTermImportBatchPreparationRejection<ResolveError>,
+    > {
         if owned.as_ref().map_or(0, Vec::len) != output_slots.len() {
             return Ok(Ok(None));
         }
@@ -527,17 +562,30 @@ impl ProcessTermScope<'_> {
             return Ok(Ok(None));
         }
         let base = self.policy.region_set_binary_vheap_base();
-        let installed = self
-            .region
-            .owner_mut()
-            .try_install_same_vm_incoming_message_batch_with_fragment_slot(
-                lease,
-                owned,
-                resolve_atom,
-                allocation,
-                base,
-                reserve_fragment_slot,
-            )?;
+        let installed = if let Some(ref_events) = ref_events {
+            self.region
+                .owner_mut()
+                .try_install_same_vm_incoming_message_batch_with_fragment_slot_and_ref_events(
+                    lease,
+                    owned,
+                    resolve_atom,
+                    allocation,
+                    base,
+                    reserve_fragment_slot,
+                    ref_events,
+                )?
+        } else {
+            self.region
+                .owner_mut()
+                .try_install_same_vm_incoming_message_batch_with_fragment_slot(
+                    lease,
+                    owned,
+                    resolve_atom,
+                    allocation,
+                    base,
+                    reserve_fragment_slot,
+                )?
+        };
         match installed {
             Ok(Some(commit)) => {
                 debug_assert!(commit.rewritten_existing_roots.is_none());
@@ -1022,23 +1070,53 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
         self,
         reserve_fragment_slot: impl FnMut() -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
     ) -> Result<ProcessRegionOwnedTermCohortInstallCommit, RegionSetFragmentInstallFailure> {
+        self.install_import_batch_with_fragment_slot_and_ref_events(reserve_fragment_slot, None)
+    }
+
+    /// Observe incoming payload references before the same atomic heap commit.
+    ///
+    /// A provisional caller scan may observe fitting and fallback attempts;
+    /// its mailbox effect must wait for successful publication. With `None`,
+    /// the existing import does no reference-probe traversal.
+    ///
+    /// # Errors
+    /// Returns original source, reservation or destination refusal.
+    #[doc(hidden)]
+    pub fn install_import_batch_with_fragment_slot_and_ref_events(
+        self,
+        reserve_fragment_slot: impl FnMut() -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
+    ) -> Result<ProcessRegionOwnedTermCohortInstallCommit, RegionSetFragmentInstallFailure> {
         let Self {
             mut inner,
             prepared,
             output_slots,
         } = self;
         let base = inner.heap.policy.region_set_binary_vheap_base();
-        let commit = inner
-            .heap
-            .region
-            .owner_mut()
-            .install_prepared_same_vm_owned_term_import_batch_with_fragment_slot(
-                inner.lease,
-                inner.root_words,
-                prepared,
-                base,
-                reserve_fragment_slot,
-            )?;
+        let commit =
+            if let Some(ref_events) = ref_events {
+                inner.heap.region.owner_mut()
+                .install_prepared_same_vm_owned_term_import_batch_with_fragment_slot_and_ref_events(
+                    inner.lease,
+                    inner.root_words,
+                    prepared,
+                    base,
+                    reserve_fragment_slot,
+                    ref_events,
+                )?
+            } else {
+                inner
+                    .heap
+                    .region
+                    .owner_mut()
+                    .install_prepared_same_vm_owned_term_import_batch_with_fragment_slot(
+                        inner.lease,
+                        inner.root_words,
+                        prepared,
+                        base,
+                        reserve_fragment_slot,
+                    )?
+            };
         let fragment_words = if commit.report.placed_in_fragment {
             commit.report.imported_allocation_words
         } else {

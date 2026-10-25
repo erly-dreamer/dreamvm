@@ -140,7 +140,8 @@ impl ResidentProcessDictionary {
     ) -> Result<ResidentProcessDictionaryCandidate, ResidentProcessDictionaryCandidateRejection>
     {
         use ResidentProcessDictionaryCandidateRejection as Rejection;
-        if next_slots != 0 && next_slots < 8
+        if next_slots == 0 && next_entries != 0
+            || next_slots != 0 && next_slots < 8
             || next_slots > Self::MAX_USED_SLOTS
             || next_entries > usize::MAX / 2
         {
@@ -542,5 +543,52 @@ impl RegionSetOwner {
             .ok_or(ResidentProcessDictionaryReadError::Malformed)?;
         core.direct_mut(space).words[start + 1] = ObjectStorageWord::execution(successor);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_hash_growth_moves_only_the_next_split_bucket() {
+        for slots in 8_usize..128 {
+            let base = 1usize << (usize::BITS - 1 - slots.leading_zeros());
+            let split = slots - base;
+            for hash in 0..2048 {
+                let before = ResidentProcessDictionary::index_for_slots(slots, hash).unwrap();
+                let after = ResidentProcessDictionary::index_for_slots(slots + 1, hash).unwrap();
+                assert!(before < slots);
+                assert!(after < slots + 1);
+                if before != after {
+                    assert_eq!(before, split);
+                    assert_eq!(after, slots);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_history_retains_slots_until_erase_all_and_stale_candidates_refuse() {
+        let nil = ExecutionWord::nil();
+        let mut dictionary = ResidentProcessDictionary::default();
+        let initial = dictionary.prepare_candidate(nil, 8, 0, &[]).unwrap();
+        initial.commit(&mut dictionary).unwrap();
+        let stale = dictionary.prepare_candidate(nil, 8, 0, &[]).unwrap();
+        let grown = dictionary.prepare_candidate(nil, 9, 0, &[]).unwrap();
+        grown.commit(&mut dictionary).unwrap();
+        assert_eq!(dictionary.used_slots(), 9);
+        assert!(dictionary.is_empty());
+        assert_eq!(
+            stale.ready_for(&dictionary),
+            Err(ResidentProcessDictionaryCandidateRejection::Stale)
+        );
+
+        let retained = dictionary.prepare_candidate(nil, 8, 0, &[]).unwrap();
+        retained.commit(&mut dictionary).unwrap();
+        assert_eq!(dictionary.used_slots(), 8);
+        let cleared = dictionary.prepare_candidate(nil, 0, 0, &[]).unwrap();
+        cleared.commit(&mut dictionary).unwrap();
+        assert_eq!(dictionary.used_slots(), 0);
     }
 }

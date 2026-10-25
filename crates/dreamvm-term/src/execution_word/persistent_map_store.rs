@@ -2872,9 +2872,11 @@ impl CanonicalFragmentMapSchedule {
             });
 
             let projection = backing.structural_map_projection(map)?;
-            for pair in 0..projection.pair_count() {
-                let (key, value) = projection
-                    .pair(pair)
+            let pair_count = projection.pair_count();
+            let mut pairs = projection.cursor()?;
+            for _ in 0..pair_count {
+                let (key, value) = pairs
+                    .next_pair(backing)?
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                 for word in [key, value] {
                     match word.decode()? {
@@ -2897,6 +2899,9 @@ impl CanonicalFragmentMapSchedule {
                         }
                     }
                 }
+            }
+            if pairs.next_pair(backing)?.is_some() {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
             }
         }
         if internal_root_seen.iter().any(|seen| !seen) {
@@ -16935,9 +16940,11 @@ fn prepare_unreported_canonical_fragment_map_schedule(
             let mut work = SemanticWork::default();
             for map in 0..plan.maps.len() {
                 let projection = backing.structural_map_projection(plan.maps[map])?;
-                for index in 0..projection.pair_count() {
-                    let key = projection
-                        .pair(index)
+                let pair_count = projection.pair_count();
+                let mut pairs = projection.cursor()?;
+                for index in 0..pair_count {
+                    let key = pairs
+                        .next_pair(backing)?
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
                         .0;
                     let source = FragmentMapSemanticSource::new(
@@ -16958,6 +16965,9 @@ fn prepare_unreported_canonical_fragment_map_schedule(
                     {
                         consume(plan.maps[map], index, MapKeyHash64::from_raw(hash))?;
                     }
+                }
+                if pairs.next_pair(backing)?.is_some() {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
                 }
             }
             work

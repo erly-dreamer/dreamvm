@@ -1353,6 +1353,18 @@ impl RegionSetOwner {
                                             ..
                                         }
                                     ) | (
+                                        FragmentObjectShape::FlatMap,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Boxed,
+                                            ..
+                                        }
+                                    ) | (
+                                        FragmentObjectShape::HamtMap,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Boxed,
+                                            ..
+                                        }
+                                    ) | (
                                         FragmentObjectShape::FlatMap
                                             | FragmentObjectShape::HamtMap
                                             | FragmentObjectShape::Fun,
@@ -1427,14 +1439,15 @@ impl RegionSetOwner {
             }
             copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
             faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
-            let (mut tail, starts, exported) = Self::prepare_direct_fragment_tail(
-                &source,
-                &sources,
-                &plans,
-                next_direct,
-                root_count,
-                &copy_faults,
-            )?;
+            let (mut tail, starts, private_map_starts, exported) =
+                Self::prepare_direct_fragment_tail(
+                    &source,
+                    &sources,
+                    &plans,
+                    next_direct,
+                    root_count,
+                    &copy_faults,
+                )?;
             for (output, role) in outputs.iter_mut().zip(roles.iter()) {
                 if let PreparedModuleLiteralValueBatchRole::SharedRoot { source, root } = role {
                     let plan = plans
@@ -1477,16 +1490,22 @@ impl RegionSetOwner {
                 })?;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
             self.reserve_selected_literal_origin_append(literal_origins.len(), &mut charge)?;
-            Ok(Some((Some((tail, starts, literal_origins)), outputs)))
+            Ok(Some((
+                Some((tail, starts, private_map_starts, literal_origins)),
+                outputs,
+            )))
         })();
         match attempt {
             Ok(Some((publication, outputs))) => {
-                if let Some((tail, starts, literal_origins)) = publication
+                if let Some((tail, starts, private_map_starts, literal_origins)) = publication
                     && let Err((rejection, retirement_incident)) = self
                         .commit_prepared_term_tail_with_origin_append(
                             PreparedTermBuildTail {
                                 placement: HeapObjectPlacement::Heap,
-                                starts: PreparedTermTailStarts::Borrowed(&starts),
+                                starts: PreparedTermTailStarts::Fragment {
+                                    shapes: &starts,
+                                    private_map_starts: &private_map_starts,
+                                },
                                 ..tail
                             },
                             None,
@@ -1627,6 +1646,7 @@ impl RegionSetOwner {
             binary_base,
             faults,
             None,
+            None,
         ))
     }
 
@@ -1672,6 +1692,7 @@ impl RegionSetOwner {
             binary_base,
             OwnedTermImportBatchFaultSelector::default(),
             None,
+            None,
         ))
     }
 
@@ -1708,6 +1729,47 @@ impl RegionSetOwner {
             binary_base,
             OwnedTermImportBatchFaultSelector::default(),
             Some(&mut reserve_fragment_slot),
+            None,
+        ))
+    }
+
+    /// Copy one incoming message while reporting each checked internal
+    /// reference encountered by the same semantic discovery walk.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "source preparation and copy refusal preserve distinct original errors"
+    )]
+    pub fn try_install_same_vm_incoming_message_batch_with_fragment_slot_and_ref_events<
+        ResolveError,
+    >(
+        &mut self,
+        lease: &SchedulerTermLease,
+        owned: &mut Option<Vec<OwnedTerm>>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
+        allocation: Option<RegionSetIncomingMessageAllocation>,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        mut reserve_fragment_slot: impl FnMut() -> Result<(), RegionSetTermBuildRejection>,
+        ref_event: &mut dyn FnMut([u32; 3]),
+    ) -> Result<
+        Result<Option<RegionSetOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>,
+        OwnedTermImportBatchPreparationRejection<ResolveError>,
+    > {
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch_borrowed(
+            owned
+                .as_ref()
+                .expect("the original message batch remains owned"),
+            resolve_atom,
+        )?
+        .with_incoming_message_allocation(allocation);
+        Ok(self.try_install_prepared_owned_term_import_batch(
+            lease,
+            owned,
+            prepared,
+            binary_base,
+            OwnedTermImportBatchFaultSelector::default(),
+            Some(&mut reserve_fragment_slot),
+            Some(ref_event),
         ))
     }
 
@@ -1721,6 +1783,7 @@ impl RegionSetOwner {
         mut reserve_fragment_slot: Option<
             &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
         >,
+        mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
     ) -> Result<Option<RegionSetOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>
     {
         fn reject_pretransit_sources(
@@ -1823,7 +1886,19 @@ impl RegionSetOwner {
                 {
                     return Ok(None);
                 }
-                let mut plan = FragmentCopyPlan::prepare_qualified(
+                let payload_ordinal = incoming_message_copy.and_then(|message| {
+                    message
+                        .payload
+                        .and_then(|(source, root)| (source == index).then_some(root))
+                });
+                let payload_root = payload_ordinal
+                    .map(|root| {
+                        fragment
+                            .resolve_root(root)
+                            .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)
+                    })
+                    .transpose()?;
+                let mut plan = FragmentCopyPlan::prepare_qualified_with_ref_events(
                     fragment,
                     next_direct,
                     next_descriptor,
@@ -1832,16 +1907,19 @@ impl RegionSetOwner {
                     &lease.vm_identity_domain(),
                     false,
                     (!plans.is_empty()).then_some((&sources[..index], &plans)),
+                    payload_root,
+                    if payload_root.is_some() {
+                        ref_events.take()
+                    } else {
+                        None
+                    },
                 )?;
                 if let Some(message) = incoming_message_copy {
-                    let payload_root = message
-                        .payload
-                        .and_then(|(source, root)| (source == index).then_some(root));
                     if !plan.expand_direct_message_occurrences(
                         fragment,
                         next_direct,
                         next_descriptor,
-                        payload_root,
+                        payload_ordinal,
                     )? {
                         return Ok(None);
                     }
@@ -1888,6 +1966,18 @@ impl RegionSetOwner {
                                         FragmentObjectShape::Cons,
                                         FragmentCopyPlacement::Direct {
                                             kind: DirectKind::Cons,
+                                            ..
+                                        }
+                                    ) | (
+                                        FragmentObjectShape::FlatMap,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Boxed,
+                                            ..
+                                        }
+                                    ) | (
+                                        FragmentObjectShape::HamtMap,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Boxed,
                                             ..
                                         }
                                     ) | (
@@ -1949,14 +2039,15 @@ impl RegionSetOwner {
             }
             copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
             faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
-            let (mut tail, starts, exported) = Self::prepare_direct_fragment_tail(
-                &source,
-                &sources,
-                &plans,
-                next_direct,
-                root_count,
-                &copy_faults,
-            )?;
+            let (mut tail, starts, private_map_starts, exported) =
+                Self::prepare_direct_fragment_tail(
+                    &source,
+                    &sources,
+                    &plans,
+                    next_direct,
+                    root_count,
+                    &copy_faults,
+                )?;
             if let Some(message) = incoming_message_copy {
                 tail.placement =
                     message
@@ -2042,6 +2133,7 @@ impl RegionSetOwner {
                 tail,
                 fragment_span,
                 starts,
+                private_map_starts,
                 outputs,
                 imported_allocation_words,
                 root_count,
@@ -2052,12 +2144,16 @@ impl RegionSetOwner {
                 tail,
                 fragment_span,
                 starts,
+                private_map_starts,
                 outputs,
                 imported_allocation_words,
                 root_count,
             ))) => {
                 let tail = PreparedTermBuildTail {
-                    starts: PreparedTermTailStarts::Borrowed(&starts),
+                    starts: PreparedTermTailStarts::Fragment {
+                        shapes: &starts,
+                        private_map_starts: &private_map_starts,
+                    },
                     ..tail
                 };
                 let placement = tail.placement;
@@ -3002,6 +3098,18 @@ impl RegionSetOwner {
                                             ..
                                         }
                                     ) | (
+                                        FragmentObjectShape::FlatMap,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Boxed,
+                                            ..
+                                        }
+                                    ) | (
+                                        FragmentObjectShape::HamtMap,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Boxed,
+                                            ..
+                                        }
+                                    ) | (
                                         FragmentObjectShape::FlatMap
                                             | FragmentObjectShape::HamtMap
                                             | FragmentObjectShape::Fun,
@@ -3089,14 +3197,15 @@ impl RegionSetOwner {
             }
             copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
             faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
-            let (mut tail, literal_starts, exported) = Self::prepare_direct_fragment_tail(
-                &source,
-                &sources,
-                &plans,
-                next_direct,
-                root_count,
-                &copy_faults,
-            )?;
+            let (mut tail, literal_starts, private_map_starts, exported) =
+                Self::prepare_direct_fragment_tail(
+                    &source,
+                    &sources,
+                    &plans,
+                    next_direct,
+                    root_count,
+                    &copy_faults,
+                )?;
             tail.words
                 .try_reserve_exact(plan.direct_words)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -3245,6 +3354,7 @@ impl RegionSetOwner {
             Ok(Some((
                 tail,
                 starts,
+                private_map_starts,
                 exported_root,
                 literal_origins,
                 constructed_objects,
@@ -3255,6 +3365,7 @@ impl RegionSetOwner {
             Ok(Some((
                 tail,
                 starts,
+                private_map_starts,
                 exported_root,
                 literal_origins,
                 constructed_objects,
@@ -3264,7 +3375,10 @@ impl RegionSetOwner {
                     .commit_prepared_term_tail_with_origin_append(
                         PreparedTermBuildTail {
                             placement: HeapObjectPlacement::Heap,
-                            starts: PreparedTermTailStarts::Borrowed(&starts),
+                            starts: PreparedTermTailStarts::Fragment {
+                                shapes: &starts,
+                                private_map_starts: &private_map_starts,
+                            },
                             ..tail
                         },
                         None,
@@ -3820,6 +3934,7 @@ impl RegionSetOwner {
             binary_vheap_base,
             OwnedTermImportBatchFaultSelector::default(),
             None,
+            None,
         )
     }
 
@@ -3843,6 +3958,30 @@ impl RegionSetOwner {
             binary_vheap_base,
             OwnedTermImportBatchFaultSelector::default(),
             Some(&mut reserve_fragment_slot),
+            None,
+        )
+    }
+
+    /// Import an ordered owned-term cohort and report local reference values
+    /// visited by the same semantic Fragment discovery traversal.
+    #[doc(hidden)]
+    pub fn install_prepared_same_vm_owned_term_import_batch_with_fragment_slot_and_ref_events(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        prepared: PreparedOwnedTermImportBatch,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        mut reserve_fragment_slot: impl FnMut() -> Result<(), RegionSetTermBuildRejection>,
+        ref_event: &mut dyn FnMut([u32; 3]),
+    ) -> Result<RegionSetOwnedTermCohortInstallCommit, RegionSetFragmentInstallFailure> {
+        self.install_prepared_same_vm_owned_term_import_batch_inner(
+            lease,
+            existing_roots,
+            prepared,
+            binary_vheap_base,
+            OwnedTermImportBatchFaultSelector::default(),
+            Some(&mut reserve_fragment_slot),
+            Some(ref_event),
         )
     }
 
@@ -3862,6 +4001,7 @@ impl RegionSetOwner {
             binary_vheap_base,
             OwnedTermImportBatchFaultSelector::selected(fault),
             None,
+            None,
         )
     }
 
@@ -3877,6 +4017,7 @@ impl RegionSetOwner {
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         faults: OwnedTermImportBatchFaultSelector,
         reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
+        mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
     ) -> Result<RegionSetOwnedTermCohortInstallCommit, RegionSetFragmentInstallFailure> {
         fn reject_pretransit_sources(
             shared: Box<[PreparedSharedOwnedTermImport]>,
@@ -4083,7 +4224,7 @@ impl RegionSetOwner {
                 .iter()
                 .filter(|role| matches!(role, PreparedOwnedTermImportRole::SharedRoot { .. }))
                 .count();
-            match owner.install_multi_fragment_copy_with_output_with_fragment_slot(
+            match owner.install_multi_fragment_copy_with_output_with_fragment_slot_and_ref_events(
                 lease,
                 existing_roots,
                 transits,
@@ -4094,6 +4235,7 @@ impl RegionSetOwner {
                 binary_vheap_base,
                 &faults,
                 reserve_fragment_slot,
+                ref_events,
             ) {
                 Ok(success) => {
                     for (output, role) in outputs.iter_mut().zip(roles.iter()) {

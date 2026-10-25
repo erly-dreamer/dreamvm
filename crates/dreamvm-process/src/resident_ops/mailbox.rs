@@ -2528,7 +2528,7 @@ pub(super) fn take_native_mailbox_message_owned_from(
                                 dictionary_roles: Vec::new(),
                             },
                         )));
-                    }
+                    };
                     let mut roots = Vec::new();
                     roots
                         .try_reserve_exact(

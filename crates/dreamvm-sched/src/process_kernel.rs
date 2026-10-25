@@ -62,6 +62,8 @@ mod file_device;
 mod flight;
 mod introspect;
 mod kernel;
+#[cfg(feature = "beam")]
+pub(crate) use kernel::SelectedSignalDrainOutcome;
 mod lease;
 mod mailbox_await;
 mod mailbox_publication;

@@ -7686,11 +7686,9 @@ impl ProcessState {
                 if self.pid_directory.directory_generation(target.pid())
                     == Some(target.generation())
                 {
-                    return PreparedLiteralReleaseRoute::Ready(
-                        PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::OwnerLocal(
-                            target.pid().clone(),
-                        )),
-                    );
+                    return PreparedLiteralReleaseRoute::Ready(PreparedResidentDeliveryRoute(
+                        PreparedResidentDeliveryTarget::OwnerLocal(target.pid().clone()),
+                    ));
                 }
                 return if target.is_dead() {
                     PreparedLiteralReleaseRoute::Dead
@@ -7708,9 +7706,9 @@ impl ProcessState {
             }
         };
         match self.prepare_selected_resolved_publication_route(route, false) {
-            Ok(Some(route)) => PreparedLiteralReleaseRoute::Ready(
-                PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::Routed(route)),
-            ),
+            Ok(Some(route)) => PreparedLiteralReleaseRoute::Ready(PreparedResidentDeliveryRoute(
+                PreparedResidentDeliveryTarget::Routed(route),
+            )),
             Ok(None) | Err(_) => {
                 if target.is_dead() {
                     PreparedLiteralReleaseRoute::Dead
@@ -14248,11 +14246,9 @@ impl ReservedProcess {
             ))
         })?;
         const INITIAL_SLOTS: usize = 8;
-        let ancestors_bucket = dreamvm_term::ResidentProcessDictionary::index_for_slots(
-            INITIAL_SLOTS,
-            ancestors_hash,
-        )
-        .ok_or(())?;
+        let ancestors_bucket =
+            dreamvm_term::ResidentProcessDictionary::index_for_slots(INITIAL_SLOTS, ancestors_hash)
+                .ok_or(())?;
         let initial_call_bucket = dreamvm_term::ResidentProcessDictionary::index_for_slots(
             INITIAL_SLOTS,
             initial_call_hash,
@@ -14276,47 +14272,48 @@ impl ReservedProcess {
                 .prepare_candidate(proof.nil(), INITIAL_SLOTS, 2, &changed_buckets)
                 .map_err(|_| ())?
         };
-        let mut bucket_roots = Vec::new();
-        bucket_roots
-            .try_reserve_exact(changed_buckets.len())
-            .map_err(|_| ())?;
-        bucket_roots.resize(changed_buckets.len(), proof.nil());
-        let plan = dreamvm_term::PreparedTermBuildPlan::build(owned.len(), |builder, roots| {
-            let ancestors = if let Some((pid, name)) = parent_identity {
-                let parent = if let Some(name) = name {
-                    builder.atom(name)?
+        let plan =
+            dreamvm_term::PreparedTermBuildCohortPlan::build(owned.len(), |builder, roots| {
+                let ancestors = if let Some((pid, name)) = parent_identity {
+                    let parent = if let Some(name) = name {
+                        builder.atom(name)?
+                    } else {
+                        builder.pid(pid)?
+                    };
+                    let inherited =
+                        builder.existing(roots.first().ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                    builder.cons(parent, inherited)?
                 } else {
-                    builder.pid(pid)?
+                    builder.nil()?
                 };
-                let inherited = builder.existing(
-                    roots
-                        .first()
-                        .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                )?;
-                builder.cons(parent, inherited)?
-            } else {
-                builder.nil()?
-            };
-            let key_ancestors = builder.atom(erly_symbols::Atom::known("$ancestors"))?;
-            let key_initial = builder.atom(erly_symbols::Atom::known("$initial_call"))?;
-            let module = builder.atom(erly_symbols::Atom::known("dreamvm_native"))?;
-            let function = builder.atom(erly_symbols::Atom::known(native_type))?;
-            let arity = builder.small(0)?;
-            let initial = builder.tuple(&[module, function, arity])?;
-            let ancestors_entry = builder.tuple(&[key_ancestors, ancestors])?;
-            let initial_call_entry = builder.tuple(&[key_initial, initial])?;
-            let result = if ancestors_bucket == initial_call_bucket {
-                let tail = builder.cons(initial_call_entry, builder.nil()?)?;
-                let collision = builder.cons(ancestors_entry, tail)?;
-                builder.tuple(&[collision])?
-            } else if ancestors_bucket < initial_call_bucket {
-                builder.tuple(&[ancestors_entry, initial_call_entry])?
-            } else {
-                builder.tuple(&[initial_call_entry, ancestors_entry])?
-            };
-            builder.select_result(result)
-        })
-        .map_err(|_| ())?;
+                let key_ancestors = builder.atom(erly_symbols::Atom::known("$ancestors"))?;
+                let key_initial = builder.atom(erly_symbols::Atom::known("$initial_call"))?;
+                let module = builder.atom(erly_symbols::Atom::known("dreamvm_native"))?;
+                let function = builder.atom(erly_symbols::Atom::known(native_type))?;
+                let arity = builder.small(0)?;
+                let initial = builder.tuple(&[module, function, arity])?;
+                let ancestors_entry = builder.tuple(&[key_ancestors, ancestors])?;
+                let initial_call_entry = builder.tuple(&[key_initial, initial])?;
+                let mut bucket_roots = Vec::new();
+                bucket_roots
+                    .try_reserve_exact(changed_buckets.len())
+                    .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+                if ancestors_bucket == initial_call_bucket {
+                    let nil = builder.nil()?;
+                    let tail = builder.cons(initial_call_entry, nil)?;
+                    let collision = builder.cons(ancestors_entry, tail)?;
+                    bucket_roots.push(collision);
+                } else if ancestors_bucket < initial_call_bucket {
+                    bucket_roots.extend([ancestors_entry, initial_call_entry]);
+                } else {
+                    bucket_roots.extend([initial_call_entry, ancestors_entry]);
+                }
+                builder.select_cohort_results(&bucket_roots)
+            })
+            .map_err(|_| ())?
+            .into_transaction_plan();
         heap.with_term_scope(|mut scope| {
             let commit = scope
                 .prepare_same_vm_owned_term_term_build(
@@ -14335,22 +14332,26 @@ impl ReservedProcess {
             if incident {
                 return Err(());
             }
-            scope
-                .unpack_built_tuple_into(built, &mut bucket_roots)
-                .map_err(|_| ())
+            if built.cohort_len() != Some(changed_buckets.len()) {
+                return Err(());
+            }
+            let mut outputs = built.into_cohort().map_err(|_| ())?.into_values();
+            for ordinal in 0..candidate.changed_bucket_count() {
+                let mut root = scope.nil();
+                outputs.next().ok_or(())?.publish_into(&mut root);
+                candidate
+                    .publish_changed_root(ordinal, root)
+                    .map_err(|_| ())?;
+            }
+            if outputs.next().is_some() {
+                return Err(());
+            }
+            let dictionary = process
+                .native_process_dictionary_mut()
+                .expect("native dictionary storage remains preadmitted");
+            candidate.ready_for(dictionary).map_err(|_| ())?;
+            candidate.commit(dictionary).map_err(|_| ())
         })?;
-        for (ordinal, root) in bucket_roots.into_iter().enumerate() {
-            candidate
-                .publish_changed_root(ordinal, root)
-                .map_err(|_| ())?;
-        }
-        candidate
-            .commit(
-                process
-                    .native_process_dictionary_mut()
-                    .expect("native dictionary storage remains preadmitted"),
-            )
-            .map_err(|_| ())?;
         process.parent = native_parent;
         Ok(())
     }

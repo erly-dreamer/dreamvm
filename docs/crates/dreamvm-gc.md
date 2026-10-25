@@ -127,7 +127,7 @@ the complete moving inventory.
 Each process owns one `ProcessHeap`. Only its scheduler owner may mutate or
 collect it. Selected collection receives the scheduler's complete mutable
 `ExecutionWord` inventory. The inventory includes registers, stack slots,
-dictionary entries, mailbox and signal payloads, exceptions, continuations,
+dictionary bucket roots, mailbox and signal payloads, exceptions, continuations,
 and pending runtime terms. `ExecutionWord` is a storage word; the heap and its
 lexical scope remain the sole projection and mutation authority.
 
@@ -215,6 +215,11 @@ The selected `Rootset` stores mutable `ExecutionWord` slots. The scheduler's
 typed `RootInventory` is the sole classification authority and supplies the
 complete category-major inventory to the stopped heap transaction. An
 `ExecutionWord` is inert storage, not graph ownership or projection authority.
+The scoped dictionary reader walks only the selected hash bucket for point
+operations and all buckets for list results and introspection. Its private
+tuple replacement and collision unlink forward through the original heap's
+exclusive RegionSet loan; a moving build retains exact source pins and
+publishes the changed bucket heads with the result in one cohort.
 Owner-replacing installs retain the inventory's semantic refresh beside those
 slots. Their common rewrite terminal first publishes every rewritten root and
 then refreshes retained map, query, lexical, and yielding workspaces under the

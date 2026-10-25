@@ -5,7 +5,7 @@
 %% Both paths pin exact dictionary equality: integer and float keys are
 %% distinct, and get_keys/1 compares values without numeric coercion.
 -module(selected_process_dictionary).
--export([run/0, run/1, run_direct/0]).
+-export([run/0, run/1, run_direct/0, run_graph/0, run_graph/1]).
 
 run() ->
     run(erlang).
@@ -60,16 +60,81 @@ run_direct() ->
 
     undefined = put(k, v1),
     v1 = put(k, v2),
-    [{1, one}, {k, v2}, {value_key, 1}] = sort(get()),
+    v2 = put(k, {nested, [a, b]}),
+    Snapshot = get(),
+    {nested, [a, b]} = put(k, {updated, [c, d]}),
+    true = has_pair({k, {nested, [a, b]}}, Snapshot),
+    [{1, one}, {k, {updated, [c, d]}}, {value_key, 1}] = sort(get()),
     [1, k, value_key] = sort(get_keys()),
 
-    v2 = erase(k),
+    {updated, [c, d]} = erase(k),
     undefined = erase(k),
     [{1, one}, {value_key, 1}] = sort(erase()),
     undefined = get(1),
     [] = get(),
     [] = get_keys(),
     ok.
+
+%% Exercise private tuple ownership across get/0 copying, erase/0 transfer,
+%% non-immediate replacement, collision chains, resizing, and heap collection.
+run_graph() ->
+    run_graph(erlang).
+
+run_graph(M) ->
+    Key = {compound, [a, b]},
+    Binary = <<0:2048>>,
+    undefined = apply(M, put, [Key, Binary]),
+    Binary = apply(M, put, [Key, {first, [c, d]}]),
+    Snapshot = apply(M, get, []),
+    true = has_pair({Key, {first, [c, d]}}, Snapshot),
+    {first, [c, d]} = apply(M, put, [Key, {second, [e, f]}]),
+    true = has_pair({Key, {first, [c, d]}}, Snapshot),
+
+    ok = fill(M, 40),
+    ok = check(M, 40),
+    400 = count(churn(400, [])),
+    ok = check(M, 40),
+    true = has_pair({Key, {first, [c, d]}}, Snapshot),
+    {second, [e, f]} = apply(M, get, [Key]),
+    ok = drain(M, 40),
+    {value, 1, [1, 2]} = apply(M, get, [{bucket, 1}]),
+    {value, 2, [2, 3]} = apply(M, get, [{bucket, 2}]),
+
+    Removed = apply(M, erase, []),
+    true = has_pair({Key, {second, [e, f]}}, Removed),
+    true = has_pair({{bucket, 1}, {value, 1, [1, 2]}}, Removed),
+    [] = apply(M, get_keys, []),
+    undefined = apply(M, put, [Key, fresh]),
+    true = has_pair({Key, {second, [e, f]}}, Removed),
+    fresh = apply(M, erase, [Key]),
+    ok.
+
+fill(_, 0) -> ok;
+fill(M, N) ->
+    undefined = apply(M, put, [{bucket, N}, {value, N, [N, N + 1]}]),
+    fill(M, N - 1).
+
+check(_, 0) -> ok;
+check(M, N) ->
+    Next = N + 1,
+    {value, N, [N, Next]} = apply(M, get, [{bucket, N}]),
+    check(M, N - 1).
+
+drain(_, 2) -> ok;
+drain(M, N) ->
+    Next = N + 1,
+    {value, N, [N, Next]} = apply(M, erase, [{bucket, N}]),
+    drain(M, N - 1).
+
+churn(0, Acc) -> Acc;
+churn(N, Acc) -> churn(N - 1, [{N, [N, N]} | Acc]).
+
+count([]) -> 0;
+count([_ | Tail]) -> 1 + count(Tail).
+
+has_pair(Pair, [Head | _]) when Pair =:= Head -> true;
+has_pair(Pair, [_ | Tail]) -> has_pair(Pair, Tail);
+has_pair(_, []) -> false.
 
 sort(List) ->
     sort(List, []).

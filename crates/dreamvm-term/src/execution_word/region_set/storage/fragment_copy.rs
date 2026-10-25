@@ -62,7 +62,7 @@ use crate::execution_word::{
     DecodedFragmentStorageWord, FragmentStorageWord, FragmentStorageWordError,
     PreparedActivatedModuleLiteralHamtCohort,
 };
-use crate::vm_identity::LocalIdentityMaterialization;
+use crate::vm_identity::{LocalIdentityMaterialization, ValidatedLocalIdentityPayload};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct FragmentLocus {
@@ -83,6 +83,14 @@ impl From<ResolvedFragmentRoot> for FragmentLocus {
 enum VisitState {
     Visiting,
     Complete,
+    EventVisiting,
+    EventComplete,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitMode {
+    Copy,
+    RefEvents,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +98,31 @@ struct VisitFrame {
     source: usize,
     root: ResolvedFragmentRoot,
     exit: bool,
+    mode: VisitMode,
+}
+
+impl VisitFrame {
+    const fn copy(source: usize, root: ResolvedFragmentRoot, exit: bool) -> Self {
+        Self {
+            source,
+            root,
+            exit,
+            mode: VisitMode::Copy,
+        }
+    }
+
+    const fn ref_events(root: ResolvedFragmentRoot, exit: bool) -> Self {
+        Self {
+            source: 0,
+            root,
+            exit,
+            mode: VisitMode::RefEvents,
+        }
+    }
+
+    const fn with_exit(self, exit: bool) -> Self {
+        Self { exit, ..self }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1038,6 +1071,7 @@ struct UnsealedFragmentCopyLayout {
     direct_words: usize,
     imported_allocation_words: usize,
     direct_starts: PlanBox<DirectStartShape>,
+    private_map_starts: PlanVec<usize>,
     descriptor_inputs: PlanBox<Option<PreparedFragmentDescriptor>>,
     binary_inputs: PlanVec<Option<PreparedFragmentBinary>>,
     #[cfg(test)]
@@ -1166,6 +1200,7 @@ impl UnsealedFragmentCopyLayout {
             direct_words: self.direct_words,
             imported_allocation_words: self.imported_allocation_words,
             direct_starts: self.direct_starts,
+            private_map_starts: self.private_map_starts,
             descriptor_inputs: self.descriptor_inputs,
             binary_inputs: finish_exact_plan_box(self.binary_inputs, object_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
@@ -1210,6 +1245,7 @@ pub(super) struct FragmentCopyPlan {
     pub(super) direct_words: usize,
     pub(super) imported_allocation_words: usize,
     pub(super) direct_starts: PlanBox<DirectStartShape>,
+    pub(super) private_map_starts: PlanVec<usize>,
     pub(super) descriptor_inputs: PlanBox<Option<PreparedFragmentDescriptor>>,
     pub(super) binary_inputs: PlanBox<Option<PreparedFragmentBinary>>,
     #[cfg(test)]
@@ -1281,6 +1317,8 @@ impl FragmentCopyPlan {
             None,
             None,
             None,
+            None,
+            None,
         )?
         .ok_or(FragmentHeapCopyRejection::InvalidReference)
     }
@@ -1304,6 +1342,8 @@ impl FragmentCopyPlan {
             None,
             None,
             None,
+            None,
+            None,
         )?
         .ok_or(FragmentHeapCopyRejection::InvalidReference)
     }
@@ -1322,6 +1362,36 @@ impl FragmentCopyPlan {
         module_literal: bool,
         previous: Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
     ) -> Result<Self, FragmentHeapCopyRejection> {
+        Self::prepare_qualified_with_ref_events(
+            source,
+            first_direct_index,
+            first_descriptor_slot,
+            copy_faults,
+            resident,
+            vm,
+            module_literal,
+            previous,
+            None,
+            None,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one copy transaction retains the source, resident qualification, cohort plans, and optional event consumer"
+    )]
+    pub(super) fn prepare_qualified_with_ref_events(
+        source: &FragmentHeapCopySource,
+        first_direct_index: usize,
+        first_descriptor_slot: usize,
+        copy_faults: &FragmentHeapCopyFaultSelector,
+        resident: &LiveB5Source<'_>,
+        vm: &crate::vm_identity::VmIdentityDomain,
+        module_literal: bool,
+        previous: Option<(&[FragmentHeapCopySource], &[FragmentCopyPlan])>,
+        ref_event_root: Option<ResolvedFragmentRoot>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
+    ) -> Result<Self, FragmentHeapCopyRejection> {
         Self::prepare_with_map_mode(
             source,
             first_direct_index,
@@ -1335,6 +1405,8 @@ impl FragmentCopyPlan {
             Some((resident, vm, previous)),
             None,
             None,
+            ref_event_root,
+            ref_events,
         )?
         .ok_or(FragmentHeapCopyRejection::InvalidReference)
     }
@@ -1372,6 +1444,8 @@ impl FragmentCopyPlan {
             Some((resident, vm, previous)),
             Some(charge),
             resident_miss,
+            None,
+            None,
         )
     }
 
@@ -1393,6 +1467,8 @@ impl FragmentCopyPlan {
         )>,
         mut charge: Option<&mut dyn FnMut(usize)>,
         resident_miss: Option<ResolvedFragmentRoot>,
+        ref_event_root: Option<ResolvedFragmentRoot>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
     ) -> Result<Option<Self>, FragmentHeapCopyRejection> {
         let Some(discovery) = Self::discover_with_map_mode(
             source,
@@ -1401,6 +1477,8 @@ impl FragmentCopyPlan {
             reuse,
             &mut charge,
             resident_miss,
+            ref_event_root,
+            ref_events,
         )?
         else {
             return Ok(None);
@@ -1483,36 +1561,43 @@ impl FragmentCopyPlan {
         if !has_exact_plan_capacity(&objects, discovered.len()) {
             return Err(FragmentHeapCopyRejection::Allocation);
         }
-        let descriptor_count = discovered
-            .iter()
-            .filter(|root| {
-                !reused_by_locus.contains_key(&FragmentLocus::from(**root))
-                    && matches!(
-                        root.shape(),
-                        FragmentObjectShape::Float
-                            | FragmentObjectShape::BigInt
-                            | FragmentObjectShape::Ref
-                            | FragmentObjectShape::Port
-                            | FragmentObjectShape::Pid
-                            | FragmentObjectShape::Fun
-                            | FragmentObjectShape::NativeRecord
-                            | FragmentObjectShape::HamtMap
-                            | FragmentObjectShape::Resource
-                            | FragmentObjectShape::MagicRef
-                    )
-            })
-            .count()
-            .checked_add(binary_lease_by_carrier.len())
-            .and_then(|count| {
-                copied_maps.values().try_fold(count, |count, rows| {
-                    if rows.len() > 32 {
-                        count.checked_add(rows.len())
-                    } else {
-                        Some(count)
-                    }
-                })
-            })
-            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        let mut descriptor_count = binary_lease_by_carrier.len();
+        for root in &discovered {
+            if reused_by_locus.contains_key(&FragmentLocus::from(*root)) {
+                continue;
+            }
+            let hamt_as_descriptor = root.shape() == FragmentObjectShape::HamtMap
+                && (copied_maps.contains_key(&FragmentLocus::from(*root))
+                    || source
+                        .has_joined_persistent_map(*root)
+                        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+                    || module_literal_lineage
+                        .and_then(|lineage| lineage.representation(*root))
+                        .is_some());
+            let needs_descriptor = match root.shape() {
+                FragmentObjectShape::Float
+                | FragmentObjectShape::BigInt
+                | FragmentObjectShape::Ref
+                | FragmentObjectShape::Port
+                | FragmentObjectShape::Pid
+                | FragmentObjectShape::Fun
+                | FragmentObjectShape::NativeRecord
+                | FragmentObjectShape::Resource
+                | FragmentObjectShape::MagicRef => true,
+                FragmentObjectShape::HamtMap => hamt_as_descriptor,
+                _ => false,
+            };
+            descriptor_count = descriptor_count
+                .checked_add(usize::from(needs_descriptor))
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        }
+        for rows in copied_maps.values() {
+            if rows.len() > 32 {
+                descriptor_count = descriptor_count
+                    .checked_add(rows.len())
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+            }
+        }
         let mut descriptor_inputs = PlanVec::new_in(allocator.clone());
         descriptor_inputs
             .try_reserve_exact(descriptor_count)
@@ -1627,7 +1712,58 @@ impl FragmentCopyPlan {
                 binary_inputs.push(None);
                 continue;
             }
+            let hamt_as_descriptor = root.shape() == FragmentObjectShape::HamtMap
+                && (source
+                    .has_joined_persistent_map(root)
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+                    || module_literal_lineage
+                        .and_then(|lineage| lineage.representation(root))
+                        .is_some());
             let placement = match root.shape() {
+                FragmentObjectShape::HamtMap if !hamt_as_descriptor => {
+                    let links = source
+                        .storage()
+                        .hamt_node_children(root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?;
+                    let private = source
+                        .storage()
+                        .is_private_map_allocation(root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?;
+                    let control_words = if private { 1 } else { 2 };
+                    let object_words = links
+                        .len()
+                        .checked_add(control_words)
+                        .and_then(|words| words.checked_add(1))
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    if source
+                        .storage()
+                        .detach_object_words(root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?
+                        .len()
+                        != object_words
+                    {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
+                    let index = first_direct_index
+                        .checked_add(direct_words)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    direct_words = direct_words
+                        .checked_add(object_words)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    if LiveB5Source::literal_origin_for_fragment(source, root).is_none() {
+                        let semantic_words = links
+                            .len()
+                            .checked_add(if private { 1 } else { 2 })
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        imported_allocation_words = imported_allocation_words
+                            .checked_add(semantic_words)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    }
+                    FragmentCopyPlacement::Direct {
+                        index,
+                        kind: DirectKind::Boxed,
+                    }
+                }
                 FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
                     let fields = source
                         .storage()
@@ -2209,6 +2345,7 @@ impl FragmentCopyPlan {
             return Err(FragmentHeapCopyRejection::Allocation);
         }
         direct_starts.resize(direct_words, DirectStartShape::Interior);
+        let mut private_map_starts = PlanVec::new_in(allocator.clone());
         for object in &objects {
             if object.reused.is_some() {
                 continue;
@@ -2223,6 +2360,16 @@ impl FragmentCopyPlan {
                     DirectKind::Boxed => DirectStartShape::Boxed,
                     DirectKind::Cons => DirectStartShape::Cons,
                 };
+                if source
+                    .storage()
+                    .is_private_map_allocation(object.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?
+                {
+                    private_map_starts
+                        .try_reserve(1)
+                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    private_map_starts.push(local);
+                }
             }
         }
 
@@ -2616,6 +2763,7 @@ impl FragmentCopyPlan {
             imported_allocation_words,
             direct_starts: finish_exact_plan_box(direct_starts, direct_words)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+            private_map_starts,
             descriptor_inputs: finish_exact_plan_box(descriptor_inputs, descriptor_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
             binary_inputs,
@@ -2640,6 +2788,8 @@ impl FragmentCopyPlan {
         )>,
         charge: &mut Option<&mut dyn FnMut(usize)>,
         resident_miss: Option<ResolvedFragmentRoot>,
+        ref_event_root: Option<ResolvedFragmentRoot>,
+        mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
     ) -> Result<Option<FragmentCopyDiscovery>, FragmentHeapCopyRejection> {
         let mut discovery = Self::open_discovery(source, map_mode, reuse)?;
         Self::prepare_discovery_schedule(source, map_mode, &mut discovery, None)?;
@@ -2649,11 +2799,12 @@ impl FragmentCopyPlan {
             .try_reserve(discovery.roots.len())
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         for root in discovery.roots.iter().rev().copied() {
-            stack.push(VisitFrame {
-                source: 0,
-                root,
-                exit: false,
-            });
+            stack.push(VisitFrame::copy(0, root, false));
+        }
+        if let Some(root) = ref_event_root
+            && ref_events.is_some()
+        {
+            stack.push(VisitFrame::ref_events(root, false));
         }
         while let Some(frame) = stack.pop() {
             if !Self::discover_frame(
@@ -2668,6 +2819,7 @@ impl FragmentCopyPlan {
                 resident_miss,
                 None,
                 None,
+                &mut ref_events,
             )? {
                 return Ok(None);
             }
@@ -2989,6 +3141,7 @@ impl FragmentCopyPlan {
         resident_miss: Option<ResolvedFragmentRoot>,
         prior_origin: Option<DiscoveredFragmentOrigin>,
         mut capture_map: Option<&mut Option<CapturedFragmentMap>>,
+        ref_events: &mut Option<&mut dyn FnMut([u32; 3])>,
     ) -> Result<bool, FragmentHeapCopyRejection> {
         let module_literal_lineage = match map_mode {
             FragmentCopyMapMode::Canonical => None,
@@ -3010,6 +3163,9 @@ impl FragmentCopyPlan {
         if let Some(charge) = charge.as_mut() {
             // Includes repeated edges, cycle checks, and refusing frames.
             charge(128);
+        }
+        if frame.mode == VisitMode::RefEvents {
+            return Self::visit_ref_event_frame(source, frame, states, stack, ref_events);
         }
         if matches!(map_mode, FragmentCopyMapMode::DirectOnly)
             && !matches!(
@@ -3075,8 +3231,9 @@ impl FragmentCopyPlan {
         }
         match states.get(&locus) {
             Some(VisitState::Visiting) => return Err(FragmentHeapCopyRejection::Cycle),
+            Some(VisitState::EventVisiting) => return Err(FragmentHeapCopyRejection::Cycle),
             Some(VisitState::Complete) => return Ok(true),
-            None => {}
+            Some(VisitState::EventComplete) | None => {}
         }
         states
             .try_reserve(1)
@@ -3150,11 +3307,7 @@ impl FragmentCopyPlan {
         stack
             .try_reserve(1)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-        stack.push(VisitFrame {
-            source: frame.source,
-            root: frame.root,
-            exit: true,
-        });
+        stack.push(frame.with_exit(true));
         let module_literal_hamt = module_literal_lineage
             .and_then(|lineage| lineage.representation(frame.root))
             .is_some_and(|representation| {
@@ -3234,6 +3387,7 @@ impl FragmentCopyPlan {
                             source: frame.source,
                             root: child,
                             exit: false,
+                            mode: VisitMode::Copy,
                         });
                     }
                     DecodedFragmentStorageWord::Small(_)
@@ -3279,6 +3433,7 @@ impl FragmentCopyPlan {
                             source: frame.source,
                             root: child,
                             exit: false,
+                            mode: VisitMode::Copy,
                         });
                     }
                     DecodedFragmentStorageWord::Small(_)
@@ -3413,6 +3568,176 @@ impl FragmentCopyPlan {
             }
         }
         Ok(true)
+    }
+
+    fn emit_ref_event(
+        source: &FragmentHeapCopySource,
+        root: ResolvedFragmentRoot,
+        ref_events: &mut Option<&mut dyn FnMut([u32; 3])>,
+    ) -> Result<(), FragmentHeapCopyRejection> {
+        let Some(ref_events) = ref_events.as_deref_mut() else {
+            return Ok(());
+        };
+        if root.shape() != FragmentObjectShape::Ref
+            || source
+                .has_joined_external_identity(root)
+                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+            || source
+                .storage()
+                .external_identity_projection(root)
+                .map_err(FragmentHeapCopyRejection::Projection)?
+                .is_some()
+        {
+            return Ok(());
+        }
+        match source
+            .storage()
+            .identity_projection(root)
+            .map_err(FragmentHeapCopyRejection::Projection)?
+        {
+            ValidatedLocalIdentityPayload::Reference { words, len }
+                if len == 3 && words[1] & ((1 << 16) | (1 << 17)) == 0 =>
+            {
+                ref_events([words[0], words[1], words[2]]);
+            }
+            ValidatedLocalIdentityPayload::Reference { .. }
+            | ValidatedLocalIdentityPayload::Port { .. }
+            | ValidatedLocalIdentityPayload::Pid { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn visit_ref_event_frame(
+        source: &FragmentHeapCopySource,
+        frame: VisitFrame,
+        states: &mut PlanMap<FragmentLocus, VisitState>,
+        stack: &mut PlanVec<VisitFrame>,
+        ref_events: &mut Option<&mut dyn FnMut([u32; 3])>,
+    ) -> Result<bool, FragmentHeapCopyRejection> {
+        let locus = FragmentLocus::from(frame.root);
+        if frame.exit {
+            if states.get(&locus) != Some(&VisitState::EventVisiting) {
+                return Err(FragmentHeapCopyRejection::InvalidReference);
+            }
+            states.insert(locus, VisitState::EventComplete);
+            return Ok(true);
+        }
+        match states.get(&locus) {
+            Some(VisitState::Visiting | VisitState::EventVisiting) => {
+                return Err(FragmentHeapCopyRejection::Cycle);
+            }
+            Some(VisitState::Complete | VisitState::EventComplete) => return Ok(true),
+            None => {}
+        }
+        states
+            .try_reserve(1)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        states.insert(locus, VisitState::EventVisiting);
+        Self::emit_ref_event(source, frame.root, ref_events)?;
+        stack
+            .try_reserve(1)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        stack.push(frame.with_exit(true));
+        Self::push_ref_event_children(source, frame.root, stack)?;
+        Ok(true)
+    }
+
+    fn push_ref_event_children(
+        source: &FragmentHeapCopySource,
+        root: ResolvedFragmentRoot,
+        stack: &mut PlanVec<VisitFrame>,
+    ) -> Result<(), FragmentHeapCopyRejection> {
+        fn push_word(
+            source: &FragmentHeapCopySource,
+            word: FragmentStorageWord,
+            stack: &mut PlanVec<VisitFrame>,
+        ) -> Result<(), FragmentHeapCopyRejection> {
+            match word.decode().map_err(FragmentHeapCopyRejection::Word)? {
+                DecodedFragmentStorageWord::Local(reference) => {
+                    let child = source
+                        .storage()
+                        .resolve_reference(reference)
+                        .map_err(FragmentHeapCopyRejection::Projection)?;
+                    stack
+                        .try_reserve(1)
+                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                    stack.push(VisitFrame::ref_events(child, false));
+                }
+                DecodedFragmentStorageWord::Small(_)
+                | DecodedFragmentStorageWord::Atom(_)
+                | DecodedFragmentStorageWord::EmptyTuple
+                | DecodedFragmentStorageWord::Nil => {}
+                DecodedFragmentStorageWord::Header(_) => {
+                    return Err(FragmentHeapCopyRejection::NonTermField);
+                }
+            }
+            Ok(())
+        }
+
+        match root.shape() {
+            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap => {
+                let mut cursor = source
+                    .storage()
+                    .structural_map_projection(root)
+                    .and_then(|projection| projection.cursor())
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                while let Some((key, value)) = cursor
+                    .next_pair(source.storage())
+                    .map_err(FragmentHeapCopyRejection::Projection)?
+                {
+                    // The callback accumulates a set of candidate identities,
+                    // so pair callback order does not affect its result.
+                    push_word(source, value, stack)?;
+                    push_word(source, key, stack)?;
+                }
+            }
+            FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
+                let fields = source
+                    .storage()
+                    .object_fields(root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                stack
+                    .try_reserve(fields.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                for field in fields.iter().rev().copied() {
+                    push_word(source, field, stack)?;
+                }
+            }
+            FragmentObjectShape::Fun => {
+                let projection = source
+                    .storage()
+                    .fun_projection(root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                stack
+                    .try_reserve(projection.env.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                for field in projection.env.iter().rev().copied() {
+                    push_word(source, field, stack)?;
+                }
+            }
+            FragmentObjectShape::NativeRecord => {
+                let projection = source
+                    .storage()
+                    .native_record_projection(root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?;
+                stack
+                    .try_reserve(projection.physical_children.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                for field in projection.physical_children.iter().rev().copied() {
+                    push_word(source, field, stack)?;
+                }
+            }
+            FragmentObjectShape::Float
+            | FragmentObjectShape::BigInt
+            | FragmentObjectShape::Ref
+            | FragmentObjectShape::Port
+            | FragmentObjectShape::Pid
+            | FragmentObjectShape::Binary
+            | FragmentObjectShape::BitBinary
+            | FragmentObjectShape::Resource
+            | FragmentObjectShape::MagicRef => {}
+        }
+        Ok(())
     }
 
     fn finish_discovery(
@@ -3817,6 +4142,7 @@ impl FragmentCopyPlan {
             if !matches!(
                 object.root.shape(),
                 FragmentObjectShape::Tuple
+                    | FragmentObjectShape::FlatMap
                     | FragmentObjectShape::Cons
                     | FragmentObjectShape::BigInt
                     | FragmentObjectShape::Float
@@ -3825,6 +4151,7 @@ impl FragmentCopyPlan {
                     | FragmentObjectShape::Pid
                     | FragmentObjectShape::Binary
                     | FragmentObjectShape::BitBinary
+                    | FragmentObjectShape::HamtMap
             ) && !copied_map(object)
                 && flat_map(object).is_none()
             {
@@ -3888,7 +4215,10 @@ impl FragmentCopyPlan {
             }
             if !matches!(
                 object.root.shape(),
-                FragmentObjectShape::Tuple | FragmentObjectShape::Cons
+                FragmentObjectShape::Tuple
+                    | FragmentObjectShape::FlatMap
+                    | FragmentObjectShape::Cons
+                    | FragmentObjectShape::HamtMap
             ) {
                 continue;
             }
@@ -3964,9 +4294,11 @@ impl FragmentCopyPlan {
                     fields: fields.len(),
                     words: fields
                         .len()
-                        .checked_add(usize::from(
-                            object.root.shape() == FragmentObjectShape::Tuple,
-                        ))
+                        .checked_add(match object.root.shape() {
+                            FragmentObjectShape::Tuple | FragmentObjectShape::HamtMap => 1,
+                            FragmentObjectShape::FlatMap => 2,
+                            _ => 0,
+                        })
                         .ok_or(FragmentHeapCopyRejection::Capacity)?,
                     ..Default::default()
                 }
@@ -4147,15 +4479,19 @@ impl FragmentCopyPlan {
                     fields: fields.len(),
                     words: fields
                         .len()
-                        .checked_add(usize::from(
-                            object.root.shape() == FragmentObjectShape::Tuple,
-                        ))
+                        .checked_add(match object.root.shape() {
+                            FragmentObjectShape::Tuple | FragmentObjectShape::HamtMap => 1,
+                            FragmentObjectShape::FlatMap => 2,
+                            _ => 0,
+                        })
                         .ok_or(FragmentHeapCopyRejection::Capacity)?,
                     copied_words: fields
                         .len()
-                        .checked_add(usize::from(
-                            object.root.shape() == FragmentObjectShape::Tuple,
-                        ))
+                        .checked_add(match object.root.shape() {
+                            FragmentObjectShape::Tuple => 1,
+                            FragmentObjectShape::FlatMap => 2,
+                            _ => 0,
+                        })
                         .ok_or(FragmentHeapCopyRejection::Capacity)?,
                     descriptors: 0,
                 };
@@ -4213,6 +4549,13 @@ impl FragmentCopyPlan {
         starts
             .try_reserve_exact(total.words)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut private_map_starts = PlanVec::new_in(allocator.clone());
+        private_map_starts
+            .try_reserve_exact(total.objects)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        if !has_exact_plan_capacity(&private_map_starts, total.objects) {
+            return Err(FragmentHeapCopyRejection::Allocation);
+        }
         let mut descriptors = PlanVec::new_in(allocator.clone());
         descriptors
             .try_reserve_exact(total.descriptors)
@@ -4447,7 +4790,12 @@ impl FragmentCopyPlan {
                 };
                 let width = fields
                     .len()
-                    .checked_add(usize::from(kind == DirectKind::Boxed))
+                    .checked_add(match object.root.shape() {
+                        FragmentObjectShape::Tuple | FragmentObjectShape::HamtMap => 1,
+                        FragmentObjectShape::FlatMap => 2,
+                        FragmentObjectShape::Cons => 0,
+                        _ => usize::from(kind == DirectKind::Boxed),
+                    })
                     .ok_or(FragmentHeapCopyRejection::Capacity)?;
                 let start = starts.len();
                 starts.resize(
@@ -4461,6 +4809,13 @@ impl FragmentCopyPlan {
                 } else {
                     DirectStartShape::Boxed
                 };
+                if source
+                    .storage()
+                    .is_private_map_allocation(object.root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?
+                {
+                    private_map_starts.push(start);
+                }
                 let first = children.len();
                 children.resize(
                     first
@@ -4514,6 +4869,7 @@ impl FragmentCopyPlan {
         self.by_locus = by_locus;
         self.exported = exported;
         self.direct_starts = starts;
+        self.private_map_starts = private_map_starts;
         self.binary_inputs = binary_inputs;
         self.descriptor_inputs = descriptors;
         self.direct_words = total.words;
@@ -5124,11 +5480,7 @@ impl RegionSetOwner {
             {
                 work.try_reserve(1)
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                work.push(VisitFrame {
-                    source,
-                    root,
-                    exit: false,
-                });
+                work.push(VisitFrame::copy(source, root, false));
             }
         }
         while let Some(frame) = work.pop() {
@@ -5148,11 +5500,7 @@ impl RegionSetOwner {
                 if let DiscoveredFragmentOrigin::Planned(target) = origin {
                     work.try_reserve(1)
                         .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                    work.push(VisitFrame {
-                        source: target.source,
-                        root: target.root,
-                        exit: false,
-                    });
+                    work.push(VisitFrame::copy(target.source, target.root, false));
                 }
                 continue;
             }
@@ -5162,11 +5510,7 @@ impl RegionSetOwner {
                         if let PreparedCopiedMapField::Source { source, root } = field {
                             work.try_reserve(1)
                                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                            work.push(VisitFrame {
-                                source: *source,
-                                root: *root,
-                                exit: false,
-                            });
+                            work.push(VisitFrame::copy(*source, *root, false));
                         }
                     }
                 }
@@ -5203,11 +5547,7 @@ impl RegionSetOwner {
                         .map_err(FragmentHeapCopyRejection::Projection)?;
                     work.try_reserve(1)
                         .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                    work.push(VisitFrame {
-                        source: frame.source,
-                        root,
-                        exit: false,
-                    });
+                    work.push(VisitFrame::copy(frame.source, root, false));
                 }
             }
         }
@@ -5298,11 +5638,7 @@ impl RegionSetOwner {
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         for (source, discovery) in discoveries.iter().enumerate().rev() {
             for root in discovery.roots.iter().rev().copied() {
-                work.push(VisitFrame {
-                    source,
-                    root,
-                    exit: false,
-                });
+                work.push(VisitFrame::copy(source, root, false));
             }
         }
         let mut nested = NestedMapCopyMemo::new(&allocator);
@@ -5393,6 +5729,7 @@ impl RegionSetOwner {
             }
             let mut captured = None;
             let mut charge = None;
+            let mut ref_events: Option<&mut dyn FnMut([u32; 3])> = None;
             if !FragmentCopyPlan::discover_frame(
                 &mut discoveries[source],
                 &sources[source],
@@ -5405,6 +5742,7 @@ impl RegionSetOwner {
                 None,
                 origin,
                 Some(&mut captured),
+                &mut ref_events,
             )? {
                 return Err(FragmentHeapCopyRejection::InvalidReference);
             }
@@ -5489,11 +5827,7 @@ impl RegionSetOwner {
                         discoveries[*source].roots.push(*root);
                         work.try_reserve(1)
                             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                        work.push(VisitFrame {
-                            source: *source,
-                            root: *root,
-                            exit: false,
-                        });
+                        work.push(VisitFrame::copy(*source, *root, false));
                     }
                 }
             }

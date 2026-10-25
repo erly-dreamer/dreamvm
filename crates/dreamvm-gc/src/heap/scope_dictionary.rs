@@ -69,10 +69,8 @@ impl ProcessTermScope<'_> {
         dictionary: &mut dreamvm_term::ResidentProcessDictionary,
         bucket: usize,
         position: usize,
-    ) -> Result<
-        (),
-        dreamvm_term::ResidentProcessDictionaryReadError<core::convert::Infallible>,
-    > {
+    ) -> Result<(), dreamvm_term::ResidentProcessDictionaryReadError<core::convert::Infallible>>
+    {
         self.region
             .owner_mut()
             .unlink_process_dictionary_cell(dictionary, bucket, position)

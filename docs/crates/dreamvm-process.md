@@ -215,10 +215,12 @@ original owning send. Alias liveness and priority still settle at receiver fold.
 
 `execution_root_counts` and `visit_execution_roots_mut` cover exact process
 categories, including inbox payloads/signals, active and message labels,
-deferred builders, dictionary keys/values and I/O options. Counts and mutable
-traversal must agree. They expose no word slice and cannot replace the
-scheduler's complete process-plus-execution inventory. Term-bearing spawn,
-eval, error, callback and transport values that outlive a lease use
+deferred builders, process-dictionary bucket roots and I/O options. The
+dictionary's term cells stay under its `ResidentProcessDictionary` owner and
+are visited through the term API; its entry count is not a root count. Counts
+and mutable traversal must agree. They expose no word slice and cannot replace
+the scheduler's complete process-plus-execution inventory. Term-bearing
+spawn, eval, error, callback and transport values that outlive a lease use
 `OwnedTerm` or `OwnedTermCohort` instead.
 
 Parked `TrapFuture` completion supplies only a `ResumeRecipe`, not resident
@@ -327,10 +329,11 @@ leaves ordinary mail/unrelated exits unread, and retains original proc_lib
 parent metadata independently of dictionary ancestry names.
 
 Async, Thread, Fiber and hosted services share one process identity and mailbox
-with interpreted calls. Process-local dictionary storage remains the same
-rooted Vec, parked in native cold state and moved into the interpreter only
-under the original heap loan. Return custody is preadmitted. No unread-message
-copy or replacement dictionary becomes a second semantic authority.
+with interpreted calls. The sole `ResidentProcessDictionary` owner remains in
+native cold state or moves into the interpreter under the original heap loan.
+Its bucket roots are visited as part of the complete process inventory, and
+return custody is preadmitted. No unread-message copy or replacement dictionary
+becomes a second semantic authority.
 
 `ProcessBifContext::apply` and `apply_fun` retain owned inputs and a one-shot
 result transform. Local funs retain defining code/captures under ordinary purge

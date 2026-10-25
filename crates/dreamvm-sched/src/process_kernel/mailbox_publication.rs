@@ -1354,7 +1354,7 @@ where
     let (publication, system_task_failure) = publication.into_selected_system_task_install_parts();
     let retained_zero_roots = std::cell::Cell::new(None);
     let inventory_cell = std::cell::Cell::new(Some(inventory));
-    let admit = |admission| {
+    let admit = |admission: &mut dreamvm_gc::ProcessRegionRootAdmission<'_>| {
         let inventory = inventory_cell
             .take()
             .expect("one resident inbox installation admits roots at most once");

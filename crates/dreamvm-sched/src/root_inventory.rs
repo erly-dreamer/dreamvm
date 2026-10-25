@@ -2490,7 +2490,10 @@ pub(crate) enum DeferredMessageSliceOutcome {
 pub(crate) enum ResidentSignalFoldSliceOutcome {
     Absent,
     Retry,
-    Installed { retirement_incident: bool },
+    Installed {
+        retirement_incident: bool,
+        priority_insert_count_units: u64,
+    },
 }
 
 /// Unadmitted selected hibernate scope retained until the exact collection
@@ -2515,7 +2518,7 @@ impl<'roots> HibernateRootInventory<'roots> {
 
 /// Preserve OTP's semantic final-size input for a hibernate collection.
 pub(crate) fn hibernate_collection_capacity(
-    interp: &crate::InterpreterProcess,
+    interp: &InterpreterProcess,
     continuation: dreamvm_interp::HibernateContinuation,
 ) -> dreamvm_gc::ProcessRegionCollectionCapacity {
     let stopped_stack_words = match continuation {
@@ -2936,10 +2939,39 @@ fn drive_deferred_message_slice(
             {
                 panic!("a deferred-message plan selected its exact tuple arity");
             }
+            let priority_signal = matches!(
+                disposition,
+                dreamvm_error::DeferredMessageBuildDisposition::CompleteSignal { .. }
+            );
+            let marker_scan_ok = !priority_signal
+                || !publication
+                    .as_ref()
+                    .is_some_and(|publication| publication.is_priority())
+                || heap_scope
+                    .with_term_ref(messages[0], |term| {
+                        term.visit_internal_refs(|reference| {
+                            publication
+                                .as_mut()
+                                .expect("a priority deferred message retains its reservation")
+                                .observe_priority_marker_reference(reference);
+                        })
+                    })
+                    .is_ok_and(Result::is_ok);
+            if !marker_scan_ok {
+                if let Some(builder) = owned_builder.take() {
+                    process.restore_owned_deferred_message_builder(id, builder);
+                }
+                if let Some(publication) = publication.take() {
+                    let _ = process
+                        .inbox
+                        .cancel_deferred_message_publication(publication);
+                }
+                return DeferredMessageSliceOutcome::Retry;
+            }
             let publication = publication
                 .take()
                 .expect("a complete deferred slice reserved publication");
-            let bookmark = match disposition {
+            let (bookmark, priority_insert_count_units) = match disposition {
                 dreamvm_error::DeferredMessageBuildDisposition::CompleteSignal {
                     has_trace_label,
                 } => process.inbox.publish_deferred_signal_message(
@@ -2951,6 +2983,12 @@ fn drive_deferred_message_slice(
                     .inbox
                     .publish_deferred_messages(publication, &messages[..message_count]),
             };
+            if matches!(
+                disposition,
+                dreamvm_error::DeferredMessageBuildDisposition::CompleteSignal { .. }
+            ) {
+                process.add_signal_count_units(priority_insert_count_units);
+            }
             let mut retired = if let Some(builder) = owned_builder.take() {
                 process.reductions = process.reductions.saturating_add(u64::from(reductions));
                 builder
@@ -2994,6 +3032,7 @@ fn drive_resident_signal_fold_slice<'roots>(
         return match process.defer_resident_signal_fold_message(request, priority, monitor_ref) {
             Ok(()) => ResidentSignalFoldSliceOutcome::Installed {
                 retirement_incident: false,
+                priority_insert_count_units: 0,
             },
             Err(()) => ResidentSignalFoldSliceOutcome::Retry,
         };
@@ -3045,7 +3084,26 @@ fn drive_resident_signal_fold_slice<'roots>(
     {
         panic!("one signal-fold plan selects its single-message tuple");
     }
-    process.publish_resident_signal_fold(
+    if priority
+        && !heap_scope
+            .with_term_ref(message[0], |term| {
+                term.visit_internal_refs(|reference| {
+                    publication
+                        .as_mut()
+                        .expect("the signal-fold publication retains its marker scan")
+                        .observe_priority_marker_reference(reference);
+                })
+            })
+            .is_ok_and(Result::is_ok)
+    {
+        let _ = process.cancel_resident_signal_fold_publication(
+            publication
+                .take()
+                .expect("a rejected marker scan retains its publication reservation"),
+        );
+        return ResidentSignalFoldSliceOutcome::Retry;
+    }
+    let priority_insert_count_units = process.publish_resident_signal_fold(
         request,
         publication
             .take()
@@ -3054,6 +3112,7 @@ fn drive_resident_signal_fold_slice<'roots>(
     );
     ResidentSignalFoldSliceOutcome::Installed {
         retirement_incident,
+        priority_insert_count_units,
     }
 }
 
@@ -6327,6 +6386,7 @@ impl<'roots> RootInventory<'roots> {
             mut _zero_roots,
             ranges,
             argument_register_count: _,
+            stack_semantic_words: _,
             literal_area_fragment_roots,
             #[cfg(feature = "test-observability")]
                 report: _,
@@ -6600,7 +6660,9 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 InterpreterExecutionRootRole::NativeIntegerParent => {
                     RootCategory::NativeIntegerParent
                 }
-                InterpreterExecutionRootRole::ProcessDictionaryBucket => { RootCategory::ProcessDictionaryBucket }
+                InterpreterExecutionRootRole::ProcessDictionaryBucket => {
+                    RootCategory::ProcessDictionaryBucket
+                }
                 InterpreterExecutionRootRole::CaughtStacktrace => RootCategory::CaughtStacktrace,
                 InterpreterExecutionRootRole::CaughtCatchValue => RootCategory::CaughtCatchValue,
                 InterpreterExecutionRootRole::Exception => RootCategory::Exception,
@@ -6772,7 +6834,9 @@ fn visit_process<'roots>(
         .visit_execution_roots_with_message_trace_pairs_and_fragment_spans_mut(
             |kind, slot| {
                 let category = match kind {
-                    ProcessExecutionRootKind::ProcessDictionaryBucket => { RootCategory::ProcessDictionaryBucket }
+                    ProcessExecutionRootKind::ProcessDictionaryBucket => {
+                        RootCategory::ProcessDictionaryBucket
+                    }
                     ProcessExecutionRootKind::ActiveSeqTraceLabel => {
                         RootCategory::ActiveSeqTraceLabel
                     }

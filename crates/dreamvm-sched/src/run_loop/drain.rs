@@ -449,9 +449,54 @@ enum ParkedFoldOutcome {
     /// A bounded deferred-message build slice ran and published its own
     /// continuation turn. Signals remain queued behind the placeholder.
     Yielded,
+    /// The selected signal handler consumed its original Task allowance.
+    BudgetYield,
     /// A fatal signal terminated the resident through the auxiliary teardown
     /// path. It is no longer resident in the Store.
     Terminated,
+}
+
+impl Scheduler {
+    /// The open Task owns the logical allowance, including prior virtual
+    /// work. Native homes and closed turns supply no BEAM quota.
+    fn selected_signal_invocation_limit(
+        &self,
+        pid: &DreamPid,
+    ) -> Option<dreamvm_process::SignalInvocationLimit> {
+        let remaining = self.kernel.with_beam_task(pid, |task| {
+            task.reduction_accounting
+                .open
+                .then_some(task.interp.fcalls.max(0) as u32)
+        })??;
+        let receive_fetch = matches!(
+            self.kernel
+                .residents
+                .resident_required_inbox_prefix(pid)
+                .ok()
+                .flatten(),
+            Some(crate::resident_store::RequiredInboxPrefix::Draining {
+                reason: crate::resident_store::RequiredInboxPrefixReason::Fetch {
+                    kind: dreamvm_process::ResidentInboxFetchKind::Receive,
+                    ..
+                } | crate::resident_store::RequiredInboxPrefixReason::PrivateSignals,
+                ..
+            })
+        );
+        let preferred_reductions = if receive_fetch {
+            (LatencyPolicy::SLOT_BUDGET as u32) / 40
+        } else {
+            remaining
+        };
+        Some(dreamvm_process::SignalInvocationLimit {
+            preferred_reductions,
+            absolute_reductions: if receive_fetch {
+                remaining.max(preferred_reductions)
+            } else {
+                remaining
+            },
+            receive_fetch,
+        })
+    }
 }
 
 fn module_activation_wake_requires_cancel(
@@ -1118,12 +1163,28 @@ impl Scheduler {
         if self.kernel.has_required_inbox_prefix(pid) {
             let control_fetch = self.kernel.is_control_signal_fetch(pid);
             if !self.kernel.required_inbox_prefix_ready(pid) {
-                let _ = self.kernel.drain_selected_signals_with_progress(
+                let limit = self.selected_signal_invocation_limit(pid);
+                let outcome = self.kernel.drain_selected_signals_with_budget(
                     pid,
                     &mut self.io.port_table,
                     &self.env.socket_delivery_registry,
                     service_progress,
+                    limit,
                 );
+                if matches!(
+                    outcome,
+                    crate::process_kernel::SelectedSignalDrainOutcome::BudgetYield(_)
+                ) {
+                    self.settle_parked_signal_count_units(pid);
+                    return false;
+                }
+                if matches!(
+                    outcome,
+                    crate::process_kernel::SelectedSignalDrainOutcome::Drained
+                        | crate::process_kernel::SelectedSignalDrainOutcome::Terminated
+                ) {
+                    self.settle_parked_signal_count_units(pid);
+                }
             }
             if self.kernel.resident_has_pending_owner_exit(pid)
                 || !self.kernel.resident_is_alive(pid)
@@ -1240,7 +1301,7 @@ impl Scheduler {
             // can withdraw that same source without waiting for diagnostics.
             match self.fold_parked_signals_with_progress(pid, service_progress) {
                 ParkedFoldOutcome::Drained => {}
-                ParkedFoldOutcome::Yielded => return false,
+                ParkedFoldOutcome::Yielded | ParkedFoldOutcome::BudgetYield => return false,
                 ParkedFoldOutcome::Terminated => return true,
             }
             if !self.service_selected_parked_system_tasks(pid, service_progress) {
@@ -1267,7 +1328,10 @@ impl Scheduler {
         if let Some(outcome) =
             self.route_fiber_trap_wake_with_service(pid, service_authority, service_progress)
         {
-            return !matches!(outcome, ParkedFoldOutcome::Yielded);
+            return !matches!(
+                outcome,
+                ParkedFoldOutcome::Yielded | ParkedFoldOutcome::BudgetYield
+            );
         }
 
         // The accepted hard-load candidate owns publication independently of
@@ -1333,7 +1397,7 @@ impl Scheduler {
                             return false;
                         }
                     }
-                    ParkedFoldOutcome::Yielded => return false,
+                    ParkedFoldOutcome::Yielded | ParkedFoldOutcome::BudgetYield => return false,
                     ParkedFoldOutcome::Terminated => return true,
                 }
             }
@@ -1376,7 +1440,7 @@ impl Scheduler {
                         return false;
                     }
                 }
-                ParkedFoldOutcome::Yielded => return false,
+                ParkedFoldOutcome::Yielded | ParkedFoldOutcome::BudgetYield => return false,
                 ParkedFoldOutcome::Terminated => return true,
             }
             if !self.service_selected_parked_system_tasks(pid, service_progress) {
@@ -1429,7 +1493,7 @@ impl Scheduler {
                         return false;
                     }
                 }
-                ParkedFoldOutcome::Yielded => return false,
+                ParkedFoldOutcome::Yielded | ParkedFoldOutcome::BudgetYield => return false,
                 ParkedFoldOutcome::Terminated => return true,
             }
             if self
@@ -1494,7 +1558,7 @@ impl Scheduler {
                         return false;
                     }
                 }
-                ParkedFoldOutcome::Yielded => return false,
+                ParkedFoldOutcome::Yielded | ParkedFoldOutcome::BudgetYield => return false,
                 ParkedFoldOutcome::Terminated => return true,
             }
         }
@@ -1632,7 +1696,9 @@ impl Scheduler {
                                     return false;
                                 }
                             }
-                            ParkedFoldOutcome::Yielded => return false,
+                            ParkedFoldOutcome::Yielded | ParkedFoldOutcome::BudgetYield => {
+                                return false;
+                            }
                             ParkedFoldOutcome::Terminated => return true,
                         }
                     }
@@ -1676,7 +1742,9 @@ impl Scheduler {
                                 return false;
                             }
                         }
-                        ParkedFoldOutcome::Yielded => return false,
+                        ParkedFoldOutcome::Yielded | ParkedFoldOutcome::BudgetYield => {
+                            return false;
+                        }
                         ParkedFoldOutcome::Terminated => return true,
                     }
                 }
@@ -1842,7 +1910,7 @@ impl Scheduler {
             ParkedFoldOutcome::Terminated => {
                 return SelectedMailboxAwaitServiceOutcome::Complete;
             }
-            ParkedFoldOutcome::Yielded => {
+            ParkedFoldOutcome::Yielded | ParkedFoldOutcome::BudgetYield => {
                 return if service_progress {
                     SelectedMailboxAwaitServiceOutcome::Progress
                 } else {
@@ -2551,7 +2619,7 @@ impl Scheduler {
 
         match self.fold_parked_signals_with_progress(pid, service_progress) {
             ParkedFoldOutcome::Drained => {}
-            ParkedFoldOutcome::Yielded => return false,
+            ParkedFoldOutcome::Yielded | ParkedFoldOutcome::BudgetYield => return false,
             ParkedFoldOutcome::Terminated => return true,
         }
 
@@ -2632,6 +2700,9 @@ impl Scheduler {
         pid: &DreamPid,
         progress: &mut bool,
     ) -> ParkedFoldOutcome {
+        let limit = self.selected_signal_invocation_limit(pid);
+        self.kernel
+            .with_resident_mut(pid, |process| process.begin_signal_invocation(limit));
         if self.kernel.gc_source_is_frozen(pid)
             && !self.kernel.literal_release_signal_check_complete(pid)
             && !self.kernel.resident_has_staged_high_priority_signal(pid)
@@ -2658,6 +2729,15 @@ impl Scheduler {
                 self.service_selected_parked_system_tasks(pid, progress)
             };
             if !completed {
+                if self
+                    .kernel
+                    .with_resident_mut(pid, |process| process.signal_invocation_yield(false, false))
+                    .flatten()
+                    .is_some()
+                {
+                    self.settle_parked_signal_count_units(pid);
+                    return ParkedFoldOutcome::BudgetYield;
+                }
                 return ParkedFoldOutcome::Yielded;
             }
             if !self.kernel.resident_is_alive(pid)
@@ -2671,12 +2751,19 @@ impl Scheduler {
             // Selected signal payloads and live tokens never cross back into
             // the interpreter. The ProcessKernel owns their exact resident
             // fold and any secondary wake publication under Store authority.
-            let _ = self.kernel.drain_selected_signals_with_progress(
+            let signal_outcome = self.kernel.drain_selected_signals_with_budget(
                 pid,
                 &mut self.io.port_table,
                 &self.env.socket_delivery_registry,
                 progress,
+                limit,
             );
+            if let crate::process_kernel::SelectedSignalDrainOutcome::BudgetYield(_) =
+                signal_outcome
+            {
+                self.settle_parked_signal_count_units(pid);
+                return ParkedFoldOutcome::BudgetYield;
+            }
             // A selected owner exit can retain the resident while terminal
             // preparation retries. Terminal selection prevents bytecode
             // resumption; physical presence must not publish an ordinary wake.
@@ -2752,17 +2839,20 @@ impl Scheduler {
     /// Settle one combined OTP raw-count receipt at a fully drained signal
     /// invocation. A refused Service leaves the raw suffix on ProcessRareState.
     fn settle_parked_signal_count_units(&mut self, pid: &DreamPid) {
-        let reductions = self
+        let charge = self
             .kernel
             .with_resident_mut(pid, |process| process.take_signal_count_reductions())
             .flatten();
-        let Some(reductions) = reductions else {
+        let Some(charge) = charge else {
             return;
         };
-        self.charge_parked_system_reductions(pid, reductions);
+        self.charge_parked_system_reductions(pid, charge.visible_reductions);
         self.kernel.with_beam_task_mut(pid, |task| {
             if task.reduction_accounting.open {
-                task.charge_published_reductions(reductions);
+                task.charge_published_reductions(charge.visible_reductions);
+                if charge.virtual_remainder != 0 {
+                    task.interp.bump_leave_reductions(0);
+                }
             }
         });
     }
@@ -3023,8 +3113,7 @@ impl Scheduler {
         if self
             .kernel
             .with_resident(pid, |process| {
-                !process.has_pending_signals()
-                    && process.resident_signal_fold_request().is_none()
+                !process.has_pending_signals() && process.resident_signal_fold_request().is_none()
             })
             .unwrap_or(false)
         {
@@ -17641,7 +17730,7 @@ impl Scheduler {
                 // the placeholder, so re-entering this path is what advances
                 // it; resuming would run the continuation this arm exists to
                 // prevent.
-                ParkedFoldOutcome::Yielded => return,
+                ParkedFoldOutcome::Yielded | ParkedFoldOutcome::BudgetYield => return,
                 ParkedFoldOutcome::Drained => {
                     let _ = self.resolve_ready_trap_completion(
                         pid,
@@ -17664,7 +17753,9 @@ impl Scheduler {
             .unwrap_or(false)
         {
             match self.fold_parked_signals_with_progress(pid, service_progress) {
-                ParkedFoldOutcome::Terminated | ParkedFoldOutcome::Yielded => return,
+                ParkedFoldOutcome::Terminated
+                | ParkedFoldOutcome::Yielded
+                | ParkedFoldOutcome::BudgetYield => return,
                 ParkedFoldOutcome::Drained => {
                     self.kernel.publish_pending_trap(pid);
                     return;

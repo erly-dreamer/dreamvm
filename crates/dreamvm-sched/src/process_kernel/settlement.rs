@@ -562,7 +562,10 @@ pub(crate) enum SelectedSignalFoldService {
 pub(crate) enum ResidentSignalFoldSliceOutcome {
     Absent,
     Retry,
-    Installed { retirement_incident: bool },
+    Installed {
+        retirement_incident: bool,
+        priority_insert_count_units: u64,
+    },
 }
 
 // The sibling signal is allocation-complete before reply publication. Keep

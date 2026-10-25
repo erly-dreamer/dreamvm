@@ -99,6 +99,123 @@ fn four_word_owner(domain: &Domain) -> RegionSetOwner {
 }
 
 #[test]
+fn moving_message_fragment_reserves_cold_custody_before_commit() {
+    for allocation in [None, Some(RegionSetIncomingMessageAllocation::new(64))] {
+        let domain = Domain::new();
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 4;
+        let mut sender = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let source_root = {
+            let mut state = RegionSetSegmentState::default();
+            let mut segment = sender.open_segment(&mut state);
+            segment
+                .try_append_tuple(&[external_word(1)])
+                .unwrap()
+                .unwrap()
+        };
+        let owned = sender
+            .detach_fragment_root_batch(&domain.lease, &[source_root])
+            .unwrap()
+            .fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .collect::<Vec<_>>();
+        let source_seat = owned.as_ptr();
+        let prepare = || {
+            OwnedTerm::prepare_same_vm_process_import_batch_borrowed(
+                &owned,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap()
+            .with_incoming_message_allocation(allocation)
+        };
+        let mut receiver = four_word_owner(&domain);
+        let existing_root = {
+            let seven = receiver.small_word(7).unwrap();
+            let mut state = RegionSetSegmentState::default();
+            let mut segment = receiver.open_segment(&mut state);
+            segment
+                .try_append_tuple(&[seven, seven, seven])
+                .unwrap()
+                .unwrap()
+        };
+        let before = owner_projection_state(&receiver);
+        let base = RegionSetFragmentInstallVHeapBase::default();
+        if allocation.is_none() {
+            let mut reservations = 0;
+            let failure = receiver
+                .install_prepared_same_vm_owned_term_import_batch_with_fragment_slot(
+                    &domain.lease,
+                    Box::new([existing_root]),
+                    prepare(),
+                    base,
+                    || {
+                        reservations += 1;
+                        Err(RegionSetTermBuildRejection::Allocation)
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(reservations, 1);
+            assert_eq!(
+                failure.rejection,
+                RegionSetFragmentInstallRejection::AllocationFailure
+            );
+            assert!(!failure.retirement_incident);
+            assert_eq!(owner_projection_state(&receiver), before);
+            assert_eq!(owned.as_ptr(), source_seat);
+        }
+        let mut reservations = 0;
+        let commit = receiver
+            .install_prepared_same_vm_owned_term_import_batch_with_fragment_slot(
+                &domain.lease,
+                Box::new([existing_root]),
+                prepare(),
+                base,
+                || {
+                    reservations += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(reservations, usize::from(allocation.is_none()));
+        assert_eq!(commit.report.placed_in_fragment, allocation.is_none());
+        let source = LiveB5Source::open(&receiver).unwrap();
+        if let Some(span) = commit.fragment_span {
+            assert_eq!(span.owner_generation(), source.marker().generation());
+            assert_eq!(span.layout_generation(), source.core.layout_generation);
+            assert_eq!(span.direct_range(), (4, 6));
+            assert_eq!(span.cold_loci().len(), 1);
+            let (index, generation) = span.cold_loci()[0];
+            let (slot, plan, _) = source.record_pointer(index).unwrap();
+            assert_eq!(slot.generation, generation);
+            assert_eq!(slot.placement, HeapObjectPlacement::Fragment);
+            assert_eq!(plan.kind, DescriptorRecordKind::ResidentFloat);
+        } else {
+            assert!(allocation.is_some());
+        }
+        assert_eq!(source.marker().generation(), before.identity.0);
+        assert_ne!(source.marker().epoch(), before.identity.1);
+        assert_ne!(
+            owner_projection_state(&receiver).base_address,
+            before.base_address
+        );
+        receiver.close();
+        sender.close();
+    }
+}
+
+#[test]
 fn segment_cons_append_preserves_aliases_and_capacity_miss() {
     let domain = Domain::new();
     let mut owner = four_word_owner(&domain);

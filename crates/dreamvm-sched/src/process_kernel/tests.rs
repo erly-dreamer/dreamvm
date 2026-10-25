@@ -8065,13 +8065,47 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
         lease
             .with_rust_host_gc_scope(attachment, |process, mut heap, mut store| {
                 process.prepare_native_process_dictionary().unwrap();
-                let mut root = heap.nil();
-                let dictionary_key = heap.small(1).unwrap();
-                let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+                const DICTIONARY_SLOTS: usize = 8;
+                let keys = [heap.small(1).unwrap(), heap.small(2).unwrap()];
+                let buckets = keys.map(|key| {
+                    let hash = heap.process_dictionary_key_hash(key).unwrap();
+                    dreamvm_term::ResidentProcessDictionary::index_for_slots(DICTIONARY_SLOTS, hash)
+                        .unwrap()
+                });
+                let mut changed_buckets = Vec::new();
+                changed_buckets.try_reserve_exact(2).unwrap();
+                if buckets[0] == buckets[1] {
+                    changed_buckets.push(buckets[0]);
+                } else if buckets[0] < buckets[1] {
+                    changed_buckets.extend([buckets[0], buckets[1]]);
+                } else {
+                    changed_buckets.extend([buckets[1], buckets[0]]);
+                }
+                let mut candidate = process
+                    .native_process_dictionary_mut()
+                    .unwrap()
+                    .prepare_candidate(heap.nil(), DICTIONARY_SLOTS, 2, &changed_buckets)
+                    .unwrap();
+                let plan = dreamvm_term::PreparedTermBuildCohortPlan::build(1, |builder, roots| {
                     let value = builder.existing(roots.first().unwrap())?;
-                    builder.select_result(value)
+                    let first = builder.tuple(&[keys[0], value])?;
+                    let second = builder.tuple(&[keys[1], value])?;
+                    let mut outputs = Vec::new();
+                    outputs
+                        .try_reserve_exact(changed_buckets.len())
+                        .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+                    if buckets[0] == buckets[1] {
+                        let tail = builder.cons(second, builder.nil()?)?;
+                        outputs.push(builder.cons(first, tail)?);
+                    } else if buckets[0] < buckets[1] {
+                        outputs.extend([first, second]);
+                    } else {
+                        outputs.extend([second, first]);
+                    }
+                    builder.select_cohort_results(&outputs)
                 })
-                .unwrap();
+                .unwrap()
+                .into_transaction_plan();
                 let counts = RootCountPlan::rust_host(process);
                 let scope = RootScope::split_rust_host(
                     process,
@@ -8100,9 +8134,17 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 let (built, _, _, incident) = prepared.install().unwrap().into_parts();
                 assert!(!incident);
                 drop(zero);
-                built.publish_into(&mut root);
-                process
-                    .restore_native_process_dictionary(vec![(dictionary_key, root), (root, root)]);
+                assert_eq!(built.cohort_len(), Some(changed_buckets.len()));
+                let mut outputs = built.into_cohort().unwrap().into_values();
+                for ordinal in 0..candidate.changed_bucket_count() {
+                    let mut root = heap.nil();
+                    outputs.next().unwrap().publish_into(&mut root);
+                    candidate.publish_changed_root(ordinal, root).unwrap();
+                }
+                assert!(outputs.next().is_none());
+                let dictionary = process.native_process_dictionary_mut().unwrap();
+                candidate.ready_for(dictionary).unwrap();
+                candidate.commit(dictionary).unwrap();
                 // Literal release must dominate an already queued Minor request.
                 process.request_gc(dreamvm_process::GcRequest::Minor);
             })
@@ -8319,7 +8361,14 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 assert_eq!(observed.young_limit, before.young_limit);
                 assert_eq!(observed.old_limit, before.old_limit);
                 assert_eq!(heap.observation(), before);
-                let roots = process.native_process_dictionary().to_vec();
+                let roots = process
+                    .native_process_dictionary()
+                    .map(|dictionary| {
+                        (0..dictionary.used_slots())
+                            .map(|slot| dictionary.bucket_root(slot).unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
                 let allocation = heap
                     .prepare_retired_persistent_literal_allocation(
                         &source,
@@ -8350,7 +8399,15 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                     ))
                 ));
                 assert_eq!(heap.observation(), before);
-                assert_eq!(process.native_process_dictionary(), roots);
+                let current_roots = process
+                    .native_process_dictionary()
+                    .map(|dictionary| {
+                        (0..dictionary.used_slots())
+                            .map(|slot| dictionary.bucket_root(slot).unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                assert_eq!(current_roots, roots);
                 assert!(process.persistent_literal_release_freezes_source());
             })
             .unwrap();
@@ -8385,11 +8442,19 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
                 lease
                     .with_rust_host_gc_scope(attachment, |process, mut heap, _| {
-                        let roots = process.native_process_dictionary();
-                        assert_eq!(roots.len(), 2);
-                        assert_eq!(roots[0].1, roots[1].0);
-                        assert_eq!(roots[0].1, roots[1].1);
-                        heap.with_term_ref(roots[0].1, |value| {
+                        let dictionary = process
+                            .native_process_dictionary()
+                            .expect("the copied dictionary keeps its owner");
+                        assert_eq!(dictionary.len(), 2);
+                        let mut pairs = Vec::new();
+                        pairs.try_reserve_exact(dictionary.len()).unwrap();
+                        heap.visit_process_dictionary_pairs(dictionary, |_, key, value| {
+                            pairs.push((key, value));
+                            Ok::<_, core::convert::Infallible>(())
+                        })
+                        .unwrap();
+                        assert_eq!(pairs[0].1, pairs[1].1);
+                        heap.with_term_ref(pairs[0].1, |value| {
                             assert_eq!(value.tuple_arity().unwrap(), Some(1));
                             assert_eq!(
                                 value.with_tuple_element(0, |item| item.as_small()).unwrap(),

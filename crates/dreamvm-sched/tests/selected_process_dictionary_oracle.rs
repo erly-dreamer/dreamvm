@@ -69,7 +69,8 @@ fn run_pinned_otp() -> Option<String> {
     let eval = format!(
         "{{module,selected_process_dictionary}} = code:load_abs(\"{}\"), \
          io:format(\"~0p~n\", [[selected_process_dictionary:run(), \
-         selected_process_dictionary:run_direct()]]), halt().",
+         selected_process_dictionary:run_direct(), \
+         selected_process_dictionary:run_graph()]]), halt().",
         fixture_stem.display(),
     );
     let output = Command::new(erl)
@@ -149,7 +150,7 @@ fn selected_process_dictionary_matches_exact_otp_semantics() {
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact process-dictionary owner");
-    let mut pending = ["run", "run_direct"]
+    let mut pending = ["run", "run_direct", "run_graph"]
         .map(|function| {
             let function = scheduler
                 .atom_table()
@@ -189,7 +190,7 @@ fn selected_process_dictionary_matches_exact_otp_semantics() {
                         );
                         return;
                     };
-                    assert_eq!(output, "[ok,ok]\n");
+                    assert_eq!(output, "[ok,ok,ok]\n");
                     return;
                 }
             }
