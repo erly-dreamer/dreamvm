@@ -1045,7 +1045,7 @@ impl ProcessTermScope<'_> {
 
     /// Observe process-info heap quantities under the complete root owner.
     ///
-    /// The original mailbox range and queue mode select unread visibility.
+    /// The admitted per-root placements select unread visibility.
     /// Off-heap words and binary credit stay excluded across placements;
     /// on-heap words remain visible while exclusive Fragment binary credit
     /// stays hidden. All Fragment storage remains included in process memory.
@@ -1082,7 +1082,7 @@ impl ProcessTermScope<'_> {
             .map_err(ProcessRegionCollectionFailure::TermDomain)?;
         let mut admission =
             ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
-        let (roots, post, _excluded) =
+        let (roots, post, excluded) =
             build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
         drop(admission);
         let mut words = Vec::new();
@@ -1092,16 +1092,22 @@ impl ProcessTermScope<'_> {
             )
         })?;
         words.extend(roots.iter().copied());
-        let (visible, fragment_words, excluded_binary) = self
-            .region
-            .owner()
-            .heap_word_observation_for_roots_with_placements(
-                lease,
-                &words,
-                post.heap_root_placements.as_deref(),
-                &post,
-            )
-            .map_err(ProcessRegionCollectionFailure::Collection)?;
+        let observed = if post.queued_fragments.is_some() {
+            self.region
+                .owner()
+                .heap_word_observation_for_roots_with_placements(
+                    lease,
+                    &words,
+                    post.heap_root_placements.as_deref(),
+                    &post,
+                )
+        } else {
+            self.region
+                .owner()
+                .heap_word_observation_for_roots(lease, &words, excluded)
+        };
+        let (visible, fragment_words, excluded_binary) =
+            observed.map_err(ProcessRegionCollectionFailure::Collection)?;
         let mut observation = self.observation().with_heap_words(visible);
         observation.fragment_words = fragment_words;
         observation.bin_vheap = observation.bin_vheap.saturating_sub(excluded_binary[0]);
@@ -1670,12 +1676,19 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
         self
     }
 
-    fn retained_fragment_root_selection(
+    fn collection_root_selection(
         &self,
+        direct_range: Option<RegionSetCollectionRootRange>,
     ) -> Option<dreamvm_term::RegionSetCollectionRootSelection<'_>> {
-        self.heap_root_placements
-            .as_ref()
-            .map(|mask| dreamvm_term::RegionSetCollectionRootSelection::Placements(mask.as_slice()))
+        if self.queued_fragments.is_some() {
+            // A sealed inventory proves its selection, including no unread
+            // roots. Direct callers instead supply their original range.
+            self.heap_root_placements.as_ref().map(|placements| {
+                dreamvm_term::RegionSetCollectionRootSelection::Placements(placements.as_slice())
+            })
+        } else {
+            direct_range.map(dreamvm_term::RegionSetCollectionRootSelection::Range)
+        }
     }
 
     fn publish_retained_fragment_spans(
@@ -2223,7 +2236,7 @@ impl HeapParts<'_> {
                 lease,
                 kind,
                 &mut words,
-                post_collection.retained_fragment_root_selection(),
+                post_collection.collection_root_selection(excluded_roots),
                 &post_collection,
                 |_| true,
                 |facts| {
@@ -2462,7 +2475,7 @@ impl HeapParts<'_> {
                         lease,
                         request.kind,
                         &mut words,
-                        post_collection.retained_fragment_root_selection(),
+                        post_collection.collection_root_selection(excluded_roots),
                         &post_collection,
                         |excluded| {
                             let mut phase_before = before;

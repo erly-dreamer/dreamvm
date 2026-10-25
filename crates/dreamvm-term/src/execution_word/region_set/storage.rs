@@ -67,7 +67,8 @@ use map_allocation::{
     DirectHamtPointRoute, DirectHamtPointTerminal, DirectMapAllocationField,
     DirectMapAllocationKind, DirectMapAllocationLink, DirectMapAllocationView,
     LiteralAreaMapAllocationField, LiteralAreaMapAllocationView, build_direct_hamt,
-    build_direct_hamt_point_change, direct_hamt_point_route, prepare_direct_hamt_route,
+    build_direct_hamt_point_change, direct_hamt_point_route, direct_hamt_point_route_from_node,
+    prepare_direct_hamt_route,
 };
 mod lexical_semantic;
 mod literal_area_object;
@@ -10980,7 +10981,10 @@ impl RegionSetOwner {
     /// off-heap carrier receipts. The selected roots affect only exclusive
     /// admission; the receipts retain whole attached allocation components.
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments, reason = "the original collection has separate semantic and physical sources")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original collection has separate semantic and physical sources"
+    )]
     pub fn compact_stopped_roots_with_admitted_layout_and_fragments(
         &mut self,
         lease: &SchedulerTermLease,
@@ -11180,7 +11184,8 @@ impl RegionSetOwner {
                     RegionSetCollectionRejection::DeferredSourceChanged,
                 ));
             }
-            let facts = match self.marked_collection_facts_with_fragments(&source, trace, fragments) {
+            let facts = match self.marked_collection_facts_with_fragments(&source, trace, fragments)
+            {
                 Ok(facts) => facts,
                 Err(error) => return Err((deferred, map_production_collection_rejection(error))),
             };
@@ -11206,7 +11211,10 @@ impl RegionSetOwner {
                 ));
             }
             if fragments.retained_fragment_count() != 0 {
-                return Err((deferred, RegionSetCollectionRejection::DeferredSourceChanged));
+                return Err((
+                    deferred,
+                    RegionSetCollectionRejection::DeferredSourceChanged,
+                ));
             }
             let floor = select_layout(RegionSetCollectionMarkedFacts::default());
             if floor != 0
@@ -15048,8 +15056,15 @@ enum ResidentDescriptorView<'owner> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum LiveResidentSemanticObject {
-    Direct { space: DirectSpace, start: usize },
+    Direct {
+        space: DirectSpace,
+        start: usize,
+    },
     Descriptor(DescriptorReference),
+    LiteralArea {
+        reference: ExternalReference,
+        generation: DescriptorSlotGeneration,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -15525,8 +15540,7 @@ struct LiveRegionSemanticSource<'owner> {
     // OTP's generic internal-hash reader asks for map fields by ordinal.
     // Materialize only those direct HAMTs once per immutable source loan;
     // stream-oriented consumers use DirectHamtPairCursor instead.
-    direct_hamt_pair_cache:
-        std::cell::RefCell<HashMap<(DirectSpace, usize), Vec<[ExecutionWord; 2]>>>,
+    direct_hamt_pair_cache: std::cell::RefCell<HashMap<DirectHamtNodeRef, Vec<[ExecutionWord; 2]>>>,
     // This VM's wire identity, read the first time an identity-bearing value
     // needs it. Class, shape and element reads never do (the identity is a
     // dynamic observation, not part of the heap).
@@ -21354,9 +21368,6 @@ fn seal_region_set_detach_borrowed_source(
                             .and_then(|bindings| bindings.child(node_ordinal, field)),
                     )?);
                 }
-            }
-            FragmentObjectShape::FlatMap => {
-                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
             }
             FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
                 let (space, start) = node.direct_coordinate()?;

@@ -28,7 +28,76 @@ pub(crate) enum SelectedSignalDrainOutcome {
     BudgetYield,
     Terminated,
 }
+
+#[cfg(feature = "beam")]
+enum MessageQueueDataConversionCopyOutcome {
+    Committed,
+    Retry,
+}
 impl ProcessKernel {
+    #[cfg(feature = "beam")]
+    fn copy_message_queue_data_conversion_candidate(
+        &mut self,
+        pid: &DreamPid,
+        candidate: dreamvm_process::InboxMessageConversionCandidate,
+    ) -> MessageQueueDataConversionCopyOutcome {
+        let term_lease = self.state.term_domain_lease();
+        let Ok(Some(mut lease)) = self.residents.lease_pid(pid) else {
+            return MessageQueueDataConversionCopyOutcome::Retry;
+        };
+        let attempted = lease.with_exact_resident(|mut resident, mut heap_scope| {
+            let process = resident.process_mut();
+            let Some(mut carrier) =
+                process.prepare_message_queue_data_conversion_candidate(candidate)
+            else {
+                return None;
+            };
+            let payload = carrier.source_payload();
+            let label = carrier.source_label();
+            let copy = heap_scope.with_prepared_same_owner_message_conversion(
+                &term_lease,
+                payload,
+                label,
+                |loan| {
+                    let loan = loan?;
+                    let prepared = carrier
+                        .prepare_copy_commit(loan.fragment_words(), loan.requires_fragment_slot())
+                        .ok()?;
+                    let built = loan.commit().ok()?;
+                    Some((built, prepared))
+                },
+            );
+            let Ok(Some((built, prepared))) = copy else {
+                return None;
+            };
+            let (cohort, fragment_span) = built
+                .into_cohort_and_fragment_span()
+                .unwrap_or_else(|_| panic!("message conversion build returns its output cohort"));
+            let expected = usize::from(label.is_some()) + 1;
+            assert_eq!(cohort.len(), expected);
+            let mut roots = [ExecutionWord::non_value(); 2];
+            for (index, output) in cohort.into_values().enumerate() {
+                assert!(index < expected);
+                output.publish_into(&mut roots[index]);
+            }
+            carrier.commit_copy(
+                roots[0],
+                label.map(|_| roots[1]),
+                fragment_span,
+                prepared,
+            );
+            process.commit_message_queue_data_conversion_cursor(candidate.lane, candidate.ordinal);
+            Some(())
+        });
+        lease
+            .restore_origin()
+            .expect("queue conversion restores its exact process owner");
+        match attempted {
+            Some(()) => MessageQueueDataConversionCopyOutcome::Committed,
+            None => MessageQueueDataConversionCopyOutcome::Retry,
+        }
+    }
+
     #[cfg(feature = "beam")]
     fn publish_resident_alias_signal_fold_with_marker_scan(
         &mut self,
@@ -3241,6 +3310,47 @@ impl ProcessKernel {
                         );
                     }
                     break;
+                }
+            }
+
+            #[cfg(feature = "beam")]
+            if self
+                .with_resident(pid, |process| {
+                    process.next_signal_is_selected_message_queue_conversion(encode_fenced)
+                })
+                .unwrap_or(false)
+            {
+                if !allow_selected_system_task_service {
+                    break;
+                }
+                let step = self.with_resident_mut(pid, |process| {
+                    process.next_message_queue_data_conversion_step(encode_fenced)
+                });
+                match step.flatten() {
+                    None | Some(dreamvm_process::MessageQueueDataConversionStep::Retry) => break,
+                    Some(dreamvm_process::MessageQueueDataConversionStep::Finished)
+                    | Some(dreamvm_process::MessageQueueDataConversionStep::Advanced) => {
+                        progressed = true;
+                        if let Some(progress) = service_progress.as_deref_mut() {
+                            *progress = true;
+                        }
+                        continue;
+                    }
+                    Some(dreamvm_process::MessageQueueDataConversionStep::Copy {
+                        scan: _,
+                        candidate,
+                    }) => match self.copy_message_queue_data_conversion_candidate(
+                        pid, candidate,
+                    ) {
+                        MessageQueueDataConversionCopyOutcome::Committed => {
+                            progressed = true;
+                            if let Some(progress) = service_progress.as_deref_mut() {
+                                *progress = true;
+                            }
+                            continue;
+                        }
+                        MessageQueueDataConversionCopyOutcome::Retry => break,
+                    },
                 }
             }
 

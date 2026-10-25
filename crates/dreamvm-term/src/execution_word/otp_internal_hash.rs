@@ -20,9 +20,9 @@ use super::fragment_lifecycle::{
 };
 use super::persistent_map::PersistentRoot;
 use super::persistent_map_store::{
-    ExactMapKeySemanticSource, PersistentMapRejection, SemanticBinary, SemanticCanonicalIdentity,
-    SemanticLocalIdentity, SemanticObjectHeader, SemanticScalar, SemanticValue,
-    copy_semantic_binary,
+    ExactMapKeySemanticSource, PersistentMapRejection, ResidentMapHashChild, ResidentMapHashNode,
+    SemanticBinary, SemanticCanonicalIdentity, SemanticLocalIdentity, SemanticObjectHeader,
+    SemanticScalar, SemanticValue, copy_semantic_binary,
 };
 
 pub(crate) const IHASH_C1: u64 = 0x87c3_7b91_1142_53d5;
@@ -436,6 +436,11 @@ enum OtpStackItem<'source, Object> {
     ExitObject(Object),
     MapNode(OtpHamtHashNode<'source, PersistentRoot, PersistentRoot>),
     MapCollisionEntry(&'source OtpHamtEntry<PersistentRoot, PersistentRoot>),
+    ResidentMapNode(ResidentMapHashNode<Object>),
+    ResidentMapCollisionEntry {
+        key: SemanticValue<'source, Object>,
+        value: SemanticValue<'source, Object>,
+    },
 }
 
 fn push_hash_task<'source, Object>(
@@ -531,6 +536,50 @@ fn scan_hamt_node<'source, Source: ExactMapKeySemanticSource>(
     Ok(())
 }
 
+fn scan_resident_hamt_node<'source, Source: ExactMapKeySemanticSource>(
+    source: &'source Source,
+    hasher: &mut OtpInternalHasher,
+    stack: &mut Vec<OtpStackItem<'source, Source::Object>>,
+    node: ResidentMapHashNode<Source::Object>,
+) -> Result<(), PersistentMapRejection> {
+    match node.tag() {
+        OtpHamtHashNodeTag::HeadArray16 { size } => {
+            hasher.mix_alpha(IHASH_TYPE_HASHMAP_HEAD_ARRAY);
+            hasher.mix_beta(size as u64);
+        }
+        OtpHamtHashNodeTag::HeadBitmap { size } => {
+            hasher.mix_alpha(IHASH_TYPE_HASHMAP_HEAD_BITMAP);
+            hasher.mix_beta(size as u64);
+        }
+        OtpHamtHashNodeTag::Bitmap => hasher.mix_alpha(IHASH_TYPE_HASHMAP_NODE),
+        OtpHamtHashNodeTag::Collision { len } => {
+            hasher.mix_alpha(IHASH_TYPE_TUPLE);
+            hasher.mix_beta(len as u64);
+        }
+    }
+    for index in 0..node.child_count() {
+        match (node.tag(), source.resident_map_hash_child(node, index)?) {
+            (OtpHamtHashNodeTag::Collision { .. }, ResidentMapHashChild::Entry { key, value }) => {
+                if index + 1 < node.child_count() {
+                    hasher.mix_alpha(IHASH_TYPE_ARRAY_ELEMENT);
+                }
+                push_hash_task(
+                    stack,
+                    OtpStackItem::ResidentMapCollisionEntry { key, value },
+                )?;
+            }
+            (_, ResidentMapHashChild::Entry { key, value }) => {
+                push_term_to_stack::<Source>(hasher, stack, value)?;
+                push_term_to_stack::<Source>(hasher, stack, key)?;
+            }
+            (_, ResidentMapHashChild::Node(child)) => {
+                push_hash_task(stack, OtpStackItem::ResidentMapNode(child))?
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Process a collision tuple's `[Key | Value]` term as one ordinary cons.
 /// The returned term is the next outer-loop term, including a non-list tail.
 fn scan_collision_cons<'source, Source: ExactMapKeySemanticSource>(
@@ -542,6 +591,17 @@ fn scan_collision_cons<'source, Source: ExactMapKeySemanticSource>(
 ) -> Result<SemanticValue<'source, Source::Object>, PersistentMapRejection> {
     let head = source.map_hash_entry_value(entry.key())?;
     let tail = source.map_hash_entry_value(entry.value())?;
+    scan_collision_terms(source, hasher, stack, active, head, tail)
+}
+
+fn scan_collision_terms<'source, Source: ExactMapKeySemanticSource>(
+    source: &'source Source,
+    hasher: &mut OtpInternalHasher,
+    stack: &mut Vec<OtpStackItem<'source, Source::Object>>,
+    active: &mut HashSet<Source::Object>,
+    head: SemanticValue<'source, Source::Object>,
+    tail: SemanticValue<'source, Source::Object>,
+) -> Result<SemanticValue<'source, Source::Object>, PersistentMapRejection> {
     if let SemanticValue::Scalar(SemanticScalar::Small(value)) = &head
         && (0..=255).contains(&value.value())
     {
@@ -779,6 +839,9 @@ pub(super) fn otp_internal_hash_source<'source, Source: ExactMapKeySemanticSourc
                                 if let Some(node) = source.map_hash_node(object)? {
                                     push_hash_task(&mut stack, OtpStackItem::ExitObject(object))?;
                                     scan_hamt_node(source, &mut hasher, &mut stack, node)?;
+                                } else if let Some(node) = source.resident_map_hash_node(object)? {
+                                    push_hash_task(&mut stack, OtpStackItem::ExitObject(object))?;
+                                    scan_resident_hamt_node(source, &mut hasher, &mut stack, node)?;
                                 } else {
                                     hasher.mix_alpha(IHASH_TYPE_FLATMAP);
                                     hasher.mix_beta(pair_count as u64);
@@ -889,6 +952,9 @@ pub(super) fn otp_internal_hash_source<'source, Source: ExactMapKeySemanticSourc
                         Some(OtpStackItem::MapNode(node)) => {
                             scan_hamt_node(source, &mut hasher, &mut stack, node)?;
                         }
+                        Some(OtpStackItem::ResidentMapNode(node)) => {
+                            scan_resident_hamt_node(source, &mut hasher, &mut stack, node)?;
+                        }
                         Some(OtpStackItem::MapCollisionEntry(entry)) => {
                             curr = scan_collision_cons(
                                 source,
@@ -896,6 +962,17 @@ pub(super) fn otp_internal_hash_source<'source, Source: ExactMapKeySemanticSourc
                                 &mut stack,
                                 &mut active,
                                 entry,
+                            )?;
+                            break;
+                        }
+                        Some(OtpStackItem::ResidentMapCollisionEntry { key, value }) => {
+                            curr = scan_collision_terms(
+                                source,
+                                &mut hasher,
+                                &mut stack,
+                                &mut active,
+                                key,
+                                value,
                             )?;
                             break;
                         }

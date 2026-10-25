@@ -109,6 +109,7 @@ pub(super) struct RegionSetPortableHashMapFrameIn<C: PinCustody> {
     source: RegionSetPortableHashRoot,
     position: usize,
     pair_count: usize,
+    direct_cursor: Option<DirectHamtPairCursor>,
     entries: Vec<RegionSetPortableHashMapEntry>,
     pub(super) workspace: PreparedMapUpdateCandidateSemanticWorkspaceIn<C>,
     pub(super) semantic_roots: Vec<ExecutionWord>,
@@ -127,6 +128,7 @@ impl<C: PinCustody> RegionSetPortableHashMapFrameIn<C> {
             source,
             position,
             pair_count,
+            direct_cursor,
             entries,
             workspace,
             semantic_roots,
@@ -137,6 +139,7 @@ impl<C: PinCustody> RegionSetPortableHashMapFrameIn<C> {
             source,
             position,
             pair_count,
+            direct_cursor,
             entries,
             workspace: workspace.into_custody(storage),
             semantic_roots,
@@ -972,6 +975,120 @@ impl RegionSetOwner {
                                                 work_charged
                                             );
                                         }
+                                        ObjectKind::FlatMap => {
+                                            let view =
+                                                DirectMapAllocationView::at(&live, space, start)
+                                                    .map_err(portable_hash_projection)?
+                                                    .ok_or(
+                                                        RegionSetPortableHashRejection::Projection,
+                                                    )?;
+                                            let DirectMapAllocationKind::FlatMap { pair_count } =
+                                                view.kind()
+                                            else {
+                                                return Err(
+                                                    RegionSetPortableHashRejection::Projection,
+                                                );
+                                            };
+                                            if view.is_private() {
+                                                return Err(
+                                                    RegionSetPortableHashRejection::Projection,
+                                                );
+                                            }
+                                            let child_count = pair_count
+                                                .checked_mul(2)
+                                                .ok_or(RegionSetPortableHashRejection::Capacity)?;
+                                            let additional = 1 + usize::from(child_count != 0);
+                                            need_traversal!(
+                                                additional,
+                                                RegionSetPortableHashWork::Resident(root),
+                                                work_charged
+                                            );
+                                            session.work.push(RegionSetPortableHashWork::End);
+                                            if child_count != 0 {
+                                                session.work.push(
+                                                    RegionSetPortableHashWork::FlatMapChildren {
+                                                        source: root,
+                                                        next: 0,
+                                                        count: child_count,
+                                                    },
+                                                );
+                                            }
+                                            emit!(
+                                                PortableHashEvent::BeginMap { pair_count },
+                                                work_charged
+                                            );
+                                        }
+                                        ObjectKind::HamtMap => {
+                                            let view =
+                                                DirectMapAllocationView::at(&live, space, start)
+                                                    .map_err(portable_hash_projection)?
+                                                    .ok_or(
+                                                        RegionSetPortableHashRejection::Projection,
+                                                    )?;
+                                            let DirectMapAllocationKind::HamtHead {
+                                                map_size, ..
+                                            } = view.kind()
+                                            else {
+                                                return Err(
+                                                    RegionSetPortableHashRejection::Projection,
+                                                );
+                                            };
+                                            if view.is_private() {
+                                                return Err(
+                                                    RegionSetPortableHashRejection::Projection,
+                                                );
+                                            }
+                                            let required_frames =
+                                                session.maps.len().checked_add(1).ok_or(
+                                                    RegionSetPortableHashRejection::Capacity,
+                                                )?;
+                                            if session.maps.capacity() < required_frames {
+                                                session.work.push(
+                                                    RegionSetPortableHashWork::Resident(root),
+                                                );
+                                                return Ok(
+                                                    RegionSetPortableHashProgress::NeedCapacity {
+                                                        work_charged,
+                                                        need: RegionSetPortableHashCapacityNeed::MapFrames {
+                                                            required: required_frames,
+                                                        },
+                                                    },
+                                                );
+                                            }
+                                            need_traversal!(
+                                                2,
+                                                RegionSetPortableHashWork::Resident(root),
+                                                work_charged
+                                            );
+                                            let frame = session.maps.len();
+                                            session.maps.push(RegionSetPortableHashMapFrame {
+                                                source: root,
+                                                position: 0,
+                                                pair_count: map_size,
+                                                direct_cursor: Some(
+                                                    DirectHamtPairCursor::new(map_size),
+                                                ),
+                                                entries: Vec::new(),
+                                                workspace:
+                                                    PreparedMapUpdateCandidateSemanticWorkspace::new(
+                                                    ),
+                                                semantic_roots: Vec::new(),
+                                                pending_need: None,
+                                                ready: false,
+                                            });
+                                            session.work.push(RegionSetPortableHashWork::End);
+                                            session.work.push(
+                                                RegionSetPortableHashWork::ResidentMapCollect {
+                                                    frame,
+                                                },
+                                            );
+                                            emit!(
+                                                PortableHashEvent::BeginMap {
+                                                    pair_count: map_size
+                                                },
+                                                work_charged
+                                            );
+                                        }
                                         ObjectKind::Binary | ObjectKind::BitBinary => {
                                             let window = live
                                                 .validate_binary_window(space, start, header)
@@ -1203,6 +1320,7 @@ impl RegionSetOwner {
                                         source: root,
                                         position: 0,
                                         pair_count,
+                                        direct_cursor: None,
                                         entries: Vec::new(),
                                         workspace: PreparedMapUpdateCandidateSemanticWorkspace::new(
                                         ),
@@ -1405,28 +1523,38 @@ impl RegionSetOwner {
                     let word = session
                         .word(source)
                         .ok_or(RegionSetPortableHashRejection::Projection)?;
-                    let DecodedExecutionWord::External(reference) =
-                        word.decode().map_err(portable_hash_projection)?
+                    let live = LiveB5Source::open_region_set_detach(self)
+                        .map_err(portable_hash_projection)?;
+                    let semantic = LiveRegionSemanticSource::from_open_source(self, &live, word)
+                        .map_err(portable_hash_projection)?;
+                    let SemanticValue::Object(LiveSemanticObject::Resident(object)) =
+                        semantic.root_value().map_err(portable_hash_projection)?
                     else {
                         return Err(RegionSetPortableHashRejection::Projection);
                     };
-                    let live = LiveB5Source::open_region_set_detach(self)
-                        .map_err(portable_hash_projection)?;
-                    let descriptor =
-                        LiveRegionSemanticSource::qualified_descriptor(self, &live, reference)
-                            .map_err(portable_hash_projection)?;
-                    let ResidentDescriptorView::FlatMap(map) = self
-                        .project_descriptor_in_source(descriptor, Some(&live))
+                    let SemanticObjectHeader::Map { pair_count, .. } = semantic
+                        .object_header(LiveSemanticObject::Resident(object))
                         .map_err(portable_hash_projection)?
                     else {
                         return Err(RegionSetPortableHashRejection::Projection);
                     };
-                    let child = map
-                        .children
-                        .slots
-                        .get(next)
-                        .copied()
-                        .ok_or(RegionSetPortableHashRejection::Projection)?;
+                    let expected_count = pair_count
+                        .checked_mul(2)
+                        .ok_or(RegionSetPortableHashRejection::Capacity)?;
+                    if expected_count != count {
+                        return Err(RegionSetPortableHashRejection::Projection);
+                    }
+                    let pair = next / 2;
+                    let field = if next.is_multiple_of(2) {
+                        pair
+                    } else {
+                        pair_count
+                            .checked_add(pair)
+                            .ok_or(RegionSetPortableHashRejection::Capacity)?
+                    };
+                    let child = semantic
+                        .resident_loader_field_word(object, field)
+                        .map_err(portable_hash_projection)?;
                     let child_index = session.descendants.len();
                     session.descendants.push(child);
                     if has_more {
@@ -1864,6 +1992,126 @@ impl RegionSetOwner {
                     let source = session
                         .word(source_root)
                         .ok_or(RegionSetPortableHashRejection::Projection)?;
+                    let direct_pair_count = session
+                        .maps
+                        .get(frame_index)
+                        .filter(|frame| frame.direct_cursor.is_some())
+                        .map(|frame| frame.pair_count);
+                    if let Some(pair_count) = direct_pair_count {
+                        let entries_capacity = session
+                            .maps
+                            .get(frame_index)
+                            .map(|frame| frame.entries.capacity())
+                            .ok_or(RegionSetPortableHashRejection::Projection)?;
+                        if entries_capacity < pair_count {
+                            session
+                                .work
+                                .push(RegionSetPortableHashWork::ResidentMapCollect {
+                                    frame: frame_index,
+                                });
+                            return Ok(RegionSetPortableHashProgress::NeedCapacity {
+                                work_charged,
+                                need: RegionSetPortableHashCapacityNeed::MapEntries {
+                                    frame: frame_index,
+                                    required: pair_count,
+                                },
+                            });
+                        }
+                        let required_roots = session
+                            .descendants
+                            .len()
+                            .checked_add(2)
+                            .ok_or(RegionSetPortableHashRejection::Capacity)?;
+                        if session.descendants.capacity() < required_roots {
+                            session
+                                .work
+                                .push(RegionSetPortableHashWork::ResidentMapCollect {
+                                    frame: frame_index,
+                                });
+                            return Ok(RegionSetPortableHashProgress::NeedCapacity {
+                                work_charged,
+                                need: RegionSetPortableHashCapacityNeed::ResidentRoots {
+                                    required: required_roots,
+                                },
+                            });
+                        }
+                        need_traversal!(
+                            1,
+                            RegionSetPortableHashWork::ResidentMapCollect { frame: frame_index },
+                            work_charged
+                        );
+                        let live = LiveB5Source::open_region_set_detach(self)
+                            .map_err(portable_hash_projection)?;
+                        let semantic =
+                            LiveRegionSemanticSource::from_open_source(self, &live, source)
+                                .map_err(portable_hash_projection)?;
+                        let SemanticValue::Object(LiveSemanticObject::Resident(object)) =
+                            semantic.root_value().map_err(portable_hash_projection)?
+                        else {
+                            return Err(RegionSetPortableHashRejection::Projection);
+                        };
+                        let (root, observed_count) = semantic
+                            .direct_hamt_root(LiveSemanticObject::Resident(object))
+                            .map_err(portable_hash_projection)?
+                            .ok_or(RegionSetPortableHashRejection::Projection)?;
+                        if observed_count != pair_count {
+                            return Err(RegionSetPortableHashRejection::Projection);
+                        }
+                        let pair = session
+                            .maps
+                            .get_mut(frame_index)
+                            .and_then(|frame| frame.direct_cursor.as_mut())
+                            .ok_or(RegionSetPortableHashRejection::Projection)?
+                            .next_pair(&live, root)
+                            .map_err(portable_hash_projection)?;
+                        if let Some([key, value]) = pair {
+                            let key_index = session.descendants.len();
+                            session.descendants.push(key);
+                            let value_index = session.descendants.len();
+                            session.descendants.push(value);
+                            let frame = session
+                                .maps
+                                .get_mut(frame_index)
+                                .ok_or(RegionSetPortableHashRejection::Projection)?;
+                            frame.entries.push(RegionSetPortableHashMapEntry {
+                                key: Some(RegionSetPortableHashEntryRoot::Resident(
+                                    RegionSetPortableHashRoot::Descendant(key_index),
+                                )),
+                                value: Some(RegionSetPortableHashEntryRoot::Resident(
+                                    RegionSetPortableHashRoot::Descendant(value_index),
+                                )),
+                            });
+                            frame.position = frame
+                                .position
+                                .checked_add(1)
+                                .ok_or(RegionSetPortableHashRejection::Capacity)?;
+                            session
+                                .work
+                                .push(RegionSetPortableHashWork::ResidentMapCollect {
+                                    frame: frame_index,
+                                });
+                        } else {
+                            let frame = session
+                                .maps
+                                .get_mut(frame_index)
+                                .ok_or(RegionSetPortableHashRejection::Projection)?;
+                            if frame.position != pair_count || frame.entries.len() != pair_count {
+                                return Err(RegionSetPortableHashRejection::Projection);
+                            }
+                            frame.ready = true;
+                            if pair_count != 0 {
+                                session
+                                    .work
+                                    .push(RegionSetPortableHashWork::ResidentMapEntries {
+                                        frame: frame_index,
+                                        next: 0,
+                                        value_next: false,
+                                    });
+                            }
+                        }
+                        work_charged += 1;
+                        continue;
+                    }
                     let frame = session
                         .maps
                         .get_mut(frame_index)

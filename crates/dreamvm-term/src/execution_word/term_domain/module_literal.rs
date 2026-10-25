@@ -2497,7 +2497,7 @@ where
                             .get(plan_index)
                             .is_some_and(|plan| plan.hamt.is_some()) =>
                     {
-                        let mut layout = self
+                        let layout = self
                             .map_plans
                             .get_mut(plan_index)
                             .and_then(|plan| plan.hamt.take())

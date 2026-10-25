@@ -1098,6 +1098,105 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
 }
 
 #[test]
+fn queued_fragment_custody_refreshes_after_collection_without_payload_reachability() {
+    use allocator_api2::vec::Vec as AllocatorVec;
+
+    fn post(
+        span: &mut dreamvm_term::RegionSetLiteralAreaFragmentSpan,
+    ) -> ProcessRegionPostCollection<'_> {
+        let mut fragments = AllocatorVec::new_in(dreamvm_alloc::capture_allocator());
+        fragments.push(ProcessRegionQueuedFragment {
+            kind: ProcessRegionQueuedFragmentKind::Message,
+            source: Some(span),
+            fragment_words: 5,
+            message_ordinal: None,
+            payload_root_ordinal: 0,
+            label_root_ordinal: None,
+            off_heap: true,
+        });
+        let mut placements = AllocatorVec::new_in(dreamvm_alloc::capture_allocator());
+        placements.push(dreamvm_term::RegionSetHeapRootPlacement::OffHeap);
+        ProcessRegionPostCollection::none().with_queued_fragments(fragments, Some(placements))
+    }
+
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut sender = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let original = build(
+        &mut sender,
+        &lease,
+        PreparedTermBuildPlan::build(0, |builder, _| {
+            let number = builder.float(3.5)?;
+            let tag = builder.small(17)?;
+            let tuple = builder.tuple(&[tag, number])?;
+            builder.select_result(tuple)
+        })
+        .unwrap(),
+    );
+    let owned = sender
+        .with_term_scope(|mut scope| scope.detach_owned_term(&lease, original))
+        .unwrap();
+    let prepared = dreamvm_term::OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![owned],
+        |_| -> Result<AtomIndex, Infallible> { unreachable!("the tuple has no atoms") },
+    )
+    .unwrap()
+    .with_incoming_message_allocation(None);
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let imported = heap
+        .region_set
+        .install_prepared_same_vm_owned_term_import_batch_with_fragment_slot(
+            &lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+            || Ok(()),
+        )
+        .unwrap();
+    let mut span = imported
+        .fragment_span
+        .expect("incoming copy retains its hfrag");
+    // The original tuple is now garbage inside the attached allocation. Its
+    // carrier still owns that storage, including the cold float descriptor.
+    let mut message = heap.with_term_scope(|scope| scope.nil());
+    for kind in [
+        RegionSetCollectionKind::Minor,
+        RegionSetCollectionKind::Minor,
+        RegionSetCollectionKind::Full,
+        RegionSetCollectionKind::Hibernate,
+    ] {
+        heap.with_term_scope(|mut scope| {
+            scope
+                .collect_with_region_root_inventory(&lease, kind, |admission| {
+                    admission.admit(message).unwrap();
+                    let mut roots = Rootset::with_capacity(1);
+                    roots.push(&mut message);
+                    Ok::<_, Infallible>((roots, post(&mut span)))
+                })
+                .unwrap();
+        });
+        let observation = heap.with_term_scope(|mut scope| {
+            scope
+                .observe_heap_with_root_inventory(&lease, |admission| {
+                    admission.admit(message).unwrap();
+                    let mut roots = Rootset::with_capacity(1);
+                    roots.push(&mut message);
+                    Ok::<_, Infallible>((roots, post(&mut span), None))
+                })
+                .unwrap()
+        });
+        assert_eq!(observation.young_len, 0);
+        assert_eq!(observation.old_len, 0);
+        assert_eq!(observation.fragment_words, 5);
+        assert_eq!(
+            heap.region_set.heap_word_observation().young_fragment_words,
+            5
+        );
+        assert_eq!(heap.region_set.heap_word_observation().old_words, 0);
+    }
+}
+
+#[test]
 fn collection_prepares_physical_tail_for_its_selected_semantic_reservation() {
     let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();

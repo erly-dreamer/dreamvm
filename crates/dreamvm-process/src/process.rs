@@ -1124,6 +1124,25 @@ pub enum MessageQueueDataConversionWork {
     Copy(MessageQueueDataConversionScanState),
 }
 
+/// One scheduler-visible action at the retained ordered conversion marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum MessageQueueDataConversionStep {
+    /// One already-OffHeap or already-attached source row advanced.
+    Advanced,
+    /// The lane frontier is complete or the latest request cancelled it.
+    Finished,
+    /// The selected installed on-heap row needs an atomic same-owner copy.
+    Copy {
+        /// Stable lane frontier/cursor retained by the original task.
+        scan: MessageQueueDataConversionScanState,
+        /// Exact currently selected source row.
+        candidate: crate::InboxMessageConversionCandidate,
+    },
+    /// The original marker is waiting on an earlier task or uninstalled row.
+    Retry,
+}
+
 /// The existing ordered internal task that converts unread on-heap messages.
 #[derive(Debug)]
 #[doc(hidden)]
@@ -11928,7 +11947,13 @@ impl Process {
         if self.has_pending_message_queue_data_conversion() {
             return Err(());
         }
-        self.rare_mut()
+        // The following commit records the real OTP-backed conversion work in
+        // the shared signal receipt. Admit that cold owner before preparing
+        // either publication seat, so no selected work allocates after the
+        // requested flag changes.
+        self.try_prepare_signal_count_units().map_err(|_| ())?;
+        self.rare_opt_mut()
+            .expect("signal receipt admission retains the cold process owner")
             .pending_internal_system_tasks
             .try_reserve(1)
             .map_err(|_| ())?;
@@ -11950,7 +11975,8 @@ impl Process {
         );
         self.inbox
             .commit_message_queue_data_conversion_marker(prepared.marker);
-        self.rare_mut()
+        self.rare_opt_mut()
+            .expect("conversion admission retains the cold process owner")
             .pending_internal_system_tasks
             .push(PendingInternalSystemTask::MessageQueueDataConversion(
                 PendingMessageQueueDataConversion {
@@ -12044,6 +12070,53 @@ impl Process {
     ) -> Option<crate::InboxMessageConversionCandidate> {
         self.inbox
             .next_message_queue_conversion_candidate(scan.frontier, scan.cursors)
+    }
+
+    /// Lend one selected installed source row together with its carrier
+    /// accounting. The Inbox revalidates lane identity and root ordinals
+    /// before exposing either mutable destination.
+    #[doc(hidden)]
+    pub fn prepare_message_queue_data_conversion_candidate(
+        &mut self,
+        candidate: crate::InboxMessageConversionCandidate,
+    ) -> Option<crate::PreparedInboxMessageQueueDataConversion<'_>> {
+        self.inbox
+            .prepare_message_queue_data_conversion_candidate(candidate)
+    }
+
+    /// Select the next scheduler action without consuming the original marker.
+    /// OffHeap rows advance directly, while attached OnHeap rows are only
+    /// reclassified because OTP skips their already attached payloads.
+    #[doc(hidden)]
+    pub fn next_message_queue_data_conversion_step(
+        &mut self,
+        encode_fenced: bool,
+    ) -> Option<MessageQueueDataConversionStep> {
+        let work = self.message_queue_data_conversion_work(encode_fenced)?;
+        let MessageQueueDataConversionWork::Copy(scan) = work else {
+            self.finish_message_queue_data_conversion();
+            return Some(MessageQueueDataConversionStep::Finished);
+        };
+        let Some(candidate) = self.next_message_queue_data_conversion_candidate(scan) else {
+            self.finish_message_queue_data_conversion();
+            return Some(MessageQueueDataConversionStep::Finished);
+        };
+        if !candidate.installed {
+            return Some(MessageQueueDataConversionStep::Retry);
+        }
+        if candidate.data_mode == crate::InboxMessageDataMode::OffHeap {
+            self.commit_message_queue_data_conversion_cursor(candidate.lane, candidate.ordinal);
+            return Some(MessageQueueDataConversionStep::Advanced);
+        }
+        let Some(prepared) = self.prepare_message_queue_data_conversion_candidate(candidate) else {
+            return Some(MessageQueueDataConversionStep::Retry);
+        };
+        if prepared.is_attached() {
+            prepared.commit_already_attached();
+            self.commit_message_queue_data_conversion_cursor(candidate.lane, candidate.ordinal);
+            return Some(MessageQueueDataConversionStep::Advanced);
+        }
+        Some(MessageQueueDataConversionStep::Copy { scan, candidate })
     }
 
     /// Retire the marker and its task only after completion or latest-mode

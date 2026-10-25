@@ -2382,7 +2382,7 @@ impl RegionSetOwner {
 
     fn prepare_direct_flat_map_update_point_candidate(
         &self,
-        lease: &SchedulerTermLease,
+        _lease: &SchedulerTermLease,
         existing_roots: &[ExecutionWord],
         receipt: &PreparedMapUpdatePointReceipt,
         view: DirectFlatMapUpdateView,

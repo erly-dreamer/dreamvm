@@ -718,6 +718,47 @@ impl ProcessTermScope<'_> {
         )
     }
 
+    /// Prepare one queued message's on-heap to Fragment conversion in its
+    /// original owner. Payload literal leaves remain source-qualified and the
+    /// optional trace label follows ordinary copy semantics.
+    #[doc(hidden)]
+    pub fn with_prepared_same_owner_message_conversion<R>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        payload: ExecutionWord,
+        label: Option<ExecutionWord>,
+        callback: impl for<'loan> FnOnce(Option<ProcessGraphCopyCommitLoan<'loan>>) -> R,
+    ) -> Result<R, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            self.region
+                .owner()
+                .root_scan_identity(lease)
+                .map_err(RegionSetTermBuildRejection::TermDomain)?;
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
+        }
+        let base = self.policy.region_set_binary_vheap_base();
+        let ProcessHeapPolicy {
+            committed_allocation_words,
+            binary_vheap_policy,
+            ..
+        } = &mut *self.policy;
+        self.region
+            .owner_mut()
+            .with_prepared_same_owner_message_conversion(
+                lease,
+                payload,
+                label,
+                base,
+                |loan| {
+                    callback(loan.map(|term| ProcessGraphCopyCommitLoan {
+                        term,
+                        committed_allocation_words,
+                        binary_vheap_policy,
+                    }))
+                },
+            )
+    }
+
     /// Append one cons into vacant young capacity, if it fits.
     ///
     /// The cell is written and the young length published once, with no root
@@ -3335,6 +3376,12 @@ impl ProcessGraphCopyCommitLoan<'_> {
     #[doc(hidden)]
     pub fn requires_fragment_slot(&self) -> bool {
         self.term.requires_fragment_slot()
+    }
+
+    /// Semantic words retained by the prepared attached Fragment.
+    #[doc(hidden)]
+    pub fn fragment_words(&self) -> usize {
+        self.term.fragment_words()
     }
 
     /// Commit and account the staged receiver graph without allocating.

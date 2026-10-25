@@ -697,12 +697,9 @@ pub(super) fn direct_hamt_point_route_from_node(
             {
                 return Err(B5RelocationRejection::CandidateReachabilityMismatch);
             }
-            let public_kind = LiteralAreaMapAllocationView::public_value_kind(
-                source,
-                reference,
-                location,
-            )?
-            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+            let public_kind =
+                LiteralAreaMapAllocationView::public_value_kind(source, reference, location)?
+                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
             if public_kind != kind {
                 return Err(B5RelocationRejection::CandidateReachabilityMismatch);
             }
@@ -2196,26 +2193,10 @@ fn literal_area_private_link_kind(
             let header = fragment_header(words, ObjectKind::Tuple, location)?;
             let entry_count = usize::try_from(header.payload_words())
                 .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?;
-            if entry_count < 2
-                || words.len() != entry_count + 1
-                || words[1..].iter().any(|word| {
-                    let Ok(DecodedFragmentStorageWord::Local(reference)) = word.decode() else {
-                        return true;
-                    };
-                    if reference.kind() != FragmentReferenceKind::Cons {
-                        return true;
-                    }
-                    area.fragment_storage()
-                        .resolve_reference(reference)
-                        .map_or(true, |leaf| {
-                            leaf.segment() != area.segment().get()
-                                || leaf.shape() != FragmentObjectShape::Cons
-                                || area
-                                    .object_words(leaf)
-                                    .is_none_or(|fields| fields.len() != 2)
-                        })
-                })
-            {
+            // The sealed Fragment already validates every private child. Keep
+            // indexed access bounded by the one selected field; scanning every
+            // collision leaf here would make each candidate lookup O(n).
+            if entry_count < 2 || words.len() != entry_count + 1 {
                 return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
             }
             Ok(DirectMapAllocationKind::Collision { entry_count })
@@ -2328,24 +2309,7 @@ fn validate_literal_area_map_node(
                 return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
             }
             let header = fragment_header(words, ObjectKind::Tuple, location)?;
-            if entry_count < 2
-                || usize::try_from(header.payload_words()).ok() != Some(entry_count)
-                || words[1..].iter().any(|word| {
-                    let Ok(DecodedFragmentStorageWord::Local(reference)) = word.decode() else {
-                        return true;
-                    };
-                    reference.kind() != FragmentReferenceKind::Cons
-                        || area.fragment_storage().resolve_reference(reference).map_or(
-                            true,
-                            |leaf| {
-                                leaf.segment() != area.segment().get()
-                                    || leaf.shape() != FragmentObjectShape::Cons
-                                    || area
-                                        .object_words(leaf)
-                                        .is_none_or(|fields| fields.len() != 2)
-                            },
-                        )
-                })
+            if entry_count < 2 || usize::try_from(header.payload_words()).ok() != Some(entry_count)
             {
                 return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
             }

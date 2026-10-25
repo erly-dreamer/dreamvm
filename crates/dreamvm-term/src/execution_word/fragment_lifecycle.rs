@@ -6766,6 +6766,62 @@ impl ResidentLiteralArea {
         self.inner.fragment.backing.fragment_storage()
     }
 
+    pub(in crate::execution_word) fn module_literal_map_lineage(
+        &self,
+    ) -> Option<&ModuleLiteralMapLineage> {
+        self.inner.fragment.backing.module_literal_map_lineage()
+    }
+
+    pub(in crate::execution_word) fn joined_resource_identity(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentResourceIdentity<'_>, FragmentBuildRejection> {
+        self.inner
+            .fragment
+            .backing
+            .joined_resource_projection(root)
+            .map(|projection| JoinedFragmentResourceIdentity {
+                owner: projection.owner,
+            })
+    }
+
+    pub(in crate::execution_word) fn joined_binary_semantic_view(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentBinarySemanticView<'_>, FragmentBuildRejection> {
+        self.inner
+            .fragment
+            .backing
+            .joined_binary_semantic_view(root)
+    }
+
+    pub(in crate::execution_word) fn joined_local_magic_identity(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection> {
+        self.inner
+            .fragment
+            .backing
+            .joined_local_magic_identity(root)
+    }
+
+    pub(in crate::execution_word) fn joined_external_identity_semantic(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<Option<JoinedFragmentExternalIdentitySemantic<'_>>, FragmentBuildRejection> {
+        self.inner
+            .fragment
+            .backing
+            .joined_external_identity_semantic(root)
+    }
+
+    pub(in crate::execution_word) fn joined_magic_projection(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentMagicProjection<'_>, FragmentBuildRejection> {
+        self.inner.fragment.backing.joined_magic_projection(root)
+    }
+
     pub(in crate::execution_word) fn fragment_identity(&self) -> UniqueFragmentIdentity {
         self.inner.fragment.identity()
     }

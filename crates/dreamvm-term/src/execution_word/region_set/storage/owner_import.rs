@@ -4139,7 +4139,7 @@ impl RegionSetOwner {
                 usize,
             ) -> Result<(), RegionSetTermBuildRejection>,
         >,
-        mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
     ) -> Result<RegionSetOwnedTermCohortInstallCommit, RegionSetFragmentInstallFailure> {
         fn reject_pretransit_sources(
             shared: Box<[PreparedSharedOwnedTermImport]>,

@@ -176,8 +176,8 @@ fn visit_internal_refs_in_source(
                     };
                     match header.kind() {
                         ObjectKind::Tuple => {
-                            let arity = usize::try_from(header.payload_words())
-                                .map_err(|_| malformed())?;
+                            let arity =
+                                usize::try_from(header.payload_words()).map_err(|_| malformed())?;
                             if start
                                 .checked_add(arity)
                                 .and_then(|payload_end| payload_end.checked_add(1))
@@ -776,6 +776,15 @@ pub(super) fn map_live_semantic_rejection(
 }
 
 impl RegionSetNativeRecordRef<'_> {
+    /// Return the exact definition tuple word while this record borrow is live.
+    ///
+    /// The caller may use it only inside the current owner operation to keep
+    /// the original definition graph in its prepared root inventory.
+    #[doc(hidden)]
+    pub(super) const fn definition_word(&self) -> ExecutionWord {
+        self.definition.word
+    }
+
     /// Canonical defining module identity.
     #[must_use]
     pub fn module(&self) -> &Atom {
@@ -1289,10 +1298,87 @@ impl RegionSetMapValueRef<'_> {
                     )
                     .map_err(map_live_semantic_rejection)?,
                 );
-                let route = direct_hamt_point_route(
+                let route = direct_hamt_point_route(&self.source.live.source, *space, *start, hash)
+                    .map_err(|_| {
+                        RegionSetMapLookupRejection::Projection(
+                            RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                        )
+                    })?;
+                let candidate_count = route.candidate_count();
+                if candidate_count > limit {
+                    return Err(RegionSetMapLookupRejection::Limit {
+                        pair_count: candidate_count,
+                        limit,
+                    });
+                }
+                for index in 0..candidate_count {
+                    let candidate_word = route
+                        .candidate_key(&self.source.live.source, index)
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let candidate = self
+                        .source
+                        .word_value(candidate_word)
+                        .map_err(map_live_semantic_rejection)?;
+                    if key.matches(&candidate) {
+                        let value_word = route
+                            .candidate_value(&self.source.live.source, index)
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        let value = self
+                            .source
+                            .word_value(value_word)
+                            .map_err(map_live_semantic_rejection)?;
+                        return Ok(Some(read(RegionSetMapValueRef {
+                            source: self.source,
+                            value,
+                            _thread_bound: PhantomData,
+                        })));
+                    }
+                }
+                return Ok(None);
+            }
+        }
+        if let SocketMessageObject::Live(LiveSemanticObject::Resident(
+            LiveResidentSemanticObject::LiteralArea {
+                reference,
+                generation,
+            },
+        )) = map
+        {
+            let location = RelocationWordLocation::Root(reference.word_offset() as usize);
+            let (binding, _) = self
+                .source
+                .live
+                .source
+                .literal_area_binding(*reference, location)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if binding.generation != *generation {
+                return Err(RegionSetMapLookupRejection::Projection(
+                    RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                ));
+            }
+            let kind = LiteralAreaMapAllocationView::public_value_kind(
+                &self.source.live.source,
+                *reference,
+                location,
+            )
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if let Some(kind @ DirectMapAllocationKind::HamtHead { .. }) = kind {
+                let hash = MapKeyHash64::from_raw(
+                    hash_scalar(
+                        &FixedMapKeyState,
+                        &key.scalar(),
+                        &mut SemanticWork::default(),
+                    )
+                    .map_err(map_live_semantic_rejection)?,
+                );
+                let root = DirectHamtNodeRef::LiteralArea {
+                    reference: *reference,
+                    generation: *generation,
+                    kind,
+                };
+                let route = super::map_allocation::direct_hamt_point_route_from_node(
                     &self.source.live.source,
-                    *space,
-                    *start,
+                    root,
                     hash,
                 )
                 .map_err(|_| {
@@ -1366,6 +1452,13 @@ impl core::ops::Deref for RegionSetPinnedRootScratch {
 }
 
 impl<'owner> RegionSetTermRef<'owner> {
+    /// Copy the inert word while an internal source-qualified visitor is
+    /// running. This grants no projection authority; storage consumers must
+    /// keep the word within the same synchronous owner transaction.
+    pub(super) const fn execution_word(&self) -> ExecutionWord {
+        self.word
+    }
+
     pub(super) fn semantic_source(
         &self,
     ) -> Result<LiveRegionSemanticSource<'_>, PersistentMapRejection> {
@@ -2321,9 +2414,8 @@ impl<'owner> RegionSetTermRef<'owner> {
         pairs
             .try_reserve_exact(pair_count)
             .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
-        if let LiveSemanticObject::Resident(
-            LiveResidentSemanticObject::Direct { space, start },
-        ) = map
+        if let LiveSemanticObject::Resident(LiveResidentSemanticObject::Direct { space, start }) =
+            map
             && let Some(view) = DirectMapAllocationView::at(&source.source, space, start)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
             && let DirectMapAllocationKind::HamtHead { map_size, .. } = view.kind()
@@ -2344,13 +2436,17 @@ impl<'owner> RegionSetTermRef<'owner> {
                 pairs.push((
                     lexical_bounded_map_field(
                         &source,
-                        source.word_value(key).map_err(map_live_semantic_rejection)?,
+                        source
+                            .word_value(key)
+                            .map_err(map_live_semantic_rejection)?,
                         tuple_small_limit,
                     )
                     .map_err(map_live_semantic_rejection)?,
                     lexical_bounded_map_field(
                         &source,
-                        source.word_value(value).map_err(map_live_semantic_rejection)?,
+                        source
+                            .word_value(value)
+                            .map_err(map_live_semantic_rejection)?,
                         tuple_small_limit,
                     )
                     .map_err(map_live_semantic_rejection)?,
@@ -2518,46 +2614,102 @@ impl<'owner> RegionSetTermRef<'owner> {
             if kind == DirectKind::Boxed
                 && let Some(view) = DirectMapAllocationView::at(live, space, start)
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-                && let DirectMapAllocationKind::HamtHead { map_size, .. } = view.kind()
             {
-                if view.is_private() {
-                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
-                }
-                let root = DirectHamtNodeRef::Process {
-                    space,
-                    start,
-                    kind: view.kind(),
-                };
-                let mut cursor = DirectHamtPairCursor::new(map_size);
-                let mut visited = 0;
-                while let Some([key_word, value_word]) = cursor
-                    .next_pair(live, root)
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-                {
-                    self.owner
-                        .validate_owner_term_word(key_word)
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    self.owner
-                        .validate_owner_term_word(value_word)
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    let key_ref = RegionSetTermRef {
-                        owner: self.owner,
-                        word: key_word,
-                        source: Some(live),
-                        _thread_bound: PhantomData,
-                    };
-                    let value_ref = RegionSetTermRef {
-                        owner: self.owner,
-                        word: value_word,
-                        source: Some(live),
-                        _thread_bound: PhantomData,
-                    };
-                    visited += 1;
-                    if !visit(key_ref, value_ref) {
-                        break;
+                match view.kind() {
+                    DirectMapAllocationKind::FlatMap { pair_count } => {
+                        if view.is_private() {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                        let semantic =
+                            LiveRegionSemanticSource::from_open_source(self.owner, live, self.word)
+                                .map_err(map_live_semantic_rejection)?;
+                        let SemanticValue::Object(LiveSemanticObject::Resident(object)) =
+                            semantic.root_value().map_err(map_live_semantic_rejection)?
+                        else {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        };
+                        let mut visited = 0;
+                        for pair in 0..pair_count {
+                            let key_word = semantic
+                                .resident_loader_field_word(object, pair)
+                                .map_err(map_live_semantic_rejection)?;
+                            let value_field = pair_count
+                                .checked_add(pair)
+                                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                            let value_word = semantic
+                                .resident_loader_field_word(object, value_field)
+                                .map_err(map_live_semantic_rejection)?;
+                            self.owner
+                                .validate_owner_term_word(key_word)
+                                .and_then(|()| self.owner.validate_owner_term_word(value_word))
+                                .map_err(|_| {
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                })?;
+                            visited += 1;
+                            if !visit(
+                                RegionSetTermRef {
+                                    owner: self.owner,
+                                    word: key_word,
+                                    source: Some(live),
+                                    _thread_bound: PhantomData,
+                                },
+                                RegionSetTermRef {
+                                    owner: self.owner,
+                                    word: value_word,
+                                    source: Some(live),
+                                    _thread_bound: PhantomData,
+                                },
+                            ) {
+                                break;
+                            }
+                        }
+                        return Ok(Some(visited));
                     }
+                    DirectMapAllocationKind::HamtHead { map_size, .. } => {
+                        if view.is_private() {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                        let root = DirectHamtNodeRef::Process {
+                            space,
+                            start,
+                            kind: view.kind(),
+                        };
+                        let mut cursor = DirectHamtPairCursor::new(map_size);
+                        let mut visited = 0;
+                        while let Some([key_word, value_word]) = cursor
+                            .next_pair(live, root)
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        {
+                            self.owner
+                                .validate_owner_term_word(key_word)
+                                .and_then(|()| self.owner.validate_owner_term_word(value_word))
+                                .map_err(|_| {
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                })?;
+                            visited += 1;
+                            if !visit(
+                                RegionSetTermRef {
+                                    owner: self.owner,
+                                    word: key_word,
+                                    source: Some(live),
+                                    _thread_bound: PhantomData,
+                                },
+                                RegionSetTermRef {
+                                    owner: self.owner,
+                                    word: value_word,
+                                    source: Some(live),
+                                    _thread_bound: PhantomData,
+                                },
+                            ) {
+                                break;
+                            }
+                        }
+                        return Ok(Some(visited));
+                    }
+                    DirectMapAllocationKind::Bitmap { .. }
+                    | DirectMapAllocationKind::Leaf
+                    | DirectMapAllocationKind::Collision { .. } => {}
                 }
-                return Ok(Some(visited));
             }
         }
         if let Ok(DecodedExecutionWord::External(reference)) = self.word.decode() {
@@ -2571,6 +2723,188 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .owner
                 .descriptor_reference(slot)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if qualified.kind == DescriptorRecordKind::ResidentLiteralArea {
+                let (binding, area) = live
+                    .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                    .map_err(map_internal_ref_walk_rejection)?;
+                let resolved = area
+                    .resolve_external_root(reference)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let kind = LiteralAreaMapAllocationView::public_value_kind(
+                    &live,
+                    reference,
+                    RelocationWordLocation::Root(0),
+                )
+                .map_err(map_internal_ref_walk_rejection)?;
+                match kind {
+                    Some(head_kind @ DirectMapAllocationKind::HamtHead { map_size, .. }) => {
+                        let map = LiteralAreaMapAllocationView::at(
+                            &live,
+                            reference,
+                            head_kind,
+                            RelocationWordLocation::Root(0),
+                        )
+                        .map_err(map_internal_ref_walk_rejection)?;
+                        if map.generation() != binding.generation {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                        let root = DirectHamtNodeRef::LiteralArea {
+                            reference,
+                            generation: binding.generation,
+                            kind: map.kind(),
+                        };
+                        let mut cursor = DirectHamtPairCursor::new(map_size);
+                        let mut visited = 0;
+                        while let Some([key_word, value_word]) = cursor
+                            .next_pair(&live, root)
+                            .map_err(map_internal_ref_walk_rejection)?
+                        {
+                            self.owner.validate_owner_term_word(key_word).map_err(|_| {
+                                RegionSetTermProjectionRejection::OwnerStorageMalformed
+                            })?;
+                            self.owner
+                                .validate_owner_term_word(value_word)
+                                .map_err(|_| {
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                })?;
+                            visited += 1;
+                            if !visit(
+                                RegionSetTermRef {
+                                    owner: self.owner,
+                                    word: key_word,
+                                    source: Some(&live),
+                                    _thread_bound: PhantomData,
+                                },
+                                RegionSetTermRef {
+                                    owner: self.owner,
+                                    word: value_word,
+                                    source: Some(&live),
+                                    _thread_bound: PhantomData,
+                                },
+                            ) {
+                                break;
+                            }
+                        }
+                        return Ok(Some(visited));
+                    }
+                    Some(DirectMapAllocationKind::FlatMap { pair_count }) => {
+                        let map = LiteralAreaMapAllocationView::at(
+                            &live,
+                            reference,
+                            DirectMapAllocationKind::FlatMap { pair_count },
+                            RelocationWordLocation::Root(0),
+                        )
+                        .map_err(map_internal_ref_walk_rejection)?;
+                        if map.generation() != binding.generation
+                            || resolved.shape() != FragmentObjectShape::FlatMap
+                        {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                        let key_tuple_word = match map
+                            .field_at(2, RelocationWordLocation::Root(0))
+                            .map_err(map_internal_ref_walk_rejection)?
+                        {
+                            Some(LiteralAreaMapAllocationField::PublicValue { value }) => value,
+                            _ => {
+                                return Err(
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                );
+                            }
+                        };
+                        let DecodedExecutionWord::External(key_tuple_reference) = key_tuple_word
+                            .decode()
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        else {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        };
+                        let keys = LiteralAreaObjectView::at(
+                            &live,
+                            key_tuple_reference,
+                            RelocationWordLocation::Root(0),
+                        )
+                        .map_err(map_internal_ref_walk_rejection)?;
+                        if keys.generation() != binding.generation
+                            || keys.shape() != FragmentObjectShape::Tuple
+                            || keys.physical_words()
+                                != pair_count.checked_add(1).ok_or(
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                )?
+                        {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                        let order = area
+                            .module_literal_map_lineage()
+                            .and_then(|lineage| lineage.flat_order(resolved));
+                        if order.is_some_and(|order| order.len() != pair_count) {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                        let mut visited = 0;
+                        for semantic_pair in 0..pair_count {
+                            let physical_pair = order
+                                .map(|order| order[semantic_pair])
+                                .unwrap_or(semantic_pair);
+                            if physical_pair >= pair_count {
+                                return Err(
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                );
+                            }
+                            let key_word =
+                                keys.words().get(physical_pair + 1).copied().ok_or(
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                )?;
+                            let key = keys
+                                .execution_value(key_word, RelocationWordLocation::Root(0))
+                                .map_err(map_internal_ref_walk_rejection)?;
+                            let value = match map
+                                .field_at(
+                                    physical_pair.checked_add(3).ok_or(
+                                        RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                    )?,
+                                    RelocationWordLocation::Root(0),
+                                )
+                                .map_err(map_internal_ref_walk_rejection)?
+                            {
+                                Some(LiteralAreaMapAllocationField::PublicValue { value }) => value,
+                                _ => {
+                                    return Err(
+                                        RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                    );
+                                }
+                            };
+                            self.owner
+                                .validate_owner_term_word(key)
+                                .and_then(|()| self.owner.validate_owner_term_word(value))
+                                .map_err(|_| {
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                })?;
+                            visited += 1;
+                            if !visit(
+                                RegionSetTermRef {
+                                    owner: self.owner,
+                                    word: key,
+                                    source: Some(&live),
+                                    _thread_bound: PhantomData,
+                                },
+                                RegionSetTermRef {
+                                    owner: self.owner,
+                                    word: value,
+                                    source: Some(&live),
+                                    _thread_bound: PhantomData,
+                                },
+                            ) {
+                                break;
+                            }
+                        }
+                        return Ok(Some(visited));
+                    }
+                    Some(
+                        DirectMapAllocationKind::Bitmap { .. }
+                        | DirectMapAllocationKind::Leaf
+                        | DirectMapAllocationKind::Collision { .. },
+                    ) => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+                    None => {}
+                }
+            }
             if qualified.kind == DescriptorRecordKind::HamtMap {
                 let descriptor = self
                     .owner

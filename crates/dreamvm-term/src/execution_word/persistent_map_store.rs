@@ -43,9 +43,9 @@ use crate::atom_registry;
 use crate::otp_hamt::{
     BulkKeySemantics, Entry as OtpHamtEntry, InsertPolicy, KeySemantics, MapKeyHash64,
     MapKeyHasher64, OtpHamtAllocationIdentity, OtpHamtConsumingVisitor, OtpHamtCursor,
-    OtpHamtCursorCheckpoint, OtpHamtError, OtpHamtHashNode, OtpHamtMap, OtpHamtPhysicalEvent,
-    OtpHamtPreparedSelectedRemoval, OtpHamtQueryRoute, OtpHamtResumeError, PreplannedRow,
-    ValueIdentity,
+    OtpHamtCursorCheckpoint, OtpHamtError, OtpHamtHashNode, OtpHamtHashNodeTag, OtpHamtMap,
+    OtpHamtPhysicalEvent, OtpHamtPreparedSelectedRemoval, OtpHamtQueryRoute, OtpHamtResumeError,
+    PreplannedRow, ValueIdentity,
 };
 use crate::vm_identity::ValidatedLocalIdentityPayload;
 use crate::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
@@ -2424,6 +2424,24 @@ pub(super) trait ExactMapKeySemanticSource {
         Ok(None)
     }
 
+    /// Borrow the actual typed Hamt route behind a resident large map.
+    /// Unlike `map_hash_node`, this token is source-qualified but owns no
+    /// Store entries and is valid only during the current immutable read.
+    fn resident_map_hash_node(
+        &self,
+        _object: Self::Object,
+    ) -> Result<Option<ResidentMapHashNode<Self::Object>>, PersistentMapRejection> {
+        Ok(None)
+    }
+
+    fn resident_map_hash_child<'borrow>(
+        &'borrow self,
+        _node: ResidentMapHashNode<Self::Object>,
+        _index: usize,
+    ) -> Result<ResidentMapHashChild<'borrow, Self::Object>, PersistentMapRejection> {
+        Err(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
     fn map_hash_entry_value<'borrow>(
         &'borrow self,
         _root: &'borrow PersistentRoot,
@@ -2438,6 +2456,77 @@ pub(super) trait ExactMapKeySemanticSource {
     ) -> Result<Option<SemanticResourceIdentity<'_>>, PersistentMapRejection> {
         Ok(None)
     }
+}
+
+/// A synchronous source-qualified position in one resident Hamt. The path is
+/// rederived from the original public map object at every child read; it never
+/// retains private words or a process coordinate across a yielding operation.
+#[derive(Clone, Copy)]
+pub(super) struct ResidentMapHashNode<Object> {
+    object: Object,
+    path: [u8; 16],
+    depth: u8,
+    tag: OtpHamtHashNodeTag,
+    child_count: usize,
+}
+
+impl<Object: Copy> ResidentMapHashNode<Object> {
+    pub(super) const fn new(
+        object: Object,
+        path: [u8; 16],
+        depth: u8,
+        tag: OtpHamtHashNodeTag,
+        child_count: usize,
+    ) -> Self {
+        Self {
+            object,
+            path,
+            depth,
+            tag,
+            child_count,
+        }
+    }
+
+    pub(super) const fn object(self) -> Object {
+        self.object
+    }
+
+    pub(super) const fn path(self) -> [u8; 16] {
+        self.path
+    }
+
+    pub(super) const fn depth(self) -> u8 {
+        self.depth
+    }
+
+    pub(super) const fn tag(self) -> OtpHamtHashNodeTag {
+        self.tag
+    }
+
+    pub(super) const fn child_count(self) -> usize {
+        self.child_count
+    }
+
+    pub(super) fn map_object<Other: Copy>(
+        self,
+        map: impl FnOnce(Object) -> Other,
+    ) -> ResidentMapHashNode<Other> {
+        ResidentMapHashNode {
+            object: map(self.object),
+            path: self.path,
+            depth: self.depth,
+            tag: self.tag,
+            child_count: self.child_count,
+        }
+    }
+}
+
+pub(super) enum ResidentMapHashChild<'source, Object> {
+    Node(ResidentMapHashNode<Object>),
+    Entry {
+        key: SemanticValue<'source, Object>,
+        value: SemanticValue<'source, Object>,
+    },
 }
 
 impl<Source> ExactMapKeySemanticSource for &Source
@@ -2483,6 +2572,21 @@ where
     ) -> Result<Option<OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>>, PersistentMapRejection>
     {
         Source::map_hash_node(self, object)
+    }
+
+    fn resident_map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<Option<ResidentMapHashNode<Self::Object>>, PersistentMapRejection> {
+        Source::resident_map_hash_node(self, object)
+    }
+
+    fn resident_map_hash_child<'borrow>(
+        &'borrow self,
+        node: ResidentMapHashNode<Self::Object>,
+        index: usize,
+    ) -> Result<ResidentMapHashChild<'borrow, Self::Object>, PersistentMapRejection> {
+        Source::resident_map_hash_child(self, node, index)
     }
 
     fn map_hash_entry_value<'borrow>(
@@ -2652,6 +2756,10 @@ pub(super) struct ModuleLiteralMapLineage {
     declared_root_count: usize,
     public_root_count: usize,
     maps: Box<[ModuleLiteralMapLineageEntry]>,
+    // Semantic pair ordinal to the physical pair position in the sealed
+    // module-literal FlatMap. Values and the separate keys tuple use loader
+    // order physically, so semantic readers compose the two build schedules
+    // once here instead of retaining both permutations.
     flat_pair_indices: Box<[usize]>,
     large_map_indices: Box<[usize]>,
     large_postorder: Box<[usize]>,
@@ -2720,6 +2828,8 @@ impl ModuleLiteralMapLineage {
         }
     }
 
+    /// Return semantic pair ordinals as physical positions in the sealed
+    /// FlatMap's keys tuple and values array.
     pub(super) fn flat_order(&self, locus: ResolvedFragmentRoot) -> Option<&[usize]> {
         let ModuleLiteralMapRepresentation::Flat {
             order_start,
@@ -2934,11 +3044,29 @@ impl CanonicalFragmentMapSchedule {
                     .order_start
                     .checked_add(order.pair_count)
                     .ok_or(PersistentMapRejection::CounterOverflow)?;
-                flat_pair_indices.extend_from_slice(
-                    self.pair_indices
-                        .get(order.order_start..end)
-                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
-                );
+                let semantic = self
+                    .pair_indices
+                    .get(order.order_start..end)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let loader = self
+                    .loader_pair_indices
+                    .get(order.order_start..end)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let mut loader_positions = [usize::MAX; PERSISTENT_FLAT_MAP_LIMIT];
+                for (physical, &pair) in loader.iter().enumerate() {
+                    let position = loader_positions
+                        .get_mut(pair)
+                        .filter(|position| **position == usize::MAX)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    *position = physical;
+                }
+                for &pair in semantic {
+                    let physical = *loader_positions
+                        .get(pair)
+                        .filter(|position| **position != usize::MAX)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    flat_pair_indices.push(physical);
+                }
                 ModuleLiteralMapRepresentation::Flat {
                     order_start,
                     pair_count: order.pair_count,

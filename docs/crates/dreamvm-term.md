@@ -334,7 +334,7 @@ prepared and attached to the same Message carrier before the owner swap. The
 carrier receipt keeps each appended hfrag boundary and exact cold-slot
 generation, including reused lower slot indices. GC-need charges those
 components in order and stops at the first matching component. Combined
-mailbox, collection-remap and runtime qualification remains required before
+mailbox, collector-adapter and runtime qualification remains required before
 this selected area release is accepted as complete.
 The separate persistent-term unread path can retain an unread Fragment Hamt
 token to an older resident MapOrigin.
@@ -455,15 +455,28 @@ Minor still treats every occupied Old direct object and cold record as an
 implicit root and traces their children. Unreachable Old garbage and its
 semantic occupancy and binary-lease charges remain until a permitted Full or
 Hibernate collection reclaims them, so this is not young-only collection.
-Minor promotes prior young survivors while marking fresh retained allocations
-as young survivors. Dead Young cold slots become generation-qualified holes;
-Minor neither compacts the cold directory nor moves Old cold records.
-Full and Hibernate reset retained ages to young survivor. Age changes publish
-only with the successful replacement. Full preserves admitted young/cold
-capacity and unused record reserve while releasing old-space capacity;
-Hibernate compacts capacities to live lengths. Fully dead Full leaves the safe
-core. An exhausted typed tail still needs checked growth, even when dead
-records freed descriptor seats.
+Minor promotes prior young survivors while aging ordinary fresh allocations
+into young survivors. Exact retained off-heap Fragment receipts instead keep
+all their attached direct and cold allocations Fresh/Fragment, including
+unreachable garbage and private map nodes. Their direct allocations occupy a
+separate Young suffix. The collector uses its existing mark and forwarding
+plan to rewrite their fields and prepare refreshed receipts before the owner
+swap, preserving each original hfrag boundary and cold-slot generation. The
+same semantic root selection supplies exclusive max-heap admission and heap
+observation; ordinary aliases remain attributed to ordinary roots. Deferred
+collection retains the selected marks and resumes with the same carrier
+source. A coordinate-preserving append or growth keeps the layout generation;
+relocation advances it with the refreshed receipts.
+
+Dead Young cold slots become generation-qualified holes; Minor neither
+compacts the cold directory nor moves Old cold records. Full and Hibernate
+reset ordinary retained ages to young survivor, while attached Fragment
+allocations remain Fresh/Fragment. Age changes publish only with the
+successful replacement. Full preserves admitted young/cold capacity and
+unused record reserve while releasing old-space capacity; Hibernate compacts
+capacities to live lengths. Fully dead Full leaves the safe core. An exhausted
+typed tail still needs checked growth, even when dead records freed descriptor
+seats.
 
 Removing a logical map branch does not release its retained binary lease.
 Collection releases that lease only when its owning object can be reclaimed;

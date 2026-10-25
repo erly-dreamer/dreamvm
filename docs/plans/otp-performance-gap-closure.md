@@ -209,10 +209,13 @@ before treating the producer boundary as closed. Unread literal release scans wh
 allocations, including unreachable fields and typed area/private-map links;
 combined behavior and refusal qualification remain required. New copy fragments
 must stay with their original message through precommit capacity admission.
-Preserve and remap queued off-heap and signal-held cohorts across collection,
-while actual on-heap or matched-fragment incorporation clears their receipts.
-Coordinate-preserving growth keeps its layout generation; relocating collection
-advances it and publishes refreshed receipts in the same commit. The GC-need
+The lower collector retains and remaps whole selected off-heap and signal-held
+cohorts, including unreachable allocations. Focused collection and retired-area
+copy tests qualify its receipt transaction; complete the joined runtime
+consumer before accepting it. Actual on-heap or matched-fragment incorporation
+clears their receipts. Coordinate-preserving growth keeps its layout generation;
+relocating collection advances it and publishes refreshed receipts in the same
+commit. The GC-need
 scan's process fragments and the collector's retained queued fragments have
 different source contracts. Ordered queue-mode conversion remains unfinished.
 

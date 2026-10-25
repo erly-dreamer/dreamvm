@@ -1,54 +1,73 @@
-//! Flat-map children of a message, staged as work for the single-pass copy.
+//! Map children of a message, staged as work for the single-pass copy.
 
 use super::*;
 
-/// Stage the children of one canonical flat map as new work. `None` leaves a
-/// map this walk does not copy directly: a retained-lifecycle order, or the
-/// empty map, which is a global shell with its own policy.
+/// Stage every key and value of a resident or literal-area map as new work.
+/// The checked term visitor owns map order and private HAMT traversal, so this
+/// copy path never interprets a private map link as an execution word.
 #[inline(never)]
 pub(super) fn expand_flat_map(
     reader: &RegionSetTermReadLoan<'_>,
     word: ExecutionWord,
     allocator: &OriginAllocator,
     values: &mut BuildVec<PreparedTermBuildValue>,
-    work: &mut BuildVec<(ExecutionWord, usize)>,
+    work: &mut BuildVec<(ExecutionWord, usize, bool)>,
+    reuse_literal: bool,
 ) -> Result<Option<TermBuildNode>, RegionSetTermBuildRejection> {
     let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
-    let Some((pair_count, children)) = reader
-        .with_term_ref(word, |term| match term.external_descriptor() {
-            Ok(Some(ResidentDescriptorView::FlatMap(map)))
-                if map.order == FlatMapPhysicalOrder::CanonicalAtBuild =>
-            {
-                Some((map.pair_count, map.children.slots.to_vec()))
-            }
-            _ => None,
+    let mut children = BuildVec::new_in(allocator.clone());
+    let mut visit_error = None;
+    let pair_count = reader
+        .with_term_ref(word, |term| {
+            term.visit_map_entries(|key, value| {
+                let pair = (|| {
+                    let key = super::direct_copy::push_message_copy_child(
+                        key.execution_word(),
+                        reuse_literal,
+                        values,
+                        work,
+                    )?;
+                    let value = super::direct_copy::push_message_copy_child(
+                        value.execution_word(),
+                        reuse_literal,
+                        values,
+                        work,
+                    )?;
+                    children
+                        .try_reserve(2)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    children.extend([key, value]);
+                    Ok::<_, RegionSetTermBuildRejection>(())
+                })();
+                match pair {
+                    Ok(()) => true,
+                    Err(error) => {
+                        visit_error = Some(error);
+                        false
+                    }
+                }
+            })
         })
         .map_err(|_| invalid())?
-    else {
+        .map_err(|_| invalid())?;
+    if let Some(error) = visit_error {
+        return Err(error);
+    }
+    let Some(pair_count) = pair_count else {
         return Ok(None);
     };
-    if pair_count == 0 || children.len() != pair_count * 2 {
+    if pair_count == 0 {
         return Ok(None);
     }
-    let mut staged = BuildVec::new_in(allocator.clone());
-    staged
-        .try_reserve_exact(children.len())
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    values
-        .try_reserve(children.len())
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    work.try_reserve(children.len())
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    for child in children {
-        let destination = values.len();
-        values.push(PreparedTermBuildValue::Inline(ExecutionWord::non_value()));
-        work.push((child, destination));
-        staged.push(destination);
+    let expected_children = pair_count
+        .checked_mul(2)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    if children.len() != expected_children {
+        return Err(invalid());
     }
-    let child_count = staged.len();
     Ok(Some(TermBuildNode::FlatMap {
         pair_count,
-        children: finish_exact_build_box(staged, child_count)
+        children: finish_exact_build_box(children, expected_children)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
     }))
 }

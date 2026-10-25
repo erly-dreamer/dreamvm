@@ -357,7 +357,7 @@ fn moving_message_fragment_reserves_cold_custody_before_commit() {
             // retains both allocations through every physical mode.
             let mut live_roots = commit
                 .rewritten_existing_roots
-                .map_or_else(|| vec![existing_root], Box::into_vec);
+                .map_or_else(|| vec![existing_root], |roots| roots.into_vec());
             live_roots.push(receiver.small_word(7).unwrap());
             let placements = [
                 RegionSetHeapRootPlacement::Ordinary,

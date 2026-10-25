@@ -122,27 +122,17 @@ impl<'a> ExactSource<'a> {
         {
             return Ok(ExactMap::WideFlat(flat));
         }
-        if let ExactObject::Live(SocketMessageObject::Live(LiveSemanticObject::Resident(
-            LiveResidentSemanticObject::Direct { space, start },
-        ))) = object
+        if let ExactObject::Live(SocketMessageObject::Live(live_object)) = object
         {
-            let Self::Resident(source) = self else {
-                return Err(PersistentMapRejection::InvalidFragmentProjection);
-            };
-            if let Some(view) = DirectMapAllocationView::at(&source.live.source, space, start)
-                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-                && let DirectMapAllocationKind::HamtHead { map_size, .. } = view.kind()
+            if let Self::Resident(source) = self
+                && let Some((root, map_size)) = source.live.direct_hamt_root(live_object)?
             {
-                if view.is_private() || map_size != count {
+                if map_size != count {
                     return Err(PersistentMapRejection::InvalidFragmentProjection);
                 }
                 return Ok(ExactMap::DirectHamt {
                     source: &source.live,
-                    root: DirectHamtNodeRef::Process {
-                        space,
-                        start,
-                        kind: view.kind(),
-                    },
+                    root,
                     pair_count: map_size,
                 });
             }
@@ -438,19 +428,12 @@ impl<'a> ExactMap<'a> {
                 )),
                 next: 0,
             },
-            Self::DirectHamt {
+            Self::DirectHamt { source, root, .. } => ExactCandidates::DirectHamt {
                 source,
-                root: DirectHamtNodeRef::Process { space, start, .. },
-                ..
-            } => ExactCandidates::DirectHamt {
-                source,
-                route: direct_hamt_point_route(&source.source, space, start, hash)
+                route: direct_hamt_point_route_from_node(&source.source, root, hash)
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
                 next: 0,
             },
-            Self::DirectHamt { .. } => {
-                return Err(PersistentMapRejection::InvalidFragmentProjection);
-            }
             Self::Indexed(..) | Self::WideFlat(..) => {
                 return Err(PersistentMapRejection::InvalidFragmentProjection);
             }

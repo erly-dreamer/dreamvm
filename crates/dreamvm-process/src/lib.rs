@@ -276,10 +276,16 @@ pub use pid_route::{PidRouteRelation, RoutedPidSignal, RoutedPidSignalError};
 #[doc(hidden)]
 pub use process::{
     PendingInternalSystemCodeCheck, PendingInternalSystemTask, PendingPersistentLiteralRelease,
-    MessageQueueDataConversionScanState, MessageQueueDataConversionWork,
+    MessageQueueDataConversionScanState, MessageQueueDataConversionStep,
+    MessageQueueDataConversionWork,
     PendingMessageQueueDataConversion, PersistentLiteralReleaseDependency,
     PersistentLiteralReleaseNativePhase, PersistentLiteralReleaseScanState,
     PreparedInternalSystemCodeChecks, PreparedMessageQueueDataConversion,
+};
+
+#[doc(hidden)]
+pub use inbox::{
+    PreparedInboxMessageQueueDataConversion, PreparedInboxMessageQueueDataConversionCommit,
 };
 
 #[doc(hidden)]

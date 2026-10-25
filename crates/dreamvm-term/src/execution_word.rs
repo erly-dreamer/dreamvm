@@ -407,7 +407,7 @@ impl DirectKind {
 
 /// External owner-relative shape.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ExternalKind {
     /// Headered object.
     Boxed,

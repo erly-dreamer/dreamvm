@@ -647,13 +647,15 @@ Old cold records implicitly. This is a known Old-to-young edge at the unread
 literal producer; the ordinary occupancy stock does not remove that traversal
 or establish young-only collection.
 
-The Inbox root range still supplies exact combined-minus-ordinary reporting,
-but collection prepares from the complete union marks. The current collection
-plan does not use the range to preserve exclusive unread placement: retained
-cold slots age from their own source age, and Fragment placement becomes Heap
-at collection; direct Fragment survivors follow the same placement conversion.
-Keeping exclusive unread cold survivors out of promotion and the mature prefix
-remains an unfinished collection boundary.
+Stopped collection receives the sealed per-root placement projection and the
+original selected carrier receipts separately. Exclusive attribution uses the
+same ordinary and combined reachability difference, including selected attached
+allocations no longer reachable from a payload. Retained off-heap and
+signal-held cohorts keep Fresh Fragment placement outside the mature prefix;
+ordinary on-heap and matched cohorts follow actual incorporation. Replacement
+receipts publish through the original carrier seats with the collection commit.
+The lower collector and joined runtime paths still require qualification;
+ordered queue-mode conversion and complete map/cold accounting remain open.
 
 The observation's young survivor length comes from the committed stock,
 including the original direct mature prefix and selected cold survivor slots.

@@ -4106,6 +4106,89 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
 }
 
 #[test]
+fn activated_flat_literal_map_keeps_values_with_reordered_semantic_keys() {
+    let domain = Domain::new();
+    let map = EtfTerm::Map(vec![
+        (
+            EtfTerm::Atom(Atom::known("zeta_literal_key")),
+            EtfTerm::SmallInteger(203),
+        ),
+        (
+            EtfTerm::Atom(Atom::known("alpha_literal_key")),
+            EtfTerm::SmallInteger(101),
+        ),
+        (
+            EtfTerm::Atom(Atom::known("mu_literal_key")),
+            EtfTerm::SmallInteger(207),
+        ),
+    ]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&map)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let prepared = prepare_module_literal_batch(&cohort, &[0], &domain.lease);
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+
+    // Activation reads the ETF map into its sealed Fragment, and this install
+    // runs that source through the normal FragmentCopyPlan into the owner.
+    let installed = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let root = installed.exported_roots[0];
+    let DecodedExecutionWord::Direct(reference) = root.decode().unwrap() else {
+        panic!("the FragmentCopyPlan publishes a resident map head");
+    };
+    let live = LiveB5Source::open(&owner).unwrap();
+    let (space, start, _) = live
+        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    let allocation = DirectMapAllocationView::at(&live, space, start)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        allocation.kind(),
+        DirectMapAllocationKind::FlatMap { pair_count: 3 }
+    );
+    assert!(!allocation.is_private());
+
+    let mut observed = Vec::new();
+    owner
+        .with_owner_term_ref(root, |term| {
+            assert_eq!(
+                term.visit_map_entries(|key, value| {
+                    observed.push((
+                        key.as_atom().unwrap().unwrap().as_str().to_owned(),
+                        value.as_small().unwrap(),
+                    ));
+                    true
+                })
+                .unwrap(),
+                Some(3)
+            );
+        })
+        .unwrap();
+
+    assert_eq!(
+        observed,
+        [
+            ("alpha_literal_key".to_owned(), 101),
+            ("mu_literal_key".to_owned(), 207),
+            ("zeta_literal_key".to_owned(), 203),
+        ]
+    );
+    owner.close();
+}
+
+#[test]
 fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
     let domain = Domain::new();
     let literal = EtfTerm::Tuple(vec![
@@ -5617,7 +5700,7 @@ fn retired_area_old_copy_preserves_an_unreachable_attached_fragment() {
         .unwrap();
     let mut roots = copied
         .rewritten_existing_roots
-        .map_or(original_roots, Box::into_vec);
+        .map_or(original_roots, |roots| roots.into_vec());
     let mut spans =
         vec![copied.fragment_span.expect("the message owns one hfrag")].into_boxed_slice();
     // The off-heap tuple is not among the semantic roots. Full collection
