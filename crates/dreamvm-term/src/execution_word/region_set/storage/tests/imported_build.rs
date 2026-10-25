@@ -4718,8 +4718,8 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
         } else if literal_index == 1 {
             vec![
                 None,
-                Some(FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox),
-                Some(FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild { map: 1, child: 2 }),
+                Some(FragmentHeapCopyFaultPoint::AfterImportedWord(1)),
+                Some(FragmentHeapCopyFaultPoint::AfterImportedWord(4)),
                 Some(FragmentHeapCopyFaultPoint::BeforeSwap),
             ]
         } else {
@@ -5016,7 +5016,7 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
     let before = owner_projection_state(&owner);
     for fault in [
         FragmentHeapCopyFaultPoint::AfterPlanning,
-        FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox,
+        FragmentHeapCopyFaultPoint::AfterImportedWord(1),
         FragmentHeapCopyFaultPoint::AfterImportedRecord(1),
         FragmentHeapCopyFaultPoint::AfterImportedSlot(1),
         FragmentHeapCopyFaultPoint::AfterCandidateValidation,
@@ -5338,12 +5338,11 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
         .next()
         .unwrap();
     seed.close();
-    let version =
+    let version = publish_persistent_term_mutation(
         ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(OwnedTerm::portable_small(1).unwrap(), value)
-            .unwrap()
-            .into_version()
-            .unwrap();
+            .unwrap(),
+    );
     let lookup = || {
         version
             .lookup(OwnedTerm::portable_small(1).unwrap())
@@ -6087,12 +6086,11 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
         .next()
         .unwrap();
     seed.close();
-    let version =
+    let version = publish_persistent_term_mutation(
         ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(OwnedTerm::portable_small(1).unwrap(), binary)
-            .unwrap()
-            .into_version()
-            .unwrap();
+            .unwrap(),
+    );
     let other = fragments
         .sealed_tuple(&[29])
         .0
@@ -6101,11 +6099,11 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
         .into_terms()
         .next()
         .unwrap();
-    let version = version
-        .put(OwnedTerm::portable_small(2).unwrap(), other)
-        .unwrap()
-        .into_version()
-        .unwrap();
+    let version = publish_persistent_term_mutation(
+        version
+            .put(OwnedTerm::portable_small(2).unwrap(), other)
+            .unwrap(),
+    );
     let imported = OwnedTerm::prepare_same_vm_process_import_batch(
         vec![
             version
@@ -6311,12 +6309,11 @@ fn prepared_persistent_message_rechecks_retirement_before_install() {
             .into_terms()
             .next()
             .unwrap();
-        let version =
+        let version = publish_persistent_term_mutation(
             ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
                 .put(OwnedTerm::portable_small(1).unwrap(), value)
-                .unwrap()
-                .into_version()
-                .unwrap();
+                .unwrap(),
+        );
         let lookup = || {
             version
                 .lookup(OwnedTerm::portable_small(1).unwrap())
@@ -6419,12 +6416,11 @@ fn persistent_value_import_reuses_binary_origin_through_full_collection() {
         .into_terms();
     let value = terms.next().unwrap();
     assert!(terms.next().is_none());
-    let version =
+    let version = publish_persistent_term_mutation(
         ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(OwnedTerm::portable_small(1).unwrap(), value)
-            .unwrap()
-            .into_version()
-            .unwrap();
+            .unwrap(),
+    );
     let lookup = || {
         version
             .lookup(OwnedTerm::portable_small(1).unwrap())
@@ -6547,12 +6543,11 @@ fn persistent_snapshot_binary_key_is_charged_separately_from_borrowed_value() {
         .next()
         .unwrap();
     let cohort = OwnedTermCohort::new(vec![value.clone(), value]).unwrap();
-    let version =
+    let version = publish_persistent_term_mutation(
         ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put_cohort(cohort)
-            .unwrap_or_else(|_| panic!("the original key/value cohort is independently owned"))
-            .into_version()
-            .unwrap();
+            .unwrap_or_else(|_| panic!("the original key/value cohort is independently owned")),
+    );
     let (key, value) = version.snapshot().unwrap().pop().unwrap();
     assert!(key.has_same_retained_root(&value));
     let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
@@ -6644,12 +6639,11 @@ fn persistent_write_detach_rebinds_value_and_copies_key_binary_origin() {
         .into_terms()
         .next()
         .unwrap();
-    let version =
+    let version = publish_persistent_term_mutation(
         ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(OwnedTerm::portable_small(1).unwrap(), value)
-            .unwrap()
-            .into_version()
-            .unwrap();
+            .unwrap(),
+    );
     let prepare = |values| {
         OwnedTerm::prepare_same_vm_process_import_batch(
             values,
@@ -6710,12 +6704,11 @@ fn persistent_write_detach_rebinds_value_and_copies_key_binary_origin() {
             .collect(),
     )
     .unwrap();
-    let rebound =
+    let rebound = publish_persistent_term_mutation(
         ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put_cohort(cohort)
-            .unwrap_or_else(|_| panic!("the forced write retains its original key/value cohort"))
-            .into_version()
-            .unwrap();
+            .unwrap_or_else(|_| panic!("the forced write retains its original key/value cohort")),
+    );
     let (key, value) = rebound.snapshot().unwrap().pop().unwrap();
     let commit = owner
         .install_prepared_same_vm_owned_term_import_batch(
@@ -8013,12 +8006,11 @@ fn copy_only_binding_masks_its_inherited_literal_origins() {
                 .into_terms()
                 .next()
                 .unwrap();
-            let version =
+            let version = publish_persistent_term_mutation(
                 ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
                     .put(OwnedTerm::portable_small(1).unwrap(), value)
-                    .unwrap()
-                    .into_version()
-                    .unwrap();
+                    .unwrap(),
+            );
             let value = version
                 .lookup(OwnedTerm::portable_small(1).unwrap())
                 .unwrap()
@@ -8073,12 +8065,11 @@ fn copy_only_binding_masks_its_inherited_literal_origins() {
             .into_terms()
             .next()
             .unwrap();
-        let binding =
+        let binding = publish_persistent_term_mutation(
             ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
                 .put(key, value)
-                .unwrap()
-                .into_version()
-                .unwrap();
+                .unwrap(),
+        );
         let (_, value) = binding.snapshot().unwrap().pop().unwrap();
         let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
             vec![value.clone(), value],
@@ -8155,16 +8146,16 @@ fn imported_store_map_reuses_its_original_binary_shell(
     let roles = fragment.into_owned_roots().unwrap().into_terms().collect();
     let (version, roles) = if persistent {
         let mut roles: Vec<OwnedTerm> = roles;
-        let version = crate::ResidentPersistentTermStoreVersion::new(
-            domain.owner.fragment_publication_domain(),
-        )
-        .put(
-            OwnedTerm::portable_small(777).unwrap(),
-            roles.pop().unwrap(),
-        )
-        .unwrap()
-        .into_version()
-        .unwrap();
+        let version = publish_persistent_term_mutation(
+            crate::ResidentPersistentTermStoreVersion::new(
+                domain.owner.fragment_publication_domain(),
+            )
+            .put(
+                OwnedTerm::portable_small(777).unwrap(),
+                roles.pop().unwrap(),
+            )
+            .unwrap(),
+        );
         assert!(roles.is_empty());
         let value = version
             .lookup(OwnedTerm::portable_small(777).unwrap())
@@ -9141,24 +9132,24 @@ fn copied_persistent_map_key_snapshot_import_preserves_threshold_and_owners() {
             .into_terms()
             .next()
             .unwrap();
-        let first = crate::ResidentPersistentTermStoreVersion::new(
-            domain.owner.fragment_publication_domain(),
-        )
-        .put(OwnedTerm::portable_small(1).unwrap(), original)
-        .unwrap()
-        .into_version()
-        .unwrap();
+        let first = publish_persistent_term_mutation(
+            crate::ResidentPersistentTermStoreVersion::new(
+                domain.owner.fragment_publication_domain(),
+            )
+            .put(OwnedTerm::portable_small(1).unwrap(), original)
+            .unwrap(),
+        );
         let inherited = first
             .lookup(OwnedTerm::portable_small(1).unwrap())
             .unwrap()
             .unwrap();
-        let second = crate::ResidentPersistentTermStoreVersion::new(
-            domain.owner.fragment_publication_domain(),
-        )
-        .put(inherited, OwnedTerm::portable_small(7).unwrap())
-        .unwrap()
-        .into_version()
-        .unwrap();
+        let second = publish_persistent_term_mutation(
+            crate::ResidentPersistentTermStoreVersion::new(
+                domain.owner.fragment_publication_domain(),
+            )
+            .put(inherited, OwnedTerm::portable_small(7).unwrap())
+            .unwrap(),
+        );
         let (_, release) = first
             .erase(OwnedTerm::portable_small(1).unwrap())
             .unwrap()
@@ -9423,13 +9414,13 @@ fn native_lookup_source_keeps_independent_original_resource_and_magic_keys() {
                 .unwrap()
         };
         let value = owned(fragments.sealed_tuple(&[17]).0);
-        let version = crate::ResidentPersistentTermStoreVersion::new(
-            domain.owner.fragment_publication_domain(),
-        )
-        .put(owned(key), value)
-        .unwrap()
-        .into_version()
-        .unwrap();
+        let version = publish_persistent_term_mutation(
+            crate::ResidentPersistentTermStoreVersion::new(
+                domain.owner.fragment_publication_domain(),
+            )
+            .put(owned(key), value)
+            .unwrap(),
+        );
         let retained = version.lookup(owned(query)).unwrap().unwrap();
         let (next, release) = version.erase(owned(erase)).unwrap().into_parts();
         let release = release.unwrap();
@@ -9474,12 +9465,11 @@ fn native_lookup_source_keeps_shared_cohort_resource_key_until_final_drop() {
         .unwrap()
         .into_terms()
         .collect::<Vec<_>>();
-    let version =
+    let version = publish_persistent_term_mutation(
         crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put_cohort(crate::OwnedTermCohort::new(cohort).unwrap())
-            .unwrap_or_else(|_| panic!("actual shared key/value cohort"))
-            .into_version()
-            .unwrap();
+            .unwrap_or_else(|_| panic!("actual shared key/value cohort")),
+    );
     let retained = version.lookup(query).unwrap().unwrap();
     let mut releases = version.prepare_all_releases().unwrap();
     let release = releases.pop().unwrap();
@@ -9511,22 +9501,20 @@ fn original_native_binding_copy_retains_definition_after_source_retirement() {
         .into_terms()
         .next()
         .unwrap();
-    let seed =
+    let seed = publish_persistent_term_mutation(
         crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(OwnedTerm::portable_small(17).unwrap(), seed_value)
-            .unwrap()
-            .into_version()
-            .unwrap();
+            .unwrap(),
+    );
     let inherited_key = seed
         .lookup(OwnedTerm::portable_small(17).unwrap())
         .unwrap()
         .unwrap();
-    let table =
+    let table = publish_persistent_term_mutation(
         crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(inherited_key, value)
-            .unwrap()
-            .into_version()
-            .unwrap();
+            .unwrap(),
+    );
     assert!(
         probe.upgrade().is_none(),
         "the pair copier retires the original Native backing"
@@ -9605,15 +9593,14 @@ fn original_native_binding_copy_retains_definition_after_source_retirement() {
 #[test]
 fn original_empty_tuple_binding_copy_imports_without_storage() {
     let domain = Domain::new();
-    let table =
+    let table = publish_persistent_term_mutation(
         crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(
                 OwnedTerm::portable_empty_tuple(),
                 OwnedTerm::portable_empty_tuple(),
             )
-            .unwrap()
-            .into_version()
-            .unwrap();
+            .unwrap(),
+    );
     let (key, value) = table.snapshot().unwrap().pop().unwrap();
     drop(table);
     let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
@@ -9646,12 +9633,11 @@ fn original_empty_tuple_binding_copy_imports_without_storage() {
         .into_terms()
         .next()
         .unwrap();
-    let seed =
+    let seed = publish_persistent_term_mutation(
         crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(OwnedTerm::portable_small(17).unwrap(), seed_value)
-            .unwrap()
-            .into_version()
-            .unwrap();
+            .unwrap(),
+    );
     let inherited_key = seed
         .lookup(OwnedTerm::portable_small(17).unwrap())
         .unwrap()
@@ -9663,12 +9649,11 @@ fn original_empty_tuple_binding_copy_imports_without_storage() {
         .into_terms()
         .next()
         .unwrap();
-    let table =
+    let table = publish_persistent_term_mutation(
         crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(inherited_key, legacy)
-            .unwrap()
-            .into_version()
-            .unwrap();
+            .unwrap(),
+    );
     assert!(
         probe.upgrade().is_none(),
         "normalization retires the legacy tuple shell"

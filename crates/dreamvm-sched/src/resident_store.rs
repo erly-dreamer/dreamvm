@@ -4464,8 +4464,10 @@ impl ResidentStore {
         let mut slot = self.lanes[lane.index()].head;
         while slot != SlotId::NONE {
             let membership = self.arena[slot.index()].membership;
-            if matches!(membership, Membership::Queued(_)) && !self.binding_requires_transfer(slot)
-            {
+            let eligible = matches!(membership, Membership::Queued(_));
+            #[cfg(feature = "beam")]
+            let eligible = eligible && !self.binding_requires_transfer(slot);
+            if eligible {
                 return Some(slot);
             }
             slot = membership
@@ -8121,6 +8123,7 @@ impl ResidentStore {
                     return Err(ResidentSeatError::StaleDirectory);
                 }
                 self.prevalidate_gap(slot, gap)?;
+                #[cfg(feature = "beam")]
                 if matches!(membership, Membership::Migrating { .. })
                     || self.binding_requires_transfer(slot)
                 {
@@ -13999,7 +14002,7 @@ mod tests {
                 .expect("the real directory observation is current");
             let address = match prepared.publish(body, membership) {
                 Ok(address) => address,
-                Err((_, _)) => panic!("the taskless body matches its process"),
+                Err((_, _)) => panic!("the execution and membership match the process"),
             };
             (pid, address)
         }
@@ -15349,6 +15352,7 @@ mod tests {
         drop(store);
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn queue_gap_and_low_rotation_survive_unwind_recovery() {
         let mut fixture = Fixture::new();
@@ -15392,6 +15396,7 @@ mod tests {
         lease.finish_parked();
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn queued_lease_can_restore_its_exact_origin_without_recovery() {
         let mut fixture = Fixture::new();
@@ -15433,6 +15438,7 @@ mod tests {
     /// Random withdraw sequences must leave the lane exactly as the surviving
     /// FIFO order, including when the withdrawn peer was adjacent to the gap
     /// the current lease has to restore into.
+    #[cfg(feature = "beam")]
     #[test]
     fn random_peer_withdrawals_preserve_the_surviving_lane_order() {
         const RESIDENTS: usize = 8;
@@ -15576,6 +15582,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn peer_withdrawal_and_current_unwind_restore_exact_fifo_order() {
         let mut fixture = Fixture::new();
@@ -15617,6 +15624,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn a_membership_preserving_write_keeps_the_queued_resident_in_place() {
         let mut fixture = Fixture::new();
@@ -15683,6 +15691,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn a_shared_peer_read_disturbs_neither_membership_nor_lane_order() {
         let mut fixture = Fixture::new();
@@ -15737,6 +15746,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn peer_park_rewrites_the_current_saved_gap_before_unwind() {
         let mut fixture = Fixture::new();
@@ -15760,6 +15770,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn two_peer_mutation_restores_both_gaps_before_current_unwind() {
         let mut fixture = Fixture::new();
@@ -15787,6 +15798,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn peer_requeue_rewrites_current_gap_for_other_front_and_tail_lanes() {
         for (priority, front, expected_order) in [
@@ -15820,6 +15832,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn recovery_blocks_dequeue_until_explicit_reclaim_or_restore() {
         let mut fixture = Fixture::new();
@@ -15853,7 +15866,7 @@ mod tests {
     #[test]
     fn exact_recovery_marker_blocks_direct_and_peer_leases() {
         let mut fixture = Fixture::new();
-        let (_, recovering) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        let (_, recovering) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
         let (_, peer) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
 
         drop(
@@ -15878,6 +15891,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn recovery_marker_blocks_a_queued_seat_from_invalidating_its_gap() {
         let mut fixture = Fixture::new();
@@ -15927,6 +15941,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn ordinary_dequeue_validation_is_independent_of_lane_length() {
         fn validation_visits(residents: usize) -> usize {
@@ -15948,6 +15963,7 @@ mod tests {
         assert_eq!(validation_visits(1_024), 1);
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn mixed_low_prefix_validates_only_legacy_examined_candidates() {
         let mut fixture = Fixture::new();
@@ -15963,6 +15979,7 @@ mod tests {
         assert_eq!(fixture.store.dequeue_validation_visits.get(), 2);
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn peer_requeue_derives_lane_from_resident_process_flags() {
         let mut fixture = Fixture::new();
@@ -16051,6 +16068,7 @@ mod tests {
         lease.finish_parked();
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn invalid_later_low_candidate_cannot_rotate_the_lane_prefix() {
         let mut fixture = Fixture::new();
@@ -16075,6 +16093,7 @@ mod tests {
         fixture.store.arena[stale.slot.index()].directory_generation = Some(stale.directory);
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn selected_gap_is_validated_before_low_rotation_mutates_the_lane() {
         let mut fixture = Fixture::new();
@@ -16099,6 +16118,7 @@ mod tests {
         assert_eq!(fixture.queue_state(), before);
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn direct_requeue_prevalidates_front_and_tail_endpoints() {
         for front in [true, false] {
@@ -16122,6 +16142,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "beam")]
     #[test]
     fn peer_requeue_prevalidates_front_and_tail_endpoints() {
         for front in [true, false] {
@@ -16403,14 +16424,8 @@ mod tests {
     #[test]
     fn recovery_can_select_exact_terminal_close() {
         let mut fixture = Fixture::new();
-        let (pid, address) = fixture.seat_owned(ProcessPriority::Normal, InitialMembership::Queued);
-        drop(
-            fixture
-                .store
-                .dequeue()
-                .expect("valid queue")
-                .expect("resident"),
-        );
+        let (pid, address) = fixture.seat_owned(ProcessPriority::Normal, InitialMembership::Parked);
+        drop(fixture.store.lease(address).expect("parked resident"));
         let lease = fixture
             .store
             .recover(address)
@@ -16431,6 +16446,7 @@ mod tests {
     }
 
     #[cfg(feature = "test-observability")]
+    #[cfg(feature = "beam")]
     #[test]
     fn peer_close_repairs_current_gap_before_success_and_destructor_panic() {
         for panic_on_drop in [false, true] {

@@ -302,6 +302,12 @@ introspection markers cannot be evicted by compiler marker reuse; exhaustion
 refuses before target publication. Removal and signal conversion update cursor,
 watermark and receive-generation state consistently.
 
+The lazy receive-table owner also keeps live message-lane frontier caches.
+Queue-conversion preparation admits and seeds those maxima before publishing
+its marker; ordinary marker and request admission does not scan the mailbox.
+Same-owner ordinals use the Inbox's checked nonzero publication epoch, so slot
+reuse does not reset ordering.
+
 Native receive uses owner-mediated candidates, not an arbitrary Rust predicate
 inside the inbox. `MailboxAwaitState` retains references, deadline, scan state,
 completion recipe and monitor/alias/timer cleanup. Append can resume at its
@@ -450,9 +456,13 @@ Ordinary GC enforces `min_heap_size`; Hibernate may compact below it. Semantic
 young/old limits, binary-vheap policy and physical requested bytes are distinct.
 
 Inbox fragment accounting distinguishes consumed fragments awaiting absorption
-and queued on-heap fragments; `mbuf_words()` reports both. Each queued message
-retains the storage mode selected when it was published, so changing the
-process mode affects later messages without reclassifying unread ones. A
+and queued on-heap fragments; `mbuf_words()` reports both. Its vector and
+physical counters share one lazy owner, admitted only for a real nonempty
+fragment attachment. Nil sends, receives, conversions and ordinary root visits
+do not create it; literal-release collection admits it before visiting message
+carriers. Each queued message retains the storage mode selected when it was
+published, so changing the process mode affects later messages without
+reclassifying unread ones. A
 collection absorbs received fragments and queued on-heap fragments while
 preserving queued off-heap fragments. GC desire follows received-fragment
 pressure, virtual-binary pressure or explicit request. Heap observations

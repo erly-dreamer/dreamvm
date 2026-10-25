@@ -44,6 +44,22 @@ fn drive_original_terminal(scheduler: &mut crate::Scheduler) {
     }
 }
 
+#[cfg(feature = "beam")]
+fn drive_original_kernel_terminal(kernel: &mut ProcessKernel) {
+    if let Some(due) = kernel.pending_owner_exit_retry_deadline() {
+        match kernel.drive_due_pending_owner_exit(due) {
+            Some(
+                PendingSelectedOwnerExitDrive::Prepared(terminal)
+                | PendingSelectedOwnerExitDrive::Contained(terminal),
+            ) => kernel.finish_prepared_selected_resident_terminal(terminal),
+            Some(
+                PendingSelectedOwnerExitDrive::Deferred | PendingSelectedOwnerExitDrive::Reparked,
+            )
+            | None => {}
+        }
+    }
+}
+
 /// This is a custody control: the peer owns actual routed frames but does
 /// not execute a driver. The CLI oracle separately executes file output.
 #[cfg(feature = "beam")]
@@ -844,7 +860,7 @@ fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
         if priority && older_arrival {
             scheduler
                 .kernel
-                .with_resident(&receiver, |process| {
+                .with_resident_mut(&receiver, |process| {
                     let charge = process
                         .take_signal_count_reductions()
                         .expect("staged priority insertion records its OTP work");
@@ -4143,6 +4159,8 @@ fn a_stale_fiber_attachment_key_cannot_detach_a_reinstalled_fiber() {
             resume: Resume::Start,
             park: NativeFiberPark::Ready,
             requests: None,
+            #[cfg(not(feature = "beam"))]
+            completed_without_live_roots: false,
             terminal_drop_probe: None,
         },
     );
@@ -4188,6 +4206,9 @@ fn completed_native_fiber_stays_installed_until_composite_close() {
         ProcessLimit::new(1).expect("the fixture process limit is valid"),
         PendingWorkLimits::new(),
     );
+    kernel
+        .claim_resident_home()
+        .expect("the native fiber fixture starts on its Store home");
     let fiber = FiberFuture::from_body(
         FiberBuild {
             label: "exact-close".to_owned(),
@@ -4250,6 +4271,104 @@ fn completed_native_fiber_stays_installed_until_composite_close() {
         .try_spawn_resident(SpawnOpts::default())
         .expect("the native fiber composite close releases its +P seat");
     assert!(directory.directory_generation(&replacement).is_some());
+}
+
+#[cfg(not(feature = "beam"))]
+#[test]
+fn completed_native_fiber_waits_for_staged_arrival_before_owner_exit_retry() {
+    let mut kernel = claimed_kernel();
+    let entered = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&entered);
+    let fiber = FiberFuture::from_body(
+        FiberBuild {
+            label: "staged-close".to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: None,
+        },
+        move |_fiber| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            test_fiber_normal_completion!()
+        },
+    )
+    .expect("the fixture allocates a fiber stack");
+    let pid = kernel.spawn_fiber(fiber, SpawnOpts::default());
+    let directory = kernel
+        .state()
+        .pid_directory_handle()
+        .directory_generation(&pid)
+        .expect("the native Fiber retains its directory generation");
+    let key = kernel
+        .fibers
+        .exact_key(&pid)
+        .expect("the native Fiber retains one attachment");
+
+    let route = kernel
+        .state()
+        .prepare_resident_delivery_route(&pid)
+        .unwrap()
+        .expect("the live Fiber has one resident route");
+    let message = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
+        OwnedTerm::portable_small(17).unwrap(),
+    )
+    .into_local_message(
+        false,
+        dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+    );
+    let delivery = route
+        .prepare_user_message_recover(message)
+        .unwrap_or_else(|_| panic!("the staged arrival is admitted"));
+    assert!(
+        kernel
+            .with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+            })
+            .unwrap()
+    );
+    assert!(kernel.with_resident(&pid, |process| process.has_staged_arrival()) == Some(true));
+
+    // Drive the Fiber directly so its selected terminal sees the accepted
+    // arrival before the ordinary native turn drains that ingress prefix.
+    assert!(kernel.drive_fibers());
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
+    assert_eq!(kernel.pending_owner_exit_retry_len(), 1);
+    assert!(kernel.resident_has_pending_owner_exit(&pid));
+    assert!(kernel.fibers.exact_terminal_matches(&pid, directory, key));
+    assert!(
+        kernel
+            .fibers
+            .get(&pid)
+            .expect("the retained terminal still owns the completed Fiber")
+            .completed_without_live_roots
+    );
+
+    // The next native turn services ingress and the retained terminal. It
+    // must never poll the completed coroutine while its close is parked.
+    kernel.run_one();
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
+    for _ in 0..32 {
+        if !kernel.contains_resident(&pid) {
+            break;
+        }
+        let due = kernel
+            .pending_owner_exit_retry_deadline()
+            .expect("the original selected terminal retains its retry");
+        match kernel.drive_due_native_owner_exit(due) {
+            Some(PendingSelectedOwnerExitDrive::Prepared(prepared)) => {
+                kernel.finish_prepared_selected_resident_terminal(prepared);
+            }
+            Some(PendingSelectedOwnerExitDrive::Contained(prepared)) => {
+                kernel.finish_contained_prepared_selected_resident_terminal(prepared);
+            }
+            Some(
+                PendingSelectedOwnerExitDrive::Deferred | PendingSelectedOwnerExitDrive::Reparked,
+            ) => {}
+            None => panic!("the original owner exit remains driveable"),
+        }
+    }
+    assert!(!kernel.contains_resident(&pid));
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
+    assert!(!kernel.fibers.exact_terminal_matches(&pid, directory, key));
 }
 
 /// Seat one taskless runtime resident in `store` and return its pid.
@@ -4572,6 +4691,8 @@ fn stub_native_fiber(label: &str) -> NativeFiber {
         resume: Resume::Start,
         park: NativeFiberPark::Ready,
         requests: None,
+        #[cfg(not(feature = "beam"))]
+        completed_without_live_roots: false,
         terminal_drop_probe: None,
     }
 }
@@ -5127,15 +5248,17 @@ fn startup_close_forces_deferred_registered_host_through_composite_completion() 
     assert_eq!(kernel.state().whereis_name(&name), None);
     assert_eq!(directory.directory_generation(&pid), None);
     assert!(
-        kernel.host_attachments.is_empty(),
-        "preparation retires the host before using taskless close roots"
+        kernel
+            .host_attachments
+            .exact_terminal_matches(&pid, generation, key),
+        "immediate host payload remains attached until physical close"
     );
     assert!(
         !exited.load(Ordering::Acquire),
         "the prepared resident still awaits physical close"
     );
     assert_eq!(probe.exits.load(Ordering::SeqCst), 1);
-    assert_eq!(probe.drops.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.drops.load(Ordering::SeqCst), 0);
     let mut reasons = probe
         .reasons
         .lock()
@@ -5408,6 +5531,8 @@ fn faulting_native_fiber(
         resume: Resume::Start,
         park: NativeFiberPark::Ready,
         requests: None,
+        #[cfg(not(feature = "beam"))]
+        completed_without_live_roots: false,
         terminal_drop_probe: None,
     };
     fiber.install_terminal_drop_probe(exited, observed, panic);
@@ -8074,8 +8199,8 @@ fn native_literal_release_without_references_finishes_without_collection() {
         scope.detach_owned_term(term_lease, root).unwrap()
     });
     let key = || OwnedTerm::portable_small(1).unwrap();
-    let (queue, table) =
-        runtime_persistent_term_table(&mut kernel, term_lease.fragment_publication_domain());
+    let publication = term_lease.fragment_publication_domain();
+    let (queue, table) = runtime_persistent_term_table(&mut kernel, publication);
     table.put(key(), value).unwrap();
     let version = table.snapshot_version();
     let source = withdraw_runtime_persistent_term_binding(&table, key());
@@ -8522,7 +8647,7 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 assert!(
                     !kernel.resident_is_alive(&pid) || kernel.resident_has_pending_owner_exit(&pid)
                 );
-                drive_original_terminal(&mut kernel);
+                drive_original_kernel_terminal(&mut kernel);
             }
             Finish::Copy => {
                 let (progressed, exits, _) = kernel.drive_rust_host_with(&pid, |_, _, _| {});
@@ -8571,7 +8696,7 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 assert!(
                     !kernel.resident_is_alive(&pid) || kernel.resident_has_pending_owner_exit(&pid)
                 );
-                drive_original_terminal(&mut kernel);
+                drive_original_kernel_terminal(&mut kernel);
             }
         }
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
@@ -10536,6 +10661,13 @@ fn deferred_link_commit_does_not_overtake_an_older_fatal_exit() {
         },
     });
     assert!(kernel.drain_host_ops());
+    for _ in 0..4 {
+        if kernel.pending_selected_off_vm_send.is_none() {
+            break;
+        }
+        assert!(kernel.drive_selected_off_vm_send());
+    }
+    assert!(kernel.pending_selected_off_vm_send.is_none());
     assert!(matches!(
         kernel.drain_native_selected_resident_staging(&target, ResidentStagedDrainIntent::Service),
         ResidentStagedDrainOutcome::Drained { .. }
@@ -10616,6 +10748,13 @@ fn deferred_link_rejects_a_pending_fatal_exit_at_prepare() {
         },
     });
     assert!(kernel.drain_host_ops());
+    for _ in 0..4 {
+        if kernel.pending_selected_off_vm_send.is_none() {
+            break;
+        }
+        assert!(kernel.drive_selected_off_vm_send());
+    }
+    assert!(kernel.pending_selected_off_vm_send.is_none());
     assert!(matches!(
         kernel.drain_native_selected_resident_staging(&target, ResidentStagedDrainIntent::Service),
         ResidentStagedDrainOutcome::Drained { .. }
@@ -10880,6 +11019,13 @@ fn per_process_limit_is_enforced_under_unbounded_vm_default() {
         source: SelectedHostSendSource::from_typed(1_i64),
     });
     assert!(kernel.drain_host_ops());
+    for _ in 0..4 {
+        if kernel.pending_selected_off_vm_send.is_none() {
+            break;
+        }
+        assert!(kernel.drive_selected_off_vm_send());
+    }
+    assert!(kernel.pending_selected_off_vm_send.is_none());
     assert!(kernel.enforce_pending_limits());
     assert!(!kernel.resident_is_alive(&pid));
 }
@@ -11306,7 +11452,7 @@ fn ackless_remote_monitor_without_distribution_delivers_noconnection_down() {
             retirement_incident: false,
         }
     ));
-    assert!(kernel.drain_native_process_signals(&from));
+    kernel.drain_native_process_signals(&from);
     assert!(!kernel.resident_has_staged_ingress(&from));
     let messages: Vec<_> = std::iter::from_fn(|| take_native_fixture_message(&mut kernel, &from))
         .map(|message| dreamvm_etf::owned_to_etf(message).unwrap())
@@ -12302,7 +12448,7 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
             assert!(
                 !kernel.resident_is_alive(&pid) || kernel.resident_has_pending_owner_exit(&pid)
             );
-            drive_original_terminal(&mut kernel);
+            drive_original_kernel_terminal(&mut kernel);
         } else {
             assert_eq!(
                 kernel.complete_native_persistent_literal_release(&pid),

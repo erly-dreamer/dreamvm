@@ -1335,7 +1335,11 @@ fn conversion_waits_for_an_accepted_same_owner_slot_to_install() {
         dreamvm_term::RegionSetLiteralMessageLane::SameOwner
     );
     assert!(!candidate.installed);
-    assert_eq!(candidate.ordinal.sequence(), 0);
+    assert_eq!(
+        candidate.ordinal.sequence(),
+        frontier[0].unwrap().sequence()
+    );
+    assert_ne!(candidate.ordinal.sequence(), 0);
     drop(batch);
 }
 
@@ -2697,6 +2701,29 @@ fn owned_authored_send_target_reserves_one_message_root_and_recovers_both_build_
 }
 
 #[test]
+fn empty_fragment_owner_stays_lazy_for_nil_message_receive_and_collection() {
+    let mut inbox = Inbox::new();
+    inbox.push_test_message(dreamvm_term::execution_word_proof().nil());
+    assert!(inbox.fragment_state.is_none());
+
+    let mut cursor = inbox
+        .resident_mailbox_await_cursor()
+        .expect("checked cursor generation");
+    let candidate = inbox
+        .next_resident_mailbox_await_candidate(&mut cursor)
+        .expect("receive candidate scan")
+        .expect("the nil message is queued");
+    inbox
+        .claim_resident_mailbox_await_candidate(&candidate)
+        .expect("claim the nil message");
+    inbox.commit_resident_mailbox_await_candidate(candidate);
+    assert!(inbox.fragment_state.is_none());
+
+    inbox.collection_completed(false);
+    assert!(inbox.fragment_state.is_none());
+}
+
+#[test]
 fn a_message_fragment_counts_once_received_and_not_after_a_collection() {
     let mut inbox = Inbox::new();
     for (value, words) in [(10, 40), (20, 7), (30, 100)] {
@@ -2833,21 +2860,23 @@ fn set_test_message_fragment_words(inbox: &mut Inbox, words: u32) {
         *fragment_words = words;
         *data_mode
     };
-    inbox.queued_fragment_words = inbox
-        .queued_fragment_words
-        .checked_add(words)
-        .expect("fixture fragment words fit the Inbox aggregate");
     if words != 0 {
-        inbox.queued_fragment_span_count = inbox
+        let state = Inbox::ensure_fragment_state(&mut inbox.fragment_state)
+            .expect("test fragment accounting owner can be admitted");
+        state.queued_fragment_words = state
+            .queued_fragment_words
+            .checked_add(words)
+            .expect("fixture fragment words fit the Inbox aggregate");
+        state.queued_fragment_span_count = state
             .queued_fragment_span_count
             .checked_add(1)
             .expect("fixture fragment count fits the Inbox length");
-    }
-    if data_mode == InboxMessageDataMode::OnHeap {
-        inbox.queued_on_heap_fragment_words = inbox
-            .queued_on_heap_fragment_words
-            .checked_add(words)
-            .expect("fixture on-heap words fit the Inbox aggregate");
+        if data_mode == InboxMessageDataMode::OnHeap {
+            state.queued_on_heap_fragment_words = state
+                .queued_on_heap_fragment_words
+                .checked_add(words)
+                .expect("fixture on-heap words fit the Inbox aggregate");
+        }
     }
 }
 
@@ -3233,4 +3262,16 @@ fn fused_mailbox_await_without_canceled_sources_preserves_independent_cursors() 
         );
         assert_eq!(inbox.message_len(), if priority { 5 } else { 3 });
     }
+}
+#[test]
+fn fragment_root_authority_retries_refused_owner_admission() {
+    let mut inbox = Inbox::new();
+    let mut authority = inbox.visit_roots_mut(|_, _| unreachable!("the inbox is empty"));
+    REFUSE_FRAGMENT_STATE_ALLOCATION.set(true);
+    assert_eq!(authority.try_reserve_matched_fragment_slot(), Err(()));
+    assert_eq!(authority.try_reserve_matched_fragment_slot(), Ok(()));
+    assert_eq!(
+        authority.try_reserve_literal_release_matched_fragment_slot(),
+        Ok(())
+    );
 }

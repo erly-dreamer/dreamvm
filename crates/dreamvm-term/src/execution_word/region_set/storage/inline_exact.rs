@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::semantic_source::map_direct_hamt_semantic_rejection;
 use super::*;
 
 use crate::execution_word::persistent_map_store::{
@@ -114,6 +115,65 @@ impl RegionSetTermRef<'_> {
         let socket = SocketMessageSource {
             live: self.semantic_source()?,
         };
+        let mut work = InlineWork::without_nested_maps(INLINE_EXACT_WORK);
+        let map_value = socket.live.word_value(self.word)?;
+        if let SemanticValue::Object(LiveSemanticObject::Resident(object)) = map_value {
+            let kind = match object {
+                LiveResidentSemanticObject::Direct { space, start } => {
+                    let Some(view) = DirectMapAllocationView::at(&socket.live.source, space, start)
+                        .map_err(map_direct_hamt_semantic_rejection)?
+                    else {
+                        return Ok(RegionSetInlineMapQuery::Undecided);
+                    };
+                    if view.is_private() {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    }
+                    view.kind()
+                }
+                LiveResidentSemanticObject::LiteralArea {
+                    reference,
+                    generation,
+                } => {
+                    let location = RelocationWordLocation::Root(reference.word_offset() as usize);
+                    let (slot, _) = socket
+                        .live
+                        .source
+                        .literal_area_binding(reference, location)
+                        .map_err(map_direct_hamt_semantic_rejection)?;
+                    if slot.generation != generation {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    }
+                    let Some(kind) = LiteralAreaMapAllocationView::public_value_kind(
+                        &socket.live.source,
+                        reference,
+                        location,
+                    )
+                    .map_err(map_direct_hamt_semantic_rejection)?
+                    else {
+                        return Ok(RegionSetInlineMapQuery::Undecided);
+                    };
+                    kind
+                }
+                LiveResidentSemanticObject::Descriptor(_) => {
+                    // The retained descriptor path below handles the
+                    // Store-backed Flat and HAMT representations.
+                    DirectMapAllocationKind::Leaf
+                }
+            };
+            match kind {
+                DirectMapAllocationKind::FlatMap { pair_count } => {
+                    return self.resident_flat_map_query_bounded(
+                        &socket, object, pair_count, key, &mut work,
+                    );
+                }
+                DirectMapAllocationKind::HamtHead { .. } => {
+                    return self.resident_hamt_map_query_bounded(&socket, object, key, &mut work);
+                }
+                DirectMapAllocationKind::Bitmap { .. }
+                | DirectMapAllocationKind::Leaf
+                | DirectMapAllocationKind::Collision { .. } => {}
+            }
+        }
         let DecodedExecutionWord::External(reference) = self
             .word
             .decode()
@@ -126,7 +186,6 @@ impl RegionSetTermRef<'_> {
             &socket.live.source,
             reference,
         )?;
-        let mut work = InlineWork::without_nested_maps(INLINE_EXACT_WORK);
         match qualified.kind {
             DescriptorRecordKind::ResidentFlatMap => {
                 self.flat_map_query_bounded(&socket, qualified, key, &mut work)
@@ -136,6 +195,99 @@ impl RegionSetTermRef<'_> {
             }
             _ => Ok(RegionSetInlineMapQuery::Undecided),
         }
+    }
+
+    fn resident_flat_map_query_bounded<Key>(
+        &self,
+        socket: &SocketMessageSource<'_>,
+        object: LiveResidentSemanticObject,
+        pair_count: usize,
+        key: &Key,
+        work: &mut InlineWork,
+    ) -> Result<RegionSetInlineMapQuery, PersistentMapRejection>
+    where
+        Key: ExactMapKeySemanticSource,
+    {
+        for pair in 0..pair_count {
+            if !work.charge(1) {
+                return Ok(RegionSetInlineMapQuery::Undecided);
+            }
+            let key_word = socket.live.resident_field_word(object, pair)?;
+            let stored = socket.word_value(key_word)?;
+            match semantic_values_equal_bounded(
+                socket,
+                stored,
+                key,
+                key.root_value()?,
+                SemanticEquality::Exact,
+                work,
+            )? {
+                None => return Ok(RegionSetInlineMapQuery::Undecided),
+                Some(false) => {}
+                Some(true) => {
+                    let value_index = pair_count
+                        .checked_add(pair)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    let value_word = socket.live.resident_field_word(object, value_index)?;
+                    return self.owner_value_word(socket, value_word);
+                }
+            }
+        }
+        Ok(RegionSetInlineMapQuery::Absent)
+    }
+
+    fn resident_hamt_map_query_bounded<Key>(
+        &self,
+        socket: &SocketMessageSource<'_>,
+        object: LiveResidentSemanticObject,
+        key: &Key,
+        work: &mut InlineWork,
+    ) -> Result<RegionSetInlineMapQuery, PersistentMapRejection>
+    where
+        Key: ExactMapKeySemanticSource,
+    {
+        let Some(hash) = semantic_hash_bounded(key, key.root_value()?, work)? else {
+            return Ok(RegionSetInlineMapQuery::Undecided);
+        };
+        let Some((root, _)) = socket
+            .live
+            .direct_hamt_root(LiveSemanticObject::Resident(object))?
+        else {
+            return Ok(RegionSetInlineMapQuery::Undecided);
+        };
+        let route = direct_hamt_point_route_from_node(
+            &socket.live.source,
+            root,
+            MapKeyHash64::from_raw(hash),
+        )
+        .map_err(map_direct_hamt_semantic_rejection)?;
+        for candidate in 0..route.candidate_count() {
+            if !work.charge(1) {
+                return Ok(RegionSetInlineMapQuery::Undecided);
+            }
+            let candidate_word = route
+                .candidate_key(&socket.live.source, candidate)
+                .map_err(map_direct_hamt_semantic_rejection)?;
+            let stored = socket.word_value(candidate_word)?;
+            match semantic_values_equal_bounded(
+                socket,
+                stored,
+                key,
+                key.root_value()?,
+                SemanticEquality::Exact,
+                work,
+            )? {
+                None => return Ok(RegionSetInlineMapQuery::Undecided),
+                Some(false) => {}
+                Some(true) => {
+                    let value_word = route
+                        .candidate_value(&socket.live.source, candidate)
+                        .map_err(map_direct_hamt_semantic_rejection)?;
+                    return self.owner_value_word(socket, value_word);
+                }
+            }
+        }
+        Ok(RegionSetInlineMapQuery::Absent)
     }
 
     fn owner_value_word(

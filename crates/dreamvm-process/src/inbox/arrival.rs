@@ -986,10 +986,7 @@ pub struct PreparedSameOwnerInboxArrival<'inbox> {
     fragment_words: &'inbox mut u32,
     fragment_span: &'inbox mut Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
     data_mode: InboxMessageDataMode,
-    queued_fragment_words: &'inbox mut u32,
-    queued_fragment_span_count: &'inbox mut usize,
-    queued_on_heap_fragment_words: &'inbox mut u32,
-    matched_fragments: &'inbox mut Vec<InboxFragmentSpan>,
+    fragment_state: &'inbox mut Option<InboxFragmentStateBox>,
     queued_fragment_spans: usize,
     prepared_fragment_words: Option<u32>,
     prepared_queued_fragment_words: Option<u32>,
@@ -1009,22 +1006,26 @@ impl PreparedSameOwnerInboxArrival<'_> {
             return Err(());
         }
         let fragment_words = u32::try_from(fragment_words).map_err(|_| ())?;
-        let queued_fragment_words = self
+        let state = Inbox::ensure_fragment_state(self.fragment_state)?;
+        let queued_fragment_words = state
             .queued_fragment_words
             .checked_add(fragment_words)
             .ok_or(())?;
         let queued_on_heap_fragment_words = if self.data_mode == InboxMessageDataMode::OnHeap {
             Some(
-                self.queued_on_heap_fragment_words
+                state
+                    .queued_on_heap_fragment_words
                     .checked_add(fragment_words)
                     .ok_or(())?,
             )
         } else {
             None
         };
-        let queued_fragment_span_count = self.queued_fragment_span_count.checked_add(1).ok_or(())?;
+        let queued_fragment_span_count =
+            state.queued_fragment_span_count.checked_add(1).ok_or(())?;
         let additional = self.queued_fragment_spans.checked_add(1).ok_or(())?;
-        self.matched_fragments
+        state
+            .matched_fragments
             .try_reserve(additional)
             .map_err(|_| ())?;
         self.prepared_fragment_words = Some(fragment_words);
@@ -1069,15 +1070,19 @@ impl PreparedSameOwnerInboxArrival<'_> {
                 Some(fragment_words),
                 "Fragment words and matched custody are preadmitted before the owner commit"
             );
-            *self.queued_fragment_words = self
+            let state = self
+                .fragment_state
+                .as_mut()
+                .expect("a copied Fragment span retains its preadmitted owner");
+            state.queued_fragment_words = self
                 .prepared_queued_fragment_words
                 .expect("the Fragment word total was checked before owner commit");
             if self.data_mode == InboxMessageDataMode::OnHeap {
-                *self.queued_on_heap_fragment_words = self
+                state.queued_on_heap_fragment_words = self
                     .prepared_queued_on_heap_fragment_words
                     .expect("the on-heap Fragment subtotal was checked before owner commit");
             }
-            *self.queued_fragment_span_count = self
+            state.queued_fragment_span_count = self
                 .prepared_fragment_span_count
                 .expect("the attached-row count was checked before owner commit");
         } else {
@@ -2270,6 +2275,8 @@ pub enum ResidentStagedFrontPreparation<'drain> {
     Prepared(GuardedResidentStagedPublication<'drain>),
     /// Persistent origin withdrawn before any destination graph is installed.
     Discard(GuardedResidentStagedFront<'drain>),
+    /// A frozen queue conversion still owns this exact same-owner source row.
+    MessageQueueDataConversionRequired(GuardedResidentStagedFront<'drain>),
     Retry(GuardedResidentStagedFront<'drain>),
     Fatal(GuardedResidentStagedFront<'drain>),
 }
@@ -2373,6 +2380,25 @@ impl GuardedResidentStagedFront<'_> {
                 && actual.slot == expected.slot
                 && actual.generation == expected.generation
         )
+    }
+
+    pub(crate) fn same_owner_arrival(&self) -> Option<&SameOwnerInboxArrival> {
+        let Some(StagedEntry::ResidentMessage(ResidentStagedMessage {
+            source: ResidentStagedMessageSource::SameOwner(arrival),
+            ..
+        })) = self.entry.as_ref()
+        else {
+            return None;
+        };
+        Some(arrival)
+    }
+
+    /// Whether the retained owner claim includes an unprocessed direct kill.
+    pub(crate) fn has_staged_direct_kill(&self) -> bool {
+        self.drain
+            .owner
+            .as_ref()
+            .is_some_and(ArrivalOwnerClaim::has_staged_high_priority_signal)
     }
 
     /// Whether this exact arrival front installs an ordered process signal.
@@ -3622,8 +3648,6 @@ impl Inbox {
         &mut self,
         data_mode: InboxMessageDataMode,
     ) -> Option<SameOwnerArrivalSlotReservation> {
-        let ordinal = self.same_owner_next_ordinal;
-        ordinal.checked_add(1)?;
         let vacant = self
             .same_owner_arrivals
             .iter()
@@ -3639,6 +3663,7 @@ impl Inbox {
                 (self.same_owner_arrivals.len(), 1, true)
             }
         };
+        let ordinal = self.publication_identity.issue_epoch()?.get();
         Some(SameOwnerArrivalSlotReservation {
             arrival: SameOwnerInboxArrival {
                 inbox: Arc::downgrade(&self.publication_identity.brand),
@@ -3662,10 +3687,6 @@ impl Inbox {
             append_slot,
             data_mode,
         } = reservation;
-        assert_eq!(ordinal, self.same_owner_next_ordinal);
-        self.same_owner_next_ordinal = ordinal
-            .checked_add(1)
-            .expect("the prepared SameOwner ordinal remains available");
         if append_slot {
             debug_assert_eq!(arrival.slot, self.same_owner_arrivals.len());
             self.same_owner_arrivals.push(SameOwnerInboxArrivalSlot {
@@ -3688,7 +3709,13 @@ impl Inbox {
             row.fragment_words = 0;
             row.fragment_span = None;
         }
-        self.same_owner_latest_live_ordinal = Some(ordinal);
+        if let Some(table) = self.recv_markers.as_mut() {
+            table.same_owner_latest_live_ordinal = Some(
+                table
+                    .same_owner_latest_live_ordinal
+                    .map_or(ordinal, |prior| prior.max(ordinal)),
+            );
+        }
         arrival
     }
 
@@ -3780,19 +3807,20 @@ impl Inbox {
             return None;
         }
         let queued_fragment_spans = self
-            .queued_fragment_span_count
+            .fragment_state
+            .as_ref()
+            .map_or(0, |state| state.queued_fragment_span_count)
             .checked_add(pending_fragment_spans)?;
         debug_assert_eq!(
             self.literal_area_fragment_span_counts().0,
-            self.queued_fragment_span_count,
+            self.fragment_state
+                .as_ref()
+                .map_or(0, |state| state.queued_fragment_span_count),
             "the queued span aggregate follows every Inbox carrier"
         );
         let Inbox {
             same_owner_arrivals,
-            matched_fragments,
-            queued_fragment_words,
-            queued_fragment_span_count,
-            queued_on_heap_fragment_words,
+            fragment_state,
             ..
         } = self;
         let slot = same_owner_arrivals.get_mut(arrival.slot)?;
@@ -3805,10 +3833,7 @@ impl Inbox {
             fragment_words: &mut slot.fragment_words,
             fragment_span: &mut slot.fragment_span,
             data_mode: slot.data_mode,
-            queued_fragment_words,
-            queued_fragment_span_count,
-            queued_on_heap_fragment_words,
-            matched_fragments,
+            fragment_state,
             queued_fragment_spans,
             prepared_fragment_words: None,
             prepared_queued_fragment_words: None,
@@ -3827,13 +3852,17 @@ impl Inbox {
         if !self.owns_same_owner_arrival(arrival) {
             return false;
         }
+        let latest = self
+            .recv_markers
+            .as_ref()
+            .and_then(|table| table.same_owner_latest_live_ordinal);
         let Some(slot) = self.same_owner_arrivals.get_mut(arrival.slot) else {
             return false;
         };
         if slot.generation != arrival.generation || slot.installed || slot.payload.is_none() {
             return false;
         }
-        let retired_latest = self.same_owner_latest_live_ordinal == Some(slot.ordinal);
+        let retired_latest = latest == Some(slot.ordinal);
         slot.payload = None;
         if retired_latest {
             self.refresh_same_owner_latest_live_ordinal();
@@ -3893,6 +3922,10 @@ impl Inbox {
 
     pub(super) fn retire_same_owner_arrival(&mut self, arrival: SameOwnerInboxArrival) {
         assert!(self.owns_same_owner_arrival(&arrival));
+        let latest = self
+            .recv_markers
+            .as_ref()
+            .and_then(|table| table.same_owner_latest_live_ordinal);
         let (fragment_words, data_mode, retired_latest) = {
             let slot = self
                 .same_owner_arrivals
@@ -3903,7 +3936,7 @@ impl Inbox {
             let metadata = (
                 slot.fragment_words,
                 slot.data_mode,
-                self.same_owner_latest_live_ordinal == Some(slot.ordinal),
+                latest == Some(slot.ordinal),
             );
             slot.payload = None;
             slot.installed = false;
@@ -3940,10 +3973,10 @@ mod monitor_cohort_tests {
         inbox.same_owner_arrivals[first.slot].installed = true;
         inbox.retire_same_owner_arrival(first.clone());
 
-        let acceptance = inbox.message_queue_data_conversion_acceptance_frontier();
         let marker = inbox
             .try_prepare_message_queue_data_conversion_marker()
             .expect("the marker has one preadmitted Inbox slot");
+        let acceptance = inbox.message_queue_data_conversion_acceptance_frontier();
         inbox.commit_message_queue_data_conversion_marker(marker);
 
         let (reused, reused_batch) = inbox
@@ -3978,6 +4011,145 @@ mod monitor_cohort_tests {
         inbox.retire_same_owner_arrival(middle);
         assert!(!inbox.message_queue_data_conversion_has_following_otp_entry(acceptance));
         drop((first_batch, reused_batch, middle_batch, latest_batch));
+    }
+
+    #[test]
+    fn queue_conversion_guard_tracks_the_live_same_owner_prefix_row() {
+        use dreamvm_term::RegionSetLiteralMessageLane as Lane;
+
+        let proof = dreamvm_term::execution_word_proof();
+        let from =
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system"));
+        let mut inbox = Inbox::new();
+        let (arrival, batch) = inbox
+            .prepare_owner_local_same_owner_arrival(
+                proof.nil(),
+                false,
+                from,
+                InboxMessageDataMode::OnHeap,
+            )
+            .expect("the original same-owner source and FIFO entry are admitted together");
+        inbox.push_test_priority_message(proof.nil());
+        inbox
+            .try_reserve_native_request_cleanup_frontier()
+            .expect("ordinary receive-table admission reserves without scanning the mailbox");
+        let table = inbox.recv_markers.as_ref().unwrap();
+        assert_eq!(table.same_owner_latest_live_ordinal, None);
+        assert_eq!(table.priority_latest_live_message_ordinal, None);
+
+        let marker = inbox
+            .try_prepare_message_queue_data_conversion_marker()
+            .expect("conversion admission reseeds both message frontiers");
+        let table = inbox.recv_markers.as_ref().unwrap();
+        assert_eq!(
+            table.same_owner_latest_live_ordinal,
+            Some(inbox.same_owner_arrivals[arrival.slot].ordinal())
+        );
+        assert_eq!(
+            table.priority_latest_live_message_ordinal,
+            inbox.latest_priority_message_ordinal()
+        );
+        inbox.commit_message_queue_data_conversion_marker(marker);
+
+        let frontier = inbox.literal_release_message_frontier();
+        assert!(frontier[0].is_some());
+        assert!(!inbox.same_owner_arrival_is_unconverted_on_heap_prefix(&arrival, None));
+        inbox.same_owner_arrivals[arrival.slot].installed = true;
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let pid = domain.mint_pid(1, 0).expect("the fixture PID is valid");
+        let owner = ArrivalOwnerClaim::new_owner_local(pid, batch)
+            .unwrap_or_else(|_| panic!("the staged same-owner entry retains its owner claim"));
+        let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+        let front = drain
+            .claim_front()
+            .expect("the accepted batch has one front");
+        let source = front
+            .same_owner_arrival()
+            .expect("the front retains the exact same-owner locator");
+        assert!(front.is_same_owner_arrival(&arrival));
+        // No active candidate is retained. Liveness comes from the frozen
+        // frontier and the exact same-owner source row.
+        assert!(inbox.same_owner_arrival_is_unconverted_on_heap_prefix(source, frontier[0]));
+        assert_eq!(inbox.resident_root_counts(), (2, 0));
+        let owner = front.restore_and_take_owner_claim();
+
+        let candidate = inbox
+            .next_message_queue_conversion_candidate_from_positions(frontier, [None; 3], [0; 3])
+            .expect("the still-live source stays in the frozen prefix");
+        assert_eq!(candidate.lane(), Lane::SameOwner);
+        assert_eq!(candidate.row_index, arrival.slot);
+        assert!(inbox.fragment_state.is_none());
+        let mut carrier = inbox
+            .prepare_message_queue_data_conversion_candidate(candidate)
+            .expect("the same source is still installed and on heap");
+        assert_eq!(candidate.data_mode, InboxMessageDataMode::OnHeap);
+        let payload = carrier.source_payload();
+        assert_eq!(payload, proof.nil());
+        assert!(!carrier.is_attached());
+        let prepared = carrier
+            .prepare_copy_commit(0, false)
+            .expect("the immediate value has no Fragment allocation");
+        carrier.commit_copy(payload, None, None, prepared);
+        assert!(inbox.fragment_state.is_none());
+
+        assert!(!inbox.same_owner_arrival_is_unconverted_on_heap_prefix(&arrival, frontier[0]));
+        assert_eq!(inbox.resident_root_counts(), (2, 0));
+        assert_eq!(inbox.literal_area_fragment_span_counts(), (0, 0));
+        let converted = inbox.same_owner_arrivals[arrival.slot].payload;
+        assert_eq!(
+            inbox.same_owner_arrivals[arrival.slot].data_mode,
+            InboxMessageDataMode::OffHeap
+        );
+        assert_eq!(inbox.same_owner_arrivals[arrival.slot].fragment_words, 0);
+        assert_eq!(
+            converted,
+            Some(payload),
+            "conversion retains the exact source row"
+        );
+
+        let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+        let front = drain
+            .claim_front()
+            .expect("conversion retained the FIFO front");
+        assert!(front.is_same_owner_arrival(&arrival));
+        assert_eq!(front.seal_admission_and_retire().len(), 1);
+        inbox.retire_same_owner_arrival(arrival);
+    }
+
+    #[test]
+    fn same_owner_fragment_reserve_refusal_keeps_the_original_root_uninstalled() {
+        let proof = dreamvm_term::execution_word_proof();
+        let from =
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system"));
+        let mut inbox = Inbox::new();
+        let (arrival, batch) = inbox
+            .prepare_same_owner_arrival(proof.nil(), false, from, InboxMessageDataMode::OnHeap)
+            .expect("the receiver root and arrival slot are admitted together");
+        let mut prepared = inbox
+            .prepare_same_owner_arrival_install_with_pending_spans(&arrival, usize::MAX - 1)
+            .expect("the original empty root remains the selected destination");
+
+        assert!(prepared.try_reserve_fragment_slot(1).is_err());
+        drop(prepared);
+
+        let slot = &inbox.same_owner_arrivals[arrival.slot];
+        assert!(
+            !slot.installed,
+            "capacity refusal does not publish the copy"
+        );
+        assert_eq!(slot.payload, Some(proof.nil()));
+        assert_eq!(slot.fragment_words, 0);
+        assert!(slot.fragment_span.is_none());
+        let state = inbox
+            .fragment_state
+            .as_ref()
+            .expect("a nonempty attachment attempt preadmits its owner");
+        assert_eq!(state.queued_fragment_words, 0);
+        assert_eq!(state.queued_on_heap_fragment_words, 0);
+        assert_eq!(state.queued_fragment_span_count, 0);
+        assert!(state.matched_fragments.is_empty());
+        drop(batch);
     }
 
     #[test]

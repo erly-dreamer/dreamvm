@@ -37,6 +37,14 @@ impl ProcessKernel {
         target: &DreamPid,
         intent: ResidentStagedDrainIntent,
     ) -> ResidentStagedDrainOutcome {
+        if matches!(intent, ResidentStagedDrainIntent::OwnerExit) {
+            // The caller retains the selected terminal or its exact retry.
+            // Retire conversion before intake withdraws any source row, even
+            // while that terminal's Process status remains live.
+            self.with_resident_mut(target, |process| {
+                process.cancel_message_queue_data_conversion_for_owner_exit();
+            });
+        }
         #[allow(
             clippy::large_enum_variant,
             reason = "a refused or completed arrival retains its exact terminal inline without allocating after effects"
@@ -125,7 +133,8 @@ impl ProcessKernel {
                             process.restore_arrival_owner_claim(owner);
                             return Step::Discarded { source };
                         }
-                        dreamvm_process::ResidentStagedFrontPreparation::Retry(front) => {
+                        dreamvm_process::ResidentStagedFrontPreparation::MessageQueueDataConversionRequired(front)
+                        | dreamvm_process::ResidentStagedFrontPreparation::Retry(front) => {
                             let owner = front.restore_and_take_owner_claim();
                             process.restore_arrival_owner_claim(owner);
                             return Step::Terminal(ResidentStagedDrainOutcome::Parked);
@@ -159,9 +168,10 @@ impl ProcessKernel {
                         holder,
                     ) {
                         Ok((postcommit, obsolete_failure)) => {
-                            let incident = process
+                            let (incident, marker_units) = process
                                 .prepare_scheduler_resident_inbox_postcommit(postcommit)
                                 .publish();
+                            process.add_signal_count_units(marker_units);
                             let owner = transaction.commit_and_take_owner_claim();
                             process.restore_arrival_owner_claim(owner);
                             Step::Published {
@@ -304,6 +314,14 @@ impl ProcessKernel {
         context: Option<&crate::selected_tracer_event::SelectedTracerEventContext>,
         scheduler_id: Option<u32>,
     ) -> ResidentStagedDrainOutcome {
+        if matches!(intent, ResidentStagedDrainIntent::OwnerExit) {
+            // The caller retains the selected terminal or its exact retry.
+            // Retire conversion before intake withdraws any source row, even
+            // while that terminal's Process status remains live.
+            self.with_resident_mut(target, |process| {
+                process.cancel_message_queue_data_conversion_for_owner_exit();
+            });
+        }
         let intent = if self.has_required_inbox_prefix(target)
             && self.resident_has_staged_high_priority_signal(target)
         {
@@ -617,6 +635,11 @@ impl ProcessKernel {
                                     dreamvm_process::ResidentStagedFrontPreparation::Prepared(
                                         transaction,
                                     ) => transaction,
+                                    dreamvm_process::ResidentStagedFrontPreparation::MessageQueueDataConversionRequired(front) => {
+                                        let owner = front.restore_and_take_owner_claim();
+                                        resident.process_mut().restore_arrival_owner_claim(owner);
+                                        break ResidentStagedDrainTransaction::MessageQueueDataConversionRequired;
+                                    }
                                     dreamvm_process::ResidentStagedFrontPreparation::Discard(front) => {
                                         let (source, owner) = front.discard_and_take_owner_claim();
                                         resident.process_mut().restore_arrival_owner_claim(owner);
@@ -843,6 +866,13 @@ impl ProcessKernel {
                                         dreamvm_process::ResidentStagedFrontPreparation::Prepared(
                                             transaction,
                                         ) => transaction,
+                                        dreamvm_process::ResidentStagedFrontPreparation::MessageQueueDataConversionRequired(front) => {
+                                            let owner = front.restore_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
+                                            return ResidentRootedStagedDrainStep::Terminal(
+                                                ResidentStagedDrainTransaction::MessageQueueDataConversionRequired,
+                                            );
+                                        }
                                         dreamvm_process::ResidentStagedFrontPreparation::Discard(front) => {
                                             let (source, owner) = front.discard_and_take_owner_claim();
                                             process.restore_arrival_owner_claim(owner);
@@ -1134,6 +1164,13 @@ impl ProcessKernel {
                                         dreamvm_process::ResidentStagedFrontPreparation::Prepared(
                                             transaction,
                                         ) => transaction,
+                                        dreamvm_process::ResidentStagedFrontPreparation::MessageQueueDataConversionRequired(front) => {
+                                            let owner = front.restore_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
+                                            return ResidentRootedStagedDrainStep::Terminal(
+                                                ResidentStagedDrainTransaction::MessageQueueDataConversionRequired,
+                                            );
+                                        }
                                         dreamvm_process::ResidentStagedFrontPreparation::Discard(front) => {
                                             let (source, owner) = front.discard_and_take_owner_claim();
                                             process.restore_arrival_owner_claim(owner);
@@ -1438,6 +1475,9 @@ impl ProcessKernel {
                 } => ResidentStagedDrainOutcome::SignalBoundary {
                     retirement_incident,
                 },
+                ResidentStagedDrainTransaction::MessageQueueDataConversionRequired => {
+                    ResidentStagedDrainOutcome::MessageQueueDataConversionRequired
+                }
                 ResidentStagedDrainTransaction::Parked => ResidentStagedDrainOutcome::Parked,
                 ResidentStagedDrainTransaction::NativeSystemTaskRejected { retired } => {
                     if let Err(incident) = self.with_resident_owner(|owner| {
@@ -3105,6 +3145,214 @@ mod self_signal_drain_tests {
                 pending
             }),
             Some(1)
+        );
+    }
+
+    fn receiver_with_staged_queue_conversion() -> (crate::Scheduler, DreamPid) {
+        use dreamvm_gc::ProcessSameOwnerMessageConversionAttempt as CopyAttempt;
+
+        let (mut scheduler, pid) = receiver();
+        let term_lease = scheduler.kernel.state.term_domain_lease();
+        let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        lease
+            .with_active_beam(|scope| {
+                let (_, mut heap, _, mut resident) = scope.into_parts();
+                let process = resident.process_mut();
+                let (arrival, batch) = process
+                    .inbox
+                    .prepare_owner_local_same_owner_arrival(
+                        heap.nil(),
+                        false,
+                        dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+                        dreamvm_process::inbox::InboxMessageDataMode::OnHeap,
+                    )
+                    .expect("reserve the original on-heap row and staged FIFO entry");
+                let payload = heap.nil();
+                let built = heap
+                    .with_prepared_same_owner_message_conversion(
+                        &term_lease,
+                        payload,
+                        None,
+                        |attempt| match attempt {
+                            CopyAttempt::Fit(copy) => copy
+                                .commit()
+                                .expect("the immediate source fits without allocation"),
+                            CopyAttempt::NeedsInventory(_) => {
+                                panic!("an immediate source needs no moving inventory")
+                            }
+                        },
+                    )
+                    .expect("qualify the source under its actual heap");
+                process
+                    .prepare_same_owner_arrival_install(&arrival)
+                    .expect("the reserved root stays original")
+                    .install(built)
+                    .unwrap_or_else(|_| panic!("install the exact original payload"));
+                process
+                    .commit_owner_local_arrival(batch)
+                    .unwrap_or_else(|_| panic!("retain the original staged arrival"));
+                let marker = process
+                    .prepare_message_queue_data_conversion()
+                    .expect("admit the ordered conversion");
+                process.commit_message_queue_data_conversion(marker);
+                process.flags.message_queue_data_off_heap = true;
+                let Some(dreamvm_process::MessageQueueDataConversionStep::Copy {
+                    candidate, ..
+                }) = process.next_message_queue_data_conversion_step(false)
+                else {
+                    panic!("the installed spanless SameOwner row needs conversion");
+                };
+                assert_eq!(
+                    candidate.lane(),
+                    dreamvm_term::RegionSetLiteralMessageLane::SameOwner
+                );
+                // A refused copy retains this exact selection and its once-only
+                // handler entry while the already accepted FIFO stays staged.
+            })
+            .unwrap();
+        lease.retain_immediate_general_service();
+        lease.restore_origin().unwrap();
+        assert!(matches!(
+            scheduler.kernel.drain_selected_resident_staging(&pid, None),
+            ResidentStagedDrainOutcome::SignalBoundary { .. }
+        ));
+
+        (scheduler, pid)
+    }
+
+    #[test]
+    fn normal_owner_exit_retires_conversion_before_initial_and_retry_intake() {
+        for retry in [false, true] {
+            let (mut scheduler, pid) = receiver_with_staged_queue_conversion();
+            if retry {
+                let selected = match scheduler
+                    .kernel
+                    .select_resident_exit(&pid, ExitReason::Normal)
+                    .expect("select the ordinary terminal under its original owner")
+                {
+                    ResidentTerminalStart::Ready(selected) => selected,
+                    _ => panic!("the ordinary scalar terminal is ready for original prefix intake"),
+                };
+                assert_eq!(
+                    scheduler.kernel.with_resident(&pid, |process| {
+                        matches!(
+                            process.status,
+                            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                        )
+                    }),
+                    Some(false),
+                    "the selected terminal does not forge a lifecycle status"
+                );
+                scheduler
+                    .kernel
+                    .park_selected_owner_exit_retry(selected, 0, 0);
+                assert!(scheduler.kernel.resident_has_pending_owner_exit(&pid));
+            } else {
+                scheduler.terminate_process(&pid, ExitReason::Normal);
+            }
+            for _ in 0..32 {
+                if !scheduler.kernel.contains_resident(&pid) {
+                    break;
+                }
+                let _ = scheduler.run_one();
+            }
+            assert!(
+                !scheduler.kernel.contains_resident(&pid),
+                "the original normal terminal drains its staged source and closes"
+            );
+        }
+    }
+
+    #[test]
+    fn late_direct_kill_retires_conversion_before_staged_source_changes_lanes() {
+        let (mut scheduler, pid) = receiver_with_staged_queue_conversion();
+        let peer = scheduler
+            .kernel
+            .spawn_resident(dreamvm_process::SpawnOpts::default());
+        for signal in [
+            dreamvm_process::Signal::link(peer.clone()),
+            dreamvm_process::Signal::Exit {
+                from: peer.clone(),
+                origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
+                reason: ExitReason::Kill,
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            },
+        ] {
+            let delivery = scheduler
+                .kernel
+                .state
+                .prepare_resident_delivery_route(&pid)
+                .unwrap()
+                .unwrap()
+                .prepare_identity(signal)
+                .unwrap_or_else(|_| panic!("prepare the ordered link and direct kill"));
+            scheduler.kernel.with_resident_owner(|owner| {
+                assert!(
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                        .unwrap()
+                );
+            });
+        }
+        assert!(
+            scheduler
+                .kernel
+                .resident_has_staged_high_priority_signal(&pid)
+        );
+        assert!(matches!(
+            scheduler.kernel.drain_selected_resident_staging(&pid, None),
+            ResidentStagedDrainOutcome::SignalBoundary { .. }
+        ));
+        scheduler
+            .kernel
+            .with_resident(&pid, |process| {
+                assert!(
+                    !process.has_pending_message_queue_data_conversion(),
+                    "irrevocable kill retires the original task before its source root is withdrawn"
+                );
+                assert_eq!(process.inbox.message_len(), 1);
+            })
+            .unwrap();
+        assert!(
+            scheduler
+                .kernel
+                .drain_native_process_signals_without_service(&pid)
+        );
+        assert_eq!(
+            scheduler.kernel.with_resident(&pid, |process| {
+                process
+                    .rare_opt()
+                    .is_some_and(|rare| rare.links.contains(&peer))
+            }),
+            Some(true),
+            "the earlier Link effect commits before kill"
+        );
+        assert!(!scheduler.kernel.resident_has_pending_owner_exit(&pid));
+        assert!(
+            scheduler
+                .kernel
+                .resident_has_staged_high_priority_signal(&pid)
+        );
+        assert!(matches!(
+            scheduler.kernel.drain_selected_resident_staging(&pid, None),
+            ResidentStagedDrainOutcome::SignalBoundary { .. }
+        ));
+        assert!(
+            scheduler
+                .kernel
+                .drain_native_process_signals_without_service(&pid)
+        );
+        assert!(scheduler.kernel.resident_has_pending_owner_exit(&pid));
+        assert_eq!(
+            scheduler.kernel.with_resident_mut(&pid, |process| {
+                process
+                    .take_signal_count_reductions()
+                    .map(|charge| charge.visible_reductions)
+            }),
+            Some(Some(2)),
+            "the retained ADJ entry, Link, and kill round together once"
         );
     }
 

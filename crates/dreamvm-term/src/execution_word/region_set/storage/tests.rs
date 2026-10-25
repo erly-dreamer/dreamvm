@@ -40,7 +40,7 @@ use fragment_heap_copy::{
     fragment_heap_copy_mixed_binary_resource_order_is_manifest_independent,
     fragment_heap_copy_native_record_faults_preserve_inhabited_owner,
     fragment_heap_copy_native_source_retires_before_final_b5_owner,
-    fragment_heap_copy_normalizes_large_structural_maps_to_one_canonical_descriptor,
+    fragment_heap_copy_normalizes_large_structural_maps_to_direct_hamt_heads,
     fragment_heap_copy_preserves_aliases_and_numeric_payloads,
     fragment_heap_copy_preserves_exact_reference_shells_through_relocation,
     fragment_heap_copy_preserves_native_record_metadata_values_and_aliases,
@@ -86,6 +86,19 @@ use crate::{
     OwnedTermCohort, OwnedTermVisitEvent, OwnedTermVisitFailure, OwnedTermVisitor, Pid, Port,
     VmIdentityDomain, VmIdentityRuntimeOwner,
 };
+
+// Complete the runtime publisher's literal-admission step for accepted test
+// bindings. Consuming an unpublished mutation alone does not enable borrowing.
+fn publish_persistent_term_mutation(
+    mutation: crate::execution_word::persistent_term_store::ResidentPersistentTermMutation,
+) -> crate::ResidentPersistentTermStoreVersion {
+    if let Some(area) = mutation.candidate_literal_area() {
+        area.enable_admission().unwrap();
+    }
+    mutation
+        .into_version()
+        .expect("the fixture changes the table")
+}
 
 fn assert_heap_stock_matches_census(owner: &RegionSetOwner) {
     let census = collection::semantic_heap_observation(owner, None, None, None)
@@ -4111,9 +4124,8 @@ fn inhabited_input() -> FreshB5Input {
 }
 
 fn all_admitted_input(domain: &Domain) -> FreshB5Input {
-    let mut young = direct_input_with_capacity(4, 6, DirectStartShape::Boxed);
+    let mut young = direct_input_with_capacity(4, 16, DirectStartShape::Boxed);
     append_direct_object(&mut young, inline_binary_words(ObjectKind::Binary, 0, &[]));
-    young.capacity = 9;
     FreshB5Input {
         young,
         old: direct_input_with_capacity(2, 9, DirectStartShape::Cons),
@@ -4155,7 +4167,7 @@ const RELOCATION_GROWTH: B5Growth = B5Growth {
 };
 
 const ALL_ADMITTED_GROWTH: B5Growth = B5Growth {
-    young_capacity: 13,
+    young_capacity: 20,
     old_capacity: 9,
     cold_capacity: 14,
 };
@@ -4315,6 +4327,32 @@ fn collection_fixture(domain: &Domain) -> CollectionFixture {
 
 fn all_admitted_relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[ExecutionWord]>) {
     let mut owner = RegionSetOwner::build(&domain.lease, all_admitted_input(domain)).unwrap();
+    let direct_map_plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+        let first_key = builder.small(3)?;
+        let first_value = builder.small(5)?;
+        let second_key = builder.small(7)?;
+        let second_value = builder.small(11)?;
+        let map = builder.canonical_map(
+            &[(first_key, first_value), (second_key, second_value)],
+            CanonicalMapBuildBudget::new(2, 8, 1_000_000, 1 << 20),
+        )?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let direct_map = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            direct_map_plan,
+        )
+        .unwrap()
+        .exported_root;
     let young = owner
         .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
         .unwrap();
@@ -4329,7 +4367,7 @@ fn all_admitted_relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[Exe
     let port = external_word(6);
     let resource = external_word(7);
     let pid = external_word(8);
-    let flat_map = external_word(9);
+    let legacy_flat_map = external_word(9);
     let binary = owner
         .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Boxed)
         .unwrap();
@@ -4340,7 +4378,7 @@ fn all_admitted_relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[Exe
         .overwrite_direct_execution_for_test(DirectSpace::Young, 1, old)
         .unwrap();
     owner
-        .overwrite_direct_execution_for_test(DirectSpace::Young, 2, flat_map)
+        .overwrite_direct_execution_for_test(DirectSpace::Young, 2, direct_map)
         .unwrap();
     owner
         .overwrite_direct_execution_for_test(DirectSpace::Young, 3, young)
@@ -4367,7 +4405,7 @@ fn all_admitted_relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[Exe
         .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 2, native_record)
         .unwrap();
     owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 3, flat_map)
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 3, legacy_flat_map)
         .unwrap();
     owner
         .overwrite_descriptor_child_for_test(NonZeroU32::new(13).unwrap(), 0, binary)
@@ -4376,8 +4414,37 @@ fn all_admitted_relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[Exe
         .overwrite_descriptor_child_for_test(NonZeroU32::new(14).unwrap(), 0, young)
         .unwrap();
     owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(14).unwrap(), 1, flat_map)
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(14).unwrap(), 1, legacy_flat_map)
         .unwrap();
+
+    let DecodedExecutionWord::Direct(direct_reference) = direct_map.decode().unwrap() else {
+        panic!("the selected FlatMap family is a direct resident allocation");
+    };
+    let source = LiveB5Source::open(&owner).unwrap();
+    let (space, start, _) = source
+        .direct_coordinate(direct_reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    let view = DirectMapAllocationView::at(&source, space, start)
+        .unwrap()
+        .expect("the selected map has a checked direct allocation");
+    assert_eq!(
+        view.kind(),
+        DirectMapAllocationKind::FlatMap { pair_count: 2 }
+    );
+    assert!(!view.is_private());
+    assert_eq!(
+        resident_map_pairs(&owner, direct_map),
+        vec![
+            (
+                ExecutionWord::small(3).unwrap(),
+                ExecutionWord::small(5).unwrap(),
+            ),
+            (
+                ExecutionWord::small(7).unwrap(),
+                ExecutionWord::small(11).unwrap(),
+            ),
+        ]
+    );
 
     let roots = vec![
         young,
@@ -4391,7 +4458,7 @@ fn all_admitted_relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[Exe
         port,
         resource,
         pid,
-        flat_map,
+        legacy_flat_map,
         binary,
         match_context,
         native_record,
@@ -7526,12 +7593,11 @@ fn persistent_internal_pid_port_do_not_gain_literal_origin() {
         .next()
         .unwrap();
     drop(seed);
-    let version =
+    let version = publish_persistent_term_mutation(
         crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(OwnedTerm::portable_small(1).unwrap(), value)
-            .unwrap()
-            .into_version()
-            .unwrap();
+            .unwrap(),
+    );
     let value = version
         .lookup(OwnedTerm::portable_small(1).unwrap())
         .unwrap()
@@ -7619,15 +7685,14 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let (value, _weak) = fragments.tuple_root(&[7]);
-    let version =
+    let version = publish_persistent_term_mutation(
         crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(
                 OwnedTerm::portable_small(1).unwrap(),
                 value.into_persistent_term_owned().unwrap(),
             )
-            .unwrap()
-            .into_version()
-            .unwrap();
+            .unwrap(),
+    );
     let value = version
         .lookup(OwnedTerm::portable_small(1).unwrap())
         .unwrap()
@@ -7846,13 +7911,13 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
             .unwrap();
         drop(fragment);
         drop(seed);
-        let version = crate::ResidentPersistentTermStoreVersion::new(
-            domain.owner.fragment_publication_domain(),
-        )
-        .put(OwnedTerm::portable_small(1).unwrap(), value)
-        .unwrap()
-        .into_version()
-        .unwrap();
+        let version = publish_persistent_term_mutation(
+            crate::ResidentPersistentTermStoreVersion::new(
+                domain.owner.fragment_publication_domain(),
+            )
+            .put(OwnedTerm::portable_small(1).unwrap(), value)
+            .unwrap(),
+        );
         let value = version
             .lookup(OwnedTerm::portable_small(1).unwrap())
             .unwrap()
@@ -8017,16 +8082,16 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
         let domain = Domain::new();
         let fragments = HamtFragmentDomain::new(&domain.vm);
         let (value, probe) = fragments.tuple_root(&[7]);
-        let version = crate::ResidentPersistentTermStoreVersion::new(
-            domain.owner.fragment_publication_domain(),
-        )
-        .put(
-            OwnedTerm::portable_small(1).unwrap(),
-            value.into_persistent_term_owned().unwrap(),
-        )
-        .unwrap()
-        .into_version()
-        .unwrap();
+        let version = publish_persistent_term_mutation(
+            crate::ResidentPersistentTermStoreVersion::new(
+                domain.owner.fragment_publication_domain(),
+            )
+            .put(
+                OwnedTerm::portable_small(1).unwrap(),
+                value.into_persistent_term_owned().unwrap(),
+            )
+            .unwrap(),
+        );
         let value = version
             .lookup(OwnedTerm::portable_small(1).unwrap())
             .unwrap()

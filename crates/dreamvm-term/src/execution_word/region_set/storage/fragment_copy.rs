@@ -671,12 +671,6 @@ pub(super) struct PreparedFragmentNativeRecord {
     pub(super) destination_children: Vec<ExecutionWord>,
 }
 
-pub(super) struct PreparedFragmentFlatMap {
-    pub(super) pair_count: usize,
-    pub(super) source_children: Box<[FragmentStorageWord]>,
-    pub(super) destination_children: Vec<ExecutionWord>,
-}
-
 /// A Store-backed map copied into the same canonical direct graph used by
 /// ordinary Fragment maps. Fields retain source-qualified roots until the
 /// cohort has placed every child.
@@ -1011,7 +1005,6 @@ pub(super) enum PreparedFragmentDescriptor {
     Resident(ResidentDescriptorInput),
     Hamt(HamtDescriptor),
     NativeRecord(PreparedFragmentNativeRecord),
-    FlatMap(PreparedFragmentFlatMap),
     Fun(PreparedFragmentFun),
 }
 
@@ -1021,7 +1014,6 @@ impl PreparedFragmentDescriptor {
             Self::Resident(input) => input.kind(),
             Self::Hamt(_) => DescriptorRecordKind::HamtMap,
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
-            Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
             Self::Fun(_) => DescriptorRecordKind::ResidentFun,
         }
     }
@@ -1371,12 +1363,7 @@ pub(super) struct FragmentCopyPlanningReport {
     pub(super) module_literal_hamt: ModuleLiteralHamtPlanningReport,
     pub(super) root_capacity: usize,
     pub(super) discovered_capacity: usize,
-    pub(super) flat_map_source_child_capacity: usize,
-    pub(super) flat_map_destination_child_capacity: usize,
     pub(super) root_payload_bytes: u64,
-    pub(super) flat_map_source_child_payload_bytes: u64,
-    pub(super) flat_map_destination_child_payload_bytes: u64,
-    pub(super) flat_map_child_allocations: u64,
     pub(super) schedule_build_phase_known_payload_bytes: u64,
     pub(super) post_schedule_generic_peak_known_payload_bytes: u64,
     pub(super) post_schedule_peak_known_payload_bytes: u64,
@@ -2306,61 +2293,9 @@ impl FragmentCopyPlan {
                                             .map_err(FragmentHeapCopyRejection::MapSemantics)?,
                                     )
                                 } else {
-                                    let field_count = pair_count
-                                        .checked_mul(2)
-                                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                                    let mut source_children = Vec::new();
-                                    source_children
-                                        .try_reserve_exact(field_count)
-                                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                                    if !has_exact_capacity(&source_children, field_count) {
-                                        return Err(FragmentHeapCopyRejection::Allocation);
-                                    }
-                                    for index in 0..pair_count {
-                                        let (key, value) = match module_literal_lineage {
-                                            Some(lineage) => {
-                                                let selected = *lineage
-                                                    .flat_order(root)
-                                                    .and_then(|order| order.get(index))
-                                                    .ok_or(FragmentHeapCopyRejection::MapSemantics(
-                                                        PersistentMapRejection::InvalidFragmentProjection,
-                                                    ))?;
-                                                projection
-                                                    .pair(selected)
-                                                    .ok_or(FragmentHeapCopyRejection::MapSemantics(
-                                                        PersistentMapRejection::InvalidFragmentProjection,
-                                                    ))?
-                                            }
-                                            None => map_schedule
-                                                .as_ref()
-                                                .expect(
-                                                    "generic Fragment copying retains one map schedule",
-                                                )
-                                                .ordered_copy_pair(source, root, index)
-                                                .map_err(FragmentHeapCopyRejection::MapSemantics)?,
-                                        };
-                                        source_children.push(key);
-                                        source_children.push(value);
-                                    }
-                                    let mut destination_children = Vec::new();
-                                    destination_children
-                                        .try_reserve_exact(field_count)
-                                        .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                                    if !has_exact_capacity(&destination_children, field_count) {
-                                        return Err(FragmentHeapCopyRejection::Allocation);
-                                    }
-                                    PreparedFragmentDescriptor::FlatMap(PreparedFragmentFlatMap {
-                                        pair_count,
-                                        source_children: {
-                                            copy_faults.check_allocation(
-                                                FragmentHeapCopyFaultPoint::BeforeFlatMapSourceChildrenBox,
-                                            )?;
-                                            finish_exact_box(source_children, field_count).map_err(
-                                                |_| FragmentHeapCopyRejection::Allocation,
-                                            )?
-                                        },
-                                        destination_children,
-                                    })
+                                    // Structural Flat maps and Store-backed maps already
+                                    // have canonical direct placements in this plan.
+                                    return Err(FragmentHeapCopyRejection::InvalidReference);
                                 }
                             }
                         }
@@ -2642,48 +2577,8 @@ impl FragmentCopyPlan {
         let planning_report = {
             let mut owned_payload_bytes = 0_u64;
             let mut owned_allocations = 0_u64;
-            let mut flat_map_source_child_capacity = 0_usize;
-            let mut flat_map_destination_child_capacity = 0_usize;
-            let mut flat_map_source_child_payload_bytes = 0_u64;
-            let mut flat_map_destination_child_payload_bytes = 0_u64;
-            let mut flat_map_child_allocations = 0_u64;
             for input in descriptor_inputs.iter().flatten() {
                 match input {
-                    PreparedFragmentDescriptor::FlatMap(map) => {
-                        flat_map_source_child_capacity = flat_map_source_child_capacity
-                            .checked_add(map.source_children.len())
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        flat_map_destination_child_capacity = flat_map_destination_child_capacity
-                            .checked_add(map.destination_children.capacity())
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        let source_payload = planning_payload_bytes(
-                            map.source_children.len(),
-                            size_of::<FragmentStorageWord>(),
-                        )?;
-                        let destination_payload = planning_payload_bytes(
-                            map.destination_children.capacity(),
-                            size_of::<ExecutionWord>(),
-                        )?;
-                        flat_map_source_child_payload_bytes = flat_map_source_child_payload_bytes
-                            .checked_add(source_payload)
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        flat_map_destination_child_payload_bytes =
-                            flat_map_destination_child_payload_bytes
-                                .checked_add(destination_payload)
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        let allocations = planning_allocation(map.source_children.len())
-                            + planning_allocation(map.destination_children.capacity());
-                        flat_map_child_allocations = flat_map_child_allocations
-                            .checked_add(allocations)
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        owned_payload_bytes = owned_payload_bytes
-                            .checked_add(source_payload)
-                            .and_then(|bytes| bytes.checked_add(destination_payload))
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        owned_allocations = owned_allocations
-                            .checked_add(allocations)
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    }
                     PreparedFragmentDescriptor::Hamt(_) => {}
                     PreparedFragmentDescriptor::NativeRecord(record) => {
                         for (count, element) in [
@@ -2984,12 +2879,7 @@ impl FragmentCopyPlan {
                 module_literal_hamt: module_literal_hamt_report,
                 root_capacity: roots_capacity,
                 discovered_capacity,
-                flat_map_source_child_capacity,
-                flat_map_destination_child_capacity,
                 root_payload_bytes: roots_bytes,
-                flat_map_source_child_payload_bytes,
-                flat_map_destination_child_payload_bytes,
-                flat_map_child_allocations,
                 schedule_build_phase_known_payload_bytes,
                 post_schedule_generic_peak_known_payload_bytes: post_schedule_generic_peak,
                 post_schedule_peak_known_payload_bytes,
@@ -4268,25 +4158,6 @@ impl FragmentCopyPlan {
                 .and_then(Option::as_ref)
                 .filter(|input| input.identity_copy_words().is_some())
         };
-        // A flat map is a container whose keys and values are
-        // ordinary occurrences, joined to this transaction like tuple fields.
-        let flat_map = |object: &PlannedFragmentObject| -> Option<&PreparedFragmentFlatMap> {
-            if source.module_literal_hamt_states().is_some()
-                || object.root.shape() != FragmentObjectShape::FlatMap
-            {
-                return None;
-            }
-            let FragmentCopyPlacement::Cold { zero_based_slot } = object.placement else {
-                return None;
-            };
-            match zero_based_slot
-                .checked_sub(first_descriptor)
-                .and_then(|index| self.descriptor_inputs.get(index))
-            {
-                Some(Some(PreparedFragmentDescriptor::FlatMap(map))) => Some(map),
-                _ => None,
-            }
-        };
         let hamt_shell_words = |object: &PlannedFragmentObject| {
             let FragmentCopyPlacement::Cold { zero_based_slot } = object.placement else {
                 return Err(FragmentHeapCopyRejection::InvalidReference);
@@ -4320,7 +4191,6 @@ impl FragmentCopyPlan {
                     | FragmentObjectShape::BitBinary
                     | FragmentObjectShape::HamtMap
             ) && !copied_map(object)
-                && flat_map(object).is_none()
             {
                 return Ok(false);
             }
@@ -4367,17 +4237,6 @@ impl FragmentCopyPlan {
                 LiteralBinding::Ordinary
             };
             if object.reused.is_some() {
-                continue;
-            }
-            if let Some(map) = flat_map(object) {
-                literal_work
-                    .try_reserve(map.source_children.len())
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                for field in map.source_children.iter().copied() {
-                    if let Some(child) = self.source_child_index(source, field)? {
-                        literal_work.push((child, literal));
-                    }
-                }
                 continue;
             }
             if !matches!(
@@ -4438,13 +4297,6 @@ impl FragmentCopyPlan {
                 }
             } else if let Some(binary) = self.binary_inputs.get(index).and_then(Option::as_ref) {
                 binary.message_extent()?
-            } else if let Some(map) = flat_map(object) {
-                FragmentMessageExtent {
-                    objects: 1,
-                    fields: map.source_children.len(),
-                    descriptors: 1,
-                    ..Default::default()
-                }
             } else if matches!(object.placement, FragmentCopyPlacement::Cold { .. }) {
                 FragmentMessageExtent {
                     objects: 1,
@@ -4536,54 +4388,6 @@ impl FragmentCopyPlan {
                         copied_words: hamt_shell_words(object)?,
                         ..Default::default()
                     });
-                    continue;
-                }
-                if let Some(map) = flat_map(object) {
-                    let fields = &map.source_children;
-                    if !exit {
-                        traversal
-                            .try_reserve(
-                                fields
-                                    .len()
-                                    .checked_add(1)
-                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                            )
-                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                        traversal.push((index, true));
-                        for field in fields.iter().rev().copied() {
-                            if let Some(child) = self.source_child_index(source, field)? {
-                                traversal.push((child, false));
-                            }
-                        }
-                        continue;
-                    }
-                    let mut extent = FragmentMessageExtent {
-                        objects: 1,
-                        fields: fields.len(),
-                        // OTP shares its global empty map instead of copying it.
-                        copied_words: if map.pair_count == 0 {
-                            0
-                        } else {
-                            map.pair_count
-                                .checked_mul(2)
-                                .and_then(|words| words.checked_add(4))
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?
-                        },
-                        descriptors: 1,
-                        ..Default::default()
-                    };
-                    for field in fields.iter().copied() {
-                        if let Some(child) = self.source_child_index(source, field)? {
-                            extent = extent.checked_add(
-                                extents
-                                    .get(child)
-                                    .copied()
-                                    .flatten()
-                                    .ok_or(FragmentHeapCopyRejection::InvalidReference)?,
-                            )?;
-                        }
-                    }
-                    extents[index] = Some(extent);
                     continue;
                 }
                 if let Some(identity) = identity_template(object) {
@@ -4872,44 +4676,6 @@ impl FragmentCopyPlan {
                     HamtDescriptor::fresh(Arc::clone(&descriptor.store))
                         .map_err(FragmentHeapCopyRejection::MapSemantics)?,
                 )));
-            } else if let Some(map) = object.reused.is_none().then(|| flat_map(&object)).flatten() {
-                let fields = &map.source_children;
-                let mut destination_children = Vec::new();
-                destination_children
-                    .try_reserve_exact(fields.len())
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                if !has_exact_capacity(&destination_children, fields.len()) {
-                    return Err(FragmentHeapCopyRejection::Allocation);
-                }
-                let copy = PreparedFragmentFlatMap {
-                    pair_count: map.pair_count,
-                    source_children: fields.clone(),
-                    destination_children,
-                };
-                object.placement = FragmentCopyPlacement::Cold {
-                    zero_based_slot: first_descriptor
-                        .checked_add(descriptors.len())
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                };
-                descriptors.push(Some(PreparedFragmentDescriptor::FlatMap(copy)));
-                let first = children.len();
-                children.resize(
-                    first
-                        .checked_add(fields.len())
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                    None,
-                );
-                for (field, value) in fields.iter().copied().enumerate().rev() {
-                    if let Some(child) = self.source_child_index(source, value)? {
-                        work.push((
-                            child,
-                            false,
-                            first
-                                .checked_add(field)
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                        ));
-                    }
-                }
             } else if object.reused.is_none() && identity_template(&object).is_some() {
                 let descriptor = identity_template(&object)
                     .and_then(PreparedFragmentDescriptor::duplicate_identity)
@@ -5459,7 +5225,6 @@ impl FragmentCopyPlan {
             }
             PreparedFragmentDescriptor::Hamt(_)
             | PreparedFragmentDescriptor::NativeRecord(_)
-            | PreparedFragmentDescriptor::FlatMap(_)
             | PreparedFragmentDescriptor::Fun(_)
             | PreparedFragmentDescriptor::Resident(_) => {
                 Err(FragmentHeapCopyRejection::InvalidBinary)

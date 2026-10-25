@@ -183,10 +183,7 @@ pub(crate) fn admit_native_selected_process_roots<'roots, 'owner>(
         0
     );
     let expected = counts.total();
-    let (fragment_count, matched_fragment_count) = process.literal_area_fragment_span_counts();
-    let carrier_count = fragment_count
-        .checked_sub(matched_fragment_count)
-        .ok_or(NativeSelectedRootAdmissionFailure::Inventory)?;
+    let (carrier_count, matched_fragment_count) = process.literal_area_fragment_span_counts();
     let retain_off_heap_messages = process.flags.message_queue_data_off_heap;
     const CARRIER_ROLES: [dreamvm_process::ProcessExecutionRootKind; 7] = [
         dreamvm_process::ProcessExecutionRootKind::InboxMessage,

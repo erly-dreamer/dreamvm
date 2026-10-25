@@ -326,6 +326,9 @@ declare_terminal_cleanup!(
         pub(crate) close_state: Option<PreparedSelectedResidentCloseState> = None;
         owner_exit: Option<dreamvm_process::PreparedSelectedOwnerExit> = None;
         live_panic_retirement: Option<LivePanicOwnerExitPayload> = None;
+        #[cfg(not(feature = "beam"))]
+        // Only a completed coroutine with no retained request roots enters.
+        native_fiber_retirement: Option<NativeFiber> = None;
         #[cfg(feature = "beam")]
         birth_plan_retirement: Option<crate::resident_store::ColdPendingPlan> = None;
         #[cfg(feature = "beam")]
@@ -5824,13 +5827,10 @@ impl PreparedResidentTerminal {
         Ok(())
     }
 
-    /// End the selected terminal's opaque execution-holder lifetime before
-    /// owner-exit preparation asks for a complete taskless root inventory.
-    ///
-    /// The separately prepared host or fiber attachment is removed from its
-    /// exact registry before the execution union is rewritten. A pending BEAM
-    /// or fiber plan lives in the execution union itself, so every destructor
-    /// is caught here and resumed only after physical resident close.
+    /// Remove the selected holder from its exact registry before rewriting the
+    /// execution union to Taskless. A completed rootless native fiber waits in
+    /// the terminal cleanup until `Exited`; a suspended opaque fiber retires
+    /// before any moving owner-exit heap work.
     pub(crate) fn reproject_selected_holder(
         &mut self,
         lease: &mut RunLease<'_>,
@@ -5884,7 +5884,22 @@ impl PreparedResidentTerminal {
         let prior = lease.commit_selected_terminal_holder_reprojection(expected);
         let attachment_drop = match (host, attachment_drop) {
             (Some(host), None) => host.drop_contained(),
-            (None, Some(fiber)) => drop_native_fiber_result(fiber),
+            (None, Some(fiber)) => {
+                #[cfg(not(feature = "beam"))]
+                {
+                    if fiber.completed_without_live_roots {
+                        assert!(self.cleanup.native_fiber_retirement.is_none());
+                        self.cleanup.native_fiber_retirement = Some(fiber);
+                        Ok(())
+                    } else {
+                        drop_native_fiber_result(fiber)
+                    }
+                }
+                #[cfg(feature = "beam")]
+                {
+                    drop_native_fiber_result(fiber)
+                }
+            }
             (None, None) => Ok(()),
             (Some(_), Some(_)) => unreachable!("one resident has one execution holder"),
         };
@@ -6062,6 +6077,10 @@ pub(crate) fn finish_prepared_resident_close(
     match detached {
         Ok(detached) => retain_first_panic(detached.drop_contained(), &mut first),
         Err(payload) => retain_first_panic(Err(payload), &mut first),
+    }
+    #[cfg(not(feature = "beam"))]
+    if let Some(fiber) = cleanup.native_fiber_retirement.take() {
+        retain_first_panic(drop_native_fiber_result(fiber), &mut first);
     }
     if let Some(cleanup) = startup_cleanup.as_mut() {
         retain_first_panic(cleanup.drop_runtime_contained(), &mut first);

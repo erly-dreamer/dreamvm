@@ -1526,7 +1526,7 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
             };
             assert_eq!(
                 failure.rejection,
-                RegionSetMapUpdatePointRejection::OwnerStorage
+                RegionSetMapUpdatePointRejection::Allocation
             );
             let returned = failure
                 .receipt

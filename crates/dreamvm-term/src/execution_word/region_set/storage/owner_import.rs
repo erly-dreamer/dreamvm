@@ -1312,10 +1312,6 @@ impl RegionSetOwner {
                     return Ok(None);
                 };
                 if plan.descriptor_inputs.iter().any(|input| !match input {
-                    Some(PreparedFragmentDescriptor::FlatMap(map)) => {
-                        map.pair_count.checked_mul(2) == Some(map.source_children.len())
-                            && map.destination_children.is_empty()
-                    }
                     Some(PreparedFragmentDescriptor::Fun(fun)) => {
                         fun.carrier == FunCarrier::GlobalExport
                             && fun.source_children.is_empty()
@@ -1365,9 +1361,7 @@ impl RegionSetOwner {
                                             ..
                                         }
                                     ) | (
-                                        FragmentObjectShape::FlatMap
-                                            | FragmentObjectShape::HamtMap
-                                            | FragmentObjectShape::Fun,
+                                        FragmentObjectShape::Fun,
                                         FragmentCopyPlacement::Cold { .. }
                                     )
                                 ))
@@ -1406,19 +1400,6 @@ impl RegionSetOwner {
                     .fold(0usize, |bytes, plan| {
                         bytes.saturating_add(plan.kind.layout().size())
                     })
-                    .saturating_add(
-                        plans
-                            .iter()
-                            .flat_map(|plan| plan.descriptor_inputs.iter())
-                            .filter_map(|input| match input {
-                                Some(PreparedFragmentDescriptor::FlatMap(map)) => {
-                                    Some(map.source_children.len())
-                                }
-                                _ => None,
-                            })
-                            .fold(0usize, usize::saturating_add)
-                            .saturating_mul(size_of::<ExecutionWord>()),
-                    )
                     .saturating_mul(128),
             );
             for index in source.descriptor.young_len..next_direct {
@@ -1473,7 +1454,6 @@ impl RegionSetOwner {
             )?;
             tail.records = Self::prepare_fragment_tail_records(
                 &source,
-                &sources,
                 &mut plans,
                 &record_plans,
                 &copy_faults,
@@ -1926,10 +1906,6 @@ impl RegionSetOwner {
                     }
                 }
                 if plan.descriptor_inputs.iter().any(|input| !match input {
-                    Some(PreparedFragmentDescriptor::FlatMap(map)) => {
-                        map.pair_count.checked_mul(2) == Some(map.source_children.len())
-                            && map.destination_children.is_empty()
-                    }
                     Some(PreparedFragmentDescriptor::Fun(fun)) => {
                         fun.carrier == FunCarrier::GlobalExport
                             && fun.source_children.is_empty()
@@ -1982,9 +1958,7 @@ impl RegionSetOwner {
                                             ..
                                         }
                                     ) | (
-                                        FragmentObjectShape::FlatMap
-                                            | FragmentObjectShape::HamtMap
-                                            | FragmentObjectShape::Fun
+                                        FragmentObjectShape::Fun
                                             | FragmentObjectShape::Pid
                                             | FragmentObjectShape::Ref,
                                         FragmentCopyPlacement::Cold { .. }
@@ -2079,7 +2053,6 @@ impl RegionSetOwner {
             }
             tail.records = Self::prepare_fragment_tail_records(
                 &source,
-                &sources,
                 &mut plans,
                 &record_plans,
                 &copy_faults,
@@ -3152,10 +3125,6 @@ impl RegionSetOwner {
                     .descriptor_inputs
                     .iter()
                     .any(|input| !match input {
-                        Some(PreparedFragmentDescriptor::FlatMap(map)) => {
-                            map.pair_count.checked_mul(2) == Some(map.source_children.len())
-                                && map.destination_children.is_empty()
-                        }
                         Some(PreparedFragmentDescriptor::Fun(fun)) => {
                             fun.carrier == FunCarrier::GlobalExport
                                 && fun.source_children.is_empty()
@@ -3195,9 +3164,7 @@ impl RegionSetOwner {
                                             ..
                                         }
                                     ) | (
-                                        FragmentObjectShape::FlatMap
-                                            | FragmentObjectShape::HamtMap
-                                            | FragmentObjectShape::Fun,
+                                        FragmentObjectShape::Fun,
                                         FragmentCopyPlacement::Cold { .. }
                                     )
                                 ))
@@ -3249,19 +3216,6 @@ impl RegionSetOwner {
                     .fold(0usize, |bytes, plan| {
                         bytes.saturating_add(plan.kind.layout().size())
                     })
-                    .saturating_add(
-                        plans
-                            .iter()
-                            .flat_map(|plan| plan.descriptor_inputs.iter())
-                            .filter_map(|input| match input {
-                                Some(PreparedFragmentDescriptor::FlatMap(map)) => {
-                                    Some(map.source_children.len())
-                                }
-                                _ => None,
-                            })
-                            .fold(0usize, usize::saturating_add)
-                            .saturating_mul(size_of::<ExecutionWord>()),
-                    )
                     .saturating_mul(128),
             );
             for index in descriptor.young_len..young_end {
@@ -3410,7 +3364,6 @@ impl RegionSetOwner {
             )?;
             tail.records = Self::prepare_fragment_tail_records(
                 &source,
-                &sources,
                 &mut plans,
                 &record_plans,
                 &copy_faults,
@@ -3544,9 +3497,6 @@ impl RegionSetOwner {
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         for input in plans.iter().flat_map(|plan| plan.descriptor_inputs.iter()) {
             let kind = match input {
-                Some(PreparedFragmentDescriptor::FlatMap(_)) => {
-                    DescriptorRecordKind::ResidentFlatMap
-                }
                 Some(PreparedFragmentDescriptor::Fun(_)) => DescriptorRecordKind::ResidentFun,
                 Some(PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::Pid(_))) => {
                     DescriptorRecordKind::ResidentPid
@@ -3607,7 +3557,6 @@ impl RegionSetOwner {
     )]
     pub(super) fn prepare_fragment_tail_records(
         source: &LiveB5Source<'_>,
-        fragments: &[FragmentHeapCopySource],
         plans: &mut [FragmentCopyPlan],
         record_plans: &[DescriptorRecordPlan],
         copy_faults: &FragmentHeapCopyFaultSelector,
@@ -3625,7 +3574,7 @@ impl RegionSetOwner {
             .try_reserve_exact(record_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         let mut ordinal = 0usize;
-        for (fragment, copy_plan) in fragments.iter().zip(plans) {
+        for copy_plan in plans {
             let inputs = copy_plan.take_descriptor_inputs();
             for input in inputs {
                 let record = match input {
@@ -3635,55 +3584,6 @@ impl RegionSetOwner {
                         | ResidentDescriptorInput::Float(_)
                         | ResidentDescriptorInput::BigInt(_)),
                     )) => record,
-                    Some(PreparedFragmentDescriptor::FlatMap(mut map)) => {
-                        let child_count = map.source_children.len();
-                        if map.pair_count.checked_mul(2) != Some(child_count) {
-                            return Err(FragmentHeapCopyRejection::Capacity);
-                        }
-                        let record_slot = record_plans
-                            .get(ordinal)
-                            .ok_or(FragmentHeapCopyRejection::InvalidReference)?
-                            .index;
-                        let object = copy_plan.cold_object_index(record_slot);
-                        for (index, field) in map.source_children.iter().copied().enumerate() {
-                            map.destination_children.push(match object {
-                                Some(object) => fragment_message_field_word(
-                                    fragment,
-                                    copy_plan,
-                                    object,
-                                    index,
-                                    field,
-                                    source.core,
-                                )?,
-                                None => {
-                                    fragment_term_word(fragment, copy_plan, field, source.core)?
-                                }
-                            });
-                            copy_faults.check(
-                                FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild {
-                                    map: ordinal + 1,
-                                    child: index + 1,
-                                },
-                            )?;
-                        }
-                        if map.destination_children.len() != child_count
-                            || map.destination_children.capacity() != child_count
-                        {
-                            return Err(FragmentHeapCopyRejection::Allocation);
-                        }
-                        copy_faults.check_allocation(
-                            FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox,
-                        )?;
-                        let children = finish_exact_box(map.destination_children, child_count)
-                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                        let record = ResidentFlatMapDescriptor::new(
-                            map.pair_count,
-                            FlatMapPhysicalOrder::CanonicalAtBuild,
-                            children,
-                        )
-                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-                        ResidentDescriptorInput::FlatMap(record)
-                    }
                     Some(PreparedFragmentDescriptor::Fun(fun)) => {
                         copy_faults.check_allocation(
                             FragmentHeapCopyFaultPoint::BeforeFunDestinationChildrenBox,
@@ -3708,11 +3608,7 @@ impl RegionSetOwner {
                         })?;
                         ResidentDescriptorInput::Fun(descriptor)
                     }
-                    _ => {
-                        unreachable!(
-                            "only admitted literal or identity tail records reached preparation"
-                        )
-                    }
+                    _ => return Err(FragmentHeapCopyRejection::InvalidReference),
                 };
                 let record_plan = record_plans[ordinal];
                 records.push((

@@ -306,7 +306,9 @@ owners, complete message-purpose fit and copying for empty tuples and
 remaining unqualified cold graphs are unfinished.
 
 The same-owner queue-mode transition expands its payload with literal-aware
-Message purpose and its optional label with independent ordinary copy purpose.
+Message purpose. Its optional label is copied independently with OTP's
+`copy_struct` semantics: repeated occurrences expand and literal backing is
+not reused.
 Qualified payload literal leaves retain their original backing. A label rooted
 in a retained literal area is copied through the area's checked object and
 map readers, including its structured children. Activated direct literals

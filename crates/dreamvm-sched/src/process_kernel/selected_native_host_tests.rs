@@ -3,8 +3,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dreamvm_fiber::{FiberBuild, FiberFuture, selected_normal_completion};
 use dreamvm_nif::{Encode, EncodeContext};
-use dreamvm_process::SpawnOpts;
-use dreamvm_term::{BuiltTerm, OwnedTermVisitEvent, OwnedTermVisitor, RegionSetTermBuildRejection};
+use dreamvm_process::{InboxLiteralMessageCarrier, ProcessExecutionRootKind, SpawnOpts};
+use dreamvm_term::{
+    BuiltTerm, OwnedTermVisitEvent, OwnedTermVisitor, PreparedTermBuildPlan, RegionSetListItem,
+    RegionSetListVisit, RegionSetTermBuildRejection, TermBuildRootMap,
+};
 
 use super::*;
 
@@ -73,6 +76,80 @@ fn drive_host_source(kernel: &mut ProcessKernel) {
         kernel.pending_selected_off_vm_send.is_none(),
         "one bounded retry and three owner stages settle the host source"
     );
+}
+
+fn attach_idle_host(
+    kernel: &mut ProcessKernel,
+    pid: &DreamPid,
+) -> dreamvm_process::DirectoryGeneration {
+    let generation = kernel
+        .state()
+        .pid_directory_handle()
+        .directory_generation(pid)
+        .expect("the host has a live directory generation");
+    let prepared = kernel
+        .host_attachments
+        .prepare_active(Box::new(IdleHost(pid.clone())), generation)
+        .expect("the host attachment has capacity");
+    let key = kernel.host_attachments.install_prepared_active(prepared);
+    let mut lease = kernel
+        .residents
+        .lease_pid(pid)
+        .expect("the Store remains coherent")
+        .expect("the host remains resident");
+    lease.replace_execution_for_test(ResidentExecution::Active(ActiveExecution::RustHost(key)));
+    lease.finish_parked();
+    generation
+}
+
+fn attached_alias_signal_state(
+    kernel: &mut ProcessKernel,
+    pid: &DreamPid,
+) -> (usize, usize, usize, usize, usize) {
+    kernel
+        .with_resident_mut(pid, |process| {
+            let message_count = process.inbox.message_len();
+            let signal_count = process.inbox.signal_len();
+            let queued_carriers = process.literal_area_fragment_span_counts().0;
+            let mbuf_words = process.inbox.effective_mbuf_words();
+            let mut attached_words = None;
+            let census = process
+                .visit_execution_roots_with_message_trace_pairs_and_literal_message_carriers_mut(
+                    |_, _| {},
+                    |_, _, _, _, _, _, _| {},
+                    |carrier| {
+                        if let InboxLiteralMessageCarrier::AliasSignal {
+                            fragment_span,
+                            fragment_words,
+                            ..
+                        } = carrier
+                        {
+                            assert!(fragment_span.is_some(), "the alias owns its original span");
+                            assert!(attached_words.replace(*fragment_words as usize).is_none());
+                        }
+                    },
+                );
+            drop(census);
+            (
+                message_count,
+                signal_count,
+                queued_carriers,
+                mbuf_words,
+                attached_words.expect("the alias signal retains a physical fragment"),
+            )
+        })
+        .expect("the receiver remains resident")
+}
+
+fn native_host_heap_observation(
+    kernel: &mut ProcessKernel,
+    pid: &DreamPid,
+) -> dreamvm_gc::ProcessHeapObservation {
+    let mut lease = kernel.residents.lease_pid(pid).unwrap().unwrap();
+    let observation =
+        lease.with_native_selected_action_gc_scope(|_, heap, _, _| heap.observation());
+    lease.restore_origin().unwrap();
+    observation.expect("the native host retains its exact heap scope")
 }
 
 fn take_native_fiber_message_bounded(
@@ -210,4 +287,228 @@ fn selected_native_host_send_retries_then_reply_delivers_to_real_resident() {
     let mut shape = ReplyShape::default();
     assert!(reply.visit_consuming(&mut shape).is_ok());
     assert_eq!(shape.0, ["tuple", "tag", "value", "end"]);
+}
+
+#[test]
+fn native_full_collection_retains_attached_alias_signal_without_mailbox_messages() {
+    let mut kernel = ProcessKernel::new();
+    kernel
+        .claim_resident_home()
+        .expect("the fixture owns its Store home");
+    let pid = kernel.spawn_resident(SpawnOpts {
+        min_heap_size: Some(16_384),
+        message_queue_data_off_heap: Some(true),
+        ..SpawnOpts::default()
+    });
+    attach_idle_host(&mut kernel, &pid);
+    let alias = kernel.state().mint_ref();
+    assert!(kernel.state_mut().insert_alias(alias.clone(), pid.clone()));
+    let term_lease = kernel.state.term_domain_lease();
+    {
+        let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        lease
+            .with_native_selected_action_gc_scope(|process, mut heap, _, _| {
+                assert_eq!(process.execution_root_counts().total(), 0);
+                let filler = PreparedTermBuildPlan::build(0, |builder, _| {
+                    let item = builder.small(99)?;
+                    let mut list = builder.nil()?;
+                    // Cross the 8,192-word backing boundary so this build
+                    // materializes 16,384 words and leaves room for the
+                    // later 4,096-word attached alias copy.
+                    for _ in 0..4097 {
+                        list = builder.cons(item, list)?;
+                    }
+                    builder.select_result(list)
+                })
+                .unwrap();
+                let (unrooted, _, _, incident) = heap
+                    .prepare_term_build(
+                        term_lease,
+                        filler,
+                        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                            .unwrap(),
+                        |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> {
+                            unreachable!()
+                        },
+                        |_| {
+                            Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(
+                                0,
+                            ))
+                        },
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .into_parts();
+                assert!(!incident);
+                drop(unrooted);
+                assert!(heap.observation().young_len >= 8194);
+            })
+            .expect("the receiver retains its original native heap scope");
+        lease.restore_origin().unwrap();
+    }
+    let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(term_lease).unwrap();
+    let payload = source_heap.with_term_scope(|mut source| {
+        let graph = PreparedTermBuildPlan::build(0, |builder, _| {
+            let mut list = builder.nil()?;
+            for value in (0_i64..2048).rev() {
+                let item = builder.small(value)?;
+                list = builder.cons(item, list)?;
+            }
+            builder.select_result(list)
+        })
+        .unwrap();
+        let mut root = source.nil();
+        source
+            .prepare_term_build(
+                term_lease,
+                graph,
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> {
+                    unreachable!()
+                },
+                |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_parts()
+            .0
+            .publish_into(&mut root);
+        root
+    });
+    source_heap.with_term_scope(|source| {
+        let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        lease
+            .with_native_selected_action_gc_scope(|process, mut target, _, _| {
+                let pending_fragment_spans = process.pending_signal_fold_fragment_span_count();
+                let mut prepared = process
+                    .inbox
+                    .prepare_owner_local_alias_signal(
+                        alias,
+                        dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+                        false,
+                        dreamvm_process::inbox::InboxMessageDataMode::OffHeap,
+                        pending_fragment_spans,
+                    )
+                    .expect("the alias signal has an admitted Inbox seat");
+                target
+                    .with_prepared_resident_message_copy(
+                        &source,
+                        term_lease,
+                        &[payload],
+                        None,
+                        |copy| {
+                            let copy =
+                                copy.expect("the original source graph fits the receiver tail");
+                            let words = copy.fragment_words();
+                            let built = copy
+                                .commit_with_fragment_slot(|| {
+                                    prepared
+                                        .try_reserve_fragment_slot(words)
+                                        .map_err(|_| RegionSetTermBuildRejection::Allocation)
+                                })
+                                .expect("the attached alias copy commits after reservation");
+                            prepared.publish(built).unwrap_or_else(|_| {
+                                panic!("the prepared alias publishes its single copied root")
+                            });
+                        },
+                    )
+                    .expect("one same-VM message copy prepares");
+            })
+            .expect("the alias copy retains its original receiver scope");
+        lease.restore_origin().unwrap();
+    });
+    let before = attached_alias_signal_state(&mut kernel, &pid);
+    assert_eq!(
+        before.0, 0,
+        "alias payloads remain signals until ordered fold"
+    );
+    assert_eq!(before.1, 1);
+    assert_eq!(before.2, 1, "one attached alias carrier is live");
+    assert_eq!(before.3, 0, "signals do not contribute to mbuf_size");
+    assert!(before.4 > 0, "the alias retains physical fragment words");
+
+    let heap_before = native_host_heap_observation(&mut kernel, &pid);
+    assert!(
+        !heap_before.has_collected,
+        "the fixture begins before collection"
+    );
+    {
+        let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        lease
+            .process_mut()
+            .request_gc(dreamvm_process::GcRequest::Major);
+        lease.restore_origin().unwrap();
+    }
+    kernel.collect_drained_rust_host_heaps();
+    let heap_after = native_host_heap_observation(&mut kernel, &pid);
+    assert!(
+        heap_after.has_collected,
+        "the requested Full collection committed"
+    );
+    assert_eq!(heap_after.minor_gcs, 0, "Full resets the minor count");
+    let after = attached_alias_signal_state(&mut kernel, &pid);
+    assert_eq!(after, before, "Full preserves the attached signal receipt");
+    assert!(
+        kernel.with_resident(&pid, |process| process.flags.gc_request.is_none()) == Some(true),
+        "the collection request settled once"
+    );
+
+    kernel.drain_native_process_signals_with_service(&pid, true);
+    assert_eq!(
+        kernel.with_resident(&pid, |process| process.inbox.message_len()),
+        Some(1),
+        "the retained original alias signal folds into one message"
+    );
+    {
+        let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        lease
+            .with_native_selected_action_gc_scope(|process, mut heap, _, _| {
+                let mut message = None;
+                let census = process.visit_execution_roots_mut(|kind, slot| {
+                    if kind == ProcessExecutionRootKind::InboxMessage {
+                        assert!(message.replace(*slot).is_none());
+                    }
+                });
+                drop(census);
+                heap.with_term_ref(
+                    message.expect("folded message has an original root"),
+                    |term| {
+                        let mut expected = 0_i64;
+                        let walk = term.visit_list(2049, |item| {
+                            let RegionSetListItem::Element(value) = item else {
+                                panic!("the original payload is a proper list");
+                            };
+                            assert_eq!(value.as_small(), Some(expected));
+                            expected += 1;
+                            true
+                        });
+                        assert_eq!(walk.unwrap(), RegionSetListVisit::Proper { elements: 2048 });
+                        assert_eq!(expected, 2048);
+                    },
+                )
+                .expect("the original folded root remains readable");
+            })
+            .expect("the folded message retains its exact receiver scope");
+        lease.restore_origin().unwrap();
+    }
+    assert_eq!(
+        kernel.with_resident(&pid, |process| process.literal_area_fragment_span_counts()),
+        Some((1, 0)),
+        "the folded message still owns the original fragment until retirement"
+    );
+    kernel.exit_process(&pid, ExitReason::Normal);
+    assert!(
+        kernel.with_resident(&pid, |_| ()).is_none(),
+        "close retires the attached carrier"
+    );
+    assert!(
+        kernel
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&pid)
+            .is_none(),
+        "the retired owner has no directory generation"
+    );
 }

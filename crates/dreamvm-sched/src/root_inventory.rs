@@ -6365,6 +6365,14 @@ impl<'roots> RootInventory<'roots> {
         let argument_register_count = scope.argument_register_prefix();
         let stack_semantic_words = scope.otp_stack_scan_words();
         let retain_off_heap_messages = scope.process.process.flags.message_queue_data_off_heap;
+        if capture_message_carriers && plan.inbox_roots != 0 {
+            scope
+                .process
+                .process
+                .inbox
+                .try_reserve_literal_message_fragment_state()
+                .map_err(|_| RootInventoryAdmissionError::Allocation)?;
+        }
         let (mbuf_fragment_count, matched_fragment_count) =
             scope.process.process.literal_area_fragment_span_counts();
         let mut literal_area_fragment_roots = LiteralAreaFragmentRoots::new(mbuf_fragment_count)?;
@@ -6773,7 +6781,9 @@ impl<'roots> RootInventory<'roots> {
                 || fragment.kind != dreamvm_gc::ProcessRegionQueuedFragmentKind::Message
         });
         post_collection = post_collection.with_queued_fragments(fragments, heap_root_placements);
-        if let Some(carriers) = literal_message_carriers {
+        if let Some(carriers) = literal_message_carriers
+            && !carriers.is_empty()
+        {
             post_collection = post_collection.with_literal_message_carriers(
                 carriers,
                 _zero_roots

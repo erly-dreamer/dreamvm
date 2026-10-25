@@ -198,15 +198,9 @@ impl InboxPublicationIdentity {
         if self.brand.active_epoch.load(Ordering::Acquire) != 0 {
             return Err(ResidentInboxPublicationReservationRejection::Busy);
         }
-        let prior = self
-            .brand
-            .issued_epoch
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
-                epoch.checked_add(1)
-            })
-            .map_err(|_| ResidentInboxPublicationReservationRejection::EpochExhausted)?;
-        let epoch =
-            NonZeroU64::new(prior + 1).expect("the checked inbox publication epoch is never zero");
+        let epoch = self
+            .issue_epoch()
+            .ok_or(ResidentInboxPublicationReservationRejection::EpochExhausted)?;
         if self
             .brand
             .active_epoch
@@ -221,6 +215,17 @@ impl InboxPublicationIdentity {
             rollback: None,
             cancel_on_drop: true,
         })
+    }
+
+    pub(super) fn issue_epoch(&self) -> Option<NonZeroU64> {
+        let prior = self
+            .brand
+            .issued_epoch
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+                epoch.checked_add(1)
+            })
+            .ok()?;
+        NonZeroU64::new(prior.checked_add(1)?)
     }
 }
 
@@ -899,17 +904,17 @@ impl PreparedOwnerLocalAliasSignal<'_> {
             return Err(());
         }
         let fragment_words = u32::try_from(fragment_words).map_err(|_| ())?;
-        self.inbox
+        let state = Inbox::ensure_fragment_state(&mut self.inbox.fragment_state)?;
+        state
             .queued_fragment_words
             .checked_add(fragment_words)
             .ok_or(())?;
-        let additional = self
-            .inbox
+        let additional = state
             .queued_fragment_span_count
             .checked_add(self.pending_fragment_spans)
             .and_then(|count| count.checked_add(1))
             .ok_or(())?;
-        self.inbox
+        state
             .matched_fragments
             .try_reserve(additional)
             .map_err(|_| ())?;
@@ -2695,8 +2700,13 @@ impl Inbox {
             && data_mode == InboxMessageDataMode::OnHeap
             && message_fragment_words != 0
         {
+            let state = self
+                .fragment_state
+                .as_ref()
+                .expect("an attached message retains its fragment accounting owner");
             Some(
-                self.queued_on_heap_fragment_words
+                state
+                    .queued_on_heap_fragment_words
                     .checked_add(message_fragment_words)
                     .ok_or(())?,
             )
@@ -2977,7 +2987,10 @@ impl Inbox {
             "deferred priority publication owns its one marker scan and insertion unit"
         );
         if let Some(queued_on_heap_fragment_words) = reservation.queued_on_heap_fragment_words {
-            self.queued_on_heap_fragment_words = queued_on_heap_fragment_words;
+            self.fragment_state
+                .as_mut()
+                .expect("an attached message retains its fragment accounting owner")
+                .queued_on_heap_fragment_words = queued_on_heap_fragment_words;
         }
         debug_assert_eq!(
             reservation.queued_on_heap_fragment_words.is_some(),

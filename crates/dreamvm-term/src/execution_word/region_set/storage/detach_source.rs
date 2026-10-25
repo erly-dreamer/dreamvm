@@ -6,11 +6,346 @@
 use super::*;
 use crate::execution_word::UniqueFragmentIdentity;
 use crate::execution_word::persistent_map_store::PersistentNestedStoreIdentity;
+use crate::execution_word::persistent_map_store::{
+    PersistentMapSnapshotBorrowedSelection, PersistentMapSnapshotCheckpoint,
+    PersistentMapSnapshotDirection,
+};
+use crate::otp_hamt::{OtpHamtAllocationIdentity, OtpHamtPhysicalEvent};
+
+/// One copy's descriptions of the original immutable map allocations. The
+/// forest keeps their real owners alive; this scratch owns neither a Store nor
+/// a second semantic graph. The ordinary detach index still selects every
+/// destination allocation and the ordinary writer publishes the sole result.
+pub(super) struct RegionSetOriginalDetachSource<'forest> {
+    forest: &'forest PersistentSemanticForest,
+    map_roots: DetachMap<PersistentNestedStoreIdentity, OriginalMapAllocation>,
+    maps: DetachMap<OriginalMapAllocation, OriginalMapNode<'forest>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum OriginalMapAllocation {
+    Flat(PersistentNestedStoreIdentity),
+    FlatKeys(PersistentNestedStoreIdentity),
+    Hamt(OtpHamtAllocationIdentity),
+}
+
+enum OriginalMapField<'forest> {
+    Public(&'forest PersistentRoot),
+    Inline(FragmentStorageWord),
+    Link(OriginalMapAllocation),
+}
+
+struct OriginalMapNode<'forest> {
+    shape: FragmentObjectShape,
+    private: bool,
+    prefix: BuildVec<FragmentStorageWord>,
+    fields: BuildVec<OriginalMapField<'forest>>,
+}
+
+impl OriginalMapNode<'_> {
+    fn new(
+        shape: FragmentObjectShape,
+        private: bool,
+        prefix: &[FragmentStorageWord],
+        fields: usize,
+    ) -> Result<Self, RegionSetFragmentDetachRejection> {
+        let allocator = capture_allocator();
+        let mut words = BuildVec::new_in(allocator.clone());
+        words
+            .try_reserve_exact(prefix.len())
+            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+        words.extend_from_slice(prefix);
+        let mut children = BuildVec::new_in(allocator);
+        children
+            .try_reserve_exact(fields)
+            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+        Ok(Self {
+            shape,
+            private,
+            prefix: words,
+            fields: children,
+        })
+    }
+}
+
+impl<'forest> RegionSetOriginalDetachSource<'forest> {
+    pub(super) fn new(
+        forest: &'forest PersistentSemanticForest,
+    ) -> Result<Self, RegionSetFragmentDetachRejection> {
+        let allocator = capture_allocator();
+        let mut source = Self {
+            forest,
+            map_roots: DetachMap::with_hasher_in(Default::default(), allocator.clone()),
+            maps: DetachMap::with_hasher_in(Default::default(), allocator),
+        };
+        for (identity, store) in forest.original_copy_stores() {
+            let root = if store.len() <= 32 {
+                source.prepare_flat(identity, store)?
+            } else {
+                source.prepare_hamt(store)?
+            };
+            source
+                .map_roots
+                .try_reserve(1)
+                .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+            if source.map_roots.insert(identity, root).is_some() {
+                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+            }
+        }
+        Ok(source)
+    }
+
+    fn insert_map(
+        &mut self,
+        identity: OriginalMapAllocation,
+        node: OriginalMapNode<'forest>,
+    ) -> Result<(), RegionSetFragmentDetachRejection> {
+        if self.maps.contains_key(&identity) {
+            return Ok(());
+        }
+        self.maps
+            .try_reserve(1)
+            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+        self.maps.insert(identity, node);
+        Ok(())
+    }
+
+    fn prepare_flat(
+        &mut self,
+        identity: PersistentNestedStoreIdentity,
+        store: &'forest PersistentMapStore,
+    ) -> Result<OriginalMapAllocation, RegionSetFragmentDetachRejection> {
+        let count = store.len();
+        let head = OriginalMapAllocation::Flat(identity);
+        let keys = OriginalMapAllocation::FlatKeys(identity);
+        let header = FragmentStorageWord::from_region_set_header(
+            ObjectKind::FlatMap,
+            u64::try_from(count + 2).map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+        )
+        .map_err(RegionSetFragmentDetachRejection::Word)?;
+        let mut node = OriginalMapNode::new(
+            FragmentObjectShape::FlatMap,
+            false,
+            &[
+                header,
+                FragmentStorageWord::from_region_set_scalar(count as u64),
+            ],
+            count + 1,
+        )?;
+        node.fields.push(if count == 0 {
+            OriginalMapField::Inline(FragmentStorageWord::empty_tuple())
+        } else {
+            OriginalMapField::Link(keys)
+        });
+        let mut key_node = OriginalMapNode::new(
+            FragmentObjectShape::Tuple,
+            false,
+            &[
+                FragmentStorageWord::from_region_set_header(ObjectKind::Tuple, count as u64)
+                    .map_err(RegionSetFragmentDetachRejection::Word)?,
+            ],
+            count,
+        )?;
+        let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
+        loop {
+            match store
+                .representation_snapshot_borrowed_entry(
+                    checkpoint,
+                    PersistentMapSnapshotDirection::Forward,
+                )
+                .map_err(map_original_semantic_rejection)?
+            {
+                PersistentMapSnapshotBorrowedSelection::Selected {
+                    key,
+                    value,
+                    next_checkpoint,
+                    ..
+                } => {
+                    key_node.fields.push(OriginalMapField::Public(key));
+                    node.fields.push(OriginalMapField::Public(value));
+                    checkpoint = next_checkpoint;
+                }
+                PersistentMapSnapshotBorrowedSelection::End { .. } => break,
+            }
+        }
+        if key_node.fields.len() != count || node.fields.len() != count + 1 {
+            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+        }
+        if count != 0 {
+            self.insert_map(keys, key_node)?;
+        }
+        self.insert_map(head, node)?;
+        Ok(head)
+    }
+
+    fn prepare_hamt(
+        &mut self,
+        store: &'forest PersistentMapStore,
+    ) -> Result<OriginalMapAllocation, RegionSetFragmentDetachRejection> {
+        struct Frame<'forest> {
+            identity: OriginalMapAllocation,
+            node: Option<OriginalMapNode<'forest>>,
+            expected: usize,
+        }
+        let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+        let small = |value: usize| {
+            let value =
+                i64::try_from(value).map_err(|_| RegionSetFragmentDetachRejection::Capacity)?;
+            FragmentStorageWord::from_region_set_immediate(
+                ExecutionWord::small(value).map_err(|_| invalid())?,
+            )
+            .map_err(RegionSetFragmentDetachRejection::Word)
+        };
+        let header = |kind, fields: usize| {
+            FragmentStorageWord::from_region_set_header(kind, fields as u64)
+                .map_err(RegionSetFragmentDetachRejection::Word)
+        };
+        let mut frames = BuildVec::<Frame<'forest>>::new_in(capture_allocator());
+        let mut root = None;
+        let mut events = store.physical_events();
+        while let Some(event) = events.next() {
+            let allocation = event.allocation_identity().map(OriginalMapAllocation::Hamt);
+            let (shape, private, prefix, expected) = match event {
+                OtpHamtPhysicalEvent::HeadBitmapStart {
+                    bitmap,
+                    child_count,
+                    ..
+                } => (
+                    FragmentObjectShape::HamtMap,
+                    false,
+                    [
+                        Some(header(ObjectKind::HamtMap, child_count + 2)?),
+                        Some(small(usize::from(bitmap))?),
+                        Some(small(store.len())?),
+                    ],
+                    child_count,
+                ),
+                OtpHamtPhysicalEvent::HeadArray16Start { child_count, .. } => (
+                    FragmentObjectShape::HamtMap,
+                    false,
+                    [
+                        Some(header(ObjectKind::HamtMap, child_count + 2)?),
+                        Some(small(usize::from(u16::MAX))?),
+                        Some(small(store.len())?),
+                    ],
+                    child_count,
+                ),
+                OtpHamtPhysicalEvent::BitmapStart {
+                    bitmap,
+                    child_count,
+                    ..
+                } => (
+                    FragmentObjectShape::HamtMap,
+                    true,
+                    [
+                        Some(header(ObjectKind::HamtMap, child_count + 1)?),
+                        Some(small(usize::from(bitmap))?),
+                        None,
+                    ],
+                    child_count,
+                ),
+                OtpHamtPhysicalEvent::CollisionStart { len, .. } => (
+                    FragmentObjectShape::Tuple,
+                    true,
+                    [Some(header(ObjectKind::Tuple, len)?), None, None],
+                    len,
+                ),
+                OtpHamtPhysicalEvent::Entry(entry) => {
+                    let identity = allocation.ok_or_else(invalid)?;
+                    let mut node = OriginalMapNode::new(FragmentObjectShape::Cons, true, &[], 2)?;
+                    node.fields.push(OriginalMapField::Public(entry.key()));
+                    node.fields.push(OriginalMapField::Public(entry.value()));
+                    self.insert_map(identity, node)?;
+                    let parent = frames
+                        .last_mut()
+                        .and_then(|frame| frame.node.as_mut())
+                        .ok_or_else(invalid)?;
+                    parent.fields.push(OriginalMapField::Link(identity));
+                    continue;
+                }
+                OtpHamtPhysicalEvent::HeadEnd
+                | OtpHamtPhysicalEvent::BitmapEnd
+                | OtpHamtPhysicalEvent::CollisionEnd => {
+                    let frame = frames.pop().ok_or_else(invalid)?;
+                    if let Some(node) = frame.node {
+                        if node.fields.len() != frame.expected {
+                            return Err(invalid());
+                        }
+                        self.insert_map(frame.identity, node)?;
+                    }
+                    continue;
+                }
+                OtpHamtPhysicalEvent::CollisionSequenceLeafStart { .. }
+                | OtpHamtPhysicalEvent::CollisionSequenceBranchStart { .. }
+                | OtpHamtPhysicalEvent::CollisionSequenceEnd => continue,
+                OtpHamtPhysicalEvent::Empty => return Err(invalid()),
+            };
+            let identity = allocation.ok_or_else(invalid)?;
+            if let Some(parent) = frames.last_mut() {
+                parent
+                    .node
+                    .as_mut()
+                    .ok_or_else(invalid)?
+                    .fields
+                    .push(OriginalMapField::Link(identity));
+            } else if root.replace(identity).is_some() {
+                return Err(invalid());
+            }
+            let node = if self.maps.contains_key(&identity) {
+                events.skip_current_container();
+                None
+            } else {
+                let prefix_len = prefix.iter().take_while(|word| word.is_some()).count();
+                let prefix =
+                    prefix.map(|word| word.unwrap_or_else(FragmentStorageWord::empty_tuple));
+                Some(OriginalMapNode::new(
+                    shape,
+                    private,
+                    &prefix[..prefix_len],
+                    expected,
+                )?)
+            };
+            frames
+                .try_reserve(1)
+                .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+            frames.push(Frame {
+                identity,
+                node,
+                expected,
+            });
+        }
+        if !frames.is_empty() {
+            return Err(invalid());
+        }
+        root.ok_or_else(invalid)
+    }
+}
+
+impl core::ops::Deref for RegionSetOriginalDetachSource<'_> {
+    type Target = PersistentSemanticForest;
+
+    fn deref(&self) -> &Self::Target {
+        self.forest
+    }
+}
+
+fn map_original_semantic_rejection(
+    rejection: PersistentMapRejection,
+) -> RegionSetFragmentDetachRejection {
+    match rejection {
+        PersistentMapRejection::Storage { .. }
+        | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
+            RegionSetFragmentDetachRejection::AllocationFailure
+        }
+        PersistentMapRejection::CounterOverflow => RegionSetFragmentDetachRejection::Capacity,
+        _ => RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum RegionSetDetachSource<'source, 'owner> {
     Resident(&'source LiveB5Source<'owner>),
-    Original(&'source PersistentSemanticForest),
+    Original(&'source RegionSetOriginalDetachSource<'owner>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -23,7 +358,10 @@ pub(super) enum RegionSetDetachSelection {
         object: ResolvedFragmentRoot,
         inherited_literal: bool,
     },
-    Store(PersistentNestedStoreIdentity),
+    OriginalMap {
+        identity: OriginalMapAllocation,
+        inherited_literal: bool,
+    },
 }
 
 impl RegionSetDetachSelection {
@@ -89,7 +427,15 @@ impl<'source, 'owner> RegionSetDetachSource<'source, 'owner> {
                 let identity = forest
                     .original_copy_fragment_identity(owner)
                     .map_err(|_| invalid())?;
-                if object.shape() == FragmentObjectShape::Tuple
+                if let Some(store) = forest
+                    .original_copy_opaque_map_identity(identity, object)
+                    .map_err(map_original_semantic_rejection)?
+                {
+                    RegionSetDetachSelection::OriginalMap {
+                        identity: *forest.map_roots.get(&store).ok_or_else(invalid)?,
+                        inherited_literal,
+                    }
+                } else if object.shape() == FragmentObjectShape::Tuple
                     && forest
                         .original_copy_fragment_field_count(identity, object)
                         .map_err(|_| invalid())?
@@ -107,11 +453,15 @@ impl<'source, 'owner> RegionSetDetachSource<'source, 'owner> {
                     }
                 }
             }
-            PersistentLiteralProjection::Store { store } => RegionSetDetachSelection::Store(
-                forest
+            PersistentLiteralProjection::Store { store } => {
+                let store = forest
                     .original_copy_store_identity(store)
-                    .map_err(|_| invalid())?,
-            ),
+                    .map_err(|_| invalid())?;
+                RegionSetDetachSelection::OriginalMap {
+                    identity: *forest.map_roots.get(&store).ok_or_else(invalid)?,
+                    inherited_literal: false,
+                }
+            }
         })
     }
 
@@ -165,7 +515,10 @@ impl<'source, 'owner> RegionSetDetachSource<'source, 'owner> {
                         if !view.is_private() || view.kind() != kind {
                             return Err(invalid());
                         }
-                        RegionSetDetachCoordinate::Direct { space, index: start }
+                        RegionSetDetachCoordinate::Direct {
+                            space,
+                            index: start,
+                        }
                     }
                     DirectMapAllocationLink::LiteralArea {
                         reference,
@@ -183,10 +536,9 @@ impl<'source, 'owner> RegionSetDetachSource<'source, 'owner> {
                         let (slot, _) = source
                             .literal_area_binding(reference, location)
                             .map_err(|_| invalid())?;
-                        let view = LiteralAreaMapAllocationView::at(
-                            source, reference, kind, location,
-                        )
-                        .map_err(|_| invalid())?;
+                        let view =
+                            LiteralAreaMapAllocationView::at(source, reference, kind, location)
+                                .map_err(|_| invalid())?;
                         if slot.generation != generation || view.generation() != generation {
                             return Err(invalid());
                         }
@@ -226,11 +578,11 @@ impl<'source, 'owner> RegionSetDetachSource<'source, 'owner> {
                     object,
                 }))
             }
-            (Self::Original(forest), RegionSetDetachSelection::Store(identity)) => {
-                forest
-                    .original_copy_store(identity)
-                    .map_err(|_| invalid())?;
-                Ok(Some(RegionSetDetachCoordinate::Store(identity)))
+            (Self::Original(forest), RegionSetDetachSelection::OriginalMap { identity, .. }) => {
+                if !forest.maps.contains_key(&identity) {
+                    return Err(invalid());
+                }
+                Ok(Some(RegionSetDetachCoordinate::OriginalMap(identity)))
             }
             _ => Err(invalid()),
         }
@@ -285,14 +637,21 @@ impl RegionSetDetachSource<'_, '_> {
                     RelocationWordLocation::Root(0),
                 ))
             }
-            (Self::Original(forest), RegionSetDetachSelection::Store(identity)) => {
-                let projection = forest
-                    .original_copy_store_field(identity, index)
-                    .map_err(|_| invalid())?;
-                Ok((
-                    self.original_projection(projection)?,
-                    RelocationWordLocation::Root(0),
-                ))
+            (Self::Original(forest), RegionSetDetachSelection::OriginalMap { identity, .. }) => {
+                let node = forest.maps.get(&identity).ok_or_else(invalid)?;
+                let selection = match node.fields.get(index).ok_or_else(invalid)? {
+                    OriginalMapField::Public(root) => self.original_projection(
+                        forest
+                            .literal_persistent_root_projection(root)
+                            .map_err(map_original_semantic_rejection)?,
+                    )?,
+                    OriginalMapField::Inline(word) => RegionSetDetachSelection::Immediate(*word),
+                    OriginalMapField::Link(identity) => RegionSetDetachSelection::OriginalMap {
+                        identity: *identity,
+                        inherited_literal: false,
+                    },
+                };
+                Ok((selection, RelocationWordLocation::Root(0)))
             }
             _ => Err(invalid()),
         }
@@ -334,8 +693,40 @@ impl RegionSetDetachSource<'_, '_> {
                 };
                 Ok(inherited_literal || edge.is_literal_copy_root(object))
             }
-            (Self::Original(_), RegionSetDetachSelection::Store(_)) => Ok(false),
+            (
+                Self::Original(_),
+                RegionSetDetachSelection::OriginalMap {
+                    inherited_literal, ..
+                },
+            ) => Ok(inherited_literal),
             (Self::Resident(_), RegionSetDetachSelection::PrivateMap(_)) => Ok(false),
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(super) fn is_private_map_allocation(
+        self,
+        node: &RegionSetDetachNode,
+    ) -> Result<bool, RegionSetFragmentDetachRejection> {
+        let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+        match (self, node.selection) {
+            (Self::Resident(_), RegionSetDetachSelection::PrivateMap(_)) => Ok(true),
+            (Self::Resident(_), _) => Ok(false),
+            (Self::Original(source), RegionSetDetachSelection::OriginalMap { identity, .. }) => {
+                Ok(source.maps.get(&identity).ok_or_else(invalid)?.private)
+            }
+            (
+                Self::Original(source),
+                RegionSetDetachSelection::Fragment {
+                    identity, object, ..
+                },
+            ) => source
+                .original_copy_fragment(identity)
+                .map_err(map_original_semantic_rejection)?
+                .semantic_backing()
+                .map_err(|_| invalid())?
+                .is_private_map_allocation(object)
+                .map_err(|_| invalid()),
             _ => Err(invalid()),
         }
     }
@@ -345,17 +736,22 @@ fn resident_detach_field(
     source: &LiveB5Source<'_>,
     node: &RegionSetDetachNode,
     index: usize,
-) -> Result<
-    (RegionSetDetachSelection, RelocationWordLocation),
-    RegionSetFragmentDetachRejection,
-> {
+) -> Result<(RegionSetDetachSelection, RelocationWordLocation), RegionSetFragmentDetachRejection> {
     let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
-    if let RegionSetDetachCoordinate::Direct { space, index: start } = node.coordinate
-        && let Some(view) = DirectMapAllocationView::at(source, space, start)
-            .map_err(|_| invalid())?
+    if let RegionSetDetachCoordinate::Direct {
+        space,
+        index: start,
+    } = node.coordinate
+        && let Some(view) =
+            DirectMapAllocationView::at(source, space, start).map_err(|_| invalid())?
     {
+        let physical_field = map_field_offset(view.kind(), index)?;
         let field = view
-            .field_at(start.checked_add(index).ok_or(RegionSetFragmentDetachRejection::Capacity)?)
+            .field_at(
+                start
+                    .checked_add(physical_field)
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+            )
             .map_err(|_| invalid())?
             .ok_or_else(invalid)?;
         return direct_detach_field(field);
@@ -387,19 +783,17 @@ fn resident_detach_field(
                 RelocationWordLocation::Root(0),
             )
             .map_err(|_| invalid())?;
+            let physical_field = map_field_offset(kind, index)?;
             let field = view
-                .field_at(index, RelocationWordLocation::Root(0))
+                .field_at(physical_field, RelocationWordLocation::Root(0))
                 .map_err(|_| invalid())?
                 .ok_or_else(invalid)?;
             return literal_area_detach_field(source, field);
         }
         if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
-            let view = LiteralAreaObjectView::at(
-                source,
-                reference,
-                RelocationWordLocation::Root(0),
-            )
-            .map_err(|_| invalid())?;
+            let view =
+                LiteralAreaObjectView::at(source, reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| invalid())?;
             let physical_index = match view.shape() {
                 FragmentObjectShape::Cons => index,
                 FragmentObjectShape::Tuple | FragmentObjectShape::NativeRecord => index + 1,
@@ -422,14 +816,30 @@ fn resident_detach_field(
     Ok((RegionSetDetachSelection::Resident(word), location))
 }
 
+/// Map traversal fields are numbered semantically, while allocation views
+/// address physical words. Keep the Flat keys tuple as field zero and skip
+/// each node's header and scalar routing words here.
+fn map_field_offset(
+    kind: DirectMapAllocationKind,
+    field: usize,
+) -> Result<usize, RegionSetFragmentDetachRejection> {
+    let prefix: usize = match kind {
+        DirectMapAllocationKind::FlatMap { .. } => 2,
+        DirectMapAllocationKind::HamtHead { .. } => 3,
+        DirectMapAllocationKind::Bitmap { .. } => 2,
+        DirectMapAllocationKind::Leaf => 0,
+        DirectMapAllocationKind::Collision { .. } => 1,
+    };
+    prefix
+        .checked_add(field)
+        .ok_or(RegionSetFragmentDetachRejection::Capacity)
+}
+
 fn private_map_detach_field(
     source: &LiveB5Source<'_>,
     link: DirectMapAllocationLink,
     index: usize,
-) -> Result<
-    (RegionSetDetachSelection, RelocationWordLocation),
-    RegionSetFragmentDetachRejection,
-> {
+) -> Result<(RegionSetDetachSelection, RelocationWordLocation), RegionSetFragmentDetachRejection> {
     match link {
         DirectMapAllocationLink::Process { space, start, kind } => {
             let view = DirectMapAllocationView::at(source, space, start)
@@ -437,7 +847,7 @@ fn private_map_detach_field(
                 .filter(|view| view.is_private() && view.kind() == kind)
                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
             let field_index = start
-                .checked_add(index)
+                .checked_add(map_field_offset(kind, index)?)
                 .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
             let field = view
                 .field_at(field_index)
@@ -469,7 +879,10 @@ fn private_map_detach_field(
                 return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
             }
             let field = view
-                .field_at(index, RelocationWordLocation::Root(0))
+                .field_at(
+                    map_field_offset(kind, index)?,
+                    RelocationWordLocation::Root(0),
+                )
                 .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
             literal_area_detach_field(source, field)
@@ -479,10 +892,7 @@ fn private_map_detach_field(
 
 fn direct_detach_field(
     field: DirectMapAllocationField,
-) -> Result<
-    (RegionSetDetachSelection, RelocationWordLocation),
-    RegionSetFragmentDetachRejection,
-> {
+) -> Result<(RegionSetDetachSelection, RelocationWordLocation), RegionSetFragmentDetachRejection> {
     Ok(match field {
         DirectMapAllocationField::PublicValue { location, value } => {
             (RegionSetDetachSelection::Resident(value), location)
@@ -496,10 +906,7 @@ fn direct_detach_field(
 fn literal_area_detach_field(
     source: &LiveB5Source<'_>,
     field: LiteralAreaMapAllocationField,
-) -> Result<
-    (RegionSetDetachSelection, RelocationWordLocation),
-    RegionSetFragmentDetachRejection,
-> {
+) -> Result<(RegionSetDetachSelection, RelocationWordLocation), RegionSetFragmentDetachRejection> {
     Ok(match field {
         LiteralAreaMapAllocationField::PublicValue { value } => (
             RegionSetDetachSelection::Resident(value),
@@ -532,28 +939,22 @@ impl RegionSetDetachSource<'_, '_> {
             return Err(invalid());
         };
         match selection {
-            RegionSetDetachSelection::Store(identity) => {
-                forest
-                    .original_copy_store(identity)
-                    .map_err(|_| invalid())?;
+            RegionSetDetachSelection::OriginalMap { identity, .. } => {
+                let node = forest.maps.get(&identity).ok_or_else(invalid)?;
                 Ok(RegionSetDetachDescriptorPlan {
-                    shape: FragmentObjectShape::HamtMap,
-                    fragment_span: 3,
-                    manifest: Some(RegionSetDetachManifestMode::PersistentMap {
-                        manifest_id: next_detach_manifest_id(manifest_count)?,
-                    }),
-                    field_count: 0,
+                    shape: node.shape,
+                    fragment_span: node
+                        .prefix
+                        .len()
+                        .checked_add(node.fields.len())
+                        .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                    manifest: None,
+                    field_count: node.fields.len(),
                 })
             }
             RegionSetDetachSelection::Fragment {
                 identity, object, ..
             } => {
-                if object.shape() == FragmentObjectShape::HamtMap {
-                    // The old Fragment HAMT form exposes a semantic row
-                    // projection, not the selected private node graph. Do
-                    // not flatten it into a replacement map while detaching.
-                    return Err(invalid());
-                }
                 let edge = forest
                     .original_copy_fragment(identity)
                     .map_err(|_| invalid())?;
@@ -772,6 +1173,18 @@ impl RegionSetDetachSource<'_, '_> {
         let Self::Original(forest) = self else {
             return Err(invalid());
         };
+        if let RegionSetDetachSelection::OriginalMap { identity, .. } = node.selection {
+            let map = forest.maps.get(&identity).ok_or_else(invalid)?;
+            words.extend_from_slice(&map.prefix);
+            for field in 0..node.field_count {
+                let (selection, location) = self.field(node, field)?;
+                let occurrence = bindings.and_then(|bindings| bindings.child(node_ordinal, field));
+                words.push(detach::encode_detached_selection_with_occurrence(
+                    self, nodes, index, segment, selection, location, occurrence,
+                )?);
+            }
+            return Ok(());
+        }
         let raw = match node.selection {
             RegionSetDetachSelection::Fragment {
                 identity, object, ..
@@ -800,7 +1213,6 @@ impl RegionSetDetachSource<'_, '_> {
                         .map_err(|_| invalid())?,
                 )
             }
-            RegionSetDetachSelection::Store(_) => None,
             _ => return Err(invalid()),
         };
         let field_start = match node.shape {
@@ -842,28 +1254,13 @@ impl RegionSetDetachSource<'_, '_> {
                 0
             }
             FragmentObjectShape::HamtMap => {
-                let (RegionSetDetachSelection::Store(identity), Some(manifest)) =
-                    (node.selection, node.manifest)
-                else {
-                    return Err(invalid());
-                };
-                let RegionSetDetachManifestMode::PersistentMap { manifest_id } = manifest else {
-                    return Err(invalid());
-                };
-                forest
-                    .original_copy_store(identity)
-                    .map_err(|_| invalid())?;
-                words.push(
-                    FragmentStorageWord::from_region_set_header(ObjectKind::HamtMap, 2)
-                        .map_err(RegionSetFragmentDetachRejection::Word)?,
-                );
-                words.push(FragmentStorageWord::from_region_set_scalar(
-                    crate::execution_word::structural_fragment::FRAGMENT_PERSISTENT_MAP_MARKER,
-                ));
-                words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
-                    manifest_id.get(),
-                )));
-                return Ok(());
+                let raw = raw.ok_or_else(invalid)?;
+                let prefix = raw
+                    .len()
+                    .checked_sub(node.field_count)
+                    .ok_or_else(invalid)?;
+                words.extend_from_slice(&raw[..prefix]);
+                0
             }
             FragmentObjectShape::Fun => {
                 let raw = raw.ok_or_else(invalid)?;
@@ -944,26 +1341,8 @@ impl RegionSetDetachSource<'_, '_> {
         let Self::Original(forest) = self else {
             return Err(invalid());
         };
-        if let RegionSetDetachSelection::Store(identity) = node.selection {
-            let Some(RegionSetDetachManifestMode::PersistentMap { manifest_id }) = node.manifest
-            else {
-                return Err(invalid());
-            };
-            let offset = node
-                .offset
-                .get()
-                .checked_add(2)
-                .and_then(|offset| WordOffset::new(offset).ok())
-                .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
-            let store = forest
-                .original_copy_store(identity)
-                .map_err(|_| invalid())?
-                .clone_for_root()
-                .into_map_pair_store();
-            return Ok(Some((
-                manifest_id,
-                RegionSetDetachBinaryManifestEntry::persistent_map(store, segment, offset),
-            )));
+        if matches!(node.selection, RegionSetDetachSelection::OriginalMap { .. }) {
+            return Ok(None);
         }
         let RegionSetDetachSelection::Fragment {
             identity, object, ..

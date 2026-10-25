@@ -5644,7 +5644,7 @@ where
     exact_semantic_value_hash_using_budget(routing, source, source.root_value()?, budget)
 }
 
-fn exact_semantic_value_hash_using_budget<'source, Source>(
+pub(in crate::execution_word) fn exact_semantic_value_hash_using_budget<'source, Source>(
     routing: &FixedMapKeyState,
     source: &'source Source,
     root: SemanticValue<'source, Source::Object>,
@@ -9001,21 +9001,6 @@ impl PersistentSemanticForest {
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)
     }
 
-    pub(super) fn original_copy_store(
-        &self,
-        identity: PersistentNestedStoreIdentity,
-    ) -> Result<&PersistentNestedStoreEdge, PersistentMapRejection> {
-        let store = *self
-            .source_for(0)?
-            .nested_store_indices
-            .get(&identity)
-            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
-        self.nested_stores
-            .get(store)
-            .filter(|edge| edge.identity() == identity)
-            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)
-    }
-
     pub(super) fn original_copy_store_identity(
         &self,
         store: usize,
@@ -9024,6 +9009,35 @@ impl PersistentSemanticForest {
             .get(store)
             .map(PersistentNestedStoreEdge::identity)
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    pub(super) fn original_copy_stores(
+        &self,
+    ) -> impl Iterator<Item = (PersistentNestedStoreIdentity, &PersistentMapStore)> {
+        self.nested_stores
+            .iter()
+            .map(|edge| (edge.identity(), edge.store()))
+    }
+
+    pub(super) fn original_copy_opaque_map_identity(
+        &self,
+        identity: UniqueFragmentIdentity,
+        object: ResolvedFragmentRoot,
+    ) -> Result<Option<PersistentNestedStoreIdentity>, PersistentMapRejection> {
+        let edge = self.original_copy_fragment(identity)?;
+        if !edge.is_opaque_persistent_map(object)? {
+            return Ok(None);
+        }
+        let owner = *self
+            .plan
+            .fragment_edge_indices
+            .get(&identity)
+            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+        let store = *self
+            .fragment_map_store_overrides
+            .get(&(SemanticFragmentOwnerLocus(owner), object))
+            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+        self.original_copy_store_identity(store).map(Some)
     }
 
     pub(super) fn original_copy_fragment_field_count(
@@ -9045,35 +9059,17 @@ impl PersistentSemanticForest {
                 .map(|fields| fields.len())
                 .map_err(|_| PersistentMapRejection::InvalidFragmentProjection);
         }
-        if matches!(
-            object.shape(),
-            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
-        ) {
-            let owner = *self
-                .plan
-                .fragment_edge_indices
-                .get(&identity)
-                .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
-            let source = self.source_for(0)?;
-            return match source.fragment_object_value(SemanticFragmentOwnerLocus(owner), object)? {
-                SemanticValue::Object(PreparedSemanticObject::Map(SemanticMapLocation::Store(
-                    store,
-                ))) => source
-                    .nested_order(store)?
-                    .len
-                    .checked_mul(2)
-                    .ok_or(PersistentMapRejection::CounterOverflow),
-                SemanticValue::Object(PreparedSemanticObject::Map(
-                    SemanticMapLocation::Fragment { owner, map },
-                )) => source
-                    .fragment_plan(owner)?
-                    .order(map)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-                    .pair_count
-                    .checked_mul(2)
-                    .ok_or(PersistentMapRejection::CounterOverflow),
-                _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+        if object.shape() == FragmentObjectShape::HamtMap {
+            let prefix = if backing.is_private_map_allocation(object)? {
+                2
+            } else {
+                3
             };
+            return backing
+                .detach_object_words(object)?
+                .len()
+                .checked_sub(prefix)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection);
         }
         if object.shape() == FragmentObjectShape::NativeRecord {
             return Ok(backing
@@ -9107,30 +9103,20 @@ impl PersistentSemanticForest {
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
             return self.literal_fragment_word_projection(SemanticFragmentOwnerLocus(owner), word);
         }
-        if matches!(
-            object.shape(),
-            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
-        ) {
-            let source = self.source_for(0)?;
-            let SemanticValue::Object(map) =
-                source.fragment_object_value(SemanticFragmentOwnerLocus(owner), object)?
-            else {
-                return Err(PersistentMapRejection::InvalidFragmentProjection);
+        if object.shape() == FragmentObjectShape::HamtMap {
+            let prefix: usize = if backing.is_private_map_allocation(object)? {
+                2
+            } else {
+                3
             };
-            let SemanticObjectHeader::Map { pair_count, .. } =
-                source.object_header_borrowed(map)?
-            else {
-                return Err(PersistentMapRejection::InvalidFragmentProjection);
-            };
-            // Detach writes interleaved physical pairs; semantic map fields
-            // expose the complete key block followed by the value block.
-            let field = index / 2
-                + if index.is_multiple_of(2) {
-                    0
-                } else {
-                    pair_count
-                };
-            self.literal_object_field_projection(map, field)
+            let field = prefix
+                .checked_add(index)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            let word = *backing
+                .detach_object_words(object)?
+                .get(field)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            self.literal_fragment_word_projection(SemanticFragmentOwnerLocus(owner), word)
         } else {
             self.literal_fragment_word_projection(
                 SemanticFragmentOwnerLocus(owner),
@@ -9147,30 +9133,6 @@ impl PersistentSemanticForest {
         }
     }
 
-    pub(super) fn original_copy_store_field(
-        &self,
-        identity: PersistentNestedStoreIdentity,
-        index: usize,
-    ) -> Result<PersistentLiteralProjection<'_>, PersistentMapRejection> {
-        let store = *self
-            .source_for(0)?
-            .nested_store_indices
-            .get(&identity)
-            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
-        self.original_copy_store(identity)?;
-        let pair_count = self.source_for(0)?.nested_order(store)?.len;
-        let field = index / 2
-            + if index.is_multiple_of(2) {
-                0
-            } else {
-                pair_count
-            };
-        self.literal_object_field_projection(
-            PreparedSemanticObject::Map(SemanticMapLocation::Store(store)),
-            field,
-        )
-    }
-
     pub(super) fn literal_root_projection(
         &self,
         root: usize,
@@ -9182,7 +9144,7 @@ impl PersistentSemanticForest {
         )
     }
 
-    fn literal_persistent_root_projection<'source>(
+    pub(super) fn literal_persistent_root_projection<'source>(
         &'source self,
         root: &'source PersistentRoot,
     ) -> Result<PersistentLiteralProjection<'source>, PersistentMapRejection> {
@@ -12476,13 +12438,6 @@ fn register_fragment_map(
 }
 
 #[derive(Clone, Copy)]
-struct FragmentMapDiscoveryFrame {
-    object: ResolvedFragmentRoot,
-    next_field: usize,
-    field_count: usize,
-}
-
-#[derive(Clone, Copy)]
 struct FragmentCopyScheduleFrame {
     object: ResolvedFragmentRoot,
     next_field: usize,
@@ -12622,8 +12577,7 @@ enum OwnedSemanticMapKind {
 }
 
 struct OwnedSemanticDiscoveryObject {
-    object: ResolvedFragmentRoot,
-    fields: usize,
+    frame: FragmentCopyScheduleFrame,
     kind: OwnedSemanticMapKind,
 }
 
@@ -12648,7 +12602,7 @@ pub(super) struct OwnedSemanticMapDiscovery {
     started: bool,
     complete: bool,
     visits: SemanticTable<ResolvedFragmentRoot, NestedVisitState>,
-    frames: Vec<FragmentMapDiscoveryFrame>,
+    frames: Vec<FragmentCopyScheduleFrame>,
     maps: Vec<ResolvedFragmentRoot>,
     map_indices: SemanticTable<ResolvedFragmentRoot, usize>,
     opaque_maps: Vec<OwnedSemanticOpaqueMap>,
@@ -12817,12 +12771,8 @@ impl OwnedSemanticMapDiscovery {
         } else {
             OwnedSemanticMapKind::None
         };
-        let fields = fragment_object_field_count(edge, edge.fragment_backing()?, object)?;
-        Ok(OwnedSemanticDiscoveryObject {
-            object,
-            fields,
-            kind,
-        })
+        let frame = fragment_copy_schedule_frame(edge, edge.fragment_backing()?, object)?;
+        Ok(OwnedSemanticDiscoveryObject { frame, kind })
     }
 
     fn required_for_object(
@@ -12861,24 +12811,20 @@ impl OwnedSemanticMapDiscovery {
 
     fn publish_object(&mut self, object: OwnedSemanticDiscoveryObject) {
         self.visits
-            .insert(object.object, NestedVisitState::Visiting);
+            .insert(object.frame.object, NestedVisitState::Visiting);
         match object.kind {
             OwnedSemanticMapKind::None => {}
             OwnedSemanticMapKind::Structural => {
                 let index = self.maps.len();
-                self.maps.push(object.object);
-                self.map_indices.insert(object.object, index);
+                self.maps.push(object.frame.object);
+                self.map_indices.insert(object.frame.object, index);
             }
             OwnedSemanticMapKind::Opaque(store) => self.opaque_maps.push(OwnedSemanticOpaqueMap {
-                locus: object.object,
+                locus: object.frame.object,
                 store,
             }),
         }
-        self.frames.push(FragmentMapDiscoveryFrame {
-            object: object.object,
-            next_field: 0,
-            field_count: object.fields,
-        });
+        self.frames.push(object.frame);
     }
 
     /// Advance at most `work_budget` graph edges or completed nodes.
@@ -12959,9 +12905,9 @@ impl OwnedSemanticMapDiscovery {
                     work_charged: charged.max(1),
                 });
             };
-            let frame = self.frames[frame_index];
+            let mut frame = self.frames[frame_index];
             if frame.next_field < frame.field_count {
-                let word = fragment_object_field(backing, frame.object, frame.next_field)?;
+                let word = next_fragment_copy_schedule_field(backing, &mut frame)?;
                 if let DecodedFragmentStorageWord::Local(reference) = word.decode()? {
                     let child = backing.resolve_reference(reference)?;
                     match self.visits.get(&child).copied() {
@@ -12984,7 +12930,10 @@ impl OwnedSemanticMapDiscovery {
                 } else if matches!(word.decode()?, DecodedFragmentStorageWord::Header(_)) {
                     return Err(PersistentMapRejection::InvalidFragmentWord);
                 }
-                self.frames[frame_index].next_field += 1;
+                // The cursor advances only with the admitted child. A scratch
+                // refusal above retries this same source pair and field.
+                frame.next_field += 1;
+                self.frames[frame_index] = frame;
                 charged += 1;
                 continue;
             }

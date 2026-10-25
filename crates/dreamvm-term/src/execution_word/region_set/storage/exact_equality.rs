@@ -66,6 +66,36 @@ pub(super) enum ExactSource<'a> {
     EncodePersistent(&'a etf_read::PersistentRead<'a>),
 }
 
+#[derive(Clone, Copy)]
+enum FlatMapView<'a> {
+    Descriptor(&'a ResidentFlatMapDescriptor),
+    Resident {
+        source: &'a LiveRegionSemanticSource<'a>,
+        object: LiveResidentSemanticObject,
+        pair_count: usize,
+    },
+}
+
+impl FlatMapView<'_> {
+    fn pair_count(self) -> usize {
+        match self {
+            Self::Descriptor(flat) => flat.pair_count,
+            Self::Resident { pair_count, .. } => pair_count,
+        }
+    }
+
+    fn loader_field_word(self, index: usize) -> Result<ExecutionWord, PersistentMapRejection> {
+        match self {
+            Self::Descriptor(flat) => {
+                LiveRegionSemanticSource::flat_map_loader_field_word(flat, index)
+            }
+            Self::Resident { source, object, .. } => {
+                source.resident_loader_field_word(object, index)
+            }
+        }
+    }
+}
+
 impl<'a> ExactSource<'a> {
     fn persistent(
         root: &'a PersistentRoot,
@@ -118,12 +148,11 @@ impl<'a> ExactSource<'a> {
         count: usize,
     ) -> Result<ExactMap<'_>, PersistentMapRejection> {
         if let Some(flat) = self.resident_flat_map(object)?
-            && flat.pair_count > 32
+            && flat.pair_count() > 32
         {
             return Ok(ExactMap::WideFlat(flat));
         }
-        if let ExactObject::Live(SocketMessageObject::Live(live_object)) = object
-        {
+        if let ExactObject::Live(SocketMessageObject::Live(live_object)) = object {
             if let Self::Resident(source) = self
                 && let Some((root, map_size)) = source.live.direct_hamt_root(live_object)?
             {
@@ -171,19 +200,52 @@ impl<'a> ExactSource<'a> {
     fn resident_flat_map(
         &self,
         object: ExactObject<'a>,
-    ) -> Result<Option<&'a ResidentFlatMapDescriptor>, PersistentMapRejection> {
-        let ExactObject::Live(SocketMessageObject::Live(LiveSemanticObject::Resident(
-            LiveResidentSemanticObject::Descriptor(reference),
-        ))) = object
+    ) -> Result<Option<FlatMapView<'a>>, PersistentMapRejection> {
+        let ExactObject::Live(SocketMessageObject::Live(LiveSemanticObject::Resident(object))) =
+            object
         else {
             return Ok(None);
+        };
+        let Self::Resident(source) = self else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let reference = match object {
+            LiveResidentSemanticObject::Descriptor(reference) => reference,
+            LiveResidentSemanticObject::Direct { space, start } => {
+                let Some(view) = DirectMapAllocationView::at(&source.live.source, space, start)
+                    .map_err(semantic_source::map_direct_hamt_semantic_rejection)?
+                else {
+                    return Ok(None);
+                };
+                let DirectMapAllocationKind::FlatMap { pair_count } = view.kind() else {
+                    return Ok(None);
+                };
+                return Ok(Some(FlatMapView::Resident {
+                    source: &source.live,
+                    object,
+                    pair_count,
+                }));
+            }
+            LiveResidentSemanticObject::LiteralArea { reference, .. } => {
+                let kind = LiteralAreaMapAllocationView::public_value_kind(
+                    &source.live.source,
+                    reference,
+                    RelocationWordLocation::Root(reference.word_offset() as usize),
+                )
+                .map_err(semantic_source::map_direct_hamt_semantic_rejection)?;
+                let Some(DirectMapAllocationKind::FlatMap { pair_count }) = kind else {
+                    return Ok(None);
+                };
+                return Ok(Some(FlatMapView::Resident {
+                    source: &source.live,
+                    object,
+                    pair_count,
+                }));
+            }
         };
         if reference.kind != DescriptorRecordKind::ResidentFlatMap {
             return Ok(None);
         }
-        let Self::Resident(source) = self else {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        };
         let ResidentDescriptorView::FlatMap(flat) = source
             .live
             .owner
@@ -192,7 +254,7 @@ impl<'a> ExactSource<'a> {
         else {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
-        Ok(Some(flat))
+        Ok(Some(FlatMapView::Descriptor(flat)))
     }
 
     fn same_source(&self, other: &Self) -> bool {
@@ -324,7 +386,7 @@ pub(super) fn encode_order(
 #[derive(Clone, Copy)]
 enum ExactMap<'a> {
     Indexed(ExactObject<'a>, usize),
-    WideFlat(&'a ResidentFlatMapDescriptor),
+    WideFlat(FlatMapView<'a>),
     DirectHamt {
         source: &'a LiveRegionSemanticSource<'a>,
         root: DirectHamtNodeRef,
@@ -355,8 +417,8 @@ impl<'a> ExactMap<'a> {
                 // and semantic order. Retain its permutation for this map,
                 // rather than sorting again for each projected field.
                 let mut atom_order = Vec::new();
-                for pair in 0..flat.pair_count {
-                    let word = LiveRegionSemanticSource::flat_map_loader_field_word(flat, pair)?;
+                for pair in 0..flat.pair_count() {
+                    let word = flat.loader_field_word(pair)?;
                     if let DecodedExecutionWord::Atom(index) = word
                         .decode()
                         .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
@@ -370,7 +432,7 @@ impl<'a> ExactMap<'a> {
                 atom_order.sort_unstable_by(|left, right| left.1.name().cmp(right.1.name()));
                 Ok(IndexedEntries {
                     source: IndexedSource::Flat(flat),
-                    count: flat.pair_count,
+                    count: flat.pair_count(),
                     next: 0,
                     atom_start,
                     atom_order,
@@ -446,7 +508,7 @@ type ExactEntry<'a> = (ExactNode<'a>, ExactNode<'a>, Option<MapKeyHash64>);
 #[derive(Clone, Copy)]
 enum IndexedSource<'a> {
     Object(ExactObject<'a>),
-    Flat(&'a ResidentFlatMapDescriptor),
+    Flat(FlatMapView<'a>),
 }
 
 struct IndexedEntries<'a> {
@@ -472,13 +534,8 @@ impl<'a> IndexedEntries<'a> {
                     pair
                 };
             return Ok(Some((
-                ExactNode::ResidentWord(LiveRegionSemanticSource::flat_map_loader_field_word(
-                    flat, physical,
-                )?),
-                ExactNode::ResidentWord(LiveRegionSemanticSource::flat_map_loader_field_word(
-                    flat,
-                    physical + self.count,
-                )?),
+                ExactNode::ResidentWord(flat.loader_field_word(physical)?),
+                ExactNode::ResidentWord(flat.loader_field_word(physical + self.count)?),
                 None,
             )));
         }
@@ -527,11 +584,13 @@ impl<'a> ExactEntries<'a> {
                 .next_pair(&source.source, *root)
                 .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
                 .and_then(|pair| {
-                    Ok(pair.map(|[key, value]| (
-                        ExactNode::ResidentWord(key),
-                        ExactNode::ResidentWord(value),
-                        None,
-                    )))
+                    Ok(pair.map(|[key, value]| {
+                        (
+                            ExactNode::ResidentWord(key),
+                            ExactNode::ResidentWord(value),
+                            None,
+                        )
+                    }))
                 }),
             Self::Store {
                 entries,
@@ -617,9 +676,7 @@ impl<'a> ExactCandidates<'a> {
             } => {
                 let index = *next;
                 *next += 1;
-                let overlay_len = overlay
-                    .as_ref()
-                    .map_or(0, |(_, entries)| entries.len());
+                let overlay_len = overlay.as_ref().map_or(0, |(_, entries)| entries.len());
                 if index < overlay_len {
                     let (descriptor, entries) = overlay
                         .as_ref()
@@ -629,11 +686,7 @@ impl<'a> ExactCandidates<'a> {
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                     return Ok(Some((
                         ExactNode::Origin(descriptor, *entry.key(), ResidentMapOriginRole::Key),
-                        ExactNode::Origin(
-                            descriptor,
-                            *entry.value(),
-                            ResidentMapOriginRole::Value,
-                        ),
+                        ExactNode::Origin(descriptor, *entry.value(), ResidentMapOriginRole::Value),
                     )));
                 }
                 Ok(base.get(index - overlay_len).map(|entry| {

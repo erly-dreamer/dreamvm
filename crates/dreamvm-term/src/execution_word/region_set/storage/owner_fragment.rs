@@ -1641,7 +1641,6 @@ impl RegionSetOwner {
                             PreparedFragmentCopy::DirectGraphAppend(copy) => {
                                 copy.imported_allocation_words
                             }
-                            PreparedFragmentCopy::EmptyMapAppend(_) => 0,
                         };
                         prepare(fragment_span, imported_words)
                             .map_err(map_term_build_fragment_rejection)?;
@@ -1818,7 +1817,6 @@ impl RegionSetOwner {
                     prepared.tail.young_end,
                 )
             }
-            PreparedFragmentCopy::EmptyMapAppend(_) => return Ok(None),
         };
         let count = cold_loci.len();
         let cold_loci = finish_exact_build_box(cold_loci, count)
@@ -1956,46 +1954,6 @@ impl RegionSetOwner {
                     heap_observation_workspace,
                 ))
             }
-            PreparedFragmentCopy::EmptyMapAppend(mut prepared) => {
-                // All allocation, shape, extent, root, fault and binding
-                // checks are complete. Move only the qualified empty map
-                // into the checked record hole, then use the sole writer.
-                let record = ResidentFlatMapDescriptor::new(
-                    0,
-                    FlatMapPhysicalOrder::CanonicalAtBuild,
-                    prepared.map.destination_children.into_boxed_slice(),
-                )
-                .expect("the checked empty map has no destination children");
-                prepared.tail.records[0].1 = Some(PreparedTermBuildTailRecord::Resident(
-                    ColdRecord::FlatMap(record),
-                ));
-                let heap_observation_workspace = match self
-                    .commit_prepared_term_tail_with_literal_origins(
-                        prepared.tail,
-                        prepared.literal_origins,
-                        retain_workspace,
-                    ) {
-                    Ok(workspace) => workspace,
-                    Err((rejection, retirement_incident)) => {
-                        return Err((
-                            original_roots,
-                            map_fragment_relocation_rejection(rejection),
-                            retirement_incident.then_some(B5RetirementIncident::StagedDestination),
-                        ));
-                    }
-                };
-                Ok((
-                    original_roots,
-                    prepared.exported_roots,
-                    B5BinaryVHeapScan::default(),
-                    0,
-                    prepared.binary_vheap_base.young_binary_words,
-                    prepared.binary_vheap_base.old_binary_words,
-                    None,
-                    false,
-                    heap_observation_workspace,
-                ))
-            }
         }
     }
 
@@ -2091,13 +2049,12 @@ impl RegionSetOwner {
         plan.descriptor_inputs.iter().all(|input| {
             matches!(
                 input,
-                Some(PreparedFragmentDescriptor::FlatMap(_))
-                    | Some(PreparedFragmentDescriptor::Resident(
-                        ResidentDescriptorInput::Pid(_)
-                            | ResidentDescriptorInput::Ref(_)
-                            | ResidentDescriptorInput::Float(_)
-                            | ResidentDescriptorInput::BigInt(_)
-                    ))
+                Some(PreparedFragmentDescriptor::Resident(
+                    ResidentDescriptorInput::Pid(_)
+                        | ResidentDescriptorInput::Ref(_)
+                        | ResidentDescriptorInput::Float(_)
+                        | ResidentDescriptorInput::BigInt(_)
+                ))
             )
         }) && plan.binary_inputs.iter().all(|binary| {
             binary.as_ref().is_none_or(|binary| {
@@ -3104,7 +3061,6 @@ impl RegionSetOwner {
                 let generated_records = stage.records;
                 let records = Self::prepare_fragment_tail_records(
                     &source,
-                    fragments,
                     &mut plans,
                     &record_plans,
                     copy_faults,
@@ -3220,7 +3176,6 @@ impl RegionSetOwner {
                 source.prepare_nonmoving_literal_origins(lease, fragments, &plans)?;
             let records = Self::prepare_fragment_tail_records(
                 &source,
-                fragments,
                 &mut plans,
                 &record_plans,
                 copy_faults,
@@ -3308,7 +3263,6 @@ impl RegionSetOwner {
                 source.prepare_nonmoving_literal_origins(lease, fragments, &plans)?;
             let records = Self::prepare_fragment_tail_records(
                 &source,
-                fragments,
                 &mut plans,
                 &record_plans,
                 copy_faults,
@@ -3401,9 +3355,6 @@ impl RegionSetOwner {
                         TermBuildNode::Float { .. } => {
                             record_kinds.push(DescriptorRecordKind::ResidentFloat);
                         }
-                        TermBuildNode::FlatMap { .. } => {
-                            record_kinds.push(DescriptorRecordKind::ResidentFlatMap);
-                        }
                         TermBuildNode::NativeRecord { .. }
                         | TermBuildNode::NativeRecordUpdate { .. } => {
                             record_kinds.push(DescriptorRecordKind::ResidentNativeRecord);
@@ -3422,6 +3373,7 @@ impl RegionSetOwner {
                         TermBuildNode::Cons { .. }
                         | TermBuildNode::Tuple { .. }
                         | TermBuildNode::TupleUpdate { .. }
+                        | TermBuildNode::FlatMap { .. }
                         | TermBuildNode::BinaryView { .. } => {}
                     }
                 }
@@ -3457,105 +3409,6 @@ impl RegionSetOwner {
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         if !has_exact_capacity(&exported_roots, output_root_count) {
             return Err(FragmentHeapCopyRejection::Allocation);
-        }
-        // The qualified module-literal planner above proves lineage and the
-        // empty map's canonical shape. No child or lease needs relocation.
-        // Preserve its prepared input until the final destination check.
-        if incoming_message_copy.is_none()
-            && fragments.len() == 1
-            && fragments[0].module_literal_hamt_states().is_some()
-            && matches!(
-                output_plan,
-                MultiFragmentOutputPlan::ExportSelectedRoots { .. }
-            )
-            && plans[0].objects().len() == 1
-            && plans[0].objects()[0].root.shape() == FragmentObjectShape::HamtMap
-            && plans[0].direct_words == 0
-            && plans[0].direct_starts.is_empty()
-            && plans[0].descriptor_inputs.len() == 1
-            && plans[0].binary_inputs.iter().all(Option::is_none)
-            && matches!(plans[0].descriptor_inputs[0].as_ref(),
-                Some(PreparedFragmentDescriptor::FlatMap(map))
-                if map.pair_count == 0 && map.source_children.is_empty()
-                    && map.destination_children.is_empty()
-                    && map.destination_children.capacity() == 0)
-            && matches!(plans[0].objects()[0].placement,
-                FragmentCopyPlacement::Cold { zero_based_slot }
-                if zero_based_slot == source.descriptor.cold_len)
-            && plans[0].objects()[0].binary_lease_slot.is_none()
-            && plans[0].exported().iter().all(|index| *index == 0)
-            && !plans[0].exported().is_empty()
-            && descriptor.cold_len <= source.descriptor.cold_capacity
-        {
-            let record = layout.records[source.descriptor.cold_len];
-            if record.kind != DescriptorRecordKind::ResidentFlatMap {
-                return Err(FragmentHeapCopyRejection::Destination);
-            }
-            if record.index == source.descriptor.cold_len {
-                let slot = ColdDescriptorSlot {
-                    generation: DescriptorSlotGeneration::INITIAL,
-                    age: HeapObjectAge::Fresh,
-                    placement: HeapObjectPlacement::Heap,
-                };
-                // Retained root loci were qualified above. The published prefix
-                // is unchanged; the added object has no children or leases.
-                for index in plans[0].exported() {
-                    let object = &plans[0].objects()[*index];
-                    exported_roots.push(fragment_object_word(object, source.core)?);
-                    copy_faults.check(FragmentHeapCopyFaultPoint::AfterExportedRoot(
-                        exported_roots.len(),
-                    ))?;
-                }
-                let exported_roots = finish_exact_box(exported_roots, output_root_count)
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                let source_root_counts = finish_exact_box(root_counts, source_count)
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                let mut records = BuildVec::new_in(capture_allocator());
-                records
-                    .try_reserve_exact(1)
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                records.push((record, None, slot));
-                copy_faults.check_allocation(
-                    FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox,
-                )?;
-                copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedRecord(1))?;
-                copy_faults.check(FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(1))?;
-                copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedSlot(1))?;
-                copy_faults.check(FragmentHeapCopyFaultPoint::AfterCandidateValidation)?;
-                let tail = PreparedTermBuildTail {
-                    placement: HeapObjectPlacement::Heap,
-                    publication: source.marker().pin_receipt(),
-                    descriptor: source.descriptor,
-                    young_end: source.descriptor.young_len,
-                    cold_end: descriptor.cold_len,
-                    words: BuildVec::new_in(capture_allocator()),
-                    starts: PreparedTermTailStarts::Borrowed(&[]),
-                    records,
-                };
-                // Only the typed payload is needed after preparation. Keep
-                // it owned through final binding, without retaining the
-                // planner's completed schedule and diagnostic scratch.
-                let mut plan = plans.pop().expect("one qualified empty-map plan");
-                let Some(PreparedFragmentDescriptor::FlatMap(map)) =
-                    plan.descriptor_inputs[0].take()
-                else {
-                    unreachable!("the checked empty-map plan retains its typed input")
-                };
-                return Ok((
-                    PreparedFragmentCopy::EmptyMapAppend(PreparedEmptyMapAppend {
-                        literal_origins: source.prepare_nonmoving_literal_origins(
-                            lease,
-                            fragments,
-                            core::slice::from_ref(&plan),
-                        )?,
-                        tail,
-                        map,
-                        exported_roots,
-                        binary_vheap_base,
-                    }),
-                    source_root_counts,
-                ));
-            }
         }
         let faults = copy_faults.relocation();
         let mut draft = begin_stopped_replacement(

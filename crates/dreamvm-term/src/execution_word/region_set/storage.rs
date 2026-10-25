@@ -54,7 +54,10 @@ pub use term_build::{
 mod collection;
 mod detach;
 mod detach_source;
-use detach_source::{RegionSetDetachPublication, RegionSetDetachSelection, RegionSetDetachSource};
+use detach_source::{
+    OriginalMapAllocation, RegionSetDetachPublication, RegionSetDetachSelection,
+    RegionSetDetachSource, RegionSetOriginalDetachSource,
+};
 mod etf_read;
 mod exact_equality;
 pub use etf_read::{
@@ -202,7 +205,6 @@ use self::fragment_copy::{
     FragmentCopyPlacement, FragmentCopyPlan, FragmentHeapCopyFaultPoint,
     FragmentHeapCopyFaultSelector, FragmentHeapCopyRejection, LiteralResidentCoordinate,
     PlannedFragmentObject, PreparedCopiedMapField, PreparedFragmentDescriptor,
-    PreparedFragmentFlatMap,
 };
 #[cfg(test)]
 use self::fragment_copy::{FragmentCopyPlanningReport, ModuleLiteralHamtPlanningReport};
@@ -6947,16 +6949,7 @@ struct PreparedFragmentHeapCopy {
 
 enum PreparedFragmentCopy {
     Replacement(PreparedFragmentHeapCopy),
-    EmptyMapAppend(PreparedEmptyMapAppend),
     DirectGraphAppend(PreparedDirectFragmentAppend),
-}
-
-struct PreparedEmptyMapAppend {
-    literal_origins: Option<Vec<ResidentLiteralOrigin>>,
-    tail: PreparedTermBuildTail<'static>,
-    map: PreparedFragmentFlatMap,
-    exported_roots: Box<[ExecutionWord]>,
-    binary_vheap_base: RegionSetFragmentInstallVHeapBase,
 }
 
 struct PreparedDirectFragmentAppend {
@@ -10836,8 +10829,14 @@ impl RegionSetOwner {
             });
         }
         let source = LiveB5Source::open(self).map_err(map_production_collection_rejection)?;
+        // Major leaves ordinary direct allocations in the survivor prefix.
+        // Attached fragments keep their separate Fresh suffix through Major.
         if source.descriptor.old_len != 0
-            || source.descriptor.young_survivor_words > source.descriptor.young_len
+            || source
+                .descriptor
+                .young_len
+                .checked_sub(source.descriptor.young_fragment_words)
+                != Some(source.descriptor.young_survivor_words)
         {
             return Err(RegionSetCollectionRejection::LiteralSourceNotReady);
         }
@@ -19432,50 +19431,6 @@ fn initialize_fragment_copy_objects(
                 };
                 let record = match prepared {
                     PreparedFragmentDescriptor::Resident(record) => record,
-                    PreparedFragmentDescriptor::FlatMap(mut map) => {
-                        let child_count = map.source_children.len();
-                        // A message copy binds each key and value occurrence.
-                        let object = plan.cold_object_index(zero_based_slot);
-                        for (index, field) in map.source_children.iter().copied().enumerate() {
-                            map.destination_children.push(match object {
-                                Some(object) => fragment_message_field_word(
-                                    fragment,
-                                    plan,
-                                    object,
-                                    index,
-                                    field,
-                                    draft.core(),
-                                )?,
-                                None => fragment_term_word(fragment, plan, field, draft.core())?,
-                            });
-                            copy_faults.check(
-                                FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild {
-                                    map: imported_ordinal,
-                                    child: index
-                                        .checked_add(1)
-                                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                                },
-                            )?;
-                        }
-                        if map.destination_children.len() != child_count
-                            || map.destination_children.capacity() != child_count
-                        {
-                            return Err(FragmentHeapCopyRejection::Allocation);
-                        }
-                        copy_faults.check_allocation(
-                            FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox,
-                        )?;
-                        let children = finish_exact_box(map.destination_children, child_count)
-                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                        ResidentDescriptorInput::FlatMap(
-                            ResidentFlatMapDescriptor::new(
-                                map.pair_count,
-                                FlatMapPhysicalOrder::CanonicalAtBuild,
-                                children,
-                            )
-                            .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
-                        )
-                    }
                     PreparedFragmentDescriptor::NativeRecord(mut record) => {
                         let child_count = record.source_children.len();
                         for (index, field) in record.source_children.iter().copied().enumerate() {
@@ -19847,7 +19802,7 @@ enum RegionSetDetachCoordinate {
         identity: crate::execution_word::UniqueFragmentIdentity,
         object: ResolvedFragmentRoot,
     },
-    Store(crate::execution_word::persistent_map_store::PersistentNestedStoreIdentity),
+    OriginalMap(OriginalMapAllocation),
     Direct {
         space: DirectSpace,
         index: usize,
@@ -19868,7 +19823,7 @@ impl std::hash::Hash for RegionSetDetachCoordinate {
                 identity.hash(state);
                 object.hash(state);
             }
-            Self::Store(identity) => {
+            Self::OriginalMap(identity) => {
                 3_u8.hash(state);
                 identity.hash(state);
             }
@@ -20533,15 +20488,27 @@ fn trace_region_set_detach_source(
                 continue;
             };
             if let Some(ordinal) = index.get(&coordinate).copied() {
-                if let RegionSetDetachSelection::Fragment {
-                    inherited_literal: true,
-                    ..
-                } = selection
-                    && let RegionSetDetachSelection::Fragment {
+                let inherited = match selection {
+                    RegionSetDetachSelection::Fragment {
                         inherited_literal, ..
-                    } = &mut nodes[ordinal].selection
-                {
-                    *inherited_literal = true;
+                    }
+                    | RegionSetDetachSelection::OriginalMap {
+                        inherited_literal, ..
+                    } => inherited_literal,
+                    _ => false,
+                };
+                if inherited {
+                    match &mut nodes[ordinal].selection {
+                        RegionSetDetachSelection::Fragment {
+                            inherited_literal, ..
+                        }
+                        | RegionSetDetachSelection::OriginalMap {
+                            inherited_literal, ..
+                        } => {
+                            *inherited_literal = true;
+                        }
+                        _ => return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
+                    }
                 }
                 if let Some(parent) = parent {
                     edges[parent]
@@ -21278,7 +21245,7 @@ fn seal_region_set_detach_borrowed_source(
         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
     for (node_ordinal, node) in nodes.iter().enumerate() {
         debug_assert_eq!(node.offset.get(), words.len() as u64);
-        let start = if matches!(node.selection, RegionSetDetachSelection::PrivateMap(_)) {
+        let start = if source_view.is_private_map_allocation(node)? {
             FragmentObjectStart::private_map_from_region_set_detach(node.offset, node.shape)
         } else {
             FragmentObjectStart::from_region_set_detach(node.offset, node.shape)
@@ -21286,7 +21253,8 @@ fn seal_region_set_detach_borrowed_source(
         starts.push(start);
         if matches!(
             node.selection,
-            RegionSetDetachSelection::Fragment { .. } | RegionSetDetachSelection::Store(_)
+            RegionSetDetachSelection::Fragment { .. }
+                | RegionSetDetachSelection::OriginalMap { .. }
         ) {
             source_view.write_original(
                 node_ordinal,
@@ -21947,7 +21915,8 @@ fn seal_region_set_detach_borrowed_source(
     for (node_ordinal, node) in nodes.iter().enumerate() {
         let entry = if matches!(
             node.selection,
-            RegionSetDetachSelection::Fragment { .. } | RegionSetDetachSelection::Store(_)
+            RegionSetDetachSelection::Fragment { .. }
+                | RegionSetDetachSelection::OriginalMap { .. }
         ) {
             let Some(entry) = source_view.original_manifest(node, segment)? else {
                 continue;
@@ -22726,7 +22695,9 @@ pub(in crate::execution_word) fn copy_persistent_binding_original_roots(
     }
     let forest =
         PersistentSemanticForest::from_persistent_binding_roots(key.clone(), value.clone())?;
-    let source = RegionSetDetachSource::Original(&forest);
+    let original = RegionSetOriginalDetachSource::new(&forest)
+        .map_err(map_persistent_binding_copy_rejection)?;
+    let source = RegionSetDetachSource::Original(&original);
     let faults = RegionSetFragmentDetachFaultSelector::default();
     let mut roots = BuildVec::new_in(capture_allocator());
     roots

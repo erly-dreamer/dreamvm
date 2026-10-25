@@ -14,7 +14,7 @@ fn b5_miri_fragment_copy_alias_numeric_identity_record_rollback_and_retirement()
     fragment_heap_copy_native_record_faults_preserve_inhabited_owner();
     fragment_heap_copy_fun_preserves_metadata_aliases_growth_collection_and_retirement();
     fragment_heap_copy_fun_allocation_and_child_faults_are_failure_atomic();
-    fragment_heap_copy_normalizes_large_structural_maps_to_one_canonical_descriptor();
+    fragment_heap_copy_normalizes_large_structural_maps_to_direct_hamt_heads();
     fragment_heap_copy_rejects_duplicate_structural_map_keys_before_publication();
     fragment_heap_copy_structural_map_faults_are_failure_atomic();
     native_record_copy_binding_rejection_and_receiver_loss_retire_source();
@@ -523,7 +523,7 @@ fn resident_fun_rejects_wide_local_state_and_noncanonical_creator() {
 }
 
 #[test]
-fn b5_family_admission_and_owner_descriptor_layout_are_exhaustive() {
+fn b5_family_admission_is_exhaustive_and_fresh_input_covers_available_records() {
     assert_eq!(
         TermFamily::ALL.map(b5_family_admission),
         [
@@ -538,7 +538,7 @@ fn b5_family_admission_and_owner_descriptor_layout_are_exhaustive() {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentResource),
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentPid),
             B5FamilyAdmission::DirectTuple,
-            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFlatMap),
+            B5FamilyAdmission::DirectFlatMap,
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::HamtMap),
             B5FamilyAdmission::DirectBinaryWindow,
             B5FamilyAdmission::DirectBinaryWindow,
@@ -555,7 +555,22 @@ fn b5_family_admission_and_owner_descriptor_layout_are_exhaustive() {
             .iter()
             .map(|record| record.kind)
             .collect::<Vec<_>>(),
-        DescriptorRecordKind::ALL[1..]
+        [
+            DescriptorRecordKind::ResidentBigInt,
+            DescriptorRecordKind::ResidentFloat,
+            DescriptorRecordKind::ResidentRef,
+            DescriptorRecordKind::ResidentMagicRef,
+            DescriptorRecordKind::ResidentFun,
+            DescriptorRecordKind::ResidentPort,
+            DescriptorRecordKind::ResidentResource,
+            DescriptorRecordKind::ResidentPid,
+            DescriptorRecordKind::ResidentFlatMap,
+            DescriptorRecordKind::HamtMap,
+            DescriptorRecordKind::ResidentBinaryLease,
+            DescriptorRecordKind::ResidentMapOrigin,
+            DescriptorRecordKind::ResidentMatchContext,
+            DescriptorRecordKind::ResidentNativeRecord,
+        ],
     );
     let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
     let source = LiveB5Source::open(&owner).unwrap();
@@ -567,6 +582,63 @@ fn b5_family_admission_and_owner_descriptor_layout_are_exhaustive() {
         assert!(core::ptr::eq(record, &source.core.cold[index].record));
     }
     owner.close();
+
+    let direct_map_plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+        let first_key = builder.small(3)?;
+        let first_value = builder.small(5)?;
+        let second_key = builder.small(7)?;
+        let second_value = builder.small(11)?;
+        let map = builder.canonical_map(
+            &[(first_key, first_value), (second_key, second_value)],
+            CanonicalMapBuildBudget::new(2, 8, 1_000_000, 1 << 20),
+        )?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let mut direct_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let direct = direct_owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            direct_map_plan,
+        )
+        .unwrap();
+    let root = direct.exported_root;
+    let DecodedExecutionWord::Direct(reference) = root.decode().unwrap() else {
+        panic!("the selected FlatMap family is a direct resident allocation");
+    };
+    let source = LiveB5Source::open(&direct_owner).unwrap();
+    let (space, start, _) = source
+        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    let view = DirectMapAllocationView::at(&source, space, start)
+        .unwrap()
+        .expect("the selected direct map has a typed allocation view");
+    assert_eq!(
+        view.kind(),
+        DirectMapAllocationKind::FlatMap { pair_count: 2 }
+    );
+    assert!(!view.is_private());
+    assert_eq!(
+        resident_map_pairs(&direct_owner, root),
+        vec![
+            (
+                ExecutionWord::small(3).unwrap(),
+                ExecutionWord::small(5).unwrap(),
+            ),
+            (
+                ExecutionWord::small(7).unwrap(),
+                ExecutionWord::small(11).unwrap(),
+            ),
+        ]
+    );
+    direct_owner.close();
 }
 
 #[test]
@@ -2244,25 +2316,23 @@ fn persistent_map_pair_import_builds_fragment_and_nested_roles_atomically() {
             assert_eq!(term.tuple_arity().unwrap(), Some(1));
         })
         .unwrap();
-    // Copying chooses the logical small-map family rather than retaining the
-    // source Store identity. Both nested fields are resident exact values.
-    let ResidentDescriptorView::FlatMap(nested) = owner
-        .project_descriptor(root_descriptor_reference(&owner, value))
-        .unwrap()
-    else {
-        panic!("the copied one-pair nested map is resident FlatMap");
-    };
-    assert_eq!(nested.pair_count, 1);
+    // Copying chooses the canonical direct FlatMap and does not retain the
+    // source Store identity. Both nested fields remain exact resident values.
+    assert!(matches!(
+        value.decode().unwrap(),
+        DecodedExecutionWord::Direct(_)
+    ));
     assert_eq!(
-        nested.children.slots.as_ref(),
-        [
+        resident_map_pairs(&owner, value),
+        vec![(
             ExecutionWord::small(7).unwrap(),
             ExecutionWord::small(8).unwrap(),
-        ]
+        )]
     );
     assert!(fragment_probe.upgrade().is_some());
     owner.close();
     drop(outer_store);
+    assert_eq!(Arc::strong_count(&nested_store), 1);
     assert!(fragment_probe.upgrade().is_none());
 }
 
@@ -3396,7 +3466,8 @@ fn b5_borrowed_original_detach_keeps_provenance_and_occurrence_aliases() {
     )
     .unwrap();
     for (forest, literal) in [(&*ordinary, false), (&inherited, true)] {
-        let source = RegionSetDetachSource::Original(forest);
+        let original = RegionSetOriginalDetachSource::new(forest).unwrap();
+        let source = RegionSetDetachSource::Original(&original);
         let root = source
             .original_projection(forest.literal_root_projection(1).unwrap())
             .unwrap();

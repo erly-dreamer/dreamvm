@@ -70,12 +70,12 @@ struct Entry<'a> {
 fn wide_flat<'a>(
     source: &'a ExactSource<'a>,
     object: ExactObject<'a>,
-) -> Result<Option<&'a ResidentFlatMapDescriptor>, PersistentMapRejection> {
+) -> Result<Option<FlatMapView<'a>>, PersistentMapRejection> {
     // The existing field projection uses inline atom scratch through 32.
     // This selects a read strategy, never an admission or relation work cap.
     Ok(source
         .resident_flat_map(object)?
-        .filter(|map| map.pair_count > 32))
+        .filter(|map| map.pair_count() > 32))
 }
 
 struct MapInput<'a> {
@@ -86,24 +86,17 @@ struct MapInput<'a> {
 fn map_entries<'a>(
     map: ExactMap<'a>,
     side: Side,
-    flat: Option<&'a ResidentFlatMapDescriptor>,
+    flat: Option<FlatMapView<'a>>,
 ) -> Result<MapInput<'a>, PersistentMapRejection> {
     let mut entries = Vec::new();
     let sort = if let Some(flat) = flat {
-        if flat.children.slots.len()
-            != flat
-                .pair_count
-                .checked_mul(2)
-                .ok_or(PersistentMapRejection::CounterOverflow)?
-        {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        }
         let mut atom_start = None;
         let mut atom_end = 0;
-        for (index, pair) in flat.children.slots.chunks_exact(2).enumerate() {
+        for index in 0..flat.pair_count() {
+            let key = flat.loader_field_word(index)?;
+            let value = flat.loader_field_word(index + flat.pair_count())?;
             if matches!(
-                pair[0]
-                    .decode()
+                key.decode()
                     .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?,
                 DecodedExecutionWord::Atom(_)
             ) {
@@ -115,16 +108,16 @@ fn map_entries<'a>(
                 Entry {
                     key: Operand {
                         side,
-                        node: ExactNode::ResidentWord(pair[0]),
+                        node: ExactNode::ResidentWord(key),
                     },
                     value: Operand {
                         side,
-                        node: ExactNode::ResidentWord(pair[1]),
+                        node: ExactNode::ResidentWord(value),
                     },
                 },
             )?;
         }
-        if entries.len() != flat.pair_count {
+        if entries.len() != flat.pair_count() {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
         atom_start

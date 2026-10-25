@@ -102,6 +102,10 @@ pub(crate) fn finish_selected_staged_action_lease(
             lease.retain_immediate_general_service();
             lease.restore_origin()
         }
+        ResidentStagedDrainTransaction::MessageQueueDataConversionRequired => {
+            lease.retain_immediate_general_service();
+            lease.restore_origin()
+        }
         ResidentStagedDrainTransaction::Drained { .. } => {
             if kind != ResidentExecutionKind::Beam || lease.process().flags.is_fiber {
                 lease.retain_immediate_general_service();

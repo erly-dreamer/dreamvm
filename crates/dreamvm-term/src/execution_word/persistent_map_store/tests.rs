@@ -1511,6 +1511,48 @@ impl TestDomains {
         (root, weak)
     }
 
+    fn module_literal_roots_in_one_fragment(
+        &self,
+        words: Vec<FragmentStorageWord>,
+        starts: Vec<FragmentObjectStart>,
+        roots: &[(FragmentRootShape, usize)],
+    ) -> Vec<PersistentRoot> {
+        let proof = execution_word_proof();
+        let segment = SegmentId::new(1).unwrap();
+        let extent = WordCount::new(u64::try_from(words.len()).unwrap()).unwrap();
+        let structural = proof.structural_fragment_segment(segment, extent, words, starts);
+        let root_locations = roots
+            .iter()
+            .map(|(shape, offset)| {
+                proof.fragment_root_location(
+                    *shape,
+                    segment,
+                    WordOffset::new(u64::try_from(*offset).unwrap()).unwrap(),
+                )
+            })
+            .collect();
+        let candidate = proof.fragment_storage_seal_candidate(vec![structural], root_locations);
+        let (storage, _) = candidate.seal().unwrap().into_parts();
+        let shared = self
+            .fragment_domain
+            .begin_local(
+                storage,
+                self.fragment_domain.empty_local_manifest().unwrap(),
+            )
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_shared()
+            .unwrap();
+        shared
+            .publish_roots()
+            .unwrap()
+            .into_roots()
+            .into_iter()
+            .map(PersistentRoot::from_module_literal_fragment)
+            .collect()
+    }
+
     fn module_literal_nested_map_building(
         &self,
     ) -> (
@@ -3102,8 +3144,7 @@ fn encode_test_fragment_hamt_map(
                         u64::try_from(children.len() + 1).unwrap(),
                     )
                     .unwrap();
-                words[*offset + 1] =
-                    FragmentStorageWord::from_region_set_scalar(u64::from(*bitmap));
+                words[*offset + 1] = proof.fragment_small(i64::from(*bitmap)).unwrap();
                 for (ordinal, child) in children.iter().enumerate() {
                     words[*offset + 2 + ordinal] =
                         write_node(proof, segment, entries, child, words);
@@ -3159,10 +3200,10 @@ fn encode_test_fragment_hamt_map(
             u64::try_from(layout.children.len() + 2).unwrap(),
         )
         .unwrap();
-    words[layout.head_offset + 1] =
-        FragmentStorageWord::from_region_set_scalar(u64::from(layout.bitmap));
-    words[layout.head_offset + 2] =
-        FragmentStorageWord::from_region_set_scalar(u64::try_from(entries.len()).unwrap());
+    words[layout.head_offset + 1] = proof.fragment_small(i64::from(layout.bitmap)).unwrap();
+    words[layout.head_offset + 2] = proof
+        .fragment_small(i64::try_from(entries.len()).unwrap())
+        .unwrap();
     let starts = layout
         .starts
         .iter()
@@ -5887,10 +5928,24 @@ fn module_literal_area_size_counts_all_roots_and_deduplicates_shared_objects() {
             .unwrap();
     assert_eq!(module_literal_area_words(&shared_forest).unwrap(), Some(2));
 
-    let (left, _left_probe) = domains.tuple_of_smalls(&[7]);
-    let (right, _right_probe) = domains.tuple_of_smalls(&[8]);
+    let proof = execution_word_proof();
+    let starts = vec![
+        proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
+        proof.fragment_object_start(WordOffset::new(2).unwrap(), FragmentObjectShape::Tuple),
+    ];
+    let words = vec![
+        proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+        proof.fragment_small(7).unwrap(),
+        proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+        proof.fragment_small(8).unwrap(),
+    ];
+    let distinct_roots = domains.module_literal_roots_in_one_fragment(
+        words,
+        starts,
+        &[(FragmentRootShape::Boxed, 0), (FragmentRootShape::Boxed, 2)],
+    );
     let distinct_forest =
-        PersistentSemanticForest::from_module_literal_roots(vec![left, right], &[]).unwrap();
+        PersistentSemanticForest::from_module_literal_roots(distinct_roots, &[]).unwrap();
     assert_eq!(
         module_literal_area_words(&distinct_forest).unwrap(),
         Some(4)
@@ -5900,32 +5955,92 @@ fn module_literal_area_size_counts_all_roots_and_deduplicates_shared_objects() {
 #[test]
 fn literal_area_size_admits_fun_record_and_map_cohorts() {
     let domains = TestDomains::new();
-    let (map, _map_probe) =
-        domains.compound_with_flat_map(FragmentObjectShape::Tuple, &[(1, 10), (2, 20)]);
-    let (fun, _fun_probe) = domains.fun_of_smalls(
-        FunKind::External,
-        "literal_area_module",
-        "literal_area_function",
-        1,
-        u32::MAX,
-        0,
-        0,
-        0,
-        None,
-        false,
-        &[],
-    );
-    let (record, _record_probe) = domains.native_record_of_smalls(
-        "literal_area_module",
-        "literal_area_record",
+    let proof = execution_word_proof();
+    let segment = SegmentId::new(1).unwrap();
+    let module = atom_registry::intern_atom(&Atom::known("literal_area_module"));
+    let function = atom_registry::intern_atom(&Atom::known("literal_area_function"));
+    let record_name = atom_registry::intern_atom(&Atom::known("literal_area_record"));
+    let map_field = atom_registry::intern_atom(&Atom::known("map"));
+    let mut words = Vec::new();
+    let mut starts = Vec::new();
+
+    let map_offset = words.len();
+    let key_tuple_offset = map_offset + 5;
+    starts.push(proof.fragment_object_start(
+        WordOffset::new(u64::try_from(map_offset).unwrap()).unwrap(),
+        FragmentObjectShape::FlatMap,
+    ));
+    words.extend([
+        proof.fragment_header(ObjectKind::FlatMap, 4).unwrap(),
+        FragmentStorageWord::from_region_set_scalar(2),
+        proof.fragment_local(
+            FragmentReferenceKind::Boxed,
+            segment,
+            WordOffset::new(u64::try_from(key_tuple_offset).unwrap()).unwrap(),
+        ),
+        proof.fragment_small(10).unwrap(),
+        proof.fragment_small(20).unwrap(),
+    ]);
+    starts.push(proof.fragment_object_start(
+        WordOffset::new(u64::try_from(key_tuple_offset).unwrap()).unwrap(),
+        FragmentObjectShape::Tuple,
+    ));
+    words.extend([
+        proof.fragment_header(ObjectKind::Tuple, 2).unwrap(),
+        proof.fragment_small(1).unwrap(),
+        proof.fragment_small(2).unwrap(),
+    ]);
+
+    let fun_offset = words.len();
+    starts.push(proof.fragment_object_start(
+        WordOffset::new(u64::try_from(fun_offset).unwrap()).unwrap(),
+        FragmentObjectShape::Fun,
+    ));
+    words.extend([
+        proof
+            .fragment_header(ObjectKind::Fun, FRAGMENT_FUN_METADATA_WORDS as u64)
+            .unwrap(),
+        proof.fragment_bigint_limb(1),
+        proof.fragment_atom(module.index()).unwrap(),
+        proof.fragment_atom(function.index()).unwrap(),
+        proof.fragment_bigint_limb(1),
+        proof.fragment_bigint_limb(u64::from(u32::MAX)),
+        proof.fragment_bigint_limb(0),
+        proof.fragment_bigint_limb(0),
+        proof.fragment_bigint_limb(0),
+        proof.fragment_bigint_limb(0),
+        proof.fragment_bigint_limb(0),
+        proof.fragment_bigint_limb(0),
+        proof.fragment_bigint_limb(0),
+        proof.fragment_bigint_limb(0),
+        proof.fragment_bigint_limb(0),
+    ]);
+
+    let record_offset = proof.append_native_record_fixture(
+        segment,
+        &mut words,
+        &mut starts,
+        module.index(),
+        record_name.index(),
         true,
-        &[("map", 3)],
+        &[(map_field.index(), proof.fragment_small(3).unwrap())],
+    );
+
+    let module_roots = domains.module_literal_roots_in_one_fragment(
+        words,
+        starts,
+        &[
+            (FragmentRootShape::Boxed, map_offset),
+            (FragmentRootShape::Boxed, fun_offset),
+            (FragmentRootShape::Boxed, record_offset),
+        ],
     );
     let module_forest =
-        PersistentSemanticForest::from_module_literal_roots(vec![map.clone(), fun, record], &[])
-            .unwrap();
+        PersistentSemanticForest::from_module_literal_roots(module_roots, &[]).unwrap();
     assert!(module_literal_area_words(&module_forest).unwrap().is_some());
 
+    let (map, _map_probe) =
+        domains.compound_with_flat_map(FragmentObjectShape::Tuple, &[(1, 10), (2, 20)]);
     let persistent_forest =
         PersistentSemanticForest::from_persistent_binding_roots(small(7), map).unwrap();
     assert!(
@@ -7396,12 +7511,12 @@ proptest! {
         if right_reverse {
             right_pairs.reverse();
         }
-        let (left_fragment, left_probe) = if left_hamt {
+        let (left_fragment, left_probe) = if left_hamt && !left_pairs.is_empty() {
             domains.hamt_map_of_small_pairs(&left_pairs)
         } else {
             domains.flat_map_of_small_pairs(&left_pairs)
         };
-        let (right_fragment, right_probe) = if right_hamt {
+        let (right_fragment, right_probe) = if right_hamt && !right_pairs.is_empty() {
             domains.hamt_map_of_small_pairs(&right_pairs)
         } else {
             domains.flat_map_of_small_pairs(&right_pairs)
@@ -10278,13 +10393,12 @@ fn module_literal_map_lineage_source_guard_keeps_one_ownerless_authority() {
         .find("\n    fn map_index(")
         .map(|offset| compact_start + offset)
         .unwrap();
-    assert_eq!(
-        store_production[compact_start..compact_end]
-            .matches("PERSISTENT_FLAT_MAP_LIMIT")
-            .count(),
-        2,
-        "the count pass and representation pass must use the sole Store threshold"
+    let compact = &store_production[compact_start..compact_end];
+    assert!(compact.contains(".filter(|order| order.pair_count <= PERSISTENT_FLAT_MAP_LIMIT)"));
+    assert!(
+        compact.contains("let representation = if order.pair_count <= PERSISTENT_FLAT_MAP_LIMIT")
     );
+    assert!(compact.contains("let mut loader_positions = [usize::MAX; PERSISTENT_FLAT_MAP_LIMIT]"));
     assert_eq!(
         lifecycle_production
             .matches("module_literal_map_lineage: Option<ModuleLiteralMapLineageOwner>,")

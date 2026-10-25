@@ -6965,6 +6965,13 @@ impl Process {
         placeholder: ExecutionWord,
         mut front: crate::GuardedResidentStagedFront<'drain>,
     ) -> crate::ResidentStagedFrontPreparation<'drain> {
+        let direct_kill = front.has_staged_direct_kill() || self.inbox.has_pending_direct_kill();
+        self.cancel_message_queue_data_conversion_for_direct_kill(direct_kill);
+        if self.staged_same_owner_front_needs_message_queue_data_conversion(&front) {
+            return crate::ResidentStagedFrontPreparation::MessageQueueDataConversionRequired(
+                front,
+            );
+        }
         if front
             .time_offset_reference()
             .is_some_and(|reference| !self.has_time_offset_monitor(reference))
@@ -8936,6 +8943,7 @@ impl Process {
         mut visit_carrier: impl FnMut(crate::inbox::InboxLiteralMessageCarrier<'roots>),
     ) -> ProcessSelectedExecutionRootCensus<'roots> {
         let expected = self.execution_root_counts();
+        let pending_fragment_spans = self.pending_signal_fold_fragment_span_count();
         let inbox = &mut self.inbox;
         let active_seq_trace_token = &mut self.flags.seq_trace_token;
         let rare = &mut self.rare;
@@ -8988,6 +8996,7 @@ impl Process {
                 carrier => visit_carrier(carrier),
             },
         );
+        let inbox_authority = inbox_authority.with_pending_fragment_spans(pending_fragment_spans);
         if let Some(rare) = rare.as_deref_mut() {
             if let Some(owner) = &mut rare.selected_message_trace_roots {
                 let banks = owner.banks_mut();
@@ -12069,12 +12078,12 @@ impl Process {
             .pending_internal_system_tasks
             .try_reserve(1)
             .map_err(|_| ())?;
-        let acceptance_frontier = self
-            .inbox
-            .message_queue_data_conversion_acceptance_frontier();
         let marker = self
             .inbox
             .try_prepare_message_queue_data_conversion_marker()?;
+        let acceptance_frontier = self
+            .inbox
+            .message_queue_data_conversion_acceptance_frontier();
         Ok(PreparedMessageQueueDataConversion {
             marker,
             acceptance_frontier,
@@ -12358,6 +12367,57 @@ impl Process {
         }
     }
 
+    /// Whether publishing this staged source would withdraw an on-heap row
+    /// that the active conversion still needs to visit.
+    #[doc(hidden)]
+    fn staged_same_owner_front_needs_message_queue_data_conversion(
+        &self,
+        front: &crate::GuardedResidentStagedFront<'_>,
+    ) -> bool {
+        if matches!(
+            self.status,
+            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+        ) {
+            return false;
+        }
+        let Some(PendingInternalSystemTask::MessageQueueDataConversion(request)) = self
+            .rare_opt()
+            .and_then(|rare| rare.pending_internal_system_tasks.first())
+        else {
+            return false;
+        };
+        let Some(arrival) = front.same_owner_arrival() else {
+            return false;
+        };
+        let Some(frontier) = request.frontier else {
+            return false;
+        };
+        self.inbox
+            .same_owner_arrival_is_unconverted_on_heap_prefix(arrival, frontier[0])
+    }
+
+    fn cancel_message_queue_data_conversion_for_direct_kill(&mut self, direct_kill: bool) -> bool {
+        direct_kill && self.cancel_message_queue_data_conversion_for_owner_exit()
+    }
+
+    /// Retire the active queue conversion before terminal intake moves its
+    /// original sources. The caller already owns an irrevocable owner exit
+    /// or accepted unconditional kill; lifecycle status alone is not its proof.
+    /// Committed raw work stays in the original signal receipt.
+    #[doc(hidden)]
+    pub fn cancel_message_queue_data_conversion_for_owner_exit(&mut self) -> bool {
+        if !self.rare_opt().is_some_and(|rare| {
+            matches!(
+                rare.pending_internal_system_tasks.first(),
+                Some(PendingInternalSystemTask::MessageQueueDataConversion(_))
+            )
+        }) {
+            return false;
+        }
+        self.finish_message_queue_data_conversion();
+        true
+    }
+
     /// Capture the lane frontier only after the ordered marker reaches service.
     /// Earlier signals have then settled into their original message lanes.
     #[doc(hidden)]
@@ -12468,6 +12528,11 @@ impl Process {
         encode_fenced: bool,
     ) -> Option<MessageQueueDataConversionStep> {
         let work = self.message_queue_data_conversion_work(encode_fenced)?;
+        if self.cancel_message_queue_data_conversion_for_direct_kill(
+            self.has_staged_arrival_high_priority_signal() || self.inbox.has_pending_direct_kill(),
+        ) {
+            return Some(MessageQueueDataConversionStep::Finished);
+        }
         self.begin_message_queue_data_conversion_adjustment_slice();
         let MessageQueueDataConversionWork::Copy(scan) = work else {
             self.finish_message_queue_data_conversion();
@@ -12494,9 +12559,9 @@ impl Process {
         Some(MessageQueueDataConversionStep::Copy { scan, candidate })
     }
 
-    /// Retire the marker and its task only after completion or latest-mode
-    /// cancellation. Successfully converted entries remain OffHeap until an
-    /// actual OnHeap collection incorporates them.
+    /// Retire the marker and its task after completion, latest-mode
+    /// cancellation, or irrevocable terminal selection. Converted entries stay
+    /// OffHeap until an actual OnHeap collection incorporates them.
     #[doc(hidden)]
     pub fn finish_message_queue_data_conversion(&mut self) {
         self.finish_message_queue_data_conversion_adjustment_slice(false);

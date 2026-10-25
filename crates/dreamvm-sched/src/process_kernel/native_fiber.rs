@@ -7,6 +7,8 @@ pub(crate) struct NativeFiber {
     pub(crate) future: FiberFuture,
     pub(crate) resume: Resume,
     pub(crate) park: NativeFiberPark,
+    #[cfg(not(feature = "beam"))]
+    pub(crate) completed_without_live_roots: bool,
     #[cfg(test)]
     pub(crate) terminal_drop_probe: Option<NativeFiberTerminalDropProbe>,
 }
@@ -104,12 +106,14 @@ impl NativeFiber {
             resume,
             park,
             requests,
+            completed_without_live_roots,
             #[cfg(test)]
                 terminal_drop_probe: _,
         } = self;
         let _: &FiberFuture = future;
         let _: &Resume = resume;
         let _: &Option<Box<[FiberRequestGroup; 1]>> = requests;
+        let _: &bool = completed_without_live_roots;
         park.assert_gc_field_contract();
     }
 }
@@ -524,6 +528,11 @@ impl NativeFiberRegistry {
         }
         let resident = self.key(pid)?;
         self.entries.remove(&resident).map(|entry| entry.fiber)
+    }
+
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn get(&self, pid: &DreamPid) -> Option<&NativeFiber> {
+        self.entries.get(&self.key(pid)?).map(|entry| &entry.fiber)
     }
 
     #[cfg(not(feature = "beam"))]
@@ -2690,6 +2699,7 @@ impl ProcessKernel {
                 future,
                 resume: Resume::Start,
                 park: NativeFiberPark::Ready,
+                completed_without_live_roots: false,
                 #[cfg(test)]
                 terminal_drop_probe: None,
             },
@@ -2774,6 +2784,20 @@ impl ProcessKernel {
 
     #[cfg(not(feature = "beam"))]
     pub(crate) fn fiber_drive_allowed(&self, pid: &DreamPid) -> bool {
+        // A completed coroutine is owned by its selected terminal. In
+        // particular, an arrival can make initial close preparation retry
+        // before the terminal withdraws the Fiber from the registry.
+        if self
+            .fibers
+            .get(pid)
+            .is_some_and(|fiber| fiber.completed_without_live_roots)
+            || !matches!(
+                self.residents.resident_has_pending_owner_exit(pid),
+                Ok(false)
+            )
+        {
+            return false;
+        }
         self.residents
             .resident_startup_drive_allowed(pid)
             .is_ok_and(|allowed| allowed.unwrap_or(false))
@@ -2835,6 +2859,8 @@ impl ProcessKernel {
                     future,
                     resume: Resume::Start,
                     park: NativeFiberPark::Ready,
+                    #[cfg(not(feature = "beam"))]
+                    completed_without_live_roots: false,
                     #[cfg(test)]
                     terminal_drop_probe: None,
                 },
@@ -3419,7 +3445,17 @@ impl ProcessKernel {
             );
             let mut context = Context::from_waker(noop_waker_ref());
             let polled = Pin::new(&mut fiber.future).poll(&mut context);
-            (polled, dreamvm_fiber::channel::take_down())
+            let desire = dreamvm_fiber::channel::take_down();
+            if matches!(&polled, Poll::Ready(_)) {
+                // A returned or unwound coroutine has no suspended user
+                // frames. With no retained request group and with Resume
+                // already consumed above, it has no opaque process roots.
+                fiber.completed_without_live_roots = desire.is_none()
+                    && fiber.requests.is_none()
+                    && matches!(&fiber.resume, Resume::Start)
+                    && matches!(&fiber.park, NativeFiberPark::Ready);
+            }
+            (polled, desire)
         };
         let completion = match polled {
             Poll::Pending => {
@@ -4000,6 +4036,9 @@ impl ProcessKernel {
                     ) => {
                         panic!("a selected native mailbox entry retains a valid resident term");
                     }
+                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Dictionary) => {
+                        unreachable!("ordinary native receive does not detach dictionary metadata")
+                    }
                 };
                 if let Some(message) = message {
                     Some(Some(Resume::Message(message)))
@@ -4044,6 +4083,9 @@ impl ProcessKernel {
                         | dreamvm_process::ResidentNativeMailboxTakeFailure::Projection(_),
                     ) => {
                         panic!("a selected native ref candidate retains a valid resident term");
+                    }
+                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Dictionary) => {
+                        unreachable!("native ref receive does not detach dictionary metadata")
                     }
                 }
             }

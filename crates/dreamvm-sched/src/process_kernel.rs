@@ -2112,7 +2112,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     *retirement = Some(source);
                     return ActiveSelectedStagingDrain::Parked { preclose_panic };
                 }
-                dreamvm_process::ResidentStagedFrontPreparation::Retry(front) => {
+                dreamvm_process::ResidentStagedFrontPreparation::MessageQueueDataConversionRequired(front)
+                | dreamvm_process::ResidentStagedFrontPreparation::Retry(front) => {
                     let owner = front.restore_and_take_owner_claim();
                     resident.process_mut().restore_arrival_owner_claim(owner);
                     return ActiveSelectedStagingDrain::Parked { preclose_panic };
@@ -2195,9 +2196,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .process_mut()
                         .prepare_scheduler_resident_inbox_postcommit(postcommit)
                         .publish();
-                    resident
-                        .process_mut()
-                        .add_signal_count_units(marker_units);
+                    resident.process_mut().add_signal_count_units(marker_units);
                     if incident {
                         tracing::error!(
                             target: "dreamvm_sched::owner_exit",

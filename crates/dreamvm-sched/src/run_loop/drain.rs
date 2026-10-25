@@ -498,6 +498,31 @@ impl Scheduler {
             receive_fetch,
         })
     }
+
+    #[cfg(feature = "beam")]
+    fn service_message_queue_data_conversion_before_staged_front(
+        &mut self,
+        pid: &DreamPid,
+        service_progress: &mut bool,
+    ) -> crate::process_kernel::SelectedSignalDrainOutcome {
+        let limit = self.selected_signal_invocation_limit(pid);
+        let outcome = self.kernel.drain_selected_signals_with_budget(
+            pid,
+            &mut self.io.port_table,
+            &self.env.socket_delivery_registry,
+            service_progress,
+            limit,
+        );
+        if matches!(
+            outcome,
+            crate::process_kernel::SelectedSignalDrainOutcome::BudgetYield
+                | crate::process_kernel::SelectedSignalDrainOutcome::Drained
+                | crate::process_kernel::SelectedSignalDrainOutcome::Terminated
+        ) {
+            self.settle_parked_signal_count_units(pid);
+        }
+        outcome
+    }
 }
 
 fn module_activation_wake_requires_cancel(
@@ -1079,6 +1104,8 @@ impl Scheduler {
             crate::process_kernel::ResidentStagedDrainOutcome::Parked
             | crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
             | crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary { .. } => false,
+            #[cfg(feature = "beam")]
+            crate::process_kernel::ResidentStagedDrainOutcome::MessageQueueDataConversionRequired => false,
         }
     }
 
@@ -1143,6 +1170,24 @@ impl Scheduler {
                             "signal prefix committed after contained owner retirement panic"
                         );
                     }
+                    break;
+                }
+                #[cfg(feature = "beam")]
+                crate::process_kernel::ResidentStagedDrainOutcome::MessageQueueDataConversionRequired => {
+                    if self.kernel.resident_has_pending_owner_exit(&pid)
+                        || self.kernel.with_resident(&pid, |process| {
+                            matches!(process.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited)
+                        }).unwrap_or(true)
+                    {
+                        break;
+                    }
+                    let mut service_progress = false;
+                    self.service_message_queue_data_conversion_before_staged_front(
+                        &pid,
+                        &mut service_progress,
+                    );
+                    // One bounded pass advances the existing conversion. The
+                    // restored FIFO front is reconsidered on a later turn.
                     break;
                 }
             }
@@ -2440,6 +2485,22 @@ impl Scheduler {
                     crate::process_kernel::ResidentStagedDrainOutcome::Missing => true,
                     crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
                     | crate::process_kernel::ResidentStagedDrainOutcome::Parked => false,
+                    #[cfg(feature = "beam")]
+                    crate::process_kernel::ResidentStagedDrainOutcome::MessageQueueDataConversionRequired => {
+                        if self.kernel.resident_has_pending_owner_exit(pid)
+                            || self.kernel.with_resident(pid, |process| {
+                                matches!(process.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited)
+                            }).unwrap_or(true)
+                        {
+                            false
+                        } else {
+                            self.service_message_queue_data_conversion_before_staged_front(
+                                pid,
+                                &mut service_progress,
+                            );
+                            false
+                        }
+                    }
                     crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
                         let _ = self.kernel.complete_pending_resident_service(&observed);
                         self.kernel.finish_resident_staged_fatal(pid, fatal);
@@ -16233,6 +16294,29 @@ impl Scheduler {
         }
     }
 
+    /// Keep the original future parked while its unconditional kill reaches
+    /// the ordered signal fold. The accepted claim and Inbox are the same
+    /// irrevocable authority before and after ingress publication.
+    fn retain_trap_for_pending_direct_kill(&mut self, pid: &DreamPid) -> bool {
+        if self.kernel.resident_has_pending_owner_exit(pid) {
+            return true;
+        }
+        if !self.kernel.resident_has_staged_high_priority_signal(pid)
+            && !self
+                .kernel
+                .with_resident(pid, |process| process.inbox.has_pending_direct_kill())
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        assert!(
+            self.kernel.publish_pending_trap(pid),
+            "an accepted direct kill retains the original trap notification"
+        );
+        self.nominate_selected_resident_service(pid, 0);
+        true
+    }
+
     /// Resume processes whose blocking-I/O BIF trap has completed.
     ///
     /// When a process calls a blocking I/O BIF (`gen_tcp:accept/recv/send`,
@@ -16272,12 +16356,7 @@ impl Scheduler {
             // Terminal custody owns cancellation of this same pending future.
             // A retained Closing body must not enter an ordinary BEAM loan or
             // poll a late completion while its exact owner exit is pending.
-            if self
-                .kernel
-                .residents
-                .resident_has_pending_owner_exit(&pid)
-                .expect("a retained trap notification has qualified terminal authority")
-            {
+            if self.retain_trap_for_pending_direct_kill(&pid) {
                 continue;
             }
             if retry_exclusions.iter().any(|excluded| excluded == &pid) {
@@ -16399,6 +16478,10 @@ impl Scheduler {
     /// (`Pending`) or resolve the completed body through the shared trap tail
     /// (`Ready`), exactly as an I/O trap would.
     fn poll_fiber_trap(&mut self, pid: &DreamPid) {
+        if self.retain_trap_for_pending_direct_kill(pid) {
+            return;
+        }
+
         // Direct mailbox wakes also reach this consumer before slot dispatch.
         // Preserve their original readiness without entering the user future.
         if matches!(
@@ -16451,6 +16534,11 @@ impl Scheduler {
                     | crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary {
                         ..
                     } => {
+                        self.nominate_selected_resident_service(pid, 0);
+                        return;
+                    }
+                    #[cfg(feature = "beam")]
+                    crate::process_kernel::ResidentStagedDrainOutcome::MessageQueueDataConversionRequired => {
                         self.nominate_selected_resident_service(pid, 0);
                         return;
                     }
@@ -18382,6 +18470,129 @@ mod immediate_service_wake_tests {
             .join();
         if let Err(incident) = outcome {
             std::panic::resume_unwind(incident);
+        }
+    }
+
+    #[test]
+    fn pending_direct_kill_vetoes_ready_fiber_receive_before_and_after_intake() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for install_kill in [false, true] {
+            let mut scheduler = scheduler();
+            let resumed = Arc::new(AtomicBool::new(false));
+            let body_resumed = Arc::clone(&resumed);
+            let body = dreamvm_fiber::FiberFuture::from_body(
+                dreamvm_fiber::FiberBuild {
+                    label: "kill-before-ready-receive".to_owned(),
+                    stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
+                    on_init_ack: None,
+                    on_pre_ack_fault: None,
+                },
+                move |fiber| {
+                    let _ = fiber.recv::<u64>();
+                    body_resumed.store(true, Ordering::SeqCst);
+                    dreamvm_fiber::selected_normal_completion()
+                },
+            )
+            .expect("allocate the actual Fiber body");
+            let pid = crate::fiber::spawn_fiber(&mut scheduler, body);
+            for _ in 0..32 {
+                if scheduler.kernel.with_resident(&pid, |process| {
+                    matches!(process.fiber_park(), Some(FiberPark::RecvAny { .. }))
+                }) == Some(true)
+                {
+                    break;
+                }
+                let _ = scheduler.run_one();
+            }
+            assert_eq!(
+                scheduler.kernel.with_resident(&pid, |process| {
+                    matches!(process.fiber_park(), Some(FiberPark::RecvAny { .. }))
+                }),
+                Some(true),
+                "the real body parks at its receive"
+            );
+            let message = PreparedTermBuildPlan::build(0, |builder, _roots| {
+                let value = builder.small(42)?;
+                builder.select_result(value)
+            })
+            .unwrap();
+            scheduler
+                .kernel
+                .publish_selected_message_build_plan(&pid, message, true)
+                .expect("publish the receive's actual matching message")
+                .expect("the Fiber remains live");
+            let kill = scheduler
+                .kernel
+                .state
+                .prepare_resident_delivery_route(&pid)
+                .unwrap()
+                .unwrap()
+                .prepare_hard_purge_kill(pid.clone())
+                .unwrap_or_else(|_| panic!("prepare unconditional direct kill"));
+            scheduler.kernel.with_resident_owner(|owner| {
+                assert!(
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, kill).unwrap()
+                );
+            });
+            if install_kill {
+                assert!(matches!(
+                    scheduler.kernel.drain_selected_resident_staging(&pid, None),
+                    crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary { .. }
+                ));
+                assert!(
+                    !scheduler
+                        .kernel
+                        .resident_has_staged_high_priority_signal(&pid)
+                );
+                assert_eq!(
+                    scheduler
+                        .kernel
+                        .with_resident(&pid, |process| { process.inbox.has_pending_direct_kill() }),
+                    Some(true)
+                );
+            } else {
+                assert!(
+                    scheduler
+                        .kernel
+                        .resident_has_staged_high_priority_signal(&pid)
+                );
+            }
+            scheduler.resume_completed_traps(&mut Vec::new());
+            scheduler.poll_fiber_trap(&pid);
+            assert!(
+                !resumed.load(Ordering::SeqCst),
+                "neither common nor direct polling enters the killed receive body"
+            );
+            assert!(scheduler.kernel.resident_has_pending_service(&pid));
+            assert_eq!(
+                scheduler
+                    .kernel
+                    .with_resident(&pid, |process| { process.inbox.message_len() }),
+                Some(1),
+                "the terminal gate does not consume the original message"
+            );
+            let mut killed = false;
+            for _ in 0..64 {
+                if let crate::RunResult::Exited(exited, reason, _) = scheduler.run_one()
+                    && exited == pid
+                {
+                    let crate::SchedulerExitReason::Abnormal(reason) = reason else {
+                        panic!("direct kill has an abnormal terminal reason");
+                    };
+                    assert_eq!(
+                        reason.as_portable_atom().map(|atom| atom.as_str()),
+                        Some("killed")
+                    );
+                    killed = true;
+                    break;
+                }
+            }
+            assert!(
+                killed,
+                "the original Service reaches canonical kill without resuming the body"
+            );
+            assert!(!resumed.load(Ordering::SeqCst));
         }
     }
 

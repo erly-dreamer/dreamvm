@@ -1386,7 +1386,9 @@ fn b5_owner_moves_across_threads_with_all_admitted_storage() {
         assert!(retained_fragment_spans.is_empty());
         assert_eq!(
             report.reachable_descriptors,
-            DescriptorRecordKind::ALL[1..].len() - 1
+            // The shared admitted fixture has no published literal-area
+            // source, so its admitted family list ends at NativeRecord.
+            DescriptorRecordKind::ALL[1..15].len() - 1
         );
         let collected = owner_projection_state(&owner);
         assert_ne!(collected.base_address, relocated.base_address);
@@ -2359,12 +2361,31 @@ fn b5_collection_hamt_clone_rolls_back_and_dead_alias_retires() {
 }
 
 #[test]
-fn b5_collection_walks_every_direct_and_rooted_descriptor_family() {
+fn b5_collection_walks_selected_direct_and_fresh_record_families() {
     let domain = Domain::new();
     let (owner, roots) = all_admitted_relocation_fixture(&domain);
     let source = LiveB5Source::open(&owner).unwrap();
     let expected_kinds = source.record_kinds().collect::<Vec<_>>();
-    assert_eq!(expected_kinds.as_slice(), &DescriptorRecordKind::ALL[1..]);
+    assert_eq!(
+        expected_kinds.as_slice(),
+        &[
+            DescriptorRecordKind::ResidentBigInt,
+            DescriptorRecordKind::ResidentFloat,
+            DescriptorRecordKind::ResidentRef,
+            DescriptorRecordKind::ResidentMagicRef,
+            DescriptorRecordKind::ResidentFun,
+            DescriptorRecordKind::ResidentPort,
+            DescriptorRecordKind::ResidentResource,
+            DescriptorRecordKind::ResidentPid,
+            DescriptorRecordKind::ResidentFlatMap,
+            DescriptorRecordKind::HamtMap,
+            DescriptorRecordKind::ResidentBinaryLease,
+            DescriptorRecordKind::ResidentMapOrigin,
+            DescriptorRecordKind::ResidentMatchContext,
+            DescriptorRecordKind::ResidentNativeRecord,
+        ],
+        "FreshB5Input retains legacy records, while the fixture adds a selected direct map"
+    );
     let mut roots = roots.into_vec();
     roots.push(external_word(10));
 
@@ -2372,8 +2393,8 @@ fn b5_collection_walks_every_direct_and_rooted_descriptor_family() {
         .collect_stopped(roots.into_boxed_slice())
         .ok()
         .expect("the complete admitted family graph collects");
-    assert_eq!(success.report.reachable_young_objects, 2);
-    assert_eq!(success.report.reachable_young_words, 7);
+    assert_eq!(success.report.reachable_young_objects, 3);
+    assert_eq!(success.report.reachable_young_words, 12);
     assert_eq!(success.report.reachable_old_objects, 1);
     assert_eq!(success.report.reachable_old_words, 2);
     let expected_survivors = expected_kinds
@@ -2390,10 +2411,157 @@ fn b5_collection_walks_every_direct_and_rooted_descriptor_family() {
         candidate.record_kinds().collect::<Vec<_>>(),
         expected_survivors
     );
+    let map_root = success
+        .owner
+        .with_owner_term_ref(success.roots[0], |tuple| {
+            assert_eq!(tuple.tuple_arity().unwrap(), Some(3));
+            tuple.tuple_element_word(1).unwrap()
+        })
+        .unwrap()
+        .expect("the admitted tuple retains its direct-map field");
+    let DecodedExecutionWord::Direct(reference) = map_root.decode().unwrap() else {
+        panic!("collection retains the selected direct map allocation");
+    };
+    let (space, start, _) = candidate
+        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    let view = DirectMapAllocationView::at(&candidate, space, start)
+        .unwrap()
+        .expect("the selected map remains a typed direct allocation");
+    assert_eq!(
+        view.kind(),
+        DirectMapAllocationKind::FlatMap { pair_count: 2 }
+    );
+    assert!(!view.is_private());
+    assert_eq!(
+        resident_map_pairs(&success.owner, map_root),
+        vec![
+            (
+                ExecutionWord::small(3).unwrap(),
+                ExecutionWord::small(5).unwrap(),
+            ),
+            (
+                ExecutionWord::small(7).unwrap(),
+                ExecutionWord::small(11).unwrap(),
+            ),
+        ]
+    );
     let reachability = trace_b5_reachability(&candidate, &success.roots).unwrap();
     assert!(reachability.is_complete(&candidate).unwrap());
     assert_eq!(reachability.binary_vheap, B5BinaryVHeapScan::default());
     success.owner.close();
+}
+
+#[test]
+fn b5_collection_retains_an_actually_published_literal_area() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (fragment, source_probe) = fragments.sealed_tuple(&[31, 37]);
+    let value = fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let mutation =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(OwnedTerm::portable_small(1).unwrap(), value)
+            .unwrap();
+    let version = publish_persistent_term_mutation(mutation);
+    assert!(source_probe.upgrade().is_none());
+
+    let value = version
+        .lookup(OwnedTerm::portable_small(1).unwrap())
+        .unwrap()
+        .unwrap();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![value.clone(), value],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(imported.exported_roots.len(), 2);
+    assert_eq!(imported.exported_roots[0], imported.exported_roots[1]);
+    let DecodedExecutionWord::External(reference) = imported.exported_roots[0].decode().unwrap()
+    else {
+        panic!("a published persistent value retains its original literal area root");
+    };
+    let source = LiveB5Source::open(&owner).unwrap();
+    let (slot, plan, record) = source
+        .record_pointer(usize::try_from(reference.owner_slot() - 1).unwrap())
+        .unwrap();
+    assert_eq!(plan.kind, DescriptorRecordKind::ResidentLiteralArea);
+    assert_eq!(slot.generation, DescriptorSlotGeneration::INITIAL);
+    let original_area = record.literal_area().clone();
+    assert!(original_area.is_live());
+    let root_word_sum = (0..original_area.root_count())
+        .map(|index| original_area.root_semantic_words(index).unwrap())
+        .sum::<u64>();
+    assert_eq!(root_word_sum, original_area.original_semantic_words());
+    assert!(original_area.original_physical_words() > 0);
+    drop(source);
+    owner
+        .with_owner_term_ref(imported.exported_roots[0], |term| {
+            assert_eq!(term.tuple_arity().unwrap(), Some(2));
+            assert_eq!(
+                term.tuple_element_word(0).unwrap(),
+                Some(ExecutionWord::small(31).unwrap())
+            );
+            assert_eq!(
+                term.tuple_element_word(1).unwrap(),
+                Some(ExecutionWord::small(37).unwrap())
+            );
+        })
+        .unwrap();
+
+    let collected = owner
+        .collect_stopped(imported.exported_roots)
+        .ok()
+        .expect("collection retains the published literal binding and exact roots");
+    assert_eq!(collected.roots[0], collected.roots[1]);
+    assert_eq!(collected.report.reachable_descriptors, 1);
+    let source = LiveB5Source::open(&collected.owner).unwrap();
+    assert_eq!(
+        source.record_kinds().collect::<Vec<_>>(),
+        [DescriptorRecordKind::ResidentLiteralArea]
+    );
+    let (_, plan, record) = source.record_pointer(0).unwrap();
+    assert_eq!(plan.kind, DescriptorRecordKind::ResidentLiteralArea);
+    let collected_area = record.literal_area();
+    assert!(original_area.same_source(collected_area));
+    assert_eq!(
+        collected_area.original_semantic_words(),
+        original_area.original_semantic_words()
+    );
+    assert_eq!(
+        collected_area.original_physical_words(),
+        original_area.original_physical_words()
+    );
+    collected
+        .owner
+        .with_owner_term_ref(collected.roots[0], |term| {
+            assert_eq!(term.tuple_arity().unwrap(), Some(2));
+            assert_eq!(
+                term.tuple_element_word(0).unwrap(),
+                Some(ExecutionWord::small(31).unwrap())
+            );
+            assert_eq!(
+                term.tuple_element_word(1).unwrap(),
+                Some(ExecutionWord::small(37).unwrap())
+            );
+        })
+        .unwrap();
+    drop(source);
+    collected.owner.close();
+    drop(version);
 }
 
 #[test]
@@ -5379,7 +5547,7 @@ fn b5_growth_rejects_unqualified_roots_children_tails_and_unscanned_families() {
 }
 
 #[test]
-fn b5_direct_scanner_rejects_every_descriptor_family_typed() {
+fn b5_direct_scanner_rejects_descriptor_only_families_typed() {
     let domain = Domain::new();
     let input_for = |kind| FreshB5Input {
         young: FreshDirectInput {
@@ -5402,6 +5570,8 @@ fn b5_direct_scanner_rejects_every_descriptor_family_typed() {
         cold_capacity: 0,
     };
 
+    // FlatMap and HamtMap each have selected direct allocations. This list
+    // covers only families whose direct form must remain a typed cold record.
     for (kind, family, descriptor) in [
         (
             ObjectKind::BigInt,
@@ -5442,16 +5612,6 @@ fn b5_direct_scanner_rejects_every_descriptor_family_typed() {
             ObjectKind::Pid,
             TermFamily::Pid,
             DescriptorRecordKind::ResidentPid,
-        ),
-        (
-            ObjectKind::FlatMap,
-            TermFamily::FlatMap,
-            DescriptorRecordKind::ResidentFlatMap,
-        ),
-        (
-            ObjectKind::HamtMap,
-            TermFamily::HamtMap,
-            DescriptorRecordKind::HamtMap,
         ),
         (
             ObjectKind::MatchContext,

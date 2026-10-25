@@ -3545,7 +3545,7 @@ fn fragment_heap_copy_faults_cover_existing_b5_replacement() {
 }
 
 #[test]
-pub(super) fn fragment_heap_copy_normalizes_large_structural_maps_to_one_canonical_descriptor() {
+pub(super) fn fragment_heap_copy_normalizes_large_structural_maps_to_direct_hamt_heads() {
     for source_shape in [FragmentObjectShape::FlatMap, FragmentObjectShape::HamtMap] {
         let domain = Domain::new();
         let fragments = HamtFragmentDomain::new(&domain.vm);
@@ -3590,19 +3590,21 @@ pub(super) fn fragment_heap_copy_normalizes_large_structural_maps_to_one_canonic
         if source_shape == FragmentObjectShape::HamtMap {
             assert_eq!(collected.roots[0], collected.roots[1]);
         }
-        let DecodedExecutionWord::External(reference) = collected.roots[0].decode().unwrap() else {
-            panic!("canonical map must remain a descriptor reference");
+        let DecodedExecutionWord::Direct(reference) = collected.roots[0].decode().unwrap() else {
+            panic!("the selected canonical map is a direct resident graph");
         };
-        let descriptor_reference = collected
-            .owner
-            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+        let source = LiveB5Source::open(&collected.owner).unwrap();
+        let (space, start, _) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
             .unwrap();
-        let descriptor = collected
-            .owner
-            .project_hamt_descriptor(descriptor_reference)
-            .unwrap();
-        assert!(descriptor.store.is_empty());
-        assert_eq!(descriptor.origins.map.len(), 40);
+        let view = DirectMapAllocationView::at(&source, space, start)
+            .unwrap()
+            .expect("the copied map head has a checked direct allocation");
+        assert!(matches!(
+            view.kind(),
+            DirectMapAllocationKind::HamtHead { map_size: 40, .. }
+        ));
+        assert!(!view.is_private());
         let mut actual = Vec::new();
         collected
             .owner
@@ -3647,22 +3649,74 @@ fn fragment_heap_copy_rebuilds_and_retires_ten_thousand_nested_structural_maps()
         };
         assert!(probe.upgrade().is_none());
         assert_eq!(success.exported_roots.len(), 1);
-        let DecodedExecutionWord::External(reference) = success.exported_roots[0].decode().unwrap()
-        else {
-            panic!("nested structural Fragment map root must export a descriptor");
+        let root = success.exported_roots[0];
+        assert!(matches!(
+            root.decode().unwrap(),
+            DecodedExecutionWord::Direct(_)
+        ));
+        let source = LiveB5Source::open(&success.owner).unwrap();
+        let DecodedExecutionWord::Direct(reference) = root.decode().unwrap() else {
+            unreachable!();
         };
-        let reference = success
-            .owner
-            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+        let (space, start, _) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
             .unwrap();
-        let ResidentDescriptorView::FlatMap(map) =
-            success.owner.project_descriptor(reference).unwrap()
-        else {
-            panic!("nested structural Fragment map root must normalize to a flat map");
+        let view = DirectMapAllocationView::at(&source, space, start)
+            .unwrap()
+            .expect("the nested map root is a checked direct allocation");
+        assert_eq!(
+            view.kind(),
+            DirectMapAllocationKind::FlatMap { pair_count: 1 }
+        );
+        assert!(!view.is_private());
+        drop(source);
+
+        let descriptor = LiveB5Source::open(&success.owner).unwrap().descriptor;
+        let growth = B5Growth {
+            young_capacity: descriptor.young_capacity + 1,
+            old_capacity: descriptor.old_capacity + 1,
+            cold_capacity: descriptor.cold_capacity + 1,
         };
-        assert_eq!(map.pair_count, 1);
-        assert_eq!(map.order, FlatMapPhysicalOrder::CanonicalAtBuild);
-        success.owner.close();
+        let grown = success
+            .owner
+            .grow_stopped(success.exported_roots, growth)
+            .ok()
+            .expect("nested direct map graph grows");
+        let collected = grown
+            .owner
+            .collect_stopped(grown.roots)
+            .ok()
+            .expect("nested direct map graph collects");
+        let mut current = collected.roots[0];
+        for index in 0..depth {
+            let next = collected
+                .owner
+                .with_owner_term_ref(current, |map| {
+                    let mut next = None;
+                    let count = map
+                        .visit_map_entries(|_key, value| {
+                            next = Some(value.execution_word());
+                            true
+                        })
+                        .unwrap();
+                    assert_eq!(count, Some(1));
+                    next.expect("the one-pair map has a value")
+                })
+                .unwrap();
+            if index + 1 == depth {
+                assert!(matches!(
+                    next.decode().unwrap(),
+                    DecodedExecutionWord::Small(91)
+                ));
+            } else {
+                assert!(matches!(
+                    next.decode().unwrap(),
+                    DecodedExecutionWord::Direct(_)
+                ));
+                current = next;
+            }
+        }
+        collected.owner.close();
     }
 }
 
@@ -3704,7 +3758,7 @@ pub(super) fn fragment_heap_copy_rejects_duplicate_structural_map_keys_before_pu
 }
 
 #[test]
-fn fragment_heap_copy_flat_map_planning_report_is_phase_exact() {
+fn fragment_heap_copy_map_planning_report_is_phase_exact() {
     fn report_for(
         owner: &RegionSetOwner,
         domain: &Domain,
@@ -3741,11 +3795,6 @@ fn fragment_heap_copy_flat_map_planning_report_is_phase_exact() {
     assert_eq!(ordinary.map_schedule.pair_count(), 0);
     assert_eq!(ordinary.map_schedule.retained_known_payload_bytes(), 0);
     assert_eq!(ordinary.map_schedule.retained_known_allocations(), 0);
-    assert_eq!(ordinary.flat_map_source_child_capacity, 0);
-    assert_eq!(ordinary.flat_map_destination_child_capacity, 0);
-    assert_eq!(ordinary.flat_map_source_child_payload_bytes, 0);
-    assert_eq!(ordinary.flat_map_destination_child_payload_bytes, 0);
-    assert_eq!(ordinary.flat_map_child_allocations, 0);
     assert_eq!(
         ordinary.schedule_build_phase_known_payload_bytes,
         ordinary
@@ -3787,11 +3836,6 @@ fn fragment_heap_copy_flat_map_planning_report_is_phase_exact() {
         let report = report_for(&owner, &domain, fragment);
         assert_eq!(report.map_schedule.map_count(), 1);
         assert_eq!(report.map_schedule.pair_count(), expected_pairs);
-        assert_eq!(report.flat_map_source_child_capacity, expected_pairs * 2);
-        assert_eq!(
-            report.flat_map_destination_child_capacity,
-            expected_pairs * 2
-        );
         assert_eq!(
             report.simultaneous_peak_known_payload_bytes,
             report
@@ -3805,9 +3849,6 @@ fn fragment_heap_copy_flat_map_planning_report_is_phase_exact() {
     let nested = report_for(&owner, &domain, nested);
     assert_eq!(nested.map_schedule.map_count(), 2);
     assert_eq!(nested.map_schedule.pair_count(), 2);
-    assert_eq!(nested.flat_map_source_child_capacity, 4);
-    assert_eq!(nested.flat_map_destination_child_capacity, 4);
-    assert_eq!(nested.flat_map_child_allocations, 4);
     assert_eq!(
         nested.simultaneous_peak_known_payload_bytes,
         nested
@@ -3825,17 +3866,6 @@ fn fragment_heap_copy_flat_map_planning_report_is_phase_exact() {
     assert_eq!(map.map_schedule.map_count(), 1);
     assert_eq!(map.map_schedule.pair_count(), 40);
     assert!(map.map_schedule.builder_map_capacity() > 1);
-    assert_eq!(map.flat_map_source_child_capacity, 80);
-    assert_eq!(map.flat_map_destination_child_capacity, 80);
-    assert_eq!(
-        map.flat_map_source_child_payload_bytes,
-        u64::try_from(80 * size_of::<FragmentStorageWord>()).unwrap()
-    );
-    assert_eq!(
-        map.flat_map_destination_child_payload_bytes,
-        u64::try_from(80 * size_of::<ExecutionWord>()).unwrap()
-    );
-    assert_eq!(map.flat_map_child_allocations, 2);
     assert_eq!(
         map.schedule_build_phase_known_payload_bytes,
         map.root_payload_bytes
@@ -4035,27 +4065,26 @@ fn fragment_heap_copy_flat_map_magic_values_copy_but_magic_keys_reject() {
             Err(_) => panic!("external MagicRef map value must copy"),
         };
     assert!(value_probe.upgrade().is_none());
-    let DecodedExecutionWord::External(map_reference) =
-        value_success.exported_roots[0].decode().unwrap()
-    else {
-        panic!("copied Fragment map must export one descriptor");
+    let map_root = value_success.exported_roots[0];
+    let DecodedExecutionWord::Direct(map_reference) = map_root.decode().unwrap() else {
+        panic!("the selected FlatMap family is a direct resident allocation");
     };
-    let map_reference = value_success
-        .owner
-        .descriptor_reference(NonZeroU32::new(map_reference.owner_slot()).unwrap())
+    let source = LiveB5Source::open(&value_success.owner).unwrap();
+    let (space, start, _) = source
+        .direct_coordinate(map_reference, RelocationWordLocation::Root(0))
         .unwrap();
-    let ResidentDescriptorView::FlatMap(map) = value_success
-        .owner
-        .project_descriptor(map_reference)
+    let view = DirectMapAllocationView::at(&source, space, start)
         .unwrap()
-    else {
-        panic!("copied Fragment map must remain a flat map");
-    };
-    assert_eq!(map.pair_count, 1);
-    assert_eq!(map.order, FlatMapPhysicalOrder::CanonicalAtBuild);
-    assert_eq!(map.children.slots[0], ExecutionWord::small(1).unwrap());
-    let DecodedExecutionWord::External(magic_reference) = map.children.slots[1].decode().unwrap()
-    else {
+        .expect("the copied map has a checked direct allocation");
+    assert_eq!(
+        view.kind(),
+        DirectMapAllocationKind::FlatMap { pair_count: 1 }
+    );
+    assert!(!view.is_private());
+    let pairs = resident_map_pairs(&value_success.owner, map_root);
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].0, ExecutionWord::small(1).unwrap());
+    let DecodedExecutionWord::External(magic_reference) = pairs[0].1.decode().unwrap() else {
         panic!("external MagicRef map value must remain a descriptor");
     };
     let magic_reference = value_success
@@ -4127,9 +4156,9 @@ pub(super) fn fragment_heap_copy_structural_map_faults_are_failure_atomic() {
         .into_iter()
         .flat_map(|shape| {
             [
-                FragmentHeapCopyFaultPoint::BeforeFlatMapSourceChildrenBox,
-                FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild { map: 1, child: 1 },
-                FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox,
+                FragmentHeapCopyFaultPoint::AfterPlanning,
+                FragmentHeapCopyFaultPoint::AfterImportedWord(1),
+                FragmentHeapCopyFaultPoint::AfterCandidateValidation,
             ]
             .into_iter()
             .map(move |fault| (shape, fault))
@@ -4152,17 +4181,10 @@ pub(super) fn fragment_heap_copy_structural_map_faults_are_failure_atomic() {
             .install_fragment_copy_with_fault(&domain.lease, Box::new([]), transit, fault)
             .err()
             .expect("every structural map planning or child-import fault must reject");
-        let expected = match fault {
-            FragmentHeapCopyFaultPoint::BeforeFlatMapSourceChildrenBox
-            | FragmentHeapCopyFaultPoint::BeforeFlatMapDestinationChildrenBox => {
-                FragmentHeapCopyRejection::Allocation
-            }
-            FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild { .. } => {
-                FragmentHeapCopyRejection::Injected(fault)
-            }
-            _ => unreachable!("the structural map fault cohort is closed"),
-        };
-        assert_eq!(failure.rejection, expected);
+        assert_eq!(
+            failure.rejection,
+            FragmentHeapCopyRejection::Injected(fault)
+        );
         assert_eq!(owner_projection_state(&failure.owner), projection);
         assert!(failure.existing_roots.is_empty());
         assert!(probe.upgrade().is_none());

@@ -708,9 +708,8 @@ fn fiber_apply_waits_for_unread_queue_mode_conversion() {
         let Delivery::Foreign(message) = fiber.recv::<u64>() else {
             panic!("the original unread self-message reaches the restored Fiber");
         };
-        let erly_etf::Term::Tuple(parts) =
-            dreamvm_etf::owned_to_etf(message).expect("project the converted message")
-        else {
+        let message = dreamvm_etf::owned_to_etf(message).expect("project the converted message");
+        let erly_etf::Term::Tuple(parts) = &message else {
             panic!("the converted message retains its tuple shape");
         };
         assert_eq!(parts.len(), 4);

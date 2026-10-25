@@ -499,7 +499,9 @@ fn hash_node_tag_matches(left: OtpHamtHashNodeTag, right: OtpHamtHashNodeTag) ->
     }
 }
 
-fn map_direct_hamt_semantic_rejection(rejection: B5RelocationRejection) -> PersistentMapRejection {
+pub(super) fn map_direct_hamt_semantic_rejection(
+    rejection: B5RelocationRejection,
+) -> PersistentMapRejection {
     match rejection {
         B5RelocationRejection::TraversalAllocationFailure => PersistentMapRejection::Storage {
             stage: "direct HAMT semantic traversal",
@@ -1362,91 +1364,70 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                 message: "live resident flat map is not canonical at build",
             });
         }
-        if canonical_pair >= map.pair_count {
+        Self::flat_map_pair_position(map.pair_count, canonical_pair, |pair| {
+            map.children
+                .slots
+                .get(pair * 2)
+                .copied()
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+        })
+    }
+
+    fn flat_map_pair_position(
+        pair_count: usize,
+        canonical_pair: usize,
+        mut key_at: impl FnMut(usize) -> Result<ExecutionWord, PersistentMapRejection>,
+    ) -> Result<usize, PersistentMapRejection> {
+        if canonical_pair >= pair_count {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
-        if map.pair_count <= 1 {
-            return Ok(canonical_pair);
-        }
-        // Only the atom run changes ordinal between physical and canonical
-        // order. Non-atom projections need no scan or atom-name permutation.
-        let key_slot = canonical_pair
-            .checked_mul(2)
-            .ok_or(PersistentMapRejection::CounterOverflow)?;
-        let key = map
-            .children
-            .slots
-            .get(key_slot)
-            .copied()
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        if !matches!(
-            key.decode()
-                .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?,
-            DecodedExecutionWord::Atom(_)
-        ) {
-            return Ok(canonical_pair);
-        }
-        let mut atom_start = None;
-        let mut atom_end = 0;
-        for pair in 0..map.pair_count {
-            let slot = pair
-                .checked_mul(2)
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
-            let word = map
-                .children
-                .slots
-                .get(slot)
-                .copied()
-                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-            let is_atom = matches!(
-                word.decode()
+        if pair_count <= 1
+            || !matches!(
+                key_at(canonical_pair)?
+                    .decode()
                     .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?,
                 DecodedExecutionWord::Atom(_)
-            );
-            if is_atom {
-                if atom_start.is_none() {
-                    atom_start = Some(pair);
-                }
+            )
+        {
+            return Ok(canonical_pair);
+        }
+        // Physical Flat order differs from semantic order only in its atom run.
+        let mut atom_start = None;
+        let mut atom_end = 0;
+        for pair in 0..pair_count {
+            if matches!(
+                key_at(pair)?
+                    .decode()
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?,
+                DecodedExecutionWord::Atom(_)
+            ) {
+                atom_start.get_or_insert(pair);
                 atom_end = pair + 1;
             } else if atom_start.is_some() {
                 break;
             }
         }
-        let Some(atom_start) = atom_start else {
-            return Ok(canonical_pair);
-        };
-        let k = atom_end - atom_start;
-        if k <= 1 || canonical_pair < atom_start || canonical_pair >= atom_end {
+        let start = atom_start.ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let count = atom_end - start;
+        if count <= 1 {
             return Ok(canonical_pair);
         }
-        // Maps up to the usual small-map size order their atom keys in
-        // stack scratch; a wider run spills to the heap.
         const STACK_ATOMS: usize = 32;
-        let mut stack_entries: [Option<&'static crate::atom_registry::AtomEntry>; STACK_ATOMS] =
-            [None; STACK_ATOMS];
-        let mut stack_pairs = [0_usize; STACK_ATOMS];
-        let mut heap_entries;
-        let mut heap_pairs;
-        let (entries, atom_pairs): (&mut [_], &mut [usize]) = if k <= STACK_ATOMS {
-            (&mut stack_entries[..k], &mut stack_pairs[..k])
+        let mut stack = [None; STACK_ATOMS];
+        let mut heap = Vec::new();
+        let order = if count <= STACK_ATOMS {
+            &mut stack[..count]
         } else {
-            heap_entries = vec![None; k];
-            heap_pairs = vec![0_usize; k];
-            (&mut heap_entries[..], &mut heap_pairs[..])
+            heap.try_reserve_exact(count)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "flat map atom order",
+                })?;
+            heap.resize(count, None);
+            &mut heap[..]
         };
-        for i in 0..k {
-            atom_pairs[i] = i;
-            let physical_pair = atom_start + i;
-            let slot = physical_pair
-                .checked_mul(2)
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
-            let word = map
-                .children
-                .slots
-                .get(slot)
-                .copied()
-                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-            let DecodedExecutionWord::Atom(index) = word
+        for (offset, slot) in order.iter_mut().enumerate() {
+            let pair = start + offset;
+            let DecodedExecutionWord::Atom(index) = key_at(pair)?
                 .decode()
                 .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
             else {
@@ -1454,16 +1435,17 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             };
             let entry = crate::atom_registry::resolve(index)
                 .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?;
-            entries[i] = Some(entry);
+            *slot = Some((pair, entry));
         }
-        atom_pairs.sort_by(|&a, &b| {
-            let entry_a = entries[a].expect("populated");
-            let entry_b = entries[b].expect("populated");
-            entry_a.name().cmp(entry_b.name())
+        order.sort_unstable_by(|left, right| {
+            left.expect("the atom run is populated")
+                .1
+                .name()
+                .cmp(right.expect("the atom run is populated").1.name())
         });
-        let offset = canonical_pair - atom_start;
-        let physical_offset = atom_pairs[offset];
-        Ok(atom_start + physical_offset)
+        Ok(order[canonical_pair - start]
+            .expect("the atom run is populated")
+            .0)
     }
 
     pub(super) fn flat_map_loader_field_word(
@@ -1910,10 +1892,16 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             } else {
                 (index - pair_count, true)
             }
-        } else if index < pair_count {
-            (index, false)
         } else {
-            (index - pair_count, true)
+            let canonical_pair = if index < pair_count {
+                index
+            } else {
+                index - pair_count
+            };
+            let physical_pair = Self::flat_map_pair_position(pair_count, canonical_pair, |pair| {
+                self.direct_flat_map_field_word(space, start, pair_count, pair, true)
+            })?;
+            (physical_pair, index >= pair_count)
         };
         if is_value {
             return self

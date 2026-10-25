@@ -16221,7 +16221,7 @@ mod persistent_literal_birth_tests {
                     assert!(table.erase(OwnedTerm::portable_small(1).unwrap()).unwrap());
                     assert!(!before.as_ref().unwrap().persistent_literals_are_published());
                     let mut snapshotted = false;
-                    let queue = scheduler.kernel.literal_release_queue.clone().unwrap();
+                    let queue = Arc::clone(&environment.literal_release_queue);
                     let _ =
                         queue
                             .with_next_target(

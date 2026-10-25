@@ -2186,6 +2186,10 @@ impl ProcessKernel {
                 (_, ResidentStagedDrainOutcome::SignalBoundary { .. }) => {
                     unreachable!("an exiting resident drains signals without opening service")
                 }
+                #[cfg(feature = "beam")]
+                (_, ResidentStagedDrainOutcome::MessageQueueDataConversionRequired) => {
+                    unreachable!("an exiting resident does not resume queue conversion")
+                }
                 (None, ResidentStagedDrainOutcome::Drained { .. }) => {
                     panic!("a selected owner-exit prefix drained without an execution holder")
                 }
@@ -3111,6 +3115,10 @@ impl ProcessKernel {
                 ResidentStagedDrainOutcome::SignalBoundary { .. } => {
                     unreachable!("a due owner exit drains signals without opening service")
                 }
+                #[cfg(feature = "beam")]
+                ResidentStagedDrainOutcome::MessageQueueDataConversionRequired => {
+                    unreachable!("a due owner exit does not resume queue conversion")
+                }
                 ResidentStagedDrainOutcome::Parked | ResidentStagedDrainOutcome::PendingSpawn => {
                     let mut claim = claim_selected_pending_owner_exit_from_store(
                         &mut self.residents,
@@ -3451,6 +3459,10 @@ impl ProcessKernel {
                 ResidentStagedDrainOutcome::Drained { .. } => None,
                 ResidentStagedDrainOutcome::SignalBoundary { .. } => {
                     unreachable!("an exiting native resident has no live introspect boundary")
+                }
+                #[cfg(feature = "beam")]
+                ResidentStagedDrainOutcome::MessageQueueDataConversionRequired => {
+                    unreachable!("an exiting native resident does not resume queue conversion")
                 }
                 ResidentStagedDrainOutcome::Parked | ResidentStagedDrainOutcome::PendingSpawn => {
                     let mut claim =

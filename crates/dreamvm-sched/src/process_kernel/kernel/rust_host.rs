@@ -4018,6 +4018,8 @@ impl ProcessKernel {
                 ResidentStagedDrainOutcome::Parked | ResidentStagedDrainOutcome::PendingSpawn => {
                     false
                 }
+                #[cfg(feature = "beam")]
+                ResidentStagedDrainOutcome::MessageQueueDataConversionRequired => false,
                 ResidentStagedDrainOutcome::Fatal(fatal) => {
                     self.finish_resident_staged_fatal(pid, fatal);
                     true

@@ -3897,6 +3897,7 @@ impl ProcessKernel {
                         .next_signal_is_selected_trace_change(encode_fenced)
                 })
                 .unwrap_or(false);
+            #[cfg(feature = "beam")]
             if selected_trace_change_front
                 && self
                     .with_beam_task_mut(pid, |task| {
@@ -3911,6 +3912,7 @@ impl ProcessKernel {
                 break;
             }
 
+            #[cfg(feature = "beam")]
             let trace_signal_count_receipt_needed = selected_trace_change_front
                 && self
                     .with_resident(pid, |process| {
@@ -3919,6 +3921,7 @@ impl ProcessKernel {
                             .next_signal_needs_otp_count_receipt(encode_fenced)
                     })
                     .unwrap_or(false);
+            #[cfg(feature = "beam")]
             if trace_signal_count_receipt_needed
                 && self
                     .with_resident_mut(pid, |process| process.try_prepare_signal_count_units())

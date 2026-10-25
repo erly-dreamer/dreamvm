@@ -1,6 +1,9 @@
 //! Borrowed copied-word observation over the original qualified graph.
 
 use super::*;
+use crate::execution_word::persistent_map_store::{
+    FixedMapKeyState, SemanticWorkspaceBudget, exact_semantic_value_hash_using_budget,
+};
 
 impl RegionSetTermRef<'_> {
     /// Count logical BEAM words needed by a flat copy of this value.
@@ -33,6 +36,7 @@ fn container_words(
     let SemanticObjectHeader::Map { pair_count, .. } = header else {
         return Err(PersistentMapRejection::InvalidFragmentProjection);
     };
+    let budget = SemanticWorkspaceBudget::new(MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES);
     match object {
         SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) => {
             store.flat_copy_hamt_words(std::iter::empty())
@@ -54,7 +58,12 @@ fn container_words(
                     })?;
                 let value =
                     source.origin_value(descriptor, *entry.key(), ResidentMapOriginRole::Key)?;
-                let digest = otp_internal_hash_source(source, value)?;
+                let (digest, _) = exact_semantic_value_hash_using_budget(
+                    &FixedMapKeyState,
+                    source,
+                    value,
+                    &budget,
+                )?;
                 origin_routes.push(MapKeyHash64::from_raw(digest));
             }
             descriptor
@@ -73,7 +82,12 @@ fn container_words(
                 })?;
             for key in 0..pair_count {
                 let value = source.object_field_value(object, key)?;
-                let digest = otp_internal_hash_source(source, value)?;
+                let (digest, _) = exact_semantic_value_hash_using_budget(
+                    &FixedMapKeyState,
+                    source,
+                    value,
+                    &budget,
+                )?;
                 routes.push(MapKeyHash64::from_raw(digest));
             }
             crate::otp_hamt::flat_copy_container_words(routes.into_iter()).map_err(|error| {

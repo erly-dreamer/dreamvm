@@ -147,9 +147,8 @@ impl RegionSetDetachNode {
                 };
                 Ok((word, location))
             }
-            RegionSetDetachCoordinate::Fragment { .. } | RegionSetDetachCoordinate::Store(_) => {
-                Err(invalid())
-            }
+            RegionSetDetachCoordinate::Fragment { .. }
+            | RegionSetDetachCoordinate::OriginalMap(_) => Err(invalid()),
         }
     }
 
@@ -160,7 +159,7 @@ impl RegionSetDetachNode {
             RegionSetDetachCoordinate::Direct { space, index } => Ok((space, index)),
             RegionSetDetachCoordinate::Descriptor { .. }
             | RegionSetDetachCoordinate::Fragment { .. }
-            | RegionSetDetachCoordinate::Store(_) => {
+            | RegionSetDetachCoordinate::OriginalMap(_) => {
                 Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
             }
         }
@@ -477,7 +476,9 @@ fn detach_private_map_shape(
             let count = bitmap.count_ones() as usize;
             (
                 FragmentObjectShape::HamtMap,
-                count.checked_add(2).ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                count
+                    .checked_add(2)
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
                 count,
             )
         }

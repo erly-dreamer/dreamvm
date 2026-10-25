@@ -210,12 +210,11 @@ fn persistent_literal_detach_rejects_flat_dag_overflow_before_expansion() {
         crate::execution_word::persistent_map_store::persistent_literal_area_words(&forest)
             .expect("the compact DAG has a bounded sharing-preserving original area");
     }
-    let version =
+    let version = publish_persistent_term_mutation(
         crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(OwnedTerm::portable_small(1).unwrap(), value)
-            .unwrap()
-            .into_version()
-            .unwrap();
+            .unwrap(),
+    );
     let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
         vec![
             version
@@ -612,16 +611,23 @@ fn production_b5_inverse_detach_round_trips_every_descriptor_family() {
     let (flat_fragment, flat_probe) = fixtures.sealed_flat_map(&[(3, 5), (7, 11)]);
     let (flat_owner, roots) = inverse_detach_round_trip(&domain, flat_fragment);
     assert!(flat_probe.upgrade().is_none());
-    match flat_owner
-        .project_descriptor(root_descriptor_reference(&flat_owner, roots[0]))
-        .unwrap()
-    {
-        ResidentDescriptorView::FlatMap(map) => {
-            assert_eq!(map.pair_count, 2);
-            assert_eq!(map.children.len(), 4);
-        }
-        _ => panic!("the round-trip must preserve FlatMap descriptor kind"),
-    }
+    assert!(matches!(
+        roots[0].decode().unwrap(),
+        DecodedExecutionWord::Direct(_)
+    ));
+    assert_eq!(
+        resident_map_pairs(&flat_owner, roots[0]),
+        vec![
+            (
+                ExecutionWord::small(3).unwrap(),
+                ExecutionWord::small(5).unwrap(),
+            ),
+            (
+                ExecutionWord::small(7).unwrap(),
+                ExecutionWord::small(11).unwrap(),
+            ),
+        ]
+    );
     flat_owner.close();
 
     let (record_owner, roots) =
@@ -966,42 +972,13 @@ fn production_b5_inverse_detach_preserves_hamt_store_lineage_and_rollback() {
         )
         .unwrap();
     assert_eq!(received.exported_roots[0], received.exported_roots[1]);
-    let descriptor = receiver
-        .project_hamt_descriptor(root_descriptor_reference(
-            &receiver,
-            received.exported_roots[0],
-        ))
-        .unwrap();
-    assert!(!Arc::ptr_eq(&descriptor.store, &store));
-    assert!(
-        descriptor.store.is_empty(),
-        "the current large-map copy has only resident origins"
-    );
-    assert_eq!(descriptor.origins.len(), 129);
-    let copied_pairs = {
-        let source = LiveB5Source::open(&receiver).unwrap();
-        descriptor
-            .origins
-            .entries()
-            .map(|entry| {
-                let word = |token, role| {
-                    let qualified = source
-                        .qualify_resident_map_origin(
-                            descriptor,
-                            token,
-                            role,
-                            RelocationWordLocation::Root(0),
-                        )
-                        .unwrap();
-                    qualified.descriptor.child(qualified.offset).unwrap()
-                };
-                (
-                    word(*entry.key(), ResidentMapOriginRole::Key),
-                    word(*entry.value(), ResidentMapOriginRole::Value),
-                )
-            })
-            .collect::<Vec<_>>()
-    };
+    let copied_root = received.exported_roots[0];
+    assert!(matches!(
+        copied_root.decode().unwrap(),
+        DecodedExecutionWord::Direct(_)
+    ));
+    let copied_pairs = resident_map_pairs(&receiver, copied_root);
+    assert_eq!(copied_pairs.len(), 129);
     for value in 0_i64..128 {
         assert!(copied_pairs.contains(&(
             ExecutionWord::small(value).unwrap(),
@@ -1024,18 +1001,16 @@ fn production_b5_inverse_detach_preserves_hamt_store_lineage_and_rollback() {
             }
         })
         .unwrap();
-    let ResidentDescriptorView::FlatMap(nested) = receiver
-        .project_descriptor(root_descriptor_reference(&receiver, nested_value))
-        .unwrap()
-    else {
-        panic!("the copied nested one-pair map is FlatMap");
-    };
+    assert!(matches!(
+        nested_value.decode().unwrap(),
+        DecodedExecutionWord::Direct(_)
+    ));
     assert_eq!(
-        nested.children.slots.as_ref(),
-        [
+        resident_map_pairs(&receiver, nested_value),
+        vec![(
             ExecutionWord::small(5).unwrap(),
-            ExecutionWord::small(7).unwrap()
-        ]
+            ExecutionWord::small(7).unwrap(),
+        )]
     );
     assert_eq!(Arc::strong_count(&store), 1);
     assert_eq!(Arc::strong_count(&nested_store), 2);

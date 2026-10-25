@@ -1503,6 +1503,18 @@ mod tests {
         }
     }
 
+    fn publish_mutation(
+        mutation: ResidentPersistentTermMutation,
+    ) -> ResidentPersistentTermStoreVersion {
+        if let Some(area) = mutation.candidate_literal_area() {
+            area.enable_admission()
+                .expect("publication enables admissions on the candidate literal area");
+        }
+        mutation
+            .into_version()
+            .expect("a changing put publishes a new Store version")
+    }
+
     #[test]
     fn canonical_empty_tuple_owned_shape_preserves_root_and_nested_tuple() {
         let vm = VmIdentityDomain::new();
@@ -1553,12 +1565,11 @@ mod tests {
                 2 => (OwnedTerm::portable_empty_tuple(), nested.owned, 7),
                 _ => (nested.owned, OwnedTerm::portable_empty_tuple(), 7),
             };
-            let version =
+            let mutation =
                 ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain())
                     .put(key, value)
-                    .unwrap()
-                    .into_version()
                     .unwrap();
+            let version = publish_mutation(mutation);
             let mut info = version.begin_info();
             loop {
                 match info.resume(1).unwrap() {
@@ -1689,16 +1700,19 @@ mod tests {
         let candidate = tuple_fixture(vm.clone(), 19);
         let original_probe = original.backing.clone();
         let candidate_probe = candidate.backing.clone();
-        let one =
+        let mutation =
             ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain())
                 .put(OwnedTerm::portable_small(7).unwrap(), original.owned)
-                .unwrap()
-                .into_version()
                 .unwrap();
+        let one = publish_mutation(mutation);
         let before = one
             .lookup(OwnedTerm::portable_small(7).unwrap())
             .unwrap()
             .unwrap();
+        let published_source = match &before.storage {
+            OwnedTermStorage::PersistentTermValue(source) => Arc::downgrade(source),
+            _ => panic!("the inserted value has one immutable Store source"),
+        };
         assert!(!before.has_same_retained_root(&candidate.owned));
 
         let mutation = if cohort {
@@ -1730,7 +1744,8 @@ mod tests {
             candidate.fragment_domain,
         ));
         assert!(candidate_probe.upgrade().is_none());
-        assert!(original_probe.upgrade().is_some());
+        assert!(original_probe.upgrade().is_none());
+        assert!(published_source.upgrade().is_some());
         drop((before, after, one));
         drop((
             original._manifest_owner,
@@ -1739,6 +1754,7 @@ mod tests {
             original.fragment_domain,
         ));
         assert!(original_probe.upgrade().is_none());
+        assert!(published_source.upgrade().is_none());
     }
 
     #[test]
@@ -1787,11 +1803,8 @@ mod tests {
             &value_owner.storage,
             OwnedTermStorage::FragmentRoot(_)
         ));
-        let retried = empty
-            .put_if_changed(key_owner, value_owner)
-            .unwrap()
-            .into_version()
-            .expect("the original unchanged inputs remain independently admissible");
+        let retried = empty.put_if_changed(key_owner, value_owner).unwrap();
+        let retried = publish_mutation(retried);
         assert_eq!(retried.len(), 1);
         drop(retried);
         drop((
@@ -1869,12 +1882,11 @@ mod tests {
         let (_publication_owner, publication) = runtime.claim_term_domain_owner().unwrap();
         let fixture = tuple_fixture(vm.clone(), 17);
         let cohort = OwnedTermCohort::new(vec![fixture.owned.clone(), fixture.owned]).unwrap();
-        let version =
+        let mutation =
             ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain())
                 .put_cohort(cohort)
-                .unwrap_or_else(|_| panic!("the exact original key/value cohort is admissible"))
-                .into_version()
-                .unwrap();
+                .unwrap_or_else(|_| panic!("the exact original key/value cohort is admissible"));
+        let version = publish_mutation(mutation);
         let mut snapshot = version.clone().begin_snapshot();
         let ResidentPersistentTermSnapshotStep::Pair {
             key,
@@ -1888,6 +1900,16 @@ mod tests {
         let OwnedTermStorage::PersistentTermValue(original) = &value.storage else {
             panic!("the snapshot value must retain the original table source")
         };
+        let area = original
+            .literal_area()
+            .expect("the published value retains its complete key/value area");
+        assert_eq!(area.root_count(), 2);
+        assert_eq!(area.root_semantic_words(0), Some(2));
+        assert_eq!(area.root_semantic_words(1), Some(2));
+        let area_key = area.select_root(0).unwrap();
+        let area_value = area.select_root(1).unwrap();
+        assert!(area_key.shares_backing_with(&area_value));
+        assert_eq!(area_key.resolve().unwrap(), area_value.resolve().unwrap());
         let first = version.lookup(key.clone()).unwrap().unwrap();
         let second = version.lookup(key.clone()).unwrap().unwrap();
         for selected in [&first, &second] {
@@ -1896,7 +1918,6 @@ mod tests {
             };
             assert!(Arc::ptr_eq(original, source));
         }
-        assert!(key.has_same_retained_root(&value));
         assert!(first.has_same_retained_root(&second));
         assert_eq!(core::mem::size_of::<OwnedTerm>(), 40);
         let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
@@ -1921,9 +1942,9 @@ mod tests {
         assert!(copied_key.immutable_literal_source_origin().is_none());
         assert!(global_values.immutable_literal_source_origin().is_some());
         drop((version, snapshot));
-        assert!(fixture.backing.upgrade().is_some());
+        assert!(fixture.backing.upgrade().is_none());
         assert!(!copied_key.retire_contained());
-        assert!(fixture.backing.upgrade().is_some());
+        assert!(fixture.backing.upgrade().is_none());
         assert!(!global_values.retire_contained());
         drop((
             fixture._manifest_owner,
@@ -1941,13 +1962,13 @@ mod tests {
         let (_publication_owner, publication) = runtime.claim_term_domain_owner().unwrap();
         let fixture = tuple_fixture(vm.clone(), 17);
         let key = || OwnedTerm::portable_small(1).unwrap();
-        let version =
+        let mutation =
             ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain())
                 .put(key(), fixture.owned)
-                .unwrap()
-                .into_version()
                 .unwrap();
+        let version = publish_mutation(mutation);
         let selected = version.lookup(key()).unwrap().unwrap();
+        assert!(fixture.backing.upgrade().is_none());
         let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
             vec![selected],
             |_| -> Result<crate::AtomIndex, core::convert::Infallible> { unreachable!() },
@@ -1968,7 +1989,7 @@ mod tests {
         release.retire();
         assert!(!publication.is_published());
         drop((version, empty, release));
-        assert!(fixture.backing.upgrade().is_some());
+        assert!(fixture.backing.upgrade().is_none());
         assert!(!source.retire_contained());
         assert!(fixture.backing.upgrade().is_none());
         assert!(
@@ -1983,12 +2004,11 @@ mod tests {
         let runtime = crate::VmIdentityRuntimeOwner::new(vm.clone());
         let (_publication_owner, publication) = runtime.claim_term_domain_owner().unwrap();
         let fixture = tuple_fixture(vm.clone(), 19);
-        let original =
+        let mutation =
             ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain())
                 .put(OwnedTerm::portable_small(1).unwrap(), fixture.owned)
-                .unwrap()
-                .into_version()
                 .unwrap();
+        let original = publish_mutation(mutation);
         let borrowed = original
             .lookup(OwnedTerm::portable_small(1).unwrap())
             .unwrap()
@@ -2098,9 +2118,8 @@ mod tests {
         let fixture = tuple_fixture(vm, 19);
         let original = ResidentPersistentTermStoreVersion::new(fixture.fragment_domain.clone())
             .put(OwnedTerm::portable_small(1).unwrap(), fixture.owned)
-            .unwrap()
-            .into_version()
             .unwrap();
+        let original = publish_mutation(original);
         let borrowed = original
             .lookup(OwnedTerm::portable_small(1).unwrap())
             .unwrap()
@@ -2131,9 +2150,8 @@ mod tests {
         );
         let copied = empty
             .put(OwnedTerm::portable_small(2).unwrap(), borrowed.clone())
-            .unwrap()
-            .into_version()
             .unwrap();
+        let copied = publish_mutation(copied);
         let selected = copied
             .lookup(OwnedTerm::portable_small(2).unwrap())
             .unwrap()
@@ -2154,9 +2172,8 @@ mod tests {
         // The key must copy even though its value bypasses value-source creation.
         let keyed = empty
             .put(borrowed.clone(), OwnedTerm::portable_small(3).unwrap())
-            .unwrap()
-            .into_version()
             .unwrap();
+        let keyed = publish_mutation(keyed);
         assert_eq!(
             keyed
                 .lookup(borrowed.clone())
@@ -2176,9 +2193,8 @@ mod tests {
         .unwrap();
         let copied_cohort = empty
             .put_cohort(cohort)
-            .unwrap_or_else(|_| panic!("qualified source cohort copies"))
-            .into_version()
-            .unwrap();
+            .unwrap_or_else(|_| panic!("qualified source cohort copies"));
+        let copied_cohort = publish_mutation(copied_cohort);
         let cohort_value = copied_cohort
             .lookup(OwnedTerm::portable_small(4).unwrap())
             .unwrap()
@@ -2211,12 +2227,26 @@ mod tests {
         let value_probe = value.backing.clone();
         let key_domain = key.fragment_domain.clone();
         let value_domain = value.fragment_domain.clone();
-        let inserted =
+        let key_query = key.owned.clone();
+        let mutation =
             ResidentPersistentTermStoreVersion::new(publication.fragment_publication_domain())
                 .put(key.owned, value.owned)
-                .unwrap()
-                .into_version()
                 .unwrap();
+        let inserted = publish_mutation(mutation);
+        let selected = inserted.lookup(key_query).unwrap().unwrap();
+        let OwnedTermStorage::PersistentTermValue(source) = &selected.storage else {
+            panic!("a compound value has one published Store source")
+        };
+        let published_source = Arc::downgrade(source);
+        let area = source
+            .literal_area()
+            .expect("the inserted pair owns one published literal area");
+        assert_eq!(area.root_count(), 2);
+        assert_eq!(area.original_semantic_words(), 7);
+        assert_eq!(area.root_semantic_words(0), Some(2));
+        assert_eq!(area.root_semantic_words(1), Some(2));
+        assert!(area.is_live());
+        drop(selected);
         drop((
             key._manifest_owner,
             key._manifest_domain,
@@ -2227,16 +2257,14 @@ mod tests {
             value._manifest_domain,
             value._fragment_owner,
         ));
-        assert!(key_probe.upgrade().is_some());
-        assert!(value_probe.upgrade().is_some());
+        assert!(key_probe.upgrade().is_none());
+        assert!(value_probe.upgrade().is_none());
 
         let snapshot = inserted.snapshot().unwrap();
         drop(inserted);
-        assert!(key_probe.upgrade().is_some());
-        assert!(value_probe.upgrade().is_some());
+        assert!(published_source.upgrade().is_some());
         drop(snapshot);
-        assert!(key_probe.upgrade().is_none());
-        assert!(value_probe.upgrade().is_none());
+        assert!(published_source.upgrade().is_none());
         assert_eq!(key_domain.lifecycle_snapshot().retirements, 1);
         assert_eq!(value_domain.lifecycle_snapshot().retirements, 1);
     }

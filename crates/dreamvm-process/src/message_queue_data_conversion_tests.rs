@@ -141,10 +141,9 @@ fn latest_requested_mode_cancels_or_keeps_the_same_ordered_transition() {
     process.flags.message_queue_data_off_heap = false;
     assert!(process.effective_message_queue_data_off_heap());
     assert_eq!(
-        process.message_queue_data_conversion_work(false),
-        Some(MessageQueueDataConversionWork::Cancel)
+        process.next_message_queue_data_conversion_step(false),
+        Some(MessageQueueDataConversionStep::Finished)
     );
-    process.finish_message_queue_data_conversion();
     assert!(!process.effective_message_queue_data_off_heap());
     assert!(!process.has_pending_message_queue_data_conversion());
 
@@ -264,6 +263,10 @@ fn conversion_following_priority_entry_stops_counting_after_removal() {
 fn conversion_priority_successor_uses_alias_source_order_and_live_maximum() {
     let mut admission = process_admission();
     let process = admission.process_mut();
+    // The raw alias fixture below carries source epoch 1. Consume that first
+    // publication epoch with an earlier priority row so the later lane
+    // publication receives a distinct epoch beyond the conversion cutoff.
+    publish_priority_message(process, 9);
     push_priority_alias(process, 1, 10);
 
     let prepared = process
@@ -397,7 +400,11 @@ fn conversion_scan_skips_reused_slot_beyond_frontier_before_live_later_slot() {
         )
         .expect("the later physical slot is admitted before the conversion");
     let frontier = process.inbox.literal_release_message_frontier();
-    assert_eq!(frontier[0].unwrap().sequence(), 1);
+    assert_ne!(
+        frontier[0].unwrap().sequence(),
+        0,
+        "same-owner ordinals use the nonzero Inbox publication epoch"
+    );
 
     let prepared = process
         .prepare_message_queue_data_conversion()

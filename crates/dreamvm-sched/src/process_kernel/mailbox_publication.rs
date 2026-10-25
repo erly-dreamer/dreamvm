@@ -1,5 +1,7 @@
 //! Mailbox publication and staged drain: installing selected messages into resident inboxes.
 
+#[cfg(not(feature = "beam"))]
+use super::root_authority::NativeSelectedZeroRoots;
 use crate::process_kernel::*;
 
 /// Why one root-free terminal plan could not become a heap-independent value.
@@ -143,6 +145,10 @@ pub(crate) enum ResidentStagedDrainOutcome {
         /// At least one committed prefix source retired a contained owner.
         retirement_incident: bool,
     },
+    /// The exact staged same-owner row belongs to an active queue conversion
+    /// prefix and must stay at the FIFO front until its conversion commits.
+    #[cfg(feature = "beam")]
+    MessageQueueDataConversionRequired,
     /// A rooted native front remains parked without a retry wake.
     Parked,
     /// The process has not activated its execution and retains the full front.
@@ -162,6 +168,7 @@ pub(crate) enum ResidentStagedDrainTransaction {
     SignalBoundary {
         retirement_incident: bool,
     },
+    MessageQueueDataConversionRequired,
     Parked,
     OwnedSystemTaskAccepted {
         obsolete_failure: Option<dreamvm_process::PreparedResidentSignalDelivery>,
@@ -724,7 +731,10 @@ pub(crate) fn publish_same_owner_message_front(
     };
     let mut transaction = match process.prepare_running_resident_inbox(heap.nil(), front) {
         dreamvm_process::ResidentStagedFrontPreparation::Prepared(transaction) => transaction,
-        dreamvm_process::ResidentStagedFrontPreparation::Retry(front)
+        dreamvm_process::ResidentStagedFrontPreparation::MessageQueueDataConversionRequired(
+            front,
+        )
+        | dreamvm_process::ResidentStagedFrontPreparation::Retry(front)
         | dreamvm_process::ResidentStagedFrontPreparation::Fatal(front)
         | dreamvm_process::ResidentStagedFrontPreparation::Discard(front) => {
             // The original Action retains the front and its normal terminal
@@ -1528,6 +1538,26 @@ where
     })
 }
 
+#[cfg(not(feature = "beam"))]
+fn admit_native_inbox_install_roots<'roots, 'owner>(
+    process_cell: &std::cell::Cell<Option<&'roots mut dreamvm_process::Process>>,
+    retained_zero_roots: &std::cell::Cell<Option<NativeSelectedZeroRoots<'roots, 'owner>>>,
+    state: ProcessStateRootAuthorities,
+    store: NativeSelectedResidentStoreRootAuthority<'roots>,
+    holder: NativeSelectedHolderRootAuthority<'owner>,
+    admission: &mut dreamvm_gc::ProcessRegionRootAdmission<'_>,
+) -> Result<dreamvm_gc::Rootset<'roots>, ()> {
+    let process = process_cell
+        .take()
+        .expect("one native inbox installation admits roots at most once");
+    let (mut roots, zero, refresh) =
+        admit_native_selected_process_roots(process, state, store, holder, admission)
+            .map_err(|_| ())?;
+    roots.retain_post_rewrite(refresh);
+    retained_zero_roots.set(Some(zero));
+    Ok(roots)
+}
+
 /// Install one native-only selected arrival against the exact process word
 /// census and its retained Store, state, and execution-owner proofs.
 #[cfg(not(feature = "beam"))]
@@ -1565,26 +1595,16 @@ pub(crate) fn install_native_selected_resident_inbox_publication<'roots, 'owner>
     })
     .flatten();
     let (publication, system_task_failure) = publication.into_selected_system_task_install_parts();
-    let retained_zero_roots = std::cell::Cell::new(None);
+    let retained_zero_roots =
+        std::cell::Cell::<Option<NativeSelectedZeroRoots<'roots, 'owner>>>::new(None);
     let process_cell = std::cell::Cell::new(Some(process));
-    let admit = |admission| {
-        let process = process_cell
-            .take()
-            .expect("one native inbox installation admits roots at most once");
-        let (mut roots, zero, refresh) =
-            admit_native_selected_process_roots(process, state, store, holder, admission)
-                .map_err(|_| ())?;
-        roots.retain_post_rewrite(refresh);
-        retained_zero_roots.set(Some(zero));
-        Ok::<_, ()>(roots)
-    };
     let reserve_fragment_slot = || {
         let result = if let Some(mut zero_roots) = retained_zero_roots.take() {
             let result = zero_roots.try_reserve_next_inbox_fragment_slot();
             retained_zero_roots.set(Some(zero_roots));
             result
         } else {
-            let mut process = process_cell
+            let process = process_cell
                 .take()
                 .expect("Fragment placement retains an inbox reservation authority");
             let result = process.try_reserve_next_inbox_fragment_slot();
@@ -1593,6 +1613,20 @@ pub(crate) fn install_native_selected_resident_inbox_publication<'roots, 'owner>
         };
         result.map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)
     };
+    macro_rules! admit {
+        () => {
+            |admission: &mut dreamvm_gc::ProcessRegionRootAdmission<'_>| {
+                admit_native_inbox_install_roots(
+                    &process_cell,
+                    &retained_zero_roots,
+                    state,
+                    store,
+                    holder,
+                    admission,
+                )
+            }
+        };
+    }
     macro_rules! install {
         ($publication:expr $(, $incoming:expr)?) => {
             $publication.install_for_scheduler_terminal(
@@ -1600,7 +1634,7 @@ pub(crate) fn install_native_selected_resident_inbox_publication<'roots, 'owner>
                 term_lease,
                 $($incoming,)?
                 atom_table,
-                admit,
+                admit!(),
             )
         };
     }
@@ -1611,7 +1645,7 @@ pub(crate) fn install_native_selected_resident_inbox_publication<'roots, 'owner>
                 term_lease,
                 $incoming,
                 atom_table,
-                admit,
+                admit!(),
                 reserve_fragment_slot,
             )
         };

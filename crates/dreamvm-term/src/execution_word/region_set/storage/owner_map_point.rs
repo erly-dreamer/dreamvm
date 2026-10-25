@@ -3022,14 +3022,14 @@ impl RegionSetOwner {
             let candidate = draft
                 .publish()
                 .map_err(map_map_update_point_relocation_rejection)?;
-            let binary_vheap = match baseline {
-                Some(baseline) => B5BinaryVHeapScan {
-                    young_words: baseline.young_binary_words,
-                    old_words: baseline.old_binary_words,
-                },
-                None => candidate
-                    .scan_binary_vheap(&rewritten_roots)
-                    .map_err(map_map_update_point_relocation_rejection)?,
+            let binary_vheap_words = match baseline {
+                Some(baseline) => (baseline.young_binary_words, baseline.old_binary_words),
+                None => {
+                    let scan = candidate
+                        .scan_binary_vheap(&rewritten_roots)
+                        .map_err(map_map_update_point_relocation_rejection)?;
+                    (scan.young_words, scan.old_words)
+                }
             };
             faults
                 .check(RelocationFaultPoint::AfterCandidateValidation)
@@ -3043,7 +3043,7 @@ impl RegionSetOwner {
                 candidate,
                 rewritten_roots,
                 result_root_ordinal: receipt.current_map_role,
-                binary_vheap_words: (binary_vheap.young_words, binary_vheap.old_words),
+                binary_vheap_words,
                 retirement,
                 allocation_words,
             });

@@ -175,6 +175,7 @@ fn literal_area_words(
         }
         let mut hamt_entries_to_push = None;
         let mut flat_map_children = None;
+        let mut native_children = None;
         let (own_words, fields) = if matches!(
             resolved.shape(),
             FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
@@ -221,6 +222,16 @@ fn literal_area_words(
                 ) => (3, 0),
                 _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
             }
+        } else if resolved.shape() == FragmentObjectShape::NativeRecord {
+            let record = backing.native_record_projection(resolved)?;
+            native_children = Some(record.physical_children);
+            (
+                u64::try_from(record.field_count())
+                    .ok()
+                    .and_then(|fields| fields.checked_add(2))
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+                record.physical_children.len(),
+            )
         } else if resolved.shape() == FragmentObjectShape::FlatMap {
             let map = backing.structural_map_projection(resolved)?;
             let pair_count = map.pair_count();
@@ -332,9 +343,13 @@ fn literal_area_words(
                 pending.push(Work::Object(root, keys_tuple));
             }
         } else {
+            let children = match native_children {
+                Some(children) => children,
+                None if fields != 0 => backing.object_fields(resolved)?,
+                None => &[],
+            };
             for index in (0..fields).rev() {
-                let field = *backing
-                    .object_fields(resolved)?
+                let field = *children
                     .get(index)
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                 match field.decode()? {
