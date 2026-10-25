@@ -72,11 +72,13 @@ use scope_build::CohortRootProjection;
 pub use scope_build::{
     OffVmOwnedTermBuildFailure, OffVmQualifiedOwnedTermBuildFailure,
     OffVmRecoverableOwnedTermBuildFailure, PreparedProcessRegionConsBuild,
+    PreparedProcessSameOwnerMessageConversion,
     PreparedProcessRegionRecordBuild, PreparedProcessRegionRootlessPidBuild,
     PreparedProcessRegionTermTailBuild, PreparedProcessRegionTermTailBuildTransfer,
     ProcessBuiltTerm, ProcessBuiltTermCohort, ProcessBuiltTermCohortIter,
     ProcessBuiltTupleProjectionRejection, ProcessDetachedReplyBuildFailure,
     ProcessGraphCopyCommitLoan, ProcessRecoverableOwnedTermBuildFailure,
+    ProcessSameOwnerMessageConversionAttempt, ProcessSameOwnerMessageConversionFailure,
     ProcessRecoverableOwnedTermInstallFailure, ProcessRegionConsBuildAttempt,
     ProcessRegionConsBuildFailure, ProcessRegionConsGrowthFailure,
     ProcessRegionFragmentInstallPreparationFailure, ProcessRegionMapUpdatePointAttempt,

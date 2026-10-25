@@ -2807,6 +2807,78 @@ fn drive_pending_system_task_id_slice(
     }
 }
 
+fn install_message_queue_data_conversion(
+    scope: RootScope<'_>,
+    root_plan: RootCountPlan,
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &dreamvm_term::SchedulerTermLease,
+    candidate: dreamvm_process::InboxMessageConversionCandidate,
+    pending: dreamvm_gc::PreparedProcessSameOwnerMessageConversion,
+) -> Option<(dreamvm_process::MessageQueueDataConversionStep, bool)> {
+    let RootScope {
+        process,
+        execution,
+        table,
+    } = scope;
+    let ProcessRootScope { process } = process;
+    let (payload_ordinal, label_ordinal) =
+        process.message_queue_data_conversion_root_ordinals(candidate)?;
+    // The short carrier loan reserves its actual attachment seat and counters,
+    // then ends before the complete inventory borrows those same root slots.
+    let prepared = process
+        .prepare_message_queue_data_conversion_candidate(candidate)?
+        .prepare_copy_commit(pending.fragment_words(), pending.requires_fragment_slot())
+        .ok()?;
+    let mut retained_zero_roots = None;
+    let installed = heap_scope.install_prepared_same_owner_message_conversion_with_inventory(
+        term_lease,
+        pending,
+        |admission| {
+            let scope = RootScope {
+                process: ProcessRootScope {
+                    process: &mut *process,
+                },
+                execution,
+                table,
+            };
+            let inventory = RootInventory::admit(scope, root_plan, admission).map_err(|_| ())?;
+            let root_map = inventory
+                .message_term_build_root_map(payload_ordinal, label_ordinal)
+                .map_err(|_| ())?;
+            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+            retained_zero_roots = Some(zero_roots);
+            Ok::<_, ()>((roots, root_map))
+        },
+    );
+    drop(retained_zero_roots);
+    let (built, _, _, retirement_incident) = installed.ok()?.into_parts();
+    let copied_words = built.fragment_words();
+    let (cohort, span) = built
+        .into_cohort_and_fragment_span()
+        .unwrap_or_else(|_| panic!("queue conversion returns its payload and optional label"));
+    let output_count = 1 + usize::from(label_ordinal.is_some());
+    assert_eq!(cohort.len(), output_count);
+    let mut outputs = [heap_scope.nil(); 2];
+    for (slot, output) in outputs.iter_mut().zip(cohort.into_values()) {
+        output.publish_into(slot);
+    }
+    // No Inbox mutation or yield occurs between preadmission and this terminal.
+    // Growth has rewritten the original row, so reacquiring it must succeed.
+    process
+        .prepare_message_queue_data_conversion_candidate(candidate)
+        .expect("the stopped queue copy retains its exact original row")
+        .commit_copy(
+            outputs[0],
+            label_ordinal.map(|_| outputs[1]),
+            span,
+            prepared,
+        );
+    Some((
+        process.commit_message_queue_data_conversion_candidate(candidate, copied_words),
+        retirement_incident,
+    ))
+}
+
 fn drive_deferred_message_slice(
     scope: RootScope<'_>,
     root_plan: RootCountPlan,
@@ -3145,6 +3217,18 @@ impl<'roots> RustHostRootInventory<'roots> {
 
     pub(crate) fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()> {
         self.scope.try_reserve_next_inbox_fragment_slot()
+    }
+
+    pub(crate) fn install_message_queue_data_conversion(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        candidate: dreamvm_process::InboxMessageConversionCandidate,
+        pending: dreamvm_gc::PreparedProcessSameOwnerMessageConversion,
+    ) -> Option<(dreamvm_process::MessageQueueDataConversionStep, bool)> {
+        install_message_queue_data_conversion(
+            self.scope, self.plan, heap_scope, term_lease, candidate, pending,
+        )
     }
 
     /// Drive one retained host-owned deferred-message placeholder.
@@ -3758,6 +3842,18 @@ impl<'roots> RunningRootInventory<'roots> {
             },
         )?;
         Ok(commit)
+    }
+
+    pub(crate) fn install_message_queue_data_conversion(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        candidate: dreamvm_process::InboxMessageConversionCandidate,
+        pending: dreamvm_gc::PreparedProcessSameOwnerMessageConversion,
+    ) -> Option<(dreamvm_process::MessageQueueDataConversionStep, bool)> {
+        install_message_queue_data_conversion(
+            self.scope, self.plan, heap_scope, term_lease, candidate, pending,
+        )
     }
 
     /// Drive one retained running or taskless deferred-message placeholder.

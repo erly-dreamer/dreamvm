@@ -166,6 +166,17 @@ independent execution tier and oracle.
 
 ## Remaining data-operation work
 
+The active map/literal cut is not yet an integrated candidate. Direct and
+literal-area semantic readers compile, but focused import controls expose
+remaining legacy descriptor-map serialization and materialization. Complete
+canonical Fragment transport and remove those live producers with their
+consumers. Queue conversion also needs capacity growth under complete roots
+and exact shared signal-cost settlement; a fitting-only copy that retries
+forever on a capacity miss is incomplete. Retained message-fragment custody
+passes focused GC collection and observation controls, including unreachable
+attached direct and cold allocations. These checks do not establish
+young-only traversal or qualify the complete runtime cut.
+
 [S5](../design/s5-bounded-data-operations.md) and proposed
 [ADR 0063](../decisions/0063-bounded-data-operations.md) retain these outcomes:
 

@@ -323,6 +323,10 @@ one PID, dictionary, mailbox and resource owner for interpreted same-pid calls.
 Only one Rust/BEAM continuation executes at a time. Thread receive/probe keeps
 its original OS thread and pool permit. Fiber parks its actual coroutine and
 boot Task under complete roots and resumes on the original scheduler thread.
+If a Fiber's BEAM child returns with an ordered mailbox-mode conversion still
+pending, Service retains that Task and its one result until the marker retires.
+Signal and system-task work runs with the child's complete moving roots before
+the opaque Fiber resumes. Fatal exit and VM close can retire the parked caller.
 Cancellation, panic, future drop and VM stop retire the original body through
 the common terminal authority.
 

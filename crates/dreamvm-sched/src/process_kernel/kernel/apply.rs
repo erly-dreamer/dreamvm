@@ -1006,17 +1006,54 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    pub(crate) fn has_settled_fiber_apply_return(&self, pid: &DreamPid) -> bool {
+        self.with_beam_task(pid, |task| {
+            task.process_apply_parent.as_ref().is_some_and(|parent| {
+                matches!(&parent[0].home, crate::task::ProcessApplyHome::Fiber { .. })
+                    && matches!(
+                        &parent[0].result,
+                        Some(crate::task::ProcessApplySettlement::Returned(_))
+                    )
+            })
+        })
+        .unwrap_or(false)
+    }
+
+    #[cfg(feature = "beam")]
     pub(crate) fn restore_process_apply_parent(&mut self, pid: &DreamPid) -> bool {
-        let Ok(Some(Some((rust_parent, uncaught)))) = self.residents.with_beam_task(pid, |task| {
-            let parent = &task.process_apply_parent.as_ref()?[0];
-            let result = parent.result.as_ref()?;
-            let rust_parent = parent.rust_home_key().is_some();
-            let uncaught = matches!(result, crate::task::ProcessApplySettlement::Terminal { .. })
-                && task.original_rust_apply_parent().is_some();
-            Some((rust_parent, uncaught))
-        }) else {
+        let Ok(Some(Some((rust_parent, uncaught, fiber_returned)))) =
+            self.residents.with_beam_task(pid, |task| {
+                let parent = &task.process_apply_parent.as_ref()?[0];
+                let result = parent.result.as_ref()?;
+                let rust_parent = parent.rust_home_key().is_some();
+                let uncaught =
+                    matches!(result, crate::task::ProcessApplySettlement::Terminal { .. })
+                        && task.original_rust_apply_parent().is_some();
+                let fiber_returned =
+                    matches!(&parent.home, crate::task::ProcessApplyHome::Fiber { .. })
+                        && matches!(result, crate::task::ProcessApplySettlement::Returned(_));
+                Some((rust_parent, uncaught, fiber_returned))
+            })
+        else {
             return false;
         };
+        if fiber_returned
+            && self
+                .with_resident(
+                    pid,
+                    dreamvm_process::Process::has_pending_message_queue_data_conversion,
+                )
+                .unwrap_or(false)
+        {
+            // The completed child and its parked boot Task remain the complete
+            // root authority until the original ordered marker retires.
+            // Store reserves a Service index seat for every live resident at
+            // birth. A parked Fiber ancestor also prevents home migration, so
+            // this existing PID can nominate without fresh index allocation.
+            self.nominate_pending_resident_service(pid, 0, dreamvm_timer::now_ms())
+                .expect("a settled Fiber apply retains its original Service seat");
+            return true;
+        }
         if uncaught {
             if !self.advance_native_crash_report(pid).0 {
                 self.nominate_pending_resident_service(pid, 0, dreamvm_timer::now_ms())

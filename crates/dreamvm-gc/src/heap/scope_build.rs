@@ -727,7 +727,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         payload: ExecutionWord,
         label: Option<ExecutionWord>,
-        callback: impl for<'loan> FnOnce(Option<ProcessGraphCopyCommitLoan<'loan>>) -> R,
+        callback: impl for<'loan> FnOnce(ProcessSameOwnerMessageConversionAttempt<'loan>) -> R,
     ) -> Result<R, RegionSetTermBuildRejection> {
         if self.is_encode_fenced() {
             self.region
@@ -744,19 +744,108 @@ impl ProcessTermScope<'_> {
         } = &mut *self.policy;
         self.region
             .owner_mut()
-            .with_prepared_same_owner_message_conversion(
-                lease,
-                payload,
-                label,
-                base,
-                |loan| {
-                    callback(loan.map(|term| ProcessGraphCopyCommitLoan {
+            .with_prepared_same_owner_message_conversion(lease, payload, label, base, |attempt| {
+                callback(match attempt {
+                    dreamvm_term::RegionSetSameOwnerMessageConversionAttempt::Fit(term) => {
+                        ProcessSameOwnerMessageConversionAttempt::Fit(ProcessGraphCopyCommitLoan {
+                            term,
+                            committed_allocation_words,
+                            binary_vheap_policy,
+                        })
+                    }
+                    dreamvm_term::RegionSetSameOwnerMessageConversionAttempt::NeedsInventory(
                         term,
-                        committed_allocation_words,
-                        binary_vheap_policy,
-                    }))
-                },
+                    ) => ProcessSameOwnerMessageConversionAttempt::NeedsInventory(
+                        PreparedProcessSameOwnerMessageConversion { term },
+                    ),
+                })
+            })
+    }
+
+    /// Install a queue conversion's already expanded miss with complete
+    /// process roots. The inventory callback runs only on this capacity miss.
+    /// All replacement storage and the attached Fragment span are staged
+    /// before the owner and any root slot changes.
+    #[doc(hidden)]
+    pub fn install_prepared_same_owner_message_conversion_with_inventory<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        pending: PreparedProcessSameOwnerMessageConversion,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, dreamvm_term::TermBuildRootMap),
+            InventoryError,
+        >,
+    ) -> Result<
+        ProcessRegionTermBuildCommit,
+        ProcessSameOwnerMessageConversionFailure<InventoryError>,
+    > {
+        if self.is_encode_fenced() {
+            return Err(ProcessSameOwnerMessageConversionFailure::Build(
+                RegionSetTermBuildRejection::EncodeFenced,
+            ));
+        }
+        let identity = self
+            .region
+            .owner()
+            .root_scan_identity(lease)
+            .map_err(|rejection| {
+                ProcessSameOwnerMessageConversionFailure::Build(
+                    RegionSetTermBuildRejection::TermDomain(rejection),
+                )
+            })?;
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity.clone());
+        let (mut roots, root_map) =
+            build(&mut admission).map_err(ProcessSameOwnerMessageConversionFailure::Inventory)?;
+        drop(admission);
+        let complete_root_count = roots.len();
+        let root_words = self
+            .region
+            .owner()
+            .combine_complete_roots_and_pins(
+                &identity,
+                complete_root_count,
+                roots.iter().copied(),
+                Vec::new(),
             )
+            .map_err(ProcessSameOwnerMessageConversionFailure::Roots)?;
+        let base = self.policy.region_set_binary_vheap_base();
+        let commit = self
+            .region
+            .owner_mut()
+            .install_prepared_same_owner_message_conversion_growing(
+                lease,
+                root_words,
+                root_map,
+                base,
+                pending.term,
+            )
+            .map_err(ProcessSameOwnerMessageConversionFailure::Build)?;
+        let rewritten = commit
+            .rewritten_existing_roots
+            .as_ref()
+            .expect("a capacity-missed queue copy rewrites its complete roots");
+        roots.publish_rewritten(self.region.owner(), lease, rewritten);
+        self.policy
+            .account_constructed_words(commit.allocation_words);
+        self.policy.settle_region_set_binary_usage(
+            commit.replacement_young_binary_words,
+            commit.replacement_old_binary_words,
+        );
+        Ok(ProcessRegionTermBuildCommit {
+            built_result: ProcessBuiltTerm {
+                fragment_words: commit.fragment_words,
+                fragment_span: commit.fragment_span,
+                cohort_outputs: commit.cohort_outputs,
+                word: commit.exported_root,
+                _thread_bound: core::marker::PhantomData,
+            },
+            constructed_objects: commit.constructed_objects,
+            constructed_words: commit.constructed_words,
+            retirement_incident: commit.retirement_incident,
+        })
     }
 
     /// Append one cons into vacant young capacity, if it fits.
@@ -1867,6 +1956,15 @@ pub enum ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError> 
     Inventory(InventoryError),
     /// Root-value scratch allocation failed before builder construction.
     RootScratchAllocationFailure,
+}
+
+/// Refusal before a same-owner message copy publishes its grown candidate.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessSameOwnerMessageConversionFailure<InventoryError> {
+    Inventory(InventoryError),
+    Roots(dreamvm_term::RegionSetPinnedTermBatchRejection),
+    Build(RegionSetTermBuildRejection),
 }
 
 /// Preparation failure for a callback-complete rootless term build.
@@ -3369,6 +3467,33 @@ pub struct ProcessGraphCopyCommitLoan<'a> {
     term: dreamvm_term::RegionSetGraphCopyCommitLoan<'a>,
     committed_allocation_words: &'a mut u64,
     binary_vheap_policy: &'a mut ProcessBinaryVHeapPolicy,
+}
+
+/// One same-owner queue conversion under its original process heap loan.
+#[doc(hidden)]
+pub enum ProcessSameOwnerMessageConversionAttempt<'a> {
+    Fit(ProcessGraphCopyCommitLoan<'a>),
+    NeedsInventory(PreparedProcessSameOwnerMessageConversion),
+}
+
+/// Opaque expanded copy held only until the original candidate's complete
+/// root inventory and carrier admission have joined the same transaction.
+#[doc(hidden)]
+#[must_use = "the original message remains unchanged until this copy installs or retires"]
+pub struct PreparedProcessSameOwnerMessageConversion {
+    term: dreamvm_term::PreparedRegionSetSameOwnerMessageConversion,
+}
+
+impl PreparedProcessSameOwnerMessageConversion {
+    #[doc(hidden)]
+    pub fn fragment_words(&self) -> usize {
+        self.term.fragment_words()
+    }
+
+    #[doc(hidden)]
+    pub fn requires_fragment_slot(&self) -> bool {
+        self.term.requires_fragment_slot()
+    }
 }
 
 impl ProcessGraphCopyCommitLoan<'_> {

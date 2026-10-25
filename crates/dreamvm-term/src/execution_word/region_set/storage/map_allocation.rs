@@ -91,6 +91,18 @@ impl DirectHamtRouteLayout {
     pub(super) const fn physical_words(&self) -> usize {
         self.0.physical_words
     }
+
+    pub(super) const fn semantic_words(&self) -> u64 {
+        self.0.semantic_words
+    }
+
+    pub(super) const fn head_offset(&self) -> usize {
+        self.0.head_offset
+    }
+
+    pub(super) fn starts(&self) -> &[HamtRouteStart] {
+        &self.0.starts
+    }
 }
 
 /// Build one complete direct HAMT from canonically ordered public pairs.

@@ -654,8 +654,12 @@ allocations no longer reachable from a payload. Retained off-heap and
 signal-held cohorts keep Fresh Fragment placement outside the mature prefix;
 ordinary on-heap and matched cohorts follow actual incorporation. Replacement
 receipts publish through the original carrier seats with the collection commit.
-The lower collector and joined runtime paths still require qualification;
-ordered queue-mode conversion and complete map/cold accounting remain open.
+Focused controls cover repeated Minor, Full and Hibernate with attached tuple
+and float allocations unreachable from a message payload, followed by exact
+observation through the refreshed original carrier. Direct callers without a
+sealed placement inventory retain their supplied range exclusion. The complete
+runtime cut remains unqualified; ordered queue-mode conversion and complete
+map/cold accounting remain open.
 
 The observation's young survivor length comes from the committed stock,
 including the original direct mature prefix and selected cold survivor slots.
@@ -1192,6 +1196,14 @@ through the same prepared tail; ordinary graph copying retains its aliases.
 Off-heap message purpose remains explicit without an on-heap fit receipt.
 Unsupported message families retain the original detached path. This boundary
 does not establish complete cold, literal or zero-word identity copy geometry.
+
+Queued same-owner on-heap to Fragment conversion uses that lexical copy on a
+fit. On a miss, its already expanded payload and separate label stay in an
+opaque pending copy while the scheduler admits its complete Process and Task
+roots. GC asks Term to stage one grown owner, including the Fragment span,
+before a single swap. It then publishes every rewritten root and the normal
+binary and construction accounting; the preadmitted Inbox carrier receives
+the copied cohort afterward without another fallible heap operation.
 
 The existing ProcessTermScope cons and tuple writers also serve ordinary inline
 dispatch through ProcessTermContext. Their canonical nonmoving preparation,

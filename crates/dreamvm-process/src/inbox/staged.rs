@@ -779,6 +779,7 @@ impl StagedSignalKind {
                 let _: &crate::LiteralReleaseCompletionReceipt = completion;
             }
             Self::LiteralReleaseContinuation => {}
+            Self::MessageQueueDataConversionContinuation => {}
 
             Self::IntrospectRequest {
                 items,

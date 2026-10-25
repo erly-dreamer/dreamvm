@@ -1319,6 +1319,45 @@ impl Scheduler {
             return complete;
         }
 
+        if self.kernel.has_settled_fiber_apply_return(pid) {
+            // The original child has returned, but its boot Task still roots
+            // the Fiber while the ordered queue-mode marker needs a moving
+            // copy. Service that prefix before restoring the opaque future.
+            if self
+                .kernel
+                .with_resident(pid, |process| {
+                    process.has_pending_signals()
+                        || process.has_pending_message_queue_data_conversion()
+                })
+                .unwrap_or(false)
+            {
+                match self.fold_parked_signals_with_progress(pid, service_progress) {
+                    ParkedFoldOutcome::Drained => {}
+                    ParkedFoldOutcome::Yielded | ParkedFoldOutcome::BudgetYield => return false,
+                    ParkedFoldOutcome::Terminated => return true,
+                }
+            }
+            if self
+                .kernel
+                .with_resident(
+                    pid,
+                    dreamvm_process::Process::has_pending_message_queue_data_conversion,
+                )
+                .unwrap_or(false)
+            {
+                return false;
+            }
+            if !self.service_selected_parked_system_tasks(pid, service_progress) {
+                return false;
+            }
+            if self.kernel.resident_has_pending_owner_exit(pid)
+                || !self.kernel.resident_is_alive(pid)
+            {
+                return true;
+            }
+            return self.kernel.restore_process_apply_parent(pid);
+        }
+
         // A fiber remains trap-parked while it waits. Message, DOWN, and
         // timer producers use the ordinary wakeup queue, but waking a
         // fiber means publishing its trap for one readiness check, not
@@ -2758,9 +2797,7 @@ impl Scheduler {
                 progress,
                 limit,
             );
-            if let crate::process_kernel::SelectedSignalDrainOutcome::BudgetYield =
-                signal_outcome
-            {
+            if let crate::process_kernel::SelectedSignalDrainOutcome::BudgetYield = signal_outcome {
                 self.settle_parked_signal_count_units(pid);
                 return ParkedFoldOutcome::BudgetYield;
             }

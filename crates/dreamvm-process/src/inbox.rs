@@ -238,19 +238,34 @@ pub enum InboxLiteralMessageCarrier<'roots> {
 #[doc(hidden)]
 pub struct InboxMessageConversionCandidate {
     /// Original append-only source lane.
-    pub lane: dreamvm_term::RegionSetLiteralMessageLane,
+    pub(crate) lane: dreamvm_term::RegionSetLiteralMessageLane,
     /// Stable publication epoch and deferred-part ordinal.
-    pub ordinal: dreamvm_term::RegionSetLiteralMessageOrdinal,
-    /// Payload index in the Process message root category.
-    pub payload_root_index: usize,
-    /// Live label index in the corresponding Process label category.
-    pub label_root_index: Option<usize>,
+    pub(crate) ordinal: dreamvm_term::RegionSetLiteralMessageOrdinal,
+    /// Checked physical row hint in the source lane. The cursor validates the
+    /// preceding stable ordinal before reusing it after a retry or yield.
+    pub(crate) row_index: usize,
+    /// Positions after the already exhausted earlier lanes and this row.
+    pub(crate) next_lane_positions: [usize; 3],
     /// Placement committed when the message entered this inbox.
-    pub data_mode: InboxMessageDataMode,
+    pub(crate) data_mode: InboxMessageDataMode,
     /// Same-owner arrival slots are visible roots before installation. Such
     /// a row must be awaited rather than copied until its original publication
     /// installs the source value or retires the reservation.
-    pub installed: bool,
+    pub(crate) installed: bool,
+}
+
+impl InboxMessageConversionCandidate {
+    /// The original source lane, for exact scheduler-side revalidation.
+    #[doc(hidden)]
+    pub const fn lane(&self) -> dreamvm_term::RegionSetLiteralMessageLane {
+        self.lane
+    }
+
+    /// The original publication identity, for exact scheduler-side revalidation.
+    #[doc(hidden)]
+    pub const fn ordinal(&self) -> dreamvm_term::RegionSetLiteralMessageOrdinal {
+        self.ordinal
+    }
 }
 
 /// One installed on-heap message held in its original Inbox row while its
@@ -266,9 +281,9 @@ pub struct PreparedInboxMessageQueueDataConversion<'inbox> {
     fragment_words: &'inbox mut u32,
     data_mode: &'inbox mut InboxMessageDataMode,
     queued_fragment_words: &'inbox mut u32,
+    queued_fragment_span_count: &'inbox mut usize,
     queued_on_heap_fragment_words: &'inbox mut u32,
     matched_fragments: &'inbox mut Vec<InboxFragmentSpan>,
-    queued_fragment_spans: usize,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -278,6 +293,7 @@ pub struct PreparedInboxMessageQueueDataConversion<'inbox> {
 pub struct PreparedInboxMessageQueueDataConversionCommit {
     fragment_words: u32,
     queued_fragment_words: u32,
+    queued_fragment_span_count: usize,
 }
 
 impl PreparedInboxMessageQueueDataConversion<'_> {
@@ -338,12 +354,19 @@ impl PreparedInboxMessageQueueDataConversion<'_> {
             .checked_add(fragment_words)
             .ok_or(())?;
         if has_fragment_span {
-            let required = self.queued_fragment_spans.checked_add(1).ok_or(())?;
+            let required = self
+                .queued_fragment_span_count
+                .checked_add(1)
+                .ok_or(())?;
             self.matched_fragments.try_reserve(required).map_err(|_| ())?;
         }
         Ok(PreparedInboxMessageQueueDataConversionCommit {
             fragment_words,
             queued_fragment_words,
+            queued_fragment_span_count: self
+                .queued_fragment_span_count
+                .checked_add(usize::from(has_fragment_span))
+                .ok_or(())?,
         })
     }
 
@@ -368,6 +391,7 @@ impl PreparedInboxMessageQueueDataConversion<'_> {
         *self.fragment_span = fragment_span;
         *self.fragment_words = prepared.fragment_words;
         *self.queued_fragment_words = prepared.queued_fragment_words;
+        *self.queued_fragment_span_count = prepared.queued_fragment_span_count;
         *self.data_mode = InboxMessageDataMode::OffHeap;
     }
 }
@@ -1567,6 +1591,9 @@ pub struct Inbox {
     queued_on_heap_fragment_words: u32,
     /// Fragment words of all messages currently waiting in the inbox.
     queued_fragment_words: u32,
+    /// Exact number of queued carriers that can later move into the
+    /// preadmitted matched-fragment vector.
+    queued_fragment_span_count: usize,
     /// Selective receive marker table (OTP parity optimization), lazily boxed on first non-empty reservation.
     recv_markers: Option<RecvMarkerTableBox>,
 }
@@ -1646,23 +1673,29 @@ impl Inbox {
         self.received_fragment_words = words;
     }
 
-    /// A collection absorbs every received fragment and every queued fragment
-    /// published in on-heap mode. Queued off-heap fragments remain preserved
-    /// outside the heap according to their own publication mode.
+    /// A collection absorbs received fragments and every queued fragment whose
+    /// committed mode is on heap. When the latest request is on heap, queued
+    /// off-heap fragments are incorporated as well. Uninstalled same-owner
+    /// arrivals keep their captured mode because they have no committed heap
+    /// allocation yet.
     #[doc(hidden)]
-    pub fn collection_completed(&mut self) {
+    pub fn collection_completed(&mut self, requested_off_heap: bool) {
         self.received_fragment_words = 0;
         self.matched_fragments.clear();
         self.queued_fragment_words = 0;
         self.queued_on_heap_fragment_words = 0;
         for slot in &mut self.same_owner_arrivals {
-            if slot.is_installed() && slot.data_mode == InboxMessageDataMode::OffHeap {
-                self.queued_fragment_words = self
-                    .queued_fragment_words
-                    .saturating_add(slot.fragment_words);
-            } else if slot.data_mode == InboxMessageDataMode::OnHeap {
+            if !slot.is_installed() || slot.payload.is_none() {
+                continue;
+            }
+            if slot.data_mode == InboxMessageDataMode::OffHeap && requested_off_heap {
+                self.queued_fragment_words = self.queued_fragment_words.saturating_add(
+                    slot.fragment_words,
+                );
+            } else {
                 slot.fragment_words = 0;
                 slot.fragment_span = None;
+                slot.data_mode = InboxMessageDataMode::OnHeap;
             }
         }
         for entry in self
@@ -1677,15 +1710,17 @@ impl Inbox {
                 ..
             } = entry
             {
-                if *data_mode == InboxMessageDataMode::OnHeap {
-                    *fragment_words = 0;
-                    *fragment_span = None;
-                } else {
+                if *data_mode == InboxMessageDataMode::OffHeap && requested_off_heap {
                     self.queued_fragment_words =
                         self.queued_fragment_words.saturating_add(*fragment_words);
+                } else {
+                    *fragment_words = 0;
+                    *fragment_span = None;
+                    *data_mode = InboxMessageDataMode::OnHeap;
                 }
             }
         }
+        self.queued_fragment_span_count = self.literal_area_fragment_span_counts().0;
     }
 
     fn retain_matched_fragment(
@@ -1732,12 +1767,19 @@ impl Inbox {
             matched_fragments: Vec::new(),
             queued_on_heap_fragment_words: 0,
             queued_fragment_words: 0,
+            queued_fragment_span_count: 0,
             recv_markers: None,
         }
     }
 
     fn add_queued_fragment_words(&mut self, words: u32, data_mode: InboxMessageDataMode) {
         self.queued_fragment_words = self.queued_fragment_words.saturating_add(words);
+        if words != 0 {
+            self.queued_fragment_span_count = self
+                .queued_fragment_span_count
+                .checked_add(1)
+                .expect("queued fragment count fits the Inbox length");
+        }
         if data_mode == InboxMessageDataMode::OnHeap {
             self.queued_on_heap_fragment_words =
                 self.queued_on_heap_fragment_words.saturating_add(words);
@@ -1746,6 +1788,12 @@ impl Inbox {
 
     fn remove_queued_fragment_words(&mut self, words: u32, data_mode: InboxMessageDataMode) {
         self.queued_fragment_words = self.queued_fragment_words.saturating_sub(words);
+        if words != 0 {
+            self.queued_fragment_span_count = self
+                .queued_fragment_span_count
+                .checked_sub(1)
+                .expect("queued fragment count tracks attached Inbox rows");
+        }
         if data_mode == InboxMessageDataMode::OnHeap {
             self.queued_on_heap_fragment_words =
                 self.queued_on_heap_fragment_words.saturating_sub(words);
@@ -2587,6 +2635,13 @@ impl Inbox {
         })
     }
 
+    fn message_queue_data_conversion_continuation_index(&self) -> Option<usize> {
+        self.entries.iter().position(|entry| {
+            matches!(entry, InboxEntry::Signal(signal)
+                if matches!(signal.as_ref(), Signal::MessageQueueDataConversionContinuation))
+        })
+    }
+
     #[doc(hidden)]
     pub(crate) fn literal_release_has_following_otp_entry(
         &self,
@@ -2625,6 +2680,51 @@ impl Inbox {
         let mut priority_successor = false;
         self.visit_message_root_cohorts(|lane, ordinal, _, _, _| {
             if lane == Lane::Priority && after_frontier(1, ordinal) {
+                priority_successor = true;
+            }
+        });
+        priority_successor
+    }
+
+    /// Whether the queue conversion marker has an OTP queue entry after its
+    /// original position. Separate message lanes use the cutoff captured when
+    /// the marker was accepted, while the ordinary Inbox lane uses the live
+    /// physical suffix after the retained signal.
+    #[doc(hidden)]
+    pub(crate) fn message_queue_data_conversion_has_following_otp_entry(
+        &self,
+        acceptance_frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+    ) -> bool {
+        use dreamvm_term::{RegionSetLiteralMessageLane as Lane, RegionSetLiteralMessageOrdinal};
+
+        let Some(anchor) = self.message_queue_data_conversion_continuation_index() else {
+            panic!("the pending queue conversion retains its original Inbox marker");
+        };
+        if self.entries.iter().skip(anchor + 1).any(|entry| match entry {
+            InboxEntry::Message { .. } => true,
+            InboxEntry::Signal(signal) => {
+                matches!(signal.as_ref(), Signal::DeferredMessage { .. })
+                    || signal.is_otp_message_queue_entry()
+            }
+        }) {
+            return true;
+        }
+
+        let after_acceptance = |lane: usize, ordinal: RegionSetLiteralMessageOrdinal| {
+            acceptance_frontier[lane].is_none_or(|cutoff| {
+                ordinal.sequence() > cutoff.sequence()
+                    || (ordinal.sequence() == cutoff.sequence() && ordinal.part() > cutoff.part())
+            })
+        };
+        if self.same_owner_arrivals.iter().any(|arrival| {
+            after_acceptance(0, RegionSetLiteralMessageOrdinal::new(arrival.ordinal(), 0))
+        }) {
+            return true;
+        }
+
+        let mut priority_successor = false;
+        self.visit_message_root_cohorts(|lane, ordinal, _, _, _| {
+            if lane == Lane::Priority && after_acceptance(1, ordinal) {
                 priority_successor = true;
             }
         });
@@ -2775,6 +2875,23 @@ impl Inbox {
         frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
         cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
     ) -> Option<InboxMessageConversionCandidate> {
+        self.next_message_queue_conversion_candidate_from_positions(
+            frontier,
+            cursors,
+            [0; 3],
+        )
+    }
+
+    /// Select from ephemeral row hints. Before reusing a hint, the method
+    /// validates the row immediately before it against the stable cursor and
+    /// reseeks from the lane start if a removal or insertion invalidated it.
+    #[doc(hidden)]
+    pub fn next_message_queue_conversion_candidate_from_positions(
+        &self,
+        frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+        cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+        positions: [usize; 3],
+    ) -> Option<InboxMessageConversionCandidate> {
         use dreamvm_term::{RegionSetLiteralMessageLane as Lane, RegionSetLiteralMessageOrdinal};
 
         fn lane_index(lane: Lane) -> usize {
@@ -2785,7 +2902,7 @@ impl Inbox {
             }
         }
 
-        fn is_after(
+        fn after(
             candidate: RegionSetLiteralMessageOrdinal,
             prior: RegionSetLiteralMessageOrdinal,
         ) -> bool {
@@ -2793,7 +2910,7 @@ impl Inbox {
                 || (candidate.sequence() == prior.sequence() && candidate.part() > prior.part())
         }
 
-        fn is_at_or_before(
+        fn within(
             candidate: RegionSetLiteralMessageOrdinal,
             cutoff: RegionSetLiteralMessageOrdinal,
         ) -> bool {
@@ -2801,41 +2918,212 @@ impl Inbox {
                 || (candidate.sequence() == cutoff.sequence() && candidate.part() <= cutoff.part())
         }
 
-        let mut selected = None;
-        self.visit_message_root_cohorts_with_data_mode(
-            |lane,
-             ordinal,
-             payload_root_index,
-             label_root_index,
-             _,
-             data_mode,
-             installed| {
-                let index = lane_index(lane);
-                let Some(cutoff) = frontier[index] else {
-                    return;
-                };
-                if !is_at_or_before(ordinal, cutoff)
-                    || cursors[index].is_some_and(|cursor| !is_after(ordinal, cursor))
-                {
-                    return;
+        fn row_matches(
+            entries: &VecDeque<InboxEntry>,
+            row_index: usize,
+            ordinal: RegionSetLiteralMessageOrdinal,
+        ) -> bool {
+            if ordinal.part() == 0 {
+                return matches!(
+                    entries.get(row_index),
+                    Some(InboxEntry::Message {
+                        publication_epoch: Some(epoch),
+                        ..
+                    }) if epoch.get() == ordinal.sequence()
+                ) || (ordinal.sequence() == 0
+                    && matches!(
+                        entries.get(row_index),
+                        Some(InboxEntry::Message {
+                            publication_epoch: None,
+                            ..
+                        })
+                    ));
+            }
+            let Ok(part) = usize::try_from(ordinal.part()) else {
+                return false;
+            };
+            let Some(base) = row_index.checked_sub(part) else {
+                return false;
+            };
+            let base_matches = if ordinal.sequence() == 0 {
+                matches!(
+                    entries.get(base),
+                    Some(InboxEntry::Message {
+                        publication_epoch: None,
+                        ..
+                    })
+                ) && (base == 0 || matches!(entries.get(base - 1), Some(InboxEntry::Signal(_))))
+            } else {
+                matches!(
+                    entries.get(base),
+                    Some(InboxEntry::Message {
+                        publication_epoch: Some(epoch),
+                        ..
+                    }) if epoch.get() == ordinal.sequence()
+                )
+            };
+            base_matches && matches!(
+                entries.get(row_index),
+                Some(InboxEntry::Message {
+                    publication_epoch: None,
+                    ..
+                })
+            )
+        }
+
+        let mut scan_positions = positions;
+        if scan_positions[0] != usize::MAX
+            && let Some(cursor) = cursors[0]
+        {
+            let valid = scan_positions[0] != 0
+                && scan_positions[0] != usize::MAX
+                && self.same_owner_arrivals
+                    .get(scan_positions[0].saturating_sub(1))
+                    .is_some_and(|arrival| {
+                        arrival.ordinal() == cursor.sequence() && cursor.part() == 0
+                    });
+            if !valid {
+                scan_positions[0] = 0;
+            }
+        } else if scan_positions[0] != usize::MAX {
+            scan_positions[0] = 0;
+        }
+        let mut next_positions = scan_positions;
+        if scan_positions[0] != usize::MAX && let Some(cutoff) = frontier[0] {
+            for row_index in scan_positions[0].min(self.same_owner_arrivals.len())
+                ..self.same_owner_arrivals.len()
+            {
+                let arrival = &self.same_owner_arrivals[row_index];
+                if arrival.payload.is_none() {
+                    continue;
                 }
-                let candidate = InboxMessageConversionCandidate {
+                let ordinal = RegionSetLiteralMessageOrdinal::new(arrival.ordinal(), 0);
+                if !within(ordinal, cutoff) {
+                    break;
+                }
+                if cursors[0].is_some_and(|cursor| !after(ordinal, cursor)) {
+                    continue;
+                }
+                next_positions[0] = row_index;
+                return Some(InboxMessageConversionCandidate {
+                    lane: Lane::SameOwner,
+                    ordinal,
+                    row_index,
+                    next_lane_positions: next_positions,
+                    data_mode: arrival.data_mode,
+                    installed: arrival.is_installed(),
+                });
+            }
+        }
+        if scan_positions[0] != usize::MAX {
+            next_positions[0] = usize::MAX;
+        }
+
+        for (lane, lane_entries) in [
+            (Lane::Priority, &self.priority_messages),
+            (Lane::Ordinary, &self.entries),
+        ] {
+            let lane_index = lane_index(lane);
+            if scan_positions[lane_index] == usize::MAX {
+                continue;
+            }
+            if let Some(cursor) = cursors[lane_index] {
+                let valid = scan_positions[lane_index] != 0
+                    && row_matches(
+                        lane_entries,
+                        scan_positions[lane_index].saturating_sub(1),
+                        cursor,
+                    );
+                if !valid {
+                    scan_positions[lane_index] = 0;
+                    next_positions[lane_index] = 0;
+                }
+            } else {
+                scan_positions[lane_index] = 0;
+                next_positions[lane_index] = 0;
+            }
+            let Some(cutoff) = frontier[lane_index] else {
+                next_positions[lane_index] = usize::MAX;
+                continue;
+            };
+            let start = scan_positions[lane_index].min(lane_entries.len());
+            let mut previous = if start == 0 { None } else { cursors[lane_index] };
+            let mut next_part = previous
+                .and_then(|ordinal| ordinal.part().checked_add(1))
+                .unwrap_or(0);
+            for (row_index, entry) in lane_entries.iter().enumerate().skip(start) {
+                let (publication_epoch, data_mode) = match entry {
+                    InboxEntry::Message {
+                        publication_epoch,
+                        data_mode,
+                        ..
+                    } => (publication_epoch, *data_mode),
+                    InboxEntry::Signal(_) => {
+                        previous = None;
+                        next_part = 0;
+                        continue;
+                    }
+                };
+                let sequence = publication_epoch.map_or_else(
+                    || previous.map_or(0, RegionSetLiteralMessageOrdinal::sequence),
+                    NonZeroU64::get,
+                );
+                let part = if publication_epoch.is_some() {
+                    previous = Some(RegionSetLiteralMessageOrdinal::new(sequence, 0));
+                    next_part = 1;
+                    0
+                } else {
+                    let part = next_part;
+                    let Some(after_part) = part.checked_add(1) else {
+                        next_positions[lane_index] = usize::MAX;
+                        break;
+                    };
+                    next_part = after_part;
+                    previous = Some(RegionSetLiteralMessageOrdinal::new(sequence, part));
+                    part
+                };
+                let ordinal = RegionSetLiteralMessageOrdinal::new(sequence, part);
+                if !within(ordinal, cutoff) {
+                    continue;
+                }
+                if cursors[lane_index].is_some_and(|cursor| !after(ordinal, cursor)) {
+                    continue;
+                }
+                next_positions[lane_index] = row_index;
+                return Some(InboxMessageConversionCandidate {
                     lane,
                     ordinal,
-                    payload_root_index,
-                    label_root_index,
+                    row_index,
+                    next_lane_positions: next_positions,
                     data_mode,
-                    installed,
-                };
-                if selected.is_none_or(|prior: InboxMessageConversionCandidate| {
-                    lane_index(prior.lane) > index
-                        || (lane_index(prior.lane) == index && is_after(prior.ordinal, ordinal))
-                }) {
-                    selected = Some(candidate);
+                    installed: true,
+                });
+            }
+            if next_positions[lane_index] == scan_positions[lane_index] {
+                next_positions[lane_index] = usize::MAX;
+            }
+        }
+        None
+    }
+
+    /// Resolve global root ordinals only for the complete-root growth path.
+    /// Fitting copies use the candidate's lane identity and row hint directly.
+    #[doc(hidden)]
+    pub fn message_queue_conversion_root_ordinals(
+        &self,
+        candidate: InboxMessageConversionCandidate,
+    ) -> Option<(usize, Option<usize>)> {
+        let mut result = None;
+        self.visit_message_root_cohorts_with_data_mode(
+            |lane, ordinal, payload, label, _, mode, installed| {
+                if lane == candidate.lane && ordinal == candidate.ordinal {
+                    if mode == InboxMessageDataMode::OnHeap && installed {
+                        result = Some((payload, label));
+                    }
                 }
             },
         );
-        selected
+        result
     }
 
     /// Borrow the installed on-heap source and its exact carrier row for one
@@ -2854,33 +3142,31 @@ impl Inbox {
         if !candidate.installed || candidate.data_mode != InboxMessageDataMode::OnHeap {
             return None;
         }
-        let queued_fragment_spans = self.literal_area_fragment_span_counts().0;
         let Inbox {
             same_owner_arrivals,
             priority_messages,
             entries,
             matched_fragments,
             queued_fragment_words,
+            queued_fragment_span_count,
             queued_on_heap_fragment_words,
             ..
         } = self;
 
-        let mut payload_root_index = 0usize;
-        for arrival in same_owner_arrivals {
-            let Some(payload) = arrival.payload.as_mut() else {
-                continue;
-            };
-            let ordinal = Ordinal::new(arrival.ordinal(), 0);
-            if candidate.lane == Lane::SameOwner && candidate.ordinal == ordinal {
-                if candidate.payload_root_index != payload_root_index
-                    || candidate.label_root_index.is_some()
+        match candidate.lane {
+            Lane::SameOwner => {
+                let arrival = same_owner_arrivals.get_mut(candidate.row_index)?;
+                let installed = arrival.is_installed();
+                let ordinal = Ordinal::new(arrival.ordinal(), 0);
+                if ordinal != candidate.ordinal
+                    || !installed
                     || arrival.data_mode != InboxMessageDataMode::OnHeap
-                    || !arrival.installed
                 {
                     return None;
                 }
+                let payload = arrival.payload.as_mut()?;
                 let source_payload = *payload;
-                return Some(PreparedInboxMessageQueueDataConversion {
+                Some(PreparedInboxMessageQueueDataConversion {
                     source_payload,
                     source_label: None,
                     payload,
@@ -2889,86 +3175,88 @@ impl Inbox {
                     fragment_words: &mut arrival.fragment_words,
                     data_mode: &mut arrival.data_mode,
                     queued_fragment_words,
+                    queued_fragment_span_count,
                     queued_on_heap_fragment_words,
                     matched_fragments,
-                    queued_fragment_spans,
                     _thread_bound: core::marker::PhantomData,
-                });
+                })
             }
-            payload_root_index = payload_root_index.checked_add(1)?;
-        }
-
-        let mut label_root_index = 0usize;
-        for (lane, lane_entries) in [
-            (Lane::Priority, priority_messages),
-            (Lane::Ordinary, entries),
-        ] {
-            let mut previous_sequence = None;
-            let mut next_part = 0u32;
-            for entry in lane_entries {
-                match entry {
-                    InboxEntry::Message {
-                        term,
-                        token,
-                        publication_epoch,
-                        fragment_span,
-                        fragment_words,
-                        data_mode,
-                    } => {
-                        let sequence = publication_epoch
-                            .map_or_else(|| previous_sequence.unwrap_or(0), NonZeroU64::get);
-                        let part = if publication_epoch.is_some() {
-                            previous_sequence = Some(sequence);
-                            next_part = 1;
-                            0
-                        } else {
-                            let part = next_part;
-                            next_part = next_part.checked_add(1)?;
-                            part
-                        };
-                        let ordinal = Ordinal::new(sequence, part);
-                        let label_root = if token.live_label().is_some() {
-                            let root = label_root_index;
-                            label_root_index = label_root_index.checked_add(1)?;
-                            Some(root)
-                        } else {
-                            None
-                        };
-                        if lane == candidate.lane && ordinal == candidate.ordinal {
-                            if candidate.payload_root_index != payload_root_index
-                                || candidate.label_root_index != label_root
-                                || *data_mode != InboxMessageDataMode::OnHeap
-                            {
-                                return None;
-                            }
-                            let source_payload = *term;
-                            let label = token.live_label_mut();
-                            let source_label = label.as_deref().copied();
-                            return Some(PreparedInboxMessageQueueDataConversion {
-                                source_payload,
-                                source_label,
-                                payload: term,
-                                label,
-                                fragment_span,
-                                fragment_words,
-                                data_mode,
-                                queued_fragment_words,
-                                queued_on_heap_fragment_words,
-                                matched_fragments,
-                                queued_fragment_spans,
-                                _thread_bound: core::marker::PhantomData,
-                            });
-                        }
-                        payload_root_index = payload_root_index.checked_add(1)?;
-                    }
-                    InboxEntry::Signal(_) => {
-                        previous_sequence = None;
-                        next_part = 0;
+            Lane::Priority | Lane::Ordinary => {
+                let lane_entries = if candidate.lane == Lane::Priority {
+                    priority_messages
+                } else {
+                    entries
+                };
+                if candidate.ordinal.part() != 0 {
+                    let base = candidate
+                        .row_index
+                        .checked_sub(usize::try_from(candidate.ordinal.part()).ok()?)?;
+                    let sequence = candidate.ordinal.sequence();
+                    let is_original = if sequence == 0 {
+                        matches!(
+                            lane_entries.get(base),
+                            Some(InboxEntry::Message {
+                                publication_epoch: None,
+                                ..
+                            })
+                        ) && (base == 0
+                            || matches!(lane_entries.get(base - 1), Some(InboxEntry::Signal(_))))
+                    } else {
+                        matches!(
+                            lane_entries.get(base),
+                            Some(InboxEntry::Message {
+                                publication_epoch: Some(epoch),
+                                ..
+                            }) if epoch.get() == sequence
+                        )
+                    };
+                    if !is_original {
+                        return None;
                     }
                 }
+                let InboxEntry::Message {
+                    term,
+                    token,
+                    publication_epoch,
+                    fragment_span,
+                    fragment_words,
+                    data_mode,
+                } = lane_entries.get_mut(candidate.row_index)?
+                else {
+                    return None;
+                };
+                let valid_epoch = if candidate.ordinal.part() == 0 {
+                    if candidate.ordinal.sequence() == 0 {
+                        publication_epoch.is_none()
+                    } else {
+                        publication_epoch
+                            .is_some_and(|epoch| epoch.get() == candidate.ordinal.sequence())
+                    }
+                } else {
+                    publication_epoch.is_none()
+                };
+                if !valid_epoch || *data_mode != InboxMessageDataMode::OnHeap {
+                    return None;
+                }
+                let source_payload = *term;
+                let label = token.live_label_mut();
+                let source_label = label.as_deref().copied();
+                Some(PreparedInboxMessageQueueDataConversion {
+                    source_payload,
+                    source_label,
+                    payload: term,
+                    label,
+                    fragment_span,
+                    fragment_words,
+                    data_mode,
+                    queued_fragment_words,
+                    queued_fragment_span_count,
+                    queued_on_heap_fragment_words,
+                    matched_fragments,
+                    _thread_bound: core::marker::PhantomData,
+                })
             }
         }
-        None
     }
 
     /// Count every resident signal root by its exact inbox role.
@@ -4019,6 +4307,10 @@ impl Inbox {
         mut visit_carrier: impl FnMut(InboxLiteralMessageCarrier<'roots>),
     ) -> InboxFragmentRootAuthority<'roots> {
         let queued_fragment_spans = self.literal_area_fragment_span_counts().0;
+        debug_assert_eq!(
+            queued_fragment_spans, self.queued_fragment_span_count,
+            "the preadmitted matched-fragment capacity tracks every queued attachment"
+        );
         let mut expected_signal_roots = 0usize;
         self.resident_signal_root_counts(|_| {
             expected_signal_roots = expected_signal_roots
@@ -4047,6 +4339,7 @@ impl Inbox {
             matched_fragments,
             queued_on_heap_fragment_words,
             queued_fragment_words,
+            queued_fragment_span_count,
             recv_markers,
         } = self;
         let _: &mut Option<crate::SeqTraceResetGeneration> = seq_trace_generation;
@@ -4069,6 +4362,7 @@ impl Inbox {
         let _: &mut u32 = queued_fragment_words;
         let _: &mut u32 = queued_on_heap_fragment_words;
         let _: &mut Option<RecvMarkerTableBox> = recv_markers;
+        let _: &mut usize = queued_fragment_span_count;
         let _: fn(&Signal) = Signal::assert_detached_root_contract;
         let mut visited_roots = 0usize;
         let mut pending_roots = 0usize;
@@ -4251,8 +4545,7 @@ impl Inbox {
     #[doc(hidden)]
     pub(crate) fn try_reserve_next_matched_fragment_slot(&mut self) -> Result<(), ()> {
         let additional = self
-            .literal_area_fragment_span_counts()
-            .0
+            .queued_fragment_span_count
             .checked_add(1)
             .ok_or(())?;
         self.matched_fragments

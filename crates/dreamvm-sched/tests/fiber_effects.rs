@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -684,6 +684,106 @@ fn fiber_eval_preserves_a_raised_beam_exception() {
 
     let (reason, _) = drive_until_exit(&mut sched, &fiber, 20_000).expect("fiber completes");
     assert!(matches!(reason, SchedulerExitReason::Normal));
+}
+
+#[test]
+fn fiber_apply_waits_for_unread_queue_mode_conversion() {
+    let (mut sched, _sibling) = build_fiber_sched();
+    let returns = Arc::new(AtomicUsize::new(0));
+    let body_returns = Arc::clone(&returns);
+    let body = move |fiber: &mut Fiber| -> TrapCompletion {
+        let result = fiber
+            .apply(
+                erly_symbols::Atom::known("node_eval_probe"),
+                erly_symbols::Atom::known("off_heap_after_unread_self_send"),
+                vec![],
+            )
+            .expect("the original BEAM child returns after its conversion marker");
+        body_returns.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            result.as_portable_atom().map(|atom| atom.as_str()),
+            Some("on_heap")
+        );
+
+        let Delivery::Foreign(message) = fiber.recv::<u64>() else {
+            panic!("the original unread self-message reaches the restored Fiber");
+        };
+        let erly_etf::Term::Tuple(parts) =
+            dreamvm_etf::owned_to_etf(message).expect("project the converted message")
+        else {
+            panic!("the converted message retains its tuple shape");
+        };
+        assert_eq!(parts.len(), 4);
+        let erly_etf::Term::List { elements, tail } = &parts[0] else {
+            panic!("the first list occurrence survives conversion");
+        };
+        assert_eq!(elements.len(), 2048);
+        assert_eq!(elements.first(), Some(&erly_etf::Term::SmallInteger(1)));
+        assert_eq!(elements.last(), Some(&erly_etf::Term::Integer(2048)));
+        assert_eq!(tail.as_ref(), &erly_etf::Term::Nil);
+        for occurrence in &parts[1..] {
+            assert_eq!(occurrence, &parts[0]);
+        }
+        normal_completion()
+    };
+    let fiber = spawn_fiber(
+        &mut sched,
+        FiberFuture::from_body(build("apply-queue-conversion"), body).expect("stack alloc"),
+    );
+
+    let mut saw_settled_conversion = false;
+    let mut completion = None;
+    for _ in 0..20_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, reason, value) if pid == fiber => {
+                completion = Some((reason, value));
+                break;
+            }
+            RunResult::Drained => std::thread::sleep(Duration::from_millis(1)),
+            _ => {}
+        }
+        let pending_conversion = sched
+            .test_with_resident(&fiber, |process| {
+                process.status == ProcessStatus::Waiting
+                    && process.flags.message_queue_data_off_heap
+                    && process.has_pending_message_queue_data_conversion()
+            })
+            .unwrap_or(false);
+        if pending_conversion && !saw_settled_conversion {
+            assert_eq!(
+                returns.load(Ordering::SeqCst),
+                0,
+                "the settled BEAM result stays with its original task until conversion completes"
+            );
+            let (messages, spans) = sched
+                .test_with_resident(&fiber, |process| {
+                    (
+                        process.inbox.message_len(),
+                        process.inbox.literal_area_fragment_span_counts(),
+                    )
+                })
+                .expect("the original mailbox remains resident");
+            assert_eq!(messages, 1);
+            assert_eq!(spans, (0, 0), "the unread source is spanless OnHeap");
+            let heap = sched
+                .test_selected_process_heap_observation(&fiber)
+                .expect("the settled child retains its heap");
+            let young_live = heap.live_words - heap.gc_info.old_heap_size;
+            let vacant_young = heap.heap_size - young_live;
+            assert!(
+                vacant_young < 4 * 2048 * 2 + 5,
+                "the four copied lists must miss the original young tail: {vacant_young} words free"
+            );
+            saw_settled_conversion = true;
+        }
+    }
+    let (reason, _) = completion.expect("the original Fiber resumes and retires");
+    assert!(matches!(reason, SchedulerExitReason::Normal));
+    assert!(
+        saw_settled_conversion,
+        "BEAM return left the original conversion marker pending"
+    );
+    assert_eq!(returns.load(Ordering::SeqCst), 1);
 }
 
 #[test]

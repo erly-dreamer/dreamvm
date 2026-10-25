@@ -2245,11 +2245,10 @@ impl RegionSetOwner {
                         copy_faults
                             .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
                         if let Some(pair_count) = flat_map_pair_count {
-                            let pair_count = i64::try_from(pair_count)
-                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-                            let pair_count = ExecutionWord::small(pair_count)
-                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-                            words.push(ObjectStorageWord::execution(pair_count));
+                            words.push(ObjectStorageWord::from_raw(
+                                u64::try_from(pair_count)
+                                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                            ));
                             copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
                                 words.len(),
                             ))?;

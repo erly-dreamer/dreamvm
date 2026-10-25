@@ -804,6 +804,254 @@ fn lexical_peer_message_copy_canonical_empty_tuple_has_no_storage() {
 }
 
 #[test]
+fn same_owner_message_conversion_grows_with_original_roots_and_copy_purpose() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut list = builder.nil()?;
+        for value in 1..=20 {
+            let head = builder.small(value)?;
+            list = builder.cons(head, list)?;
+        }
+        let payload = builder.tuple(&[list, list, list, list])?;
+        builder.select_result(payload)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let source = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    let before = owner_projection_state(&owner);
+    let prepare = |owner: &mut RegionSetOwner| {
+        owner
+            .with_prepared_same_owner_message_conversion(
+                &domain.lease,
+                source,
+                None,
+                RegionSetFragmentInstallVHeapBase::default(),
+                |attempt| match attempt {
+                    RegionSetSameOwnerMessageConversionAttempt::Fit(_) => {
+                        panic!("four copies cannot fit beside the original shared list")
+                    }
+                    RegionSetSameOwnerMessageConversionAttempt::NeedsInventory(pending) => pending,
+                },
+            )
+            .unwrap()
+    };
+    let refused_pending = prepare(&mut owner);
+    let refused = owner.install_prepared_same_owner_message_conversion_growing(
+        &domain.lease,
+        Box::new([source]),
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([])).unwrap(),
+        RegionSetFragmentInstallVHeapBase::default(),
+        refused_pending,
+    );
+    assert!(matches!(
+        refused,
+        Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+    ));
+    assert_eq!(owner_projection_state(&owner), before);
+
+    let refused_pending = prepare(&mut owner);
+    arm_exact_box_overcapacity_fault();
+    let refused = owner.install_prepared_same_owner_message_conversion_growing(
+        &domain.lease,
+        Box::new([source]),
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+        RegionSetFragmentInstallVHeapBase::default(),
+        refused_pending,
+    );
+    assert!(matches!(
+        refused,
+        Err(RegionSetTermBuildRejection::Allocation)
+    ));
+    assert_eq!(owner_projection_state(&owner), before);
+
+    let pending = prepare(&mut owner);
+    assert_eq!(pending.fragment_words(), 4 * 20 * 2 + 5);
+    assert!(pending.requires_fragment_slot());
+    let mut commit = owner
+        .install_prepared_same_owner_message_conversion_growing(
+            &domain.lease,
+            Box::new([source]),
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+            RegionSetFragmentInstallVHeapBase::default(),
+            pending,
+        )
+        .unwrap();
+    assert_eq!(commit.fragment_words, 4 * 20 * 2 + 5);
+    assert!(commit.fragment_span.is_some());
+    assert!(
+        owner_projection_state(&owner).descriptor.young_capacity > before.descriptor.young_capacity
+    );
+    let original = commit.rewritten_existing_roots.take().unwrap()[0];
+    let output = commit.take_cohort_outputs().unwrap()[0];
+    for root in [original, output] {
+        let mut first = ExecutionWord::non_value();
+        assert!(
+            owner
+                .project_owner_tuple_element_into(root, 0, &mut first)
+                .unwrap()
+        );
+        assert!(matches!(
+            first.decode(),
+            Ok(DecodedExecutionWord::Direct(_))
+        ));
+    }
+    let mut first = ExecutionWord::non_value();
+    let mut second = ExecutionWord::non_value();
+    assert!(
+        owner
+            .project_owner_tuple_element_into(output, 0, &mut first)
+            .unwrap()
+    );
+    assert!(
+        owner
+            .project_owner_tuple_element_into(output, 1, &mut second)
+            .unwrap()
+    );
+    assert_ne!(
+        first, second,
+        "ordinary message copy expands shared occurrences"
+    );
+    owner.close();
+}
+
+#[test]
+fn same_owner_message_conversion_copies_literal_area_label_independently() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (literal, _probe) = fragments.tuple_root(&[7, 9]);
+    let version =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(
+                OwnedTerm::portable_small(1).unwrap(),
+                literal.into_persistent_term_owned().unwrap(),
+            )
+            .unwrap()
+            .into_version()
+            .unwrap();
+    let literal = version
+        .lookup(OwnedTerm::portable_small(1).unwrap())
+        .unwrap()
+        .unwrap();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![literal],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut young = FreshDirectInput::empty();
+    young.capacity = 64;
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 16,
+        },
+    )
+    .unwrap();
+    let root = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+        panic!("the imported persistent literal must use a retained area");
+    };
+    assert!(
+        LiveB5Source::open_region_set_detach(&owner)
+            .unwrap()
+            .literal_area_binding(reference, RelocationWordLocation::Root(0))
+            .is_ok()
+    );
+    let original = owner_projection_state(&owner);
+    let mut commit = owner
+        .with_prepared_same_owner_message_conversion(
+            &domain.lease,
+            root,
+            Some(root),
+            RegionSetFragmentInstallVHeapBase::default(),
+            |attempt| match attempt {
+                RegionSetSameOwnerMessageConversionAttempt::Fit(loan) => loan.commit().unwrap(),
+                RegionSetSameOwnerMessageConversionAttempt::NeedsInventory(_) => {
+                    panic!("one two-element label fits the explicit vacant tail")
+                }
+            },
+        )
+        .unwrap();
+    let outputs = commit.take_cohort_outputs().unwrap();
+    assert_eq!(outputs[0], root, "the message payload retains its literal");
+    assert_ne!(
+        outputs[1], root,
+        "the trace label has ordinary copy purpose"
+    );
+    assert!(matches!(
+        outputs[1].decode(),
+        Ok(DecodedExecutionWord::Direct(_))
+    ));
+    let mut second = ExecutionWord::non_value();
+    assert!(
+        owner
+            .project_owner_tuple_element_into(outputs[1], 1, &mut second)
+            .unwrap()
+    );
+    assert_eq!(second, ExecutionWord::small(9).unwrap());
+    assert_eq!(
+        original.descriptor.cold_len,
+        owner_projection_state(&owner).descriptor.cold_len
+    );
+    owner.close();
+}
+
+#[test]
+fn same_owner_message_conversion_keeps_zero_word_cohort_without_carrier() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let before = owner_projection_state(&owner);
+    let root = ExecutionWord::empty_tuple();
+    let mut commit = owner
+        .with_prepared_same_owner_message_conversion(
+            &domain.lease,
+            root,
+            Some(root),
+            RegionSetFragmentInstallVHeapBase::default(),
+            |attempt| match attempt {
+                RegionSetSameOwnerMessageConversionAttempt::Fit(loan) => {
+                    assert_eq!(loan.fragment_words(), 0);
+                    assert!(!loan.requires_fragment_slot());
+                    loan.commit_with_fragment_slot(|| panic!("zero-word copy has no carrier"))
+                        .unwrap()
+                }
+                RegionSetSameOwnerMessageConversionAttempt::NeedsInventory(_) => {
+                    panic!("zero-word copy cannot require growth")
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(commit.take_cohort_outputs().unwrap().as_ref(), &[root, root]);
+    assert_eq!(owner_projection_state(&owner), before);
+    owner.close();
+}
+
+#[test]
 fn lexical_peer_message_copy_retains_literal_scalar_fallback_without_fit() {
     let domain = Domain::new();
     let mut young = FreshDirectInput::empty();

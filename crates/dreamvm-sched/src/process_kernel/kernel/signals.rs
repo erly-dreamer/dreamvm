@@ -32,6 +32,8 @@ pub(crate) enum SelectedSignalDrainOutcome {
 #[cfg(feature = "beam")]
 enum MessageQueueDataConversionCopyOutcome {
     Committed,
+    Finished,
+    BudgetYield,
     Retry,
 }
 impl ProcessKernel {
@@ -41,6 +43,9 @@ impl ProcessKernel {
         pid: &DreamPid,
         candidate: dreamvm_process::InboxMessageConversionCandidate,
     ) -> MessageQueueDataConversionCopyOutcome {
+        if self.gc_source_is_frozen(pid) || self.resident_encode_fenced(pid) != Some(false) {
+            return MessageQueueDataConversionCopyOutcome::Retry;
+        }
         let term_lease = self.state.term_domain_lease();
         let Ok(Some(mut lease)) = self.residents.lease_pid(pid) else {
             return MessageQueueDataConversionCopyOutcome::Retry;
@@ -50,7 +55,7 @@ impl ProcessKernel {
             let Some(mut carrier) =
                 process.prepare_message_queue_data_conversion_candidate(candidate)
             else {
-                return None;
+                return Err(None);
             };
             let payload = carrier.source_payload();
             let label = carrier.source_label();
@@ -58,43 +63,172 @@ impl ProcessKernel {
                 &term_lease,
                 payload,
                 label,
-                |loan| {
-                    let loan = loan?;
-                    let prepared = carrier
-                        .prepare_copy_commit(loan.fragment_words(), loan.requires_fragment_slot())
-                        .ok()?;
-                    let built = loan.commit().ok()?;
-                    Some((built, prepared))
+                |attempt| match attempt {
+                    dreamvm_gc::ProcessSameOwnerMessageConversionAttempt::Fit(loan) => {
+                        let prepared = carrier
+                            .prepare_copy_commit(
+                                loan.fragment_words(),
+                                loan.requires_fragment_slot(),
+                            )
+                            .map_err(|_| None)?;
+                        let built = loan.commit().map_err(|_| None)?;
+                        Ok((built, prepared))
+                    }
+                    dreamvm_gc::ProcessSameOwnerMessageConversionAttempt::NeedsInventory(
+                        pending,
+                    ) => Err(Some(pending)),
                 },
             );
-            let Ok(Some((built, prepared))) = copy else {
-                return None;
-            };
+            let (built, prepared) = copy.map_err(|_| None)??;
+            let copied_semantic_words = built.fragment_words();
             let (cohort, fragment_span) = built
                 .into_cohort_and_fragment_span()
                 .unwrap_or_else(|_| panic!("message conversion build returns its output cohort"));
             let expected = usize::from(label.is_some()) + 1;
             assert_eq!(cohort.len(), expected);
-            let mut roots = [ExecutionWord::non_value(); 2];
+            let mut roots = [heap_scope.nil(); 2];
             for (index, output) in cohort.into_values().enumerate() {
                 assert!(index < expected);
                 output.publish_into(&mut roots[index]);
             }
-            carrier.commit_copy(
-                roots[0],
-                label.map(|_| roots[1]),
-                fragment_span,
-                prepared,
-            );
-            process.commit_message_queue_data_conversion_cursor(candidate.lane, candidate.ordinal);
-            Some(())
+            carrier.commit_copy(roots[0], label.map(|_| roots[1]), fragment_span, prepared);
+            Ok(process
+                .commit_message_queue_data_conversion_candidate(candidate, copied_semantic_words))
         });
         lease
             .restore_origin()
             .expect("queue conversion restores its exact process owner");
-        match attempted {
-            Some(()) => MessageQueueDataConversionCopyOutcome::Committed,
-            None => MessageQueueDataConversionCopyOutcome::Retry,
+        let attempted = match attempted {
+            Ok(step) => Some((step, false)),
+            Err(Some(pending)) => self.grow_message_queue_data_conversion(pid, candidate, pending),
+            Err(None) => None,
+        };
+        if attempted.as_ref().is_some_and(|(_, incident)| *incident) {
+            self.retain_selected_signal_exit_for_scheduler(pid, ExitReason::SystemLimit);
+        }
+        match attempted.map(|(step, _)| step) {
+            Some(dreamvm_process::MessageQueueDataConversionStep::Finished) => {
+                MessageQueueDataConversionCopyOutcome::Finished
+            }
+            Some(dreamvm_process::MessageQueueDataConversionStep::BudgetYield) => {
+                MessageQueueDataConversionCopyOutcome::BudgetYield
+            }
+            Some(dreamvm_process::MessageQueueDataConversionStep::Advanced) => {
+                MessageQueueDataConversionCopyOutcome::Committed
+            }
+            Some(dreamvm_process::MessageQueueDataConversionStep::Copy { .. })
+            | Some(dreamvm_process::MessageQueueDataConversionStep::Retry)
+            | None => MessageQueueDataConversionCopyOutcome::Retry,
+        }
+    }
+
+    /// Admit complete roots only after the original nonmoving copy misses.
+    #[cfg(feature = "beam")]
+    fn grow_message_queue_data_conversion(
+        &mut self,
+        pid: &DreamPid,
+        candidate: dreamvm_process::InboxMessageConversionCandidate,
+        pending: dreamvm_gc::PreparedProcessSameOwnerMessageConversion,
+    ) -> Option<(dreamvm_process::MessageQueueDataConversionStep, bool)> {
+        let kind = self.resident_execution_kind(pid)?;
+        match kind {
+            ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
+                let (state, residents, absence) = self.split_resident_gc_owner(pid).ok()?;
+                let mut lease = residents.lease_pid(pid).ok()??;
+                let term_lease = state.term_domain_lease();
+                let result = match kind {
+                    ResidentExecutionKind::Beam => lease
+                        .with_active_beam(|scope| {
+                            let (task, mut heap, store, mut resident) = scope.into_parts();
+                            let (x_extent, y_extent) =
+                                task.interp.suspended_execution_root_extents();
+                            let plan = RootCountPlan::running(
+                                resident.process(),
+                                &task.interp,
+                                x_extent,
+                                y_extent,
+                                task.parked_apply_task(),
+                            );
+                            let authorities = BeamResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store,
+                            };
+                            let mut task_roots = task.split_gc_roots();
+                            let scope = RootScope::split_running(
+                                resident.process_mut(),
+                                &mut task_roots,
+                                TaskNativeOwnerAuthority { absence },
+                                x_extent,
+                                y_extent,
+                                authorities,
+                            );
+                            RunningRootInventory::new(scope, plan)
+                                .install_message_queue_data_conversion(
+                                    &mut heap, term_lease, candidate, pending,
+                                )
+                        })
+                        .ok()
+                        .flatten(),
+                    ResidentExecutionKind::Taskless => lease
+                        .with_taskless_gc_scope(|process, mut heap, store| {
+                            let plan = RootCountPlan::taskless(process);
+                            let authorities = TasklessResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store,
+                            };
+                            let scope = RootScope::split_taskless(
+                                process,
+                                authorities,
+                                TasklessNativeOwnerAuthority { absence },
+                            );
+                            RunningRootInventory::new(scope, plan)
+                                .install_message_queue_data_conversion(
+                                    &mut heap, term_lease, candidate, pending,
+                                )
+                        })
+                        .ok()
+                        .flatten(),
+                    _ => unreachable!("this lease retains its selected root authority"),
+                };
+                lease
+                    .restore_origin()
+                    .expect("queue copy restores its original home");
+                result
+            }
+            ResidentExecutionKind::RustHost => {
+                let (directory, key) = self.host_attachments.active_identity(pid)?;
+                let (state, residents, native_owner) = self
+                    .split_rust_host_gc_owner(
+                        pid,
+                        directory,
+                        crate::host_attachment::RustHostEffectPurpose::Live,
+                    )
+                    .ok()?;
+                let mut lease = residents.lease_pid(pid).ok()??;
+                let term_lease = state.term_domain_lease();
+                let result = lease
+                    .with_rust_host_gc_scope(key, |process, mut heap, mut store| {
+                        let plan = RootCountPlan::rust_host(process);
+                        let authorities = RustHostResidentRootAuthorities {
+                            state: state.gc_root_authorities(),
+                            store: store.reborrow(),
+                        };
+                        let scope = RootScope::split_rust_host(process, authorities, native_owner);
+                        RustHostRootInventory::new(scope, plan)
+                            .install_message_queue_data_conversion(
+                                &mut heap, term_lease, candidate, pending,
+                            )
+                    })
+                    .ok()
+                    .flatten();
+                lease
+                    .restore_origin()
+                    .expect("queue copy restores its original host");
+                result
+            }
+            // A flag-changing Fiber apply retains its settled BEAM Task until
+            // this marker retires. An opaque Fiber grants no moving root scope.
+            ResidentExecutionKind::Fiber | ResidentExecutionKind::PendingSpawn => None,
         }
     }
 
@@ -3336,18 +3470,39 @@ impl ProcessKernel {
                         }
                         continue;
                     }
+                    Some(dreamvm_process::MessageQueueDataConversionStep::BudgetYield) => {
+                        progressed = true;
+                        if let Some(progress) = service_progress.as_deref_mut() {
+                            *progress = true;
+                        }
+                        *budget_yield = true;
+                        break;
+                    }
                     Some(dreamvm_process::MessageQueueDataConversionStep::Copy {
                         scan: _,
                         candidate,
-                    }) => match self.copy_message_queue_data_conversion_candidate(
-                        pid, candidate,
-                    ) {
+                    }) => match self.copy_message_queue_data_conversion_candidate(pid, candidate) {
                         MessageQueueDataConversionCopyOutcome::Committed => {
                             progressed = true;
                             if let Some(progress) = service_progress.as_deref_mut() {
                                 *progress = true;
                             }
                             continue;
+                        }
+                        MessageQueueDataConversionCopyOutcome::Finished => {
+                            progressed = true;
+                            if let Some(progress) = service_progress.as_deref_mut() {
+                                *progress = true;
+                            }
+                            continue;
+                        }
+                        MessageQueueDataConversionCopyOutcome::BudgetYield => {
+                            progressed = true;
+                            if let Some(progress) = service_progress.as_deref_mut() {
+                                *progress = true;
+                            }
+                            *budget_yield = true;
+                            break;
                         }
                         MessageQueueDataConversionCopyOutcome::Retry => break,
                     },

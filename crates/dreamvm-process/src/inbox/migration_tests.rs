@@ -2728,7 +2728,7 @@ fn a_message_fragment_counts_once_received_and_not_after_a_collection() {
     inbox.commit_resident_mailbox_await_candidate(first);
     assert_eq!(inbox.received_fragment_words(), 40);
 
-    inbox.collection_completed();
+    inbox.collection_completed(false);
     assert_eq!(inbox.received_fragment_words(), 0);
     let queued: Vec<u32> = inbox
         .entries
@@ -2749,7 +2749,12 @@ fn a_message_fragment_counts_once_received_and_not_after_a_collection() {
 fn collection_completed_preserves_queued_off_heap_fragments() {
     let mut inbox = Inbox::new();
     for (value, words) in [(10, 40), (20, 7), (30, 100)] {
-        publish_reserved_message(&mut inbox, value, false);
+        publish_reserved_message_with_mode(
+            &mut inbox,
+            value,
+            false,
+            InboxMessageDataMode::OffHeap,
+        );
         let Some(InboxEntry::Message { fragment_words, .. }) = inbox.entries.back_mut() else {
             panic!("the fixture queued one message")
         };
@@ -2770,7 +2775,7 @@ fn collection_completed_preserves_queued_off_heap_fragments() {
     inbox.commit_resident_mailbox_await_candidate(first);
     assert_eq!(inbox.received_fragment_words(), 40);
 
-    inbox.collection_completed();
+    inbox.collection_completed(true);
     assert_eq!(inbox.received_fragment_words(), 0);
     let queued: Vec<u32> = inbox
         .entries
@@ -2795,6 +2800,51 @@ fn collection_completed_preserves_queued_off_heap_fragments() {
         .expect("claim the second message");
     inbox.commit_resident_mailbox_await_candidate(second);
     assert_eq!(inbox.received_fragment_words(), 7);
+}
+
+#[test]
+fn requested_on_heap_collection_incorporates_prior_off_heap_rows() {
+    let mut inbox = Inbox::new();
+    for (value, words) in [(10, 40), (20, 7)] {
+        publish_reserved_message_with_mode(
+            &mut inbox,
+            value,
+            false,
+            InboxMessageDataMode::OffHeap,
+        );
+        let Some(InboxEntry::Message {
+            fragment_words,
+            ..
+        }) = inbox.entries.back_mut()
+        else {
+            panic!("the fixture queued one message")
+        };
+        *fragment_words = words;
+    }
+
+    inbox.collection_completed(false);
+
+    assert_eq!(inbox.mbuf_words(), 0);
+    let modes_and_words: Vec<_> = inbox
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            InboxEntry::Message {
+                data_mode,
+                fragment_words,
+                ..
+            } => (*data_mode, *fragment_words),
+            InboxEntry::Signal(_) => unreachable!("only messages were queued"),
+        })
+        .collect();
+    assert_eq!(
+        modes_and_words,
+        [
+            (InboxMessageDataMode::OnHeap, 0),
+            (InboxMessageDataMode::OnHeap, 0),
+        ],
+        "the committed collection incorporates the retained off-heap source"
+    );
 }
 
 #[test]

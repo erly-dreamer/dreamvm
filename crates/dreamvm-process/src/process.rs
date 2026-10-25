@@ -1112,6 +1112,10 @@ pub struct MessageQueueDataConversionScanState {
     pub frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
     /// Lane-local entries whose placement copy has already committed.
     pub cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+    /// Row-position hints after each lane cursor. Inbox validates the row
+    /// before reusing a hint after a service return and reseeks when mutation
+    /// made it stale.
+    pub lane_positions: [usize; 3],
 }
 
 /// Work available from the original message-queue conversion marker.
@@ -1130,6 +1134,8 @@ pub enum MessageQueueDataConversionWork {
 pub enum MessageQueueDataConversionStep {
     /// One already-OffHeap or already-attached source row advanced.
     Advanced,
+    /// The current ADJ_MSGQ handler slice reached its raw-unit limit.
+    BudgetYield,
     /// The lane frontier is complete or the latest request cancelled it.
     Finished,
     /// The selected installed on-heap row needs an atomic same-owner copy.
@@ -1149,13 +1155,34 @@ pub enum MessageQueueDataConversionStep {
 pub struct PendingMessageQueueDataConversion {
     /// `None` means the original Inbox marker has not reached service yet.
     pub(crate) frontier: Option<[Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3]>,
+    /// Message-lane cutoff captured with the marker for live OTP `sig->next`
+    /// checks. The copy frontier is captured later when earlier signals have
+    /// settled; this acceptance cutoff only distinguishes later arrivals.
+    pub(crate) acceptance_frontier:
+        [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
     pub(crate) cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+    /// Checked physical row hints after the stable lane cursors.
+    pub(crate) lane_positions: [usize; 3],
+    /// Number of message entries visited by this ADJ_MSGQ invocation.
+    pub(crate) adjustment_slice_messages: usize,
+    /// Handler-local raw units committed or retained across a storage retry.
+    pub(crate) adjustment_slice_raw_units: u64,
+    /// Handler-local ADJ_MSGQ limit selected at the original invocation entry.
+    pub(crate) adjustment_slice_raw_limit: Option<u64>,
+    /// A physical refusal resumes this same handler and its original limit.
+    pub(crate) adjustment_slice_open: bool,
+    /// Candidate whose entry/cadence units were already recorded before retry.
+    pub(crate) adjustment_active_candidate: Option<(
+        dreamvm_term::RegionSetLiteralMessageLane,
+        dreamvm_term::RegionSetLiteralMessageOrdinal,
+    )>,
 }
 
 /// Capacity and marker reserved before publishing the requested queue mode.
 #[doc(hidden)]
 pub struct PreparedMessageQueueDataConversion {
     marker: crate::inbox::PreparedMessageQueueDataConversionMarker,
+    acceptance_frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
 }
 
 /// One accepted rootless system task in original target arrival order.
@@ -11957,10 +11984,14 @@ impl Process {
             .pending_internal_system_tasks
             .try_reserve(1)
             .map_err(|_| ())?;
+        let acceptance_frontier = self.inbox.literal_release_message_frontier();
         let marker = self
             .inbox
             .try_prepare_message_queue_data_conversion_marker()?;
-        Ok(PreparedMessageQueueDataConversion { marker })
+        Ok(PreparedMessageQueueDataConversion {
+            marker,
+            acceptance_frontier,
+        })
     }
 
     /// Commit the preadmitted ordered anchor and its sole task owner.
@@ -11981,9 +12012,259 @@ impl Process {
             .push(PendingInternalSystemTask::MessageQueueDataConversion(
                 PendingMessageQueueDataConversion {
                     frontier: None,
+                    acceptance_frontier: prepared.acceptance_frontier,
                     cursors: [None; 3],
+                    lane_positions: [0; 3],
+                    adjustment_slice_messages: 0,
+                    adjustment_slice_raw_units: 0,
+                    adjustment_slice_raw_limit: None,
+                    adjustment_slice_open: false,
+                    adjustment_active_candidate: None,
                 },
             ));
+    }
+
+    /// Whether the retained conversion marker has a live OTP queue successor.
+    /// Later ordinary signals are compared to their original Inbox slot;
+    /// separately stored lanes use the cutoff captured at marker acceptance.
+    #[doc(hidden)]
+    pub fn message_queue_data_conversion_has_following_entry(&self) -> bool {
+        let acceptance_frontier = self
+            .rare_opt()
+            .and_then(|rare| {
+                rare.pending_internal_system_tasks
+                    .iter()
+                    .find_map(|task| match task {
+                        PendingInternalSystemTask::MessageQueueDataConversion(request) => {
+                            Some(request.acceptance_frontier)
+                        }
+                        PendingInternalSystemTask::CodeCheck(_)
+                        | PendingInternalSystemTask::LiteralRelease(_) => None,
+                    })
+            })
+            .expect("the conversion marker retains its original pending task");
+        self.inbox
+            .message_queue_data_conversion_has_following_otp_entry(acceptance_frontier)
+    }
+
+    /// Start or resume one OTP ADJ_MSGQ handler slice at the retained marker.
+    /// A physical refusal preserves the same local allowance and cadence;
+    /// only a true budget yield closes this slice and permits a new entry.
+    #[doc(hidden)]
+    pub fn begin_message_queue_data_conversion_adjustment_slice(&mut self) {
+        let already_open = match self
+            .rare_opt()
+            .and_then(|rare| rare.pending_internal_system_tasks.first())
+        {
+            Some(PendingInternalSystemTask::MessageQueueDataConversion(request)) => {
+                request.adjustment_slice_open
+            }
+            Some(_) => panic!("ADJ_MSGQ progress belongs to the original conversion FIFO task"),
+            None => panic!("the accepted conversion marker retains its raw receipt owner"),
+        };
+        if already_open {
+            return;
+        }
+        let has_following_entry = self.message_queue_data_conversion_has_following_entry();
+        let Some(rare) = self.rare_opt_mut() else {
+            panic!("the accepted conversion marker retains its raw receipt owner");
+        };
+        let raw_count_before = rare.signal_count_units;
+        let invocation = rare.signal_invocation;
+        let Some(PendingInternalSystemTask::MessageQueueDataConversion(request)) =
+            rare.pending_internal_system_tasks.first_mut()
+        else {
+            panic!("ADJ_MSGQ progress belongs to the original conversion FIFO task");
+        };
+        assert!(!request.adjustment_slice_open);
+
+        request.adjustment_slice_open = true;
+        request.adjustment_slice_messages = 0;
+        request.adjustment_slice_raw_units = 1;
+        request.adjustment_active_candidate = None;
+        let minimum = 4 * OTP_SIGNAL_CONTEXT_REDS / 6;
+        request.adjustment_slice_raw_limit = invocation.map(|budget| {
+            if has_following_entry {
+                minimum
+            } else {
+                budget
+                    .current_raw_limit
+                    .saturating_sub(raw_count_before)
+                    .max(minimum)
+            }
+        });
+
+        // OTP accounts both the outer non-message arm and the inner
+        // ADJ_MSGQ entry. Only the handler return stretches the shared limit.
+        rare.signal_count_units = rare.signal_count_units.saturating_add(2);
+        rare.signal_adjustment_raw_units = rare.signal_adjustment_raw_units.saturating_add(1);
+        if let Some(budget) = rare.signal_invocation.as_mut() {
+            budget.current_raw_limit = budget.current_raw_limit.saturating_add(1);
+            budget.absolute_raw_limit = budget.absolute_raw_limit.max(budget.current_raw_limit);
+        }
+    }
+
+    /// Charge one original queue message's scan cadence once, before any
+    /// fallible copy attempt. A physical refusal resumes the same candidate.
+    fn start_message_queue_data_conversion_candidate(
+        &mut self,
+        candidate: crate::InboxMessageConversionCandidate,
+    ) {
+        let Some(rare) = self.rare_opt_mut() else {
+            panic!("ADJ_MSGQ candidate retains its raw receipt owner");
+        };
+        let Some(PendingInternalSystemTask::MessageQueueDataConversion(request)) =
+            rare.pending_internal_system_tasks.first_mut()
+        else {
+            panic!("ADJ_MSGQ candidate belongs to the original conversion FIFO task");
+        };
+        assert!(request.adjustment_slice_open, "candidate follows ADJ_MSGQ entry");
+        let identity = (candidate.lane, candidate.ordinal);
+        if let Some(active) = request.adjustment_active_candidate {
+            assert_eq!(active, identity, "a refused candidate remains the original front");
+            return;
+        }
+        request.adjustment_active_candidate = Some(identity);
+        request.adjustment_slice_messages = request.adjustment_slice_messages.saturating_add(1);
+        let units = if request.adjustment_slice_messages % 25 == 0 {
+            1
+        } else {
+            0
+        };
+        request.adjustment_slice_raw_units = request
+            .adjustment_slice_raw_units
+            .saturating_add(units);
+        if units != 0 {
+            rare.signal_count_units = rare.signal_count_units.saturating_add(units);
+            rare.signal_adjustment_raw_units =
+                rare.signal_adjustment_raw_units.saturating_add(units);
+            if let Some(budget) = rare.signal_invocation.as_mut() {
+                budget.current_raw_limit = budget.current_raw_limit.saturating_add(units);
+                budget.absolute_raw_limit =
+                    budget.absolute_raw_limit.max(budget.current_raw_limit);
+            }
+        }
+    }
+
+    /// Commit one converted or already-attached row and its semantic copy
+    /// debit. Returns a handler yield only after a whole message commits.
+    #[doc(hidden)]
+    pub fn commit_message_queue_data_conversion_candidate(
+        &mut self,
+        candidate: crate::InboxMessageConversionCandidate,
+        copied_semantic_words: usize,
+    ) -> MessageQueueDataConversionStep {
+        let lane_index = match candidate.lane {
+            dreamvm_term::RegionSetLiteralMessageLane::SameOwner => 0,
+            dreamvm_term::RegionSetLiteralMessageLane::Priority => 1,
+            dreamvm_term::RegionSetLiteralMessageLane::Ordinary => 2,
+        };
+        let copied_units = u64::try_from(copied_semantic_words / 16).unwrap_or(u64::MAX);
+        let (scan, raw_units, raw_limit) = {
+            let Some(rare) = self.rare_opt_mut() else {
+                panic!("ADJ_MSGQ completion retains its raw receipt owner");
+            };
+            let Some(PendingInternalSystemTask::MessageQueueDataConversion(request)) =
+                rare.pending_internal_system_tasks.first_mut()
+            else {
+                panic!("ADJ_MSGQ completion belongs to the original conversion FIFO task");
+            };
+            assert_eq!(
+                request.adjustment_active_candidate,
+                Some((candidate.lane, candidate.ordinal)),
+                "only the admitted candidate can publish conversion progress"
+            );
+            let frontier = request
+                .frontier
+                .expect("ADJ_MSGQ progress follows marker activation");
+            let cutoff = frontier[lane_index].expect("converted row is inside the frozen prefix");
+            assert!(
+                candidate.ordinal <= cutoff,
+                "conversion progress cannot pass its original lane frontier"
+            );
+            request.cursors[lane_index] = Some(candidate.ordinal);
+            request.lane_positions = candidate.next_lane_positions;
+            request.lane_positions[lane_index] = candidate.row_index.saturating_add(1);
+            request.adjustment_active_candidate = None;
+            request.adjustment_slice_raw_units = request
+                .adjustment_slice_raw_units
+                .saturating_add(copied_units);
+            (
+                MessageQueueDataConversionScanState {
+                    frontier,
+                    cursors: request.cursors,
+                    lane_positions: request.lane_positions,
+                },
+                request.adjustment_slice_raw_units,
+                request.adjustment_slice_raw_limit,
+            )
+        };
+        if copied_units != 0 {
+            let rare = self
+                .rare_opt_mut()
+                .expect("ADJ_MSGQ keeps its admitted raw receipt owner");
+            rare.signal_count_units = rare.signal_count_units.saturating_add(copied_units);
+            rare.signal_adjustment_raw_units =
+                rare.signal_adjustment_raw_units.saturating_add(copied_units);
+            if let Some(budget) = rare.signal_invocation.as_mut() {
+                budget.current_raw_limit = budget.current_raw_limit.saturating_add(copied_units);
+                budget.absolute_raw_limit = budget.absolute_raw_limit.max(budget.current_raw_limit);
+            }
+        }
+
+        if self
+            .next_message_queue_data_conversion_candidate(scan)
+            .is_none()
+        {
+            self.finish_message_queue_data_conversion();
+            return MessageQueueDataConversionStep::Finished;
+        }
+        if raw_limit.is_some_and(|limit| raw_units > limit) {
+            self.finish_message_queue_data_conversion_adjustment_slice(true);
+            return MessageQueueDataConversionStep::BudgetYield;
+        }
+        MessageQueueDataConversionStep::Advanced
+    }
+
+    fn finish_message_queue_data_conversion_adjustment_slice(&mut self, budget_yield: bool) {
+        let Some(rare) = self.rare_opt_mut() else {
+            return;
+        };
+        let Some(PendingInternalSystemTask::MessageQueueDataConversion(request)) =
+            rare.pending_internal_system_tasks.first_mut()
+        else {
+            return;
+        };
+        if !request.adjustment_slice_open {
+            return;
+        }
+        let excess = if budget_yield {
+            0
+        } else {
+            request
+                .adjustment_slice_raw_units
+                .saturating_sub(4 * OTP_SIGNAL_CONTEXT_REDS)
+        };
+        request.adjustment_slice_open = false;
+        request.adjustment_slice_messages = 0;
+        request.adjustment_slice_raw_units = 0;
+        request.adjustment_slice_raw_limit = None;
+        request.adjustment_active_candidate = None;
+        if budget_yield {
+            if let Some(budget) = rare.signal_invocation.as_mut() {
+                budget.slice_yield = true;
+            }
+        } else if excess != 0 {
+            rare.signal_count_units = rare.signal_count_units.saturating_sub(excess);
+            rare.signal_adjustment_raw_units =
+                rare.signal_adjustment_raw_units.saturating_sub(excess);
+            if let Some(budget) = rare.signal_invocation.as_mut() {
+                budget.current_raw_limit = budget.current_raw_limit.saturating_sub(excess);
+                budget.absolute_raw_limit = budget.absolute_raw_limit.saturating_sub(excess);
+                budget.absolute_raw_limit =
+                    budget.absolute_raw_limit.max(budget.current_raw_limit);
+            }
+        }
     }
 
     /// Capture the lane frontier only after the ordered marker reaches service.
@@ -12013,50 +12294,41 @@ impl Process {
         if !self.flags.message_queue_data_off_heap {
             return Some(MessageQueueDataConversionWork::Cancel);
         }
-        let frontier = self.inbox.literal_release_message_frontier();
-        let Some(PendingInternalSystemTask::MessageQueueDataConversion(request)) =
-            self.rare_opt_mut()
-                .and_then(|rare| rare.pending_internal_system_tasks.first_mut())
-        else {
-            unreachable!("the queue conversion remains first after its frontier read");
+        let current_frontier = self
+            .rare_opt()
+            .and_then(|rare| rare.pending_internal_system_tasks.first())
+            .and_then(|task| match task {
+                PendingInternalSystemTask::MessageQueueDataConversion(request) => {
+                    request.frontier
+                }
+                PendingInternalSystemTask::CodeCheck(_)
+                | PendingInternalSystemTask::LiteralRelease(_) => None,
+            });
+        let frozen_frontier = if let Some(frontier) = current_frontier {
+            frontier
+        } else {
+            let frontier = self.inbox.literal_release_message_frontier();
+            let Some(PendingInternalSystemTask::MessageQueueDataConversion(request)) =
+                self.rare_opt_mut()
+                    .and_then(|rare| rare.pending_internal_system_tasks.first_mut())
+            else {
+                unreachable!("the queue conversion remains first after its frontier read");
+            };
+            *request.frontier.get_or_insert(frontier)
         };
-        let frozen_frontier = *request.frontier.get_or_insert(frontier);
+        let Some(PendingInternalSystemTask::MessageQueueDataConversion(request)) = self
+            .rare_opt()
+            .and_then(|rare| rare.pending_internal_system_tasks.first())
+        else {
+            unreachable!("the queue conversion retains its original FIFO position");
+        };
         Some(MessageQueueDataConversionWork::Copy(
             MessageQueueDataConversionScanState {
                 frontier: frozen_frontier,
                 cursors: request.cursors,
+                lane_positions: request.lane_positions,
             },
         ))
-    }
-
-    /// Advance one lane cursor after its complete message and placement commit.
-    #[doc(hidden)]
-    pub fn commit_message_queue_data_conversion_cursor(
-        &mut self,
-        lane: dreamvm_term::RegionSetLiteralMessageLane,
-        ordinal: dreamvm_term::RegionSetLiteralMessageOrdinal,
-    ) {
-        let lane = match lane {
-            dreamvm_term::RegionSetLiteralMessageLane::SameOwner => 0,
-            dreamvm_term::RegionSetLiteralMessageLane::Priority => 1,
-            dreamvm_term::RegionSetLiteralMessageLane::Ordinary => 2,
-        };
-        let Some(PendingInternalSystemTask::MessageQueueDataConversion(request)) = self
-            .rare_opt_mut()
-            .and_then(|rare| rare.pending_internal_system_tasks.first_mut())
-        else {
-            panic!("conversion progress belongs to its original FIFO task");
-        };
-        let frontier = request
-            .frontier
-            .expect("conversion progress follows marker activation");
-        let cutoff = frontier[lane].expect("converted message belongs to the frozen prefix");
-        assert!(
-            ordinal.sequence() < cutoff.sequence()
-                || (ordinal.sequence() == cutoff.sequence() && ordinal.part() <= cutoff.part()),
-            "conversion progress cannot pass its original lane frontier"
-        );
-        request.cursors[lane] = Some(ordinal);
     }
 
     /// Select the next original message row in the conversion's frozen lane
@@ -12069,7 +12341,11 @@ impl Process {
         scan: MessageQueueDataConversionScanState,
     ) -> Option<crate::InboxMessageConversionCandidate> {
         self.inbox
-            .next_message_queue_conversion_candidate(scan.frontier, scan.cursors)
+            .next_message_queue_conversion_candidate_from_positions(
+                scan.frontier,
+                scan.cursors,
+                scan.lane_positions,
+            )
     }
 
     /// Lend one selected installed source row together with its carrier
@@ -12084,6 +12360,17 @@ impl Process {
             .prepare_message_queue_data_conversion_candidate(candidate)
     }
 
+    /// Resolve complete-root category ordinals only after a fitting copy has
+    /// failed and the scheduler admits the owner-wide growth path.
+    #[doc(hidden)]
+    pub fn message_queue_data_conversion_root_ordinals(
+        &self,
+        candidate: crate::InboxMessageConversionCandidate,
+    ) -> Option<(usize, Option<usize>)> {
+        self.inbox
+            .message_queue_conversion_root_ordinals(candidate)
+    }
+
     /// Select the next scheduler action without consuming the original marker.
     /// OffHeap rows advance directly, while attached OnHeap rows are only
     /// reclassified because OTP skips their already attached payloads.
@@ -12093,6 +12380,7 @@ impl Process {
         encode_fenced: bool,
     ) -> Option<MessageQueueDataConversionStep> {
         let work = self.message_queue_data_conversion_work(encode_fenced)?;
+        self.begin_message_queue_data_conversion_adjustment_slice();
         let MessageQueueDataConversionWork::Copy(scan) = work else {
             self.finish_message_queue_data_conversion();
             return Some(MessageQueueDataConversionStep::Finished);
@@ -12101,20 +12389,19 @@ impl Process {
             self.finish_message_queue_data_conversion();
             return Some(MessageQueueDataConversionStep::Finished);
         };
+        self.start_message_queue_data_conversion_candidate(candidate);
         if !candidate.installed {
             return Some(MessageQueueDataConversionStep::Retry);
         }
         if candidate.data_mode == crate::InboxMessageDataMode::OffHeap {
-            self.commit_message_queue_data_conversion_cursor(candidate.lane, candidate.ordinal);
-            return Some(MessageQueueDataConversionStep::Advanced);
+            return Some(self.commit_message_queue_data_conversion_candidate(candidate, 0));
         }
         let Some(prepared) = self.prepare_message_queue_data_conversion_candidate(candidate) else {
             return Some(MessageQueueDataConversionStep::Retry);
         };
         if prepared.is_attached() {
             prepared.commit_already_attached();
-            self.commit_message_queue_data_conversion_cursor(candidate.lane, candidate.ordinal);
-            return Some(MessageQueueDataConversionStep::Advanced);
+            return Some(self.commit_message_queue_data_conversion_candidate(candidate, 0));
         }
         Some(MessageQueueDataConversionStep::Copy { scan, candidate })
     }
@@ -12124,6 +12411,7 @@ impl Process {
     /// actual OnHeap collection incorporates them.
     #[doc(hidden)]
     pub fn finish_message_queue_data_conversion(&mut self) {
+        self.finish_message_queue_data_conversion_adjustment_slice(false);
         let rare = self
             .rare_opt()
             .expect("the active queue conversion retains its rare owner");

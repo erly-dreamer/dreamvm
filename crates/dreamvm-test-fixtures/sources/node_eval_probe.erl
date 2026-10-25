@@ -1,5 +1,6 @@
 -module(node_eval_probe).
 -export([add/2, pair/2, boom/0, stuck/0, shutdown_master/0,
+         off_heap_after_unread_self_send/0,
          atom_limit/0, scheduler_info/0, scheduler_mask/2,
          park_scheduler_workers/2, internal_walltime_values/0,
          host_capabilities/0, binary_list/0, vm_information_defaults/0,
@@ -10,6 +11,17 @@ add(A, B) ->
 
 pair(A, B) ->
     {A, B}.
+
+%% Keep one spanless on-heap self-message unread when the final flag change
+%% asks the ordered system task to copy it into an off-heap fragment. Four
+%% occurrences of the shared list make that copy exceed the original tail.
+off_heap_after_unread_self_send() ->
+    Big = large_list(2048, []),
+    self() ! {Big, Big, Big, Big},
+    process_flag(message_queue_data, off_heap).
+
+large_list(0, Acc) -> Acc;
+large_list(N, Acc) -> large_list(N - 1, [N | Acc]).
 
 binary_list() ->
     [<<"red">>, <<"dwarf">>].

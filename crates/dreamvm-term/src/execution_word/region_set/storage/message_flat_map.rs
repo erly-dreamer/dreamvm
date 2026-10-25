@@ -56,9 +56,6 @@ pub(super) fn expand_flat_map(
     let Some(pair_count) = pair_count else {
         return Ok(None);
     };
-    if pair_count == 0 {
-        return Ok(None);
-    }
     let expected_children = pair_count
         .checked_mul(2)
         .ok_or(RegionSetTermBuildRejection::Capacity)?;

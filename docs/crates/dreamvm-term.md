@@ -301,9 +301,19 @@ Store-map fields. Small maps publish resident Flat children; large copied maps
 use resident-origin HAMT entries. Canonical identity leases remain unchanged.
 Qualified literals share their original backing; ordinary runtime edges keep
 occurrence copies. Payload-bearing references and other cold or literal
-graphs outside the supported capability retain copying gaps. Complete
-message-purpose fit and copying for empty tuples and remaining unqualified
-cold graphs are unfinished.
+graphs outside the supported capability retain copying gaps. Across distinct
+owners, complete message-purpose fit and copying for empty tuples and
+remaining unqualified cold graphs are unfinished.
+
+The same-owner queue-mode transition expands its payload with literal-aware
+Message purpose and its optional label with independent ordinary copy purpose.
+Qualified payload literal leaves retain their original backing. A label rooted
+in a retained literal area is copied through the area's checked object and
+map readers, including its structured children. A fitting copy stages
+the existing tail writer without a complete-root scan. A capacity miss retains
+the expanded recipe privately, checks the original message roots against the
+complete inventory, and stages the grown Fragment candidate before replacing
+the owner. A failed stage leaves both the entry and owner unchanged.
 
 Literal origins qualify the exact activation, VM, original Fragment locus and
 surviving resident coordinate. Original subobjects reuse those origins while

@@ -987,9 +987,14 @@ pub struct PreparedSameOwnerInboxArrival<'inbox> {
     fragment_span: &'inbox mut Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
     data_mode: InboxMessageDataMode,
     queued_fragment_words: &'inbox mut u32,
+    queued_fragment_span_count: &'inbox mut usize,
     queued_on_heap_fragment_words: &'inbox mut u32,
     matched_fragments: &'inbox mut Vec<InboxFragmentSpan>,
     queued_fragment_spans: usize,
+    prepared_fragment_words: Option<u32>,
+    prepared_queued_fragment_words: Option<u32>,
+    prepared_queued_on_heap_fragment_words: Option<u32>,
+    prepared_fragment_span_count: Option<usize>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -999,11 +1004,37 @@ impl PreparedSameOwnerInboxArrival<'_> {
     /// # Errors
     /// Returns storage or count refusal before the receiver heap commits.
     #[doc(hidden)]
-    pub fn try_reserve_fragment_slot(&mut self) -> Result<(), ()> {
+    pub fn try_reserve_fragment_slot(&mut self, fragment_words: usize) -> Result<(), ()> {
+        if fragment_words == 0 || self.prepared_fragment_words.is_some() {
+            return Err(());
+        }
+        let fragment_words = u32::try_from(fragment_words).map_err(|_| ())?;
+        let queued_fragment_words = self
+            .queued_fragment_words
+            .checked_add(fragment_words)
+            .ok_or(())?;
+        let queued_on_heap_fragment_words = if self.data_mode == InboxMessageDataMode::OnHeap {
+            Some(
+                self.queued_on_heap_fragment_words
+                    .checked_add(fragment_words)
+                    .ok_or(())?,
+            )
+        } else {
+            None
+        };
+        let queued_fragment_span_count = self
+            .queued_fragment_span_count
+            .checked_add(1)
+            .ok_or(())?;
         let additional = self.queued_fragment_spans.checked_add(1).ok_or(())?;
         self.matched_fragments
             .try_reserve(additional)
-            .map_err(|_| ())
+            .map_err(|_| ())?;
+        self.prepared_fragment_words = Some(fragment_words);
+        self.prepared_queued_fragment_words = Some(queued_fragment_words);
+        self.prepared_queued_on_heap_fragment_words = queued_on_heap_fragment_words;
+        self.prepared_fragment_span_count = Some(queued_fragment_span_count);
+        Ok(())
     }
 
     /// Consume exactly one opaque committed payload into its original root.
@@ -1021,7 +1052,8 @@ impl PreparedSameOwnerInboxArrival<'_> {
         if built.cohort_len() != Some(1) {
             return Err(built);
         }
-        let fragment_words = u32::try_from(built.fragment_words()).unwrap_or(u32::MAX);
+        let fragment_words = u32::try_from(built.fragment_words())
+            .expect("a committed same-owner copy was admitted against the Inbox word bound");
         let (cohort, fragment_span) = built.into_cohort_and_fragment_span()?;
         let value = cohort
             .into_values()
@@ -1034,13 +1066,28 @@ impl PreparedSameOwnerInboxArrival<'_> {
             fragment_words != 0,
             "one same-owner attached message retains its exact Fragment span"
         );
-        *self.fragment_span = fragment_span;
-        *self.queued_fragment_words = self.queued_fragment_words.saturating_add(fragment_words);
-        if self.data_mode == InboxMessageDataMode::OnHeap {
-            *self.queued_on_heap_fragment_words = self
-                .queued_on_heap_fragment_words
-                .saturating_add(fragment_words);
+        if fragment_span.is_some() {
+            assert_eq!(
+                self.prepared_fragment_words,
+                Some(fragment_words),
+                "Fragment words and matched custody are preadmitted before the owner commit"
+            );
+            *self.queued_fragment_words = self
+                .prepared_queued_fragment_words
+                .expect("the Fragment word total was checked before owner commit");
+            if self.data_mode == InboxMessageDataMode::OnHeap {
+                *self.queued_on_heap_fragment_words = self
+                    .prepared_queued_on_heap_fragment_words
+                    .expect("the on-heap Fragment subtotal was checked before owner commit");
+            }
+            *self.queued_fragment_span_count = self
+                .prepared_fragment_span_count
+                .expect("the attached-row count was checked before owner commit");
+        } else {
+            assert_eq!(fragment_words, 0);
+            assert!(self.prepared_fragment_words.is_none());
         }
+        *self.fragment_span = fragment_span;
         *self.installed = true;
         Ok(())
     }
@@ -3730,6 +3777,7 @@ impl Inbox {
             same_owner_arrivals,
             matched_fragments,
             queued_fragment_words,
+            queued_fragment_span_count,
             queued_on_heap_fragment_words,
             ..
         } = self;
@@ -3744,9 +3792,14 @@ impl Inbox {
             fragment_span: &mut slot.fragment_span,
             data_mode: slot.data_mode,
             queued_fragment_words,
+            queued_fragment_span_count,
             queued_on_heap_fragment_words,
             matched_fragments,
             queued_fragment_spans,
+            prepared_fragment_words: None,
+            prepared_queued_fragment_words: None,
+            prepared_queued_on_heap_fragment_words: None,
+            prepared_fragment_span_count: None,
             _thread_bound: core::marker::PhantomData,
         })
     }

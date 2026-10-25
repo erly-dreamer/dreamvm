@@ -3287,7 +3287,10 @@ impl ProcessKernel {
                         }
                         Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Completed(commit)) => {
                             resident.process_mut().take_gc_request();
-                            resident.process_mut().inbox.collection_completed();
+                            let process = resident.process_mut();
+                            process
+                                .inbox
+                                .collection_completed(process.flags.message_queue_data_off_heap);
                             let reductions =
                                 u32::try_from(commit.stats.reduction_cost()).unwrap_or(u32::MAX);
                             if let Some(trace) = &mut pending.trace {

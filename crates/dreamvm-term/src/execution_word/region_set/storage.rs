@@ -34,7 +34,10 @@ use custody::{Detached, PinCustody, Seated, validate_semantic_transfer_identity}
 mod direct_copy;
 mod message_binary;
 mod message_flat_map;
-pub use direct_copy::RegionSetGraphCopyCommitLoan;
+pub use direct_copy::{
+    PreparedRegionSetSameOwnerMessageConversion, RegionSetGraphCopyCommitLoan,
+    RegionSetSameOwnerMessageConversionAttempt,
+};
 mod flat_copy_size;
 mod fragment_copy;
 mod shared_copy_size;
@@ -19237,10 +19240,6 @@ fn initialize_fragment_copy_objects(
                                     .and_then(|index| index.checked_add(1))
                                     .ok_or(FragmentHeapCopyRejection::Capacity)?,
                             ))?;
-                            let count = i64::try_from(pair_count)
-                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-                            let count = ExecutionWord::small(count)
-                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
                             let count_index = index
                                 .checked_add(1)
                                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
@@ -19248,7 +19247,10 @@ fn initialize_fragment_copy_objects(
                                 draft,
                                 DirectSpace::Young,
                                 count_index,
-                                ObjectStorageWord::execution(count),
+                                ObjectStorageWord::from_raw(
+                                    u64::try_from(pair_count)
+                                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                                ),
                                 &RelocationFaultSelector::default(),
                             )
                             .map_err(map_fragment_relocation_rejection)?;

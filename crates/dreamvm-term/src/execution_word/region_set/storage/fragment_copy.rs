@@ -46,6 +46,7 @@ use crate::execution_word::persistent_map::{PersistentRoot, PortableImmediate};
 use crate::execution_word::persistent_map_store::{
     CanonicalFragmentMapSchedule, ModuleLiteralMapLineage, ModuleLiteralMapRepresentation,
     PersistentMapRejection, PersistentMapStore, PersistentNestedStoreIdentity,
+    PERSISTENT_FLAT_MAP_LIMIT,
     build_module_literal_hamt_store, module_literal_fragment_persistent_root,
     module_literal_nested_persistent_root, prepare_fragment_copy_map_schedule,
 };
@@ -676,6 +677,92 @@ pub(super) struct PreparedFragmentFlatMap {
     pub(super) destination_children: Vec<ExecutionWord>,
 }
 
+/// A Store-backed map copied into the same canonical direct graph used by
+/// ordinary Fragment maps. Fields retain source-qualified roots until the
+/// cohort has placed every child.
+pub(super) struct PreparedCopiedMapGraph {
+    pub(super) base: usize,
+    pub(super) root_index: usize,
+    pub(super) physical_words: usize,
+    pub(super) semantic_words: u64,
+    pub(super) rows: PreparedCopiedMapRows,
+    pub(super) route: Option<super::map_allocation::DirectHamtRouteLayout>,
+}
+
+impl PreparedCopiedMapGraph {
+    fn prepare(
+        base: usize,
+        rows: PreparedCopiedMapRows,
+    ) -> Result<Self, FragmentHeapCopyRejection> {
+        let pair_count = rows.len();
+        if pair_count > PERSISTENT_FLAT_MAP_LIMIT {
+            let mut entries = Vec::new();
+            entries
+                .try_reserve_exact(pair_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            for (hash, _, _) in &rows {
+                entries.push(DirectHamtBuildEntry {
+                    hash: *hash,
+                    key: ExecutionWord::nil(),
+                    value: ExecutionWord::nil(),
+                });
+            }
+            let route = prepare_direct_hamt_route(&entries)
+                .map_err(|rejection| match rejection {
+                    B5RelocationRejection::TraversalAllocationFailure => {
+                        FragmentHeapCopyRejection::Allocation
+                    }
+                    B5RelocationRejection::TraversalBoundExceeded => {
+                        FragmentHeapCopyRejection::Capacity
+                    }
+                    _ => FragmentHeapCopyRejection::InvalidReference,
+                })?;
+            let physical_words = route.physical_words();
+            let semantic_words = route.semantic_words();
+            let root_index = base
+                .checked_add(route.head_offset())
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+            Ok(Self {
+                base,
+                root_index,
+                physical_words,
+                semantic_words,
+                rows,
+                route: Some(route),
+            })
+        } else if pair_count == 0 {
+            Ok(Self {
+                base,
+                root_index: base,
+                physical_words: 3,
+                semantic_words: 3,
+                rows,
+                route: None,
+            })
+        } else {
+            let tuple_words = pair_count
+                .checked_add(1)
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+            let physical_words = tuple_words
+                .checked_add(3)
+                .and_then(|words| words.checked_add(pair_count))
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+            let semantic_words = u64::try_from(physical_words)
+                .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+            Ok(Self {
+                base,
+                root_index: base
+                    .checked_add(tuple_words)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                physical_words,
+                semantic_words,
+                rows,
+                route: None,
+            })
+        }
+    }
+}
+
 /// A child of an actual copied Store map in the same unpublished transaction.
 /// Source ordinals refer only to that transaction's retained source vector.
 #[derive(Clone, Copy)]
@@ -1068,6 +1155,7 @@ struct UnsealedFragmentCopyLayout {
     roots: PlanVec<ResolvedFragmentRoot>,
     exported: PlanVec<usize>,
     pending_origins: PlanVec<(ResolvedFragmentRoot, PlannedFragmentOrigin)>,
+    copied_map_graphs: PlanMap<FragmentLocus, PreparedCopiedMapGraph>,
     direct_words: usize,
     imported_allocation_words: usize,
     direct_starts: PlanBox<DirectStartShape>,
@@ -1196,6 +1284,7 @@ impl UnsealedFragmentCopyLayout {
             by_locus: self.by_locus,
             exported: finish_exact_plan_box(self.exported, root_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+            copied_map_graphs: self.copied_map_graphs,
             message_occurrences: None,
             direct_words: self.direct_words,
             imported_allocation_words: self.imported_allocation_words,
@@ -1241,6 +1330,7 @@ pub(super) struct FragmentCopyPlan {
     objects: PlanBox<PlannedFragmentObject>,
     by_locus: PlanMap<FragmentLocus, usize>,
     exported: PlanBox<usize>,
+    copied_map_graphs: PlanMap<FragmentLocus, PreparedCopiedMapGraph>,
     message_occurrences: Option<FragmentMessageOccurrences>,
     pub(super) direct_words: usize,
     pub(super) imported_allocation_words: usize,
@@ -1565,10 +1655,7 @@ impl FragmentCopyPlan {
                 && (copied_maps.contains_key(&FragmentLocus::from(*root))
                     || source
                         .has_joined_persistent_map(*root)
-                        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
-                    || module_literal_lineage
-                        .and_then(|lineage| lineage.representation(*root))
-                        .is_some());
+                        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?);
             let needs_descriptor = match root.shape() {
                 FragmentObjectShape::Float
                 | FragmentObjectShape::BigInt
@@ -1710,10 +1797,7 @@ impl FragmentCopyPlan {
             let hamt_as_descriptor = root.shape() == FragmentObjectShape::HamtMap
                 && (source
                     .has_joined_persistent_map(root)
-                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
-                    || module_literal_lineage
-                        .and_then(|lineage| lineage.representation(root))
-                        .is_some());
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?);
             let placement = match root.shape() {
                 FragmentObjectShape::HamtMap if !hamt_as_descriptor => {
                     let links = source
@@ -2754,6 +2838,7 @@ impl FragmentCopyPlan {
             roots,
             exported,
             pending_origins,
+            copied_map_graphs,
             direct_words,
             imported_allocation_words,
             direct_starts: finish_exact_plan_box(direct_starts, direct_words)
@@ -3164,11 +3249,6 @@ impl FragmentCopyPlan {
             .try_reserve(1)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         stack.push(frame.with_exit(true));
-        let module_literal_hamt = module_literal_lineage
-            .and_then(|lineage| lineage.representation(frame.root))
-            .is_some_and(|representation| {
-                matches!(representation, ModuleLiteralMapRepresentation::Hamt { .. })
-            });
         let manifest_hamt = frame.root.shape() == FragmentObjectShape::HamtMap
             && source.has_joined_persistent_map(frame.root).map_err(|_| {
                 FragmentHeapCopyRejection::MapSemantics(
@@ -3176,34 +3256,12 @@ impl FragmentCopyPlan {
                 )
             })?;
         if let Some(capture) = capture_map.as_mut()
-            && (module_literal_hamt || manifest_hamt)
+            && manifest_hamt
         {
-            let store = if manifest_hamt {
-                source
-                    .clone_persistent_map_for_b5(frame.root)
-                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
-                    .ok_or(FragmentHeapCopyRejection::InvalidReference)?
-            } else {
-                let Some(ModuleLiteralMapRepresentation::Hamt {
-                    state_index,
-                    pair_count,
-                }) = module_literal_lineage.and_then(|lineage| lineage.representation(frame.root))
-                else {
-                    return Err(FragmentHeapCopyRejection::InvalidReference);
-                };
-                let projection = source
-                    .storage()
-                    .structural_map_projection(frame.root)
-                    .map_err(FragmentHeapCopyRejection::Projection)?;
-                if projection.pair_count() != pair_count {
-                    return Err(FragmentHeapCopyRejection::InvalidReference);
-                }
-                source
-                    .module_literal_hamt_cohort()
-                    .and_then(|cohort| cohort.store(state_index))
-                    .cloned()
-                    .ok_or(FragmentHeapCopyRejection::InvalidReference)?
-            };
+            let store = source
+                .clone_persistent_map_for_b5(frame.root)
+                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+                .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
             **capture = Some(CapturedFragmentMap {
                 root: frame.root,
                 rows: store
@@ -3219,8 +3277,7 @@ impl FragmentCopyPlan {
                 | FragmentObjectShape::Fun
                 | FragmentObjectShape::FlatMap
                 | FragmentObjectShape::HamtMap
-        ) && !module_literal_hamt
-            && !manifest_hamt
+        ) && !manifest_hamt
         {
             let fields = source
                 .storage()
@@ -3255,7 +3312,7 @@ impl FragmentCopyPlan {
                     }
                 }
             }
-        } else if module_literal_hamt || manifest_hamt {
+        } else if manifest_hamt {
             // The descriptor owns a process-local Store built from the
             // frozen lineage. Its fields remain reachable through that
             // Store and must not also become ordinary B5 children.
@@ -3719,24 +3776,17 @@ impl FragmentCopyPlan {
                     | FragmentObjectShape::Fun
                     | FragmentObjectShape::FlatMap
                     | FragmentObjectShape::HamtMap => {
-                        // Discovery walks a map's or fun's own fields only when its
-                        // children live in this plan. A literal or joined HAMT keeps
-                        // them in other sources, where they are exported roots.
-                        let module_literal_hamt = module_literal_lineage
-                            .and_then(|lineage| lineage.representation(root))
-                            .is_some_and(|representation| {
-                                matches!(
-                                    representation,
-                                    ModuleLiteralMapRepresentation::Hamt { .. }
-                                )
-                            });
+                        // Joined legacy HAMT stores keep their entries outside
+                        // the source Fragment. Canonical module-literal HAMTs
+                        // are ordinary typed nodes and their children belong
+                        // to this source graph.
                         let manifest_hamt = root.shape() == FragmentObjectShape::HamtMap
                             && source.has_joined_persistent_map(root).map_err(|_| {
                                 FragmentHeapCopyRejection::MapSemantics(
                                     PersistentMapRejection::InvalidFragmentProjection,
                                 )
                             })?;
-                        if module_literal_hamt || manifest_hamt {
+                        if manifest_hamt {
                             continue;
                         }
                         let fields = source

@@ -880,11 +880,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         let Some(copy) = copy else {
                                             return false;
                                         };
+                                        let fragment_words = copy.fragment_words();
                                         arrival.commit_with(batch, || {
                                             let Ok(built) = copy.commit_with_fragment_slot(|| {
-                                                slot.try_reserve_fragment_slot().map_err(|_| {
-                                                    dreamvm_term::RegionSetTermBuildRejection::Allocation
-                                                })
+                                                slot.try_reserve_fragment_slot(fragment_words)
+                                                    .map_err(|_| {
+                                                        dreamvm_term::RegionSetTermBuildRejection::Allocation
+                                                    })
                                             }) else {
                                                 return false;
                                             };

@@ -5,8 +5,7 @@
 use super::*;
 
 struct DirectFlatMapUpdateView {
-    space: DirectSpace,
-    start: usize,
+    source_word: ExecutionWord,
     pair_count: usize,
     keys_tuple: ExecutionWord,
     keys: Vec<ExecutionWord>,
@@ -14,8 +13,7 @@ struct DirectFlatMapUpdateView {
 }
 
 struct DirectFlatMapUpdateShape {
-    space: DirectSpace,
-    start: usize,
+    source_word: ExecutionWord,
     pair_count: usize,
     keys_tuple: ExecutionWord,
 }
@@ -114,70 +112,114 @@ impl RegionSetOwner {
         &self,
         source_word: ExecutionWord,
     ) -> Result<Option<DirectFlatMapUpdateShape>, PreparedMapUpdateSemanticPlanRejection> {
-        let DecodedExecutionWord::Direct(reference) = source_word
+        let decoded = source_word
             .decode()
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
-        else {
-            return Ok(None);
-        };
-        if reference.kind() != DirectKind::Boxed {
-            return Ok(None);
-        }
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         let source = LiveB5Source::open_region_set_detach(self)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        let (space, start, kind) = source
-            .direct_coordinate(reference, RelocationWordLocation::Root(0))
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        if kind != DirectKind::Boxed
-            || source.start(space, start).ok() != Some(DirectStartShape::Boxed)
-        {
-            return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
-        }
-        let header = match source
-            .word(space, start)
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
-            .decode_control()
-        {
-            Ok(ObjectStorageControl::Header(header)) if header.kind() == ObjectKind::FlatMap => {
-                header
+        let (pair_count, keys_tuple) = match decoded {
+            DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Boxed => {
+                let (space, start, kind) = source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                if kind != DirectKind::Boxed
+                    || source.start(space, start).ok() != Some(DirectStartShape::Boxed)
+                {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
+                }
+                let header = match source
+                    .word(space, start)
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
+                    .decode_control()
+                {
+                    Ok(ObjectStorageControl::Header(header))
+                        if header.kind() == ObjectKind::FlatMap =>
+                    {
+                        header
+                    }
+                    _ => return Ok(None),
+                };
+                let payload = usize::try_from(header.payload_words())
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                let pair_count = payload
+                    .checked_sub(2)
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                let count_word = source
+                    .word(
+                        space,
+                        start
+                            .checked_add(1)
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?,
+                    )
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                if count_word.raw()
+                    != u64::try_from(pair_count)
+                        .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
+                {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
+                }
+                let keys_tuple = source
+                    .word(
+                        space,
+                        start
+                            .checked_add(2)
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?,
+                    )
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
+                    .decode_execution()
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                if pair_count == 0 && keys_tuple != ExecutionWord::empty_tuple() {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
+                }
+                (pair_count, keys_tuple)
+            }
+            DecodedExecutionWord::External(reference)
+                if reference.kind() == ExternalKind::Boxed =>
+            {
+                let slot = NonZeroU32::new(reference.owner_slot())
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                let descriptor = self
+                    .descriptor_reference_in_source(slot, Some(&source))
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                if descriptor.kind != DescriptorRecordKind::ResidentLiteralArea {
+                    return Ok(None);
+                }
+                let (binding, _) = source
+                    .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                let Some(kind @ DirectMapAllocationKind::FlatMap { pair_count }) =
+                    LiteralAreaMapAllocationView::public_value_kind(
+                        &source,
+                        reference,
+                        RelocationWordLocation::Root(0),
+                    )
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
+                else {
+                    return Ok(None);
+                };
+                let view = LiteralAreaMapAllocationView::at(
+                    &source,
+                    reference,
+                    kind,
+                    RelocationWordLocation::Root(0),
+                )
+                .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                if view.generation() != binding.generation {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
+                }
+                let keys_tuple = match view
+                    .field_at(2, RelocationWordLocation::Root(0))
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
+                {
+                    Some(LiteralAreaMapAllocationField::PublicValue { value }) => value,
+                    _ => return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot),
+                };
+                (pair_count, keys_tuple)
             }
             _ => return Ok(None),
         };
-        let payload = usize::try_from(header.payload_words())
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        let pair_count = payload
-            .checked_sub(2)
-            .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        let count_word = source
-            .word(
-                space,
-                start
-                    .checked_add(1)
-                    .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?,
-            )
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        if count_word.raw()
-            != u64::try_from(pair_count)
-                .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
-        {
-            return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
-        }
-        let keys_tuple = source
-            .word(
-                space,
-                start
-                    .checked_add(2)
-                    .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?,
-            )
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
-            .decode_execution()
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        if pair_count == 0 && keys_tuple != ExecutionWord::empty_tuple() {
-            return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
-        }
         Ok(Some(DirectFlatMapUpdateShape {
-            space,
-            start,
+            source_word,
             pair_count,
             keys_tuple,
         }))
@@ -186,38 +228,82 @@ impl RegionSetOwner {
     fn map_update_direct_hamt_shape(
         &self,
         source_word: ExecutionWord,
-    ) -> Result<Option<(DirectSpace, usize, usize)>, PreparedMapUpdateSemanticPlanRejection> {
-        let DecodedExecutionWord::Direct(reference) = source_word
+    ) -> Result<Option<(DirectHamtNodeRef, usize)>, PreparedMapUpdateSemanticPlanRejection> {
+        let decoded = source_word
             .decode()
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
-        else {
-            return Ok(None);
-        };
-        if reference.kind() != DirectKind::Boxed {
-            return Ok(None);
-        }
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         let source = LiveB5Source::open_region_set_detach(self)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        let (space, start, kind) = source
-            .direct_coordinate(reference, RelocationWordLocation::Root(0))
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        if kind != DirectKind::Boxed {
-            return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
-        }
-        let Some(view) = DirectMapAllocationView::at(&source, space, start)
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
-        else {
-            return Ok(None);
-        };
-        if view.is_private() {
-            return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
-        }
-        match view.kind() {
-            DirectMapAllocationKind::HamtHead { map_size, .. } => {
-                Ok(Some((space, start, map_size)))
+        match decoded {
+            DecodedExecutionWord::Direct(reference) => {
+                if reference.kind() != DirectKind::Boxed {
+                    return Ok(None);
+                }
+                let (space, start, kind) = source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                if kind != DirectKind::Boxed {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
+                }
+                let Some(view) = DirectMapAllocationView::at(&source, space, start)
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
+                else {
+                    return Ok(None);
+                };
+                if view.is_private() {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
+                }
+                match view.kind() {
+                    DirectMapAllocationKind::HamtHead { map_size, .. } => Ok(Some((
+                        DirectHamtNodeRef::Process {
+                            space,
+                            start,
+                            kind: view.kind(),
+                        },
+                        map_size,
+                    ))),
+                    DirectMapAllocationKind::FlatMap { .. } => Ok(None),
+                    _ => Err(PreparedMapUpdateSemanticPlanRejection::MapRoot),
+                }
             }
-            DirectMapAllocationKind::FlatMap { .. } => Ok(None),
-            _ => Err(PreparedMapUpdateSemanticPlanRejection::MapRoot),
+            DecodedExecutionWord::External(reference) => {
+                if reference.kind() != ExternalKind::Boxed {
+                    return Ok(None);
+                }
+                let slot = NonZeroU32::new(reference.owner_slot())
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                let descriptor = self
+                    .descriptor_reference_in_source(slot, Some(&source))
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                if descriptor.kind != DescriptorRecordKind::ResidentLiteralArea {
+                    return Ok(None);
+                }
+                let (binding, _) = source
+                    .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                let Some(kind) = LiteralAreaMapAllocationView::public_value_kind(
+                    &source,
+                    reference,
+                    RelocationWordLocation::Root(0),
+                )
+                .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
+                else {
+                    return Ok(None);
+                };
+                match kind {
+                    DirectMapAllocationKind::HamtHead { map_size, .. } => Ok(Some((
+                        DirectHamtNodeRef::LiteralArea {
+                            reference,
+                            generation: binding.generation,
+                            kind,
+                        },
+                        map_size,
+                    ))),
+                    DirectMapAllocationKind::FlatMap { .. } => Ok(None),
+                    _ => Err(PreparedMapUpdateSemanticPlanRejection::MapRoot),
+                }
+            }
+            _ => Ok(None),
         }
     }
 
@@ -236,12 +322,12 @@ impl RegionSetOwner {
             .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
         self.shallow_validate_root_word(&identity, source_word)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        let (space, start, pair_count) = self
+        let (root, pair_count) = self
             .map_update_direct_hamt_shape(source_word)?
             .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         let live = LiveB5Source::open_region_set_detach(self)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        let route = direct_hamt_point_route(&live, space, start, MapKeyHash64::from_raw(hash))
+        let route = direct_hamt_point_route_from_node(&live, root, MapKeyHash64::from_raw(hash))
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         let terminal = match route.terminal {
             DirectHamtPointTerminal::EmptySlot => PreparedDirectHamtPointTerminal::EmptySlot,
@@ -277,7 +363,7 @@ impl RegionSetOwner {
             .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
         self.shallow_validate_root_word(&identity, source_word)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        let (space, start, pair_count) = self
+        let (root, pair_count) = self
             .map_update_direct_hamt_shape(source_word)?
             .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         if pair_count != receipt.pair_count
@@ -289,7 +375,7 @@ impl RegionSetOwner {
         let live = LiveB5Source::open_region_set_detach(self)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         let route =
-            direct_hamt_point_route(&live, space, start, MapKeyHash64::from_raw(receipt.hash))
+            direct_hamt_point_route_from_node(&live, root, MapKeyHash64::from_raw(receipt.hash))
                 .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         let terminal = match route.terminal {
             DirectHamtPointTerminal::EmptySlot => PreparedDirectHamtPointTerminal::EmptySlot,
@@ -346,8 +432,7 @@ impl RegionSetOwner {
             );
         }
         Ok(Some(DirectFlatMapUpdateView {
-            space: shape.space,
-            start: shape.start,
+            source_word: shape.source_word,
             pair_count: shape.pair_count,
             keys_tuple: shape.keys_tuple,
             keys,
@@ -740,14 +825,14 @@ impl RegionSetOwner {
                 | PreparedMapUpdatePointRoute::DirectHamtInsert { .. }
                 | PreparedMapUpdatePointRoute::DirectHamtRemove { .. }
         ) {
-            let (space, start, observed_pair_count) = self
+            let (root, observed_pair_count) = self
                 .map_update_direct_hamt_shape(current_map)
                 .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?
                 .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?;
             let live = LiveB5Source::open_region_set_detach(self)
                 .map_err(map_map_update_point_relocation_rejection)?;
             let direct_route =
-                direct_hamt_point_route(&live, space, start, MapKeyHash64::from_raw(hash))
+                direct_hamt_point_route_from_node(&live, root, MapKeyHash64::from_raw(hash))
                     .map_err(map_map_update_point_relocation_rejection)?;
             if let PreparedMapUpdatePointRoute::DirectHamtReplace {
                 candidate,
@@ -2494,19 +2579,14 @@ impl RegionSetOwner {
             .get(receipt.current_map_role)
             .copied()
             .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
-        let DecodedExecutionWord::Direct(map_reference) = map_word
-            .decode()
+        let current_shape = self
+            .map_update_direct_flat_shape(map_word)
             .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?
-        else {
-            return Err(RegionSetMapUpdatePointRejection::SourceChanged);
-        };
-        let (map_space, map_start, _) = source
-            .direct_coordinate(
-                map_reference,
-                RelocationWordLocation::Root(receipt.current_map_role),
-            )
-            .map_err(map_map_update_point_relocation_rejection)?;
-        if (map_space, map_start) != (view.space, view.start) {
+            .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?;
+        if current_shape.source_word != view.source_word
+            || current_shape.pair_count != view.pair_count
+            || current_shape.keys_tuple != view.keys_tuple
+        {
             return Err(RegionSetMapUpdatePointRejection::SourceChanged);
         }
         let descriptor = source.descriptor;
@@ -2653,13 +2733,13 @@ impl RegionSetOwner {
             .get(receipt.value_role)
             .copied()
             .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
-        let (space, start, pair_count) = self
+        let (root, pair_count) = self
             .map_update_direct_hamt_shape(current_map)
             .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?
             .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?;
         let source = LiveB5Source::open_region_set_detach(self)
             .map_err(map_map_update_point_relocation_rejection)?;
-        let route = direct_hamt_point_route(&source, space, start, receipt.hash)
+        let route = direct_hamt_point_route_from_node(&source, root, receipt.hash)
             .map_err(map_map_update_point_relocation_rejection)?;
         if route.candidate_count() != receipt.base_candidate_count
             || route.route_depth != receipt.base_depth
@@ -2855,19 +2935,14 @@ impl RegionSetOwner {
             .get(receipt.current_map_role)
             .copied()
             .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
-        let DecodedExecutionWord::Direct(map_reference) = map_word
-            .decode()
+        let current_shape = self
+            .map_update_direct_flat_shape(map_word)
             .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?
-        else {
-            return Err(RegionSetMapUpdatePointRejection::SourceChanged);
-        };
-        let (map_space, map_start, _) = source
-            .direct_coordinate(
-                map_reference,
-                RelocationWordLocation::Root(receipt.current_map_role),
-            )
-            .map_err(map_map_update_point_relocation_rejection)?;
-        if (map_space, map_start) != (view.space, view.start) {
+            .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?;
+        if current_shape.source_word != view.source_word
+            || current_shape.pair_count != view.pair_count
+            || current_shape.keys_tuple != view.keys_tuple
+        {
             return Err(RegionSetMapUpdatePointRejection::SourceChanged);
         }
 

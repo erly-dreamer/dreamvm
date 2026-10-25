@@ -6754,6 +6754,20 @@ impl Scheduler {
                     selected_signal_service.replace(Some(erl_pid.clone()));
                     finish_slot!(RunResult::Waiting(erl_pid));
                 }
+                if task.process_apply_parent.as_ref().is_some_and(|parent| {
+                    matches!(&parent[0].home, crate::task::ProcessApplyHome::Fiber { .. })
+                        && matches!(
+                            &parent[0].result,
+                            Some(crate::task::ProcessApplySettlement::Returned(_))
+                        )
+                }) {
+                    // An arrival may have queued the settled child while its
+                    // original conversion Service retries. Its return is
+                    // already owned by the parent; no bytecode may run again.
+                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                    selected_signal_service.replace(Some(erl_pid.clone()));
+                    finish_slot!(RunResult::Waiting(erl_pid));
+                }
                 // Admit the unique empty terminal cohort before any instruction or
                 // slot service can construct an escaping completion. Refusal leaves
                 // the producer-entry IP and all sources intact. Scalar wake/autoload
@@ -11643,7 +11657,10 @@ impl Scheduler {
                                 }
                                 Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Completed(commit)) => {
                                     active_kernel.process_mut().take_gc_request();
-                                    active_kernel.process_mut().inbox.collection_completed();
+                                    let process = active_kernel.process_mut();
+                                    process
+                                        .inbox
+                                        .collection_completed(process.flags.message_queue_data_off_heap);
                                     #[cfg(feature = "test-observability")]
                                     committed_root_report
                                         .expect("a committed collection retains its verified report")
