@@ -2,9 +2,8 @@
 
 use super::*;
 
-/// Stage one binary of a message: an inline binary as its bytes, a leased window
-/// as its own reference on the shared payload. `None` leaves a binary this walk
-/// does not copy directly.
+/// Stage one binary occurrence of a message. A leased window takes its own
+/// retained reference even when another occurrence names the same carrier.
 #[inline(never)]
 pub(super) fn expand_binary(
     source: &LiveB5Source<'_>,
@@ -12,13 +11,17 @@ pub(super) fn expand_binary(
     index: usize,
     end: usize,
     plan: &RegionSetDetachDirectPlan,
-    carriers: &mut Vec<(usize, DescriptorSlotGeneration)>,
-) -> Result<Option<TermBuildNode>, RegionSetTermBuildRejection> {
+) -> Result<TermBuildNode, RegionSetTermBuildRejection> {
     let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
     let Some(window) = plan.binary_window else {
         return Err(invalid());
     };
-    if let Some(carrier) = window.lease {
+    let kind = if window.bit_len.is_multiple_of(8) {
+        ObjectKind::Binary
+    } else {
+        ObjectKind::BitBinary
+    };
+    if window.lease.is_some() {
         // A leased window takes its own reference on the
         // shared payload. Two windows over one carrier, an
         // active writer and a once-writable carrier keep the
@@ -35,35 +38,35 @@ pub(super) fn expand_binary(
         let (_, lease) = source
             .validate_binary_window_with_lease(space, index, header)
             .map_err(map_term_build_relocation_rejection)?;
-        let key = (carrier.slot_index, carrier.slot_generation);
         let Some(lease) = lease else {
             return Err(invalid());
         };
-        if carrier.writable_active
-            || window.active_writable_epoch.is_some()
-            || lease.writable_epoch != 0
-            || carriers.contains(&key)
-        {
-            return Ok(None);
+        if header.kind() != kind {
+            return Err(invalid());
         }
-        carriers.push(key);
         let bit_start = window.bit_start.ok_or_else(invalid)?;
-        let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
+        let mut descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
             BinaryLeaseGeneration::Young,
-            lease.owner.clone_exact(),
+            lease
+                .owner
+                .clone_pinned_exact()
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
         );
+        // A copied active or once-writable window is read-only, while its
+        // lease retains the epoch that permits a small retained window.
+        descriptor.writable_epoch = lease.writable_epoch;
         descriptor
             .validate()
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-        Ok(Some(TermBuildNode::Binary {
-            kind: ObjectKind::Binary,
+        Ok(TermBuildNode::Binary {
+            kind,
             bit_start,
             bit_len: window.bit_len,
             payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
             source: TermBuildBinarySource::Refc,
-        }))
+        })
     } else {
-        let byte_len = usize::try_from(window.bit_len / 8)
+        let byte_len = usize::try_from(window.bit_len.div_ceil(8))
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
         let mut bytes = Vec::new();
         bytes
@@ -81,14 +84,14 @@ pub(super) fn expand_binary(
         if bytes.len() != byte_len {
             return Err(invalid());
         }
-        Ok(Some(TermBuildNode::Binary {
-            kind: ObjectKind::Binary,
+        Ok(TermBuildNode::Binary {
+            kind,
             bit_start: 0,
             bit_len: window.bit_len,
             payload: Some(TermBuildBinaryPayload::Inline(OwnedBinaryBytes::from_vec(
                 bytes,
             ))),
             source: TermBuildBinarySource::Refc,
-        }))
+        })
     }
 }

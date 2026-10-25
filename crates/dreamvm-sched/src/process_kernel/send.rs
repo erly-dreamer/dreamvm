@@ -912,6 +912,8 @@ pub(crate) fn commit_owner_local_alias_copy(
                     }
                     let accepted = peer
                         .with_empty_owner_local_arrival_frontier(|peer| {
+                            let pending_fragment_spans =
+                                peer.pending_signal_fold_fragment_span_count();
                             let mut prepared = peer
                                 .inbox
                                 .prepare_owner_local_alias_signal(
@@ -919,6 +921,7 @@ pub(crate) fn commit_owner_local_alias_copy(
                                     dreamvm_resources::SelectedMessageFrom::Process(sender.clone()),
                                     priority,
                                     data_mode,
+                                    pending_fragment_spans,
                                 )
                                 .ok()?;
                             target
@@ -929,11 +932,14 @@ pub(crate) fn commit_owner_local_alias_copy(
                                     incoming,
                                     |copy| {
                                         let copy = copy?;
+                                        let fragment_words = copy.fragment_words();
                                         let built = copy
                                             .commit_with_fragment_slot(|| {
-                                                prepared.try_reserve_fragment_slot().map_err(|_| {
-                                                    dreamvm_term::RegionSetTermBuildRejection::Allocation
-                                                })
+                                                prepared
+                                                    .try_reserve_fragment_slot(fragment_words)
+                                                    .map_err(|_| {
+                                                        dreamvm_term::RegionSetTermBuildRejection::Allocation
+                                                    })
                                             })
                                             .ok()?;
                                         published = true;
@@ -1158,6 +1164,7 @@ pub(crate) fn commit_owner_local_send_copy(
                 ) else {
                     return (false, false);
                 };
+                let pending_fragment_spans = peer.pending_signal_fold_fragment_span_count();
                 let accepted = target
                     .with_prepared_resident_message_copy(
                         source,
@@ -1172,8 +1179,11 @@ pub(crate) fn commit_owner_local_send_copy(
                                 batch,
                                 &mut storage,
                                 |inbox| {
-                                    let Some(mut slot) =
-                                        inbox.prepare_same_owner_arrival_install(&locator)
+                                    let Some(mut slot) = inbox
+                                        .prepare_same_owner_arrival_install_with_pending_spans(
+                                            &locator,
+                                            pending_fragment_spans,
+                                        )
                                     else {
                                         return false;
                                     };

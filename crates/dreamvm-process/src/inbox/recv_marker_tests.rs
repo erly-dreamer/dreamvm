@@ -377,6 +377,7 @@ fn literal_carrier_projection_keeps_alias_and_deferred_signal_root_roles_separat
         )),
         message_data: crate::signal_queue::ResidentSignalMessageData::empty(off_heap),
         priority: false,
+        publication_epoch: None,
     });
 
     let mut deferred = None;
@@ -454,6 +455,7 @@ fn required_recv_marker_leaves_later_alias_at_exact_boundary_visible() {
             crate::inbox::InboxMessageDataMode::OnHeap,
         ),
         priority: false,
+        publication_epoch: None,
     });
     publish_message(&mut inbox, proof.small(30).unwrap());
     apply_next_required_marker(&mut inbox);
@@ -519,6 +521,7 @@ fn required_recv_marker_preserves_priority_alias_suffix_and_save_first_terminal(
             crate::inbox::InboxMessageDataMode::OnHeap,
         ),
         priority,
+        publication_epoch: None,
     };
     inbox.push_signal(alias(10, true));
     publish_required_marker(&mut inbox, domain.mint_ref([21, 0, 0]).unwrap());

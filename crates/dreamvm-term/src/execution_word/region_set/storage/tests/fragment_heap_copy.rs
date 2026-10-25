@@ -3955,7 +3955,10 @@ fn fragment_heap_copy_structural_map_semantic_reserve_faults_are_failure_atomic(
             baseline_transit,
         ) {
             Ok(success) => success,
-            Err(_) => panic!("unarmed Fragment map copy must succeed"),
+            Err(failure) => panic!(
+                "unarmed Fragment map copy must succeed: {:?}",
+                failure.rejection
+            ),
         };
         let (armed, reserve_attempts) = clear_semantic_reserve_fault();
         assert!(armed);

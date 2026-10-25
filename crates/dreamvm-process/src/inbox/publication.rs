@@ -18,6 +18,7 @@ pub struct DeferredMessagePublicationReservation {
     message_count: usize,
     priority: bool,
     data_mode: InboxMessageDataMode,
+    queued_on_heap_fragment_words: Option<u32>,
     priority_marker_scan: Option<InboxPriorityMessageMarkerScan>,
 }
 
@@ -102,12 +103,20 @@ pub struct ResidentSignalFoldPublicationReservation {
     generation: core::num::NonZeroU64,
     monitor_down: Option<ResidentMonitorDownMessageBox>,
     priority: bool,
+    source_signal_epoch: Option<core::num::NonZeroU64>,
     data_mode: InboxMessageDataMode,
     priority_marker_scan: Option<InboxPriorityMessageMarkerScan>,
     root_count: usize,
 }
 
 impl ResidentSignalFoldPublicationReservation {
+    /// Retain the original arrival epoch when this signal folds into a lane
+    /// whose publication order is reserved later than the signal was accepted.
+    pub(crate) fn set_source_signal_epoch(&mut self, epoch: Option<core::num::NonZeroU64>) {
+        assert!(self.source_signal_epoch.is_none());
+        self.source_signal_epoch = epoch;
+    }
+
     /// Exact identity of the message reserved by this signal conversion.
     #[doc(hidden)]
     pub fn selected_message_bookmark(&self) -> SelectedInboxMessageBookmark {
@@ -878,13 +887,34 @@ pub struct PreparedOwnerLocalAliasSignal<'inbox> {
     credit: ResidentSignalPublicationCredit,
     target: PreparedSignalTarget,
     data_mode: InboxMessageDataMode,
+    pending_fragment_spans: usize,
+    prepared_fragment_words: Option<u32>,
 }
 
 impl PreparedOwnerLocalAliasSignal<'_> {
     /// Reserve future matched-fragment custody for a copied alias payload.
     #[doc(hidden)]
-    pub fn try_reserve_fragment_slot(&mut self) -> Result<(), ()> {
-        self.inbox.try_reserve_next_matched_fragment_slot()
+    pub fn try_reserve_fragment_slot(&mut self, fragment_words: usize) -> Result<(), ()> {
+        if fragment_words == 0 || self.prepared_fragment_words.is_some() {
+            return Err(());
+        }
+        let fragment_words = u32::try_from(fragment_words).map_err(|_| ())?;
+        self.inbox
+            .queued_fragment_words
+            .checked_add(fragment_words)
+            .ok_or(())?;
+        let additional = self
+            .inbox
+            .queued_fragment_span_count
+            .checked_add(self.pending_fragment_spans)
+            .and_then(|count| count.checked_add(1))
+            .ok_or(())?;
+        self.inbox
+            .matched_fragments
+            .try_reserve(additional)
+            .map_err(|_| ())?;
+        self.prepared_fragment_words = Some(fragment_words);
+        Ok(())
     }
 
     /// Install one copied payload and publish the original ordered alias signal.
@@ -900,13 +930,16 @@ impl PreparedOwnerLocalAliasSignal<'_> {
         if built.cohort_len() != Some(1) {
             return Err(built);
         }
-        let fragment_words = u32::try_from(built.fragment_words()).unwrap_or(u32::MAX);
+        let fragment_words = u32::try_from(built.fragment_words())
+            .expect("the owner-local alias Fragment words were admitted before commit");
         let (cohort, fragment_span) = built.into_cohort_and_fragment_span()?;
         let Self {
             inbox,
             mut credit,
             target,
             data_mode,
+            prepared_fragment_words,
+            pending_fragment_spans: _,
         } = self;
         let mut root = dreamvm_term::execution_word_proof().non_value();
         cohort
@@ -919,6 +952,11 @@ impl PreparedOwnerLocalAliasSignal<'_> {
             fragment_words != 0,
             "one alias signal retains its exact attached Fragment source"
         );
+        if fragment_words == 0 {
+            assert!(prepared_fragment_words.is_none());
+        } else {
+            assert_eq!(prepared_fragment_words, Some(fragment_words));
+        }
         let mut signal = target.install([root, dreamvm_term::execution_word_proof().non_value()]);
         let Signal::AliasMsg { message_data, .. } = signal.as_mut() else {
             unreachable!("one owner-local alias preparation installs its alias signal")
@@ -1810,6 +1848,7 @@ impl PrevalidatedResidentInboxPublication {
                     term: payload,
                     token,
                     publication_epoch: Some(publication_epoch),
+                    source_signal_epoch: None,
                     data_mode,
                     fragment_words: u32::try_from(fragment_words).unwrap_or(u32::MAX),
                     fragment_span,
@@ -1930,6 +1969,7 @@ impl<Parts: ResidentBuiltTermParts> PrevalidatedResidentBuiltTermPublication<Par
                     term: output,
                     token: ResidentInboxMsgToken::Undefined,
                     publication_epoch: Some(publication_epoch),
+                    source_signal_epoch: None,
                     data_mode,
                     fragment_words: 0,
                     fragment_span: None,
@@ -2649,6 +2689,20 @@ impl Inbox {
         let data_mode = publication.map_or(InboxMessageDataMode::OnHeap, |message| {
             message.message_data.data_mode
         });
+        let message_fragment_words =
+            publication.map_or(0, |message| message.message_data.fragment_words);
+        let queued_on_heap_fragment_words = if converted
+            && data_mode == InboxMessageDataMode::OnHeap
+            && message_fragment_words != 0
+        {
+            Some(
+                self.queued_on_heap_fragment_words
+                    .checked_add(message_fragment_words)
+                    .ok_or(())?,
+            )
+        } else {
+            None
+        };
         let root_count =
             publication.map_or(message_count, |message| message.token.final_root_count());
         let after_counts = self
@@ -2750,6 +2804,7 @@ impl Inbox {
             message_count,
             priority,
             data_mode,
+            queued_on_heap_fragment_words,
             priority_marker_scan: priority.then(|| self.prepare_priority_message_marker_scan()),
         })
     }
@@ -2844,15 +2899,18 @@ impl Inbox {
             priority: reservation.priority,
             epoch,
         });
+        let message_fragment_words = message_data.fragment_words;
         let entry = InboxEntry::Message {
             term: messages[0],
             token,
             publication_epoch: epoch,
+            source_signal_epoch: None,
             data_mode: message_data.data_mode,
             fragment_words: message_data.fragment_words,
             fragment_span: message_data.fragment_span,
         };
         if reservation.priority {
+            let priority_epoch = Self::priority_message_epoch(&entry);
             let inner = reservation.index < self.receive_inner_end;
             let private = reservation.index < self.receive_private_end;
             self.entries
@@ -2888,6 +2946,7 @@ impl Inbox {
                 })
                 .map_or(end, |(index, _)| index);
             self.priority_messages.insert(index, entry);
+            self.record_priority_message_order(priority_epoch);
             self.adjust_markers_for_priority_insertion(index);
         } else {
             self.entries[reservation.index] = entry;
@@ -2899,6 +2958,7 @@ impl Inbox {
                     term: message,
                     token: ResidentInboxMsgToken::Undefined,
                     publication_epoch: None,
+                    source_signal_epoch: None,
                     data_mode: message_data.data_mode,
                     fragment_words: 0,
                     fragment_span: None,
@@ -2911,11 +2971,20 @@ impl Inbox {
             .take()
             .map(|scan| self.commit_priority_message_marker_scan(scan))
             .unwrap_or(0);
-        self.add_queued_fragment_words(message_data.fragment_words, message_data.data_mode);
         assert_eq!(
             reservation.priority,
             priority_insert_count_units != 0,
             "deferred priority publication owns its one marker scan and insertion unit"
+        );
+        if let Some(queued_on_heap_fragment_words) = reservation.queued_on_heap_fragment_words {
+            self.queued_on_heap_fragment_words = queued_on_heap_fragment_words;
+        }
+        debug_assert_eq!(
+            reservation.queued_on_heap_fragment_words.is_some(),
+            reservation.data_mode == InboxMessageDataMode::OnHeap
+                && reservation.message_count == 1
+                && message_fragment_words != 0,
+            "only attached materialized OnHeap deferred messages add mbuf words"
         );
         let final_state = reservation.final_state;
         reservation.reservation.finish();
@@ -3055,6 +3124,7 @@ impl Inbox {
             generation,
             monitor_down,
             priority,
+            source_signal_epoch: None,
             data_mode,
             priority_marker_scan: priority.then(|| self.prepare_priority_message_marker_scan()),
             root_count,
@@ -3123,17 +3193,20 @@ impl Inbox {
         assert!(
             matches!(signal.as_ref(), Signal::ResidentSignalFold { generation } if *generation == reservation.generation)
         );
+        let message_data = message_data.unwrap_or_else(|| {
+            crate::signal_queue::ResidentSignalMessageData::empty(reservation.data_mode)
+        });
+        let fragment_words = message_data.fragment_words;
         **signal = Signal::DeferredMessage {
             id,
             publication: Some(DeferredSignalMessage {
                 priority: reservation.priority,
-                message_data: message_data.unwrap_or_else(|| {
-                    crate::signal_queue::ResidentSignalMessageData::empty(reservation.data_mode)
-                }),
+                message_data,
                 token,
                 epoch: reservation.reservation.epoch,
             }),
         };
+        self.add_queued_fragment_span(fragment_words);
         self.message_counts = self
             .message_counts
             .checked_add(1, 0)
@@ -3181,6 +3254,7 @@ impl Inbox {
                 None => token,
             },
             publication_epoch: Some(reservation.reservation.epoch),
+            source_signal_epoch: reservation.source_signal_epoch,
             data_mode: message_data.data_mode,
             fragment_words: message_data.fragment_words,
             fragment_span: message_data.fragment_span,
@@ -3195,6 +3269,7 @@ impl Inbox {
             } if *installed == reservation.generation
         ));
         if reservation.priority {
+            let priority_epoch = Self::priority_message_epoch(&entry);
             let private = reservation.index < self.receive_private_end;
             let removed = self
                 .entries
@@ -3208,6 +3283,7 @@ impl Inbox {
                 self.priority_messages.len()
             };
             self.priority_messages.insert(index, entry);
+            self.record_priority_message_order(priority_epoch);
             self.adjust_markers_for_priority_insertion(index);
         } else {
             self.entries[reservation.index] = entry;
@@ -3441,6 +3517,7 @@ impl Inbox {
         from: dreamvm_resources::SelectedMessageFrom,
         priority: bool,
         data_mode: InboxMessageDataMode,
+        pending_fragment_spans: usize,
     ) -> Result<PreparedOwnerLocalAliasSignal<'_>, ()> {
         let credit = self.reserve_signal_credit().map_err(|_| ())?;
         self.validate_resident_signal_credit(&credit)
@@ -3459,6 +3536,8 @@ impl Inbox {
             credit,
             target,
             data_mode,
+            pending_fragment_spans,
+            prepared_fragment_words: None,
         })
     }
 
@@ -3703,12 +3782,15 @@ impl Inbox {
             term,
             token,
             publication_epoch: Some(credit.reservation.epoch),
+            source_signal_epoch: None,
             data_mode: credit.data_mode,
             fragment_words,
             fragment_span,
         };
         if priority {
+            let priority_epoch = Self::priority_message_epoch(&entry);
             self.priority_messages.push_back(entry);
+            self.record_priority_message_order(priority_epoch);
         } else {
             self.entries.push_back(entry);
         }
@@ -4419,7 +4501,9 @@ impl Inbox {
                     _ => (0, InboxMessageDataMode::OnHeap),
                 };
                 if priority {
+                    let priority_epoch = Self::priority_message_epoch(&entry);
                     self.priority_messages.push_back(entry);
+                    self.record_priority_message_order(priority_epoch);
                 } else {
                     self.entries.push_back(entry);
                 }
@@ -4438,6 +4522,13 @@ impl Inbox {
                 final_state
             }
             SchedulerResidentInboxPostcommitKind::Signal { credit, mut signal } => {
+                if let Signal::AliasMsg {
+                    publication_epoch, ..
+                } = signal.as_mut()
+                {
+                    assert!(publication_epoch.is_none());
+                    *publication_epoch = Some(credit.reservation.epoch);
+                }
                 // The original marker binding supplies its typed identity.
                 // A cancelled binding stays inert without postcommit validation.
                 let implicit_marker = match signal.as_ref() {
@@ -4467,6 +4558,7 @@ impl Inbox {
                     }
                 }
                 self.capture_literal_release_frontier(signal.as_mut());
+                self.add_queued_signal_fragment_words(&signal);
                 self.entries.push_back(InboxEntry::Signal(signal));
                 if let Some(reference) = implicit_marker {
                     self.record_required_recv_marker(reference);

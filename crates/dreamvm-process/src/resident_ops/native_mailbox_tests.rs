@@ -2383,8 +2383,20 @@ fn native_sys_metadata_refreshes_and_cancels_without_consuming_the_inbox() {
         };
         assert_eq!(metadata.parent, Some(parent));
         assert_eq!(metadata.dictionary_roles.len(), 256);
-        for (index, pair) in metadata.dictionary_roles.chunks_exact(2).enumerate() {
-            assert_eq!(pair[0].as_portable_small(), Some(index as i64));
+        // The canonical dictionary owner enumerates hashed buckets, so
+        // preserve the complete key/value mapping without assuming Vec order.
+        let mut seen_keys = [false; 128];
+        for pair in metadata.dictionary_roles.chunks_exact(2) {
+            let key = pair[0]
+                .as_portable_small()
+                .expect("native dictionary keys are immediate integers");
+            let index = usize::try_from(key).expect("fixture keys are nonnegative");
+            assert!(
+                index < seen_keys.len(),
+                "metadata retains only fixture keys"
+            );
+            assert!(!seen_keys[index], "metadata includes each key once");
+            seen_keys[index] = true;
             let role = dreamvm_term::OwnedTermRolePath::root()
                 .tuple_field(0)
                 .unwrap();
@@ -2398,6 +2410,7 @@ fn native_sys_metadata_refreshes_and_cancels_without_consuming_the_inbox() {
                 .unwrap();
             assert_eq!(child.as_portable_small(), Some(73));
         }
+        assert!(seen_keys.into_iter().all(|seen| seen));
         assert!(process.resident_native_mailbox_detach_request().is_none());
         assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
         assert_eq!(

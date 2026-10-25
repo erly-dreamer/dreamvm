@@ -1219,6 +1219,7 @@ fn message_postcommit(
                     .expect("fixture small"),
                 token: ResidentInboxMsgToken::Nil,
                 publication_epoch: None,
+                source_signal_epoch: None,
                 data_mode: InboxMessageDataMode::OnHeap,
                 fragment_words: 0,
                 fragment_span: None,
@@ -1240,12 +1241,7 @@ fn monitor_ref(domain: &dreamvm_term::VmIdentityDomain, value: u32) -> Ref {
 }
 
 fn publish_reserved_message(inbox: &mut Inbox, value: i64, priority: bool) {
-    publish_reserved_message_with_mode(
-        inbox,
-        value,
-        priority,
-        InboxMessageDataMode::OnHeap,
-    );
+    publish_reserved_message_with_mode(inbox, value, priority, InboxMessageDataMode::OnHeap);
 }
 
 fn publish_reserved_message_with_mode(
@@ -1276,45 +1272,39 @@ fn publish_reserved_message_with_mode(
 #[test]
 fn conversion_candidate_walks_each_frozen_lane_and_keeps_committed_modes() {
     let mut inbox = Inbox::new();
-    publish_reserved_message_with_mode(
-        &mut inbox,
-        10,
-        false,
-        InboxMessageDataMode::OnHeap,
-    );
-    publish_reserved_message_with_mode(
-        &mut inbox,
-        20,
-        true,
-        InboxMessageDataMode::OffHeap,
-    );
-    publish_reserved_message_with_mode(
-        &mut inbox,
-        30,
-        false,
-        InboxMessageDataMode::OnHeap,
-    );
+    publish_reserved_message_with_mode(&mut inbox, 10, false, InboxMessageDataMode::OnHeap);
+    publish_reserved_message_with_mode(&mut inbox, 20, true, InboxMessageDataMode::OffHeap);
+    publish_reserved_message_with_mode(&mut inbox, 30, false, InboxMessageDataMode::OnHeap);
 
     let frontier = inbox.literal_release_message_frontier();
     let mut cursors = [None; 3];
     let first = inbox
         .next_message_queue_conversion_candidate(frontier, cursors)
         .expect("the frozen priority lane is selected first");
-    assert_eq!(first.lane, dreamvm_term::RegionSetLiteralMessageLane::Priority);
+    assert_eq!(
+        first.lane,
+        dreamvm_term::RegionSetLiteralMessageLane::Priority
+    );
     assert_eq!(first.data_mode, InboxMessageDataMode::OffHeap);
     cursors[1] = Some(first.ordinal);
 
     let second = inbox
         .next_message_queue_conversion_candidate(frontier, cursors)
         .expect("the first ordinary row follows the completed priority lane");
-    assert_eq!(second.lane, dreamvm_term::RegionSetLiteralMessageLane::Ordinary);
+    assert_eq!(
+        second.lane,
+        dreamvm_term::RegionSetLiteralMessageLane::Ordinary
+    );
     assert_eq!(second.data_mode, InboxMessageDataMode::OnHeap);
     cursors[2] = Some(second.ordinal);
 
     let third = inbox
         .next_message_queue_conversion_candidate(frontier, cursors)
         .expect("the second ordinary row remains in the same frozen prefix");
-    assert_eq!(third.lane, dreamvm_term::RegionSetLiteralMessageLane::Ordinary);
+    assert_eq!(
+        third.lane,
+        dreamvm_term::RegionSetLiteralMessageLane::Ordinary
+    );
     assert!(third.ordinal.sequence() > second.ordinal.sequence());
     assert_eq!(third.data_mode, InboxMessageDataMode::OnHeap);
     cursors[2] = Some(third.ordinal);
@@ -1340,7 +1330,10 @@ fn conversion_waits_for_an_accepted_same_owner_slot_to_install() {
     let candidate = inbox
         .next_message_queue_conversion_candidate(frontier, [None; 3])
         .expect("the reserved source remains inside the original prefix");
-    assert_eq!(candidate.lane, dreamvm_term::RegionSetLiteralMessageLane::SameOwner);
+    assert_eq!(
+        candidate.lane,
+        dreamvm_term::RegionSetLiteralMessageLane::SameOwner
+    );
     assert!(!candidate.installed);
     assert_eq!(candidate.ordinal.sequence(), 0);
     drop(batch);
@@ -2708,10 +2701,7 @@ fn a_message_fragment_counts_once_received_and_not_after_a_collection() {
     let mut inbox = Inbox::new();
     for (value, words) in [(10, 40), (20, 7), (30, 100)] {
         publish_reserved_message(&mut inbox, value, false);
-        let Some(InboxEntry::Message { fragment_words, .. }) = inbox.entries.back_mut() else {
-            panic!("the fixture queued one message")
-        };
-        *fragment_words = words;
+        set_test_message_fragment_words(&mut inbox, words);
     }
     assert_eq!(inbox.received_fragment_words(), 0, "queued fragments wait");
 
@@ -2749,16 +2739,8 @@ fn a_message_fragment_counts_once_received_and_not_after_a_collection() {
 fn collection_completed_preserves_queued_off_heap_fragments() {
     let mut inbox = Inbox::new();
     for (value, words) in [(10, 40), (20, 7), (30, 100)] {
-        publish_reserved_message_with_mode(
-            &mut inbox,
-            value,
-            false,
-            InboxMessageDataMode::OffHeap,
-        );
-        let Some(InboxEntry::Message { fragment_words, .. }) = inbox.entries.back_mut() else {
-            panic!("the fixture queued one message")
-        };
-        *fragment_words = words;
+        publish_reserved_message_with_mode(&mut inbox, value, false, InboxMessageDataMode::OffHeap);
+        set_test_message_fragment_words(&mut inbox, words);
     }
     assert_eq!(inbox.received_fragment_words(), 0, "queued fragments wait");
 
@@ -2806,20 +2788,8 @@ fn collection_completed_preserves_queued_off_heap_fragments() {
 fn requested_on_heap_collection_incorporates_prior_off_heap_rows() {
     let mut inbox = Inbox::new();
     for (value, words) in [(10, 40), (20, 7)] {
-        publish_reserved_message_with_mode(
-            &mut inbox,
-            value,
-            false,
-            InboxMessageDataMode::OffHeap,
-        );
-        let Some(InboxEntry::Message {
-            fragment_words,
-            ..
-        }) = inbox.entries.back_mut()
-        else {
-            panic!("the fixture queued one message")
-        };
-        *fragment_words = words;
+        publish_reserved_message_with_mode(&mut inbox, value, false, InboxMessageDataMode::OffHeap);
+        set_test_message_fragment_words(&mut inbox, words);
     }
 
     inbox.collection_completed(false);
@@ -2845,6 +2815,40 @@ fn requested_on_heap_collection_incorporates_prior_off_heap_rows() {
         ],
         "the committed collection incorporates the retained off-heap source"
     );
+}
+
+/// Update the synthetic semantic fragment accounting used by these Inbox
+/// aggregate tests. The fixture has no RegionSet owner, so it deliberately
+/// models words without minting a source span.
+fn set_test_message_fragment_words(inbox: &mut Inbox, words: u32) {
+    let data_mode = {
+        let Some(InboxEntry::Message {
+            fragment_words,
+            data_mode,
+            ..
+        }) = inbox.entries.back_mut()
+        else {
+            panic!("the fixture queued one message");
+        };
+        *fragment_words = words;
+        *data_mode
+    };
+    inbox.queued_fragment_words = inbox
+        .queued_fragment_words
+        .checked_add(words)
+        .expect("fixture fragment words fit the Inbox aggregate");
+    if words != 0 {
+        inbox.queued_fragment_span_count = inbox
+            .queued_fragment_span_count
+            .checked_add(1)
+            .expect("fixture fragment count fits the Inbox length");
+    }
+    if data_mode == InboxMessageDataMode::OnHeap {
+        inbox.queued_on_heap_fragment_words = inbox
+            .queued_on_heap_fragment_words
+            .checked_add(words)
+            .expect("fixture on-heap words fit the Inbox aggregate");
+    }
 }
 
 #[test]

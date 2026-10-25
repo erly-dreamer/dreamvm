@@ -4944,9 +4944,10 @@ impl B5CollectionPlan {
             for (source_index, destination) in destination_by_source_slot.iter_mut().enumerate() {
                 let slot = source.slot(source_index)?;
                 let (_, source_plan, _) = source.record_pointer(source_index)?;
-                let released = release
-                    .as_ref()
-                    .is_some_and(|(selection, _, _)| selection.cold[source_index] != 0);
+                let released = source_plan.kind == DescriptorRecordKind::ResidentLiteralArea
+                    && release
+                        .as_ref()
+                        .is_some_and(|(selection, _, _)| selection.cold[source_index] != 0);
                 let live = !released
                     && source_plan.kind != DescriptorRecordKind::Vacant
                     && (slot.age == HeapObjectAge::Old
@@ -4983,9 +4984,14 @@ impl B5CollectionPlan {
             for (source_index, destination_entry) in
                 destination_by_source_slot.iter_mut().enumerate()
             {
-                let released = release
-                    .as_ref()
-                    .is_some_and(|(selection, _, _)| selection.cold[source_index] != 0);
+                let (_, plan, _) = source.record_pointer(source_index)?;
+                // A selected area binding disappears after its objects move.
+                // Selected borrowed binary leases instead become owned Old
+                // leases and must retain a destination for their windows.
+                let released = plan.kind == DescriptorRecordKind::ResidentLiteralArea
+                    && release
+                        .as_ref()
+                        .is_some_and(|(selection, _, _)| selection.cold[source_index] != 0);
                 if reachability.descriptors[source_index] == 0 || released {
                     continue;
                 }
@@ -5000,7 +5006,6 @@ impl B5CollectionPlan {
                     destination_generation,
                 )?;
                 destination_generations.push(generation);
-                let (_, plan, _) = source.record_pointer(source_index)?;
                 record_kinds.push(plan.kind);
             }
         }
@@ -5701,7 +5706,12 @@ pub(super) fn semantic_direct_occupancy(
     let mut index = 0_usize;
     while index < source.descriptor.young_len {
         let end = direct_object_end(&source, DirectSpace::Young, index)?;
-        let _word = source.direct_root_word(DirectSpace::Young, index)?;
+        if !source
+            .start_metadata(DirectSpace::Young, index)?
+            .private_map_allocation
+        {
+            source.direct_root_word(DirectSpace::Young, index)?;
+        }
         let is_literal = literal_marks
             .as_ref()
             .is_some_and(|lit| lit.object_marks(DirectSpace::Young).get(index).copied() == Some(1));
@@ -5745,7 +5755,12 @@ pub(super) fn semantic_direct_occupancy(
     let mut index = 0_usize;
     while index < source.descriptor.old_len {
         let end = direct_object_end(&source, DirectSpace::Old, index)?;
-        let _word = source.direct_root_word(DirectSpace::Old, index)?;
+        if !source
+            .start_metadata(DirectSpace::Old, index)?
+            .private_map_allocation
+        {
+            source.direct_root_word(DirectSpace::Old, index)?;
+        }
         let is_literal = literal_marks
             .as_ref()
             .is_some_and(|lit| lit.object_marks(DirectSpace::Old).get(index).copied() == Some(1));
@@ -5803,7 +5818,9 @@ pub(super) fn semantic_heap_observation(
         while index < len {
             let end = direct_object_end(&source, space, index)?;
             let metadata = source.start_metadata(space, index)?;
-            let _word = source.direct_root_word(space, index)?;
+            if !metadata.private_map_allocation {
+                source.direct_root_word(space, index)?;
+            }
             let is_literal = literal_marks
                 .as_ref()
                 .is_some_and(|lit| lit.object_marks(space)[index] == 1);
@@ -6001,7 +6018,9 @@ pub(super) fn semantic_heap_word_stock_with_workspace(
         while index < len {
             let end = direct_object_end(&source, space, index)?;
             let metadata = source.start_metadata(space, index)?;
-            let _word = source.direct_root_word(space, index)?;
+            if !metadata.private_map_allocation {
+                source.direct_root_word(space, index)?;
+            }
             if marks.object_marks(space)[index] != 1 {
                 let count = direct_object_heap_words(&source, space, index, end)?;
                 let age = match space {

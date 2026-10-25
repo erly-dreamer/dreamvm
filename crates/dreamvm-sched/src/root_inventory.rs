@@ -30,7 +30,7 @@ use dreamvm_term::ExecutionWord as RootWord;
 use dreamvm_term::{
     PreparedMapUpdateCandidateSemanticWorkspace, RegionRootValidationRejection,
     RegionSetLiteralAreaFragmentSpan, RegionSetLiteralAreaGcNeedRootSource,
-    RegionSetLiteralAreaGcNeedRootSpan, RegionSetLiteralMessageOrdinal, TermBuildRootMap,
+    RegionSetLiteralAreaGcNeedRootSpan, RegionSetTermBuildRejection, TermBuildRootMap,
     TermBuildRootMapRejection,
 };
 use dreamvm_timer::TimerRootAuthority;
@@ -2814,21 +2814,43 @@ fn install_message_queue_data_conversion(
     term_lease: &dreamvm_term::SchedulerTermLease,
     candidate: dreamvm_process::InboxMessageConversionCandidate,
     pending: dreamvm_gc::PreparedProcessSameOwnerMessageConversion,
-) -> Option<(dreamvm_process::MessageQueueDataConversionStep, bool)> {
+) -> Result<
+    Option<(dreamvm_process::MessageQueueDataConversionStep, bool)>,
+    RegionSetTermBuildRejection,
+> {
     let RootScope {
         process,
         execution,
         table,
     } = scope;
     let ProcessRootScope { process } = process;
-    let (payload_ordinal, label_ordinal) =
-        process.message_queue_data_conversion_root_ordinals(candidate)?;
+    let Some((payload_ordinal, label_ordinal)) =
+        process.message_queue_data_conversion_root_ordinals(candidate)
+    else {
+        return Ok(None);
+    };
     // The short carrier loan reserves its actual attachment seat and counters,
     // then ends before the complete inventory borrows those same root slots.
-    let prepared = process
-        .prepare_message_queue_data_conversion_candidate(candidate)?
+    let Some(mut carrier) = process.prepare_message_queue_data_conversion_candidate(candidate)
+    else {
+        return Ok(None);
+    };
+    let prepared = match carrier
         .prepare_copy_commit(pending.fragment_words(), pending.requires_fragment_slot())
-        .ok()?;
+    {
+        Ok(prepared) => prepared,
+        Err(dreamvm_process::InboxMessageConversionPrepareError::StaleSource) => return Ok(None),
+        Err(dreamvm_process::InboxMessageConversionPrepareError::Allocation) => {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
+        Err(dreamvm_process::InboxMessageConversionPrepareError::CapacityOverflow) => {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        Err(dreamvm_process::InboxMessageConversionPrepareError::InvalidFragmentSpan) => {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+        }
+    };
+    drop(carrier);
     let mut retained_zero_roots = None;
     let installed = heap_scope.install_prepared_same_owner_message_conversion_with_inventory(
         term_lease,
@@ -2841,17 +2863,45 @@ fn install_message_queue_data_conversion(
                 execution,
                 table,
             };
-            let inventory = RootInventory::admit(scope, root_plan, admission).map_err(|_| ())?;
+            let inventory =
+                RootInventory::admit(scope, root_plan, admission).map_err(|error| match error {
+                    RootInventoryAdmissionError::Allocation => {
+                        RegionSetTermBuildRejection::Allocation
+                    }
+                    RootInventoryAdmissionError::Region { .. }
+                    | RootInventoryAdmissionError::Inventory(_) => {
+                        RegionSetTermBuildRejection::OwnerStorageInvariant
+                    }
+                })?;
             let root_map = inventory
                 .message_term_build_root_map(payload_ordinal, label_ordinal)
-                .map_err(|_| ())?;
+                .map_err(|error| match error {
+                    MessageTermBuildRootMapRejection::Allocation => {
+                        RegionSetTermBuildRejection::Allocation
+                    }
+                    MessageTermBuildRootMapRejection::OrdinalOutOfRange
+                    | MessageTermBuildRootMapRejection::Map(_) => {
+                        RegionSetTermBuildRejection::OwnerStorageInvariant
+                    }
+                })?;
             let (roots, zero_roots) = inventory.into_process_region_install_parts();
             retained_zero_roots = Some(zero_roots);
-            Ok::<_, ()>((roots, root_map))
+            Ok::<_, RegionSetTermBuildRejection>((roots, root_map))
         },
     );
     drop(retained_zero_roots);
-    let (built, _, _, retirement_incident) = installed.ok()?.into_parts();
+    let (built, _, _, retirement_incident) = installed
+        .map_err(|error| match error {
+            dreamvm_gc::ProcessSameOwnerMessageConversionFailure::Inventory(error)
+            | dreamvm_gc::ProcessSameOwnerMessageConversionFailure::Build(error) => error,
+            dreamvm_gc::ProcessSameOwnerMessageConversionFailure::Roots(
+                dreamvm_term::RegionSetPinnedTermBatchRejection::Allocation,
+            ) => RegionSetTermBuildRejection::Allocation,
+            dreamvm_gc::ProcessSameOwnerMessageConversionFailure::Roots(_) => {
+                RegionSetTermBuildRejection::OwnerStorageInvariant
+            }
+        })?
+        .into_parts();
     let copied_words = built.fragment_words();
     let (cohort, span) = built
         .into_cohort_and_fragment_span()
@@ -2873,10 +2923,10 @@ fn install_message_queue_data_conversion(
             span,
             prepared,
         );
-    Some((
+    Ok(Some((
         process.commit_message_queue_data_conversion_candidate(candidate, copied_words),
         retirement_incident,
-    ))
+    )))
 }
 
 fn drive_deferred_message_slice(
@@ -3125,11 +3175,14 @@ fn drive_resident_signal_fold_slice<'roots>(
             Err(()) => ResidentSignalFoldSliceOutcome::Retry,
         };
     }
-    let mut publication =
-        match process.reserve_resident_signal_fold_publication(request, priority, monitor_ref) {
-            Ok(publication) => Some(publication),
-            Err(()) => return ResidentSignalFoldSliceOutcome::Retry,
-        };
+    let mut publication = match process.reserve_resident_signal_fold_message_publication(
+        request,
+        priority,
+        monitor_ref,
+    ) {
+        Ok(publication) => Some(publication),
+        Err(()) => return ResidentSignalFoldSliceOutcome::Retry,
+    };
     let (plan, root_count) = message_plan.into_parts();
     let Ok(root_map) = root_plan.resident_signal_fold_term_build_root_map(root_count) else {
         let _ = process.cancel_resident_signal_fold_publication(
@@ -3225,7 +3278,10 @@ impl<'roots> RustHostRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         candidate: dreamvm_process::InboxMessageConversionCandidate,
         pending: dreamvm_gc::PreparedProcessSameOwnerMessageConversion,
-    ) -> Option<(dreamvm_process::MessageQueueDataConversionStep, bool)> {
+    ) -> Result<
+        Option<(dreamvm_process::MessageQueueDataConversionStep, bool)>,
+        RegionSetTermBuildRejection,
+    > {
         install_message_queue_data_conversion(
             self.scope, self.plan, heap_scope, term_lease, candidate, pending,
         )
@@ -3850,7 +3906,10 @@ impl<'roots> RunningRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         candidate: dreamvm_process::InboxMessageConversionCandidate,
         pending: dreamvm_gc::PreparedProcessSameOwnerMessageConversion,
-    ) -> Option<(dreamvm_process::MessageQueueDataConversionStep, bool)> {
+    ) -> Result<
+        Option<(dreamvm_process::MessageQueueDataConversionStep, bool)>,
+        RegionSetTermBuildRejection,
+    > {
         install_message_queue_data_conversion(
             self.scope, self.plan, heap_scope, term_lease, candidate, pending,
         )

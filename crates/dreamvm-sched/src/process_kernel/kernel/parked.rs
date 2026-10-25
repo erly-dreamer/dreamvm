@@ -1855,6 +1855,9 @@ impl ProcessKernel {
                     }
                 };
                 drop(retained_zero_roots);
+                process
+                    .inbox
+                    .collection_completed(message_queue_data_off_heap);
                 Some((Some(commit.stats), commit.retirement_incident))
             };
             let (stats, retirement_incident) = collection?;
@@ -3677,6 +3680,10 @@ impl ProcessKernel {
                         panic!("the exact hibernate inventory must collect: {failure:?}")
                     }
                 };
+                let process = resident.process_mut();
+                process
+                    .inbox
+                    .collection_completed(process.flags.message_queue_data_off_heap);
                 task.pending_hibernate_collection = None;
                 task.hibernated_continuation = Some(continuation);
                 if process_status != ProcessStatus::Suspended {

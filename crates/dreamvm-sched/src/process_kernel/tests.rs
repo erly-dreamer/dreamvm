@@ -517,6 +517,113 @@ fn claimed_kernel() -> ProcessKernel {
     kernel
 }
 
+#[cfg(feature = "beam")]
+fn runtime_persistent_term_table(
+    kernel: &mut ProcessKernel,
+    publication: dreamvm_term::FragmentVmDomain,
+) -> (
+    Arc<dreamvm_process::RuntimeLiteralReleaseQueue>,
+    dreamvm_persistent_term::PersistentTermTable,
+) {
+    let queue = dreamvm_process::RuntimeLiteralReleaseQueue::new();
+    kernel.set_literal_release_queue(Arc::clone(&queue));
+    let table = dreamvm_persistent_term::PersistentTermTable::new_runtime_in_domain(
+        publication,
+        Arc::clone(&queue),
+    );
+    (queue, table)
+}
+
+#[cfg(feature = "beam")]
+fn withdraw_runtime_persistent_term_binding(
+    table: &dreamvm_persistent_term::PersistentTermTable,
+    key: OwnedTerm,
+) -> dreamvm_term::ResidentPersistentTermRelease {
+    let version = table.snapshot_version();
+    let (_, source) = version.erase(key.clone()).unwrap().into_parts();
+    let source = source.expect("the published key retains its original release source");
+    assert!(
+        source.area().is_some(),
+        "the fixture selects a literal area"
+    );
+    assert!(source.is_published());
+    assert!(table.erase(key).unwrap());
+    assert!(
+        !source.is_published(),
+        "the actual table withdrawal closes new literal admissions"
+    );
+    source
+}
+
+#[cfg(feature = "beam")]
+fn drive_literal_release_to_target(
+    kernel: &mut ProcessKernel,
+    queue: &dreamvm_process::RuntimeLiteralReleaseQueue,
+    desired: &DreamPid,
+    targets: &[&DreamPid],
+) {
+    for _ in 0..targets.len().saturating_mul(4).saturating_add(8) {
+        assert!(queue.has_releases(), "the published source is queued");
+        kernel.drive_persistent_literal_releases();
+        for target in targets {
+            if !matches!(
+                kernel.drain_selected_resident_staging(target, None),
+                ResidentStagedDrainOutcome::SignalBoundary { .. }
+            ) {
+                continue;
+            }
+            if *target == desired {
+                return;
+            }
+
+            let service = kernel.pending_resident_service_due(u64::MAX).unwrap();
+            assert_eq!(service.pid(), *target);
+            kernel.drain_native_process_signals_with_service(target, true, None, None, None);
+            assert!(kernel.complete_pending_resident_service(&service).unwrap());
+            assert_eq!(
+                kernel.with_resident(target, |process| {
+                    process.has_pending_persistent_literal_release()
+                }),
+                Some(false),
+                "an unrelated fixture target finishes its real release task"
+            );
+            break;
+        }
+    }
+    panic!("the selected captured target receives its queued release");
+}
+
+#[cfg(feature = "beam")]
+fn finish_literal_release_fanout(
+    kernel: &mut ProcessKernel,
+    queue: &dreamvm_process::RuntimeLiteralReleaseQueue,
+    targets: &[&DreamPid],
+) {
+    for _ in 0..targets.len().saturating_mul(4).saturating_add(8) {
+        if !queue.has_releases() {
+            return;
+        }
+        kernel.drive_persistent_literal_releases();
+        for target in targets {
+            if !matches!(
+                kernel.drain_selected_resident_staging(target, None),
+                ResidentStagedDrainOutcome::SignalBoundary { .. }
+            ) {
+                continue;
+            }
+            let service = kernel.pending_resident_service_due(u64::MAX).unwrap();
+            assert_eq!(service.pid(), *target);
+            kernel.drain_native_process_signals_with_service(target, true, None, None, None);
+            assert!(kernel.complete_pending_resident_service(&service).unwrap());
+            break;
+        }
+    }
+    assert!(
+        !queue.has_releases(),
+        "completed target receipts allow the original source to retire"
+    );
+}
+
 #[cfg(all(feature = "beam", feature = "test-observability"))]
 #[test]
 fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
@@ -7967,43 +8074,17 @@ fn native_literal_release_without_references_finishes_without_collection() {
         scope.detach_owned_term(term_lease, root).unwrap()
     });
     let key = || OwnedTerm::portable_small(1).unwrap();
-    let version = dreamvm_term::ResidentPersistentTermStoreVersion::new(
-        term_lease.fragment_publication_domain(),
-    )
-    .put(key(), value)
-    .unwrap()
-    .into_version()
-    .unwrap();
-    let (empty, source) = version.erase(key()).unwrap().into_parts();
-    let source = source.unwrap();
-    source.retire();
-    drop((version, empty, source_heap));
+    let (queue, table) =
+        runtime_persistent_term_table(&mut kernel, term_lease.fragment_publication_domain());
+    table.put(key(), value).unwrap();
+    let version = table.snapshot_version();
+    let source = withdraw_runtime_persistent_term_binding(&table, key());
+    assert!(queue.has_releases());
+    drop((version, source_heap));
     let before = kernel.gc_accounting.totals();
 
+    finish_literal_release_fanout(&mut kernel, &queue, &[&taskless, &host]);
     for target in [&taskless, &host] {
-        let route = kernel
-            .state
-            .prepare_resident_delivery_route(target)
-            .unwrap()
-            .unwrap();
-        let delivery = route
-            .prepare_persistent_term_release_request(source.clone())
-            .unwrap();
-        assert!(
-            kernel
-                .with_resident_owner(|owner| {
-                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-                })
-                .unwrap()
-        );
-        assert!(matches!(
-            kernel.drain_selected_resident_staging(target, None),
-            ResidentStagedDrainOutcome::SignalBoundary { .. }
-        ));
-        let service = kernel.pending_resident_service_due(u64::MAX).unwrap();
-        assert_eq!(service.pid(), target);
-        assert!(kernel.drain_native_process_signals_with_service(target, true, None, None, None));
-        assert!(kernel.complete_pending_resident_service(&service).unwrap());
         assert_eq!(
             kernel.with_resident(target, |process| process
                 .has_pending_selected_system_tasks()),
@@ -8044,6 +8125,8 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
         let initial = kernel.pending_resident_service_due(u64::MAX).unwrap();
         assert!(kernel.complete_pending_resident_service(&initial).unwrap());
         let term_lease = kernel.state.term_domain_lease();
+        let (queue, table) =
+            runtime_persistent_term_table(&mut kernel, term_lease.fragment_publication_domain());
         let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(term_lease).unwrap();
         let value = source_heap.with_term_scope(|mut scope| {
             let plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -8074,13 +8157,8 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
             scope.detach_owned_term(term_lease, root).unwrap()
         });
         let key = || OwnedTerm::portable_small(1).unwrap();
-        let version = dreamvm_term::ResidentPersistentTermStoreVersion::new(
-            term_lease.fragment_publication_domain(),
-        )
-        .put(key(), value)
-        .unwrap()
-        .into_version()
-        .unwrap();
+        table.put(key(), value).unwrap();
+        let version = table.snapshot_version();
         let value = version.lookup(key()).unwrap().unwrap();
         let (directory, attachment) = kernel.host_attachments.active_identity(&pid).unwrap();
         let (state, residents, native) = kernel
@@ -8117,8 +8195,10 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                     .unwrap();
                 let plan = dreamvm_term::PreparedTermBuildCohortPlan::build(1, |builder, roots| {
                     let value = builder.existing(roots.first().unwrap())?;
-                    let first = builder.tuple(&[keys[0], value])?;
-                    let second = builder.tuple(&[keys[1], value])?;
+                    let first_key = builder.small(1)?;
+                    let second_key = builder.small(2)?;
+                    let first = builder.tuple(&[first_key, value])?;
+                    let second = builder.tuple(&[second_key, value])?;
                     let mut outputs = Vec::new();
                     outputs
                         .try_reserve_exact(changed_buckets.len())
@@ -8198,10 +8278,9 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
             kernel.with_resident(&pid, |process| process.inbox.message_len()),
             Some(1)
         );
-        let (empty, source) = version.erase(key()).unwrap().into_parts();
-        let source = source.unwrap();
-        source.retire();
-        drop((version, empty, source_heap));
+        let source = withdraw_runtime_persistent_term_binding(&table, key());
+        assert!(queue.has_releases());
+        drop((version, source_heap));
         // A selected receive must settle before marking, while the queued
         // message must not start a host callback during the later copy retry.
         let tracer = kernel.spawn_resident(SpawnOpts::default());
@@ -8251,20 +8330,7 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
             kernel.with_resident(&pid, |process| process.has_selected_receive_trace_holder()),
             Some(true)
         );
-        let delivery = kernel
-            .state
-            .prepare_resident_delivery_route(&pid)
-            .unwrap()
-            .unwrap()
-            .prepare_persistent_term_release_request(source.clone())
-            .unwrap();
-        assert!(
-            kernel
-                .with_resident_owner(|owner| {
-                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-                })
-                .unwrap()
-        );
+        drive_literal_release_to_target(&mut kernel, &queue, &pid, &[&pid, &tracer]);
         assert!(matches!(
             kernel.drain_selected_resident_staging(&pid, None),
             ResidentStagedDrainOutcome::SignalBoundary { .. }
@@ -8456,6 +8522,7 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 assert!(
                     !kernel.resident_is_alive(&pid) || kernel.resident_has_pending_owner_exit(&pid)
                 );
+                drive_original_terminal(&mut kernel);
             }
             Finish::Copy => {
                 let (progressed, exits, _) = kernel.drive_rust_host_with(&pid, |_, _, _| {});
@@ -8504,10 +8571,13 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 assert!(
                     !kernel.resident_is_alive(&pid) || kernel.resident_has_pending_owner_exit(&pid)
                 );
+                drive_original_terminal(&mut kernel);
             }
         }
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         assert_eq!(kernel.gc_accounting.totals().0, before.0 + 1);
+        finish_literal_release_fanout(&mut kernel, &queue, &[&pid, &tracer]);
+        drop(source);
     }
 }
 
@@ -12096,6 +12166,8 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
             Some(false)
         );
         let term_lease = kernel.state.term_domain_lease();
+        let (queue, table) =
+            runtime_persistent_term_table(&mut kernel, term_lease.fragment_publication_domain());
         let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(term_lease).unwrap();
         let value = source_heap.with_term_scope(|mut scope| {
             let plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -12126,13 +12198,8 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
             scope.detach_owned_term(term_lease, root).unwrap()
         });
         let key = || OwnedTerm::portable_small(1).unwrap();
-        let version = dreamvm_term::ResidentPersistentTermStoreVersion::new(
-            term_lease.fragment_publication_domain(),
-        )
-        .put(key(), value)
-        .unwrap()
-        .into_version()
-        .unwrap();
+        table.put(key(), value).unwrap();
+        let version = table.snapshot_version();
 
         let shell = source_heap.with_term_scope(|mut heap| {
             let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
@@ -12168,24 +12235,10 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
             )
             .unwrap()
             .unwrap();
-        let (empty, source) = version.erase(key()).unwrap().into_parts();
-        let source = source.unwrap();
-        source.retire();
-        drop((version, empty, source_heap));
-        let delivery = kernel
-            .state
-            .prepare_resident_delivery_route(&pid)
-            .unwrap()
-            .unwrap()
-            .prepare_persistent_term_release_request(source.clone())
-            .unwrap();
-        assert!(
-            kernel
-                .with_resident_owner(|owner| {
-                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
-                })
-                .unwrap()
-        );
+        let source = withdraw_runtime_persistent_term_binding(&table, key());
+        assert!(queue.has_releases());
+        drop((version, source_heap));
+        drive_literal_release_to_target(&mut kernel, &queue, &pid, &[&pid]);
         assert!(matches!(
             kernel.drain_selected_resident_staging(&pid, None),
             ResidentStagedDrainOutcome::SignalBoundary { .. }
@@ -12249,6 +12302,7 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
             assert!(
                 !kernel.resident_is_alive(&pid) || kernel.resident_has_pending_owner_exit(&pid)
             );
+            drive_original_terminal(&mut kernel);
         } else {
             assert_eq!(
                 kernel.complete_native_persistent_literal_release(&pid),
@@ -12295,6 +12349,8 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
             lease.restore_origin().unwrap();
         }
         assert_eq!(kernel.gc_accounting.totals().0, before.0 + 1);
+        finish_literal_release_fanout(&mut kernel, &queue, &[&pid]);
+        drop(source);
     }
 }
 

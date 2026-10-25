@@ -309,7 +309,8 @@ The same-owner queue-mode transition expands its payload with literal-aware
 Message purpose and its optional label with independent ordinary copy purpose.
 Qualified payload literal leaves retain their original backing. A label rooted
 in a retained literal area is copied through the area's checked object and
-map readers, including its structured children. A fitting copy stages
+map readers, including its structured children. Activated direct literals
+follow the same separate label copy purpose. A fitting copy stages
 the existing tail writer without a complete-root scan. A capacity miss retains
 the expanded recipe privately, checks the original message roots against the
 complete inventory, and stages the grown Fragment candidate before replacing

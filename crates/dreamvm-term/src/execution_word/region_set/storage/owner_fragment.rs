@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::fragment_copy::PreparedCopiedMapGraph;
 use super::*;
 
 // A selected Store association already has two qualified input roles and one
@@ -95,6 +96,193 @@ fn prepare_snapshot_fused_build(
         PersistentMapSnapshotBuildRole::Root(root) => roles.push(imported_role(root)?),
     }
     Some((finish_exact_box(roles, imported_count).ok()?, plan))
+}
+
+fn copied_map_field_word(
+    plans: &[FragmentCopyPlan],
+    field: PreparedCopiedMapField,
+    destination: &RegionSetCore,
+) -> Result<ExecutionWord, FragmentHeapCopyRejection> {
+    match field {
+        PreparedCopiedMapField::Inline(word) => Ok(word),
+        PreparedCopiedMapField::Source { source, root } => plans
+            .get(source)
+            .ok_or(FragmentHeapCopyRejection::InvalidReference)?
+            .execution_word_for_root(root, destination),
+    }
+}
+
+fn push_copied_map_word(
+    words: &mut BuildVec<ObjectStorageWord>,
+    word: ObjectStorageWord,
+    copy_faults: &FragmentHeapCopyFaultSelector,
+) -> Result<(), FragmentHeapCopyRejection> {
+    words.push(word);
+    copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))
+}
+
+fn append_copied_map_graph(
+    destination: &RegionSetCore,
+    plans: &[FragmentCopyPlan],
+    graph: &PreparedCopiedMapGraph,
+    words: &mut BuildVec<ObjectStorageWord>,
+    copy_faults: &FragmentHeapCopyFaultSelector,
+) -> Result<(), FragmentHeapCopyRejection> {
+    let initial_len = words.len();
+    if let Some(route) = graph.route.as_ref() {
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(graph.rows.len())
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        for (hash, key, value) in &graph.rows {
+            entries.push(DirectHamtBuildEntry {
+                hash: *hash,
+                key: copied_map_field_word(plans, *key, destination)?,
+                value: copied_map_field_word(plans, *value, destination)?,
+            });
+        }
+        let build = build_direct_hamt(destination, graph.base, &entries, route)
+            .map_err(map_fragment_relocation_rejection)?;
+        let expected_root = ExecutionWord::direct(
+            destination_direct_pointer(destination, DirectSpace::Young, graph.root_index)
+                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?,
+            DirectKind::Boxed,
+        )
+        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
+        if build.words.len() != graph.physical_words
+            || build.semantic_words != graph.semantic_words
+            || build.root != expected_root
+        {
+            return Err(FragmentHeapCopyRejection::InvalidReference);
+        }
+        for word in build.words {
+            push_copied_map_word(words, word, copy_faults)?;
+        }
+    } else if graph.rows.is_empty() {
+        push_copied_map_word(
+            words,
+            ObjectStorageWord::header(ObjectKind::FlatMap, 2)
+                .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+            copy_faults,
+        )?;
+        push_copied_map_word(words, ObjectStorageWord::from_raw(0), copy_faults)?;
+        push_copied_map_word(
+            words,
+            ObjectStorageWord::execution(ExecutionWord::empty_tuple()),
+            copy_faults,
+        )?;
+    } else {
+        let pair_count = graph.rows.len();
+        let pair_count_word =
+            u64::try_from(pair_count).map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+        let key_tuple = ExecutionWord::direct(
+            destination_direct_pointer(destination, DirectSpace::Young, graph.base)
+                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?,
+            DirectKind::Boxed,
+        )
+        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
+        let tuple_words = pair_count
+            .checked_add(1)
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        let expected_head = graph
+            .base
+            .checked_add(tuple_words)
+            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+        if expected_head != graph.root_index
+            || graph.physical_words
+                != tuple_words
+                    .checked_add(3)
+                    .and_then(|words| words.checked_add(pair_count))
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?
+        {
+            return Err(FragmentHeapCopyRejection::InvalidReference);
+        }
+        push_copied_map_word(
+            words,
+            ObjectStorageWord::header(
+                ObjectKind::Tuple,
+                u64::try_from(pair_count).map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+            )
+            .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+            copy_faults,
+        )?;
+        for (_, key, _) in &graph.rows {
+            push_copied_map_word(
+                words,
+                ObjectStorageWord::execution(copied_map_field_word(plans, *key, destination)?),
+                copy_faults,
+            )?;
+        }
+        push_copied_map_word(
+            words,
+            ObjectStorageWord::header(
+                ObjectKind::FlatMap,
+                u64::try_from(
+                    pair_count
+                        .checked_add(2)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                )
+                .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+            )
+            .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+            copy_faults,
+        )?;
+        push_copied_map_word(
+            words,
+            ObjectStorageWord::from_raw(pair_count_word),
+            copy_faults,
+        )?;
+        push_copied_map_word(words, ObjectStorageWord::execution(key_tuple), copy_faults)?;
+        for (_, _, value) in &graph.rows {
+            push_copied_map_word(
+                words,
+                ObjectStorageWord::execution(copied_map_field_word(plans, *value, destination)?),
+                copy_faults,
+            )?;
+        }
+    }
+    if words.len().checked_sub(initial_len) != Some(graph.physical_words) {
+        return Err(FragmentHeapCopyRejection::InvalidReference);
+    }
+    Ok(())
+}
+
+/// Resolve Store-map fields while every source plan is still borrowed. The
+/// replacement writer later consumes descriptor inputs from one plan at a
+/// time, so cross-source field words must be fixed before that mutation.
+fn prepare_copied_map_graph_words(
+    destination: &RegionSetCore,
+    plans: &[FragmentCopyPlan],
+    plan_index: usize,
+) -> Result<Vec<(usize, BuildVec<ObjectStorageWord>)>, FragmentHeapCopyRejection> {
+    let plan = plans
+        .get(plan_index)
+        .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+    let mut prepared = Vec::new();
+    for (object_index, object) in plan.objects().iter().enumerate() {
+        if object.reused.is_some() {
+            continue;
+        }
+        let Some(graph) = plan.copied_map_graph(object_index, object.root) else {
+            continue;
+        };
+        prepared
+            .try_reserve(1)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut words = BuildVec::new_in(capture_allocator());
+        words
+            .try_reserve_exact(graph.physical_words)
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        append_copied_map_graph(
+            destination,
+            plans,
+            graph,
+            &mut words,
+            &FragmentHeapCopyFaultSelector::default(),
+        )?;
+        prepared.push((object_index, words));
+    }
+    Ok(prepared)
 }
 
 impl RegionSetOwner {
@@ -2054,6 +2242,16 @@ impl RegionSetOwner {
                     .young_len
                     .checked_add(words.len())
                     .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                if let Some(graph) = plan.copied_map_graph(object_ordinal, object.root) {
+                    if kind != DirectKind::Boxed
+                        || graph.base != expected_index
+                        || graph.root_index != index
+                    {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
+                    append_copied_map_graph(source.core, plans, graph, &mut words, copy_faults)?;
+                    continue;
+                }
                 if index != expected_index {
                     return Err(FragmentHeapCopyRejection::InvalidReference);
                 }
@@ -2277,12 +2475,35 @@ impl RegionSetOwner {
                 {
                     return Err(FragmentHeapCopyRejection::InvalidReference);
                 }
-                for (field_index, field) in fields.iter().copied().enumerate() {
+                let flat_order = flat_map_pair_count.and_then(|_| {
+                    fragment
+                        .module_literal_map_lineage()
+                        .and_then(|lineage| lineage.flat_order(object.root))
+                });
+                let key_order = plan.flat_key_order(object.root);
+                for field_index in 0..fields.len() {
+                    let selected = if let Some(order) = flat_order
+                        && field_index != 0
+                    {
+                        order
+                            .get(field_index - 1)
+                            .and_then(|index| index.checked_add(1))
+                            .ok_or(FragmentHeapCopyRejection::InvalidReference)?
+                    } else if let Some(order) = key_order {
+                        *order
+                            .get(field_index)
+                            .ok_or(FragmentHeapCopyRejection::InvalidReference)?
+                    } else {
+                        field_index
+                    };
+                    let field = *fields
+                        .get(selected)
+                        .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
                     words.push(ObjectStorageWord::execution(fragment_message_field_word(
                         fragment,
                         plan,
                         object_ordinal,
-                        field_index,
+                        selected,
                         field,
                         source.core,
                     )?));
@@ -2486,6 +2707,11 @@ impl RegionSetOwner {
             plans
                 .try_reserve_exact(source_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let mut payload_field_sources = Vec::new();
+            payload_field_sources
+                .try_reserve_exact(source_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            payload_field_sources.resize(source_count, false);
             let mut source_index = 0;
             while source_index < fragments.len() {
                 plans
@@ -2507,7 +2733,9 @@ impl RegionSetOwner {
                         .payload
                         .and_then(|(source, root)| (source == source_index).then_some(root))
                 });
-                let payload_root = payload_ordinal
+                let event_root_ordinal =
+                    payload_ordinal.or_else(|| payload_field_sources[source_index].then_some(0));
+                let payload_root = event_root_ordinal
                     .map(|root| {
                         fragment
                             .resolve_root(root)
@@ -2525,7 +2753,9 @@ impl RegionSetOwner {
                     Some((&fragments[..source_index], &plans)),
                     payload_root,
                     if payload_root.is_some() {
-                        ref_events.take()
+                        ref_events
+                            .as_mut()
+                            .map(|visit| &mut **visit as &mut dyn FnMut([u32; 3]))
                     } else {
                         None
                     },
@@ -2539,18 +2769,42 @@ impl RegionSetOwner {
                         payload_ordinal,
                     )?;
                     message_copy_complete &= expanded;
-                    if expanded {
-                        plan.prepare_copied_map_records(next_descriptor, |store, slot| {
-                            self.prepare_copied_map_records(
-                                lease,
-                                destination_stamp,
-                                store,
-                                slot,
-                                fragments,
-                                None,
-                            )
-                        })?;
-                    }
+                    plan.materialize_message_map_graphs(
+                        next_direct,
+                        next_descriptor,
+                        |store, payload_map| {
+                            let first_field_source = fragments.len();
+                            let rows = store
+                                .materialize_resident_copy_rows()
+                                .map_err(FragmentHeapCopyRejection::MapSemantics)?;
+                            let mut prepared = Vec::new();
+                            prepared
+                                .try_reserve_exact(rows.len())
+                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                            for (hash, key, value) in rows {
+                                let key = self.prepare_copied_map_field(
+                                    lease,
+                                    destination_stamp,
+                                    key,
+                                    fragments,
+                                    None,
+                                )?;
+                                let value = self.prepare_copied_map_field(
+                                    lease,
+                                    destination_stamp,
+                                    value,
+                                    fragments,
+                                    None,
+                                )?;
+                                prepared.push((hash, key, value));
+                            }
+                            payload_field_sources
+                                .try_reserve(fragments.len() - first_field_source)
+                                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                            payload_field_sources.resize(fragments.len(), payload_map);
+                            Ok(prepared)
+                        },
+                    )?;
                 }
                 imported_allocation_words = imported_allocation_words
                     .checked_add(plan.imported_allocation_words)
@@ -2578,19 +2832,6 @@ impl RegionSetOwner {
                 ))?;
                 source_index += 1;
             }
-        }
-        // All source layouts are sealed before scalar child bindings are
-        // installed. A child can therefore name an earlier, same, or later
-        // source without projecting an unpublished destination object.
-        for index in 0..plans.len() {
-            let mut inputs = plans[index].take_descriptor_inputs();
-            FragmentCopyPlan::bind_copied_map_fields(&mut inputs, |source, root| {
-                let plan = plans
-                    .get(source)
-                    .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
-                Ok((plan.placement(root)?, plan.reused_coordinate(root)?))
-            })?;
-            plans[index].restore_descriptor_inputs(inputs)?;
         }
         for plan in &mut plans[original_source_count..] {
             plan.retain_only_auxiliary_objects();
@@ -3357,11 +3598,15 @@ impl RegionSetOwner {
 
         let mut first_direct = source.descriptor.young_len;
         let mut first_descriptor = source.descriptor.cold_len;
-        for ((fragment, plan), root_count) in fragments
-            .iter()
-            .zip(plans.iter_mut())
-            .zip(root_counts.iter().copied())
-        {
+        for plan_index in 0..plans.len() {
+            let graph_words = prepare_copied_map_graph_words(draft.core(), &plans, plan_index)?;
+            let fragment = fragments
+                .get(plan_index)
+                .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+            let plan = &mut plans[plan_index];
+            let root_count = *root_counts
+                .get(plan_index)
+                .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
             debug_assert_eq!(root_count, plan.exported().len());
             initialize_fragment_copy_objects(
                 &mut draft,
@@ -3372,6 +3617,7 @@ impl RegionSetOwner {
                 first_descriptor,
                 source.descriptor.cold_len,
                 copy_faults,
+                &graph_words,
             )?;
             first_direct = first_direct
                 .checked_add(plan.direct_words)

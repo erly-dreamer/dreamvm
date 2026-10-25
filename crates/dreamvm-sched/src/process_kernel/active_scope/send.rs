@@ -868,7 +868,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return false;
                         };
                         let accepted = if let Some(mut slot) =
-                            peer.inbox.prepare_same_owner_arrival_install(&locator)
+                            peer.prepare_same_owner_arrival_install(&locator)
                         {
                             target
                                 .with_prepared_resident_message_copy(

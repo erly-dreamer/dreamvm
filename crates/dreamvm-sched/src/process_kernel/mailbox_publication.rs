@@ -1560,7 +1560,9 @@ pub(crate) fn install_native_selected_resident_inbox_publication<'roots, 'owner>
         &publication,
         PrevalidatedResidentStagedPublication::Message(_)
     )
-    .then(|| heap_scope.incoming_message_allocation(!process.effective_message_queue_data_off_heap(), 0))
+    .then(|| {
+        heap_scope.incoming_message_allocation(!process.effective_message_queue_data_off_heap(), 0)
+    })
     .flatten();
     let (publication, system_task_failure) = publication.into_selected_system_task_install_parts();
     let retained_zero_roots = std::cell::Cell::new(None);
@@ -1569,9 +1571,10 @@ pub(crate) fn install_native_selected_resident_inbox_publication<'roots, 'owner>
         let process = process_cell
             .take()
             .expect("one native inbox installation admits roots at most once");
-        let (roots, zero) =
+        let (mut roots, zero, refresh) =
             admit_native_selected_process_roots(process, state, store, holder, admission)
                 .map_err(|_| ())?;
+        roots.retain_post_rewrite(refresh);
         retained_zero_roots.set(Some(zero));
         Ok::<_, ()>(roots)
     };

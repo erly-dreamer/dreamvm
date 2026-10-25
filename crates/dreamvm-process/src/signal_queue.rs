@@ -676,6 +676,9 @@ pub enum Signal {
         /// full deactivation, which drops the message entirely, so the resolved
         /// bit stays valid whenever the alias is still active at conversion).
         priority: bool,
+        /// Original Inbox publication order, retained if this signal becomes a
+        /// priority-lane message before a later ordered continuation.
+        publication_epoch: Option<core::num::NonZeroU64>,
     },
 
     /// Placeholder for a mailbox message whose process-heap payload is being
@@ -964,6 +967,7 @@ impl Signal {
                 token,
                 message_data,
                 priority,
+                publication_epoch,
             } => {
                 let _: &Ref = alias;
                 let _: &dreamvm_resources::SelectedMessageFrom = from;
@@ -973,6 +977,7 @@ impl Signal {
                 let _: &ResidentInboxMsgToken = token;
                 let _: &ResidentSignalMessageData = message_data;
                 let _: &bool = priority;
+                let _: &Option<core::num::NonZeroU64> = publication_epoch;
             }
             Self::DeferredMessage { id, publication } => {
                 let _: &u64 = id;

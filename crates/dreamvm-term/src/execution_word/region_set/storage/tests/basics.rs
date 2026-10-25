@@ -60,9 +60,11 @@ fn public_value_admission_rejects_a_private_map_allocation_start() {
         )
         .unwrap();
 
-    assert!(owner
-        .with_owner_term_ref(root, |term| term.class())
-        .is_err());
+    assert!(
+        owner
+            .with_owner_term_ref(root, |term| term.class())
+            .is_err()
+    );
 }
 
 #[test]

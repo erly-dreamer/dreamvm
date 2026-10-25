@@ -1766,23 +1766,20 @@ fn bounded_fragment_detach_materializes_hybrid_overlay_before_sealing() {
             RegionSetFragmentInstallVHeapBase::default(),
         )
         .unwrap();
-    let ResidentDescriptorView::FlatMap(synchronous_map) = synchronous_receiver
-        .project_descriptor(root_descriptor_reference(
-            &synchronous_receiver,
-            synchronous_installed.exported_roots[0],
-        ))
-        .unwrap()
-    else {
-        panic!("copying the detached two-pair logical map selects FlatMap");
-    };
-    assert_eq!(synchronous_map.pair_count, 2);
     assert_eq!(
-        synchronous_map.children.slots.as_ref(),
-        [
-            ExecutionWord::small(1).unwrap(),
-            ExecutionWord::small(99).unwrap(),
-            ExecutionWord::small(2).unwrap(),
-            ExecutionWord::small(20).unwrap(),
+        resident_map_pairs(
+            &synchronous_receiver,
+            synchronous_installed.exported_roots[0]
+        ),
+        vec![
+            (
+                ExecutionWord::small(1).unwrap(),
+                ExecutionWord::small(99).unwrap()
+            ),
+            (
+                ExecutionWord::small(2).unwrap(),
+                ExecutionWord::small(20).unwrap()
+            ),
         ]
     );
     synchronous_receiver.close();
@@ -1815,23 +1812,17 @@ fn bounded_fragment_detach_materializes_hybrid_overlay_before_sealing() {
             RegionSetFragmentInstallVHeapBase::default(),
         )
         .unwrap();
-    let ResidentDescriptorView::FlatMap(map) = receiver
-        .project_descriptor(root_descriptor_reference(
-            &receiver,
-            installed.exported_roots[0],
-        ))
-        .unwrap()
-    else {
-        panic!("copying the materialized two-pair map selects FlatMap");
-    };
-    assert_eq!(map.pair_count, 2);
     assert_eq!(
-        map.children.slots.as_ref(),
-        [
-            ExecutionWord::small(1).unwrap(),
-            ExecutionWord::small(99).unwrap(),
-            ExecutionWord::small(2).unwrap(),
-            ExecutionWord::small(20).unwrap(),
+        resident_map_pairs(&receiver, installed.exported_roots[0]),
+        vec![
+            (
+                ExecutionWord::small(1).unwrap(),
+                ExecutionWord::small(99).unwrap()
+            ),
+            (
+                ExecutionWord::small(2).unwrap(),
+                ExecutionWord::small(20).unwrap()
+            ),
         ]
     );
     receiver.close();
@@ -2289,40 +2280,20 @@ fn check_nested_shared_hybrid_detach(child_first: bool, collect: bool) {
             RegionSetFragmentInstallVHeapBase::default(),
         )
         .unwrap();
-    let ResidentDescriptorView::FlatMap(parent) = receiver
-        .project_descriptor(root_descriptor_reference(
-            &receiver,
-            installed.exported_roots[parent_index],
-        ))
-        .unwrap()
-    else {
-        panic!("the copied one-pair parent is FlatMap");
-    };
-    assert_eq!(parent.pair_count, 1);
     assert_eq!(
-        parent.children.slots.as_ref(),
-        [
+        resident_map_pairs(&receiver, installed.exported_roots[parent_index]),
+        vec![(
             installed.exported_roots[child_index],
             installed.exported_roots[child_index],
-        ],
+        )],
         "both roles and the explicit child export share the same resident word"
     );
-    let ResidentDescriptorView::FlatMap(child) = receiver
-        .project_descriptor(root_descriptor_reference(
-            &receiver,
-            installed.exported_roots[child_index],
-        ))
-        .unwrap()
-    else {
-        panic!("the copied one-pair child is FlatMap");
-    };
-    assert_eq!(child.pair_count, 1);
     assert_eq!(
-        child.children.slots.as_ref(),
-        [
+        resident_map_pairs(&receiver, installed.exported_roots[child_index]),
+        vec![(
             ExecutionWord::small(3).unwrap(),
             ExecutionWord::small(30).unwrap(),
-        ]
+        )]
     );
     receiver.close();
     owner.close();
@@ -2530,16 +2501,10 @@ fn detached_head_reuses_resident_literal_after_graft_discovery() {
             )
             .unwrap();
         let resident = installed.rewritten_existing_roots[0];
-        let ResidentDescriptorView::FlatMap(parent) = receiver
-            .project_descriptor(root_descriptor_reference(
-                &receiver,
-                installed.exported_roots[parent_index],
-            ))
-            .unwrap()
-        else {
-            panic!("the copied one-pair parent is FlatMap");
-        };
-        assert_eq!(parent.children.slots.as_ref(), [resident, resident]);
+        assert_eq!(
+            resident_map_pairs(&receiver, installed.exported_roots[parent_index]),
+            vec![(resident, resident)]
+        );
         let shell_child = receiver
             .with_term_ref(
                 &domain.lease,
@@ -2629,18 +2594,12 @@ fn detached_distinct_heads_sharing_store_keep_exact_identity() {
         "a repeated original head retains its boxed identity"
     );
     for word in installed.exported_roots.iter().copied() {
-        let ResidentDescriptorView::FlatMap(map) = receiver
-            .project_descriptor(root_descriptor_reference(&receiver, word))
-            .unwrap()
-        else {
-            panic!("the one-pair copy is FlatMap");
-        };
         assert_eq!(
-            map.children.slots.as_ref(),
-            [
+            resident_map_pairs(&receiver, word),
+            vec![(
                 ExecutionWord::small(7).unwrap(),
-                ExecutionWord::small(70).unwrap()
-            ]
+                ExecutionWord::small(70).unwrap(),
+            )]
         );
     }
     receiver.close();
@@ -4647,11 +4606,10 @@ fn flat_tuple_lookup_keeps_selection_receipt_and_resumes_small_budgets() {
             }
         }
         assert!(ready);
-        if budget == 64 {
-            assert_eq!(admitted, 0);
-        } else {
-            assert!(admitted > 0);
-        }
+        assert_eq!(
+            admitted, 1,
+            "the direct Flat keys tuple needs one retained candidate root"
+        );
         if purpose == PreparedLexicalSemanticPurpose::MapMembership {
             continue;
         }
@@ -6017,7 +5975,7 @@ fn resident_flat_map_comparison_respects_canonical_atom_name_order_over_registry
 }
 
 #[test]
-fn flat_map_point_update_and_remove_translates_canonical_to_physical_pair() {
+fn flat_map_point_update_and_remove_materializes_canonical_direct_flat() {
     let domain = Domain::new();
     let b_name = Atom::from_utf8(b"bb_f0001_point_atom").unwrap();
     let a_name = Atom::from_utf8(b"aa_f0001_point_atom").unwrap();
@@ -6072,6 +6030,52 @@ fn flat_map_point_update_and_remove_translates_canonical_to_physical_pair() {
         .expect("grow");
     owner = grown.owner;
     let source = grown.roots[0];
+
+    let direct_pairs = |owner: &RegionSetOwner, map_word: ExecutionWord| {
+        let DecodedExecutionWord::Direct(reference) = map_word.decode().unwrap() else {
+            panic!("a point update publishes a direct FlatMap head");
+        };
+        let live = LiveB5Source::open(owner).unwrap();
+        let (space, start, _) = live
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        let view = DirectMapAllocationView::at(&live, space, start)
+            .unwrap()
+            .unwrap();
+        let DirectMapAllocationKind::FlatMap { pair_count } = view.kind() else {
+            panic!("a Flat point update must preserve the Flat representation");
+        };
+        let tuple_word = live
+            .word(space, start + 2)
+            .unwrap()
+            .decode_execution()
+            .unwrap();
+        assert_eq!(
+            LiveRegionSemanticSource::direct_flat_map_keys_tuple_arity(&live, tuple_word).unwrap(),
+            pair_count
+        );
+        let DecodedExecutionWord::Direct(tuple_reference) = tuple_word.decode().unwrap() else {
+            panic!("a nonempty FlatMap carries its separate keys Tuple");
+        };
+        let (tuple_space, tuple_start, _) = live
+            .direct_coordinate(tuple_reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        let mut pairs = Vec::with_capacity(pair_count);
+        for pair in 0..pair_count {
+            let key = live
+                .word(tuple_space, tuple_start + 1 + pair)
+                .unwrap()
+                .decode_execution()
+                .unwrap();
+            let value = live
+                .word(space, start + 3 + pair)
+                .unwrap()
+                .decode_execution()
+                .unwrap();
+            pairs.push((key, value));
+        }
+        pairs
+    };
 
     let cohort = domain
         .lease
@@ -6282,30 +6286,13 @@ fn flat_map_point_update_and_remove_translates_canonical_to_physical_pair() {
     );
     assert_eq!(b_val_after_replace, Some(ExecutionWord::small(10).unwrap()));
 
-    // Verify physical slots:
-    // Physical pair 0 ('b') retains value 10
-    // Physical pair 1 ('a') has value 99
-    {
-        let opened = LiveB5Source::open(&owner).unwrap();
-        let DecodedExecutionWord::External(ext) = updated_map_word.decode().unwrap() else {
-            panic!("expected external reference");
-        };
-        let ref_desc =
-            LiveRegionSemanticSource::qualified_descriptor(&owner, &opened, ext).unwrap();
-        let ResidentDescriptorView::FlatMap(map) = owner
-            .project_descriptor_in_source(ref_desc, Some(&opened))
-            .unwrap()
-        else {
-            panic!("expected FlatMap descriptor");
-        };
-        assert_eq!(map.children.slots[0].raw(), b_word.raw());
-        assert_eq!(
-            map.children.slots[1].raw(),
-            ExecutionWord::small(10).unwrap().raw()
-        );
-        assert_eq!(map.children.slots[2].raw(), a_word.raw());
-        assert_eq!(map.children.slots[3].raw(), new_val.raw());
-    }
+    assert_eq!(
+        direct_pairs(&owner, updated_map_word),
+        vec![
+            (a_word, new_val),
+            (b_word, ExecutionWord::small(10).unwrap()),
+        ]
+    );
 
     // Now remove canonical pair 0 ('a', which is physical pair 1)
     let remove_receipt = owner
@@ -6370,27 +6357,10 @@ fn flat_map_point_update_and_remove_translates_canonical_to_physical_pair() {
     assert_eq!(b_remaining_pair, Some(0));
     assert_eq!(b_remaining_val, Some(ExecutionWord::small(10).unwrap()));
 
-    // Verify that resulting flat map has pair_count == 1 with key 'b' and value 10
-    {
-        let opened = LiveB5Source::open(&owner).unwrap();
-        let DecodedExecutionWord::External(ext) = removed_map_word.decode().unwrap() else {
-            panic!("expected external reference");
-        };
-        let ref_desc =
-            LiveRegionSemanticSource::qualified_descriptor(&owner, &opened, ext).unwrap();
-        let ResidentDescriptorView::FlatMap(map) = owner
-            .project_descriptor_in_source(ref_desc, Some(&opened))
-            .unwrap()
-        else {
-            panic!("expected FlatMap descriptor");
-        };
-        assert_eq!(map.pair_count, 1);
-        assert_eq!(map.children.slots[0].raw(), b_word.raw());
-        assert_eq!(
-            map.children.slots[1].raw(),
-            ExecutionWord::small(10).unwrap().raw()
-        );
-    }
+    assert_eq!(
+        direct_pairs(&owner, removed_map_word),
+        vec![(b_word, ExecutionWord::small(10).unwrap())]
+    );
 
     owner.close();
 }
@@ -6833,19 +6803,11 @@ fn hybrid_detach_selects_each_inventoried_head_when_base_versions_share_overlay(
         parent_hash
     );
     let assert_pairs = |receiver: &RegionSetOwner, root, expected: &[(i64, i64)]| {
-        let ResidentDescriptorView::FlatMap(map) = receiver
-            .project_descriptor(root_descriptor_reference(receiver, root))
-            .unwrap()
-        else {
-            panic!("these copied logical maps select their canonical small family");
-        };
-        let actual: Vec<_> = map
-            .children
-            .slots
-            .chunks_exact(2)
-            .map(|pair| {
+        let actual: Vec<_> = resident_map_pairs(receiver, root)
+            .into_iter()
+            .map(|(key, value)| {
                 let (DecodedExecutionWord::Small(key), DecodedExecutionWord::Small(value)) =
-                    (pair[0].decode().unwrap(), pair[1].decode().unwrap())
+                    (key.decode().unwrap(), value.decode().unwrap())
                 else {
                     panic!("the version fixture has exact small keys and values");
                 };
@@ -6892,18 +6854,16 @@ fn hybrid_detach_selects_each_inventoried_head_when_base_versions_share_overlay(
         assert_ne!(roots[1], roots[2]);
         assert_pairs(&receiver, roots[1], &[(1, 10), (2, 20), (3, 30)]);
         assert_pairs(&receiver, roots[2], &[(2, 20), (3, 30)]);
-        let ResidentDescriptorView::FlatMap(parent) = receiver
-            .project_descriptor(root_descriptor_reference(&receiver, roots[0]))
-            .unwrap()
-        else {
-            panic!("the parent has one nested-map pair");
-        };
         assert_pairs(
             &receiver,
-            parent.children.slots[0],
+            resident_map_pairs(&receiver, roots[0])[0].0,
             &[(1, 10), (2, 20), (3, 30)],
         );
-        assert_pairs(&receiver, parent.children.slots[1], &[(2, 20), (3, 30)]);
+        assert_pairs(
+            &receiver,
+            resident_map_pairs(&receiver, roots[0])[0].1,
+            &[(2, 20), (3, 30)],
+        );
         receiver.close();
     }
     owner.close();
@@ -7029,13 +6989,10 @@ fn run_fragment_head_memo_case(
         for pair in installed.exported_roots.chunks_exact(2) {
             let child_word = pair[1];
             if nested {
-                let ResidentDescriptorView::FlatMap(parent) = receiver
-                    .project_descriptor(root_descriptor_reference(&receiver, pair[0]))
-                    .unwrap()
-                else {
-                    panic!("the copied parent is FlatMap");
-                };
-                assert_eq!(parent.children.slots.as_ref(), [child_word; 2]);
+                assert_eq!(
+                    resident_map_pairs(&receiver, pair[0]),
+                    [(child_word, child_word)]
+                );
             } else {
                 assert_eq!(pair[0], child_word);
             }
@@ -7047,18 +7004,12 @@ fn run_fragment_head_memo_case(
             } else {
                 assert_eq!(child_word, installed.exported_roots[1]);
             }
-            let ResidentDescriptorView::FlatMap(map) = receiver
-                .project_descriptor(root_descriptor_reference(&receiver, child_word))
-                .unwrap()
-            else {
-                panic!("the copied child is FlatMap");
-            };
             assert_eq!(
-                map.children.slots.as_ref(),
-                [
+                resident_map_pairs(&receiver, child_word),
+                vec![(
                     ExecutionWord::small(7).unwrap(),
-                    ExecutionWord::small(70).unwrap()
-                ]
+                    ExecutionWord::small(70).unwrap(),
+                )]
             );
             digest = digest.wrapping_add(77);
         }
@@ -7166,29 +7117,19 @@ fn run_fragment_head_memo_bindings(heads: usize, repetitions: usize) -> u64 {
                 pair[0], pair[1],
                 "one retained binding reuses its original source"
             );
-            let ResidentDescriptorView::FlatMap(parent) = receiver
-                .project_descriptor(root_descriptor_reference(&receiver, pair[0]))
-                .unwrap()
-            else {
-                panic!("the copied outer map is FlatMap");
-            };
-            let child = parent.children.slots[1];
+            let parent_pairs = resident_map_pairs(&receiver, pair[0]);
+            assert_eq!(parent_pairs.len(), 1);
+            let child = parent_pairs[0].1;
             assert!(
                 children.insert(child.raw()),
                 "distinct binding Arcs cannot merge nested maps"
             );
-            let ResidentDescriptorView::FlatMap(map) = receiver
-                .project_descriptor(root_descriptor_reference(&receiver, child))
-                .unwrap()
-            else {
-                panic!("the copied child is FlatMap");
-            };
             assert_eq!(
-                map.children.slots.as_ref(),
-                [
+                resident_map_pairs(&receiver, child),
+                vec![(
                     ExecutionWord::small(7).unwrap(),
-                    ExecutionWord::small(70).unwrap()
-                ]
+                    ExecutionWord::small(70).unwrap(),
+                )]
             );
             digest += 77;
         }
@@ -8017,27 +7958,13 @@ fn check_flat_map_head_detach(
     let raw = exported_roots[raw_index];
     let twin = exported_roots[twin_index];
     assert_ne!(raw, twin, "equal independent heads stay distinct");
-    let ResidentDescriptorView::FlatMap(parent) = receiver
-        .project_descriptor(root_descriptor_reference(
-            &receiver,
-            exported_roots[parent_index],
-        ))
-        .unwrap()
-    else {
-        panic!("the single-pair parent imports as FlatMap");
-    };
-    let shell = parent.children.slots[1];
-    let source = LiveB5Source::open(&receiver).unwrap();
-    let DecodedExecutionWord::Direct(reference) = shell.decode().unwrap() else {
-        panic!("the captured field remains a tuple");
-    };
-    let (space, index, _) = source
-        .direct_coordinate(reference, RelocationWordLocation::Root(0))
-        .unwrap();
-    let nested = source
-        .word(space, index + 1)
-        .unwrap()
-        .decode_execution()
+    let parent_pairs = resident_map_pairs(&receiver, exported_roots[parent_index]);
+    assert_eq!(parent_pairs.len(), 1);
+    let shell = parent_pairs[0].1;
+    let nested = receiver
+        .with_term_ref(&domain.lease, shell, |term| {
+            term.tuple_element_word(0).unwrap().unwrap()
+        })
         .unwrap();
     if !small_control {
         assert_eq!(
@@ -8072,14 +7999,9 @@ fn check_flat_map_head_detach(
             );
         }
         if literal_descendant {
-            let ResidentDescriptorView::FlatMap(map) = receiver
-                .project_descriptor(root_descriptor_reference(&receiver, copied))
-                .unwrap()
-            else {
-                panic!("the two-pair fallback retains FlatMap storage");
-            };
             assert_ne!(
-                map.children.slots[1], map.children.slots[3],
+                resident_map_pairs(&receiver, copied)[0].1,
+                resident_map_pairs(&receiver, copied)[1].1,
                 "each repeated literal tuple occurrence receives its own copy"
             );
         }
@@ -8126,15 +8048,12 @@ fn check_flat_map_head_detach(
         assert_ne!(updated, retained[5]);
         assert_ne!(updated, retained[2]);
         assert_eq!(map_keys(&receiver, updated), expected_keys);
-        let ResidentDescriptorView::FlatMap(map) = receiver
-            .project_descriptor(root_descriptor_reference(&receiver, updated))
-            .unwrap()
-        else {
-            panic!("a SmallFlat point replacement retains Flat storage");
-        };
         assert_eq!(
-            map.children.slots[1].decode().unwrap(),
-            DecodedExecutionWord::Small(999)
+            resident_map_pairs(&receiver, updated)[0]
+                .1
+                .decode()
+                .unwrap(),
+            DecodedExecutionWord::Small(999),
         );
         for original in [retained[1], retained[5]] {
             receiver

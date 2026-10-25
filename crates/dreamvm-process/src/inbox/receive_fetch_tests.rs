@@ -126,6 +126,7 @@ fn private_signal_fold_stays_before_an_unfetched_priority_suffix() {
             crate::inbox::InboxMessageDataMode::OnHeap,
         ),
         priority: true,
+        publication_epoch: None,
     });
     inbox.fetch_normalized_receive_prefix();
     publish(&mut inbox, 2, true);

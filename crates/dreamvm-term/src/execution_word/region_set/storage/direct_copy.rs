@@ -902,15 +902,14 @@ fn expand_message_graph(
     let mut cold_descriptors = 0usize;
     let mut young_binary_words = 0usize;
     let mut allocation_words = 0usize;
-    let mut carriers: Vec<(usize, DescriptorSlotGeneration)> = Vec::new();
     while let Some((word, slot, reuse_literal)) = work.pop() {
-        if reuse_literal
-            && let DecodedExecutionWord::External(reference) =
-                word.decode().map_err(|_| invalid())?
-            && source
+        let literal_area = match word.decode().map_err(|_| invalid())? {
+            DecodedExecutionWord::External(reference) => source
                 .literal_area_binding(reference, RelocationWordLocation::Root(0))
-                .is_ok()
-        {
+                .is_ok(),
+            _ => false,
+        };
+        if reuse_literal && (literal_area || is_literal(word)) {
             existing_roots
                 .try_reserve(1)
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -932,9 +931,6 @@ fn expand_message_graph(
                 let (space, index, kind) = source
                     .direct_coordinate(reference, RelocationWordLocation::Root(0))
                     .map_err(|_| invalid())?;
-                if is_literal(word) {
-                    return Ok(MessageExpansion::Unsupported);
-                }
                 if let Some(map) =
                     DirectMapAllocationView::at(source, space, index).map_err(|_| invalid())?
                 {
@@ -1029,18 +1025,8 @@ fn expand_message_graph(
                                     .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
                             }
                         }
-                        FragmentObjectShape::Binary => {
-                            match super::message_binary::expand_binary(
-                                source,
-                                space,
-                                index,
-                                end,
-                                &plan,
-                                &mut carriers,
-                            )? {
-                                Some(node) => node,
-                                None => return Ok(MessageExpansion::Unsupported),
-                            }
+                        FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
+                            super::message_binary::expand_binary(source, space, index, end, &plan)?
                         }
                         _ => return Ok(MessageExpansion::Unsupported),
                     }
@@ -1053,9 +1039,6 @@ fn expand_message_graph(
                 let slot_index =
                     usize::try_from(reference.owner_slot() - 1).map_err(|_| invalid())?;
                 let (_, record, _) = source.record_pointer(slot_index).map_err(|_| invalid())?;
-                if is_literal(word) {
-                    return Ok(MessageExpansion::Unsupported);
-                }
                 match record.kind {
                     DescriptorRecordKind::ResidentPid => TermBuildNode::Pid {
                         identity: reader

@@ -1112,9 +1112,9 @@ pub struct MessageQueueDataConversionScanState {
     pub frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
     /// Lane-local entries whose placement copy has already committed.
     pub cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
-    /// Row-position hints after each lane cursor. Inbox validates the row
-    /// before reusing a hint after a service return and reseeks when mutation
-    /// made it stale.
+    /// Row-position hints after each lane cursor. Same-owner slots advance by
+    /// their stable physical indices; the append-only message lanes validate
+    /// their preceding row and reseek when mutation made a hint stale.
     pub lane_positions: [usize; 3],
 }
 
@@ -1158,8 +1158,7 @@ pub struct PendingMessageQueueDataConversion {
     /// Message-lane cutoff captured with the marker for live OTP `sig->next`
     /// checks. The copy frontier is captured later when earlier signals have
     /// settled; this acceptance cutoff only distinguishes later arrivals.
-    pub(crate) acceptance_frontier:
-        [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
+    pub(crate) acceptance_frontier: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
     pub(crate) cursors: [Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3],
     /// Checked physical row hints after the stable lane cursors.
     pub(crate) lane_positions: [usize; 3],
@@ -1248,10 +1247,8 @@ impl PendingInternalSystemTask {
                 let _: &usize = public_predecessors;
             }
             Self::MessageQueueDataConversion(request) => {
-                let _: &Option<[
-                    Option<dreamvm_term::RegionSetLiteralMessageOrdinal>;
-                    3
-                ]> = &request.frontier;
+                let _: &Option<[Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3]> =
+                    &request.frontier;
                 let _: &[Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3] =
                     &request.cursors;
             }
@@ -4748,14 +4745,22 @@ impl ResidentSignalFoldHolder {
     }
 
     fn literal_area_fragment_span_count(&self) -> usize {
-        match &self.signal {
-            ResidentSignalFoldSource::Resident(Signal::AliasMsg { message_data, .. })
-                if message_data.fragment_words != 0 || message_data.fragment_span.is_some() =>
-            {
-                1
-            }
-            _ => 0,
-        }
+        usize::from(self.literal_area_fragment_accounting().is_some())
+    }
+
+    fn literal_area_fragment_accounting(&self) -> Option<(u32, crate::InboxMessageDataMode)> {
+        let ResidentSignalFoldSource::Resident(Signal::AliasMsg { message_data, .. }) =
+            &self.signal
+        else {
+            return None;
+        };
+        assert_eq!(
+            message_data.fragment_span.is_some(),
+            message_data.fragment_words != 0,
+            "a folded alias retains its exact nonempty Fragment source"
+        );
+        (message_data.fragment_words != 0)
+            .then_some((message_data.fragment_words, message_data.data_mode))
     }
 
     fn visit_roots_mut<'roots>(&'roots mut self, mut visit: impl FnMut(&'roots mut ExecutionWord)) {
@@ -8349,6 +8354,43 @@ impl Process {
         priority: bool,
         monitor_ref: Option<DreamRef>,
     ) -> Result<ResidentSignalFoldPublicationReservation, ()> {
+        self.reserve_resident_signal_fold_publication_with_intent(
+            request,
+            priority,
+            monitor_ref,
+            false,
+        )
+    }
+
+    /// Reserve a signal-fold terminal that will publish an actual Message.
+    /// Its attached words enter OTP mbuf accounting at this boundary, so the
+    /// on-heap subtotal must be admitted before any term build commits.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
+    pub fn reserve_resident_signal_fold_message_publication(
+        &mut self,
+        request: ResidentSignalFoldRequest,
+        priority: bool,
+        monitor_ref: Option<DreamRef>,
+    ) -> Result<ResidentSignalFoldPublicationReservation, ()> {
+        self.reserve_resident_signal_fold_publication_with_intent(
+            request,
+            priority,
+            monitor_ref,
+            true,
+        )
+    }
+
+    fn reserve_resident_signal_fold_publication_with_intent(
+        &mut self,
+        request: ResidentSignalFoldRequest,
+        priority: bool,
+        monitor_ref: Option<DreamRef>,
+        materializes_message: bool,
+    ) -> Result<ResidentSignalFoldPublicationReservation, ()> {
         let root_count = self
             .rare_opt()
             .and_then(|rare| rare.resident_signal_fold.as_ref())
@@ -8370,13 +8412,19 @@ impl Process {
                 },
             })
             .ok_or(())?;
-        let has_attached_fragment = self
+        let fragment_return = self
             .rare_opt()
             .and_then(|rare| rare.resident_signal_fold.as_ref())
             .filter(|holder| holder.request == request)
-            .is_some_and(|holder| holder.literal_area_fragment_span_count() != 0);
-        if has_attached_fragment {
-            self.inbox.try_reserve_next_matched_fragment_slot()?;
+            .and_then(ResidentSignalFoldHolder::literal_area_fragment_accounting);
+        if let Some((fragment_words, data_mode)) = fragment_return {
+            let pending_fragment_spans = self.pending_signal_fold_fragment_span_count();
+            self.inbox.try_reserve_signal_fold_fragment_return(
+                fragment_words,
+                data_mode,
+                pending_fragment_spans,
+                materializes_message,
+            )?;
         }
         let data_mode = crate::InboxMessageDataMode::from_off_heap(
             self.effective_message_queue_data_off_heap(),
@@ -8406,11 +8454,18 @@ impl Process {
         request: ResidentSignalFoldRequest,
         priority: bool,
     ) -> Result<(crate::inbox::SelectedInboxMessageBookmark, u64), ()> {
-        let message = self.with_resident_signal_fold(request, |signal| match signal {
-            Signal::AliasMsg { msg, .. } => Ok(msg.word()),
-            _ => Err(()),
-        })??;
-        let publication = self.reserve_resident_signal_fold_publication(request, priority, None)?;
+        let (message, source_signal_epoch) =
+            self.with_resident_signal_fold(request, |signal| match signal {
+                Signal::AliasMsg {
+                    msg,
+                    publication_epoch,
+                    ..
+                } => Ok((msg.word(), *publication_epoch)),
+                _ => Err(()),
+            })??;
+        let mut publication =
+            self.reserve_resident_signal_fold_message_publication(request, priority, None)?;
+        publication.set_source_signal_epoch(source_signal_epoch);
         let bookmark = publication.selected_message_bookmark();
         let priority_insert_count_units =
             self.publish_resident_signal_fold(request, publication, message);
@@ -8789,7 +8844,35 @@ impl Process {
     /// has selected Fragment placement and before its roots are published.
     #[doc(hidden)]
     pub fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()> {
-        self.inbox.try_reserve_next_matched_fragment_slot()
+        let pending_fragment_spans = self.pending_signal_fold_fragment_span_count();
+        self.inbox
+            .try_reserve_next_matched_fragment_slot_with_pending(pending_fragment_spans)
+    }
+
+    /// Number of attached message carriers temporarily held by the ordered
+    /// signal fold instead of the Inbox.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pending_signal_fold_fragment_span_count(&self) -> usize {
+        self.rare_opt()
+            .and_then(|rare| rare.resident_signal_fold.as_ref())
+            .map_or(
+                0,
+                ResidentSignalFoldHolder::literal_area_fragment_span_count,
+            )
+    }
+
+    /// Qualify the original same-owner root while reserving matched custody
+    /// for both queued rows and a signal payload temporarily held by this
+    /// process. The held payload transfers into the Inbox only at fold commit.
+    #[doc(hidden)]
+    pub fn prepare_same_owner_arrival_install(
+        &mut self,
+        arrival: &crate::inbox::SameOwnerInboxArrival,
+    ) -> Option<crate::inbox::PreparedSameOwnerInboxArrival<'_>> {
+        let pending_fragment_spans = self.pending_signal_fold_fragment_span_count();
+        self.inbox
+            .prepare_same_owner_arrival_install_with_pending_spans(arrival, pending_fragment_spans)
     }
 
     /// Visit every process-owned execution-word holder selected in this slice.
@@ -11949,8 +12032,7 @@ impl Process {
     #[must_use]
     #[doc(hidden)]
     pub fn effective_message_queue_data_off_heap(&self) -> bool {
-        self.flags.message_queue_data_off_heap
-            || self.has_pending_message_queue_data_conversion()
+        self.flags.message_queue_data_off_heap || self.has_pending_message_queue_data_conversion()
     }
 
     /// Whether the existing internal-task FIFO owns a queue conversion.
@@ -11959,7 +12041,10 @@ impl Process {
     pub fn has_pending_message_queue_data_conversion(&self) -> bool {
         self.rare_opt().is_some_and(|rare| {
             rare.pending_internal_system_tasks.iter().any(|task| {
-                matches!(task, PendingInternalSystemTask::MessageQueueDataConversion(_))
+                matches!(
+                    task,
+                    PendingInternalSystemTask::MessageQueueDataConversion(_)
+                )
             })
         })
     }
@@ -11984,7 +12069,9 @@ impl Process {
             .pending_internal_system_tasks
             .try_reserve(1)
             .map_err(|_| ())?;
-        let acceptance_frontier = self.inbox.literal_release_message_frontier();
+        let acceptance_frontier = self
+            .inbox
+            .message_queue_data_conversion_acceptance_frontier();
         let marker = self
             .inbox
             .try_prepare_message_queue_data_conversion_marker()?;
@@ -12118,10 +12205,16 @@ impl Process {
         else {
             panic!("ADJ_MSGQ candidate belongs to the original conversion FIFO task");
         };
-        assert!(request.adjustment_slice_open, "candidate follows ADJ_MSGQ entry");
+        assert!(
+            request.adjustment_slice_open,
+            "candidate follows ADJ_MSGQ entry"
+        );
         let identity = (candidate.lane, candidate.ordinal);
         if let Some(active) = request.adjustment_active_candidate {
-            assert_eq!(active, identity, "a refused candidate remains the original front");
+            assert_eq!(
+                active, identity,
+                "a refused candidate remains the original front"
+            );
             return;
         }
         request.adjustment_active_candidate = Some(identity);
@@ -12131,17 +12224,15 @@ impl Process {
         } else {
             0
         };
-        request.adjustment_slice_raw_units = request
-            .adjustment_slice_raw_units
-            .saturating_add(units);
+        request.adjustment_slice_raw_units =
+            request.adjustment_slice_raw_units.saturating_add(units);
         if units != 0 {
             rare.signal_count_units = rare.signal_count_units.saturating_add(units);
             rare.signal_adjustment_raw_units =
                 rare.signal_adjustment_raw_units.saturating_add(units);
             if let Some(budget) = rare.signal_invocation.as_mut() {
                 budget.current_raw_limit = budget.current_raw_limit.saturating_add(units);
-                budget.absolute_raw_limit =
-                    budget.absolute_raw_limit.max(budget.current_raw_limit);
+                budget.absolute_raw_limit = budget.absolute_raw_limit.max(budget.current_raw_limit);
             }
         }
     }
@@ -12204,8 +12295,9 @@ impl Process {
                 .rare_opt_mut()
                 .expect("ADJ_MSGQ keeps its admitted raw receipt owner");
             rare.signal_count_units = rare.signal_count_units.saturating_add(copied_units);
-            rare.signal_adjustment_raw_units =
-                rare.signal_adjustment_raw_units.saturating_add(copied_units);
+            rare.signal_adjustment_raw_units = rare
+                .signal_adjustment_raw_units
+                .saturating_add(copied_units);
             if let Some(budget) = rare.signal_invocation.as_mut() {
                 budget.current_raw_limit = budget.current_raw_limit.saturating_add(copied_units);
                 budget.absolute_raw_limit = budget.absolute_raw_limit.max(budget.current_raw_limit);
@@ -12261,8 +12353,7 @@ impl Process {
             if let Some(budget) = rare.signal_invocation.as_mut() {
                 budget.current_raw_limit = budget.current_raw_limit.saturating_sub(excess);
                 budget.absolute_raw_limit = budget.absolute_raw_limit.saturating_sub(excess);
-                budget.absolute_raw_limit =
-                    budget.absolute_raw_limit.max(budget.current_raw_limit);
+                budget.absolute_raw_limit = budget.absolute_raw_limit.max(budget.current_raw_limit);
             }
         }
     }
@@ -12298,9 +12389,7 @@ impl Process {
             .rare_opt()
             .and_then(|rare| rare.pending_internal_system_tasks.first())
             .and_then(|task| match task {
-                PendingInternalSystemTask::MessageQueueDataConversion(request) => {
-                    request.frontier
-                }
+                PendingInternalSystemTask::MessageQueueDataConversion(request) => request.frontier,
                 PendingInternalSystemTask::CodeCheck(_)
                 | PendingInternalSystemTask::LiteralRelease(_) => None,
             });
@@ -12308,9 +12397,9 @@ impl Process {
             frontier
         } else {
             let frontier = self.inbox.literal_release_message_frontier();
-            let Some(PendingInternalSystemTask::MessageQueueDataConversion(request)) =
-                self.rare_opt_mut()
-                    .and_then(|rare| rare.pending_internal_system_tasks.first_mut())
+            let Some(PendingInternalSystemTask::MessageQueueDataConversion(request)) = self
+                .rare_opt_mut()
+                .and_then(|rare| rare.pending_internal_system_tasks.first_mut())
             else {
                 unreachable!("the queue conversion remains first after its frontier read");
             };
@@ -12367,8 +12456,7 @@ impl Process {
         &self,
         candidate: crate::InboxMessageConversionCandidate,
     ) -> Option<(usize, Option<usize>)> {
-        self.inbox
-            .message_queue_conversion_root_ordinals(candidate)
+        self.inbox.message_queue_conversion_root_ordinals(candidate)
     }
 
     /// Select the next scheduler action without consuming the original marker.
@@ -13703,7 +13791,9 @@ impl Process {
     /// OTP: signal enqueue corresponds to `erts_proc_sig_send_*` family
     /// in `erl_proc_sig_queue.c` (outer-queue insertion path).
     pub fn push_signal(&mut self, signal: Signal) {
-        self.inbox.push_signal(signal);
+        let pending_fragment_spans = self.pending_signal_fold_fragment_span_count();
+        self.inbox
+            .push_signal_with_pending_fragment_spans(signal, pending_fragment_spans);
     }
 
     /// Dequeue the next pending signal for processing.
@@ -15408,6 +15498,7 @@ mod migration_tests {
                 crate::inbox::InboxMessageDataMode::OnHeap,
             ),
             priority: true,
+            publication_epoch: None,
         });
         assert!(
             !process.has_private_self_alias_signal(),
@@ -15449,6 +15540,7 @@ mod migration_tests {
                 crate::inbox::InboxMessageDataMode::OnHeap,
             ),
             priority: true,
+            publication_epoch: None,
         });
         foreign_process.inbox.fetch_normalized_receive_prefix();
         assert!(!foreign_process.has_private_self_alias_signal());

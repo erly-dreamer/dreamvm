@@ -36,6 +36,29 @@ enum MessageQueueDataConversionCopyOutcome {
     BudgetYield,
     Retry,
 }
+
+#[cfg(feature = "beam")]
+enum MessageQueueDataConversionCopyFailure {
+    Retry,
+    NeedsInventory(dreamvm_gc::PreparedProcessSameOwnerMessageConversion),
+    Rejected(dreamvm_term::RegionSetTermBuildRejection),
+}
+
+#[cfg(feature = "beam")]
+impl From<dreamvm_process::InboxMessageConversionPrepareError>
+    for MessageQueueDataConversionCopyFailure
+{
+    fn from(error: dreamvm_process::InboxMessageConversionPrepareError) -> Self {
+        use dreamvm_process::InboxMessageConversionPrepareError as Error;
+        use dreamvm_term::RegionSetTermBuildRejection as Rejection;
+        match error {
+            Error::StaleSource | Error::Allocation => Self::Retry,
+            Error::CapacityOverflow => Self::Rejected(Rejection::Capacity),
+            Error::InvalidFragmentSpan => Self::Rejected(Rejection::OwnerStorageInvariant),
+        }
+    }
+}
+
 impl ProcessKernel {
     #[cfg(feature = "beam")]
     fn copy_message_queue_data_conversion_candidate(
@@ -55,7 +78,7 @@ impl ProcessKernel {
             let Some(mut carrier) =
                 process.prepare_message_queue_data_conversion_candidate(candidate)
             else {
-                return Err(None);
+                return Err(MessageQueueDataConversionCopyFailure::Retry);
             };
             let payload = carrier.source_payload();
             let label = carrier.source_label();
@@ -70,16 +93,21 @@ impl ProcessKernel {
                                 loan.fragment_words(),
                                 loan.requires_fragment_slot(),
                             )
-                            .map_err(|_| None)?;
-                        let built = loan.commit().map_err(|_| None)?;
+                            .map_err(MessageQueueDataConversionCopyFailure::from)?;
+                        let built = loan
+                            .commit()
+                            .map_err(MessageQueueDataConversionCopyFailure::Rejected)?;
                         Ok((built, prepared))
                     }
                     dreamvm_gc::ProcessSameOwnerMessageConversionAttempt::NeedsInventory(
                         pending,
-                    ) => Err(Some(pending)),
+                    ) => Err(MessageQueueDataConversionCopyFailure::NeedsInventory(
+                        pending,
+                    )),
                 },
             );
-            let (built, prepared) = copy.map_err(|_| None)??;
+            let (built, prepared) =
+                copy.map_err(MessageQueueDataConversionCopyFailure::Rejected)??;
             let copied_semantic_words = built.fragment_words();
             let (cohort, fragment_span) = built
                 .into_cohort_and_fragment_span()
@@ -99,12 +127,31 @@ impl ProcessKernel {
             .restore_origin()
             .expect("queue conversion restores its exact process owner");
         let attempted = match attempted {
-            Ok(step) => Some((step, false)),
-            Err(Some(pending)) => self.grow_message_queue_data_conversion(pid, candidate, pending),
-            Err(None) => None,
+            Ok(step) => Ok(Some((step, false))),
+            Err(MessageQueueDataConversionCopyFailure::NeedsInventory(pending)) => {
+                self.grow_message_queue_data_conversion(pid, candidate, pending)
+            }
+            Err(MessageQueueDataConversionCopyFailure::Rejected(error)) => Err(error),
+            Err(MessageQueueDataConversionCopyFailure::Retry) => Ok(None),
+        };
+        let attempted = match attempted {
+            Ok(attempted) => attempted,
+            Err(
+                dreamvm_term::RegionSetTermBuildRejection::Allocation
+                | dreamvm_term::RegionSetTermBuildRejection::EncodeFenced,
+            ) => {
+                return MessageQueueDataConversionCopyOutcome::Retry;
+            }
+            Err(_) => {
+                // This source cannot become copyable by retrying. Select the
+                // existing process terminal only after restoring its lease.
+                self.retain_selected_signal_exit_for_scheduler(pid, ExitReason::SystemLimit);
+                return MessageQueueDataConversionCopyOutcome::Retry;
+            }
         };
         if attempted.as_ref().is_some_and(|(_, incident)| *incident) {
             self.retain_selected_signal_exit_for_scheduler(pid, ExitReason::SystemLimit);
+            return MessageQueueDataConversionCopyOutcome::Retry;
         }
         match attempted.map(|(step, _)| step) {
             Some(dreamvm_process::MessageQueueDataConversionStep::Finished) => {
@@ -129,12 +176,21 @@ impl ProcessKernel {
         pid: &DreamPid,
         candidate: dreamvm_process::InboxMessageConversionCandidate,
         pending: dreamvm_gc::PreparedProcessSameOwnerMessageConversion,
-    ) -> Option<(dreamvm_process::MessageQueueDataConversionStep, bool)> {
-        let kind = self.resident_execution_kind(pid)?;
+    ) -> Result<
+        Option<(dreamvm_process::MessageQueueDataConversionStep, bool)>,
+        dreamvm_term::RegionSetTermBuildRejection,
+    > {
+        let Some(kind) = self.resident_execution_kind(pid) else {
+            return Ok(None);
+        };
         match kind {
             ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
-                let (state, residents, absence) = self.split_resident_gc_owner(pid).ok()?;
-                let mut lease = residents.lease_pid(pid).ok()??;
+                let Ok((state, residents, absence)) = self.split_resident_gc_owner(pid) else {
+                    return Ok(None);
+                };
+                let Ok(Some(mut lease)) = residents.lease_pid(pid) else {
+                    return Ok(None);
+                };
                 let term_lease = state.term_domain_lease();
                 let result = match kind {
                     ResidentExecutionKind::Beam => lease
@@ -167,8 +223,7 @@ impl ProcessKernel {
                                     &mut heap, term_lease, candidate, pending,
                                 )
                         })
-                        .ok()
-                        .flatten(),
+                        .unwrap_or(Ok(None)),
                     ResidentExecutionKind::Taskless => lease
                         .with_taskless_gc_scope(|process, mut heap, store| {
                             let plan = RootCountPlan::taskless(process);
@@ -186,8 +241,7 @@ impl ProcessKernel {
                                     &mut heap, term_lease, candidate, pending,
                                 )
                         })
-                        .ok()
-                        .flatten(),
+                        .unwrap_or(Ok(None)),
                     _ => unreachable!("this lease retains its selected root authority"),
                 };
                 lease
@@ -196,15 +250,19 @@ impl ProcessKernel {
                 result
             }
             ResidentExecutionKind::RustHost => {
-                let (directory, key) = self.host_attachments.active_identity(pid)?;
-                let (state, residents, native_owner) = self
-                    .split_rust_host_gc_owner(
-                        pid,
-                        directory,
-                        crate::host_attachment::RustHostEffectPurpose::Live,
-                    )
-                    .ok()?;
-                let mut lease = residents.lease_pid(pid).ok()??;
+                let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
+                    return Ok(None);
+                };
+                let Ok((state, residents, native_owner)) = self.split_rust_host_gc_owner(
+                    pid,
+                    directory,
+                    crate::host_attachment::RustHostEffectPurpose::Live,
+                ) else {
+                    return Ok(None);
+                };
+                let Ok(Some(mut lease)) = residents.lease_pid(pid) else {
+                    return Ok(None);
+                };
                 let term_lease = state.term_domain_lease();
                 let result = lease
                     .with_rust_host_gc_scope(key, |process, mut heap, mut store| {
@@ -219,8 +277,7 @@ impl ProcessKernel {
                                 &mut heap, term_lease, candidate, pending,
                             )
                     })
-                    .ok()
-                    .flatten();
+                    .unwrap_or(Ok(None));
                 lease
                     .restore_origin()
                     .expect("queue copy restores its original host");
@@ -228,7 +285,7 @@ impl ProcessKernel {
             }
             // A flag-changing Fiber apply retains its settled BEAM Task until
             // this marker retires. An opaque Fiber grants no moving root scope.
-            ResidentExecutionKind::Fiber | ResidentExecutionKind::PendingSpawn => None,
+            ResidentExecutionKind::Fiber | ResidentExecutionKind::PendingSpawn => Ok(None),
         }
     }
 
@@ -255,8 +312,8 @@ impl ProcessKernel {
             }
 
             let message = process.resident_signal_fold_alias_message_word(request)?;
-            let mut publication =
-                process.reserve_resident_signal_fold_publication(request, priority, None)?;
+            let mut publication = process
+                .reserve_resident_signal_fold_message_publication(request, priority, None)?;
             if priority {
                 let observed = heap_scope.with_term_ref(message, |term| {
                     term.visit_internal_refs(|reference| {
@@ -767,6 +824,9 @@ impl ProcessKernel {
                     Err(failure) => return Some(Err(failure)),
                 }
             };
+            process
+                .inbox
+                .collection_completed(process.flags.message_queue_data_off_heap);
             let _ = process.take_gc_request();
             process.set_persistent_literal_release_native_phase(
                 dreamvm_process::PersistentLiteralReleaseNativePhase::Copy {
@@ -1901,7 +1961,7 @@ impl ProcessKernel {
                 if process.resident_signal_fold_request() != Some(request) {
                     return ResidentSignalFoldSliceOutcome::Absent;
                 }
-                let publication = match process.reserve_resident_signal_fold_publication(
+                let publication = match process.reserve_resident_signal_fold_message_publication(
                     request,
                     priority,
                     monitor_ref,
@@ -1965,7 +2025,7 @@ impl ProcessKernel {
                     root_map,
                     |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                     |admission| {
-                        let (roots, zero) = admit_native_selected_process_roots(
+                        let (mut roots, zero, refresh) = admit_native_selected_process_roots(
                             process,
                             state_roots,
                             store_roots,
@@ -1973,6 +2033,7 @@ impl ProcessKernel {
                             admission,
                         )
                         .map_err(|_| ())?;
+                        roots.retain_post_rewrite(refresh);
                         retained_zero_roots = Some(zero);
                         Ok::<_, ()>(roots)
                     },

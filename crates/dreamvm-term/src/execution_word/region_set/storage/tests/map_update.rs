@@ -1312,14 +1312,12 @@ fn stopped_flat_map_remove_point_deletes_exact_pair() {
         panic!("present flat key must produce a new map")
     };
     assert_eq!(roots[0].raw(), source.raw());
-    let (_, result) = owner.map_update_flat_descriptor(roots[1]).unwrap();
-    assert_eq!(result.pair_count, 1);
     assert_eq!(
-        result.children.slots.as_ref(),
-        [
+        resident_map_pairs(&owner, roots[1]),
+        vec![(
             ExecutionWord::small(3).unwrap(),
             ExecutionWord::small(30).unwrap(),
-        ]
+        )]
     );
     owner.close();
 }
@@ -2191,8 +2189,9 @@ fn stopped_map_update_point_publishes_exact_binary_vheap_totals() {
         binary = rewritten_existing_roots[2];
         old_binary = rewritten_existing_roots[3];
     }
-    let (_, descriptor) = owner.map_update_flat_descriptor(map).unwrap();
-    assert_eq!(descriptor.children.slots[1], descriptor.children.slots[3]);
+    let pairs = resident_map_pairs(&owner, map);
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(pairs[0].1, pairs[1].1);
 
     for pair_count in (1..=2).rev() {
         let key = ExecutionWord::small((3 - pair_count) as i64).unwrap();
@@ -2272,10 +2271,7 @@ fn stopped_map_update_point_publishes_exact_binary_vheap_totals() {
         assert!(!retirement_incident);
         map = rewritten_existing_roots[0];
     }
-    assert_eq!(
-        owner.map_update_flat_descriptor(map).unwrap().1.pair_count,
-        0
-    );
+    assert!(resident_map_pairs(&owner, map).is_empty());
     assert_eq!(
         owner.scan_binary_vheap(&[map]).unwrap(),
         B5BinaryVHeapScan::default()

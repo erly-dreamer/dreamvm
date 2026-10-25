@@ -195,7 +195,7 @@ fn guarded_source_survives_admission_and_scratch_rejection_then_moves_once() {
 }
 
 #[test]
-fn guarded_batch_survives_admission_and_scratch_rejection_then_moves_once() {
+fn guarded_batch_preserves_originals_until_successful_publication() {
     let vm = VmIdentityDomain::new();
     let runtime = VmIdentityRuntimeOwner::new(vm);
     let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
@@ -224,6 +224,7 @@ fn guarded_batch_survives_admission_and_scratch_rejection_then_moves_once() {
     assert_eq!(admission_rejected.as_ref().map(Vec::len), Some(2));
 
     let mut scratch_rejected = portable_batch();
+    let original_batch = scratch_rejected.as_ref().unwrap().as_ptr();
     FAIL_NEXT_GUARDED_ROOT_SCRATCH.with(|fail| fail.set(true));
     let failure = heap.with_term_scope(|mut scope| {
         match scope.prepare_guarded_owned_term_import_batch_install(
@@ -257,10 +258,15 @@ fn guarded_batch_survives_admission_and_scratch_rejection_then_moves_once() {
                 |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
             )
             .expect("the admitted retry prepares once");
-        assert!(scratch_rejected.is_none());
+        assert_eq!(scratch_rejected.as_ref().unwrap().as_ptr(), original_batch);
         installer.install_import_batch()
     });
     assert!(installed.is_ok());
+    // Borrowed qualification keeps the producer's originals through install.
+    // Their owner retires them only after that publication has succeeded.
+    let originals = scratch_rejected.take().unwrap();
+    assert_eq!(originals.as_ptr(), original_batch);
+    drop(originals);
     assert_eq!(
         heap.with_term_scope(|mut scope| {
             [

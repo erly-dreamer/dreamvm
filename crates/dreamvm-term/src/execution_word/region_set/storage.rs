@@ -201,8 +201,8 @@ use super::{
 use self::fragment_copy::{
     FragmentCopyPlacement, FragmentCopyPlan, FragmentHeapCopyFaultPoint,
     FragmentHeapCopyFaultSelector, FragmentHeapCopyRejection, LiteralResidentCoordinate,
-    PlannedFragmentObject, PreparedCopiedFlatMap, PreparedCopiedMapField, PreparedCopiedMapRows,
-    PreparedFragmentDescriptor, PreparedFragmentFlatMap,
+    PlannedFragmentObject, PreparedCopiedMapField, PreparedFragmentDescriptor,
+    PreparedFragmentFlatMap,
 };
 #[cfg(test)]
 use self::fragment_copy::{FragmentCopyPlanningReport, ModuleLiteralHamtPlanningReport};
@@ -19075,7 +19075,9 @@ fn initialize_fragment_copy_objects(
     descriptor_plan_base: usize,
     first_imported_descriptor_slot: usize,
     copy_faults: &FragmentHeapCopyFaultSelector,
+    graph_words: &[(usize, BuildVec<ObjectStorageWord>)],
 ) -> Result<(), FragmentHeapCopyRejection> {
+    let mut next_graph = 0;
     for object_index in 0..plan.objects().len() {
         let object = plan.objects()[object_index];
         if object.reused.is_some() {
@@ -19084,6 +19086,41 @@ fn initialize_fragment_copy_objects(
         match object.placement {
             FragmentCopyPlacement::EmptyTuple => {}
             FragmentCopyPlacement::Direct { index, kind } => {
+                if let Some((graph_object, words)) = graph_words.get(next_graph)
+                    && *graph_object == object_index
+                {
+                    let graph = plan
+                        .copied_map_graph(object_index, object.root)
+                        .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                    if kind != DirectKind::Boxed
+                        || index != graph.root_index
+                        || words.len() != graph.physical_words
+                    {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
+                    for (offset, word) in words.iter().enumerate() {
+                        let destination = graph
+                            .base
+                            .checked_add(offset)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        write_relocated_direct_word(
+                            draft,
+                            DirectSpace::Young,
+                            destination,
+                            *word,
+                            &RelocationFaultSelector::default(),
+                        )
+                        .map_err(map_fragment_relocation_rejection)?;
+                        copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
+                            destination
+                                .checked_sub(source.descriptor.young_len)
+                                .and_then(|index| index.checked_add(1))
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                        ))?;
+                    }
+                    next_graph += 1;
+                    continue;
+                }
                 if let Some(binary) = plan.take_binary_input(object_index)? {
                     if kind != DirectKind::Boxed {
                         return Err(FragmentHeapCopyRejection::InvalidBinary);
@@ -19391,79 +19428,10 @@ fn initialize_fragment_copy_objects(
                         )?;
                         continue;
                     }
-                    PreparedFragmentDescriptor::CopiedHamt {
-                        descriptor,
-                        origins,
-                    } => {
-                        initialize_fragment_hamt_descriptor(
-                            draft,
-                            zero_based_slot,
-                            imported_ordinal,
-                            descriptor,
-                            copy_faults,
-                        )?;
-                        for pair in 0..origins {
-                            let offset = pair
-                                .checked_add(1)
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                            let slot = zero_based_slot
-                                .checked_add(offset)
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                            let PreparedFragmentDescriptor::CopiedMapOrigin(fields) =
-                                plan.take_descriptor_input(slot, descriptor_plan_base)?
-                            else {
-                                return Err(FragmentHeapCopyRejection::InvalidReference);
-                            };
-                            let children = [
-                                copied_map_field_word(fields[0], draft.core())?,
-                                copied_map_field_word(fields[1], draft.core())?,
-                            ];
-                            initialize_fragment_descriptor(
-                                draft,
-                                slot,
-                                imported_ordinal
-                                    .checked_add(offset)
-                                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                                ResidentDescriptorInput::MapOrigin(
-                                    ResidentMapOriginDescriptor::new(children),
-                                ),
-                                copy_faults,
-                            )?;
-                        }
-                        continue;
-                    }
                     prepared => prepared,
                 };
                 let record = match prepared {
                     PreparedFragmentDescriptor::Resident(record) => record,
-                    PreparedFragmentDescriptor::CopiedFlatMap(mut map) => {
-                        let child_count = map.fields.len();
-                        if child_count % 2 != 0 {
-                            return Err(FragmentHeapCopyRejection::InvalidReference);
-                        }
-                        for (index, field) in map.fields.iter().copied().enumerate() {
-                            map.destination_children
-                                .push(copied_map_field_word(field, draft.core())?);
-                            copy_faults.check(
-                                FragmentHeapCopyFaultPoint::AfterImportedFlatMapChild {
-                                    map: imported_ordinal,
-                                    child: index
-                                        .checked_add(1)
-                                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                                },
-                            )?;
-                        }
-                        let children = finish_exact_box(map.destination_children, child_count)
-                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                        ResidentDescriptorInput::FlatMap(
-                            ResidentFlatMapDescriptor::new(
-                                child_count / 2,
-                                FlatMapPhysicalOrder::CanonicalAtBuild,
-                                children,
-                            )
-                            .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
-                        )
-                    }
                     PreparedFragmentDescriptor::FlatMap(mut map) => {
                         let child_count = map.source_children.len();
                         // A message copy binds each key and value occurrence.
@@ -19589,9 +19557,7 @@ fn initialize_fragment_copy_objects(
                         })?;
                         ResidentDescriptorInput::Fun(descriptor)
                     }
-                    PreparedFragmentDescriptor::Hamt(_)
-                    | PreparedFragmentDescriptor::CopiedHamt { .. }
-                    | PreparedFragmentDescriptor::CopiedMapOrigin(_) => {
+                    PreparedFragmentDescriptor::Hamt(_) => {
                         return Err(FragmentHeapCopyRejection::InvalidReference);
                     }
                 };
@@ -19605,20 +19571,10 @@ fn initialize_fragment_copy_objects(
             }
         }
     }
-    Ok(())
-}
-
-fn copied_map_field_word(
-    field: PreparedCopiedMapField,
-    destination_base: &RegionSetCore,
-) -> Result<ExecutionWord, FragmentHeapCopyRejection> {
-    match field {
-        PreparedCopiedMapField::Inline(word) => Ok(word),
-        PreparedCopiedMapField::Placed { placement, reused } => {
-            fragment_placed_word(reused, placement, destination_base)
-        }
-        PreparedCopiedMapField::Source { .. } => Err(FragmentHeapCopyRejection::InvalidReference),
+    if next_graph != graph_words.len() {
+        return Err(FragmentHeapCopyRejection::InvalidReference);
     }
+    Ok(())
 }
 
 fn initialize_multi_fragment_starts(
@@ -20407,12 +20363,13 @@ fn detach_descriptor_plan(
             descriptor
                 .validate()
                 .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            let pair_count = descriptor.children.len() / 2;
             Ok(RegionSetDetachDescriptorPlan {
                 shape: FragmentObjectShape::FlatMap,
                 fragment_span: descriptor
                     .children
                     .len()
-                    .checked_add(1)
+                    .checked_add(if pair_count == 0 { 3 } else { 4 })
                     .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
                 manifest: None,
                 field_count: descriptor.children.len(),
@@ -21197,12 +21154,39 @@ fn seal_region_set_detach_borrowed_source(
             .checked_add(node.fragment_span)
             .ok_or(RegionSetFragmentDetachRejection::Capacity)
     })?;
-    let object_count = nodes.len();
-    let segment = SegmentId::new(1).expect("one is a valid Fragment segment");
     let resident = match source_view {
         RegionSetDetachSource::Resident(source) => Some(source),
         RegionSetDetachSource::Original(_) => None,
     };
+    let flat_key_tuples = match resident {
+        Some(source) => nodes.iter().try_fold(0_usize, |count, node| {
+            let RegionSetDetachCoordinate::Descriptor { slot_index, .. } = node.coordinate else {
+                return Ok(count);
+            };
+            if node.shape != FragmentObjectShape::FlatMap
+                || node.field_count == 0
+                || !matches!(&node.selection, RegionSetDetachSelection::Resident(_))
+            {
+                return Ok(count);
+            }
+            let (_, plan, _) = source
+                .record_pointer(slot_index)
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            if plan.kind == DescriptorRecordKind::ResidentFlatMap {
+                count
+                    .checked_add(1)
+                    .ok_or(RegionSetFragmentDetachRejection::Capacity)
+            } else {
+                Ok(count)
+            }
+        })?,
+        None => 0,
+    };
+    let object_count = nodes
+        .len()
+        .checked_add(flat_key_tuples)
+        .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+    let segment = SegmentId::new(1).expect("one is a valid Fragment segment");
     let selected_origins = match resident {
         Some(source) => {
             select_detach_literal_origins(source, &nodes, &index, copy_literals, faults)?
@@ -21757,20 +21741,53 @@ fn seal_region_set_detach_borrowed_source(
                         }
                     }
                     (FragmentObjectShape::FlatMap, DescriptorRecordKind::ResidentFlatMap) => {
-                        // SAFETY: the exact checked descriptor kind selects
-                        // one initialized FlatMap descriptor.
                         let descriptor = record.flat_map();
                         descriptor
                             .validate()
                             .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        let pair_count = descriptor.children.len() / 2;
                         words.push(
                             FragmentStorageWord::from_region_set_header(
                                 ObjectKind::FlatMap,
-                                u64::try_from(descriptor.children.len())
-                                    .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                                u64::try_from(
+                                    pair_count
+                                        .checked_add(2)
+                                        .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                                )
+                                .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
                             )
                             .map_err(RegionSetFragmentDetachRejection::Word)?,
                         );
+                        words.push(FragmentStorageWord::from_region_set_scalar(
+                            u64::try_from(pair_count)
+                                .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+                        ));
+                        let keys_offset = if pair_count == 0 {
+                            None
+                        } else {
+                            Some(
+                                node.offset
+                                    .get()
+                                    .checked_add(
+                                        u64::try_from(pair_count)
+                                            .map_err(|_| {
+                                                RegionSetFragmentDetachRejection::Capacity
+                                            })?
+                                            .checked_add(3)
+                                            .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                                    )
+                                    .and_then(|offset| WordOffset::new(offset).ok())
+                                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
+                            )
+                        };
+                        words.push(match keys_offset {
+                            Some(offset) => FragmentStorageWord::from_region_set_local(
+                                FragmentReferenceKind::Boxed,
+                                segment,
+                                offset,
+                            ),
+                            None => FragmentStorageWord::empty_tuple(),
+                        });
                         let one_based_slot = NonZeroU32::new(
                             u32::try_from(slot_index)
                                 .ok()
@@ -21778,23 +21795,42 @@ fn seal_region_set_detach_borrowed_source(
                                 .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
                         )
                         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
-                        for (child_index, child) in
-                            descriptor.children.slots.iter().copied().enumerate()
-                        {
-                            words.push(encode_detached_execution_word_with_occurrence(
-                                source,
-                                &nodes,
-                                &index,
-                                segment,
-                                child,
-                                RelocationWordLocation::DescriptorChild {
-                                    one_based_slot,
-                                    index: child_index,
-                                },
-                                literal_bindings
-                                    .as_ref()
-                                    .and_then(|bindings| bindings.child(node_ordinal, child_index)),
-                            )?);
+                        for key_or_value in [1, 0] {
+                            if key_or_value == 0 {
+                                if let Some(offset) = keys_offset {
+                                    starts.push(FragmentObjectStart::from_region_set_detach(
+                                        offset,
+                                        FragmentObjectShape::Tuple,
+                                    ));
+                                    words.push(
+                                        FragmentStorageWord::from_region_set_header(
+                                            ObjectKind::Tuple,
+                                            u64::try_from(pair_count).map_err(|_| {
+                                                RegionSetFragmentDetachRejection::Capacity
+                                            })?,
+                                        )
+                                        .map_err(RegionSetFragmentDetachRejection::Word)?,
+                                    );
+                                }
+                            }
+                            for pair in 0..pair_count {
+                                let child_index = pair * 2 + key_or_value;
+                                let child = descriptor.children.slots[child_index];
+                                words.push(encode_detached_execution_word_with_occurrence(
+                                    source,
+                                    &nodes,
+                                    &index,
+                                    segment,
+                                    child,
+                                    RelocationWordLocation::DescriptorChild {
+                                        one_based_slot,
+                                        index: child_index,
+                                    },
+                                    literal_bindings.as_ref().and_then(|bindings| {
+                                        bindings.child(node_ordinal, child_index)
+                                    }),
+                                )?);
+                            }
                         }
                     }
                     (

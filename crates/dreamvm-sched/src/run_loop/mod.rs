@@ -16221,17 +16221,27 @@ mod persistent_literal_birth_tests {
                     assert!(table.erase(OwnedTerm::portable_small(1).unwrap()).unwrap());
                     assert!(!before.as_ref().unwrap().persistent_literals_are_published());
                     let mut snapshotted = false;
-                    let _ = table
-                        .with_next_retired_value_target(
-                            || {
-                                let pids = scheduler.kernel.state().try_live_pids()?;
-                                assert_eq!(pids.contains(&pid), publish_before_retirement);
-                                snapshotted = true;
-                                Ok(pids)
-                            },
-                            |_, _, _| (), // Refusal leaves the original cursor unchanged.
-                        )
-                        .unwrap();
+                    let queue = scheduler.kernel.literal_release_queue.clone().unwrap();
+                    let _ =
+                        queue
+                            .with_next_target(
+                                || {
+                                    let targets = scheduler
+                                        .kernel
+                                        .state()
+                                        .try_snapshot_literal_release_targets()?;
+                                    assert_eq!(
+                                        targets.iter().any(|target| target.pid() == &pid),
+                                        publish_before_retirement,
+                                    );
+                                    snapshotted = true;
+                                    Ok(targets)
+                                },
+                                |_, _, _, _, _| {
+                                    dreamvm_process::RuntimeLiteralReleaseAttempt::Retry(())
+                                },
+                            )
+                            .unwrap();
                     assert!(snapshotted);
                     if !publish_before_retirement {
                         assert_eq!(

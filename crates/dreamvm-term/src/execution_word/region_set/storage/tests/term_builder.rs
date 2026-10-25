@@ -933,15 +933,19 @@ fn same_owner_message_conversion_copies_literal_area_label_independently() {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let (literal, _probe) = fragments.tuple_root(&[7, 9]);
-    let version =
+    let mutation =
         crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
             .put(
                 OwnedTerm::portable_small(1).unwrap(),
                 literal.into_persistent_term_owned().unwrap(),
             )
-            .unwrap()
-            .into_version()
             .unwrap();
+    let published_area = mutation
+        .candidate_literal_area()
+        .expect("the binding has an original literal area")
+        .clone();
+    published_area.enable_admission().unwrap();
+    let version = mutation.into_version().unwrap();
     let literal = version
         .lookup(OwnedTerm::portable_small(1).unwrap())
         .unwrap()
@@ -951,20 +955,8 @@ fn same_owner_message_conversion_copies_literal_area_label_independently() {
         |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
     )
     .unwrap();
-    let mut young = FreshDirectInput::empty();
-    young.capacity = 64;
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young,
-            old: FreshDirectInput::empty(),
-            resident_descriptors: Box::new([]),
-            hamt_descriptors: Box::new([]),
-            descriptor_capacity: 16,
-        },
-    )
-    .unwrap();
-    let root = owner
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported_root = owner
         .install_prepared_same_vm_owned_term_import_batch(
             &domain.lease,
             Box::new([]),
@@ -973,15 +965,30 @@ fn same_owner_message_conversion_copies_literal_area_label_independently() {
         )
         .unwrap()
         .exported_roots[0];
-    let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
-        panic!("the imported persistent literal must use a retained area");
-    };
     assert!(
         LiveB5Source::open_region_set_detach(&owner)
             .unwrap()
-            .literal_area_binding(reference, RelocationWordLocation::Root(0))
-            .is_ok()
+            .literal_origins
+            .iter()
+            .any(|origin| {
+                origin.word == imported_root && origin.origin.matches_literal_area(&published_area)
+            }),
+        "the imported root must retain the published literal area"
     );
+    let grown = owner
+        .grow_stopped_inner(
+            Some(&domain.lease),
+            Box::new([imported_root]),
+            B5Growth {
+                young_capacity: 64,
+                old_capacity: 0,
+                cold_capacity: 16,
+            },
+            RelocationFaultSelector::default(),
+        )
+        .unwrap_or_else(|failure| panic!("literal area capacity: {:?}", failure.rejection));
+    owner = grown.owner;
+    let root = grown.roots[0];
     let original = owner_projection_state(&owner);
     let mut commit = owner
         .with_prepared_same_owner_message_conversion(
@@ -1022,6 +1029,77 @@ fn same_owner_message_conversion_copies_literal_area_label_independently() {
 }
 
 #[test]
+fn same_owner_message_conversion_copies_activated_literal_label_independently() {
+    let domain = Domain::new();
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&EtfTerm::Tuple(vec![
+                EtfTerm::SmallInteger(7),
+                EtfTerm::SmallInteger(9),
+            ]))],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let mut young = FreshDirectInput::empty();
+    young.capacity = 64;
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 16,
+        },
+    )
+    .unwrap();
+    let root = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    assert!(matches!(root.decode(), Ok(DecodedExecutionWord::Direct(_))));
+    assert!(
+        LiveB5Source::open_region_set_detach(&owner)
+            .unwrap()
+            .literal_origins
+            .iter()
+            .any(|origin| origin.word == root)
+    );
+    let mut commit = owner
+        .with_prepared_same_owner_message_conversion(
+            &domain.lease,
+            root,
+            Some(root),
+            RegionSetFragmentInstallVHeapBase::default(),
+            |attempt| match attempt {
+                RegionSetSameOwnerMessageConversionAttempt::Fit(loan) => loan.commit().unwrap(),
+                RegionSetSameOwnerMessageConversionAttempt::NeedsInventory(_) => {
+                    panic!("one two-element label fits the explicit vacant tail")
+                }
+            },
+        )
+        .unwrap();
+    let outputs = commit.take_cohort_outputs().unwrap();
+    assert_eq!(outputs[0], root);
+    assert_ne!(outputs[1], root);
+    let mut first = ExecutionWord::non_value();
+    assert!(
+        owner
+            .project_owner_tuple_element_into(outputs[1], 0, &mut first)
+            .unwrap()
+    );
+    assert_eq!(first, ExecutionWord::small(7).unwrap());
+    owner.close();
+}
+
+#[test]
 fn same_owner_message_conversion_keeps_zero_word_cohort_without_carrier() {
     let domain = Domain::new();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -1046,7 +1124,10 @@ fn same_owner_message_conversion_keeps_zero_word_cohort_without_carrier() {
             },
         )
         .unwrap();
-    assert_eq!(commit.take_cohort_outputs().unwrap().as_ref(), &[root, root]);
+    assert_eq!(
+        commit.take_cohort_outputs().unwrap().as_ref(),
+        &[root, root]
+    );
     assert_eq!(owner_projection_state(&owner), before);
     owner.close();
 }
@@ -3116,7 +3197,7 @@ fn direct_ordered_atom_map_links_rewritten_aliases_and_rejects_faults_atomically
         )
         .unwrap();
     assert_eq!(commit.constructed_objects, 2);
-    assert_eq!(commit.constructed_words, 3);
+    assert_eq!(commit.constructed_words, 13);
     let source = LiveB5Source::open(&owner).unwrap();
     assert_eq!(source.descriptor.cold_len, 3);
     owner
@@ -3133,35 +3214,29 @@ fn direct_ordered_atom_map_links_rewritten_aliases_and_rejects_faults_atomically
             assert!(equal);
             aliases
                 .with_tuple_element(0, |map| {
-                    let DecodedExecutionWord::External(reference) = map.word.decode().unwrap()
-                    else {
-                        panic!("an ordered atom map is one resident descriptor");
-                    };
-                    let descriptor = owner
-                        .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
-                        .unwrap();
-                    let ResidentDescriptorView::FlatMap(map) =
-                        owner.project_descriptor(descriptor).unwrap()
-                    else {
-                        panic!("the ordered atom map uses the flat-map authority");
-                    };
-                    assert_eq!(map.pair_count, 3);
-                    assert_eq!(map.order, FlatMapPhysicalOrder::CanonicalAtBuild);
-                    assert_eq!(map.children.slots.len(), 6);
+                    let mut pairs = Vec::new();
+                    assert_eq!(
+                        map.visit_map_entries(|key, value| {
+                            pairs.push((key.execution_word(), value.execution_word()));
+                            true
+                        })
+                        .unwrap(),
+                        Some(3)
+                    );
                     for (index, name) in ["addr", "family", "protocol"].into_iter().enumerate() {
                         assert_eq!(
-                            map.children.slots[index * 2].decode().unwrap(),
+                            pairs[index].0.decode().unwrap(),
                             DecodedExecutionWord::Atom(
                                 atom_registry::intern_atom(&Atom::known(name)).index()
                             )
                         );
                     }
                     assert_eq!(
-                        map.children.slots[1].decode().unwrap(),
+                        pairs[0].1.decode().unwrap(),
                         DecodedExecutionWord::Small(17)
                     );
                     assert_eq!(
-                        map.children.slots[3],
+                        pairs[1].1,
                         commit.rewritten_existing_roots.as_ref().unwrap()[0]
                     );
                 })
@@ -3818,16 +3893,19 @@ fn copied_large_flat_map_uses_canonical_key_routes_and_repeated_edges() {
             plan,
         )
         .unwrap();
-    let source = LiveB5Source::open(&owner).unwrap();
-    let reference = match built.exported_root.decode().unwrap() {
-        DecodedExecutionWord::External(reference) => reference,
-        _ => panic!("the original builder publishes a map descriptor"),
-    };
-    let qualified =
-        LiveRegionSemanticSource::qualified_descriptor(&owner, &source, reference).unwrap();
-    assert_eq!(qualified.kind, DescriptorRecordKind::ResidentFlatMap);
     let actual = owner
         .with_term_ref(&domain.lease, built.exported_root, |value| {
+            let mut repeated_edges = true;
+            assert_eq!(
+                value
+                    .visit_map_entries(|key, map_value| {
+                        repeated_edges &= key.execution_word() == map_value.execution_word();
+                        true
+                    })
+                    .unwrap(),
+                Some(64)
+            );
+            assert!(repeated_edges);
             value.flat_copy_words()
         })
         .unwrap()
@@ -4169,9 +4247,37 @@ fn lexical_peer_message_copy_routes_large_flat_map_placement() {
         2 + 4 + 2 * 33,
         "HAMT routes change the map shell"
     );
+    let physical_words = 2 + 4 + 2 * 33;
+    let mut undersized = FreshDirectInput::empty();
+    undersized.capacity = 16;
+    let mut undersized_receiver = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: undersized,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 4,
+        },
+    )
+    .unwrap();
+    let original = owner_projection_state(&undersized_receiver);
+    undersized_receiver
+        .with_prepared_resident_message_copy(
+            &sender,
+            &domain.lease,
+            &[root],
+            base,
+            Some(RegionSetIncomingMessageAllocation::new(copied_words)),
+            |loan| assert!(loan.is_none(), "the physical tail must fit"),
+        )
+        .unwrap();
+    assert_eq!(original, owner_projection_state(&undersized_receiver));
+    undersized_receiver.close();
+
     for (free, expect_fragment) in [(copied_words, true), (copied_words + 1, false)] {
         let mut young = FreshDirectInput::empty();
-        young.capacity = 16;
+        young.capacity = physical_words;
         let mut receiver = RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
@@ -4341,9 +4447,9 @@ fn resource_magic_reference_produces_reference_class_and_recovers_same_vm() {
 
 /// A message holding leased binaries copies each window into the receiver with
 /// its own reference on the shared payload, charging OTP's sub-binary window and
-/// carrier reference. Two windows over one carrier keep the detached path.
+/// carrier reference, including when both occurrences name one source window.
 #[test]
-fn lexical_peer_message_copy_carries_distinct_leased_binaries() {
+fn lexical_peer_message_copy_carries_each_leased_binary_occurrence() {
     let domain = Domain::new();
     let first: Vec<u8> = (0..200u8).collect();
     let second: Vec<u8> = (0..150u8).rev().collect();
@@ -4414,32 +4520,90 @@ fn lexical_peer_message_copy_carries_distinct_leased_binaries() {
                 |loan| loan.map(|loan| loan.commit().unwrap()),
             )
             .unwrap();
-        if shared {
-            // One carrier, two windows: the same lease slot is named twice.
+        let mut commit = outcome.expect("each leased occurrence copies directly");
+        assert_eq!(commit.allocation_words, 3 + 8 + 8);
+        assert_eq!(commit.allocation_words as u64, copied_words);
+        let output = commit.take_cohort_outputs().unwrap()[0];
+        let mut fields = [ExecutionWord::nil(); 2];
+        for (element, expected) in [&first, if shared { &first } else { &second }]
+            .into_iter()
+            .enumerate()
+        {
             assert!(
-                outcome.is_none(),
-                "a repeated carrier keeps the detached path"
+                receiver
+                    .project_owner_tuple_element_into(output, element, &mut fields[element])
+                    .unwrap()
             );
-        } else {
-            let mut commit = outcome.expect("distinct carriers copy directly");
-            assert_eq!(commit.allocation_words, 3 + 8 + 8);
-            assert_eq!(commit.allocation_words as u64, copied_words);
-            let output = commit.take_cohort_outputs().unwrap()[0];
-            for (element, expected) in [&first, &second].into_iter().enumerate() {
-                let mut field = ExecutionWord::nil();
-                assert!(
-                    receiver
-                        .project_owner_tuple_element_into(output, element, &mut field)
-                        .unwrap()
-                );
-                let bytes = receiver
-                    .with_term_ref(&domain.lease, field, |term| term.as_binary_bytes())
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(&bytes, expected, "element {element}");
-            }
+            let bytes = receiver
+                .with_term_ref(&domain.lease, fields[element], |term| {
+                    term.as_binary_bytes()
+                })
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(&bytes, expected, "element {element}");
         }
+        assert_ne!(fields[0], fields[1], "each occurrence has its own window");
+        sender.close();
+        receiver.close();
+    }
+}
+
+#[test]
+fn lexical_peer_message_copy_reads_active_and_once_writable_windows() {
+    let domain = Domain::new();
+    let bytes = vec![0x5a; 100];
+    for pinned in [false, true] {
+        let (mut sender, active, leased) = active_writable_fixture(&domain, 128, &bytes, 800);
+        if pinned {
+            sender.pin_active_writable_slots(&[0]);
+        }
+        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        receiver = receiver
+            .grow_stopped_inner(
+                Some(&domain.lease),
+                Box::new([]),
+                B5Growth {
+                    young_capacity: 64,
+                    old_capacity: 0,
+                    cold_capacity: 16,
+                },
+                RelocationFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| panic!("receiver growth: {:?}", failure.rejection))
+            .owner;
+        let mut commit = receiver
+            .with_prepared_resident_message_copy(
+                &sender,
+                &domain.lease,
+                &[active, leased, active],
+                RegionSetFragmentInstallVHeapBase::default(),
+                None,
+                |loan| loan.map(|loan| loan.commit().unwrap()),
+            )
+            .unwrap()
+            .expect("each writable-history window copies directly");
+        assert_eq!(commit.allocation_words, 3 * 8);
+        let outputs = commit.take_cohort_outputs().unwrap();
+        assert_eq!(outputs.len(), 3);
+        assert_ne!(outputs[0], outputs[1]);
+        assert_ne!(outputs[0], outputs[2]);
+        assert_ne!(outputs[1], outputs[2]);
+        for (index, expected) in [&bytes[..], &bytes[1..], &bytes[..]]
+            .into_iter()
+            .enumerate()
+        {
+            let observed = receiver
+                .with_term_ref(&domain.lease, outputs[index], |term| term.as_binary_bytes())
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(&observed, expected, "window {index}, pinned {pinned}");
+        }
+        assert_eq!(
+            receiver.scan_binary_vheap(&outputs).unwrap().young_words,
+            3 * (bytes.len() / BEAM_WORD_BYTES)
+        );
         sender.close();
         receiver.close();
     }

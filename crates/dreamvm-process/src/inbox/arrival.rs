@@ -1022,10 +1022,7 @@ impl PreparedSameOwnerInboxArrival<'_> {
         } else {
             None
         };
-        let queued_fragment_span_count = self
-            .queued_fragment_span_count
-            .checked_add(1)
-            .ok_or(())?;
+        let queued_fragment_span_count = self.queued_fragment_span_count.checked_add(1).ok_or(())?;
         let additional = self.queued_fragment_spans.checked_add(1).ok_or(())?;
         self.matched_fragments
             .try_reserve(additional)
@@ -3691,6 +3688,7 @@ impl Inbox {
             row.fragment_words = 0;
             row.fragment_span = None;
         }
+        self.same_owner_latest_live_ordinal = Some(ordinal);
         arrival
     }
 
@@ -3769,10 +3767,26 @@ impl Inbox {
         &mut self,
         arrival: &SameOwnerInboxArrival,
     ) -> Option<PreparedSameOwnerInboxArrival<'_>> {
+        self.prepare_same_owner_arrival_install_with_pending_spans(arrival, 0)
+    }
+
+    #[doc(hidden)]
+    pub fn prepare_same_owner_arrival_install_with_pending_spans(
+        &mut self,
+        arrival: &SameOwnerInboxArrival,
+        pending_fragment_spans: usize,
+    ) -> Option<PreparedSameOwnerInboxArrival<'_>> {
         if !self.owns_same_owner_arrival(arrival) {
             return None;
         }
-        let queued_fragment_spans = self.literal_area_fragment_span_counts().0;
+        let queued_fragment_spans = self
+            .queued_fragment_span_count
+            .checked_add(pending_fragment_spans)?;
+        debug_assert_eq!(
+            self.literal_area_fragment_span_counts().0,
+            self.queued_fragment_span_count,
+            "the queued span aggregate follows every Inbox carrier"
+        );
         let Inbox {
             same_owner_arrivals,
             matched_fragments,
@@ -3819,7 +3833,11 @@ impl Inbox {
         if slot.generation != arrival.generation || slot.installed || slot.payload.is_none() {
             return false;
         }
+        let retired_latest = self.same_owner_latest_live_ordinal == Some(slot.ordinal);
         slot.payload = None;
+        if retired_latest {
+            self.refresh_same_owner_latest_live_ordinal();
+        }
         true
     }
 
@@ -3875,20 +3893,27 @@ impl Inbox {
 
     pub(super) fn retire_same_owner_arrival(&mut self, arrival: SameOwnerInboxArrival) {
         assert!(self.owns_same_owner_arrival(&arrival));
-        let (fragment_words, data_mode) = {
+        let (fragment_words, data_mode, retired_latest) = {
             let slot = self
                 .same_owner_arrivals
                 .get_mut(arrival.slot)
                 .expect("a copied publication retains its original receiver root slot");
             assert_eq!(slot.generation, arrival.generation);
             assert!(slot.installed && slot.payload.is_some());
-            let metadata = (slot.fragment_words, slot.data_mode);
+            let metadata = (
+                slot.fragment_words,
+                slot.data_mode,
+                self.same_owner_latest_live_ordinal == Some(slot.ordinal),
+            );
             slot.payload = None;
             slot.installed = false;
             slot.fragment_words = 0;
             slot.fragment_span = None;
             metadata
         };
+        if retired_latest {
+            self.refresh_same_owner_latest_live_ordinal();
+        }
         self.remove_queued_fragment_words(fragment_words, data_mode);
     }
 }
@@ -3897,6 +3922,63 @@ impl Inbox {
 mod monitor_cohort_tests {
     use super::*;
     use crate::ResidentOwner;
+
+    #[test]
+    fn same_owner_live_frontier_handles_reuse_and_out_of_order_retirement() {
+        let proof = dreamvm_term::execution_word_proof();
+        let from =
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system"));
+        let mut inbox = Inbox::new();
+        let (first, first_batch) = inbox
+            .prepare_same_owner_arrival(
+                proof.nil(),
+                false,
+                from.clone(),
+                InboxMessageDataMode::OnHeap,
+            )
+            .expect("the initial slot reserves its stable ordinal");
+        inbox.same_owner_arrivals[first.slot].installed = true;
+        inbox.retire_same_owner_arrival(first.clone());
+
+        let acceptance = inbox.message_queue_data_conversion_acceptance_frontier();
+        let marker = inbox
+            .try_prepare_message_queue_data_conversion_marker()
+            .expect("the marker has one preadmitted Inbox slot");
+        inbox.commit_message_queue_data_conversion_marker(marker);
+
+        let (reused, reused_batch) = inbox
+            .prepare_same_owner_arrival(
+                proof.nil(),
+                false,
+                from.clone(),
+                InboxMessageDataMode::OnHeap,
+            )
+            .expect("the retired physical slot is reused");
+        let (middle, middle_batch) = inbox
+            .prepare_same_owner_arrival(
+                proof.nil(),
+                false,
+                from.clone(),
+                InboxMessageDataMode::OnHeap,
+            )
+            .expect("another post-marker slot remains live");
+        let (latest, latest_batch) = inbox
+            .prepare_same_owner_arrival(proof.nil(), false, from, InboxMessageDataMode::OnHeap)
+            .expect("the latest post-marker slot remains live");
+        assert_eq!(first.slot, reused.slot);
+        for arrival in [&reused, &middle, &latest] {
+            inbox.same_owner_arrivals[arrival.slot].installed = true;
+        }
+        assert!(inbox.message_queue_data_conversion_has_following_otp_entry(acceptance));
+
+        inbox.retire_same_owner_arrival(reused);
+        assert!(inbox.message_queue_data_conversion_has_following_otp_entry(acceptance));
+        inbox.retire_same_owner_arrival(latest);
+        assert!(inbox.message_queue_data_conversion_has_following_otp_entry(acceptance));
+        inbox.retire_same_owner_arrival(middle);
+        assert!(!inbox.message_queue_data_conversion_has_following_otp_entry(acceptance));
+        drop((first_batch, reused_batch, middle_batch, latest_batch));
+    }
 
     #[test]
     fn quiet_direct_publication_locks_the_frontier_and_refuses_an_older_signal() {

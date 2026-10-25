@@ -4574,36 +4574,24 @@ impl RegionSetOwner {
                 let live = open_source.as_ref().ok_or_else(|| {
                     map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
                 })?;
-                let DecodedExecutionWord::External(external) = source.decode().map_err(|_| {
-                    map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentWord)
-                })?
+                let semantic = LiveRegionSemanticSource::from_open_source(self, live, source)
+                    .map_err(map_map_update_plan_rejection)?;
+                let SemanticValue::Object(LiveSemanticObject::Resident(map)) = semantic
+                    .root_value()
+                    .map_err(map_map_update_plan_rejection)?
                 else {
                     return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                 };
-                let reference =
-                    LiveRegionSemanticSource::qualified_descriptor(self, live, external)
-                        .map_err(map_map_update_plan_rejection)?;
-                if reference.kind != DescriptorRecordKind::ResidentFlatMap {
-                    return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
-                }
-                let ResidentDescriptorView::FlatMap(map) = self
-                    .project_descriptor_in_source(reference, Some(live))
-                    .map_err(|_| {
-                        map_map_update_plan_rejection(
-                            PersistentMapRejection::InvalidFragmentProjection,
-                        )
-                    })?
+                let SemanticObjectHeader::Map {
+                    pair_count: observed_pair_count,
+                    ..
+                } = semantic
+                    .object_header(LiveSemanticObject::Resident(map))
+                    .map_err(map_map_update_plan_rejection)?
                 else {
                     return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                 };
-                if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
-                    return Err(map_map_update_plan_rejection(
-                        PersistentMapRejection::SemanticContract {
-                            message: "live resident flat map is not canonical at build",
-                        },
-                    ));
-                }
-                if map.pair_count != *pair_count {
+                if observed_pair_count != *pair_count {
                     return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                 }
                 let value = matches!(
@@ -4613,15 +4601,16 @@ impl RegionSetOwner {
                         ..
                     }
                 );
-                let physical = pair
-                    .checked_mul(2)
-                    .and_then(|offset| offset.checked_add(usize::from(value)))
-                    .ok_or_else(|| {
+                let field = if value {
+                    pair_count.checked_add(*pair).ok_or_else(|| {
                         map_map_update_plan_rejection(PersistentMapRejection::CounterOverflow)
-                    })?;
-                map.children.slots.get(physical).copied().ok_or_else(|| {
-                    map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
-                })?
+                    })?
+                } else {
+                    *pair
+                };
+                semantic
+                    .resident_loader_field_word(map, field)
+                    .map_err(map_map_update_plan_rejection)?
             }
         };
         *placeholder = word;

@@ -1641,7 +1641,7 @@ impl<'area> LiteralAreaMapAllocationView<'area> {
         let words = area
             .object_words(root)
             .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
-        checked_literal_public_map_kind(area, root, words, location)
+        checked_literal_public_map_kind(root, words, location)
     }
 
     /// Classify a nested area object used in an ordinary PublicValue field.
@@ -1666,7 +1666,7 @@ impl<'area> LiteralAreaMapAllocationView<'area> {
         let words = area
             .object_words(root)
             .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
-        checked_literal_public_map_kind(area, root, words, location)
+        checked_literal_public_map_kind(root, words, location)
     }
 
     /// Qualify one exact public map root or private map link in an area.
@@ -1683,7 +1683,7 @@ impl<'area> LiteralAreaMapAllocationView<'area> {
         let words = area
             .object_words(root)
             .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
-        validate_literal_area_map_node(area, root, words, kind, location)?;
+        validate_literal_area_map_node(root, words, kind, location)?;
         Ok(Self {
             area,
             binding_slot: reference.owner_slot(),
@@ -1848,7 +1848,6 @@ impl<'area> LiteralAreaMapAllocationView<'area> {
 }
 
 fn checked_literal_public_map_kind(
-    area: &ResidentLiteralArea,
     root: ResolvedFragmentRoot,
     words: &[FragmentStorageWord],
     location: RelocationWordLocation,
@@ -1885,7 +1884,7 @@ fn checked_literal_public_map_kind(
         }
         _ => return Ok(None),
     };
-    validate_literal_area_map_node(area, root, words, kind, location)?;
+    validate_literal_area_map_node(root, words, kind, location)?;
     Ok(Some(kind))
 }
 
@@ -2191,6 +2190,13 @@ fn literal_area_private_link_kind(
     let root = area
         .resolve_external_root(reference)
         .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+    if !area
+        .fragment_storage()
+        .is_private_map_allocation(root)
+        .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
+    {
+        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+    }
     let words = area
         .object_words(root)
         .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
@@ -2255,7 +2261,6 @@ fn literal_area_private_link_kind(
 }
 
 fn validate_literal_area_map_node(
-    area: &ResidentLiteralArea,
     root: ResolvedFragmentRoot,
     words: &[FragmentStorageWord],
     kind: DirectMapAllocationKind,
@@ -2384,6 +2389,30 @@ fn validate_public_map_value(
             source.direct_coordinate(reference, location)?;
             Ok(())
         }
-        DecodedExecutionWord::External(reference) => source.validate_external(reference, location),
+        DecodedExecutionWord::External(reference) => {
+            source.validate_external(reference, location)?;
+            let index = usize::try_from(
+                reference
+                    .owner_slot()
+                    .checked_sub(1)
+                    .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?,
+            )
+            .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+            let (_, plan, _) = source.record_pointer(index)?;
+            if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+                let (_, area) = source.literal_area_binding(reference, location)?;
+                let root = area
+                    .resolve_external_root(reference)
+                    .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+                if area
+                    .fragment_storage()
+                    .is_private_map_allocation(root)
+                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
+                {
+                    return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                }
+            }
+            Ok(())
+        }
     }
 }

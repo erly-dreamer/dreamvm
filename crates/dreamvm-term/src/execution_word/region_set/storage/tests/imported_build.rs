@@ -4108,6 +4108,11 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
 #[test]
 fn activated_flat_literal_map_keeps_values_with_reordered_semantic_keys() {
     let domain = Domain::new();
+    // Establish the map-key order independently of ETF input order. The
+    // activation must carry each value with its key through that permutation.
+    for atom in ["alpha_literal_key", "mu_literal_key", "zeta_literal_key"] {
+        let _ = atom_registry::intern_atom(&Atom::known(atom));
+    }
     let map = EtfTerm::Map(vec![
         (
             EtfTerm::Atom(Atom::known("zeta_literal_key")),

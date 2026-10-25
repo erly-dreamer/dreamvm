@@ -1,11 +1,66 @@
 use super::*;
+use crate::InboxMessageDataMode;
 
-fn process_admission() -> ProcessAdmission {
+struct ProcessAdmissionFixture {
+    admission: ProcessAdmission,
+    _term_owner: dreamvm_term::TermDomainOwner,
+    _runtime_owner: dreamvm_term::VmIdentityRuntimeOwner,
+    _lease: SchedulerTermLease,
+}
+
+impl ProcessAdmissionFixture {
+    fn process_mut(&mut self) -> &mut Process {
+        self.admission.process_mut()
+    }
+}
+
+fn process_admission() -> ProcessAdmissionFixture {
     let domain = VmIdentityDomain::new();
     let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
-    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let (term_owner, lease) = runtime.claim_term_domain_owner().unwrap();
     let pid = domain.mint_pid(1, 0).unwrap();
-    Process::new_in_term_domain(domain, pid, SpawnOpts::default(), &lease).unwrap()
+    ProcessAdmissionFixture {
+        admission: Process::new_in_term_domain(domain, pid, SpawnOpts::default(), &lease).unwrap(),
+        _term_owner: term_owner,
+        _runtime_owner: runtime,
+        _lease: lease,
+    }
+}
+
+fn publish_priority_message(process: &mut Process, value: i64) -> dreamvm_term::ExecutionWord {
+    let message = dreamvm_term::execution_word_proof()
+        .small(value)
+        .expect("fixture small");
+    let reservation = process
+        .inbox
+        .reserve_message_insertion(crate::inbox::InboxMessageTokenPurpose::Preserve, true, 1)
+        .expect("the post-marker priority message reserves its lane position");
+    process
+        .inbox
+        .publish_reserved_messages(reservation, vec![message].into_boxed_slice());
+    message
+}
+
+fn push_priority_alias(process: &mut Process, publication_epoch: u64, value: i64) {
+    let alias = process
+        .identity_domain
+        .mint_ref([7, 0, 0])
+        .expect("fixture alias belongs to the process domain");
+    process.push_signal(Signal::AliasMsg {
+        alias,
+        from: dreamvm_resources::SelectedMessageFrom::Process(process.pid.clone()),
+        msg: ResidentSignalRoot::unpublished(
+            dreamvm_term::execution_word_proof()
+                .small(value)
+                .expect("fixture small"),
+        ),
+        token: ResidentInboxMsgToken::Undefined,
+        message_data: crate::signal_queue::ResidentSignalMessageData::empty(
+            InboxMessageDataMode::OnHeap,
+        ),
+        priority: true,
+        publication_epoch: core::num::NonZeroU64::new(publication_epoch),
+    });
 }
 
 fn conversion_raw_units_for_message_count(message_count: usize) -> u64 {
@@ -20,6 +75,7 @@ fn conversion_raw_units_for_message_count(message_count: usize) -> u64 {
         .prepare_message_queue_data_conversion()
         .expect("the marker and raw receipt are admitted together");
     process.commit_message_queue_data_conversion(prepared);
+    process.flags.message_queue_data_off_heap = true;
     process.begin_signal_invocation(Some(SignalInvocationLimit {
         preferred_reductions: 1_000,
         absolute_reductions: 1_000,
@@ -137,7 +193,10 @@ fn conversion_marker_stays_at_its_original_signal_position() {
     assert_eq!(process.inbox.signal_len(), 1);
     assert!(matches!(
         process.inbox.next_signal(false),
-        Some(Signal::Exit { reason: ExitReason::Normal, .. })
+        Some(Signal::Exit {
+            reason: ExitReason::Normal,
+            ..
+        })
     ));
 }
 
@@ -159,6 +218,217 @@ fn conversion_following_entry_uses_marker_position_and_acceptance_cutoff() {
 }
 
 #[test]
+fn conversion_following_priority_entry_stops_counting_after_removal() {
+    let mut admission = process_admission();
+    let process = admission.process_mut();
+
+    process
+        .inbox
+        .push_test_priority_message(dreamvm_term::execution_word_proof().nil());
+    let prepared = process
+        .prepare_message_queue_data_conversion()
+        .expect("the marker is preadmitted");
+    process.commit_message_queue_data_conversion(prepared);
+    process
+        .inbox
+        .push_test_priority_message(dreamvm_term::execution_word_proof().nil());
+    assert!(process.message_queue_data_conversion_has_following_entry());
+
+    let mut cursor = process.inbox.resident_mailbox_await_cursor().unwrap();
+    let prior = process
+        .inbox
+        .next_resident_mailbox_await_candidate(&mut cursor)
+        .unwrap()
+        .expect("the pre-marker priority message remains live");
+    process
+        .inbox
+        .advance_resident_mailbox_await_candidate(&mut cursor, &prior)
+        .unwrap();
+    let successor = process
+        .inbox
+        .next_resident_mailbox_await_candidate(&mut cursor)
+        .unwrap()
+        .expect("the post-marker priority message remains live");
+    process
+        .inbox
+        .claim_resident_mailbox_await_candidate(&successor)
+        .unwrap();
+    process
+        .inbox
+        .commit_resident_mailbox_await_candidate(successor);
+
+    assert!(!process.message_queue_data_conversion_has_following_entry());
+}
+
+#[test]
+fn conversion_priority_successor_uses_alias_source_order_and_live_maximum() {
+    let mut admission = process_admission();
+    let process = admission.process_mut();
+    push_priority_alias(process, 1, 10);
+
+    let prepared = process
+        .prepare_message_queue_data_conversion()
+        .expect("the conversion captures the alias's original arrival epoch");
+    process.commit_message_queue_data_conversion(prepared);
+    assert!(!process.message_queue_data_conversion_has_following_entry());
+
+    // This real lane publication is after the conversion marker. The earlier
+    // alias folds only after it, so the priority lane tail is not the greatest
+    // live source position.
+    let later_message = publish_priority_message(process, 20);
+    let ResidentSignalFoldAdmission::Accepted(request) =
+        process.admit_next_resident_signal_fold(false)
+    else {
+        panic!("the original alias signal remains at the conversion marker's prefix");
+    };
+    process
+        .publish_resident_alias_signal_fold(request, true)
+        .expect("the resident alias folds into the priority lane");
+    assert!(process.message_queue_data_conversion_has_following_entry());
+
+    let mut cursor = process.inbox.resident_mailbox_await_cursor().unwrap();
+    loop {
+        let later = process
+            .inbox
+            .next_resident_mailbox_await_candidate(&mut cursor)
+            .unwrap()
+            .expect("the post-marker priority publication remains live");
+        let is_later = process
+            .inbox
+            .with_resident_mailbox_await_candidate_words(&later, |term, _| term == later_message)
+            .unwrap();
+        if is_later {
+            process
+                .inbox
+                .claim_resident_mailbox_await_candidate(&later)
+                .unwrap();
+            process.inbox.commit_resident_mailbox_await_candidate(later);
+            break;
+        }
+        process
+            .inbox
+            .advance_resident_mailbox_await_candidate(&mut cursor, &later)
+            .unwrap();
+    }
+
+    assert!(
+        !process.message_queue_data_conversion_has_following_entry(),
+        "the folded pre-marker alias alone is not an ADJ_MSGQ successor"
+    );
+}
+
+#[test]
+fn conversion_same_owner_successor_tracks_slot_reuse_and_out_of_order_retirement() {
+    let mut admission = process_admission();
+    let process = admission.process_mut();
+    let proof = dreamvm_term::execution_word_proof();
+    let from = dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system"));
+    let (cancelled, cancelled_batch) = process
+        .inbox
+        .prepare_same_owner_arrival(
+            proof.nil(),
+            false,
+            from.clone(),
+            InboxMessageDataMode::OnHeap,
+        )
+        .expect("the pre-marker same-owner slot is admitted");
+    assert!(process.inbox.cancel_same_owner_arrival(&cancelled));
+    drop(cancelled_batch);
+
+    let prepared = process
+        .prepare_message_queue_data_conversion()
+        .expect("the marker captures the accepted same-owner prefix");
+    process.commit_message_queue_data_conversion(prepared);
+    let (reused, reused_batch) = process
+        .inbox
+        .prepare_same_owner_arrival(
+            proof.nil(),
+            false,
+            from.clone(),
+            InboxMessageDataMode::OnHeap,
+        )
+        .expect("the retired slot is reused for a later arrival");
+    let (middle, middle_batch) = process
+        .inbox
+        .prepare_same_owner_arrival(
+            proof.nil(),
+            false,
+            from.clone(),
+            InboxMessageDataMode::OnHeap,
+        )
+        .expect("a second post-marker arrival remains independently live");
+    let (latest, latest_batch) = process
+        .inbox
+        .prepare_same_owner_arrival(proof.nil(), false, from, InboxMessageDataMode::OnHeap)
+        .expect("the newest post-marker arrival remains independently live");
+    assert!(process.message_queue_data_conversion_has_following_entry());
+
+    assert!(process.inbox.cancel_same_owner_arrival(&reused));
+    assert!(process.message_queue_data_conversion_has_following_entry());
+    assert!(process.inbox.cancel_same_owner_arrival(&latest));
+    assert!(process.message_queue_data_conversion_has_following_entry());
+    assert!(process.inbox.cancel_same_owner_arrival(&middle));
+    assert!(!process.message_queue_data_conversion_has_following_entry());
+    drop((reused_batch, middle_batch, latest_batch));
+}
+
+#[test]
+fn conversion_scan_skips_reused_slot_beyond_frontier_before_live_later_slot() {
+    let mut admission = process_admission();
+    let process = admission.process_mut();
+    let proof = dreamvm_term::execution_word_proof();
+    let from = dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system"));
+    let (retired, retired_batch) = process
+        .inbox
+        .prepare_same_owner_arrival(
+            proof.nil(),
+            false,
+            from.clone(),
+            InboxMessageDataMode::OnHeap,
+        )
+        .expect("the first same-owner slot is admitted");
+    let (live, live_batch) = process
+        .inbox
+        .prepare_same_owner_arrival(
+            proof.nil(),
+            false,
+            from.clone(),
+            InboxMessageDataMode::OnHeap,
+        )
+        .expect("the later physical slot is admitted before the conversion");
+    let frontier = process.inbox.literal_release_message_frontier();
+    assert_eq!(frontier[0].unwrap().sequence(), 1);
+
+    let prepared = process
+        .prepare_message_queue_data_conversion()
+        .expect("the conversion marker captures the current message prefix");
+    process.commit_message_queue_data_conversion(prepared);
+
+    assert!(process.inbox.cancel_same_owner_arrival(&retired));
+    drop(retired_batch);
+    let (reused, reused_batch) = process
+        .inbox
+        .prepare_same_owner_arrival(proof.nil(), false, from, InboxMessageDataMode::OnHeap)
+        .expect("the first physical slot is reused after the conversion frontier");
+    assert!(process.message_queue_data_conversion_has_following_entry());
+
+    let candidate = process
+        .inbox
+        .next_message_queue_conversion_candidate_from_positions(frontier, [None; 3], [0; 3])
+        .expect("the still-live row beyond the reused slot remains in the frozen prefix");
+    assert_eq!(
+        candidate.lane(),
+        dreamvm_term::RegionSetLiteralMessageLane::SameOwner
+    );
+    assert_eq!(candidate.row_index, 1);
+    assert_eq!(
+        candidate.ordinal().sequence(),
+        frontier[0].unwrap().sequence()
+    );
+    drop((live, live_batch, reused, reused_batch));
+}
+
+#[test]
 fn conversion_following_entry_ignores_prior_lane_rows_and_internal_markers() {
     let mut admission = process_admission();
     let process = admission.process_mut();
@@ -172,7 +442,9 @@ fn conversion_following_entry_ignores_prior_lane_rows_and_internal_markers() {
         .prepare_message_queue_data_conversion()
         .expect("the marker is preadmitted");
     process.commit_message_queue_data_conversion(prepared);
-    process.inbox.push_signal(Signal::LiteralReleaseContinuation);
+    process
+        .inbox
+        .push_signal(Signal::LiteralReleaseContinuation);
     assert!(!process.message_queue_data_conversion_has_following_entry());
 
     let pid = process.identity_domain.mint_pid(3, 0).unwrap();
@@ -199,6 +471,7 @@ fn adjustment_physical_retry_keeps_one_entry_and_message_cadence() {
         .prepare_message_queue_data_conversion()
         .expect("the marker and raw receipt are admitted together");
     process.commit_message_queue_data_conversion(prepared);
+    process.flags.message_queue_data_off_heap = true;
     process.begin_signal_invocation(Some(SignalInvocationLimit {
         preferred_reductions: 10,
         absolute_reductions: 10,
@@ -268,6 +541,7 @@ fn adjustment_true_budget_yield_reopens_with_fresh_handler_cadence() {
         .prepare_message_queue_data_conversion()
         .expect("the marker and raw receipt are admitted together");
     process.commit_message_queue_data_conversion(prepared);
+    process.flags.message_queue_data_off_heap = true;
     let limit = SignalInvocationLimit {
         preferred_reductions: 1,
         absolute_reductions: 1,

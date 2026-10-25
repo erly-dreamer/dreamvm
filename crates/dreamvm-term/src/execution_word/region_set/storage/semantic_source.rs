@@ -1828,54 +1828,66 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
             .decode_execution()
             .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
-        let key_tuple_arity = match key_tuple_word
-            .decode()
-            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
-        {
-            DecodedExecutionWord::EmptyTuple => 0,
-            DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Boxed => {
-                let (keys_space, keys_start, _) = self
-                    .source
-                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                if self
-                    .source
-                    .start(keys_space, keys_start)
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
-                    != DirectStartShape::Boxed
-                {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                }
-                let keys_header = Self::direct_header(&self.source, keys_space, keys_start)?;
-                if keys_header.kind() != ObjectKind::Tuple {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                }
-                usize::try_from(keys_header.payload_words())
-                    .map_err(|_| PersistentMapRejection::CounterOverflow)?
-            }
-            DecodedExecutionWord::External(reference)
-                if reference.kind() == ExternalKind::Boxed =>
-            {
-                let (_, area) = self
-                    .source
-                    .literal_area_binding(reference, RelocationWordLocation::Root(0))
-                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                let root = area
-                    .resolve_external_root(reference)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                if root.shape() != FragmentObjectShape::Tuple {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                }
-                area.object_words(root)
-                    .and_then(|words| words.len().checked_sub(1))
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-            }
-            _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
-        };
-        if key_tuple_arity != pair_count {
+        if Self::direct_flat_map_keys_tuple_arity(&self.source, key_tuple_word)? != pair_count {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
         Ok(pair_count)
+    }
+
+    pub(super) fn direct_flat_map_keys_tuple_arity(
+        source: &LiveB5Source<'_>,
+        key_tuple_word: ExecutionWord,
+    ) -> Result<usize, PersistentMapRejection> {
+        Ok(
+            match key_tuple_word
+                .decode()
+                .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+            {
+                DecodedExecutionWord::EmptyTuple => 0,
+                DecodedExecutionWord::Direct(reference)
+                    if reference.kind() == DirectKind::Boxed =>
+                {
+                    let (keys_space, keys_start, _) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                    if source
+                        .start(keys_space, keys_start)
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                        != DirectStartShape::Boxed
+                    {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    }
+                    let keys_header = Self::direct_header(source, keys_space, keys_start)?;
+                    if keys_header.kind() != ObjectKind::Tuple {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    }
+                    usize::try_from(keys_header.payload_words())
+                        .map_err(|_| PersistentMapRejection::CounterOverflow)?
+                }
+                DecodedExecutionWord::External(reference)
+                    if reference.kind() == ExternalKind::Boxed =>
+                {
+                    let (_, area) = source
+                        .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                    let root = area
+                        .resolve_external_root(reference)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    if root.shape() != FragmentObjectShape::Tuple
+                        || area
+                            .fragment_storage()
+                            .is_private_map_allocation(root)
+                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                    {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    }
+                    area.object_words(root)
+                        .and_then(|words| words.len().checked_sub(1))
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                }
+                _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
+            },
+        )
     }
 
     fn direct_flat_map_field_word(
@@ -2904,7 +2916,29 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                     .map_value_import_at(semantic_root, object, pair)
                     .map(PreparedGetMapElementsValueSelection::Imported)
             }
-            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+            LiveSemanticObject::Resident(object) => {
+                let SemanticObjectHeader::Map {
+                    pair_count: observed_pair_count,
+                    ..
+                } = self.source.resident_object_header(object)?
+                else {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                };
+                if observed_pair_count != pair_count || pair >= pair_count {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                let value_field = pair_count
+                    .checked_add(pair)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                let word = self.source.resident_field_word(object, value_field)?;
+                let pin = self
+                    .source
+                    .owner
+                    .with_owner_term_ref(word, |term| term.pin())
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                Ok(PreparedGetMapElementsValueSelection::Resident(pin))
+            }
         }
     }
 }

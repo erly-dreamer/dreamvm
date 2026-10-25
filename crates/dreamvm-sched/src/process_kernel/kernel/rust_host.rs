@@ -723,8 +723,10 @@ impl ProcessKernel {
                 }
 
                 let destination = process.pid.clone();
-                let incoming_message_allocation = heap_scope
-                    .incoming_message_allocation(!process.effective_message_queue_data_off_heap(), 0);
+                let incoming_message_allocation = heap_scope.incoming_message_allocation(
+                    !process.effective_message_queue_data_off_heap(),
+                    0,
+                );
                 let plan = RootCountPlan::rust_host(process);
                 let authorities = RustHostResidentRootAuthorities {
                     state: state_roots,
@@ -3681,6 +3683,9 @@ impl ProcessKernel {
                     Err(failure) => return Some(Err(failure)),
                 }
             };
+            process
+                .inbox
+                .collection_completed(process.flags.message_queue_data_off_heap);
             let _ = process.take_gc_request();
             if literal_release {
                 process.set_persistent_literal_release_native_phase(
@@ -3839,7 +3844,7 @@ impl ProcessKernel {
                         min_heap_size,
                         dreamvm_gc::ProcessRegionCollectionCapacity::default(),
                         |admission| {
-                            let (roots, zero) = admit_native_selected_process_roots(
+                            let (roots, zero, refresh) = admit_native_selected_process_roots(
                                 process,
                                 state.gc_root_authorities(),
                                 store,
@@ -3847,11 +3852,7 @@ impl ProcessKernel {
                                 admission,
                             )?;
                             zero_roots = Some(zero);
-                            Ok::<_, NativeSelectedRootAdmissionFailure>((
-                                roots,
-                                dreamvm_gc::ProcessRegionPostCollection::none(),
-                                None,
-                            ))
+                            Ok::<_, NativeSelectedRootAdmissionFailure>((roots, refresh, None))
                         },
                     );
                     match commit {
@@ -3866,6 +3867,9 @@ impl ProcessKernel {
                         Err(failure) => return Some(Err(failure)),
                     }
                 };
+                process
+                    .inbox
+                    .collection_completed(process.flags.message_queue_data_off_heap);
                 let _ = process.take_gc_request();
                 let observation = heap.observation();
                 let max_heap = process.flags.max_heap_size.and_then(|limit| {

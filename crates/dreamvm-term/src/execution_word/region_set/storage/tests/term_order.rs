@@ -564,12 +564,11 @@ fn borrowed_order_wide_native_flat_and_store_maps_keep_name_order() {
             |left, right| {
                 let source = left.semantic_source().unwrap();
                 let SemanticValue::Object(LiveSemanticObject::Resident(
-                    LiveResidentSemanticObject::Descriptor(reference),
+                    LiveResidentSemanticObject::Direct { .. },
                 )) = source.root_value().unwrap()
                 else {
-                    panic!("native map remains a resident descriptor");
+                    panic!("native Flat map is read from its direct allocation");
                 };
-                assert_eq!(reference.kind, DescriptorRecordKind::ResidentFlatMap);
                 assert_eq!(left.total_cmp(&right), Ok(Less));
                 assert_eq!(left.arithmetic_cmp(&right), Ok(Equal));
                 assert_eq!(right.arithmetic_cmp(&left), Ok(Equal));

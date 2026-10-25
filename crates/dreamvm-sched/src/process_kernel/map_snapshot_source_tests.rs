@@ -3,6 +3,36 @@ use super::*;
 use dreamvm_term::PreparedMapUpdateSourceKind as Kind;
 use std::time::{Duration, Instant};
 
+fn snapshot_dictionary_words(
+    heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+    dictionary: &dreamvm_term::ResidentProcessDictionary,
+) -> (ExecutionWord, ExecutionWord) {
+    let source_key = heap
+        .atom(&dreamvm_term::atom_registry::intern_atom(
+            &erly_symbols::Atom::known("snapshot_source"),
+        ))
+        .unwrap();
+    let stage_key = heap
+        .atom(&dreamvm_term::atom_registry::intern_atom(
+            &erly_symbols::Atom::known("snapshot_stage"),
+        ))
+        .unwrap();
+    let mut source = None;
+    let mut stage = None;
+    heap.visit_process_dictionary_pairs(dictionary, |_, key, value| {
+        if key == source_key {
+            assert!(source.replace(value).is_none());
+        } else if key == stage_key {
+            assert!(stage.replace(value).is_none());
+        } else {
+            panic!("the proof fixture retains only its source and stage keys");
+        }
+        Ok::<_, core::convert::Infallible>(())
+    })
+    .unwrap();
+    (source.unwrap(), stage.unwrap())
+}
+
 fn classify(kernel: &mut ProcessKernel, pid: &DreamPid) -> Option<(Kind, i64)> {
     let (state, residents, _absence) = kernel.split_resident_gc_owner(pid).unwrap();
     let mut lease = residents.lease_pid(pid).unwrap().unwrap();
@@ -13,15 +43,16 @@ fn classify(kernel: &mut ProcessKernel, pid: &DreamPid) -> Option<(Kind, i64)> {
             if dictionary.is_empty() {
                 return None;
             }
-            // proof/3 is a plain BEAM entry. It inserts these two entries in order;
-            // later updates preserve their existing seats. No word leaves the loan.
+            // The fixture's keys identify these values independently of the
+            // dictionary's hash-bucket presentation order.
             assert_eq!(dictionary.len(), 2);
+            let (source, stage) = snapshot_dictionary_words(&mut heap, dictionary);
             let terms = dreamvm_process::ProcessTermContext::new(&mut heap);
             let kind = terms
-                .map_update_source_kind(state.term_domain_lease(), dictionary[0].1)
+                .map_update_source_kind(state.term_domain_lease(), source)
                 .unwrap();
             let stage = terms
-                .owner_lexical_small(dictionary[1].1)
+                .owner_lexical_small(stage)
                 .unwrap()
                 .expect("the real fixture stage is a small integer");
             Some((kind, stage))
@@ -114,10 +145,11 @@ fn check_partition_and_appends(
             let (task, mut heap, _store, _resident) = scope.into_parts();
             let dictionary = task.interp.process_dictionary_for_home();
             assert_eq!(dictionary.len(), 2);
+            let (source, _) = snapshot_dictionary_words(&mut heap, dictionary);
             let terms = dreamvm_process::ProcessTermContext::new(&mut heap);
             let mut partition = None;
             terms
-                .with_term_ref(dictionary[0].1, &mut |map| {
+                .with_term_ref(source, &mut |map| {
                     partition = map.snapshot_store_partition().unwrap();
                     let dreamvm_term::RegionSetBoundedMapProjection::Pairs(pairs) =
                         map.bounded_map_pairs(size, 0).unwrap()

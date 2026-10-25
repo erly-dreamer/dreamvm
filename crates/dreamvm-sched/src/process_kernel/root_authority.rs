@@ -2,6 +2,11 @@
 
 use crate::process_kernel::*;
 
+#[cfg(not(feature = "beam"))]
+use allocator_api2::vec::Vec as AllocatorVec;
+#[cfg(not(feature = "beam"))]
+use dreamvm_alloc::capture_allocator;
+
 /// Lifetime-bound proof that no opaque native execution owner is resident.
 ///
 /// The shared registry borrows prevent either registry from changing between
@@ -161,6 +166,7 @@ pub(crate) fn admit_native_selected_process_roots<'roots, 'owner>(
     (
         dreamvm_gc::Rootset<'roots>,
         NativeSelectedZeroRoots<'roots, 'owner>,
+        dreamvm_gc::ProcessRegionPostCollection<'roots>,
     ),
     NativeSelectedRootAdmissionFailure,
 > {
@@ -177,6 +183,40 @@ pub(crate) fn admit_native_selected_process_roots<'roots, 'owner>(
         0
     );
     let expected = counts.total();
+    let (fragment_count, matched_fragment_count) = process.literal_area_fragment_span_counts();
+    let carrier_count = fragment_count
+        .checked_sub(matched_fragment_count)
+        .ok_or(NativeSelectedRootAdmissionFailure::Inventory)?;
+    let retain_off_heap_messages = process.flags.message_queue_data_off_heap;
+    const CARRIER_ROLES: [dreamvm_process::ProcessExecutionRootKind; 7] = [
+        dreamvm_process::ProcessExecutionRootKind::InboxMessage,
+        dreamvm_process::ProcessExecutionRootKind::InboxSeqTraceLabel,
+        dreamvm_process::ProcessExecutionRootKind::InboxSignalAliasMessage,
+        dreamvm_process::ProcessExecutionRootKind::InboxSignalAliasSeqTraceLabel,
+        dreamvm_process::ProcessExecutionRootKind::InboxSignalSeqTraceLabel,
+        dreamvm_process::ProcessExecutionRootKind::DeferredMessage,
+        dreamvm_process::ProcessExecutionRootKind::ResidentSignalFold,
+    ];
+    let mut carrier_root_positions = (carrier_count != 0)
+        .then(|| core::array::from_fn::<_, 7, _>(|index| (CARRIER_ROLES[index], Vec::new())));
+    if let Some(positions) = carrier_root_positions.as_mut() {
+        for (kind, roots) in positions {
+            let count = counts.get(*kind);
+            roots
+                .try_reserve_exact(count)
+                .map_err(|_| NativeSelectedRootAdmissionFailure::Allocation)?;
+            if roots.capacity() < count {
+                return Err(NativeSelectedRootAdmissionFailure::Inventory);
+            }
+        }
+    }
+    let mut fragments = AllocatorVec::new_in(capture_allocator());
+    fragments
+        .try_reserve_exact(carrier_count)
+        .map_err(|_| NativeSelectedRootAdmissionFailure::Allocation)?;
+    if fragments.capacity() < carrier_count {
+        return Err(NativeSelectedRootAdmissionFailure::Inventory);
+    }
     let mut slots = Vec::new();
     slots
         .try_reserve_exact(expected)
@@ -185,18 +225,183 @@ pub(crate) fn admit_native_selected_process_roots<'roots, 'owner>(
         return Err(NativeSelectedRootAdmissionFailure::Inventory);
     }
     let mut rejection = None;
-    let census = process.visit_execution_roots_mut(|_, slot| {
-        if let Err(failure) = admission.admit(*slot) {
-            rejection.get_or_insert(failure);
-        }
-        slots.push(Some(slot));
-    });
+    let census = process
+        .visit_execution_roots_with_message_trace_pairs_and_literal_message_carriers_mut(
+            |kind, slot| {
+                if let Some(positions) = carrier_root_positions.as_mut()
+                    && let Some((_, roots)) = positions.iter_mut().find(|(role, _)| *role == kind)
+                {
+                    roots.push(slots.len());
+                }
+                if let Err(failure) = admission.admit(*slot) {
+                    rejection.get_or_insert(failure);
+                }
+                slots.push(Some(slot));
+            },
+            |_, _, _, _, _, _, _| {},
+            |carrier| {
+                use dreamvm_gc::ProcessRegionQueuedFragmentKind as Kind;
+                use dreamvm_process::InboxLiteralMessageCarrier as Carrier;
+                let (
+                    kind,
+                    payload_root_ordinal,
+                    label_root_ordinal,
+                    fragment_span,
+                    fragment_words,
+                    off_heap,
+                    message_ordinal,
+                ) = match carrier {
+                    Carrier::Message {
+                        ordinal,
+                        payload_root_index,
+                        label_root_index,
+                        fragment_span,
+                        fragment_words,
+                        data_mode,
+                        ..
+                    } => (
+                        Kind::Message,
+                        payload_root_index,
+                        label_root_index,
+                        fragment_span,
+                        fragment_words,
+                        data_mode.is_off_heap(),
+                        Some(ordinal),
+                    ),
+                    Carrier::AliasSignal {
+                        payload_root_index,
+                        label_root_index,
+                        fragment_span,
+                        fragment_words,
+                        data_mode,
+                        ..
+                    } => (
+                        Kind::AliasSignal,
+                        payload_root_index,
+                        label_root_index,
+                        fragment_span,
+                        fragment_words,
+                        data_mode.is_off_heap(),
+                        None,
+                    ),
+                    Carrier::DeferredSignal {
+                        payload_root_index,
+                        label_root_index,
+                        fragment_span,
+                        fragment_words,
+                        data_mode,
+                        ..
+                    } => (
+                        Kind::DeferredSignal,
+                        payload_root_index.unwrap_or(usize::MAX),
+                        label_root_index,
+                        fragment_span,
+                        fragment_words,
+                        data_mode.is_off_heap(),
+                        None,
+                    ),
+                    Carrier::FoldedAliasSignal {
+                        payload_root_index,
+                        label_root_index,
+                        fragment_span,
+                        fragment_words,
+                        data_mode,
+                        ..
+                    } => (
+                        Kind::FoldedAliasSignal,
+                        payload_root_index,
+                        label_root_index,
+                        fragment_span,
+                        fragment_words,
+                        data_mode.is_off_heap(),
+                        None,
+                    ),
+                    Carrier::MatchedFragment { .. } => return,
+                };
+                if *fragment_words != 0 || fragment_span.is_some() {
+                    assert!(
+                        fragments.len() < fragments.capacity(),
+                        "the exact fragment census preadmits every carrier"
+                    );
+                    fragments.push(dreamvm_gc::ProcessRegionQueuedFragment {
+                        kind,
+                        source: fragment_span.as_mut(),
+                        fragment_words: *fragment_words as usize,
+                        message_ordinal,
+                        payload_root_ordinal,
+                        label_root_ordinal,
+                        off_heap,
+                    });
+                }
+            },
+        );
     if let Some(rejection) = rejection {
         return Err(NativeSelectedRootAdmissionFailure::Root(rejection));
     }
     if slots.len() != expected {
         return Err(NativeSelectedRootAdmissionFailure::Inventory);
     }
+    if fragments.len() != carrier_count || census.matched_fragment_count() != matched_fragment_count
+    {
+        return Err(NativeSelectedRootAdmissionFailure::Inventory);
+    }
+    let mut placements = None;
+    if !fragments.is_empty() {
+        let positions = carrier_root_positions
+            .as_ref()
+            .ok_or(NativeSelectedRootAdmissionFailure::Inventory)?;
+        let lookup = |kind, ordinal| {
+            positions
+                .iter()
+                .find(|(role, _)| *role == kind)
+                .and_then(|(_, roots)| roots.get(ordinal))
+                .copied()
+                .ok_or(NativeSelectedRootAdmissionFailure::Inventory)
+        };
+        let mut root_placements = AllocatorVec::new_in(capture_allocator());
+        root_placements
+            .try_reserve_exact(expected)
+            .map_err(|_| NativeSelectedRootAdmissionFailure::Allocation)?;
+        if root_placements.capacity() < expected {
+            return Err(NativeSelectedRootAdmissionFailure::Inventory);
+        }
+        root_placements.resize(expected, dreamvm_term::RegionSetHeapRootPlacement::Ordinary);
+        for fragment in &mut fragments {
+            use dreamvm_gc::ProcessRegionQueuedFragmentKind as Kind;
+            use dreamvm_process::ProcessExecutionRootKind as Role;
+            let (payload_role, label_role) = match fragment.kind {
+                Kind::Message => (Role::InboxMessage, Role::InboxSeqTraceLabel),
+                Kind::AliasSignal => (
+                    Role::InboxSignalAliasMessage,
+                    Role::InboxSignalAliasSeqTraceLabel,
+                ),
+                Kind::DeferredSignal => (Role::DeferredMessage, Role::InboxSignalSeqTraceLabel),
+                Kind::FoldedAliasSignal => (Role::ResidentSignalFold, Role::ResidentSignalFold),
+            };
+            fragment.payload_root_ordinal = lookup(payload_role, fragment.payload_root_ordinal)?;
+            if let Some(label) = &mut fragment.label_root_ordinal {
+                *label = lookup(label_role, *label)?;
+            }
+            let retained =
+                fragment.kind != Kind::Message || (retain_off_heap_messages && fragment.off_heap);
+            let placement = if retained {
+                dreamvm_term::RegionSetHeapRootPlacement::OffHeap
+            } else {
+                dreamvm_term::RegionSetHeapRootPlacement::OnHeapFragment
+            };
+            root_placements[fragment.payload_root_ordinal] = placement;
+            if let Some(label) = fragment.label_root_ordinal {
+                root_placements[label] = placement;
+            }
+        }
+        placements = Some(root_placements);
+    }
+    fragments.retain(|fragment| {
+        fragment.kind != dreamvm_gc::ProcessRegionQueuedFragmentKind::Message
+            || (retain_off_heap_messages && fragment.off_heap)
+    });
+    let refresh = dreamvm_gc::ProcessRegionPostCollection::none()
+        .with_queued_fragments(fragments, placements);
     let roots = dreamvm_gc::Rootset::from_complete_slots(slots)
         .ok_or(NativeSelectedRootAdmissionFailure::Inventory)?;
     let (detached, distribution, timers) = state.into_parts();
@@ -209,7 +414,7 @@ pub(crate) fn admit_native_selected_process_roots<'roots, 'owner>(
         census,
     };
     zero.retain();
-    Ok((roots, zero))
+    Ok((roots, zero, refresh))
 }
 
 /// Proof that a taskless process has no opaque native execution owner.

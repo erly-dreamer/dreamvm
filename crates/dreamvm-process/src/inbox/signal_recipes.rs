@@ -493,6 +493,7 @@ impl PreparedOneRootSignal {
                     crate::inbox::InboxMessageDataMode::OnHeap,
                 ),
                 priority,
+                publication_epoch: None,
             },
         }
     }
@@ -550,6 +551,7 @@ impl PreparedTwoRootSignal {
                     crate::inbox::InboxMessageDataMode::OnHeap,
                 ),
                 priority,
+                publication_epoch: None,
             },
         }
     }

@@ -728,9 +728,10 @@ pub(crate) fn build_native_selected_process_exit_reason<'roots, 'owner>(
             root_map,
             |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
             |admission| {
-                let (roots, zero) =
+                let (mut roots, zero, refresh) =
                     admit_native_selected_process_roots(process, state, store, holder, admission)
                         .map_err(|_| ())?;
+                roots.retain_post_rewrite(refresh);
                 retained_zero_roots = Some(zero);
                 Ok::<_, ()>(roots)
             },
@@ -761,9 +762,10 @@ pub(crate) fn build_native_selected_process_exit_reason<'roots, 'owner>(
             &mut plan,
             |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
             |admission| {
-                let (roots, zero) =
+                let (mut roots, zero, refresh) =
                     admit_native_selected_process_roots(process, state, store, holder, admission)
                         .map_err(|_| ())?;
+                roots.retain_post_rewrite(refresh);
                 retained_zero_roots = Some(zero);
                 Ok::<_, ()>(roots)
             },
@@ -4227,13 +4229,14 @@ impl ProcessKernel {
                     &mut plan,
                     |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                     |admission| {
-                        let (roots, zero) = admit_native_selected_process_roots(
+                        let (mut roots, zero, refresh) = admit_native_selected_process_roots(
                             process,
                             state_roots,
                             store_roots,
                             holder,
                             admission,
                         )?;
+                        roots.retain_post_rewrite(refresh);
                         retained_zero_roots = Some(zero);
                         Ok::<_, NativeSelectedRootAdmissionFailure>(roots)
                     },
