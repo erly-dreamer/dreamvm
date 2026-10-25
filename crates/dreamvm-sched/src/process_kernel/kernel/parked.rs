@@ -2725,7 +2725,7 @@ impl ProcessKernel {
             let initialized = lease
                 .with_active_beam(|scope| {
                     let (task, mut heap, mut store, mut resident) = scope.into_parts();
-                    let process = resident.process();
+                    let process = resident.process_mut();
                     if !literal_release
                         && (process.flags.gc_request.is_none() || !process.has_pending_system_gc())
                     {
@@ -2812,35 +2812,36 @@ impl ProcessKernel {
                             unread_incident = true;
                             return None;
                         }
-                        let process = resident.process();
-                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                        let plan = RootCountPlan::running(
-                            process,
-                            &task.interp,
-                            x_extent,
-                            y_extent,
-                            task.parked_apply_task(),
-                        );
-                        let mut task_roots = task.split_gc_roots();
-                        let roots = RootScope::split_running(
-                            resident.process_mut(),
-                            &mut task_roots,
-                            TaskNativeOwnerAuthority {
-                                absence: absence.reborrow(),
-                            },
-                            x_extent,
-                            y_extent,
-                            BeamResidentRootAuthorities {
-                                state: state.gc_root_authorities(),
-                                store: store.reborrow(),
-                            },
-                        );
-                        let inventory = RunningRootInventory::new(roots, plan);
-                        let needs_gc = if let Some(needs_gc) =
-                            resident.process().persistent_literal_release_gc_need()
-                        {
+                        let cached_gc_need =
+                            resident.process().persistent_literal_release_gc_need();
+                        let needs_gc = if let Some(needs_gc) = cached_gc_need {
                             needs_gc
                         } else {
+                            let process = resident.process();
+                            let (x_extent, y_extent) =
+                                task.interp.suspended_execution_root_extents();
+                            let plan = RootCountPlan::running(
+                                process,
+                                &task.interp,
+                                x_extent,
+                                y_extent,
+                                task.parked_apply_task(),
+                            );
+                            let mut task_roots = task.split_gc_roots();
+                            let roots = RootScope::split_running(
+                                resident.process_mut(),
+                                &mut task_roots,
+                                TaskNativeOwnerAuthority {
+                                    absence: absence.reborrow(),
+                                },
+                                x_extent,
+                                y_extent,
+                                BeamResidentRootAuthorities {
+                                    state: state.gc_root_authorities(),
+                                    store: store.reborrow(),
+                                },
+                            );
+                            let inventory = RunningRootInventory::new(roots, plan);
                             let need = heap.inspect_retired_literal_area_gc_need(
                                 state.term_domain_lease(),
                                 &source,
@@ -3035,7 +3036,6 @@ impl ProcessKernel {
             }
             if let Some(Some(source)) = initialized {
                 source.completion.complete();
-                drop(source);
                 return Ok(Some((0, false, None)));
             }
         }

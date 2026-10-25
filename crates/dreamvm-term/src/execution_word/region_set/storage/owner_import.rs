@@ -2534,6 +2534,9 @@ impl RegionSetOwner {
             prepared.into_imported(),
             binary_vheap_base,
             OwnedTermImportBatchFaultSelector::default(),
+            None,
+            None,
+            false,
         )
     }
 
@@ -2552,6 +2555,9 @@ impl RegionSetOwner {
             prepared.into_imported(),
             binary_vheap_base,
             OwnedTermImportBatchFaultSelector::selected(fault),
+            None,
+            None,
+            false,
         )
     }
 
@@ -2574,6 +2580,54 @@ impl RegionSetOwner {
             prepared.into_imported(),
             binary_vheap_base,
             OwnedTermImportBatchFaultSelector::default(),
+            None,
+            None,
+            false,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn install_prepared_message_owned_term_term_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        prepared: PreparedOwnedTermTermBuild,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        reserve_fragment_slot: &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
+    ) -> Result<RegionSetImportedTermBuildCommit, RegionSetFragmentInstallFailure> {
+        self.install_prepared_imported_term_build_inner(
+            lease,
+            existing_roots,
+            prepared.into_imported(),
+            binary_vheap_base,
+            OwnedTermImportBatchFaultSelector::default(),
+            Some(reserve_fragment_slot),
+            ref_events,
+            false,
+        )
+    }
+
+    /// Visit only the payload of an ordinary deferred aggregate before the
+    /// fused owned import and enclosing build commits.
+    #[doc(hidden)]
+    pub fn install_prepared_tuple_payload_owned_term_term_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        prepared: PreparedOwnedTermTermBuild,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        ref_events: &mut dyn FnMut([u32; 3]),
+    ) -> Result<RegionSetImportedTermBuildCommit, RegionSetFragmentInstallFailure> {
+        self.install_prepared_imported_term_build_inner(
+            lease,
+            existing_roots,
+            prepared.into_imported(),
+            binary_vheap_base,
+            OwnedTermImportBatchFaultSelector::default(),
+            None,
+            Some(ref_events),
+            true,
         )
     }
 
@@ -2592,6 +2646,9 @@ impl RegionSetOwner {
             prepared.into_imported(),
             binary_vheap_base,
             OwnedTermImportBatchFaultSelector::selected(fault),
+            None,
+            None,
+            false,
         )
     }
 
@@ -2606,6 +2663,9 @@ impl RegionSetOwner {
         prepared: PreparedImportedTermBuild,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         faults: OwnedTermImportBatchFaultSelector,
+        reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
+        first_tuple_child: bool,
     ) -> Result<RegionSetImportedTermBuildCommit, RegionSetFragmentInstallFailure> {
         fn reject_sources(
             sources: Box<[PreparedImportedTermBuildSource]>,
@@ -2628,6 +2688,14 @@ impl RegionSetOwner {
             mut shared,
             plan,
         } = prepared;
+        if reserve_fragment_slot.is_some() && !plan.message_purpose.is_message()
+            || first_tuple_child && plan.message_purpose.is_message()
+        {
+            return Err(reject_sources(
+                shared,
+                FragmentHeapCopyRejection::InvalidReference,
+            ));
+        }
         let materialization = shared.iter_mut().try_for_each(|source| match source {
             PreparedImportedTermBuildSource::ModuleLiteral(_) => Ok(()),
             PreparedImportedTermBuildSource::OwnedTerm(source) => {
@@ -2758,7 +2826,7 @@ impl RegionSetOwner {
                 });
             }
         }
-        if transits.is_empty() {
+        if transits.is_empty() && reserve_fragment_slot.is_none() && ref_events.is_none() {
             match self.try_install_inline_imported_tuple_update(
                 lease,
                 &existing_roots,
@@ -2771,6 +2839,8 @@ impl RegionSetOwner {
                     return Ok(RegionSetImportedTermBuildCommit {
                         rewritten_existing_roots: existing_roots,
                         exported_root: commit.exported_root,
+                        fragment_words: 0,
+                        fragment_span: None,
                         report: RegionSetFragmentInstallReport {
                             imported_allocation_words: 0,
                             exported_roots: 0,
@@ -2796,21 +2866,34 @@ impl RegionSetOwner {
             }
         }
         self.with_owned(|owner| {
-            match owner.install_multi_fragment_copy_with_output(
+            match owner.install_multi_fragment_copy_with_output_with_fragment_slot_and_ref_events(
                 lease,
                 existing_roots,
                 transits,
                 MultiFragmentOutputPlan::ImportedTermBuild { roles, plan },
                 binary_vheap_base,
                 &faults,
+                reserve_fragment_slot,
+                ref_events,
+                first_tuple_child,
             ) {
                 Ok(success) => {
                     let [exported_root] = success.exported_roots.as_ref() else {
                         unreachable!("one fused imported build publishes one enclosing root")
                     };
+                    let fragment_words = if success.fragment_span.is_some() {
+                        success
+                            .imported_allocation_words
+                            .checked_add(allocation_words)
+                            .expect("the complete fused build already checked its word bound")
+                    } else {
+                        0
+                    };
                     let result = Ok(RegionSetImportedTermBuildCommit {
                         rewritten_existing_roots: success.existing_roots,
                         exported_root: *exported_root,
+                        fragment_words,
+                        fragment_span: success.fragment_span,
                         report: RegionSetFragmentInstallReport {
                             imported_allocation_words: success.imported_allocation_words,
                             exported_roots: selected_root_count,
@@ -2820,7 +2903,7 @@ impl RegionSetOwner {
                             imported_young_binary_leases: success
                                 .imported_binary_vheap
                                 .young_leases,
-                            placed_in_fragment: success.placed_in_fragment,
+                            placed_in_fragment: fragment_words != 0,
                         },
                         constructed_objects,
                         constructed_words,
@@ -4236,6 +4319,7 @@ impl RegionSetOwner {
                 &faults,
                 reserve_fragment_slot,
                 ref_events,
+                false,
             ) {
                 Ok(success) => {
                     for (output, role) in outputs.iter_mut().zip(roles.iter()) {

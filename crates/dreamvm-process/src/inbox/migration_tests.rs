@@ -2890,6 +2890,50 @@ fn deferred_signal_conversion_preserves_count_token_roots_and_later_control() {
 }
 
 #[test]
+fn literal_release_anchor_ignores_itself_and_counts_only_later_otp_entries() {
+    let proof = dreamvm_term::execution_word_proof();
+    let mut inbox = Inbox::new();
+    inbox.push_signal(Signal::LiteralReleaseContinuation);
+    assert!(
+        !inbox.literal_release_has_following_otp_entry([None; 3]),
+        "the retained rootless continuation is not its own successor"
+    );
+    inbox.push_test_message(proof.small(1).unwrap());
+    assert!(
+        inbox.literal_release_has_following_otp_entry([None; 3]),
+        "an ordinary mailbox message after the original signal is a successor"
+    );
+
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let peer = domain.mint_pid(1, 0).unwrap();
+    let mut inbox = Inbox::new();
+    inbox.push_signal(Signal::LiteralReleaseContinuation);
+    inbox.push_signal(Signal::link(peer));
+    assert!(
+        inbox.literal_release_has_following_otp_entry([None; 3]),
+        "a real queued relationship signal after the anchor is a successor"
+    );
+
+    let mut inbox = Inbox::new();
+    publish_reserved_message(&mut inbox, 2, true);
+    let frontier = inbox.literal_release_message_frontier();
+    inbox.push_signal(Signal::LiteralReleaseContinuation);
+    assert!(
+        !inbox.literal_release_has_following_otp_entry(frontier),
+        "the original priority prefix precedes the retained signal"
+    );
+    publish_reserved_message(&mut inbox, 3, true);
+    assert!(
+        inbox.literal_release_has_following_otp_entry(frontier),
+        "a later priority publication remains a live OTP successor"
+    );
+    assert!(
+        inbox.literal_release_has_following_otp_entry([None; 3]),
+        "an empty original cutoff makes every later priority message a successor"
+    );
+}
+
+#[test]
 fn fused_monitor_flush_preserves_selected_reply_token_and_other_fifo_positions() {
     for priority in [false, true] {
         let domain = dreamvm_term::VmIdentityDomain::new();

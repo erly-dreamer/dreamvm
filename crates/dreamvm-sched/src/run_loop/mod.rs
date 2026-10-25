@@ -3809,7 +3809,8 @@ impl BeamSlotDriver<'_> {
                 panic!("hibernate collection retired a contained destructor panic");
             }
             task.hibernated_continuation = Some(continuation);
-            (commit.stats, commit.hibernate_reduction_cost(capacity))
+            let reductions = commit.hibernate_reduction_cost(capacity);
+            (commit.stats, reductions)
         };
         self.env.vm_registries.gc_accounting.record(&stats);
         if hibernate_reductions > 0 {

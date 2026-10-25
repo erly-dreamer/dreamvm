@@ -1907,6 +1907,15 @@ pub struct ProcessRegionTermBuilder<'heap, 'roots> {
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+enum PreparedBuildRefEvents<'a> {
+    Message {
+        reserve_fragment_slot: &'a mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
+        ref_events: Option<&'a mut dyn FnMut([u32; 3])>,
+        first_tuple_child: bool,
+    },
+    TuplePayload(&'a mut dyn FnMut([u32; 3])),
+}
+
 /// Refusal before a rootless PID result publishes.
 #[doc(hidden)]
 #[derive(Debug)]
@@ -2701,7 +2710,52 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
     /// Returns the exact term-build rejection before the RegionSet replacement
     /// is published; roots and all five policy words remain unchanged.
     pub fn build(self) -> Result<ProcessRegionTermBuildCommit, RegionSetTermBuildRejection> {
-        self.build_inner(None)
+        self.build_inner(None, None)
+    }
+
+    /// Build an incoming mailbox payload after reserving its exact attached
+    /// fragment seat and visiting internal references before owner commit.
+    #[doc(hidden)]
+    pub fn build_message_with_fragment_slot_and_ref_events(
+        self,
+        reserve_fragment_slot: &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
+    ) -> Result<ProcessRegionTermBuildCommit, RegionSetTermBuildRejection> {
+        self.build_inner(
+            None,
+            Some(PreparedBuildRefEvents::Message {
+                reserve_fragment_slot,
+                ref_events,
+                first_tuple_child: false,
+            }),
+        )
+    }
+
+    /// Build an incoming payload and token pair, visiting only payload refs.
+    #[doc(hidden)]
+    pub fn build_message_pair_with_fragment_slot_and_ref_events(
+        self,
+        reserve_fragment_slot: &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
+    ) -> Result<ProcessRegionTermBuildCommit, RegionSetTermBuildRejection> {
+        self.build_inner(
+            None,
+            Some(PreparedBuildRefEvents::Message {
+                reserve_fragment_slot,
+                ref_events,
+                first_tuple_child: true,
+            }),
+        )
+    }
+
+    /// Visit the first payload in an ordinary deferred aggregate before its
+    /// candidate owner commits. A missing callback keeps `build()` fast.
+    #[doc(hidden)]
+    pub fn build_tuple_payload_with_ref_events(
+        self,
+        ref_events: &mut dyn FnMut([u32; 3]),
+    ) -> Result<ProcessRegionTermBuildCommit, RegionSetTermBuildRejection> {
+        self.build_inner(None, Some(PreparedBuildRefEvents::TuplePayload(ref_events)))
     }
 
     /// Publish one prepared value and refresh active yielding-map semantics.
@@ -2717,7 +2771,7 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
         post_rewrite: ProcessRegionPostCollection<'roots>,
         capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
     ) -> Result<ProcessRegionTermBuildCommit, RegionSetTermBuildRejection> {
-        self.build_inner(Some((post_rewrite, capability)))
+        self.build_inner(Some((post_rewrite, capability)), None)
     }
 
     fn build_inner(
@@ -2726,6 +2780,7 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
             ProcessRegionPostCollection<'roots>,
             &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
         )>,
+        ref_events: Option<PreparedBuildRefEvents<'_>>,
     ) -> Result<ProcessRegionTermBuildCommit, RegionSetTermBuildRejection> {
         let Self {
             mut heap,
@@ -2736,10 +2791,48 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
             _thread_bound: _,
         } = self;
         let base = heap.policy.region_set_binary_vheap_base();
-        let commit = heap
-            .region
-            .owner_mut()
-            .install_prepared_term_build(lease, root_words, base, prepared)?;
+        let commit = match ref_events {
+            Some(PreparedBuildRefEvents::Message {
+                reserve_fragment_slot,
+                ref_events,
+                first_tuple_child: true,
+            }) => heap
+                .region
+                .owner_mut()
+                .install_prepared_message_pair_term_build(
+                    lease,
+                    root_words,
+                    base,
+                    prepared,
+                    reserve_fragment_slot,
+                    ref_events,
+                )?,
+            Some(PreparedBuildRefEvents::Message {
+                reserve_fragment_slot,
+                ref_events,
+                first_tuple_child: false,
+            }) => heap
+                .region
+                .owner_mut()
+                .install_prepared_message_term_build(
+                    lease,
+                    root_words,
+                    base,
+                    prepared,
+                    reserve_fragment_slot,
+                    ref_events,
+                )?,
+            Some(PreparedBuildRefEvents::TuplePayload(ref_events)) => heap
+                .region
+                .owner_mut()
+                .install_prepared_tuple_payload_ref_term_build(
+                    lease, root_words, base, prepared, ref_events,
+                )?,
+            None => heap
+                .region
+                .owner_mut()
+                .install_prepared_term_build(lease, root_words, base, prepared)?,
+        };
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             let complete_root_count = roots.len();
             debug_assert!(rewritten.len() >= complete_root_count);
@@ -2767,8 +2860,8 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
         let retirement_incident = commit.retirement_incident || injected_retirement_incident;
         Ok(ProcessRegionTermBuildCommit {
             built_result: ProcessBuiltTerm {
-                fragment_words: 0,
-                fragment_span: None,
+                fragment_words: commit.fragment_words,
+                fragment_span: commit.fragment_span,
                 cohort_outputs: commit.cohort_outputs,
                 word: commit.exported_root,
                 _thread_bound: core::marker::PhantomData,
@@ -2859,6 +2952,8 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
         let RegionSetImportedTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
+            fragment_words: _,
+            fragment_span: _,
             report,
             constructed_objects,
             constructed_words,
@@ -2912,6 +3007,36 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
     /// Returns the exact prepublication import or build failure while every
     /// root and all five policy words remain unchanged.
     pub fn install(self) -> Result<ProcessRegionTermBuildCommit, RegionSetFragmentInstallFailure> {
+        self.install_inner(None)
+    }
+
+    #[doc(hidden)]
+    pub fn install_message_with_fragment_slot_and_ref_events(
+        self,
+        reserve_fragment_slot: &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
+    ) -> Result<ProcessRegionTermBuildCommit, RegionSetFragmentInstallFailure> {
+        self.install_inner(Some(PreparedBuildRefEvents::Message {
+            reserve_fragment_slot,
+            ref_events,
+            first_tuple_child: false,
+        }))
+    }
+
+    /// Visit the selected payload of an ordinary owned deferred aggregate
+    /// before the fused import and build publishes its candidate owner.
+    #[doc(hidden)]
+    pub fn install_tuple_payload_with_ref_events(
+        self,
+        ref_events: &mut dyn FnMut([u32; 3]),
+    ) -> Result<ProcessRegionTermBuildCommit, RegionSetFragmentInstallFailure> {
+        self.install_inner(Some(PreparedBuildRefEvents::TuplePayload(ref_events)))
+    }
+
+    fn install_inner(
+        self,
+        ref_events: Option<PreparedBuildRefEvents<'_>>,
+    ) -> Result<ProcessRegionTermBuildCommit, RegionSetFragmentInstallFailure> {
         let Self {
             mut heap,
             lease,
@@ -2924,22 +3049,49 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
         let RegionSetImportedTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
+            fragment_words,
+            fragment_span,
             report,
             constructed_objects,
             constructed_words,
             allocation_words,
             retirement_incident,
-        } = heap
-            .region
-            .owner_mut()
-            .install_prepared_same_vm_owned_term_term_build(lease, root_words, prepared, base)?;
+        } = match ref_events {
+            Some(PreparedBuildRefEvents::Message {
+                reserve_fragment_slot,
+                ref_events,
+                ..
+            }) => heap
+                .region
+                .owner_mut()
+                .install_prepared_message_owned_term_term_build(
+                    lease,
+                    root_words,
+                    prepared,
+                    base,
+                    reserve_fragment_slot,
+                    ref_events,
+                )?,
+            Some(PreparedBuildRefEvents::TuplePayload(ref_events)) => heap
+                .region
+                .owner_mut()
+                .install_prepared_tuple_payload_owned_term_term_build(
+                    lease, root_words, prepared, base, ref_events,
+                )?,
+            None => heap
+                .region
+                .owner_mut()
+                .install_prepared_same_vm_owned_term_term_build(
+                    lease, root_words, prepared, base,
+                )?,
+        };
         roots.publish_rewritten(heap.region.owner(), lease, &rewritten_existing_roots);
         heap.policy.account_constructed_words(allocation_words);
         heap.policy.settle_region_set_install_report(&report);
         Ok(ProcessRegionTermBuildCommit {
             built_result: ProcessBuiltTerm {
-                fragment_words: 0,
-                fragment_span: None,
+                fragment_words,
+                fragment_span,
                 cohort_outputs: None,
                 word: exported_root,
                 _thread_bound: core::marker::PhantomData,
@@ -3013,6 +3165,8 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         let RegionSetImportedTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
+            fragment_words,
+            fragment_span,
             report,
             constructed_objects,
             constructed_words,
@@ -3038,8 +3192,8 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         Ok((
             ProcessRegionTermBuildCommit {
                 built_result: ProcessBuiltTerm {
-                    fragment_words: 0,
-                    fragment_span: None,
+                    fragment_words,
+                    fragment_span,
                     cohort_outputs: None,
                     word: exported_root,
                     _thread_bound: core::marker::PhantomData,
@@ -3087,6 +3241,8 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         let RegionSetImportedTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
+            fragment_words: _,
+            fragment_span: _,
             report,
             constructed_objects,
             constructed_words,

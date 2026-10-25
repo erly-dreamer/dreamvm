@@ -2131,6 +2131,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return ActiveSelectedStagingDrain::Fatal(containment);
                 }
             };
+            if transaction.requires_priority_marker_count_storage()
+                && resident
+                    .process_mut()
+                    .try_prepare_signal_count_units()
+                    .is_err()
+            {
+                let owner = transaction.restore_and_take_owner_claim();
+                resident.process_mut().restore_arrival_owner_claim(owner);
+                return ActiveSelectedStagingDrain::Parked { preclose_panic };
+            }
             let publication = transaction.take_publication();
             let incoming_message_allocation = matches!(
                 &publication,
@@ -2181,10 +2191,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(installed) => {
                     let (postcommit, obsolete_failure) = installed.into_postcommit_parts();
                     let receive_trace = selected_receive_trace_after_install(&postcommit, routes);
-                    let incident = resident
+                    let (incident, marker_units) = resident
                         .process_mut()
                         .prepare_scheduler_resident_inbox_postcommit(postcommit)
                         .publish();
+                    resident
+                        .process_mut()
+                        .add_signal_count_units(marker_units);
                     if incident {
                         tracing::error!(
                             target: "dreamvm_sched::owner_exit",

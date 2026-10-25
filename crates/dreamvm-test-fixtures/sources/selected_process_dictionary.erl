@@ -90,6 +90,18 @@ run_graph(M) ->
     {first, [c, d]} = apply(M, put, [Key, {second, [e, f]}]),
     true = has_pair({Key, {first, [c, d]}}, Snapshot),
 
+    %% These builders leave no caller root for either stored value. The
+    %% dictionary alone retains the binary lease and reference through GC.
+    ok = store_retained_binary(M, 37),
+    ok = store_retained_ref(M),
+    true = erlang:garbage_collect(),
+    <<37:2048>> = apply(M, get, [retained_binary]),
+    {ref, RetainedRef} = apply(M, get, [retained_ref]),
+    true = is_reference(RetainedRef),
+    GcSnapshot = apply(M, get, []),
+    true = has_pair({retained_binary, <<37:2048>>}, GcSnapshot),
+    true = has_pair({retained_ref, {ref, RetainedRef}}, GcSnapshot),
+
     ok = fill(M, 40),
     ok = check(M, 40),
     400 = count(churn(400, [])),
@@ -102,11 +114,23 @@ run_graph(M) ->
 
     Removed = apply(M, erase, []),
     true = has_pair({Key, {second, [e, f]}}, Removed),
+    true = has_pair({retained_binary, <<37:2048>>}, Removed),
+    true = has_pair({retained_ref, {ref, RetainedRef}}, Removed),
     true = has_pair({{bucket, 1}, {value, 1, [1, 2]}}, Removed),
     [] = apply(M, get_keys, []),
     undefined = apply(M, put, [Key, fresh]),
     true = has_pair({Key, {second, [e, f]}}, Removed),
+    true = has_pair({retained_binary, <<37:2048>>}, Removed),
+    true = has_pair({retained_ref, {ref, RetainedRef}}, Removed),
     fresh = apply(M, erase, [Key]),
+    ok.
+
+store_retained_binary(M, Value) ->
+    undefined = apply(M, put, [retained_binary, <<Value:2048>>]),
+    ok.
+
+store_retained_ref(M) ->
+    undefined = apply(M, put, [retained_ref, {ref, make_ref()}]),
     ok.
 
 fill(_, 0) -> ok;

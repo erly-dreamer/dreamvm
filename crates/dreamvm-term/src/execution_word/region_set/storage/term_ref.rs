@@ -146,10 +146,15 @@ fn visit_internal_refs_in_source(
                             }
                             Ok(())
                         })
-                        .map_err(|_| malformed())?;
+                        .map_err(map_internal_ref_walk_rejection)?;
                         continue;
                     }
+                    let end = direct_object_end(source, space, start)
+                        .map_err(map_internal_ref_walk_rejection)?;
                     if kind == DirectKind::Cons {
+                        if end != start + 2 {
+                            return Err(malformed());
+                        }
                         for index in (0..2).rev() {
                             let child = source
                                 .word(space, start + index)
@@ -169,17 +174,32 @@ fn visit_internal_refs_in_source(
                         ObjectStorageControl::Header(header) => header,
                         _ => return Err(malformed()),
                     };
-                    if header.kind() != ObjectKind::Tuple {
-                        return Err(malformed());
-                    }
-                    let arity = usize::try_from(header.payload_words()).map_err(|_| malformed())?;
-                    for index in (0..arity).rev() {
-                        let child = source
-                            .word(space, start + 1 + index)
-                            .map_err(|_| malformed())?
-                            .decode_execution()
-                            .map_err(|_| malformed())?;
-                        push_word(&mut stack, child, false)?;
+                    match header.kind() {
+                        ObjectKind::Tuple => {
+                            let arity = usize::try_from(header.payload_words())
+                                .map_err(|_| malformed())?;
+                            if start
+                                .checked_add(arity)
+                                .and_then(|payload_end| payload_end.checked_add(1))
+                                != Some(end)
+                            {
+                                return Err(malformed());
+                            }
+                            for index in (0..arity).rev() {
+                                let child = source
+                                    .word(space, start + 1 + index)
+                                    .map_err(|_| malformed())?
+                                    .decode_execution()
+                                    .map_err(|_| malformed())?;
+                                push_word(&mut stack, child, false)?;
+                            }
+                        }
+                        ObjectKind::Binary | ObjectKind::BitBinary => {
+                            source
+                                .validate_binary_window(space, start, header)
+                                .map_err(|_| malformed())?;
+                        }
+                        _ => return Err(malformed()),
                     }
                 }
                 DecodedExecutionWord::External(reference) => {
@@ -248,7 +268,7 @@ fn visit_internal_refs_in_source(
                         reference.owner_slot(),
                         reference.word_offset(),
                     );
-                    if !visited.insert(key) {
+                    if !insert_internal_ref_key(&mut visited, key)? {
                         continue;
                     }
                     match qualified.kind {
@@ -406,7 +426,7 @@ fn visit_internal_refs_in_source(
                     reference.word_offset(),
                     kind,
                 );
-                if !visited.insert(key) {
+                if !insert_internal_ref_key(&mut visited, key)? {
                     continue;
                 }
                 let (slot, _) = source

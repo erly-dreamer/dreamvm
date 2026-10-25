@@ -997,6 +997,9 @@ fn try_dispatcher_self_send(
     {
         return Outcome::Miss;
     }
+    if priority && process.try_prepare_signal_count_units().is_err() {
+        return Outcome::Miss;
+    }
     // A receive trace needs the original selected-send settlement and its
     // trace holder. Inspect the same session snapshot before reserving Inbox
     // space, without preparing that holder on a declined direct send.
@@ -1024,14 +1027,24 @@ fn try_dispatcher_self_send(
     }
     let placeholder = source.nil();
     let accepted = source
-        .with_term_ref(message, |_| {
+        .with_term_ref(message, |term| {
+            let mut prepared = process
+                .inbox
+                .prepare_owner_local_direct_message(placeholder, priority)
+                .ok()?;
+            if priority
+                && term
+                    .visit_internal_refs(|reference| {
+                        prepared.observe_priority_marker_reference(reference);
+                    })
+                    .is_err()
+            {
+                return None;
+            }
             process.with_empty_owner_local_arrival_frontier(|process| {
-                let mut prepared = process
-                    .inbox
-                    .prepare_owner_local_direct_message(placeholder, priority)
-                    .ok()?;
                 prepared.install_existing_owner_word(message);
-                process.inbox.publish_owner_local_direct_message(prepared);
+                let (_, marker_units) = process.inbox.publish_owner_local_direct_message(prepared);
+                process.add_signal_count_units(marker_units);
                 Some(())
             })
         })
@@ -1240,7 +1253,7 @@ pub(crate) enum OwnerLocalDirectMessageAttempt {
 pub(crate) fn try_commit_owner_local_direct_message(
     process: &mut dreamvm_process::Process,
     target: &mut dreamvm_gc::ProcessTermScope<'_>,
-    source: &dreamvm_gc::ProcessTermScope<'_>,
+    source: &mut dreamvm_gc::ProcessTermScope<'_>,
     lease: &dreamvm_term::SchedulerTermLease,
     message: dreamvm_term::ExecutionWord,
     priority: bool,
@@ -1265,6 +1278,9 @@ pub(crate) fn try_commit_owner_local_direct_message(
     {
         return OwnerLocalDirectMessageAttempt::Ineligible;
     }
+    if priority && process.try_prepare_signal_count_units().is_err() {
+        return OwnerLocalDirectMessageAttempt::Ineligible;
+    }
     let mut prepared = match process
         .inbox
         .prepare_owner_local_direct_message(placeholder, priority)
@@ -1272,6 +1288,16 @@ pub(crate) fn try_commit_owner_local_direct_message(
         Ok(prepared) => prepared,
         Err(_) => return OwnerLocalDirectMessageAttempt::Ineligible,
     };
+    if priority {
+        let observed = source.with_term_ref(message, |term| {
+            term.visit_internal_refs(|reference| {
+                prepared.observe_priority_marker_reference(reference);
+            })
+        });
+        if !matches!(observed, Ok(Ok(()))) {
+            return OwnerLocalDirectMessageAttempt::CopyDeclined;
+        }
+    }
     if pending_monitor.is_some_and(|(_, _, name)| {
         process
             .try_reserve_selected_process_monitor_target(name.is_some())
@@ -1316,7 +1342,8 @@ pub(crate) fn try_commit_owner_local_direct_message(
             process.record_incoming_monitor(reference.clone(), observer.clone(), name.clone());
         }
         // The following publication tail allocates no new storage.
-        process.inbox.publish_owner_local_direct_message(prepared);
+        let (_, marker_units) = process.inbox.publish_owner_local_direct_message(prepared);
+        process.add_signal_count_units(marker_units);
         if let Some(receive_trace) = receive_trace {
             process.install_selected_receive_trace_holder(receive_trace);
         }

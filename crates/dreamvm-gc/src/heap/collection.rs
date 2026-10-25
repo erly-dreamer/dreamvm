@@ -1,6 +1,22 @@
 //! Root-inventory collection, root admission and post-collection refresh.
 
 use super::*;
+use allocator_api2::vec::Vec as AllocatorVec;
+use dreamvm_alloc::OriginAllocator;
+
+/// Borrowed custody of one queued incoming Fragment during collection.
+///
+/// The inventory retains these original carrier seats through preparation and
+/// commit. The message ordinal also supplies literal-release scan order.
+#[doc(hidden)]
+pub struct ProcessRegionQueuedFragment<'roots> {
+    pub source: Option<&'roots mut dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+    pub fragment_words: usize,
+    pub message_ordinal: Option<dreamvm_term::RegionSetLiteralMessageOrdinal>,
+    pub payload_root_ordinal: usize,
+    pub label_root_ordinal: Option<usize>,
+    pub labels_visited_after: usize,
+}
 
 /// Exact process policy supplied at the original collection boundary.
 #[doc(hidden)]
@@ -1278,6 +1294,45 @@ pub struct ProcessRegionPostCollection<'roots> {
     yielding_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
     message_send_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
     message_receive_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
+    queued_fragments: Option<AllocatorVec<ProcessRegionQueuedFragment<'roots>, OriginAllocator>>,
+    retain_queued_fragments: bool,
+}
+
+impl dreamvm_term::RegionSetLiteralAreaGcNeedRootSource for ProcessRegionPostCollection<'_> {
+    fn span_count(&self, span: dreamvm_term::RegionSetLiteralAreaGcNeedRootSpan) -> Option<usize> {
+        (span == dreamvm_term::RegionSetLiteralAreaGcNeedRootSpan::MbufFragment).then(|| {
+            if self.retain_queued_fragments {
+                self.queued_fragments
+                    .as_ref()
+                    .map_or(0, |roots| roots.len())
+            } else {
+                0
+            }
+        })
+    }
+
+    fn inspect_span(
+        &self,
+        _span: dreamvm_term::RegionSetLiteralAreaGcNeedRootSpan,
+        _ordinal: usize,
+        _is_area_reference: &mut dyn FnMut(ExecutionWord) -> bool,
+    ) -> Option<u64> {
+        None
+    }
+
+    fn fragment_span(
+        &self,
+        span: dreamvm_term::RegionSetLiteralAreaGcNeedRootSpan,
+        ordinal: usize,
+    ) -> Option<(&dreamvm_term::RegionSetLiteralAreaFragmentSpan, usize)> {
+        if !self.retain_queued_fragments
+            || span != dreamvm_term::RegionSetLiteralAreaGcNeedRootSpan::MbufFragment
+        {
+            return None;
+        }
+        let fragment = self.queued_fragments.as_ref()?.get(ordinal)?;
+        Some((fragment.source.as_deref()?, fragment.fragment_words))
+    }
 }
 
 /// One running semantic workspace and the verified category it refreshes: the
@@ -1422,6 +1477,90 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             yielding_semantic_pair: None,
             message_send_semantic_pair: None,
             message_receive_semantic_pair: None,
+            queued_fragments: None,
+            retain_queued_fragments: false,
+        }
+    }
+
+    /// Retain the inventory's existing Fragment loans without allocating
+    /// another list. Off-heap queued fragments preserve their whole allocation
+    /// cohorts; on-heap and matched fragments follow actual incorporation.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_queued_fragments(
+        mut self,
+        mut fragments: AllocatorVec<ProcessRegionQueuedFragment<'roots>, OriginAllocator>,
+        retain: bool,
+        payload_roots: core::ops::Range<usize>,
+        label_roots: core::ops::Range<usize>,
+    ) -> Self {
+        assert!(self.queued_fragments.is_none());
+        for fragment in &mut fragments {
+            assert!(fragment.payload_root_ordinal < payload_roots.len());
+            fragment.payload_root_ordinal += payload_roots.start;
+            if let Some(label) = &mut fragment.label_root_ordinal {
+                assert!(*label < label_roots.len());
+                *label += label_roots.start;
+            }
+            assert!(fragment.labels_visited_after <= label_roots.len());
+            fragment.labels_visited_after += label_roots.start;
+        }
+        // Literal scans already used message order. Collection and its remap
+        // use the same loan vector in root order, without a second index.
+        fragments.sort_unstable_by_key(|fragment| fragment.payload_root_ordinal);
+        self.queued_fragments = Some(fragments);
+        self.retain_queued_fragments = retain;
+        self
+    }
+
+    fn is_retained_fragment_root(&self, ordinal: usize) -> bool {
+        if !self.retain_queued_fragments {
+            return false;
+        }
+        let Some(fragments) = &self.queued_fragments else {
+            return false;
+        };
+        if fragments
+            .binary_search_by_key(&ordinal, |fragment| fragment.payload_root_ordinal)
+            .is_ok()
+        {
+            return true;
+        }
+        // Label counts are monotonic in payload order even when a message
+        // has no label. Confirm the candidate's actual label, since an
+        // intervening Heap message may account for the count increase.
+        let index = fragments.partition_point(|fragment| fragment.labels_visited_after <= ordinal);
+        fragments
+            .get(index)
+            .is_some_and(|fragment| fragment.label_root_ordinal == Some(ordinal))
+    }
+
+    fn publish_retained_fragment_spans(
+        &mut self,
+        spans: Box<[dreamvm_term::RegionSetLiteralAreaFragmentSpan]>,
+    ) {
+        let expected = if self.retain_queued_fragments {
+            self.queued_fragments
+                .as_ref()
+                .map_or(0, |roots| roots.len())
+        } else {
+            0
+        };
+        assert_eq!(spans.len(), expected);
+        if expected == 0 {
+            return;
+        }
+        for (fragment, replacement) in self
+            .queued_fragments
+            .as_mut()
+            .expect("retained fragments keep their original carrier loans")
+            .iter_mut()
+            .zip(spans)
+        {
+            *fragment
+                .source
+                .as_deref_mut()
+                .expect("every retained Fragment has an exact source span") = replacement;
         }
     }
 
@@ -1471,6 +1610,8 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             yielding_semantic_pair: None,
             message_send_semantic_pair: None,
             message_receive_semantic_pair: None,
+            queued_fragments: None,
+            retain_queued_fragments: false,
         }
     }
 

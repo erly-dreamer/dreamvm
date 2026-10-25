@@ -4281,6 +4281,10 @@ pub struct RegionSetImportedTermBuildCommit {
     pub rewritten_existing_roots: Box<[ExecutionWord]>,
     /// Exact destination-owned enclosing result root.
     pub exported_root: ExecutionWord,
+    /// Exact semantic extent retained as the incoming attached fragment.
+    pub fragment_words: usize,
+    /// Source-qualified fragment allocations retained beside the message.
+    pub fragment_span: Option<RegionSetLiteralAreaFragmentSpan>,
     /// Imported role graph and binary virtual-heap observation.
     pub report: RegionSetFragmentInstallReport,
     /// Number of direct objects constructed around the imported roles.
@@ -7075,6 +7079,8 @@ struct PreparedRegionSetTermBuild {
     candidate: RegionSetOwner,
     existing_roots: Box<[ExecutionWord]>,
     exported_root: ExecutionWord,
+    fragment_words: usize,
+    fragment_span: Option<RegionSetLiteralAreaFragmentSpan>,
     constructed_objects: usize,
     constructed_words: usize,
     allocation_words: usize,
@@ -11651,6 +11657,8 @@ impl RegionSetOwner {
                 mut candidate,
                 existing_roots: rewritten_existing_roots,
                 exported_root,
+                fragment_words: _,
+                fragment_span: _,
                 constructed_objects: _,
                 constructed_words: _,
                 allocation_words,
@@ -11952,6 +11960,8 @@ impl RegionSetOwner {
             mut candidate,
             existing_roots: rewritten_existing_roots,
             exported_root,
+            fragment_words: _,
+            fragment_span: _,
             constructed_objects: _,
             constructed_words: _,
             allocation_words: _,
@@ -14076,11 +14086,48 @@ impl RegionSetOwner {
         }
         let active_writable_alias = plan.active_writable_alias.take();
         let cohort_outputs = plan.cohort_outputs.take().and_then(|outputs| outputs.words);
+        let fragment_span = if new_placement == HeapObjectPlacement::Fragment
+            && (candidate_source.descriptor.young_len > source.descriptor.young_len
+                || candidate_source.descriptor.cold_len > source.descriptor.cold_len)
+        {
+            let cold_count = candidate_source
+                .descriptor
+                .cold_len
+                .checked_sub(source.descriptor.cold_len)
+                .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            let mut cold_loci = BuildVec::new_in(capture_allocator());
+            cold_loci
+                .try_reserve_exact(cold_count)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for index in source.descriptor.cold_len..candidate_source.descriptor.cold_len {
+                let (slot, _, _) = candidate_source
+                    .record_pointer(index)
+                    .map_err(map_term_build_relocation_rejection)?;
+                cold_loci.push((index, slot.generation));
+            }
+            let cold_loci = finish_exact_build_box(cold_loci, cold_count)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            Some(RegionSetLiteralAreaFragmentSpan::from_committed_tail(
+                candidate_source.marker().generation(),
+                candidate_source.core.layout_generation,
+                source.descriptor.young_len,
+                candidate_source.descriptor.young_len,
+                cold_loci,
+            )?)
+        } else {
+            None
+        };
         Ok(PreparedRegionSetTermBuild {
             cohort_outputs,
             candidate,
             existing_roots: rewritten_existing_roots,
             exported_root,
+            fragment_words: if fragment_span.is_some() {
+                plan.allocation_words
+            } else {
+                0
+            },
+            fragment_span,
             constructed_objects: plan
                 .node_placements
                 .iter()

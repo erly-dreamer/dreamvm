@@ -733,6 +733,12 @@ pub(crate) fn publish_same_owner_message_front(
             return false;
         }
     };
+    if transaction.requires_priority_marker_count_storage()
+        && process.try_prepare_signal_count_units().is_err()
+    {
+        process.restore_arrival_owner_claim(transaction.restore_and_take_owner_claim());
+        return false;
+    }
     #[cfg(feature = "test-observability")]
     if take_test_selected_resident_action_install_retry() {
         process.restore_arrival_owner_claim(transaction.restore_and_take_owner_claim());
@@ -746,9 +752,10 @@ pub(crate) fn publish_same_owner_message_front(
         }
     };
     let receive_trace = selected_receive_trace_after_install(&postcommit, routes);
-    let incident = process
+    let (incident, marker_units) = process
         .prepare_scheduler_resident_inbox_postcommit(postcommit)
         .publish();
+    process.add_signal_count_units(marker_units);
     if let Some(receive_trace) = receive_trace {
         process.install_selected_receive_trace_holder(receive_trace);
     }
@@ -1802,7 +1809,8 @@ pub(crate) fn install_selected_built_mailbox_message<'roots, I>(
     atom_table: &AtomTable,
     plan: PreparedTermBuildPlan,
     output: &mut [ExecutionWord],
-) -> Result<bool, ResidentMailboxPublicationFailure>
+    ref_events: Option<&mut dyn FnMut([u32; 3])>,
+) -> Result<InstalledMailboxMessage, ResidentMailboxPublicationFailure>
 where
     I: ResidentInboxRootInventory<'roots>,
 {
@@ -1815,18 +1823,13 @@ where
     let root_map =
         dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
             .map_err(|_| ResidentMailboxPublicationFailure::RootInventory)?;
-    let mut retained_zero_roots = None;
+    let root_admission = MailboxInstallRootAdmission::new(inventory);
     let prepared = heap_scope.prepare_term_build(
         term_lease,
         plan,
         root_map,
         |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-        |admission| {
-            let inventory = inventory.admit(admission)?;
-            let (roots, zero_roots) = inventory.into_process_region_install_parts();
-            retained_zero_roots = Some(zero_roots);
-            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-        },
+        |admission| root_admission.admit(admission),
     );
     let prepared = match prepared {
         Ok(prepared) => prepared,
@@ -1842,16 +1845,20 @@ where
             | PreparationFailure::RootScratchAllocationFailure,
         ) => return Err(ResidentMailboxPublicationFailure::HeapInstall),
     };
-    let retained_zero_roots = retained_zero_roots
-        .expect("a prepared native-message build admitted its destination inventory");
+    let mut reserve_fragment_slot = || root_admission.reserve_fragment_slot();
     let commit = prepared
         .with_incoming_message_allocation(incoming_message_allocation)
-        .build()
+        .build_message_with_fragment_slot_and_ref_events(&mut reserve_fragment_slot, ref_events)
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
-    built.publish_into(&mut output[0]);
-    drop(retained_zero_roots);
-    Ok(retirement_incident)
+    let fragment_words = built.fragment_words();
+    let fragment_span = built.publish_into_with_fragment_span(&mut output[0]);
+    root_admission.release_inventory();
+    Ok(InstalledMailboxMessage::from_built_result(
+        fragment_words,
+        fragment_span,
+        retirement_incident,
+    ))
 }
 
 /// Build and atomically unpack one inbound payload and trace-token label.
@@ -1868,7 +1875,8 @@ pub(crate) fn install_selected_built_mailbox_pair<'roots, I>(
     atom_table: &AtomTable,
     plan: PreparedTermBuildPlan,
     output: &mut [ExecutionWord],
-) -> Result<bool, ResidentMailboxPublicationFailure>
+    ref_events: Option<&mut dyn FnMut([u32; 3])>,
+) -> Result<InstalledMailboxMessage, ResidentMailboxPublicationFailure>
 where
     I: ResidentInboxRootInventory<'roots>,
 {
@@ -1884,18 +1892,13 @@ where
     let root_map =
         dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
             .map_err(|_| ResidentMailboxPublicationFailure::RootInventory)?;
-    let mut retained_zero_roots = None;
+    let root_admission = MailboxInstallRootAdmission::new(inventory);
     let prepared = heap_scope.prepare_term_build(
         term_lease,
         plan,
         root_map,
         |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-        |admission| {
-            let inventory = inventory.admit(admission)?;
-            let (roots, zero_roots) = inventory.into_process_region_install_parts();
-            retained_zero_roots = Some(zero_roots);
-            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-        },
+        |admission| root_admission.admit(admission),
     );
     let prepared = match prepared {
         Ok(prepared) => prepared,
@@ -1911,18 +1914,24 @@ where
             | PreparationFailure::RootScratchAllocationFailure,
         ) => return Err(ResidentMailboxPublicationFailure::HeapInstall),
     };
-    let retained_zero_roots = retained_zero_roots
-        .expect("a prepared inbound-message pair admitted its destination inventory");
+    let mut reserve_fragment_slot = || root_admission.reserve_fragment_slot();
     let commit = prepared
         .with_incoming_message_allocation(incoming_message_allocation)
-        .build()
+        .build_message_pair_with_fragment_slot_and_ref_events(
+            &mut reserve_fragment_slot,
+            ref_events,
+        )
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
-    heap_scope
-        .unpack_built_tuple_into(built, output)
+    let (fragment_words, fragment_span) = heap_scope
+        .unpack_built_tuple_into_with_fragment_span(built, output)
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
-    drop(retained_zero_roots);
-    Ok(retirement_incident)
+    root_admission.release_inventory();
+    Ok(InstalledMailboxMessage::from_built_result(
+        fragment_words,
+        fragment_span,
+        retirement_incident,
+    ))
 }
 
 /// Import owned source roles and build one mailbox value in a single install.
@@ -1940,7 +1949,8 @@ pub(crate) fn install_selected_owned_built_mailbox_message<'roots, I>(
     owned: Vec<OwnedTerm>,
     plan: PreparedTermBuildPlan,
     output: &mut [ExecutionWord],
-) -> Result<bool, ResidentMailboxPublicationFailure>
+    ref_events: Option<&mut dyn FnMut([u32; 3])>,
+) -> Result<InstalledMailboxMessage, ResidentMailboxPublicationFailure>
 where
     I: ResidentInboxRootInventory<'roots>,
 {
@@ -1950,18 +1960,13 @@ where
         .prepare_incoming_message_copy(&owned)
         .map_err(|_| ResidentMailboxPublicationFailure::ImportPreparation)?;
 
-    let mut retained_zero_roots = None;
+    let root_admission = MailboxInstallRootAdmission::new(inventory);
     let prepared = heap_scope.prepare_same_vm_owned_term_term_build(
         term_lease,
         owned,
         plan,
         |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-        |admission| {
-            let inventory = inventory.admit(admission)?;
-            let (roots, zero_roots) = inventory.into_process_region_install_parts();
-            retained_zero_roots = Some(zero_roots);
-            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-        },
+        |admission| root_admission.admit(admission),
     );
     let prepared = match prepared {
         Ok(prepared) => prepared,
@@ -1977,16 +1982,23 @@ where
             | PreparationFailure::EncodeFenced,
         ) => return Err(ResidentMailboxPublicationFailure::HeapInstall),
     };
-    let retained_zero_roots =
-        retained_zero_roots.expect("an owned message build admitted its destination inventory");
+    let mut reserve_fragment_slot = || root_admission.reserve_fragment_slot();
     let commit = prepared
         .with_incoming_message_allocation(incoming_message_allocation)
-        .install()
+        .install_message_with_fragment_slot_and_ref_events(
+            &mut reserve_fragment_slot,
+            ref_events,
+        )
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
-    built.publish_into(&mut output[0]);
-    drop(retained_zero_roots);
-    Ok(retirement_incident)
+    let fragment_words = built.fragment_words();
+    let fragment_span = built.publish_into_with_fragment_span(&mut output[0]);
+    root_admission.release_inventory();
+    Ok(InstalledMailboxMessage::from_built_result(
+        fragment_words,
+        fragment_span,
+        retirement_incident,
+    ))
 }
 
 /// Install one mailbox payload under any complete selected resident inventory.
@@ -1999,7 +2011,8 @@ pub(crate) fn install_selected_mailbox_payload<'roots, I>(
     atom_table: &AtomTable,
     payload: SelectedMailboxPayload,
     output: &mut [ExecutionWord],
-) -> Result<bool, ResidentMailboxPublicationFailure>
+    ref_events: Option<&mut dyn FnMut([u32; 3])>,
+) -> Result<InstalledMailboxMessage, ResidentMailboxPublicationFailure>
 where
     I: ResidentInboxRootInventory<'roots>,
 {
@@ -2012,6 +2025,7 @@ where
             atom_table,
             message,
             output,
+            ref_events,
         ),
         SelectedMailboxPayload::OwnedPair(owned) => install_selected_owned_mailbox_pair(
             heap_scope,
@@ -2021,6 +2035,7 @@ where
             atom_table,
             owned,
             output,
+            ref_events,
         ),
         SelectedMailboxPayload::Build(plan) => install_selected_built_mailbox_message(
             heap_scope,
@@ -2030,6 +2045,7 @@ where
             atom_table,
             plan,
             output,
+            ref_events,
         ),
         SelectedMailboxPayload::BuildPair(plan) => install_selected_built_mailbox_pair(
             heap_scope,
@@ -2039,6 +2055,7 @@ where
             atom_table,
             plan,
             output,
+            ref_events,
         ),
         SelectedMailboxPayload::BuildOwned { plan, owned } => {
             install_selected_owned_built_mailbox_message(
@@ -2050,6 +2067,7 @@ where
                 owned,
                 plan,
                 output,
+                ref_events,
             )
         }
     }

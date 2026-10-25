@@ -2701,7 +2701,7 @@ impl GuardedResidentRootlessStagedPublication<'_> {
                 return Err(self);
             }
         };
-        let retired = inbox
+        let (retired, _) = inbox
             .prepare_scheduler_resident_inbox_postcommit(postcommit)
             .publish();
         self.front
@@ -2736,6 +2736,14 @@ impl GuardedResidentRootlessStagedPublication<'_> {
 }
 
 impl GuardedResidentStagedPublication<'_> {
+    /// Whether installation may publish priority-message marker work.
+    #[doc(hidden)]
+    pub fn requires_priority_marker_count_storage(&self) -> bool {
+        self.publication
+            .as_ref()
+            .is_some_and(PrevalidatedResidentStagedPublication::requires_priority_marker_count_storage)
+    }
+
     /// Install an already copied receiver-local message without moving roots.
     ///
     /// A miss keeps this exact prepared front armed for the ordinary consumer.

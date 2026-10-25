@@ -6095,20 +6095,34 @@ mod tests {
             (ObjectKind::FlatMap, FragmentObjectShape::HamtMap),
             (ObjectKind::HamtMap, FragmentObjectShape::FlatMap),
         ] {
-            let mut words = vec![
-                proof
-                    .fragment_header(kind, if kind == ObjectKind::FlatMap { 2 } else { 0 })
-                    .unwrap(),
-            ];
-            if kind == ObjectKind::FlatMap {
-                words.extend([
-                    FragmentStorageWord::from_region_set_scalar(0),
-                    proof.fragment_empty_tuple(),
-                ]);
-            }
+            let (words, starts) = match kind {
+                ObjectKind::FlatMap => (
+                    vec![
+                        proof.fragment_header(ObjectKind::FlatMap, 2).unwrap(),
+                        FragmentStorageWord::from_region_set_scalar(0),
+                        proof.fragment_empty_tuple(),
+                    ],
+                    vec![object(&proof, 0, shape)],
+                ),
+                ObjectKind::HamtMap => (
+                    vec![
+                        proof.fragment_header(ObjectKind::HamtMap, 3).unwrap(),
+                        proof.fragment_small(1).unwrap(),
+                        proof.fragment_small(1).unwrap(),
+                        local(&proof, 1, 4, FragmentRootShape::Cons),
+                        proof.fragment_small(10).unwrap(),
+                        proof.fragment_small(20).unwrap(),
+                    ],
+                    vec![
+                        object(&proof, 0, shape),
+                        object(&proof, 4, FragmentObjectShape::Cons),
+                    ],
+                ),
+                _ => unreachable!(),
+            };
             let mismatched = candidate(
                 &proof,
-                vec![segment(&proof, 1, words, vec![object(&proof, 0, shape)], 0)],
+                vec![segment(&proof, 1, words, starts, 0)],
                 vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
             );
             assert_rejection(

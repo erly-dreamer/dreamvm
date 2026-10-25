@@ -5,6 +5,44 @@
 use super::*;
 
 impl RegionSetOwner {
+    pub(super) fn visit_prepared_payload_refs(
+        &self,
+        root: ExecutionWord,
+        first_tuple_child: bool,
+        visit: &mut dyn FnMut([u32; 3]),
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        let malformed = || RegionSetTermBuildRejection::OwnerStorageInvariant;
+        let payload = if first_tuple_child {
+            self.with_owner_term_ref_in(None, root, |term| {
+                if !term.tuple_arity()?.is_some_and(|arity| arity != 0) {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                let mut payload = ExecutionWord::nil();
+                if !term.project_tuple_element_into(0, &mut payload)? {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                Ok(payload)
+            })
+            .map_err(|_| malformed())?
+            .map_err(|rejection| match rejection {
+                RegionSetTermProjectionRejection::Allocation => {
+                    RegionSetTermBuildRejection::Allocation
+                }
+                _ => malformed(),
+            })?
+        } else {
+            root
+        };
+        self.with_owner_term_ref_in(None, payload, |term| term.visit_internal_refs(visit))
+            .map_err(|_| malformed())?
+            .map_err(|rejection| match rejection {
+                RegionSetTermProjectionRejection::Allocation => {
+                    RegionSetTermBuildRejection::Allocation
+                }
+                _ => malformed(),
+            })
+    }
+
     /// Install one destination-resolved direct term graph against this exact
     /// stopped owner.
     ///
@@ -30,8 +68,102 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         existing_roots: Box<[ExecutionWord]>,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-        mut plan: PreparedTermBuild,
+        plan: PreparedTermBuild,
     ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
+        self.install_prepared_term_build_inner(
+            lease,
+            existing_roots,
+            binary_vheap_base,
+            plan,
+            None,
+            None,
+            false,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn install_prepared_message_term_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        plan: PreparedTermBuild,
+        reserve_fragment_slot: &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
+    ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
+        self.install_prepared_term_build_inner(
+            lease,
+            existing_roots,
+            binary_vheap_base,
+            plan,
+            Some(reserve_fragment_slot),
+            ref_events,
+            false,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn install_prepared_message_pair_term_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        plan: PreparedTermBuild,
+        reserve_fragment_slot: &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
+    ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
+        self.install_prepared_term_build_inner(
+            lease,
+            existing_roots,
+            binary_vheap_base,
+            plan,
+            Some(reserve_fragment_slot),
+            ref_events,
+            true,
+        )
+    }
+
+    /// Visit the first value of an ordinary deferred-result aggregate before
+    /// publishing the replacement owner. Earlier yielded nodes remain in
+    /// their original heap allocation purpose and are reached from that value.
+    #[doc(hidden)]
+    pub fn install_prepared_tuple_payload_ref_term_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        plan: PreparedTermBuild,
+        ref_events: &mut dyn FnMut([u32; 3]),
+    ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
+        if plan.message_purpose.is_message() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        self.install_prepared_term_build_inner(
+            lease,
+            existing_roots,
+            binary_vheap_base,
+            plan,
+            None,
+            Some(ref_events),
+            true,
+        )
+    }
+
+    fn install_prepared_term_build_inner(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        mut plan: PreparedTermBuild,
+        mut reserve_fragment_slot: Option<
+            &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
+        >,
+        mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
+        first_tuple_child: bool,
+    ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
+        if reserve_fragment_slot.is_some() && !plan.message_purpose.is_message() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
         let identity = self
             .root_scan_identity(lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
@@ -69,6 +201,9 @@ impl RegionSetOwner {
             }
             let exported_root =
                 resolve_immediate_term_build_value(&plan, plan.root, &existing_roots)?;
+            if let Some(visit) = ref_events.as_deref_mut() {
+                self.visit_prepared_payload_refs(exported_root, first_tuple_child, visit)?;
+            }
             let cohort_outputs = if let Some(mut outputs) = plan.cohort_outputs.take() {
                 let mut words = outputs
                     .words
@@ -96,7 +231,7 @@ impl RegionSetOwner {
             });
         }
 
-        if !plan.message_purpose.is_message() {
+        if !plan.message_purpose.is_message() && ref_events.is_none() {
             if let Some(commit) =
                 self.try_install_prepared_single_tuple(&existing_roots, &plan, binary_vheap_base)?
             {
@@ -117,6 +252,7 @@ impl RegionSetOwner {
         // its complete plan fits vacant capacity. Capacity misses reuse the
         // existing complete-root growth transaction.
         if !plan.message_purpose.is_message()
+            && ref_events.is_none()
             && plan.cohort_outputs.is_none()
             && plan.nodes.len() <= 64
             && plan.cold_descriptors == 0
@@ -153,6 +289,18 @@ impl RegionSetOwner {
             replacement_young_binary_words,
             replacement_old_binary_words,
         )?;
+        if prepared.fragment_span.is_some()
+            && let Some(reserve) = reserve_fragment_slot.as_deref_mut()
+        {
+            reserve()?;
+        }
+        if let Some(visit) = ref_events.as_deref_mut() {
+            prepared.candidate.visit_prepared_payload_refs(
+                prepared.exported_root,
+                first_tuple_child,
+                visit,
+            )?;
+        }
         let mut candidate = prepared.candidate;
         let retirement_incident = self.commit_stopped_replacement(
             &mut candidate,
@@ -166,8 +314,8 @@ impl RegionSetOwner {
             constructed_objects: prepared.constructed_objects,
             constructed_words: prepared.constructed_words,
             allocation_words: prepared.allocation_words,
-            fragment_words: 0,
-            fragment_span: None,
+            fragment_words: prepared.fragment_words,
+            fragment_span: prepared.fragment_span,
             replacement_young_binary_words: prepared.replacement_young_binary_words,
             replacement_old_binary_words: prepared.replacement_old_binary_words,
             retirement_incident: retirement_incident.is_some(),

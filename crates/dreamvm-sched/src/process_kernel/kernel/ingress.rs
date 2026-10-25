@@ -140,6 +140,13 @@ impl ProcessKernel {
                             ));
                         }
                     };
+                    if transaction.requires_priority_marker_count_storage()
+                        && process.try_prepare_signal_count_units().is_err()
+                    {
+                        let owner = transaction.restore_and_take_owner_claim();
+                        process.restore_arrival_owner_claim(owner);
+                        return Step::Terminal(ResidentStagedDrainOutcome::Parked);
+                    }
                     let publication = transaction.take_publication();
                     match install_native_selected_resident_inbox_publication(
                         publication,
@@ -645,6 +652,16 @@ impl ProcessKernel {
                                     resident.process_mut().restore_arrival_owner_claim(owner);
                                     break ResidentStagedDrainTransaction::Parked;
                                 }
+                                if transaction.requires_priority_marker_count_storage()
+                                    && resident
+                                        .process_mut()
+                                        .try_prepare_signal_count_units()
+                                        .is_err()
+                                {
+                                    let owner = transaction.restore_and_take_owner_claim();
+                                    resident.process_mut().restore_arrival_owner_claim(owner);
+                                    break ResidentStagedDrainTransaction::Parked;
+                                }
                                 let publication = transaction.take_publication();
                                 let incoming_message_allocation =
                                     matches!(&publication, PrevalidatedResidentStagedPublication::Message(_))
@@ -689,10 +706,11 @@ impl ProcessKernel {
                                             installed.into_postcommit_parts();
                                         let receive_trace =
                                             selected_receive_trace_after_install(&postcommit, routes);
-                                        let incident = resident
+                                        let (incident, marker_units) = resident
                                             .process_mut()
                                             .prepare_scheduler_resident_inbox_postcommit(postcommit)
                                             .publish();
+                                        resident.process_mut().add_signal_count_units(marker_units);
                                         retirement_incident |= incident;
                                         retirement_incident |= retire_obsolete_system_task_failure(
                                             obsolete_failure,
@@ -866,6 +884,15 @@ impl ProcessKernel {
                                             ResidentStagedDrainTransaction::Parked,
                                         );
                                     }
+                                    if transaction.requires_priority_marker_count_storage()
+                                        && process.try_prepare_signal_count_units().is_err()
+                                    {
+                                        let owner = transaction.restore_and_take_owner_claim();
+                                        process.restore_arrival_owner_claim(owner);
+                                        return ResidentRootedStagedDrainStep::Terminal(
+                                            ResidentStagedDrainTransaction::Parked,
+                                        );
+                                    }
                                     let publication = transaction.take_publication();
                                     let incoming_message_allocation =
                                         matches!(&publication, PrevalidatedResidentStagedPublication::Message(_))
@@ -900,11 +927,12 @@ impl ProcessKernel {
                                         Ok((postcommit, obsolete_failure)) => {
                                             let receive_trace =
                                                 selected_receive_trace_after_install(&postcommit, routes);
-                                            let incident = process
+                                            let (incident, marker_units) = process
                                                 .prepare_scheduler_resident_inbox_postcommit(
                                                     postcommit,
                                                 )
                                                 .publish();
+                                            process.add_signal_count_units(marker_units);
                                             let owner = transaction.commit_and_take_owner_claim();
                                             process.restore_arrival_owner_claim(owner);
                                             let retirement_incident = incident
@@ -1147,6 +1175,15 @@ impl ProcessKernel {
                                             ResidentStagedDrainTransaction::Parked,
                                         );
                                     }
+                                    if transaction.requires_priority_marker_count_storage()
+                                        && process.try_prepare_signal_count_units().is_err()
+                                    {
+                                        let owner = transaction.restore_and_take_owner_claim();
+                                        process.restore_arrival_owner_claim(owner);
+                                        return ResidentRootedStagedDrainStep::Terminal(
+                                            ResidentStagedDrainTransaction::Parked,
+                                        );
+                                    }
                                     let publication = transaction.take_publication();
                                     let incoming_message_allocation =
                                         matches!(&publication, PrevalidatedResidentStagedPublication::Message(_))
@@ -1181,11 +1218,12 @@ impl ProcessKernel {
                                         Ok((postcommit, obsolete_failure)) => {
                                             let receive_trace =
                                                 selected_receive_trace_after_install(&postcommit, routes);
-                                            let incident = process
+                                            let (incident, marker_units) = process
                                                 .prepare_scheduler_resident_inbox_postcommit(
                                                     postcommit,
                                                 )
                                                 .publish();
+                                            process.add_signal_count_units(marker_units);
                                             let owner =
                                                 transaction.commit_and_take_owner_claim();
                                             process.restore_arrival_owner_claim(owner);

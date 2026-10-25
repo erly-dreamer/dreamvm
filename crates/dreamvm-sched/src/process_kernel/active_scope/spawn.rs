@@ -122,11 +122,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         owned,
                         plan,
                         &mut output,
+                        None,
                     )
                 },
             );
-            let retirement_incident = match installed {
-                Ok(Ok(retirement_incident)) => retirement_incident,
+            let installed = match installed {
+                Ok(Ok(installed)) => installed,
                 Ok(Err(_)) | Err(_) => {
                     let _ = self
                         .process_mut()
@@ -137,9 +138,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     );
                 }
             };
-            self.process_mut()
+            let marker_units = self
+                .process_mut()
                 .inbox
-                .publish_reserved_messages(reservation, output);
+                .publish_reserved_messages_with_fragment_span(
+                    reservation,
+                    output,
+                    installed.fragment_words,
+                    installed.fragment_span,
+                );
+            self.process_mut().add_signal_count_units(marker_units);
+            let retirement_incident = installed.retirement_incident;
             return if retirement_incident {
                 RunningResidentMaterialization::Fatal(ResidentStatelessBifFailure::TerminalInstall)
             } else {

@@ -523,11 +523,7 @@ struct ProcessZeroRoots<'roots> {
     receive_pair: Option<YieldingSemanticPairPostCollectionAuthority<'roots>>,
 }
 
-struct LiteralAreaFragmentRoot<'roots> {
-    source: Option<&'roots mut RegionSetLiteralAreaFragmentSpan>,
-    fragment_words: usize,
-    message_ordinal: Option<RegionSetLiteralMessageOrdinal>,
-}
+type LiteralAreaFragmentRoot<'roots> = dreamvm_gc::ProcessRegionQueuedFragment<'roots>;
 
 struct LiteralAreaFragmentRoots<'roots> {
     mbuf: AllocatorVec<LiteralAreaFragmentRoot<'roots>, OriginAllocator>,
@@ -547,17 +543,25 @@ impl<'roots> LiteralAreaFragmentRoots<'roots> {
         message_ordinal: Option<RegionSetLiteralMessageOrdinal>,
         source: Option<&'roots mut RegionSetLiteralAreaFragmentSpan>,
         fragment_words: usize,
+        payload_root_ordinal: Option<usize>,
+        label_root_ordinal: Option<usize>,
+        labels_visited_after: usize,
     ) {
+        match phase {
+            RegionSetLiteralAreaGcNeedRootSpan::MbufFragment => {}
+            RegionSetLiteralAreaGcNeedRootSpan::MatchedMessageFragment => return,
+            _ => unreachable!("Inbox exposes only its two fragment custody phases"),
+        }
         let root = LiteralAreaFragmentRoot {
             source,
             fragment_words,
             message_ordinal,
+            payload_root_ordinal: payload_root_ordinal
+                .expect("a queued Fragment follows its original payload root"),
+            label_root_ordinal,
+            labels_visited_after,
         };
-        match phase {
-            RegionSetLiteralAreaGcNeedRootSpan::MbufFragment => self.mbuf.push(root),
-            RegionSetLiteralAreaGcNeedRootSpan::MatchedMessageFragment => {}
-            _ => unreachable!("Inbox exposes only its two fragment custody phases"),
-        }
+        self.mbuf.push(root);
     }
 
     fn finish(&mut self) {
@@ -2355,6 +2359,7 @@ pub(crate) struct RootInventory<'roots> {
     argument_register_count: Option<usize>,
     stack_semantic_words: usize,
     literal_area_fragment_roots: LiteralAreaFragmentRoots<'roots>,
+    retain_queued_fragments: bool,
     #[cfg(feature = "test-observability")]
     report: RootReport,
 }
@@ -2645,6 +2650,7 @@ fn build_deferred_message_slice<'roots>(
     atom_table: &dreamvm_atom_table::AtomTable,
     plan: dreamvm_term::PreparedTermBuildPlan,
     root_map: dreamvm_term::TermBuildRootMap,
+    ref_events: Option<&mut dyn FnMut([u32; 3])>,
     admit: impl FnOnce(
         &mut ProcessRegionRootAdmission<'_>,
     ) -> Result<RootInventory<'roots>, RootInventoryAdmissionError>,
@@ -2675,7 +2681,11 @@ fn build_deferred_message_slice<'roots>(
         ) => return Err(()),
     };
     let retained_zero_roots = retained_zero_roots.ok_or(())?;
-    let commit = prepared.build().map_err(|_| ())?;
+    let commit = match ref_events {
+        Some(events) => prepared.build_tuple_payload_with_ref_events(events),
+        None => prepared.build(),
+    }
+    .map_err(|_| ())?;
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
     drop(retained_zero_roots);
     Ok((built, retirement_incident))
@@ -2687,6 +2697,7 @@ fn build_owned_deferred_message_slice<'roots>(
     atom_table: &dreamvm_atom_table::AtomTable,
     plan: dreamvm_term::PreparedTermBuildPlan,
     owned: &[dreamvm_term::OwnedTerm],
+    ref_events: Option<&mut dyn FnMut([u32; 3])>,
     admit: impl FnOnce(
         &mut ProcessRegionRootAdmission<'_>,
     ) -> Result<RootInventory<'roots>, RootInventoryAdmissionError>,
@@ -2706,7 +2717,11 @@ fn build_owned_deferred_message_slice<'roots>(
             },
         )
         .map_err(|_| ())?;
-    let commit = prepared.install().map_err(|_| ())?;
+    let commit = match ref_events {
+        Some(events) => prepared.install_tuple_payload_with_ref_events(events),
+        None => prepared.install(),
+    }
+    .map_err(|_| ())?;
     let (built, _, _, incident) = commit.into_parts();
     drop(retained_zero_roots);
     Ok((built, incident))
@@ -2756,6 +2771,7 @@ fn drive_pending_system_task_id_slice(
             atom_table,
             plan,
             core::slice::from_ref(request.owned_id()),
+            None,
             |admission| RootInventory::admit(scope, root_plan, admission),
         )
     }));
@@ -2857,6 +2873,19 @@ fn drive_deferred_message_slice(
         }
     };
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let scan_priority_refs = matches!(
+            disposition,
+            dreamvm_error::DeferredMessageBuildDisposition::CompleteSignal { .. }
+        ) && publication
+            .as_ref()
+            .is_some_and(|reserved| reserved.is_priority());
+        let mut observe_ref = |reference| {
+            publication
+                .as_mut()
+                .expect("a complete priority message retains its reservation")
+                .observe_priority_marker_reference(reference);
+        };
+        let ref_events = scan_priority_refs.then_some(&mut observe_ref as &mut dyn FnMut([u32; 3]));
         let build_scope = RootScope {
             process: ProcessRootScope {
                 process: &mut *process,
@@ -2873,6 +2902,7 @@ fn drive_deferred_message_slice(
                 builder
                     .owned_inputs()
                     .expect("the withdrawn builder retains its owned roles"),
+                ref_events,
                 |admission| RootInventory::admit(build_scope, root_plan, admission),
             )
         } else {
@@ -2882,6 +2912,7 @@ fn drive_deferred_message_slice(
                 atom_table,
                 plan,
                 root_map.expect("resident-input builders retain their exact root map"),
+                ref_events,
                 |admission| RootInventory::admit(build_scope, root_plan, admission),
             )
         }
@@ -2938,35 +2969,6 @@ fn drive_deferred_message_slice(
                 .is_err()
             {
                 panic!("a deferred-message plan selected its exact tuple arity");
-            }
-            let priority_signal = matches!(
-                disposition,
-                dreamvm_error::DeferredMessageBuildDisposition::CompleteSignal { .. }
-            );
-            let marker_scan_ok = !priority_signal
-                || !publication
-                    .as_ref()
-                    .is_some_and(|publication| publication.is_priority())
-                || heap_scope
-                    .with_term_ref(messages[0], |term| {
-                        term.visit_internal_refs(|reference| {
-                            publication
-                                .as_mut()
-                                .expect("a priority deferred message retains its reservation")
-                                .observe_priority_marker_reference(reference);
-                        })
-                    })
-                    .is_ok_and(Result::is_ok);
-            if !marker_scan_ok {
-                if let Some(builder) = owned_builder.take() {
-                    process.restore_owned_deferred_message_builder(id, builder);
-                }
-                if let Some(publication) = publication.take() {
-                    let _ = process
-                        .inbox
-                        .cancel_deferred_message_publication(publication);
-                }
-                return DeferredMessageSliceOutcome::Retry;
             }
             let publication = publication
                 .take()
@@ -3058,12 +3060,22 @@ fn drive_resident_signal_fold_slice<'roots>(
         execution,
         table,
     };
+    let scan_priority_refs = publication
+        .as_ref()
+        .is_some_and(|reserved| reserved.is_priority());
+    let mut observe_ref = |reference| {
+        publication
+            .as_mut()
+            .expect("one priority signal retains its publication reservation")
+            .observe_priority_marker_reference(reference);
+    };
     let built = build_deferred_message_slice(
         heap_scope,
         term_lease,
         atom_table,
         plan,
         root_map,
+        scan_priority_refs.then_some(&mut observe_ref as &mut dyn FnMut([u32; 3])),
         |admission| RootInventory::admit(build_scope, root_plan, admission),
     );
     let (built, retirement_incident) = match built {
@@ -3083,25 +3095,6 @@ fn drive_resident_signal_fold_slice<'roots>(
         .is_err()
     {
         panic!("one signal-fold plan selects its single-message tuple");
-    }
-    if priority
-        && !heap_scope
-            .with_term_ref(message[0], |term| {
-                term.visit_internal_refs(|reference| {
-                    publication
-                        .as_mut()
-                        .expect("the signal-fold publication retains its marker scan")
-                        .observe_priority_marker_reference(reference);
-                })
-            })
-            .is_ok_and(Result::is_ok)
-    {
-        let _ = process.cancel_resident_signal_fold_publication(
-            publication
-                .take()
-                .expect("a rejected marker scan retains its publication reservation"),
-        );
-        return ResidentSignalFoldSliceOutcome::Retry;
     }
     let priority_insert_count_units = process.publish_resident_signal_fold(
         request,
@@ -6177,6 +6170,7 @@ impl<'roots> RootInventory<'roots> {
         let (lifecycle, x_extent, y_extent) = scope.metadata();
         let argument_register_count = scope.argument_register_prefix();
         let stack_semantic_words = scope.otp_stack_scan_words();
+        let retain_queued_fragments = scope.process.process.flags.message_queue_data_off_heap;
         let (mbuf_fragment_count, matched_fragment_count) =
             scope.process.process.literal_area_fragment_span_counts();
         let mut literal_area_fragment_roots = LiteralAreaFragmentRoots::new(mbuf_fragment_count)?;
@@ -6214,6 +6208,7 @@ impl<'roots> RootInventory<'roots> {
             argument_register_count,
             stack_semantic_words,
             literal_area_fragment_roots,
+            retain_queued_fragments,
             #[cfg(feature = "test-observability")]
             report,
         })
@@ -6388,10 +6383,10 @@ impl<'roots> RootInventory<'roots> {
             argument_register_count: _,
             stack_semantic_words: _,
             literal_area_fragment_roots,
+            retain_queued_fragments,
             #[cfg(feature = "test-observability")]
                 report: _,
         } = self;
-        drop(literal_area_fragment_roots);
         let map_update_range = ranges.ranges[RootCategory::ResidentMapUpdate.index()];
         let mut post_collection = match _zero_roots.map_update_post_collection.take() {
             Some(authority) => ProcessRegionPostCollection::map_update_with_pending_point_roots(
@@ -6469,6 +6464,14 @@ impl<'roots> RootInventory<'roots> {
                 .receive_pair
                 .take()
                 .map(|pair| (receive_range.start, receive_range.len, pair)),
+        );
+        let payload_range = ranges.ranges[RootCategory::InboxMessage.index()];
+        let label_range = ranges.ranges[RootCategory::InboxSeqTraceLabel.index()];
+        post_collection = post_collection.with_queued_fragments(
+            literal_area_fragment_roots.mbuf,
+            retain_queued_fragments,
+            payload_range.start..payload_range.start + payload_range.len,
+            label_range.start..label_range.start + label_range.len,
         );
         (adapter.into_rootset(), _zero_roots, post_collection)
     }
@@ -6829,10 +6832,26 @@ fn visit_process<'roots>(
 ) -> ProcessZeroRoots<'roots> {
     let mut send_pair = None;
     let mut receive_pair = None;
+    let payload_count = core::cell::Cell::new(0_usize);
+    let label_count = core::cell::Cell::new(0_usize);
+    let payload_ordinal = core::cell::Cell::new(None);
+    let label_ordinal = core::cell::Cell::new(None);
     let complete = process
         .process
         .visit_execution_roots_with_message_trace_pairs_and_fragment_spans_mut(
             |kind, slot| {
+                match kind {
+                    ProcessExecutionRootKind::InboxMessage => {
+                        payload_ordinal.set(Some(payload_count.get()));
+                        payload_count.set(payload_count.get() + 1);
+                        label_ordinal.set(None);
+                    }
+                    ProcessExecutionRootKind::InboxSeqTraceLabel => {
+                        label_ordinal.set(Some(label_count.get()));
+                        label_count.set(label_count.get() + 1);
+                    }
+                    _ => {}
+                }
                 let category = match kind {
                     ProcessExecutionRootKind::ProcessDictionaryBucket => {
                         RootCategory::ProcessDictionaryBucket
@@ -6913,7 +6932,15 @@ fn visit_process<'roots>(
                 ));
             },
             |phase, message_ordinal, source, fragment_words| {
-                literal_area_fragment_roots.retain(phase, message_ordinal, source, fragment_words);
+                literal_area_fragment_roots.retain(
+                    phase,
+                    message_ordinal,
+                    source,
+                    fragment_words,
+                    payload_ordinal.get(),
+                    label_ordinal.get(),
+                    label_count.get(),
+                );
             },
         );
     ProcessZeroRoots {

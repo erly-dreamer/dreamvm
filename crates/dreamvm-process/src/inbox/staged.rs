@@ -643,6 +643,7 @@ pub(super) enum StagedSignalKind {
         frontier: Option<[Option<dreamvm_term::RegionSetLiteralMessageOrdinal>; 3]>,
         completion: crate::LiteralReleaseCompletionReceipt,
     },
+    LiteralReleaseContinuation,
 
     IntrospectRequest {
         items: dreamvm_resources::IntrospectItems,
@@ -776,6 +777,7 @@ impl StagedSignalKind {
                     frontier;
                 let _: &crate::LiteralReleaseCompletionReceipt = completion;
             }
+            Self::LiteralReleaseContinuation => {}
 
             Self::IntrospectRequest {
                 items,
@@ -914,6 +916,9 @@ impl StagedSignal {
                 frontier,
                 completion,
             }),
+            StagedSignalKind::LiteralReleaseContinuation => {
+                ResidentStagedSignal::Identity(Signal::LiteralReleaseContinuation)
+            }
             StagedSignalKind::IntrospectRequest {
                 items,
                 reply,
@@ -1071,6 +1076,7 @@ impl StagedSignal {
                 frontier,
                 completion,
             },
+            Signal::LiteralReleaseContinuation => StagedSignalKind::LiteralReleaseContinuation,
             Signal::IntrospectRequest {
                 items,
                 reply,

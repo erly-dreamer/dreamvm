@@ -680,7 +680,10 @@ impl ProcessKernel {
                     .map_err(|_| ResidentMailboxPublicationFailure::OutputAllocation)?;
                 output.resize(output_count, heap_scope.non_value());
                 let mut output = output.into_boxed_slice();
-                let reservation = match monitor_down {
+                if priority && process.try_prepare_signal_count_units().is_err() {
+                    return Err(ResidentMailboxPublicationFailure::RootInventory);
+                }
+                let mut reservation = match monitor_down {
                     Some(reference) => process.inbox.reserve_monitor_down_message_insertion(
                         reference,
                         token,
@@ -721,16 +724,25 @@ impl ProcessKernel {
                 let scope =
                     RootScope::split_rust_host(process, authorities, native_owner.reborrow());
                 let inventory = RustHostRootInventory::new(scope, plan);
-                let retirement_incident = match install_selected_mailbox_payload(
-                    &mut heap_scope,
-                    term_lease,
-                    incoming_message_allocation,
-                    inventory,
-                    &atom_table,
-                    payload,
-                    &mut output,
-                ) {
-                    Ok(retirement_incident) => retirement_incident,
+                let installed = {
+                    let mut observe_reference = |reference| {
+                        reservation.observe_priority_marker_reference(reference);
+                    };
+                    let ref_events = priority
+                        .then_some(&mut observe_reference as &mut dyn FnMut([u32; 3]));
+                    install_selected_mailbox_payload(
+                        &mut heap_scope,
+                        term_lease,
+                        incoming_message_allocation,
+                        inventory,
+                        &atom_table,
+                        payload,
+                        &mut output,
+                        ref_events,
+                    )
+                };
+                let installed = match installed {
+                    Ok(installed) => installed,
                     Err(error) => {
                         process
                             .inbox
@@ -739,7 +751,16 @@ impl ProcessKernel {
                         return Err(error);
                     }
                 };
-                process.inbox.publish_reserved_messages(reservation, output);
+                let marker_units = process
+                    .inbox
+                    .publish_reserved_messages_with_fragment_span(
+                        reservation,
+                        output,
+                        installed.fragment_words,
+                        installed.fragment_span,
+                    );
+                process.add_signal_count_units(marker_units);
+                let retirement_incident = installed.retirement_incident;
                 if let Some(receive_trace) = receive_trace {
                     process.install_selected_receive_trace_holder(receive_trace);
                 }
@@ -3539,7 +3560,6 @@ impl ProcessKernel {
                 metrics.add_reductions(u64::from(reductions));
             }
             request.completion.complete();
-            drop(request);
         }
         if incident {
             tracing::error!(target: "dreamvm_sched::rust_host", "literal copy committed after contained owner retirement panic");

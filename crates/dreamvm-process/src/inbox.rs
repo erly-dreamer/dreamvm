@@ -4801,7 +4801,7 @@ impl Inbox {
         let signal_end = self
             .literal_release_continuation_index()
             .unwrap_or(self.entries.len());
-        self.entries[..signal_end].iter().any(|entry| {
+        self.entries.iter().take(signal_end).any(|entry| {
             matches!(entry,
                 InboxEntry::Signal(signal) if matches!(signal.as_ref(),
             Signal::InternalSystemTask {

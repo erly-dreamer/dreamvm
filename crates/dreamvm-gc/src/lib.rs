@@ -123,7 +123,7 @@ pub use heap::{
     ProcessRegionOwnedTermInstaller, ProcessRegionOwnedTermTermBuildInstaller,
     ProcessRegionOwnedTermTermBuildPreparationFailure, ProcessRegionPersistentMapPairFailure,
     ProcessRegionPersistentMapSnapshotStep, ProcessRegionPostCollection,
-    ProcessRegionRecordBuildAttempt, ProcessRegionRecordBuildFailure,
+    ProcessRegionQueuedFragment, ProcessRegionRecordBuildAttempt, ProcessRegionRecordBuildFailure,
     ProcessRegionRecoverableOwnedTermTermBuildInstaller, ProcessRegionResidentMapSnapshotFailure,
     ProcessRegionRootAdmission, ProcessRegionRootlessPidBuildAttempt,
     ProcessRegionRootlessPidBuildFailure, ProcessRegionRootlessTermBuildPreparationFailure,

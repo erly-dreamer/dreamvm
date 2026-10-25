@@ -15736,7 +15736,17 @@ mod migration_tests {
         });
         process.try_reserve_selected_internal_system_task().unwrap();
         assert!(process.commit_next_selected_internal_system_task(false));
-        assert!(!process.has_pending_signals());
+        assert!(
+            process.has_pending_signals(),
+            "the rootless continuation keeps the original CLA signal position"
+        );
+        assert!(!process.persistent_literal_release_signal_check_complete());
+        process.record_persistent_literal_release_gc_need(false, 0);
+        assert!(process.persistent_literal_release_signal_check_complete());
+        assert!(
+            !process.has_pending_signals(),
+            "the committed semantic check retires the anchor before later GC"
+        );
         process.push_pending_system_code_check(public_request(42));
 
         let before_release = process

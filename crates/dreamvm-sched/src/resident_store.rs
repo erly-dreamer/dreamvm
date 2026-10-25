@@ -604,6 +604,16 @@ pub(crate) struct TasklessResidentStoreRootAuthority<'scope> {
     _scope: PhantomData<&'scope mut ()>,
 }
 
+#[cfg(feature = "beam")]
+impl TasklessResidentStoreRootAuthority<'_> {
+    /// Lend the exact taskless proof to one root inventory at a time.
+    pub(crate) fn reborrow(&mut self) -> TasklessResidentStoreRootAuthority<'_> {
+        TasklessResidentStoreRootAuthority {
+            _scope: PhantomData,
+        }
+    }
+}
+
 /// Exact taskless capability for retiring the current Action while ingress is locked.
 pub(crate) struct CurrentPendingResidentAction<'scope> {
     index: &'scope mut PendingResidentIndex,

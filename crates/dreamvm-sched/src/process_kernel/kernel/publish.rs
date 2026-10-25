@@ -2708,7 +2708,15 @@ impl ProcessKernel {
                             .map_err(|_| ResidentMailboxPublicationFailure::OutputAllocation)?;
                         output.resize(output_count, heap_scope.non_value());
                         let mut output = output.into_boxed_slice();
-                        let reservation = match monitor_down {
+                        if priority
+                            && resident
+                                .process_mut()
+                                .try_prepare_signal_count_units()
+                                .is_err()
+                        {
+                            return Err(ResidentMailboxPublicationFailure::RootInventory);
+                        }
+                        let mut reservation = match monitor_down {
                             Some(reference) => resident
                                 .process_mut()
                                 .inbox
@@ -2764,66 +2772,79 @@ impl ProcessKernel {
                             authorities,
                         );
                         let inventory = RunningRootInventory::new(scope, plan);
-                        let installed = match payload {
-                            SelectedMailboxPayload::Owned(message) => {
-                                install_selected_owned_mailbox_message(
-                                    &mut heap_scope,
-                                    term_lease,
-                                    incoming_message_allocation,
-                                    inventory,
-                                    &atom_table,
-                                    message,
-                                    &mut output,
-                                )
-                            }
-                            SelectedMailboxPayload::OwnedPair(owned) => {
-                                install_selected_owned_mailbox_pair(
-                                    &mut heap_scope,
-                                    term_lease,
-                                    incoming_message_allocation,
-                                    inventory,
-                                    &atom_table,
-                                    owned,
-                                    &mut output,
-                                )
-                            }
-                            SelectedMailboxPayload::Build(plan) => {
-                                install_selected_built_mailbox_message(
-                                    &mut heap_scope,
-                                    term_lease,
-                                    incoming_message_allocation,
-                                    inventory,
-                                    &atom_table,
-                                    plan,
-                                    &mut output,
-                                )
-                            }
-                            SelectedMailboxPayload::BuildPair(plan) => {
-                                install_selected_built_mailbox_pair(
-                                    &mut heap_scope,
-                                    term_lease,
-                                    incoming_message_allocation,
-                                    inventory,
-                                    &atom_table,
-                                    plan,
-                                    &mut output,
-                                )
-                            }
-                            SelectedMailboxPayload::BuildOwned { plan, owned } => {
-                                install_selected_owned_built_mailbox_message(
-                                    &mut heap_scope,
-                                    term_lease,
-                                    incoming_message_allocation,
-                                    inventory,
-                                    &atom_table,
-                                    owned,
-                                    plan,
-                                    &mut output,
-                                )
+                        let installed = {
+                            let mut observe_reference = |reference| {
+                                reservation.observe_priority_marker_reference(reference);
+                            };
+                            let ref_events = priority.then_some(
+                                &mut observe_reference as &mut dyn FnMut([u32; 3]),
+                            );
+                            match payload {
+                                SelectedMailboxPayload::Owned(message) => {
+                                    install_selected_owned_mailbox_message(
+                                        &mut heap_scope,
+                                        term_lease,
+                                        incoming_message_allocation,
+                                        inventory,
+                                        &atom_table,
+                                        message,
+                                        &mut output,
+                                        ref_events,
+                                    )
+                                }
+                                SelectedMailboxPayload::OwnedPair(owned) => {
+                                    install_selected_owned_mailbox_pair(
+                                        &mut heap_scope,
+                                        term_lease,
+                                        incoming_message_allocation,
+                                        inventory,
+                                        &atom_table,
+                                        owned,
+                                        &mut output,
+                                        ref_events,
+                                    )
+                                }
+                                SelectedMailboxPayload::Build(plan) => {
+                                    install_selected_built_mailbox_message(
+                                        &mut heap_scope,
+                                        term_lease,
+                                        incoming_message_allocation,
+                                        inventory,
+                                        &atom_table,
+                                        plan,
+                                        &mut output,
+                                        ref_events,
+                                    )
+                                }
+                                SelectedMailboxPayload::BuildPair(plan) => {
+                                    install_selected_built_mailbox_pair(
+                                        &mut heap_scope,
+                                        term_lease,
+                                        incoming_message_allocation,
+                                        inventory,
+                                        &atom_table,
+                                        plan,
+                                        &mut output,
+                                        ref_events,
+                                    )
+                                }
+                                SelectedMailboxPayload::BuildOwned { plan, owned } => {
+                                    install_selected_owned_built_mailbox_message(
+                                        &mut heap_scope,
+                                        term_lease,
+                                        incoming_message_allocation,
+                                        inventory,
+                                        &atom_table,
+                                        owned,
+                                        plan,
+                                        &mut output,
+                                        ref_events,
+                                    )
+                                }
                             }
                         };
-                        let retirement_incident = match installed {
-                            Ok(retirement_incident) => retirement_incident,
+                        let installed = match installed {
+                            Ok(installed) => installed,
                             Err(error) => {
                                 resident
                                     .process_mut()
@@ -2833,10 +2854,19 @@ impl ProcessKernel {
                                 return Err(error);
                             }
                         };
-                        resident
+                        let marker_units = resident
                             .process_mut()
                             .inbox
-                            .publish_reserved_messages(reservation, output);
+                            .publish_reserved_messages_with_fragment_span(
+                                reservation,
+                                output,
+                                installed.fragment_words,
+                                installed.fragment_span,
+                            );
+                        resident
+                            .process_mut()
+                            .add_signal_count_units(marker_units);
+                        let retirement_incident = installed.retirement_incident;
                         if let Some(receive_trace) = receive_trace {
                             resident
                                 .process_mut()
@@ -2878,7 +2908,10 @@ impl ProcessKernel {
                             .map_err(|_| ResidentMailboxPublicationFailure::OutputAllocation)?;
                         output.resize(output_count, heap_scope.non_value());
                         let mut output = output.into_boxed_slice();
-                        let reservation = match monitor_down {
+                        if priority && process.try_prepare_signal_count_units().is_err() {
+                            return Err(ResidentMailboxPublicationFailure::RootInventory);
+                        }
+                        let mut reservation = match monitor_down {
                             Some(reference) => {
                                 process.inbox.reserve_monitor_down_message_insertion(
                                     reference,
@@ -2918,66 +2951,79 @@ impl ProcessKernel {
                         };
                         let scope = RootScope::split_taskless(process, authorities, native_owner);
                         let inventory = RunningRootInventory::new(scope, plan);
-                        let installed = match payload {
-                            SelectedMailboxPayload::Owned(message) => {
-                                install_selected_owned_mailbox_message(
-                                    &mut heap_scope,
-                                    term_lease,
-                                    incoming_message_allocation,
-                                    inventory,
-                                    &atom_table,
-                                    message,
-                                    &mut output,
-                                )
-                            }
-                            SelectedMailboxPayload::OwnedPair(owned) => {
-                                install_selected_owned_mailbox_pair(
-                                    &mut heap_scope,
-                                    term_lease,
-                                    incoming_message_allocation,
-                                    inventory,
-                                    &atom_table,
-                                    owned,
-                                    &mut output,
-                                )
-                            }
-                            SelectedMailboxPayload::Build(plan) => {
-                                install_selected_built_mailbox_message(
-                                    &mut heap_scope,
-                                    term_lease,
-                                    incoming_message_allocation,
-                                    inventory,
-                                    &atom_table,
-                                    plan,
-                                    &mut output,
-                                )
-                            }
-                            SelectedMailboxPayload::BuildPair(plan) => {
-                                install_selected_built_mailbox_pair(
-                                    &mut heap_scope,
-                                    term_lease,
-                                    incoming_message_allocation,
-                                    inventory,
-                                    &atom_table,
-                                    plan,
-                                    &mut output,
-                                )
-                            }
-                            SelectedMailboxPayload::BuildOwned { plan, owned } => {
-                                install_selected_owned_built_mailbox_message(
-                                    &mut heap_scope,
-                                    term_lease,
-                                    incoming_message_allocation,
-                                    inventory,
-                                    &atom_table,
-                                    owned,
-                                    plan,
-                                    &mut output,
-                                )
+                        let installed = {
+                            let mut observe_reference = |reference| {
+                                reservation.observe_priority_marker_reference(reference);
+                            };
+                            let ref_events = priority.then_some(
+                                &mut observe_reference as &mut dyn FnMut([u32; 3]),
+                            );
+                            match payload {
+                                SelectedMailboxPayload::Owned(message) => {
+                                    install_selected_owned_mailbox_message(
+                                        &mut heap_scope,
+                                        term_lease,
+                                        incoming_message_allocation,
+                                        inventory,
+                                        &atom_table,
+                                        message,
+                                        &mut output,
+                                        ref_events,
+                                    )
+                                }
+                                SelectedMailboxPayload::OwnedPair(owned) => {
+                                    install_selected_owned_mailbox_pair(
+                                        &mut heap_scope,
+                                        term_lease,
+                                        incoming_message_allocation,
+                                        inventory,
+                                        &atom_table,
+                                        owned,
+                                        &mut output,
+                                        ref_events,
+                                    )
+                                }
+                                SelectedMailboxPayload::Build(plan) => {
+                                    install_selected_built_mailbox_message(
+                                        &mut heap_scope,
+                                        term_lease,
+                                        incoming_message_allocation,
+                                        inventory,
+                                        &atom_table,
+                                        plan,
+                                        &mut output,
+                                        ref_events,
+                                    )
+                                }
+                                SelectedMailboxPayload::BuildPair(plan) => {
+                                    install_selected_built_mailbox_pair(
+                                        &mut heap_scope,
+                                        term_lease,
+                                        incoming_message_allocation,
+                                        inventory,
+                                        &atom_table,
+                                        plan,
+                                        &mut output,
+                                        ref_events,
+                                    )
+                                }
+                                SelectedMailboxPayload::BuildOwned { plan, owned } => {
+                                    install_selected_owned_built_mailbox_message(
+                                        &mut heap_scope,
+                                        term_lease,
+                                        incoming_message_allocation,
+                                        inventory,
+                                        &atom_table,
+                                        owned,
+                                        plan,
+                                        &mut output,
+                                        ref_events,
+                                    )
+                                }
                             }
                         };
-                        let retirement_incident = match installed {
-                            Ok(retirement_incident) => retirement_incident,
+                        let installed = match installed {
+                            Ok(installed) => installed,
                             Err(error) => {
                                 process
                                     .inbox
@@ -2986,7 +3032,16 @@ impl ProcessKernel {
                                 return Err(error);
                             }
                         };
-                        process.inbox.publish_reserved_messages(reservation, output);
+                        let marker_units = process
+                            .inbox
+                            .publish_reserved_messages_with_fragment_span(
+                                reservation,
+                                output,
+                                installed.fragment_words,
+                                installed.fragment_span,
+                            );
+                        process.add_signal_count_units(marker_units);
+                        let retirement_incident = installed.retirement_incident;
                         if let Some(receive_trace) = receive_trace {
                             process.install_selected_receive_trace_holder(receive_trace);
                         }

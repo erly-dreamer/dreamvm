@@ -520,7 +520,12 @@ fn claimed_kernel() -> ProcessKernel {
 #[cfg(all(feature = "beam", feature = "test-observability"))]
 #[test]
 fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
-    for (older_arrival, trace_receive) in [(false, false), (false, true), (true, false)] {
+    for (older_arrival, trace_receive, priority) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (false, false, true),
+    ] {
         let mut bifs = dreamvm_bif_erlang::BifTable::new();
         bifs.extend_process_bif_resolver();
         let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
@@ -634,7 +639,7 @@ fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
                                 &mut containment,
                                 &mut source,
                                 route,
-                                false,
+                                priority,
                                 message,
                             )
                             .is_err(),
@@ -673,6 +678,15 @@ fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
                                     dreamvm_resources::SelectedMessageFrom::Process(sender.clone())
                                 );
                                 assert_eq!(trace.routes.len(), 1);
+                            }
+                            if priority {
+                                let charge = process
+                                    .take_signal_count_reductions()
+                                    .expect("priority insertion records its OTP work");
+                                assert_eq!(
+                                    charge.visible_reductions, 1,
+                                    "the unmatched priority insertion pays its single base unit"
+                                );
                             }
                         })
                         .unwrap()

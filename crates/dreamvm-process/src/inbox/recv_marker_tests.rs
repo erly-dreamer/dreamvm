@@ -64,6 +64,56 @@ fn recv_marker_consuming_before_watermark_decrements_watermark() {
 }
 
 #[test]
+fn priority_publication_counts_each_new_receive_marker_once() {
+    let proof = dreamvm_term::execution_word_proof();
+    let mut inbox = Inbox::new();
+    inbox.push_test_message(proof.nil());
+
+    let reference = [10, 20, 30];
+    let token = inbox.reserve_recv_marker().expect("the queued message admits a marker");
+    inbox.bind_recv_marker(token, Some(reference));
+
+    let mut reservation = inbox
+        .reserve_message_insertion(InboxMessageTokenPurpose::Preserve, true, 1)
+        .expect("the priority message reserves its final slot");
+    reservation.observe_priority_marker_reference(reference);
+    reservation.observe_priority_marker_reference(reference);
+    assert_eq!(
+        inbox.publish_reserved_messages(reservation, Box::new([proof.small(1).unwrap()])),
+        5,
+        "one insertion plus one newly encountered marker is charged"
+    );
+    let marker = inbox
+        .recv_markers
+        .as_ref()
+        .unwrap()
+        .slots
+        .iter()
+        .find(|slot| slot.state == (RecvMarkerState::Bound { ref_words: reference }))
+        .unwrap();
+    assert!(marker.in_priority_queue);
+
+    let mut reservation = inbox
+        .reserve_message_insertion(InboxMessageTokenPurpose::Preserve, true, 1)
+        .expect("the next priority message reserves its final slot");
+    reservation.observe_priority_marker_reference(reference);
+    assert_eq!(
+        inbox.publish_reserved_messages(reservation, Box::new([proof.small(2).unwrap()])),
+        1,
+        "a marker already in the priority queue is not charged again"
+    );
+    let marker = inbox
+        .recv_markers
+        .as_ref()
+        .unwrap()
+        .slots
+        .iter()
+        .find(|slot| slot.state == (RecvMarkerState::Bound { ref_words: reference }))
+        .unwrap();
+    assert!(marker.in_priority_queue);
+}
+
+#[test]
 fn recv_marker_capacity_eviction_lru() {
     let mut inbox = Inbox::new();
     let proof = dreamvm_term::execution_word_proof();

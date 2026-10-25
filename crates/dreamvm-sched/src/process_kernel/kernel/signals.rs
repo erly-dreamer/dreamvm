@@ -59,7 +59,7 @@ impl ProcessKernel {
         }
         let term_lease = state.term_domain_lease();
         let attempted =
-            lease.with_taskless_literal_release_scope( |process, mut heap, store| {
+            lease.with_taskless_literal_release_scope( |process, mut heap, mut store| {
                 if matches!(
                     process.status,
                     ProcessStatus::Exiting(_) | ProcessStatus::Exited
@@ -98,7 +98,7 @@ impl ProcessKernel {
                     let plan = RootCountPlan::taskless(process);
                     let authorities = TasklessResidentRootAuthorities {
                         state: state.gc_root_authorities(),
-                        store,
+                        store: store.reborrow(),
                     };
                     let scope = RootScope::split_taskless(
                         process, authorities, TasklessNativeOwnerAuthority { absence: absence.reborrow() },
@@ -148,7 +148,7 @@ impl ProcessKernel {
                                 let plan = RootCountPlan::taskless(process);
                                 let authorities = TasklessResidentRootAuthorities {
                                     state: state.gc_root_authorities(),
-                                    store,
+                                    store: store.reborrow(),
                                 };
                                 let scope = RootScope::split_taskless(
                                     process,
@@ -212,7 +212,7 @@ impl ProcessKernel {
                             let plan = RootCountPlan::taskless(process);
                             let authorities = TasklessResidentRootAuthorities {
                                 state: state.gc_root_authorities(),
-                                store,
+                                store: store.reborrow(),
                             };
                             let scope = RootScope::split_taskless(
                                 process,
@@ -406,7 +406,6 @@ impl ProcessKernel {
                 metrics.add_reductions(u64::from(reductions));
             }
             request.completion.complete();
-            drop(request);
         }
         if incident {
             tracing::error!(target: "dreamvm_sched::rust_host", "literal copy committed after contained owner retirement panic");

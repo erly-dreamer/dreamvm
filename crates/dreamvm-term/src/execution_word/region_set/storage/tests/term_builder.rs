@@ -82,6 +82,101 @@ fn canonical_integer_build_reports_boxed_heap_words() {
     }
 }
 
+#[test]
+fn prepared_mailbox_payload_ref_scan_excludes_token_and_accepts_binary() {
+    let domain = Domain::new();
+    let reference = domain.vm.mint_ref_words(&[41, 43, 47]).unwrap();
+    let label_reference = domain.vm.mint_ref_words(&[53, 59, 61]).unwrap();
+    for has_label in [false, true] {
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let reference = builder.reference(reference.clone())?;
+            let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![7; 8]))?;
+            let payload = builder.tuple(&[reference, binary, reference])?;
+            let aggregate = if has_label {
+                let label = builder.reference(label_reference.clone())?;
+                builder.tuple(&[payload, label])?
+            } else {
+                builder.tuple(&[payload])?
+            };
+            builder.select_result(aggregate)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            0,
+        )
+        .unwrap();
+        let mut references = Vec::new();
+        let commit = owner
+            .install_prepared_tuple_payload_ref_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+                &mut |reference| references.push(reference),
+            )
+            .unwrap();
+        assert_eq!(references, [[41, 43, 47]]);
+        assert_eq!(commit.fragment_words, 0);
+        assert!(commit.fragment_span.is_none());
+        assert_eq!(
+            owner
+                .with_term_ref(&domain.lease, commit.exported_root, |term| term
+                    .tuple_arity())
+                .unwrap()
+                .unwrap(),
+            Some(1 + usize::from(has_label))
+        );
+        owner.close();
+    }
+}
+
+#[test]
+fn prepared_message_ref_scan_waits_for_fragment_seat_admission() {
+    let domain = Domain::new();
+    let reference = domain.vm.mint_ref_words(&[67, 71, 73]).unwrap();
+    let mut owner = four_word_owner(&domain);
+    let before = owner_projection_state(&owner);
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let reference = builder.reference(reference.clone())?;
+        let payload = builder.tuple(&[reference, reference, reference])?;
+        let label = builder.small(17)?;
+        let aggregate = builder.tuple(&[payload, label])?;
+        builder.select_result(aggregate)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap()
+    .with_incoming_message_allocation(None);
+    let mut references = Vec::new();
+    let mut reservations = 0;
+    let rejected = owner.install_prepared_message_pair_term_build(
+        &domain.lease,
+        Box::new([]),
+        RegionSetFragmentInstallVHeapBase::default(),
+        plan,
+        &mut || {
+            reservations += 1;
+            Err(RegionSetTermBuildRejection::Allocation)
+        },
+        Some(&mut |reference| references.push(reference)),
+    );
+    assert!(matches!(
+        rejected,
+        Err(RegionSetTermBuildRejection::Allocation)
+    ));
+    assert_eq!(reservations, 1);
+    assert!(references.is_empty());
+    assert_eq!(owner_projection_state(&owner), before);
+    owner.close();
+}
+
 fn four_word_owner(domain: &Domain) -> RegionSetOwner {
     let mut young = FreshDirectInput::empty();
     young.capacity = 4;

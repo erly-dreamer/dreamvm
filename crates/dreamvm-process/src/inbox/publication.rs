@@ -1091,6 +1091,18 @@ pub enum PrevalidatedResidentStagedPublication {
     },
 }
 
+impl PrevalidatedResidentStagedPublication {
+    /// Whether consuming this front may commit priority-message marker work.
+    #[doc(hidden)]
+    pub fn requires_priority_marker_count_storage(&self) -> bool {
+        matches!(
+            self,
+            Self::Message(publication)
+                if publication.credit.priority_marker_scan.is_some()
+        )
+    }
+}
+
 /// Failure before one selected staged front enters source transit.
 #[doc(hidden)]
 pub enum ResidentStagedPublicationPreparationFailure {

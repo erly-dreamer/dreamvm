@@ -47,19 +47,19 @@ use crate::rootset::Rootset;
 use crate::stats::GcStats;
 
 mod collection;
-mod scope_dictionary;
 mod fence;
 mod literal_area_scan;
-pub use literal_area_scan::literal_area_gc_need_check_reductions;
+mod scope_dictionary;
 pub use collection::{
     ProcessRegionCollectionAdmission, ProcessRegionCollectionAdmissionStage,
     ProcessRegionCollectionFailure, ProcessRegionCollectionOutcome, ProcessRegionCollectionRequest,
     ProcessRegionDeferredCollection, ProcessRegionMaxHeapAdmission, ProcessRegionMaxHeapPolicy,
-    ProcessRegionPostCollection, ProcessRegionRootAdmission,
+    ProcessRegionPostCollection, ProcessRegionQueuedFragment, ProcessRegionRootAdmission,
     ProcessRegionYieldingMapSnapshotPostCollection,
     ProcessRegionYieldingSemanticPairPostCollection,
 };
 pub use fence::{ProcessHeapEncodeFence, ProcessHeapEncodeFenceFailure};
+pub use literal_area_scan::literal_area_gc_need_check_reductions;
 mod owner_transfer;
 pub use owner_transfer::{
     ProcessOwnedTermCohortDetachSessionOwnerRestoreStorage,
