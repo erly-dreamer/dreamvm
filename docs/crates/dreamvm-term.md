@@ -387,8 +387,9 @@ this unread Message graft has its separate Fragment placement and must not be
 folded into a generic Young import.
 Resource and MagicRef original-area census counts each shell once, independent
 of payload identity and retained bytes; this leaf admission does not complete
-the persistent literal-area carrier/release cut. Fun literal-area admission and
-original persistent HAMT allocation census remain open.
+the persistent literal-area carrier/release cut. Exported-fun area admission
+and projection are covered; complete fun release graphs and original persistent
+HAMT allocation census remain open.
 
 ## Semantic and physical accounting
 

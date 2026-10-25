@@ -5110,7 +5110,6 @@ impl ProcessImpl {
             };
             if holder.source_kind != Some(PreparedMapUpdateSourceKind::DirectHamt)
                 || holder.semantic_plan.is_some()
-                || holder.resident_candidate_root.is_some()
                 || holder.semantic_root_admission.is_some()
             {
                 return Err(MapUpdateSettlementFailure::StaleRequest);
@@ -5161,7 +5160,10 @@ impl ProcessImpl {
                 .resident_map_update
                 .as_mut()
                 .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
-            if holder.semantic_roots.len() != prefix || !holder.candidate_semantics.is_clear() {
+            if holder.semantic_roots.len() != prefix
+                || holder.resident_candidate_root.is_some()
+                || !holder.candidate_semantics.is_clear()
+            {
                 return Err(MapUpdateSettlementFailure::StaleRequest);
             }
             holder.direct_hamt_candidates = None;

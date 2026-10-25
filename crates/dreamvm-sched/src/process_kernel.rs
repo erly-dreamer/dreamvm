@@ -157,7 +157,7 @@ pub(crate) use mailbox_publication::{
     commit_contained_staged_failures, contain_failed_resident_staged_front,
     recover_running_resident_inbox_front, retire_obsolete_system_task_failure,
 };
-#[cfg(test)]
+#[cfg(any(test, not(feature = "beam")))]
 pub(crate) use native_fiber::NativeFiber;
 #[cfg(not(feature = "beam"))]
 pub(crate) use native_fiber::NativeFiberEntry;
