@@ -22,6 +22,7 @@ pub(super) enum ColdRecord {
     Fun(ControlBox<ResidentFunDescriptor, OriginAllocator>),
     FlatMap(ResidentFlatMapDescriptor),
     MapOrigin(ResidentMapOriginDescriptor),
+    LiteralArea(ResidentLiteralArea),
     BinaryLease(ResidentBinaryLeaseDescriptor),
     MatchContext(ResidentMatchContextDescriptor),
     NativeRecord(ResidentNativeRecordDescriptor),
@@ -69,6 +70,7 @@ impl ColdRecord {
             Self::Fun(_) => DescriptorRecordKind::ResidentFun,
             Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
             Self::MapOrigin(_) => DescriptorRecordKind::ResidentMapOrigin,
+            Self::LiteralArea(_) => DescriptorRecordKind::ResidentLiteralArea,
             Self::BinaryLease(_) => DescriptorRecordKind::ResidentBinaryLease,
             Self::MatchContext(_) => DescriptorRecordKind::ResidentMatchContext,
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
@@ -120,6 +122,7 @@ impl ColdRecord {
             | Self::MagicRef(_)
             | Self::Resource(_)
             | Self::MapOrigin(_)
+            | Self::LiteralArea(_)
             | Self::MatchContext(_)
             | Self::NativeRecord(_)
             | Self::Hamt(_) => 0,
@@ -193,6 +196,13 @@ impl ColdRecord {
         match self {
             Self::MapOrigin(record) => record,
             _ => panic!("a qualified record retains its MapOrigin kind"),
+        }
+    }
+
+    pub(super) fn literal_area(&self) -> &ResidentLiteralArea {
+        match self {
+            Self::LiteralArea(record) => record,
+            _ => panic!("a qualified record retains its literal-area kind"),
         }
     }
 

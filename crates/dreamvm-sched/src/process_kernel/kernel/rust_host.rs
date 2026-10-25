@@ -3250,24 +3250,129 @@ impl ProcessKernel {
                     );
                     drop(zero_roots);
                     match unread {
-                        Ok((commit, false)) => {
+                        Ok((commit, _resident_references)) => {
                             process.record_persistent_literal_release_message_progress(
                                 &commit.message_progress,
                             );
-                            return (
-                                true,
-                                Some(process.take_ready_persistent_literal_release().unwrap()),
-                                None,
-                                false,
-                                commit.retirement_incident,
+                            let needs_gc = if let Some(needs_gc) =
+                                process.persistent_literal_release_gc_need()
+                            {
+                                needs_gc
+                            } else {
+                                let plan = RootCountPlan::rust_host(process);
+                                let authorities = RustHostResidentRootAuthorities {
+                                    state: state.gc_root_authorities(),
+                                    store: store.reborrow(),
+                                };
+                                let scope = RootScope::split_rust_host(
+                                    process,
+                                    authorities,
+                                    native_owner.reborrow(),
+                                );
+                                let inventory = RustHostRootInventory::new(scope, plan);
+                                let need = heap.inspect_retired_literal_area_gc_need(
+                                    term_lease,
+                                    &source,
+                                    |admission| inventory.admit(admission),
+                                );
+                                let need = match need {
+                                    Ok(need) => need,
+                                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                                        crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                                    ) | dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                                        dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                                    )) => return (false, None, None, false, false),
+                                    Err(failure) => panic!(
+                                        "RustHost literal release preserves its exact semantic root source: {failure:?}"
+                                    ),
+                                };
+                                debug_assert!(
+                                    !need.clear_fvalue,
+                                    "RustHost execution has no resident exception value"
+                                );
+                                let check_reductions =
+                                    dreamvm_gc::literal_area_gc_need_check_reductions(
+                                        need.semantic_words_scanned,
+                                        dreamvm_interp::LatencyPolicy::SLOT_BUDGET as u32,
+                                    );
+                                process.record_persistent_literal_release_gc_need(
+                                    need.needs_gc,
+                                    check_reductions,
+                                );
+                                need.needs_gc
+                            };
+                            if needs_gc {
+                                process.request_gc(dreamvm_process::GcRequest::Major);
+                                return (
+                                    false,
+                                    None,
+                                    None,
+                                    true,
+                                    commit.retirement_incident,
+                                );
+                            }
+
+                            let plan = RootCountPlan::rust_host(process);
+                            let authorities = RustHostResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store: store.reborrow(),
+                            };
+                            let scope = RootScope::split_rust_host(
+                                process,
+                                authorities,
+                                native_owner.reborrow(),
                             );
-                        }
-                        Ok((commit, true)) => {
-                            process.record_persistent_literal_release_message_progress(
-                                &commit.message_progress,
+                            let inventory = RustHostRootInventory::new(scope, plan);
+                            let mut zero_roots = None;
+                            let retired = heap.retire_unreferenced_literal_area_bindings(
+                                term_lease,
+                                &source,
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero, post) =
+                                        inventory.into_process_region_collection_parts();
+                                    zero_roots = Some(zero);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                        (roots, post),
+                                    )
+                                },
                             );
-                            process.request_gc(dreamvm_process::GcRequest::Major);
-                            return (false, None, None, true, commit.retirement_incident);
+                            drop(zero_roots);
+                            match retired {
+                                Ok(false) => {
+                                    return (
+                                        true,
+                                        Some(
+                                            process
+                                                .take_ready_persistent_literal_release()
+                                                .unwrap(),
+                                        ),
+                                        None,
+                                        false,
+                                        commit.retirement_incident,
+                                    );
+                                }
+                                Ok(true) => {
+                                    process.request_gc(dreamvm_process::GcRequest::Major);
+                                    return (
+                                        false,
+                                        None,
+                                        None,
+                                        true,
+                                        commit.retirement_incident,
+                                    );
+                                }
+                                Err(
+                                    dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                                        crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                                    ) | dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                                        dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                                    ),
+                                ) => return (false, None, None, false, false),
+                                Err(failure) => panic!(
+                                    "RustHost literal binding retirement preserves its complete root owner: {failure:?}"
+                                ),
+                            }
                         }
                         Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageCopy(failure)) => {
                             process.record_persistent_literal_release_message_progress(

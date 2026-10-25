@@ -2720,7 +2720,7 @@ impl ProcessKernel {
             let mut unread_incident = false;
             let initialized = lease
                 .with_active_beam(|scope| {
-                    let (task, mut heap, store, mut resident) = scope.into_parts();
+                    let (task, mut heap, mut store, mut resident) = scope.into_parts();
                     let process = resident.process();
                     if !literal_release
                         && (process.flags.gc_request.is_none() || !process.has_pending_system_gc())
@@ -2751,7 +2751,7 @@ impl ProcessKernel {
                         let mut task_roots = task.split_gc_roots();
                         let roots = RootScope::split_running(resident.process_mut(), &mut task_roots,
                             TaskNativeOwnerAuthority { absence: absence.reborrow() }, x_extent, y_extent,
-                            BeamResidentRootAuthorities { state: state.gc_root_authorities(), store });
+                            BeamResidentRootAuthorities { state: state.gc_root_authorities(), store: store.reborrow() });
                         let inventory = RunningRootInventory::new(roots, plan);
                         let mut zero = None;
                         let outcome = authority.consume(|capability| {
@@ -2769,7 +2769,7 @@ impl ProcessKernel {
                                 })
                         });
                         drop(zero);
-                        let (commit, resident_references) = match outcome {
+                        let (commit, _resident_references) = match outcome {
                             Ok(result) => result,
                             Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageCopy(failure)) => {
                                 resident.process_mut().record_persistent_literal_release_message_progress(
@@ -2798,12 +2798,114 @@ impl ProcessKernel {
                             unread_incident = true;
                             return None;
                         }
-                        if !resident_references {
-                            let request = resident
-                                .process_mut()
-                                .take_ready_persistent_literal_release()
-                                .expect("the same original source remains ready");
-                            return Some(Some(request));
+                        let process = resident.process();
+                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                        let plan = RootCountPlan::running(
+                            process,
+                            &task.interp,
+                            x_extent,
+                            y_extent,
+                            task.parked_apply_task(),
+                        );
+                        let mut task_roots = task.split_gc_roots();
+                        let roots = RootScope::split_running(
+                            resident.process_mut(),
+                            &mut task_roots,
+                            TaskNativeOwnerAuthority {
+                                absence: absence.reborrow(),
+                            },
+                            x_extent,
+                            y_extent,
+                            BeamResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store: store.reborrow(),
+                            },
+                        );
+                        let inventory = RunningRootInventory::new(roots, plan);
+                        let needs_gc = if let Some(needs_gc) =
+                            resident.process().persistent_literal_release_gc_need()
+                        {
+                            needs_gc
+                        } else {
+                            let need = heap.inspect_retired_literal_area_gc_need(
+                                state.term_domain_lease(),
+                                &source,
+                                |admission| inventory.admit(admission),
+                            );
+                            let need = match need {
+                                Ok(need) => need,
+                                Err(_) => return None,
+                            };
+                            if need.clear_fvalue {
+                                assert!(
+                                    task.interp.clear_exception_after_literal_gc_need_check(),
+                                    "a matching fvalue root retains its resident exception holder"
+                                );
+                            }
+                            let check_reductions =
+                                dreamvm_gc::literal_area_gc_need_check_reductions(
+                                    need.semantic_words_scanned,
+                                    dreamvm_interp::LatencyPolicy::SLOT_BUDGET as u32,
+                                );
+                            let process = resident.process_mut();
+                            process.record_persistent_literal_release_gc_need(
+                                need.needs_gc,
+                                check_reductions,
+                            );
+                            need.needs_gc
+                        };
+                        if !needs_gc {
+                            let process = resident.process();
+                            let (x_extent, y_extent) =
+                                task.interp.suspended_execution_root_extents();
+                            let plan = RootCountPlan::running(
+                                process,
+                                &task.interp,
+                                x_extent,
+                                y_extent,
+                                task.parked_apply_task(),
+                            );
+                            let mut task_roots = task.split_gc_roots();
+                            let roots = RootScope::split_running(
+                                resident.process_mut(),
+                                &mut task_roots,
+                                TaskNativeOwnerAuthority {
+                                    absence: absence.reborrow(),
+                                },
+                                x_extent,
+                                y_extent,
+                                BeamResidentRootAuthorities {
+                                    state: state.gc_root_authorities(),
+                                    store: store.reborrow(),
+                                },
+                            );
+                            let inventory = RunningRootInventory::new(roots, plan);
+                            let mut zero = None;
+                            let retired = heap.retire_unreferenced_literal_area_bindings(
+                                state.term_domain_lease(),
+                                &source,
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero_roots, post) =
+                                        inventory.into_process_region_collection_parts();
+                                    zero = Some(zero_roots);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                        (roots, post),
+                                    )
+                                },
+                            );
+                            drop(zero);
+                            match retired {
+                                Ok(false) => {
+                                    let request = resident
+                                        .process_mut()
+                                        .take_ready_persistent_literal_release()
+                                        .expect("the same original source remains ready");
+                                    return Some(Some(request));
+                                }
+                                Ok(true) => {}
+                                Err(_) => return None,
+                            }
                         }
                     }
                     let process = resident.process();

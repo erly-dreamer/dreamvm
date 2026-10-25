@@ -451,6 +451,7 @@ impl ProcessTermScope<'_> {
                 Ok(Ok(Some(ProcessRegionOwnedTermCohortInstallCommit {
                     report: commit.report,
                     fragment_words: 0,
+                    fragment_span: None,
                     retirement_incident: commit.retirement_incident,
                 })))
             }
@@ -488,6 +489,35 @@ impl ProcessTermScope<'_> {
         Result<Option<ProcessRegionOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>,
         dreamvm_term::OwnedTermImportBatchPreparationRejection<ResolveError>,
     > {
+        self.try_install_nonmoving_incoming_message_batch_with_fragment_slot(
+            lease,
+            owned,
+            resolve_atom,
+            allocation,
+            output_slots,
+            || Ok(()),
+        )
+    }
+
+    /// Attempt an incoming copy while reserving exact matched-fragment
+    /// custody only when the prepared term copy selects Fragment placement.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "source qualification and copy refusal preserve distinct original errors"
+    )]
+    pub fn try_install_nonmoving_incoming_message_batch_with_fragment_slot<ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        owned: &mut Option<Vec<OwnedTerm>>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
+        allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
+        output_slots: &mut [ExecutionWord],
+        reserve_fragment_slot: impl FnMut() -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<
+        Result<Option<ProcessRegionOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>,
+        dreamvm_term::OwnedTermImportBatchPreparationRejection<ResolveError>,
+    > {
         if owned.as_ref().map_or(0, Vec::len) != output_slots.len() {
             return Ok(Ok(None));
         }
@@ -500,12 +530,13 @@ impl ProcessTermScope<'_> {
         let installed = self
             .region
             .owner_mut()
-            .try_install_same_vm_incoming_message_batch(
+            .try_install_same_vm_incoming_message_batch_with_fragment_slot(
                 lease,
                 owned,
                 resolve_atom,
                 allocation,
                 base,
+                reserve_fragment_slot,
             )?;
         match installed {
             Ok(Some(commit)) => {
@@ -520,6 +551,7 @@ impl ProcessTermScope<'_> {
                 Ok(Ok(Some(ProcessRegionOwnedTermCohortInstallCommit {
                     report: commit.report,
                     fragment_words,
+                    fragment_span: commit.fragment_span,
                     retirement_incident: commit.retirement_incident,
                 })))
             }
@@ -808,12 +840,14 @@ impl ProcessRegionModuleLiteralBatchInstallCommit {
 
 /// Irreversible process-heap publication of one owned-value cohort.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ProcessRegionOwnedTermCohortInstallCommit {
     /// Imported graph and binary virtual-heap accounting.
     pub report: RegionSetFragmentInstallReport,
     /// Imported words that arrived as an attached message fragment.
     pub fragment_words: usize,
+    /// Exact allocation custody for an incoming message fragment.
+    pub fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
     /// A contained owner panicked while retiring after publication.
     pub retirement_incident: bool,
 }
@@ -945,6 +979,7 @@ impl ProcessRegionOwnedTermCohortInstaller<'_, '_, '_> {
         Ok(ProcessRegionOwnedTermCohortInstallCommit {
             report: commit.report,
             fragment_words: 0,
+            fragment_span: commit.fragment_span,
             retirement_incident: commit.retirement_incident,
         })
     }
@@ -1006,6 +1041,7 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
         Ok(ProcessRegionOwnedTermCohortInstallCommit {
             report: commit.report,
             fragment_words,
+            fragment_span: commit.fragment_span,
             retirement_incident: commit.retirement_incident,
         })
     }

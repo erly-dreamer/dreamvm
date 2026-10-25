@@ -2633,6 +2633,7 @@ impl Scheduler {
         progress: &mut bool,
     ) -> ParkedFoldOutcome {
         if self.kernel.gc_source_is_frozen(pid)
+            && !self.kernel.literal_release_signal_check_complete(pid)
             && !self.kernel.resident_has_staged_high_priority_signal(pid)
             && !self
                 .kernel
@@ -2684,6 +2685,18 @@ impl Scheduler {
             {
                 self.settle_parked_signal_count_units(pid);
                 return ParkedFoldOutcome::Terminated;
+            }
+            if self
+                .kernel
+                .with_resident(pid, |process| {
+                    !process.has_pending_signals()
+                        && process.resident_signal_fold_request().is_none()
+                })
+                .unwrap_or(false)
+            {
+                // The selected OTP signal pass is complete even though a
+                // signal-owned operation may retain a separate continuation.
+                self.settle_parked_signal_count_units(pid);
             }
             // The signal fold may have admitted a query before this captured
             // prefix finishes. Its reply owns that exact request position.
@@ -2739,14 +2752,13 @@ impl Scheduler {
     /// Settle one combined OTP raw-count receipt at a fully drained signal
     /// invocation. A refused Service leaves the raw suffix on ProcessRareState.
     fn settle_parked_signal_count_units(&mut self, pid: &DreamPid) {
-        let raw_units = self
+        let reductions = self
             .kernel
-            .with_resident_mut(pid, |process| process.take_signal_count_units())
-            .unwrap_or(0);
-        if raw_units == 0 {
+            .with_resident_mut(pid, |process| process.take_signal_count_reductions())
+            .flatten();
+        let Some(reductions) = reductions else {
             return;
-        }
-        let reductions = u32::try_from(raw_units / 4 + 1).unwrap_or(u32::MAX);
+        };
         self.charge_parked_system_reductions(pid, reductions);
         self.kernel.with_beam_task_mut(pid, |task| {
             if task.reduction_accounting.open {
@@ -3006,6 +3018,17 @@ impl Scheduler {
                 &mut self.io.port_table,
                 &self.env.socket_delivery_registry,
             );
+        }
+
+        if self
+            .kernel
+            .with_resident(pid, |process| {
+                !process.has_pending_signals()
+                    && process.resident_signal_fold_request().is_none()
+            })
+            .unwrap_or(false)
+        {
+            self.settle_parked_signal_count_units(pid);
         }
 
         if self

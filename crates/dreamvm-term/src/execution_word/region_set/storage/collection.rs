@@ -712,15 +712,26 @@ impl RegionSetOwner {
         faults.check(RelocationFaultPoint::BeforePlanning)?;
         let source = LiveB5Source::open(self)?;
         let mut minor_roots = Vec::new();
+        let mut minor_private_map_roots = Vec::new();
         let traced_roots = if mode == B5CollectionMode::Minor {
             let old_objects = direct_object_count(&source, DirectSpace::Old)?;
             minor_roots
                 .try_reserve_exact(roots.len().saturating_add(old_objects))
                 .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+            minor_private_map_roots
+                .try_reserve_exact(old_objects)
+                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
             minor_roots.extend_from_slice(roots);
             let mut source_index = 0_usize;
             while source_index < source.descriptor.old_len {
-                minor_roots.push(source.direct_root_word(DirectSpace::Old, source_index)?);
+                let private_map =
+                    DirectMapAllocationView::at(&source, DirectSpace::Old, source_index)?
+                        .is_some_and(|view| view.is_private());
+                if private_map {
+                    minor_private_map_roots.push((DirectSpace::Old, source_index));
+                } else {
+                    minor_roots.push(source.direct_root_word(DirectSpace::Old, source_index)?);
+                }
                 source_index = direct_object_end(&source, DirectSpace::Old, source_index)?;
             }
             minor_roots.as_slice()
@@ -732,7 +743,13 @@ impl RegionSetOwner {
         let mut lease_totals = B5CollectionLeaseTotals::default();
         let (reachability, excluded) = match excluded_range {
             None => (
-                trace_b5_collection_reachability(&source, traced_roots, mode, &mut lease_totals)?,
+                trace_b5_collection_reachability(
+                    &source,
+                    traced_roots,
+                    mode,
+                    &minor_private_map_roots,
+                    &mut lease_totals,
+                )?,
                 RegionSetCollectionExcludedReachability::default(),
             ),
             Some(range) => {
@@ -817,6 +834,16 @@ impl RegionSetOwner {
                                 (word, RelocationWordLocation::Root(roots.len() + index))
                             },
                         ),
+                        Some(&mut lease_totals),
+                    )?;
+                    extend_b5_private_map_roots(
+                        &source,
+                        &mut reachability,
+                        &mut pending,
+                        &mut cursor,
+                        &mut origins,
+                        traversal_bound,
+                        minor_private_map_roots.iter().copied(),
                         Some(&mut lease_totals),
                     )?;
                     extend_implicit_old_cold_reachability(
@@ -931,8 +958,6 @@ impl RegionSetOwner {
             self.marked_collection_facts(&source, trace)?;
         }
         let reachability = &trace.reachability;
-        let collection =
-            B5CollectionPlan::prepare(&source, reachability, mode, released_area, faults)?;
         let minor_roots = &trace.minor_roots;
         let excluded = trace.excluded;
         let traced_roots = if mode == B5CollectionMode::Minor {
@@ -940,6 +965,14 @@ impl RegionSetOwner {
         } else {
             roots
         };
+        let collection = B5CollectionPlan::prepare(
+            &source,
+            reachability,
+            traced_roots,
+            mode,
+            released_area,
+            faults,
+        )?;
         let replacement_descriptor =
             collection.replacement_descriptor(&source, young_capacity_floor)?;
         if collection.preserve_old && mode == B5CollectionMode::Minor {
@@ -979,6 +1012,13 @@ impl RegionSetOwner {
                 &mut work,
             )?;
         }
+        initialize_collected_literal_area_allocations(
+            &mut draft,
+            &source,
+            &collection,
+            faults,
+            &mut work,
+        )?;
         initialize_collected_direct_tails_and_starts(
             &mut draft,
             replacement_descriptor,
@@ -1019,10 +1059,16 @@ impl RegionSetOwner {
             None => draft.publish()?,
         };
         let candidate_source = LiveB5Source::open(&candidate)?;
+        let candidate_private_map_roots = if mode == B5CollectionMode::Minor {
+            implicit_old_private_map_roots(&candidate_source)?
+        } else {
+            Vec::new()
+        };
         let candidate_reachability = trace_b5_collection_reachability(
             &candidate_source,
             &rewritten_all_roots,
             mode,
+            &candidate_private_map_roots,
             &mut trace.lease_totals,
         )?;
         if !candidate_reachability.is_complete(&candidate_source)?
@@ -1165,7 +1211,7 @@ impl RegionSetOwner {
             source,
             &collection.young_survivors,
             collection,
-            draft.core(),
+            &mut draft,
             faults,
             &mut work,
             |destination_index, word| {
@@ -1205,7 +1251,7 @@ impl RegionSetOwner {
             source,
             &collection.old,
             collection,
-            draft.core(),
+            &mut draft,
             faults,
             &mut work,
             |index, word| {
@@ -1311,7 +1357,7 @@ impl RegionSetOwner {
         source: &LiveB5Source<'_>,
         direct: &DirectCollectionPlan,
         collection: &B5CollectionPlan,
-        destination_base: &RegionSetCore,
+        draft: &mut B5Draft,
         faults: &RelocationFaultSelector,
         work: &mut B5RelocationWork,
         mut write: impl FnMut(usize, ObjectStorageWord) -> Result<(), B5RelocationRejection>,
@@ -1328,6 +1374,40 @@ impl RegionSetOwner {
             }
             if mapped != destination_index {
                 return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            if let Some(view) = DirectMapAllocationView::at(source, space, source_index)? {
+                let map_end = view.end();
+                let next_source_index = rewrite_direct_map_allocation_fields(
+                    source,
+                    &view,
+                    destination_index,
+                    draft,
+                    |field, destination, work| {
+                        rewrite_collected_direct_map_field(
+                            source,
+                            field,
+                            destination,
+                            collection,
+                            work,
+                        )
+                    },
+                    |_, index, word| {
+                        write(index, word)?;
+                        faults.check(match direct.destination_space {
+                            DirectSpace::Young => RelocationFaultPoint::AfterYoungWord(index + 1),
+                            DirectSpace::Old => RelocationFaultPoint::AfterOldWord(index + 1),
+                        })
+                    },
+                    work,
+                )?;
+                if next_source_index != map_end {
+                    return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                }
+                destination_index = destination_index
+                    .checked_add(map_end - source_index)
+                    .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                source_index = map_end;
+                continue;
             }
             match source.start(space, source_index)? {
                 DirectStartShape::Cons => {
@@ -1346,7 +1426,7 @@ impl RegionSetOwner {
                         let rewritten = source.rewrite_collected_execution_word(
                             child,
                             location,
-                            destination_base,
+                            draft.core(),
                             collection,
                             work,
                         )?;
@@ -1415,9 +1495,7 @@ impl RegionSetOwner {
                                 window,
                                 collection,
                             )?
-                        } else if family == TermFamily::FlatMap
-                            && field_index == source_index + 1
-                        {
+                        } else if family == TermFamily::FlatMap && field_index == source_index + 1 {
                             source.word(space, field_index)?
                         } else {
                             let location = RelocationWordLocation::Direct {
@@ -1434,7 +1512,7 @@ impl RegionSetOwner {
                             ObjectStorageWord::execution(source.rewrite_collected_execution_word(
                                 child,
                                 location,
-                                destination_base,
+                                draft.core(),
                                 collection,
                                 work,
                             )?)
@@ -1743,6 +1821,7 @@ pub(super) fn trace_b5_reachability_charging_descriptor_suffix(
         first_charged_descriptor,
         B5CollectionMode::Preserve,
         None,
+        None,
     )
 }
 
@@ -1750,9 +1829,37 @@ fn trace_b5_collection_reachability(
     source: &LiveB5Source<'_>,
     roots: &[ExecutionWord],
     mode: B5CollectionMode,
+    private_map_roots: &[(DirectSpace, usize)],
     lease_totals: &mut B5CollectionLeaseTotals,
 ) -> Result<B5Reachability, B5RelocationRejection> {
-    trace_b5_reachability_inner(source, roots, 0, mode, Some(lease_totals))
+    trace_b5_reachability_inner(
+        source,
+        roots,
+        0,
+        mode,
+        Some(lease_totals),
+        Some(private_map_roots),
+    )
+}
+
+fn implicit_old_private_map_roots(
+    source: &LiveB5Source<'_>,
+) -> Result<Vec<(DirectSpace, usize)>, B5RelocationRejection> {
+    let old_objects = direct_object_count(source, DirectSpace::Old)?;
+    let mut roots = Vec::new();
+    roots
+        .try_reserve_exact(old_objects)
+        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+    let mut index = 0_usize;
+    while index < source.descriptor.old_len {
+        if DirectMapAllocationView::at(source, DirectSpace::Old, index)?
+            .is_some_and(|view| view.is_private())
+        {
+            roots.push((DirectSpace::Old, index));
+        }
+        index = direct_object_end(source, DirectSpace::Old, index)?;
+    }
+    Ok(roots)
 }
 
 fn trace_b5_reachability_inner(
@@ -1761,6 +1868,7 @@ fn trace_b5_reachability_inner(
     first_charged_descriptor: usize,
     mode: B5CollectionMode,
     mut lease_totals: Option<&mut B5CollectionLeaseTotals>,
+    private_map_roots: Option<&[(DirectSpace, usize)]>,
 ) -> Result<B5Reachability, B5RelocationRejection> {
     let (mut reachability, mut pending, mut origin_allocations, traversal_bound) =
         new_b5_reachability_trace(
@@ -1789,6 +1897,18 @@ fn trace_b5_reachability_inner(
             .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
         lease_totals.as_deref_mut(),
     )?;
+    if let Some(private_map_roots) = private_map_roots {
+        extend_b5_private_map_roots(
+            source,
+            &mut reachability,
+            &mut pending,
+            &mut cursor,
+            &mut origin_allocations,
+            traversal_bound,
+            private_map_roots.iter().copied(),
+            lease_totals.as_deref_mut(),
+        )?;
+    }
     if mode == B5CollectionMode::Minor {
         extend_implicit_old_cold_reachability(
             source,
@@ -1892,6 +2012,601 @@ fn new_b5_reachability_trace(
     ))
 }
 
+#[derive(Default)]
+pub(super) struct LiteralAreaForwarding {
+    entries: Vec<LiteralAreaForwardingEntry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LiteralAreaAllocationKind {
+    Map(DirectMapAllocationKind),
+    Ordinary(FragmentObjectShape),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LiteralAreaForwardingEntry {
+    binding_slot: u32,
+    generation: DescriptorSlotGeneration,
+    word_offset: u64,
+    kind: LiteralAreaAllocationKind,
+    destination_space: DirectSpace,
+    destination_start: usize,
+    physical_words: usize,
+}
+
+impl LiteralAreaForwardingEntry {
+    pub(super) const fn binding_slot(self) -> u32 {
+        self.binding_slot
+    }
+
+    pub(super) const fn generation(self) -> DescriptorSlotGeneration {
+        self.generation
+    }
+
+    pub(super) const fn word_offset(self) -> u64 {
+        self.word_offset
+    }
+
+    pub(super) const fn kind(self) -> LiteralAreaAllocationKind {
+        self.kind
+    }
+
+    pub(super) const fn destination_space(self) -> DirectSpace {
+        self.destination_space
+    }
+
+    pub(super) const fn destination_start(self) -> usize {
+        self.destination_start
+    }
+
+    pub(super) const fn physical_words(self) -> usize {
+        self.physical_words
+    }
+}
+
+impl LiteralAreaForwarding {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn entry(&self, index: usize) -> Option<LiteralAreaForwardingEntry> {
+        self.entries.get(index).copied()
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        binding_slot: u32,
+        generation: DescriptorSlotGeneration,
+        word_offset: u64,
+        kind: LiteralAreaAllocationKind,
+        physical_words: usize,
+        destination_space: DirectSpace,
+        destination_start: usize,
+    ) -> Result<(), B5RelocationRejection> {
+        if binding_slot == 0 {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        if physical_words == 0 {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.word_offset == word_offset && entry.kind != kind)
+        {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        if let Some(existing) = self.entries.iter().find(|entry| {
+            entry.word_offset == word_offset && entry.kind == kind
+        }) {
+            return if existing.destination_space == destination_space
+                && existing.destination_start == destination_start
+            {
+                Ok(())
+            } else {
+                Err(B5RelocationRejection::CandidateReachabilityMismatch)
+            };
+        }
+        let destination_end = destination_start
+            .checked_add(physical_words)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        if self.entries.iter().any(|entry| {
+            if entry.destination_space != destination_space {
+                return false;
+            }
+            entry
+                .destination_start
+                .checked_add(entry.physical_words)
+                .is_none_or(|existing_end| {
+                    destination_start < existing_end && entry.destination_start < destination_end
+                })
+        }) {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        self.entries
+            .try_reserve(1)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        self.entries.push(LiteralAreaForwardingEntry {
+            binding_slot,
+            generation,
+            word_offset,
+            kind,
+            destination_space,
+            destination_start,
+            physical_words,
+        });
+        Ok(())
+    }
+
+    pub(super) fn get(
+        &self,
+        _binding_slot: u32,
+        _generation: DescriptorSlotGeneration,
+        word_offset: u64,
+        kind: LiteralAreaAllocationKind,
+    ) -> Option<(DirectSpace, usize)> {
+        self.entries
+            .iter()
+            .find(|entry| {
+                entry.word_offset == word_offset && entry.kind == kind
+            })
+            .map(|entry| (entry.destination_space, entry.destination_start))
+    }
+
+    fn get_public(
+        &self,
+        _binding_slot: u32,
+        _generation: DescriptorSlotGeneration,
+        word_offset: u64,
+    ) -> Option<LiteralAreaForwardingEntry> {
+        self.entries.iter().copied().find(|entry| {
+            entry.word_offset == word_offset
+                && matches!(
+                    entry.kind,
+                    LiteralAreaAllocationKind::Ordinary(_)
+                        | LiteralAreaAllocationKind::Map(DirectMapAllocationKind::FlatMap { .. })
+                        | LiteralAreaAllocationKind::Map(DirectMapAllocationKind::HamtHead { .. })
+                )
+        })
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = LiteralAreaForwardingEntry> + '_ {
+        self.entries.iter().copied()
+    }
+
+    fn words_in(&self, space: DirectSpace) -> Result<usize, B5RelocationRejection> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.destination_space == space)
+            .try_fold(0_usize, |words, entry| {
+                words
+                    .checked_add(entry.physical_words)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)
+            })
+    }
+
+    fn start_metadata(&self, space: DirectSpace, index: usize) -> Option<DirectStartMetadata> {
+        self.entries.iter().find_map(|entry| {
+            let local = index.checked_sub(entry.destination_start)?;
+            if entry.destination_space != space || local >= entry.physical_words {
+                return None;
+            }
+            let shape = if local == 0 {
+                match entry.kind {
+                    LiteralAreaAllocationKind::Map(DirectMapAllocationKind::Leaf)
+                    | LiteralAreaAllocationKind::Ordinary(FragmentObjectShape::Cons) => {
+                        DirectStartShape::Cons
+                    }
+                    _ => DirectStartShape::Boxed,
+                }
+            } else {
+                DirectStartShape::Interior
+            };
+            Some(
+                if local == 0
+                    && matches!(
+                        entry.kind,
+                        LiteralAreaAllocationKind::Map(DirectMapAllocationKind::Bitmap { .. })
+                            | LiteralAreaAllocationKind::Map(DirectMapAllocationKind::Leaf)
+                            | LiteralAreaAllocationKind::Map(
+                                DirectMapAllocationKind::Collision { .. }
+                            )
+                    )
+                {
+                    DirectStartMetadata::private_map_allocation(shape, HeapObjectPlacement::Heap)
+                } else if local == 0 {
+                    DirectStartMetadata::heap(shape)
+                } else {
+                    DirectStartMetadata::heap(shape)
+                },
+            )
+        })
+    }
+}
+
+fn enqueue_public_literal_area_value(
+    source: &LiveB5Source<'_>,
+    selected: &ResidentLiteralArea,
+    word: ExecutionWord,
+    location: RelocationWordLocation,
+    published_root: bool,
+    destination_space: DirectSpace,
+    direct_words: usize,
+    forwarding: &mut LiteralAreaForwarding,
+) -> Result<(), B5RelocationRejection> {
+    let DecodedExecutionWord::External(reference) = word
+        .decode()
+        .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
+    else {
+        return Ok(());
+    };
+    let Some((slot, area)) = literal_area_binding_if_present(source, reference, location)? else {
+        return Ok(());
+    };
+    if !area.same_source(selected) {
+        return Ok(());
+    }
+    let view = literal_area_object::LiteralAreaObjectView::at(source, reference, location)?;
+    if view.generation() != slot.generation {
+        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+    }
+    if published_root {
+        let root = area
+            .resolve_external_root(reference)
+            .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+        if !area.contains_public_root(root) {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+        }
+    }
+    let map_kind = if published_root {
+        LiteralAreaMapAllocationView::public_root_kind(source, reference, location)?
+    } else {
+        LiteralAreaMapAllocationView::public_value_kind(source, reference, location)?
+    };
+    if let Some(kind) = map_kind {
+        return enqueue_literal_map_allocation(
+            source,
+            reference,
+            Some(slot.generation),
+            kind,
+            location,
+            selected,
+            destination_space,
+            direct_words,
+            forwarding,
+        );
+    }
+    match view.shape() {
+        FragmentObjectShape::Cons | FragmentObjectShape::Tuple => {}
+        _ => return Err(B5RelocationRejection::PrivateDescriptorEscaped { location }),
+    }
+    if forwarding
+        .get(
+            reference.owner_slot(),
+            slot.generation,
+            reference.word_offset(),
+            LiteralAreaAllocationKind::Ordinary(view.shape()),
+        )
+        .is_some()
+    {
+        return Ok(());
+    }
+    let destination_start = direct_words
+        .checked_add(forwarding.words_in(destination_space)?)
+        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+    forwarding.insert(
+        reference.owner_slot(),
+        slot.generation,
+        reference.word_offset(),
+        LiteralAreaAllocationKind::Ordinary(view.shape()),
+        view.physical_words(),
+        destination_space,
+        destination_start,
+    )
+}
+
+fn enqueue_private_literal_map_link(
+    source: &LiveB5Source<'_>,
+    selected: &ResidentLiteralArea,
+    reference: ExternalReference,
+    expected_generation: DescriptorSlotGeneration,
+    kind: DirectMapAllocationKind,
+    location: RelocationWordLocation,
+    destination_space: DirectSpace,
+    direct_words: usize,
+    forwarding: &mut LiteralAreaForwarding,
+) -> Result<(), B5RelocationRejection> {
+    let (slot, area) = source.literal_area_binding(reference, location)?;
+    if slot.generation != expected_generation {
+        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+    }
+    if !area.same_source(selected) {
+        return Ok(());
+    }
+    enqueue_literal_map_allocation(
+        source,
+        reference,
+        Some(expected_generation),
+        kind,
+        location,
+        selected,
+        destination_space,
+        direct_words,
+        forwarding,
+    )
+}
+
+fn enqueue_literal_map_allocation(
+    source: &LiveB5Source<'_>,
+    reference: ExternalReference,
+    expected_generation: Option<DescriptorSlotGeneration>,
+    kind: DirectMapAllocationKind,
+    location: RelocationWordLocation,
+    selected: &ResidentLiteralArea,
+    destination_space: DirectSpace,
+    direct_words: usize,
+    forwarding: &mut LiteralAreaForwarding,
+) -> Result<(), B5RelocationRejection> {
+    let (slot, area) = source.literal_area_binding(reference, location)?;
+    if !area.same_source(selected)
+        || expected_generation.is_some_and(|generation| generation != slot.generation)
+    {
+        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+    }
+    if forwarding
+        .get(
+            reference.owner_slot(),
+            slot.generation,
+            reference.word_offset(),
+            LiteralAreaAllocationKind::Map(kind),
+        )
+        .is_some()
+    {
+        return Ok(());
+    }
+    let view = LiteralAreaMapAllocationView::at(source, reference, kind, location)?;
+    let physical_words = literal_map_physical_words(kind)?;
+    if view.generation() != slot.generation || view.physical_words() != physical_words {
+        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+    }
+    let destination_start = direct_words
+        .checked_add(forwarding.words_in(destination_space)?)
+        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+    forwarding.insert(
+        reference.owner_slot(),
+        slot.generation,
+        reference.word_offset(),
+        LiteralAreaAllocationKind::Map(kind),
+        physical_words,
+        destination_space,
+        destination_start,
+    )
+}
+
+fn literal_area_binding_if_present<'source>(
+    source: &'source LiveB5Source<'_>,
+    reference: ExternalReference,
+    location: RelocationWordLocation,
+) -> Result<Option<(ColdDescriptorSlot, &'source ResidentLiteralArea)>, B5RelocationRejection> {
+    let index = usize::try_from(
+        reference
+            .owner_slot()
+            .checked_sub(1)
+            .ok_or(B5RelocationRejection::ExternalSlotOutOfBounds { location })?,
+    )
+    .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
+    let (_, plan, _) = source.record_pointer(index)?;
+    if plan.kind != DescriptorRecordKind::ResidentLiteralArea {
+        return Ok(None);
+    }
+    source.literal_area_binding(reference, location).map(Some)
+}
+
+fn literal_map_reference(
+    entry: LiteralAreaForwardingEntry,
+) -> Result<ExternalReference, B5RelocationRejection> {
+    let kind = match entry.kind() {
+        LiteralAreaAllocationKind::Map(DirectMapAllocationKind::Leaf)
+        | LiteralAreaAllocationKind::Ordinary(FragmentObjectShape::Cons) => ExternalKind::Cons,
+        _ => ExternalKind::Boxed,
+    };
+    ExecutionWord::external(kind, entry.binding_slot(), entry.word_offset())
+        .and_then(|word| word.decode())
+        .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+            location: RelocationWordLocation::Root(0),
+            error,
+        })
+        .and_then(|decoded| match decoded {
+            DecodedExecutionWord::External(reference) => Ok(reference),
+            _ => Err(B5RelocationRejection::CandidateReachabilityMismatch),
+        })
+}
+
+pub(super) fn initialize_collected_literal_area_allocations(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    collection: &B5CollectionPlan,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+) -> Result<(), B5RelocationRejection> {
+    for entry in collection.literal_area_forwarding.iter() {
+        let reference = literal_map_reference(entry)?;
+        let location = RelocationWordLocation::Root(0);
+        let map = match entry.kind() {
+            LiteralAreaAllocationKind::Map(kind) => Some(LiteralAreaMapAllocationView::at(
+                source, reference, kind, location,
+            )?),
+            LiteralAreaAllocationKind::Ordinary(_) => None,
+        };
+        let ordinary = match entry.kind() {
+            LiteralAreaAllocationKind::Ordinary(shape) => {
+                let view =
+                    literal_area_object::LiteralAreaObjectView::at(source, reference, location)?;
+                if view.shape() != shape {
+                    return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                }
+                Some(view)
+            }
+            LiteralAreaAllocationKind::Map(_) => None,
+        };
+        let words = map.as_ref().map_or_else(
+            || {
+                ordinary
+                    .as_ref()
+                    .expect("ordinary entry has a view")
+                    .words()
+            },
+            LiteralAreaMapAllocationView::words,
+        );
+        if words.len() != entry.physical_words() {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+        }
+        for (index, word) in words.iter().copied().enumerate() {
+            let rewritten = if let Some(view) = &map {
+                match view.field_at(index, location)? {
+                    Some(LiteralAreaMapAllocationField::PublicValue { value }) => {
+                        ObjectStorageWord::execution(source.rewrite_collected_execution_word(
+                            value,
+                            location,
+                            draft.core(),
+                            collection,
+                            work,
+                        )?)
+                    }
+                    Some(LiteralAreaMapAllocationField::PrivateMapLink { reference, kind }) => {
+                        let Some((space, start)) = collection.literal_area_forwarding.get(
+                            reference.owner_slot(),
+                            entry.generation(),
+                            reference.word_offset(),
+                            LiteralAreaAllocationKind::Map(kind),
+                        ) else {
+                            return Err(B5RelocationRejection::PrivateDescriptorEscaped {
+                                location,
+                            });
+                        };
+                        let pointer = destination_direct_pointer(draft.core(), space, start)?;
+                        work.direct_references_rewritten = work
+                            .direct_references_rewritten
+                            .checked_add(1)
+                            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                        ObjectStorageWord::execution(
+                            ExecutionWord::direct(pointer, direct_kind_for_map_allocation(kind))
+                                .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+                                    location,
+                                    error,
+                                })?,
+                        )
+                    }
+                    None => ObjectStorageWord::from_raw(word.raw()),
+                }
+            } else if let Some(value) = ordinary
+                .as_ref()
+                .expect("ordinary entry has a view")
+                .public_value_at(index, location)?
+            {
+                ObjectStorageWord::execution(source.rewrite_collected_execution_word(
+                    value,
+                    location,
+                    draft.core(),
+                    collection,
+                    work,
+                )?)
+            } else {
+                ObjectStorageWord::from_raw(word.raw())
+            };
+            let destination_index = entry
+                .destination_start()
+                .checked_add(index)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+            write_relocated_direct_word(
+                draft,
+                entry.destination_space(),
+                destination_index,
+                rewritten,
+                faults,
+            )?;
+            if index != 0
+                || matches!(
+                    entry.kind(),
+                    LiteralAreaAllocationKind::Map(DirectMapAllocationKind::Leaf)
+                        | LiteralAreaAllocationKind::Ordinary(FragmentObjectShape::Cons)
+                )
+            {
+                work.interior_words_rewritten = work
+                    .interior_words_rewritten
+                    .checked_add(1)
+                    .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn visit_direct_public_values(
+    source: &LiveB5Source<'_>,
+    space: DirectSpace,
+    start: usize,
+    end: usize,
+    mut visit: impl FnMut(RelocationWordLocation, ExecutionWord) -> Result<(), B5RelocationRejection>,
+) -> Result<(), B5RelocationRejection> {
+    let first = match source.start(space, start)? {
+        DirectStartShape::Cons => start,
+        DirectStartShape::Boxed => {
+            let header = match source.word(space, start)?.decode_control() {
+                Ok(ObjectStorageControl::Header(header)) => header,
+                Ok(_) => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
+                Err(error) => {
+                    return Err(B5RelocationRejection::InvalidObjectStorage {
+                        space,
+                        index: start,
+                        error,
+                    });
+                }
+            };
+            match header.kind() {
+                ObjectKind::Tuple => start + 1,
+                ObjectKind::Binary | ObjectKind::BitBinary => return Ok(()),
+                ObjectKind::FlatMap | ObjectKind::HamtMap => {
+                    return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                }
+                _ => return Ok(()),
+            }
+        }
+        DirectStartShape::Vacant | DirectStartShape::Interior => {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+    };
+    for index in first..end {
+        let location = RelocationWordLocation::Direct { space, index };
+        let value = source
+            .word(space, index)?
+            .decode_execution()
+            .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?;
+        visit(location, value)?;
+    }
+    Ok(())
+}
+
+fn literal_map_physical_words(
+    kind: DirectMapAllocationKind,
+) -> Result<usize, B5RelocationRejection> {
+    match kind {
+        DirectMapAllocationKind::FlatMap { pair_count } => pair_count
+            .checked_add(3)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded),
+        DirectMapAllocationKind::HamtHead { bitmap, .. } => 3_usize
+            .checked_add(bitmap.count_ones() as usize)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded),
+        DirectMapAllocationKind::Bitmap { bitmap } => 2_usize
+            .checked_add(bitmap.count_ones() as usize)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded),
+        DirectMapAllocationKind::Leaf => Ok(2),
+        DirectMapAllocationKind::Collision { entry_count } => entry_count
+            .checked_add(1)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded),
+    }
+}
+
 // Physical direct extents remain relocation quantities. Semantic heap words
 // follow OTP's HeapBits/SubBits layout and count an owned BinRef separately.
 pub(super) fn direct_object_heap_words(
@@ -1900,6 +2615,10 @@ pub(super) fn direct_object_heap_words(
     index: usize,
     end: usize,
 ) -> Result<usize, B5RelocationRejection> {
+    if let Some(map) = DirectMapAllocationView::at(source, space, index)? {
+        return usize::try_from(map.semantic_words())
+            .map_err(|_| B5RelocationRejection::TraversalBoundExceeded);
+    }
     let mut words = end - index;
     if source.start(space, index)? == DirectStartShape::Boxed {
         let header = match source.word(space, index)?.decode_control() {
@@ -1914,6 +2633,355 @@ pub(super) fn direct_object_heap_words(
         }
     }
     Ok(words)
+}
+
+/// Copy one typed map allocation, leaving its scalar/control fields untouched
+/// and rewriting only fields the map visitor qualifies as values or links.
+/// The writer owns the destination space and fault boundary for each word.
+pub(super) fn rewrite_direct_map_allocation_fields(
+    source: &LiveB5Source<'_>,
+    view: &DirectMapAllocationView<'_, '_>,
+    destination_start: usize,
+    draft: &mut B5Draft,
+    mut rewrite_field: impl FnMut(
+        DirectMapAllocationField,
+        &RegionSetCore,
+        &mut B5RelocationWork,
+    ) -> Result<ObjectStorageWord, B5RelocationRejection>,
+    mut write: impl FnMut(&mut B5Draft, usize, ObjectStorageWord) -> Result<(), B5RelocationRejection>,
+    work: &mut B5RelocationWork,
+) -> Result<usize, B5RelocationRejection> {
+    let source_space = view.space();
+    let source_start = view.start();
+    let source_end = view.end();
+    let boxed = source.start(source_space, source_start)? == DirectStartShape::Boxed;
+    let mut source_index = source_start;
+    let mut destination_index = destination_start;
+
+    view.visit_fields(|field| {
+        let location = match field {
+            DirectMapAllocationField::PublicValue { location, .. }
+            | DirectMapAllocationField::PrivateMapLink { location, .. } => location,
+        };
+        let field_index = match location {
+            RelocationWordLocation::Direct { space, index } if space == source_space => index,
+            _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
+        };
+        if field_index < source_index || field_index >= source_end {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+
+        while source_index < field_index {
+            let word = source.word(source_space, source_index)?;
+            write(draft, destination_index, word)?;
+            account_direct_map_interior(source_index, source_start, boxed, work)?;
+            source_index += 1;
+            destination_index += 1;
+        }
+
+        let word = rewrite_field(field, draft.core(), work)?;
+        write(draft, destination_index, word)?;
+        account_direct_map_interior(source_index, source_start, boxed, work)?;
+        source_index += 1;
+        destination_index += 1;
+        Ok(())
+    })?;
+
+    while source_index < source_end {
+        let word = source.word(source_space, source_index)?;
+        write(draft, destination_index, word)?;
+        account_direct_map_interior(source_index, source_start, boxed, work)?;
+        source_index += 1;
+        destination_index += 1;
+    }
+
+    let expected_end = destination_start
+        .checked_add(source_end - source_start)
+        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+    if destination_index != expected_end {
+        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+    }
+    Ok(source_end)
+}
+
+/// Relocate one direct map allocation without changing its coordinates.
+///
+/// Stopped growth keeps each source locus and cold slot stable, but rewrites
+/// every pointer against the replacement buffers. Ordinary values and typed
+/// private links use separate qualification paths.
+pub(super) fn relocate_direct_map_allocation(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    space: DirectSpace,
+    start: usize,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+) -> Result<Option<usize>, B5RelocationRejection> {
+    let Some(view) = DirectMapAllocationView::at(source, space, start)? else {
+        return Ok(None);
+    };
+    let end = view.end();
+    rewrite_direct_map_allocation_fields(
+        source,
+        &view,
+        start,
+        draft,
+        |field, destination, work| {
+            rewrite_relocated_direct_map_field(source, field, destination, work)
+        },
+        |draft, index, word| write_relocated_direct_word(draft, space, index, word, faults),
+        work,
+    )?;
+    Ok(Some(end))
+}
+
+fn rewrite_relocated_direct_map_field(
+    source: &LiveB5Source<'_>,
+    field: DirectMapAllocationField,
+    destination: &RegionSetCore,
+    work: &mut B5RelocationWork,
+) -> Result<ObjectStorageWord, B5RelocationRejection> {
+    match field {
+        DirectMapAllocationField::PublicValue { location, value } => source
+            .rewrite_execution_word(value, location, destination, work)
+            .map(ObjectStorageWord::execution),
+        DirectMapAllocationField::PrivateMapLink { location, target } => {
+            let (pointer, kind) = match target {
+                DirectMapAllocationLink::Process { space, start, kind } => {
+                    let target_view = DirectMapAllocationView::at(source, space, start)?
+                        .filter(|view| view.is_private() && view.kind() == kind)
+                        .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+                    let pointer =
+                        destination_direct_pointer(destination, space, target_view.start())?;
+                    (pointer, direct_kind_for_map_allocation(kind))
+                }
+                DirectMapAllocationLink::LiteralArea {
+                    reference,
+                    generation,
+                    ..
+                } => {
+                    let (slot, _) = source.literal_area_binding(reference, location)?;
+                    if slot.generation != generation {
+                        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                    }
+                    work.cold_references_validated = work
+                        .cold_references_validated
+                        .checked_add(1)
+                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                    return ExecutionWord::external(
+                        reference.kind(),
+                        reference.owner_slot(),
+                        reference.word_offset(),
+                    )
+                    .map(ObjectStorageWord::execution)
+                    .map_err(|error| {
+                        B5RelocationRejection::InvalidExecutionWord { location, error }
+                    });
+                }
+            };
+            work.direct_references_rewritten = work
+                .direct_references_rewritten
+                .checked_add(1)
+                .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+            ExecutionWord::direct(pointer, kind)
+                .map(ObjectStorageWord::execution)
+                .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })
+        }
+    }
+}
+
+pub(super) fn rewrite_collected_direct_map_allocation(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    view: &DirectMapAllocationView<'_, '_>,
+    destination_space: DirectSpace,
+    destination_start: usize,
+    collection: &B5CollectionPlan,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+) -> Result<(), B5RelocationRejection> {
+    rewrite_direct_map_allocation_fields(
+        source,
+        view,
+        destination_start,
+        draft,
+        |field, destination, work| {
+            rewrite_collected_direct_map_field(source, field, destination, collection, work)
+        },
+        |draft, index, word| {
+            write_relocated_direct_word(draft, destination_space, index, word, faults)
+        },
+        work,
+    )?;
+    Ok(())
+}
+
+fn rewrite_collected_direct_map_field(
+    source: &LiveB5Source<'_>,
+    field: DirectMapAllocationField,
+    destination: &RegionSetCore,
+    collection: &B5CollectionPlan,
+    work: &mut B5RelocationWork,
+) -> Result<ObjectStorageWord, B5RelocationRejection> {
+    match field {
+        DirectMapAllocationField::PublicValue { location, value } => {
+            if let DecodedExecutionWord::External(reference) = value
+                .decode()
+                .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
+                && let Some(rewritten) = collection.rewrite_selected_literal_area_value(
+                    source,
+                    reference,
+                    location,
+                    destination,
+                    work,
+                )?
+            {
+                return Ok(ObjectStorageWord::execution(rewritten));
+            }
+            source
+                .rewrite_collected_execution_word(value, location, destination, collection, work)
+                .map(ObjectStorageWord::execution)
+        }
+        DirectMapAllocationField::PrivateMapLink { location, target } => {
+            let (pointer, kind) = match target {
+                DirectMapAllocationLink::Process { space, start, kind } => {
+                    let target_view = DirectMapAllocationView::at(source, space, start)?
+                        .filter(|view| view.is_private() && view.kind() == kind)
+                        .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+                    let direct = collection.direct(space, target_view.start());
+                    let destination_index = direct
+                        .destination_by_source_start
+                        .get(target_view.start() - direct.source_start)
+                        .copied()
+                        .filter(|index| *index != COLLECTION_UNMAPPED)
+                        .ok_or(
+                            B5RelocationRejection::ReachableDirectObjectMissingFromCollection {
+                                space,
+                                source_index: target_view.start(),
+                            },
+                        )?;
+                    let target_core = if collection.preserve_old
+                        && source.descriptor.old_capacity != 0
+                        && direct.destination_space == DirectSpace::Old
+                    {
+                        source.core
+                    } else {
+                        destination
+                    };
+                    (
+                        destination_direct_pointer(
+                            target_core,
+                            direct.destination_space,
+                            destination_index,
+                        )?,
+                        direct_kind_for_map_allocation(kind),
+                    )
+                }
+                DirectMapAllocationLink::LiteralArea {
+                    reference,
+                    generation,
+                    kind,
+                } => {
+                    let (slot, area) = source.literal_area_binding(reference, location)?;
+                    if slot.generation != generation {
+                        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                    }
+                    let source_slot = usize::try_from(reference.owner_slot() - 1)
+                        .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
+                    let selected_release = collection
+                        .literal_release
+                        .as_ref()
+                        .is_some_and(|release| release.area.same_source(area));
+                    if selected_release {
+                        let Some((destination_space, destination_index)) =
+                            collection.literal_area_forwarding.get(
+                                reference.owner_slot(),
+                                generation,
+                                reference.word_offset(),
+                                LiteralAreaAllocationKind::Map(kind),
+                            )
+                        else {
+                            return Err(B5RelocationRejection::PrivateDescriptorEscaped {
+                                location,
+                            });
+                        };
+                        (
+                            destination_direct_pointer(
+                                destination,
+                                destination_space,
+                                destination_index,
+                            )?,
+                            direct_kind_for_map_allocation(kind),
+                        )
+                    } else {
+                        let destination_index = collection
+                            .cold
+                            .destination_by_source_slot
+                            .get(source_slot)
+                            .copied()
+                            .filter(|index| *index != COLLECTION_UNMAPPED)
+                            .ok_or(
+                                B5RelocationRejection::ReachableDescriptorMissingFromCollection {
+                                    source_slot,
+                                },
+                            )?;
+                        let one_based = u32::try_from(
+                            destination_index
+                                .checked_add(1)
+                                .ok_or(B5ProjectionRejection::SlotOutOfBounds)?,
+                        )
+                        .map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?;
+                        work.cold_references_validated = work
+                            .cold_references_validated
+                            .checked_add(1)
+                            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                        return ExecutionWord::external(
+                            reference.kind(),
+                            one_based,
+                            reference.word_offset(),
+                        )
+                        .map(ObjectStorageWord::execution)
+                        .map_err(|error| {
+                            B5RelocationRejection::InvalidExecutionWord { location, error }
+                        });
+                    }
+                }
+            };
+            work.direct_references_rewritten = work
+                .direct_references_rewritten
+                .checked_add(1)
+                .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+            ExecutionWord::direct(pointer, kind)
+                .map(ObjectStorageWord::execution)
+                .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })
+        }
+    }
+}
+
+fn direct_kind_for_map_allocation(kind: DirectMapAllocationKind) -> DirectKind {
+    match kind {
+        DirectMapAllocationKind::Leaf => DirectKind::Cons,
+        DirectMapAllocationKind::FlatMap { .. }
+        | DirectMapAllocationKind::HamtHead { .. }
+        | DirectMapAllocationKind::Bitmap { .. }
+        | DirectMapAllocationKind::Collision { .. } => DirectKind::Boxed,
+    }
+}
+
+fn account_direct_map_interior(
+    source_index: usize,
+    source_start: usize,
+    boxed: bool,
+    work: &mut B5RelocationWork,
+) -> Result<(), B5RelocationRejection> {
+    if boxed && source_index == source_start {
+        return Ok(());
+    }
+    work.interior_words_rewritten = work
+        .interior_words_rewritten
+        .checked_add(1)
+        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+    Ok(())
 }
 
 pub(super) fn appended_direct_heap_word_stock(
@@ -2187,6 +3255,245 @@ fn collected_direct_destination(
 }
 
 impl B5CollectionPlan {
+    pub(super) fn rewrite_selected_literal_area_value(
+        &self,
+        source: &LiveB5Source<'_>,
+        reference: ExternalReference,
+        location: RelocationWordLocation,
+        destination: &RegionSetCore,
+        work: &mut B5RelocationWork,
+    ) -> Result<Option<ExecutionWord>, B5RelocationRejection> {
+        let Some(release) = &self.literal_release else {
+            return Ok(None);
+        };
+        let source_index = usize::try_from(
+            reference
+                .owner_slot()
+                .checked_sub(1)
+                .ok_or(B5RelocationRejection::ExternalSlotOutOfBounds { location })?,
+        )
+        .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
+        let (_, source_plan, _) = source.record_pointer(source_index)?;
+        if source_plan.kind != DescriptorRecordKind::ResidentLiteralArea {
+            return Ok(None);
+        }
+        let (slot, area) = source.literal_area_binding(reference, location)?;
+        if !release.area.same_source(area) {
+            return Ok(None);
+        }
+        let Some(entry) = self.literal_area_forwarding.get_public(
+            reference.owner_slot(),
+            slot.generation,
+            reference.word_offset(),
+        ) else {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+        };
+        let kind = match entry.kind() {
+            LiteralAreaAllocationKind::Map(kind) => direct_kind_for_map_allocation(kind),
+            LiteralAreaAllocationKind::Ordinary(FragmentObjectShape::Cons) => DirectKind::Cons,
+            LiteralAreaAllocationKind::Ordinary(_) => DirectKind::Boxed,
+        };
+        work.direct_references_rewritten = work
+            .direct_references_rewritten
+            .checked_add(1)
+            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+        ExecutionWord::direct(
+            destination_direct_pointer(
+                destination,
+                entry.destination_space(),
+                entry.destination_start(),
+            )?,
+            kind,
+        )
+        .map(Some)
+        .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })
+    }
+
+    fn prepare_literal_area_forwarding(
+        &mut self,
+        source: &LiveB5Source<'_>,
+        reachability: &B5Reachability,
+        roots: &[ExecutionWord],
+        released: &ResidentLiteralArea,
+    ) -> Result<(), B5RelocationRejection> {
+        if !self
+            .literal_release
+            .as_ref()
+            .is_some_and(|selection| selection.area.same_source(released))
+        {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        let destination_space =
+            collected_direct_destination(self.mode, HeapObjectAge::Survivor, true);
+        let direct_words = self.direct_words_in(destination_space)?;
+        let forwarding = &mut self.literal_area_forwarding;
+
+        for (ordinal, word) in roots.iter().copied().enumerate() {
+            let location = RelocationWordLocation::Root(ordinal);
+            enqueue_public_literal_area_value(
+                source,
+                released,
+                word,
+                location,
+                true,
+                destination_space,
+                direct_words,
+                forwarding,
+            )?;
+        }
+
+        for space in [DirectSpace::Young, DirectSpace::Old] {
+            let marks = reachability.object_marks(space);
+            let mut index = 0;
+            while index < direct_live_len(source, space) {
+                let end = direct_object_end(source, space, index)?;
+                if marks.get(index).copied() != Some(0) {
+                    if let Some(view) = DirectMapAllocationView::at(source, space, index)? {
+                        view.visit_fields(|field| match field {
+                            DirectMapAllocationField::PublicValue { location, value } => {
+                                enqueue_public_literal_area_value(
+                                    source,
+                                    released,
+                                    value,
+                                    location,
+                                    true,
+                                    destination_space,
+                                    direct_words,
+                                    forwarding,
+                                )
+                            }
+                            DirectMapAllocationField::PrivateMapLink {
+                                location,
+                                target:
+                                    DirectMapAllocationLink::LiteralArea {
+                                        reference,
+                                        generation,
+                                        kind,
+                                    },
+                            } => enqueue_private_literal_map_link(
+                                source,
+                                released,
+                                reference,
+                                generation,
+                                kind,
+                                location,
+                                destination_space,
+                                direct_words,
+                                forwarding,
+                            ),
+                            DirectMapAllocationField::PrivateMapLink { .. } => Ok(()),
+                        })?;
+                    } else {
+                        visit_direct_public_values(
+                            source,
+                            space,
+                            index,
+                            end,
+                            |location, value| {
+                                enqueue_public_literal_area_value(
+                                    source,
+                                    released,
+                                    value,
+                                    location,
+                                    true,
+                                    destination_space,
+                                    direct_words,
+                                    forwarding,
+                                )
+                            },
+                        )?;
+                    }
+                }
+                index = end;
+            }
+        }
+
+        let mut cursor = 0;
+        while cursor < forwarding.len() {
+            let entry = forwarding
+                .entry(cursor)
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+            let reference = literal_map_reference(entry)?;
+            let location = RelocationWordLocation::Root(0);
+            match entry.kind() {
+                LiteralAreaAllocationKind::Map(kind) => {
+                    let view = LiteralAreaMapAllocationView::at(source, reference, kind, location)?;
+                    if view.generation() != entry.generation()
+                        || view.physical_words() != entry.physical_words()
+                    {
+                        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                    }
+                    view.visit_fields(
+                        |field| match field {
+                            LiteralAreaMapAllocationField::PublicValue { value } => {
+                                enqueue_public_literal_area_value(
+                                    source,
+                                    released,
+                                    value,
+                                    location,
+                                    false,
+                                    destination_space,
+                                    direct_words,
+                                    forwarding,
+                                )
+                            }
+                            LiteralAreaMapAllocationField::PrivateMapLink { reference, kind } => {
+                                enqueue_private_literal_map_link(
+                                    source,
+                                    released,
+                                    reference,
+                                    entry.generation(),
+                                    kind,
+                                    location,
+                                    destination_space,
+                                    direct_words,
+                                    forwarding,
+                                )
+                            }
+                        },
+                        location,
+                    )?;
+                }
+                LiteralAreaAllocationKind::Ordinary(shape) => {
+                    let view = literal_area_object::LiteralAreaObjectView::at(
+                        source, reference, location,
+                    )?;
+                    if view.generation() != entry.generation()
+                        || view.shape() != shape
+                        || view.physical_words() != entry.physical_words()
+                    {
+                        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                    }
+                    view.visit_public_values(location, |value| {
+                        enqueue_public_literal_area_value(
+                            source,
+                            released,
+                            value,
+                            location,
+                            false,
+                            destination_space,
+                            direct_words,
+                            forwarding,
+                        )
+                    })?;
+                }
+            }
+            cursor += 1;
+        }
+        Ok(())
+    }
+
+    fn direct_words_in(&self, space: DirectSpace) -> Result<usize, B5RelocationRejection> {
+        self.direct_plans()
+            .into_iter()
+            .filter(|plan| plan.destination_space == space)
+            .try_fold(0_usize, |words, plan| {
+                words
+                    .checked_add(plan.live_words)
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)
+            })
+    }
+
     fn expected_binary_vheap(
         &self,
         reachability: &B5Reachability,
@@ -2202,6 +3509,7 @@ impl B5CollectionPlan {
     fn prepare(
         source: &LiveB5Source<'_>,
         reachability: &B5Reachability,
+        roots: &[ExecutionWord],
         mode: B5CollectionMode,
         released_area: Option<&ResidentLiteralArea>,
         faults: &RelocationFaultSelector,
@@ -2292,7 +3600,11 @@ impl B5CollectionPlan {
             for (source_index, destination) in destination_by_source_slot.iter_mut().enumerate() {
                 let slot = source.slot(source_index)?;
                 let (_, source_plan, _) = source.record_pointer(source_index)?;
-                let live = source_plan.kind != DescriptorRecordKind::Vacant
+                let released = release
+                    .as_ref()
+                    .is_some_and(|(selection, _, _)| selection.cold[source_index] != 0);
+                let live = !released
+                    && source_plan.kind != DescriptorRecordKind::Vacant
                     && (slot.age == HeapObjectAge::Old
                         || reachability.descriptors[source_index] != 0);
                 if live {
@@ -2327,7 +3639,10 @@ impl B5CollectionPlan {
             for (source_index, destination_entry) in
                 destination_by_source_slot.iter_mut().enumerate()
             {
-                if reachability.descriptors[source_index] == 0 {
+                let released = release
+                    .as_ref()
+                    .is_some_and(|(selection, _, _)| selection.cold[source_index] != 0);
+                if reachability.descriptors[source_index] == 0 || released {
                     continue;
                 }
                 let destination_index = record_kinds.len();
@@ -2346,7 +3661,7 @@ impl B5CollectionPlan {
             }
         }
 
-        Ok(Self {
+        let mut collection = Self {
             young_survivors,
             young_allocations,
             old,
@@ -2357,8 +3672,13 @@ impl B5CollectionPlan {
             },
             mode,
             literal_release: release.map(|(selection, _, _)| selection),
+            literal_area_forwarding: LiteralAreaForwarding::default(),
             preserve_old,
-        })
+        };
+        if let Some(released) = released_area {
+            collection.prepare_literal_area_forwarding(source, reachability, roots, released)?;
+        }
+        Ok(collection)
     }
 
     pub(super) fn direct(&self, space: DirectSpace, index: usize) -> &DirectCollectionPlan {
@@ -2389,6 +3709,9 @@ impl B5CollectionPlan {
                     .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
             }
         }
+        words = words
+            .checked_add(self.literal_area_forwarding.words_in(space)?)
+            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
         Ok(words)
     }
 
@@ -2408,6 +3731,9 @@ impl B5CollectionPlan {
             {
                 return shape;
             }
+        }
+        if let Some(shape) = self.literal_area_forwarding.start_metadata(space, index) {
+            return shape;
         }
         DirectStartMetadata::heap(DirectStartShape::Vacant)
     }
@@ -2549,6 +3875,14 @@ impl LiteralReleaseSelection {
         cold.try_reserve_exact(source.descriptor.cold_len)
             .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
         cold.resize(source.descriptor.cold_len, 0);
+        for (index, selected) in cold.iter_mut().enumerate() {
+            let (_, plan, record) = source.record_pointer(index)?;
+            if plan.kind == DescriptorRecordKind::ResidentLiteralArea
+                && record.literal_area().same_source(released)
+            {
+                *selected = 1;
+            }
+        }
         let mut binary_vheap = reachability.binary_vheap;
         for entry in source.literal_origins {
             if !entry.origin.matches_literal_area(released) {

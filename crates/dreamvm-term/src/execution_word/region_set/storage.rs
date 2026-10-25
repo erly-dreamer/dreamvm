@@ -63,14 +63,18 @@ mod persistent_literal_copy;
 pub use inline_exact::{RegionSetInlineMapKey, RegionSetInlineMapQuery};
 mod map_allocation;
 pub(super) use map_allocation::{
-    DirectMapAllocationField, DirectMapAllocationKind, DirectMapAllocationView,
+    DirectHamtBuildEntry, DirectHamtNodeRef, DirectHamtPointBuild, DirectHamtPointChange,
+    DirectHamtPointRoute, DirectHamtPointTerminal, DirectMapAllocationField,
+    DirectMapAllocationKind, DirectMapAllocationLink, DirectMapAllocationView,
+    LiteralAreaMapAllocationField, LiteralAreaMapAllocationView, build_direct_hamt,
+    build_direct_hamt_point_change, direct_hamt_physical_words, direct_hamt_point_route,
 };
 mod lexical_semantic;
+mod literal_area_object;
 mod literal_area_scan;
 pub use literal_area_scan::{
-    RegionSetLiteralAreaFragmentScan, RegionSetLiteralAreaFragmentSpan,
-    RegionSetLiteralAreaGcNeed, RegionSetLiteralAreaGcNeedRootSource,
-    RegionSetLiteralAreaGcNeedRootSpan,
+    RegionSetLiteralAreaFragmentScan, RegionSetLiteralAreaFragmentSpan, RegionSetLiteralAreaGcNeed,
+    RegionSetLiteralAreaGcNeedRootSource, RegionSetLiteralAreaGcNeedRootSpan,
 };
 mod map_update;
 mod message_map_copy;
@@ -1826,10 +1830,11 @@ enum DescriptorRecordKind {
     ResidentMapOrigin = 0x8d,
     ResidentMatchContext = 0x8e,
     ResidentNativeRecord = 0x8f,
+    ResidentLiteralArea = 0x90,
 }
 
 impl DescriptorRecordKind {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Vacant,
         Self::ResidentBigInt,
         Self::ResidentFloat,
@@ -1845,6 +1850,7 @@ impl DescriptorRecordKind {
         Self::ResidentMapOrigin,
         Self::ResidentMatchContext,
         Self::ResidentNativeRecord,
+        Self::ResidentLiteralArea,
     ];
 
     const fn layout(self) -> Layout {
@@ -1864,6 +1870,7 @@ impl DescriptorRecordKind {
             Self::ResidentMapOrigin => Layout::new::<ResidentMapOriginDescriptor>(),
             Self::ResidentMatchContext => Layout::new::<ResidentMatchContextDescriptor>(),
             Self::ResidentNativeRecord => Layout::new::<ResidentNativeRecordDescriptor>(),
+            Self::ResidentLiteralArea => Layout::new::<ResidentLiteralArea>(),
         }
     }
 }
@@ -2168,6 +2175,7 @@ const fn assert_published_storage_is_send(kind: DescriptorRecordKind) {
         DescriptorRecordKind::ResidentNativeRecord => {
             assert_send::<ResidentNativeRecordDescriptor>();
         }
+        DescriptorRecordKind::ResidentLiteralArea => assert_send::<ResidentLiteralArea>(),
     }
 }
 
@@ -2800,6 +2808,9 @@ pub struct RegionSetOwnedTermCohortInstallCommit {
     pub exported_roots: Box<[ExecutionWord]>,
     /// Exact imported graph and virtual-heap observation.
     pub report: RegionSetFragmentInstallReport,
+    /// Exact source allocations retained as this incoming message's attached
+    /// fragment. Present only when the atomic copy selected Fragment placement.
+    pub fragment_span: Option<RegionSetLiteralAreaFragmentSpan>,
     /// A contained owner panicked while retiring after publication.
     pub retirement_incident: bool,
     /// Pre-admitted census storage for one immediately following unread graft.
@@ -4565,6 +4576,7 @@ pub enum PreparedMapUpdateSourceKind {
     NonMap,
     Flat,
     Hamt,
+    DirectHamt,
 }
 
 /// Exact overlay-first collision counts for one current HAMT route.
@@ -4577,6 +4589,83 @@ pub enum PreparedMapUpdateSourceKind {
 pub struct PreparedMapUpdateCandidateRouteReport {
     overlay_candidates: usize,
     base_candidates: usize,
+}
+
+/// Source-free view of one direct Hamt route retained across scheduler yields.
+/// Every call that consumes it reopens the current root and rederives the
+/// route, so collection may relocate all private allocations in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct PreparedDirectHamtPointCandidates {
+    update_generation: u64,
+    source_role: usize,
+    hash: u64,
+    pair_count: usize,
+    candidate_count: usize,
+    route_depth: usize,
+    terminal: PreparedDirectHamtPointTerminal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum PreparedDirectHamtPointTerminal {
+    EmptySlot,
+    Leaf,
+    Collision,
+}
+
+impl PreparedDirectHamtPointCandidates {
+    #[must_use]
+    pub const fn update_generation(self) -> u64 {
+        self.update_generation
+    }
+
+    #[must_use]
+    pub const fn source_role(self) -> usize {
+        self.source_role
+    }
+
+    #[must_use]
+    pub const fn hash(self) -> u64 {
+        self.hash
+    }
+
+    #[must_use]
+    pub const fn pair_count(self) -> usize {
+        self.pair_count
+    }
+
+    #[must_use]
+    pub const fn candidate_count(self) -> usize {
+        self.candidate_count
+    }
+
+    #[must_use]
+    pub const fn route_depth(self) -> usize {
+        self.route_depth
+    }
+
+    #[must_use]
+    pub const fn terminal(self) -> PreparedDirectHamtPointTerminal {
+        self.terminal
+    }
+}
+
+/// Source-free shape for adding a key to one direct Hamt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum PreparedDirectHamtInsertRoute {
+    EmptySlot,
+    SplitLeaf {
+        existing_hash: u64,
+    },
+    LeafCollision {
+        existing_hash: u64,
+        insertion: usize,
+    },
+    Collision {
+        insertion: usize,
+    },
 }
 
 /// Source-free logical route for one postvalidation point mutation.
@@ -4613,6 +4702,18 @@ pub enum PreparedMapUpdatePointRoute {
     /// Remove one selected Flat-map pair after exact key matching.
     FlatRemove {
         pair: usize,
+        pair_count: usize,
+    },
+    DirectHamtReplace {
+        candidate: usize,
+        pair_count: usize,
+    },
+    DirectHamtInsert {
+        pair_count: usize,
+        route: PreparedDirectHamtInsertRoute,
+    },
+    DirectHamtRemove {
+        candidate: usize,
         pair_count: usize,
     },
     /// Remove one exact resident overlay candidate.
@@ -7007,6 +7108,7 @@ struct B5CollectionPlan {
     cold: ColdCollectionPlan,
     mode: B5CollectionMode,
     literal_release: Option<LiteralReleaseSelection>,
+    literal_area_forwarding: collection::LiteralAreaForwarding,
     preserve_old: bool,
 }
 
@@ -8293,6 +8395,37 @@ impl<'owner> LiveB5Source<'owner> {
         Err(B5RelocationRejection::DirectOutsideOwner { location })
     }
 
+    fn literal_area_binding(
+        &self,
+        reference: ExternalReference,
+        location: RelocationWordLocation,
+    ) -> Result<(ColdDescriptorSlot, &'owner ResidentLiteralArea), B5RelocationRejection> {
+        let index = usize::try_from(
+            reference
+                .owner_slot()
+                .checked_sub(1)
+                .ok_or(B5RelocationRejection::ExternalSlotOutOfBounds { location })?,
+        )
+        .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
+        if index >= self.descriptor.cold_len {
+            return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
+        }
+        let (slot, plan, record) = self.record_pointer(index)?;
+        if plan.kind != DescriptorRecordKind::ResidentLiteralArea
+            || record.kind() != DescriptorRecordKind::ResidentLiteralArea
+        {
+            return Err(B5RelocationRejection::ExternalShapeMismatch { location });
+        }
+        let area = record.literal_area();
+        if area.resolve_external_root(reference).is_none() {
+            return Err(B5RelocationRejection::ExternalOffsetNotRoot {
+                location,
+                offset: reference.word_offset(),
+            });
+        }
+        Ok((slot, area))
+    }
+
     fn validate_external(
         &self,
         reference: ExternalReference,
@@ -8312,16 +8445,16 @@ impl<'owner> LiveB5Source<'owner> {
         if index >= self.descriptor.cold_len {
             return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
         }
-        if reference.word_offset() != 0 {
+        if reference.kind() != ExternalKind::Boxed {
+            return Err(B5RelocationRejection::ExternalShapeMismatch { location });
+        }
+        let (slot, plan, record) = self.record_pointer(index)?;
+        if reference.word_offset() != 0 && plan.kind != DescriptorRecordKind::ResidentLiteralArea {
             return Err(B5RelocationRejection::ExternalOffsetNotRoot {
                 location,
                 offset: reference.word_offset(),
             });
         }
-        if reference.kind() != ExternalKind::Boxed {
-            return Err(B5RelocationRejection::ExternalShapeMismatch { location });
-        }
-        let (slot, plan, record) = self.record_pointer(index)?;
         match plan.kind {
             DescriptorRecordKind::Vacant => {
                 return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
@@ -8413,6 +8546,18 @@ impl<'owner> LiveB5Source<'owner> {
             }
             DescriptorRecordKind::ResidentMapOrigin => {
                 return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+            }
+            DescriptorRecordKind::ResidentLiteralArea => {
+                let area = record.literal_area();
+                let root = area.resolve_external_root(reference).ok_or(
+                    B5RelocationRejection::ExternalOffsetNotRoot {
+                        location,
+                        offset: reference.word_offset(),
+                    },
+                )?;
+                if !area.contains_public_root(root) {
+                    return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                }
             }
             DescriptorRecordKind::ResidentBinaryLease => {
                 return Err(B5RelocationRejection::BinaryLeaseEscaped { location });
@@ -8877,6 +9022,15 @@ impl<'owner> LiveB5Source<'owner> {
                 })
             }
             DecodedExecutionWord::External(reference) => {
+                if let Some(rewritten) = collection.rewrite_selected_literal_area_value(
+                    self,
+                    reference,
+                    location,
+                    destination_base,
+                    work,
+                )? {
+                    return Ok(rewritten);
+                }
                 self.validate_external(reference, location)?;
                 let source_index = usize::try_from(reference.owner_slot() - 1)
                     .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
@@ -15212,6 +15366,12 @@ fn initialize_relocated_direct_space(
     let mut index = 0_usize;
     while index < live_len {
         let start = source.start(space, index)?;
+        if let Some(end) = super::collection::relocate_direct_map_allocation(
+            draft, source, space, index, faults, work,
+        )? {
+            index = end;
+            continue;
+        }
         match start {
             DirectStartShape::Boxed => {
                 let stored = source.word(space, index)?;
@@ -15444,6 +15604,27 @@ fn initialize_collected_direct_space(
         }
         if mapped != destination_index {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        if let Some(view) = DirectMapAllocationView::at(source, space, source_index)? {
+            let map_end = view.end();
+            if map_end != end {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            collection::rewrite_collected_direct_map_allocation(
+                draft,
+                source,
+                &view,
+                direct.destination_space,
+                destination_index,
+                collection,
+                faults,
+                work,
+            )?;
+            destination_index = destination_index
+                .checked_add(map_end - source_index)
+                .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+            source_index = map_end;
+            continue;
         }
         match source.start(space, source_index)? {
             DirectStartShape::Cons => {
@@ -21774,6 +21955,7 @@ fn extend_b5_reachability(
     roots: impl IntoIterator<Item = (ExecutionWord, RelocationWordLocation)>,
     mut lease_totals: Option<&mut B5CollectionLeaseTotals>,
 ) -> Result<(), B5RelocationRejection> {
+    let mut private_map_work = BuildVec::new_in(pending.allocator().clone());
     for (word, location) in roots {
         push_b5_trace_work(pending, traversal_bound, (word, location))?;
     }
@@ -21791,6 +21973,35 @@ fn extend_b5_reachability(
             | DecodedExecutionWord::Nil
             | DecodedExecutionWord::NonValue => {}
             DecodedExecutionWord::Direct(reference) => {
+                let coordinate = source.direct_allocation_coordinate(reference, location)?;
+                if let Some(view) =
+                    DirectMapAllocationView::at(source, coordinate.space, coordinate.index)?
+                {
+                    if view.is_private() {
+                        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                    }
+                    let visited = reachability.object_marks_mut(coordinate.space);
+                    if std::mem::replace(&mut visited[coordinate.index], 1) != 0 {
+                        continue;
+                    }
+                    trace_direct_map_fields(
+                        &view,
+                        pending,
+                        &mut private_map_work,
+                        traversal_bound,
+                    )?;
+                    drain_b5_private_map_work(
+                        source,
+                        reachability,
+                        pending,
+                        &mut private_map_work,
+                        traversal_bound,
+                    )?;
+                    continue;
+                }
+                if coordinate.metadata.private_map_allocation {
+                    return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                }
                 let (space, index, kind) = source.direct_coordinate(reference, location)?;
                 let visited = reachability.object_marks_mut(space);
                 if std::mem::replace(&mut visited[index], 1) != 0 {
@@ -22276,6 +22487,152 @@ fn extend_b5_reachability(
             }
         }
     }
+    Ok(())
+}
+
+fn trace_direct_map_fields(
+    view: &DirectMapAllocationView<'_, '_>,
+    pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,
+    private_map_work: &mut BuildVec<(DirectMapAllocationLink, RelocationWordLocation)>,
+    traversal_bound: usize,
+) -> Result<(), B5RelocationRejection> {
+    view.visit_fields(|field| match field {
+        DirectMapAllocationField::PublicValue { location, value } => {
+            push_b5_trace_work(pending, traversal_bound, (value, location))
+        }
+        DirectMapAllocationField::PrivateMapLink { location, target } => {
+            push_b5_map_link_work(private_map_work, traversal_bound, (target, location))
+        }
+    })
+}
+
+/// Mark and visit typed private map allocations without manufacturing public
+/// ExecutionWords for their starts. Public fields join the ordinary trace
+/// queue, while private links remain source-qualified work.
+pub(super) fn extend_b5_private_map_roots(
+    source: &LiveB5Source<'_>,
+    reachability: &mut B5Reachability,
+    pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,
+    cursor: &mut usize,
+    origin_allocations: &mut DetachSet<OtpHamtAllocationIdentity>,
+    traversal_bound: usize,
+    roots: impl IntoIterator<Item = (DirectSpace, usize)>,
+    lease_totals: Option<&mut B5CollectionLeaseTotals>,
+) -> Result<(), B5RelocationRejection> {
+    let mut private_map_work = BuildVec::new_in(pending.allocator().clone());
+    for (space, start) in roots {
+        let view = DirectMapAllocationView::at(source, space, start)?
+            .filter(DirectMapAllocationView::is_private)
+            .ok_or(B5RelocationRejection::PrivateDescriptorEscaped {
+                location: RelocationWordLocation::Direct {
+                    space,
+                    index: start,
+                },
+            })?;
+        push_b5_map_link_work(
+            &mut private_map_work,
+            traversal_bound,
+            (
+                DirectMapAllocationLink::Process {
+                    space,
+                    start,
+                    kind: view.kind(),
+                },
+                RelocationWordLocation::Direct {
+                    space,
+                    index: start,
+                },
+            ),
+        )?;
+    }
+    drain_b5_private_map_work(
+        source,
+        reachability,
+        pending,
+        &mut private_map_work,
+        traversal_bound,
+    )?;
+    extend_b5_reachability(
+        source,
+        reachability,
+        pending,
+        cursor,
+        origin_allocations,
+        traversal_bound,
+        core::iter::empty(),
+        lease_totals,
+    )
+}
+
+fn drain_b5_private_map_work(
+    source: &LiveB5Source<'_>,
+    reachability: &mut B5Reachability,
+    pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,
+    private_map_work: &mut BuildVec<(DirectMapAllocationLink, RelocationWordLocation)>,
+    traversal_bound: usize,
+) -> Result<(), B5RelocationRejection> {
+    while let Some((link, link_location)) = private_map_work.pop() {
+        match link {
+            DirectMapAllocationLink::Process { space, start, kind } => {
+                let visited = reachability.object_marks_mut(space);
+                if std::mem::replace(&mut visited[start], 1) != 0 {
+                    continue;
+                }
+                let private_view = DirectMapAllocationView::at(source, space, start)?.ok_or(
+                    B5RelocationRejection::PrivateDescriptorEscaped {
+                        location: link_location,
+                    },
+                )?;
+                if !private_view.is_private() || private_view.kind() != kind {
+                    return Err(B5RelocationRejection::PrivateDescriptorEscaped {
+                        location: link_location,
+                    });
+                }
+                trace_direct_map_fields(&private_view, pending, private_map_work, traversal_bound)?;
+            }
+            DirectMapAllocationLink::LiteralArea {
+                reference,
+                generation,
+                ..
+            } => {
+                let (slot, _) = source.literal_area_binding(reference, link_location)?;
+                if slot.generation != generation {
+                    return Err(B5RelocationRejection::PrivateDescriptorEscaped {
+                        location: link_location,
+                    });
+                }
+                let index = usize::try_from(reference.owner_slot() - 1).map_err(|_| {
+                    B5RelocationRejection::ExternalSlotOutOfBounds {
+                        location: link_location,
+                    }
+                })?;
+                let marked = reachability.descriptors.get_mut(index).ok_or(
+                    B5RelocationRejection::ExternalSlotOutOfBounds {
+                        location: link_location,
+                    },
+                )?;
+                *marked = 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_b5_map_link_work(
+    pending: &mut BuildVec<(DirectMapAllocationLink, RelocationWordLocation)>,
+    bound: usize,
+    work: (DirectMapAllocationLink, RelocationWordLocation),
+) -> Result<(), B5RelocationRejection> {
+    if pending.len() >= bound {
+        return Err(B5RelocationRejection::TraversalBoundExceeded);
+    }
+    if pending.len() == pending.capacity() {
+        let target = pending.capacity().saturating_mul(2).max(1).min(bound);
+        pending
+            .try_reserve_exact(target - pending.len())
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+    }
+    pending.push(work);
     Ok(())
 }
 

@@ -10,6 +10,55 @@ impl ProcessTermScope<'_> {
     pub fn has_persistent_literal_origins(&self) -> bool {
         self.region.owner().has_persistent_literal_origins()
     }
+
+    /// Inspect OTP's ordered semantic spans for references to one retired
+    /// literal area under this process's exact heap owner.
+    ///
+    /// The callback builds the existing complete root inventory through the
+    /// narrow root-admission capability. This adapter does not make a second
+    /// root list or mutate process or heap state. The scheduler services the
+    /// release only outside an encode fence and after deferred message
+    /// builders settle, so no partial heap write is in flight. DREAM has no
+    /// process state matching OTP's temporary `F_DISABLE_GC` mode; the
+    /// disabled-GC branch remains covered by the term scan helper but is not
+    /// selected here.
+    #[doc(hidden)]
+    pub fn inspect_retired_literal_area_gc_need<'roots, RootSource, InventoryError>(
+        &self,
+        lease: &SchedulerTermLease,
+        area: &dreamvm_term::ResidentLiteralArea,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<RootSource, InventoryError>,
+    ) -> Result<
+        dreamvm_term::RegionSetLiteralAreaGcNeed,
+        ProcessRegionCollectionFailure<InventoryError>,
+    >
+    where
+        RootSource: dreamvm_term::RegionSetLiteralAreaGcNeedRootSource + 'roots,
+    {
+        if self.policy.encode_fence.is_some() {
+            return Err(ProcessRegionCollectionFailure::Collection(
+                RegionSetCollectionRejection::EncodeFenced,
+            ));
+        }
+        let identity = self
+            .region
+            .owner()
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionCollectionFailure::TermDomain)?;
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
+        let roots = build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
+        drop(admission);
+        let result = self
+            .region
+            .owner()
+            .inspect_retired_literal_area_gc_need(lease, &roots, area, false)
+            .map_err(ProcessRegionCollectionFailure::Collection);
+        drop(roots);
+        result
+    }
 }
 
 /// A source-rooted build of OTP's normalized provided stacktrace prefix.

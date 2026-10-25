@@ -461,7 +461,7 @@ impl FragmentStorageWord {
         }
     }
 
-    const fn raw(self) -> u64 {
+    pub(super) const fn raw(self) -> u64 {
         self.raw
     }
 

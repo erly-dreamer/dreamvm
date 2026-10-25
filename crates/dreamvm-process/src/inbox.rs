@@ -177,21 +177,20 @@ pub enum InboxEntry {
         fragment_words: u32,
 
         /// Exact source allocations retained by this attached message. The
-        /// boxed node moves to `Inbox::matched_fragments` when receive removes
-        /// the message, matching OTP's transfer from `mbuf` to `msg_frag`.
-        fragment_span: Option<Box<InboxFragmentSpan>>,
+        /// value moves to `Inbox::matched_fragments` when receive removes the
+        /// message, matching OTP's transfer from `mbuf` to `msg_frag`.
+        fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
     },
     /// A typed control signal awaiting the receiver's next drain.
     Signal(Box<Signal>),
 }
 
-/// One actual attached message-fragment source, moved from its queued message
+/// One actual attached message-fragment source moved from its queued message
 /// into matched-message custody without allocating at receive time.
 #[derive(Debug)]
-struct InboxFragmentSpan {
-    source: dreamvm_term::RegionSetLiteralAreaFragmentSpan,
+pub(super) struct InboxFragmentSpan {
+    pub(super) source: dreamvm_term::RegionSetLiteralAreaFragmentSpan,
     semantic_words: usize,
-    next: Option<Box<Self>>,
 }
 
 /// Message metadata retained at an already converted signal's original slot.
@@ -1019,14 +1018,37 @@ const fn inbox_signal_root_kind(kind: SignalExecutionRootKind) -> InboxRootKind 
 /// resident payloads, live labels, and signal roots in both message lanes. It
 /// verifies the complete root count before collection uses this proof.
 #[doc(hidden)]
-pub struct InboxFragmentRootAuthority {
-    _private: (),
+pub struct InboxFragmentRootAuthority<'inbox> {
+    matched_fragments: &'inbox mut Vec<InboxFragmentSpan>,
 }
 
-impl InboxFragmentRootAuthority {
+impl InboxFragmentRootAuthority<'_> {
     /// Retain the exhaustive inbox proof through collection.
     #[doc(hidden)]
     pub fn retain(&self) {}
+
+    /// Reserve custody for one incoming Fragment before its publication.
+    #[doc(hidden)]
+    pub fn try_reserve_matched_fragment_slot(&mut self) -> Result<(), ()> {
+        self.matched_fragments.try_reserve(1).map_err(|_| ())
+    }
+
+    /// Borrow one matched fragment in OTP scan order.
+    #[doc(hidden)]
+    pub fn matched_fragment_span(
+        &self,
+        ordinal: usize,
+    ) -> Option<(&dreamvm_term::RegionSetLiteralAreaFragmentSpan, usize)> {
+        let index = self.matched_fragments.len().checked_sub(ordinal.checked_add(1)?)?;
+        let fragment = self.matched_fragments.get(index)?;
+        Some((&fragment.source, fragment.semantic_words))
+    }
+
+    /// Number of attached fragments retained by matched messages.
+    #[doc(hidden)]
+    pub fn matched_fragment_count(&self) -> usize {
+        self.matched_fragments.len()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1222,9 +1244,10 @@ pub struct Inbox {
     /// collection: OTP's `mbuf_sz`, which `total_heap_size` includes and which
     /// asks for a collection once it exceeds the free heap.
     received_fragment_words: u32,
-    /// OTP's matched-message fragment chain. Each node was allocated with its
-    /// queued message and moves here on removal, so receive allocates nothing.
-    matched_fragments: Option<Box<InboxFragmentSpan>>,
+    /// OTP's matched-message fragments, newest first. Capacity is reserved
+    /// with each incoming message slot so receive allocates nothing. A vector
+    /// also drops long valid prefixes iteratively.
+    matched_fragments: Vec<InboxFragmentSpan>,
     /// Fragment words of on-heap messages currently waiting in the inbox.
     queued_on_heap_fragment_words: u32,
     /// Selective receive marker table (OTP parity optimization), lazily boxed on first non-empty reservation.
@@ -1318,7 +1341,7 @@ impl Inbox {
     #[doc(hidden)]
     pub fn collection_completed(&mut self, off_heap: bool) {
         self.received_fragment_words = 0;
-        self.matched_fragments = None;
+        self.matched_fragments.clear();
         self.queued_on_heap_fragment_words = 0;
         if !off_heap {
             for entry in self
@@ -1339,10 +1362,20 @@ impl Inbox {
         }
     }
 
-    fn retain_matched_fragment(&mut self, fragment: Option<Box<InboxFragmentSpan>>) {
-        if let Some(mut fragment) = fragment {
-            fragment.next = self.matched_fragments.take();
-            self.matched_fragments = Some(fragment);
+    fn retain_matched_fragment(
+        &mut self,
+        source: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+        semantic_words: usize,
+    ) {
+        if let Some(source) = source {
+            assert!(
+                self.matched_fragments.len() < self.matched_fragments.capacity(),
+                "each published message preadmits one matched-fragment slot"
+            );
+            self.matched_fragments.push(InboxFragmentSpan {
+                source,
+                semantic_words,
+            });
         }
     }
 
@@ -1370,7 +1403,7 @@ impl Inbox {
             signal_floor: 0,
             removals: 0,
             received_fragment_words: 0,
-            matched_fragments: None,
+            matched_fragments: Vec::new(),
             queued_on_heap_fragment_words: 0,
             recv_markers: None,
         }
@@ -2180,6 +2213,7 @@ impl Inbox {
                         token,
                         publication_epoch,
                         fragment_words,
+                        fragment_span,
                         ..
                     } => {
                         let sequence = publication_epoch
@@ -2566,7 +2600,10 @@ impl Inbox {
             unreachable!("the committed mailbox-await candidate remains a message")
         };
         self.received_fragment_words = self.received_fragment_words.saturating_add(fragment_words);
-        self.retain_matched_fragment(fragment_span);
+        self.retain_matched_fragment(
+            fragment_span,
+            usize::try_from(fragment_words).unwrap_or(usize::MAX),
+        );
         self.queued_on_heap_fragment_words = self
             .queued_on_heap_fragment_words
             .saturating_sub(fragment_words);
@@ -2840,7 +2877,10 @@ impl Inbox {
             unreachable!("the committed receive candidate remains a message")
         };
         self.received_fragment_words = self.received_fragment_words.saturating_add(fragment_words);
-        self.retain_matched_fragment(fragment_span);
+        self.retain_matched_fragment(
+            fragment_span,
+            usize::try_from(fragment_words).unwrap_or(usize::MAX),
+        );
         self.queued_on_heap_fragment_words = self
             .queued_on_heap_fragment_words
             .saturating_sub(fragment_words);
@@ -3177,8 +3217,25 @@ impl Inbox {
     #[doc(hidden)]
     pub fn visit_roots_mut<'roots>(
         &'roots mut self,
+        visit: impl FnMut(InboxRootKind, &'roots mut ExecutionWord),
+    ) -> InboxFragmentRootAuthority<'_> {
+        self.visit_roots_and_fragment_spans_mut(visit, |_, _, _, _| {})
+    }
+
+    /// Visit resident terms and the exact retained allocation spans attached
+    /// to queued or matched messages. The span callback borrows the existing
+    /// Inbox custody nodes; it does not construct a second message inventory.
+    #[doc(hidden)]
+    pub fn visit_roots_and_fragment_spans_mut<'roots>(
+        &'roots mut self,
         mut visit: impl FnMut(InboxRootKind, &'roots mut ExecutionWord),
-    ) -> InboxFragmentRootAuthority {
+        mut visit_fragment: impl FnMut(
+            dreamvm_term::RegionSetLiteralAreaGcNeedRootSpan,
+            Option<dreamvm_term::RegionSetLiteralMessageOrdinal>,
+            Option<&'roots mut dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+            usize,
+        ),
+    ) -> InboxFragmentRootAuthority<'roots> {
         let mut expected_signal_roots = 0usize;
         self.resident_signal_root_counts(|_| {
             expected_signal_roots = expected_signal_roots
@@ -3223,7 +3280,6 @@ impl Inbox {
         let _: &mut usize = signal_floor;
         let _: &mut u64 = removals;
         let _: &mut u32 = received_fragment_words;
-        let _: &mut Option<Box<InboxFragmentSpan>> = matched_fragments;
         let _: &mut u32 = queued_on_heap_fragment_words;
         let _: &mut Option<RecvMarkerTableBox> = recv_markers;
         let _: fn(&Signal) = Signal::assert_detached_root_contract;
@@ -3236,23 +3292,64 @@ impl Inbox {
                 pending_roots += 1;
             }
         }
-        for entry in priority_messages.iter_mut().chain(entries.iter_mut()) {
-            match entry {
-                InboxEntry::Message { term, token, .. } => {
-                    visit(InboxRootKind::Message, term);
-                    visited_roots += 1;
-                    if let Some(label) = token.live_label_mut() {
-                        visit(InboxRootKind::SeqTraceLabel, label);
+        for lane_entries in [priority_messages, entries] {
+            let mut previous_sequence = None;
+            let mut next_part = 0u32;
+            for entry in lane_entries {
+                match entry {
+                    InboxEntry::Message {
+                        term,
+                        token,
+                        publication_epoch,
+                        fragment_words,
+                        fragment_span,
+                    } => {
+                        visit(InboxRootKind::Message, term);
                         visited_roots += 1;
+                        if let Some(label) = token.live_label_mut() {
+                            visit(InboxRootKind::SeqTraceLabel, label);
+                            visited_roots += 1;
+                        }
+                        let sequence = publication_epoch
+                            .map_or_else(|| previous_sequence.unwrap_or(0), NonZeroU64::get);
+                        let part = if publication_epoch.is_some() {
+                            previous_sequence = Some(sequence);
+                            next_part = 1;
+                            0
+                        } else {
+                            let part = next_part;
+                            next_part = next_part.saturating_add(1);
+                            part
+                        };
+                        if *fragment_words != 0 || fragment_span.is_some() {
+                            visit_fragment(
+                                dreamvm_term::RegionSetLiteralAreaGcNeedRootSpan::MbufFragment,
+                                Some(dreamvm_term::RegionSetLiteralMessageOrdinal::new(
+                                    sequence, part,
+                                )),
+                                fragment_span.as_mut(),
+                                usize::try_from(*fragment_words).unwrap_or(usize::MAX),
+                            );
+                        }
+                    }
+                    InboxEntry::Signal(signal) => {
+                        previous_sequence = None;
+                        next_part = 0;
+                        signal.visit_execution_roots_mut(|kind, slot| {
+                            visit(inbox_signal_root_kind(kind), slot);
+                            visited_roots += 1;
+                        });
                     }
                 }
-                InboxEntry::Signal(signal) => {
-                    signal.visit_execution_roots_mut(|kind, slot| {
-                        visit(inbox_signal_root_kind(kind), slot);
-                        visited_roots += 1;
-                    });
-                }
             }
+        }
+        for fragment in matched_fragments.iter_mut().rev() {
+            visit_fragment(
+                dreamvm_term::RegionSetLiteralAreaGcNeedRootSpan::MatchedMessageFragment,
+                None,
+                None,
+                fragment.semantic_words,
+            );
         }
         assert_eq!(
             message_counts
@@ -3263,7 +3360,29 @@ impl Inbox {
             visited_roots,
             "resident inbox root census drifted from the complete execution-word visitor"
         );
-        InboxFragmentRootAuthority { _private: () }
+        InboxFragmentRootAuthority { matched_fragments }
+    }
+
+    /// Count exact queued and matched attached-fragment holders before a
+    /// mutable root walk reserves its span projection.
+    #[doc(hidden)]
+    pub fn literal_area_fragment_span_counts(&self) -> (usize, usize) {
+        let queued = self
+            .priority_messages
+            .iter()
+            .chain(self.entries.iter())
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    InboxEntry::Message {
+                        fragment_words,
+                        fragment_span,
+                        ..
+                    } if *fragment_words != 0 || fragment_span.is_some()
+                )
+            })
+            .count();
+        (queued, self.matched_fragments.len())
     }
 
     /// Whether a delivered selected monitor `DOWN` remains in either mailbox
@@ -4117,6 +4236,7 @@ impl Inbox {
                     unread_cursors: [None; 3],
                     unread_scanned_messages: 0,
                     unread_partial: None,
+                    unread_gc_need: None,
                     release_gc_reductions: None,
                     unread_started: false,
                 },

@@ -28,7 +28,9 @@ use dreamvm_process::{ProcessExecutionRootKind, ProcessSelectedExecutionRootCens
 use dreamvm_term::ExecutionWord as RootWord;
 
 use dreamvm_term::{
-    PreparedMapUpdateCandidateSemanticWorkspace, RegionRootValidationRejection, TermBuildRootMap,
+    PreparedMapUpdateCandidateSemanticWorkspace, RegionRootValidationRejection,
+    RegionSetLiteralAreaFragmentSpan, RegionSetLiteralAreaGcNeedRootSource,
+    RegionSetLiteralAreaGcNeedRootSpan, RegionSetLiteralMessageOrdinal, TermBuildRootMap,
     TermBuildRootMapRejection,
 };
 use dreamvm_timer::TimerRootAuthority;
@@ -517,9 +519,54 @@ impl<'roots> InterpreterZeroRoots<'roots> {
 }
 
 struct ProcessZeroRoots<'roots> {
-    complete: ProcessSelectedExecutionRootCensus,
+    complete: ProcessSelectedExecutionRootCensus<'roots>,
     send_pair: Option<YieldingSemanticPairPostCollectionAuthority<'roots>>,
     receive_pair: Option<YieldingSemanticPairPostCollectionAuthority<'roots>>,
+}
+
+struct LiteralAreaFragmentRoot<'roots> {
+    source: Option<&'roots mut RegionSetLiteralAreaFragmentSpan>,
+    fragment_words: usize,
+    message_ordinal: Option<RegionSetLiteralMessageOrdinal>,
+}
+
+struct LiteralAreaFragmentRoots<'roots> {
+    mbuf: AllocatorVec<LiteralAreaFragmentRoot<'roots>, OriginAllocator>,
+}
+
+impl<'roots> LiteralAreaFragmentRoots<'roots> {
+    fn new(mbuf_count: usize) -> Result<Self, RootInventoryAdmissionError> {
+        let mut mbuf = AllocatorVec::new_in(capture_allocator());
+        mbuf.try_reserve_exact(mbuf_count)
+            .map_err(|_| RootInventoryAdmissionError::Allocation)?;
+        Ok(Self { mbuf })
+    }
+
+    fn retain(
+        &mut self,
+        phase: RegionSetLiteralAreaGcNeedRootSpan,
+        message_ordinal: Option<RegionSetLiteralMessageOrdinal>,
+        source: Option<&'roots mut RegionSetLiteralAreaFragmentSpan>,
+        fragment_words: usize,
+    ) {
+        let root = LiteralAreaFragmentRoot {
+            source,
+            fragment_words,
+            message_ordinal,
+        };
+        match phase {
+            RegionSetLiteralAreaGcNeedRootSpan::MbufFragment => self.mbuf.push(root),
+            RegionSetLiteralAreaGcNeedRootSpan::MatchedMessageFragment => {}
+            _ => unreachable!("Inbox exposes only its two fragment custody phases"),
+        }
+    }
+
+    fn finish(&mut self) {
+        self.mbuf.sort_unstable_by_key(|root| {
+            root.message_ordinal
+                .expect("queued fragment retains its original message ordinal")
+        });
+    }
 }
 
 enum ExecutionZeroRoots<'roots> {
@@ -784,6 +831,26 @@ impl<'roots> RootScope<'roots> {
             ExecutionRoots::Taskless { .. } => (RootLifecycle::Taskless, 0, 0),
 
             ExecutionRoots::RustHost { .. } => (RootLifecycle::RustHost, 0, 0),
+        }
+    }
+
+    fn argument_register_prefix(&self) -> Option<usize> {
+        match &self.execution {
+            ExecutionRoots::Running { interp, .. } => {
+                interp.saved_otp_argument_register_count()
+            }
+            ExecutionRoots::Hibernate0 { continuation, .. }
+            | ExecutionRoots::Hibernate3 { continuation, .. } => Some(continuation.live_x()),
+            ExecutionRoots::Taskless { .. } | ExecutionRoots::RustHost { .. } => Some(0),
+        }
+    }
+
+    fn otp_stack_scan_words(&self) -> usize {
+        match &self.execution {
+            ExecutionRoots::Running { interp, .. }
+            | ExecutionRoots::Hibernate0 { interp, .. }
+            | ExecutionRoots::Hibernate3 { interp, .. } => interp.stack_words,
+            ExecutionRoots::Taskless { .. } | ExecutionRoots::RustHost { .. } => 0,
         }
     }
 }
@@ -2350,8 +2417,133 @@ pub(crate) struct RootInventory<'roots> {
     _zero_roots: RetainedZeroRoots<'roots>,
 
     ranges: RootCategoryRanges,
+    argument_register_count: Option<usize>,
+    stack_semantic_words: usize,
+    literal_area_fragment_roots: LiteralAreaFragmentRoots<'roots>,
     #[cfg(feature = "test-observability")]
     report: RootReport,
+}
+
+impl RegionSetLiteralAreaGcNeedRootSource for RootInventory<'_> {
+    fn span_count(&self, span: RegionSetLiteralAreaGcNeedRootSpan) -> Option<usize> {
+        match span {
+            RegionSetLiteralAreaGcNeedRootSpan::Fvalue
+            | RegionSetLiteralAreaGcNeedRootSpan::Stack
+            | RegionSetLiteralAreaGcNeedRootSpan::Dictionary => Some(1),
+            RegionSetLiteralAreaGcNeedRootSpan::AbandonedHeap => Some(0),
+            RegionSetLiteralAreaGcNeedRootSpan::MbufFragment => {
+                Some(self.literal_area_fragment_roots.mbuf.len())
+            }
+            RegionSetLiteralAreaGcNeedRootSpan::MatchedMessageFragment => {
+                Some(self._zero_roots.process.complete.matched_fragment_count())
+            }
+            RegionSetLiteralAreaGcNeedRootSpan::ArgumentRegisters => {
+                let count = self.argument_register_count?;
+                let extent = self.ranges.ranges[RootCategory::XRegister.index()].len;
+                (count <= extent).then_some(1)
+            }
+        }
+    }
+
+    fn inspect_span(
+        &self,
+        span: RegionSetLiteralAreaGcNeedRootSpan,
+        ordinal: usize,
+        is_area_reference: &mut dyn FnMut(RootWord) -> bool,
+    ) -> Option<u64> {
+        if ordinal != 0 {
+            return None;
+        }
+        let checked_words = |start: usize,
+                             root_words: usize,
+                             semantic_words: usize,
+                             is_area_reference: &mut dyn FnMut(RootWord) -> bool|
+         -> Option<u64> {
+            for index in start..start.checked_add(root_words)? {
+                let word = self.adapter.roots.copied_word(index)?;
+                if is_area_reference(word) {
+                    break;
+                }
+            }
+            u64::try_from(semantic_words).ok()
+        };
+        match span {
+            RegionSetLiteralAreaGcNeedRootSpan::Fvalue => {
+                let exception = self.ranges.ranges[RootCategory::Exception.index()];
+                if exception.len != 0 {
+                    let value = self.adapter.roots.copied_word(exception.start)?;
+                    let _ = is_area_reference(value);
+                }
+                Some(1)
+            }
+            RegionSetLiteralAreaGcNeedRootSpan::Stack => {
+                let stack = self.ranges.ranges[RootCategory::YStack.index()];
+                checked_words(
+                    stack.start,
+                    stack.len,
+                    self.stack_semantic_words,
+                    is_area_reference,
+                )
+            }
+            RegionSetLiteralAreaGcNeedRootSpan::AbandonedHeap => Some(0),
+            RegionSetLiteralAreaGcNeedRootSpan::Dictionary => {
+                let keys = self.ranges.ranges[RootCategory::ProcessDictionaryKey.index()];
+                let values = self.ranges.ranges[RootCategory::ProcessDictionaryValue.index()];
+                if keys.len != values.len {
+                    return None;
+                }
+                let semantic_words = keys.len.checked_mul(2)?;
+                for ordinal in 0..keys.len {
+                    let key = self
+                        .adapter
+                        .roots
+                        .copied_word(keys.start.checked_add(ordinal)?)?;
+                    if is_area_reference(key) {
+                        break;
+                    }
+                    let value = self
+                        .adapter
+                        .roots
+                        .copied_word(values.start.checked_add(ordinal)?)?;
+                    if is_area_reference(value) {
+                        break;
+                    }
+                }
+                u64::try_from(semantic_words).ok()
+            }
+            RegionSetLiteralAreaGcNeedRootSpan::ArgumentRegisters => {
+                let count = self.argument_register_count?;
+                let registers = self.ranges.ranges[RootCategory::XRegister.index()];
+                if count > registers.len {
+                    return None;
+                }
+                checked_words(registers.start, count, count, is_area_reference)
+            }
+            RegionSetLiteralAreaGcNeedRootSpan::MbufFragment
+            | RegionSetLiteralAreaGcNeedRootSpan::MatchedMessageFragment => None,
+        }
+    }
+
+    fn fragment_span(
+        &self,
+        span: RegionSetLiteralAreaGcNeedRootSpan,
+        ordinal: usize,
+    ) -> Option<(&RegionSetLiteralAreaFragmentSpan, usize)> {
+        let root = match span {
+            RegionSetLiteralAreaGcNeedRootSpan::MbufFragment => {
+                self.literal_area_fragment_roots.mbuf.get(ordinal)?
+            }
+            RegionSetLiteralAreaGcNeedRootSpan::MatchedMessageFragment => {
+                return self
+                    ._zero_roots
+                    .process
+                    .complete
+                    .matched_fragment_span(ordinal);
+            }
+            _ => return None,
+        };
+        Some((root.source.as_deref()?, root.fragment_words))
+    }
 }
 
 /// Unadmitted selected running scope retained only until one heap transaction
@@ -6002,6 +6194,14 @@ impl<'roots> RootInventory<'roots> {
         admission: &mut ProcessRegionRootAdmission<'_>,
     ) -> Result<Self, RootInventoryAdmissionError> {
         let (lifecycle, x_extent, y_extent) = scope.metadata();
+        let argument_register_count = scope.argument_register_prefix();
+        let stack_semantic_words = scope.otp_stack_scan_words();
+        let (mbuf_fragment_count, matched_fragment_count) = scope
+            .process
+            .process
+            .literal_area_fragment_span_counts();
+        let mut literal_area_fragment_roots =
+            LiteralAreaFragmentRoots::new(mbuf_fragment_count)?;
         let mut seal = RootCategorySeal::new(plan)?;
         let mut sink = ExecutionWordAdmissionSink {
             seal: &mut seal,
@@ -6009,10 +6209,25 @@ impl<'roots> RootInventory<'roots> {
             ordinals: [0; RootCategory::COUNT],
             error: None,
         };
-        let zero_roots = visit_scope::<false>(scope, &mut sink);
+        let zero_roots = visit_scope::<false>(
+            scope,
+            &mut sink,
+            &mut literal_area_fragment_roots,
+        );
         if let Some(error) = sink.error {
             return Err(error);
         }
+        literal_area_fragment_roots.finish();
+        assert_eq!(
+            literal_area_fragment_roots.mbuf.len(),
+            mbuf_fragment_count,
+            "the exact queued-fragment census matches its mutable custody walk"
+        );
+        assert_eq!(
+            zero_roots.process.complete.matched_fragment_count(),
+            matched_fragment_count,
+            "the retained matched-fragment authority matches its owner census"
+        );
         let zero_categories = zero_roots.categories();
         let verified = seal.finish(lifecycle, x_extent, y_extent, zero_categories)?;
         let (adapter, ranges, report) = CollectorRootsetAdapter::from_verified(verified);
@@ -6022,6 +6237,9 @@ impl<'roots> RootInventory<'roots> {
             adapter,
             _zero_roots: zero_roots,
             ranges,
+            argument_register_count,
+            stack_semantic_words,
+            literal_area_fragment_roots,
             #[cfg(feature = "test-observability")]
             report,
         })
@@ -6192,9 +6410,12 @@ impl<'roots> RootInventory<'roots> {
             adapter,
             mut _zero_roots,
             ranges,
+            argument_register_count: _,
+            literal_area_fragment_roots,
             #[cfg(feature = "test-observability")]
                 report: _,
         } = self;
+        drop(literal_area_fragment_roots);
         let map_update_range = ranges.ranges[RootCategory::ResidentMapUpdate.index()];
         let mut post_collection = match _zero_roots.map_update_post_collection.take() {
             Some(authority) => ProcessRegionPostCollection::map_update_with_pending_point_roots(
@@ -6280,6 +6501,7 @@ impl<'roots> RootInventory<'roots> {
 fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
     scope: RootScope<'roots>,
     sink: &mut impl RootSink<'roots, RootWord>,
+    literal_area_fragment_roots: &mut LiteralAreaFragmentRoots<'roots>,
 ) -> RetainedZeroRoots<'roots> {
     let RootScope {
         process,
@@ -6370,7 +6592,7 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
         ExecutionRoots::RustHost { native_owner } => ExecutionZeroRoots::RustHost(native_owner),
     };
 
-    let process = visit_process(process, sink);
+    let process = visit_process(process, sink, literal_area_fragment_roots);
     RetainedZeroRoots {
         process,
         execution,
@@ -6630,12 +6852,13 @@ fn admit_execution_slot<const HEAP_BEARING_ONLY: bool>(slot: &RootWord) -> bool 
 fn visit_process<'roots>(
     process: ProcessRootScope<'roots>,
     sink: &mut impl RootSink<'roots, RootWord>,
+    literal_area_fragment_roots: &mut LiteralAreaFragmentRoots<'roots>,
 ) -> ProcessZeroRoots<'roots> {
     let mut send_pair = None;
     let mut receive_pair = None;
     let complete = process
         .process
-        .visit_execution_roots_with_message_trace_pairs_mut(
+        .visit_execution_roots_with_message_trace_pairs_and_fragment_spans_mut(
             |kind, slot| {
                 let category = match kind {
                     ProcessExecutionRootKind::ProcessDictionaryKey => {
@@ -6718,6 +6941,14 @@ fn visit_process<'roots>(
                 *slot = Some(YieldingSemanticPairPostCollectionAuthority::new(
                     generation, left, right, start, len, workspace,
                 ));
+            },
+            |phase, message_ordinal, source, fragment_words| {
+                literal_area_fragment_roots.retain(
+                    phase,
+                    message_ordinal,
+                    source,
+                    fragment_words,
+                );
             },
         );
     ProcessZeroRoots {

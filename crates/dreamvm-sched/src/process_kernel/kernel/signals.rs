@@ -113,24 +113,133 @@ impl ProcessKernel {
                     );
                     drop(zero_roots);
                     match unread {
-                        Ok((commit, false)) => {
+                        Ok((commit, _resident_references)) => {
                             process.record_persistent_literal_release_message_progress(
                                 &commit.message_progress,
                             );
-                            return (
-                                true,
-                                Some(process.take_ready_persistent_literal_release().unwrap()),
-                                None,
-                                false,
-                                commit.retirement_incident,
+                            let needs_gc = if let Some(needs_gc) =
+                                process.persistent_literal_release_gc_need()
+                            {
+                                needs_gc
+                            } else {
+                                let plan = RootCountPlan::taskless(process);
+                                let authorities = TasklessResidentRootAuthorities {
+                                    state: state.gc_root_authorities(),
+                                    store,
+                                };
+                                let scope = RootScope::split_taskless(
+                                    process,
+                                    authorities,
+                                    TasklessNativeOwnerAuthority {
+                                        absence: absence.reborrow(),
+                                    },
+                                );
+                                let inventory = RunningRootInventory::new(scope, plan);
+                                let need = heap.inspect_retired_literal_area_gc_need(
+                                    term_lease,
+                                    &source,
+                                    |admission| inventory.admit(admission),
+                                );
+                                let need = match need {
+                                    Ok(need) => need,
+                                    Err(dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                                        crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                                    ) | dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                                        dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                                    )) => return (false, None, None, false, false),
+                                    Err(failure) => panic!(
+                                        "taskless literal release preserves its exact semantic root source: {failure:?}"
+                                    ),
+                                };
+                                debug_assert!(
+                                    !need.clear_fvalue,
+                                    "taskless execution has no resident exception value"
+                                );
+                                let check_reductions =
+                                    dreamvm_gc::literal_area_gc_need_check_reductions(
+                                        need.semantic_words_scanned,
+                                        dreamvm_interp::LatencyPolicy::SLOT_BUDGET as u32,
+                                    );
+                                process.record_persistent_literal_release_gc_need(
+                                    need.needs_gc,
+                                    check_reductions,
+                                );
+                                need.needs_gc
+                            };
+                            if needs_gc {
+                                process.request_gc(dreamvm_process::GcRequest::Major);
+                                return (
+                                    false,
+                                    None,
+                                    None,
+                                    true,
+                                    commit.retirement_incident,
+                                );
+                            }
+
+                            let plan = RootCountPlan::taskless(process);
+                            let authorities = TasklessResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store,
+                            };
+                            let scope = RootScope::split_taskless(
+                                process,
+                                authorities,
+                                TasklessNativeOwnerAuthority {
+                                    absence: absence.reborrow(),
+                                },
                             );
-                        }
-                        Ok((commit, true)) => {
-                            process.record_persistent_literal_release_message_progress(
-                                &commit.message_progress,
+                            let inventory = RunningRootInventory::new(scope, plan);
+                            let mut zero_roots = None;
+                            let retired = heap.retire_unreferenced_literal_area_bindings(
+                                term_lease,
+                                &source,
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero, post) =
+                                        inventory.into_process_region_collection_parts();
+                                    zero_roots = Some(zero);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                        (roots, post),
+                                    )
+                                },
                             );
-                            process.request_gc(dreamvm_process::GcRequest::Major);
-                            return (false, None, None, true, commit.retirement_incident);
+                            drop(zero_roots);
+                            match retired {
+                                Ok(false) => {
+                                    return (
+                                        true,
+                                        Some(
+                                            process
+                                                .take_ready_persistent_literal_release()
+                                                .unwrap(),
+                                        ),
+                                        None,
+                                        false,
+                                        commit.retirement_incident,
+                                    );
+                                }
+                                Ok(true) => {
+                                    process.request_gc(dreamvm_process::GcRequest::Major);
+                                    return (
+                                        false,
+                                        None,
+                                        None,
+                                        true,
+                                        commit.retirement_incident,
+                                    );
+                                }
+                                Err(
+                                    dreamvm_gc::ProcessRegionCollectionFailure::Inventory(
+                                        crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                                    ) | dreamvm_gc::ProcessRegionCollectionFailure::Collection(
+                                        dreamvm_term::RegionSetCollectionRejection::AllocationFailure,
+                                    ),
+                                ) => return (false, None, None, false, false),
+                                Err(failure) => panic!(
+                                    "taskless literal binding retirement preserves its complete root owner: {failure:?}"
+                                ),
+                            }
                         }
                         Err(dreamvm_gc::ProcessRegionCollectionFailure::LiteralMessageCopy(failure)) => {
                             process.record_persistent_literal_release_message_progress(
@@ -1315,6 +1424,12 @@ impl ProcessKernel {
                     _ => unreachable!(),
                 };
                 let _ = lease.restore_origin();
+                if matches!(
+                    &outcome,
+                    ResidentSignalFoldSliceOutcome::Installed { .. }
+                ) {
+                    self.with_resident_mut(pid, |process| process.add_signal_count_units(1));
+                }
                 outcome
             }
             ResidentExecutionKind::RustHost => {
@@ -1551,7 +1666,14 @@ impl ProcessKernel {
             },
         );
         lease.finish_parked();
-        result.unwrap_or(ResidentSignalFoldSliceOutcome::Retry)
+        let outcome = result.unwrap_or(ResidentSignalFoldSliceOutcome::Retry);
+        if matches!(
+            &outcome,
+            ResidentSignalFoldSliceOutcome::Installed { .. }
+        ) {
+            self.with_resident_mut(pid, |process| process.add_signal_count_units(1));
+        }
+        outcome
     }
 
     fn prepare_selected_reply_demonitor(
@@ -2610,6 +2732,7 @@ impl ProcessKernel {
                     ResidentSignalFoldSliceOutcome::Installed {
                         retirement_incident,
                     } => {
+                        self.with_resident_mut(pid, |process| process.add_signal_count_units(1));
                         if let Some(reply_demonitor) = reply_demonitor
                             && let Err(incident) =
                                 self.commit_selected_reply_demonitor(pid, &alias, reply_demonitor)
@@ -2684,7 +2807,9 @@ impl ProcessKernel {
         >,
     ) -> bool {
         #[cfg(feature = "beam")]
-        if self.gc_source_is_frozen(resident_pid) {
+        if self.gc_source_is_frozen(resident_pid)
+            && !self.literal_release_signal_check_complete(resident_pid)
+        {
             let terminal = self.resident_has_staged_high_priority_signal(resident_pid)
                 || self
                     .with_resident(resident_pid, |process| {
@@ -2914,6 +3039,7 @@ impl ProcessKernel {
                     self.resident_execution_kind(pid),
                     Some(ResidentExecutionKind::Taskless | ResidentExecutionKind::RustHost)
                 )
+                && !self.literal_release_signal_check_complete(pid)
             {
                 let (system_task_pending, introspect_pending, literal_pending) = self
                     .with_resident(pid, |process| {
@@ -3086,6 +3212,12 @@ impl ProcessKernel {
                     break;
                 }
                 progressed = true;
+                if self.literal_release_signal_check_complete(pid) {
+                    // The CLA unread scan and semantic check belong to this
+                    // outer signal pass. Finish its selected signal suffix
+                    // before allowing the retained Major/Old continuation.
+                    continue;
+                }
                 match self.complete_native_persistent_literal_release(pid) {
                     Ok(true) => continue,
                     Ok(false) => {}
@@ -3548,6 +3680,9 @@ impl ProcessKernel {
                         reason.is_kill() && !link_exit,
                         "only direct kill bypasses the selected arrival-ordered fold"
                     );
+                    // handle_exit_signal contributes its entry and terminating
+                    // exit units, followed by the incoming-signal arm unit.
+                    self.with_resident_mut(pid, |process| process.add_signal_count_units(3));
                     self.retain_selected_signal_exit_for_scheduler(&resident_pid, reason);
                     break;
                 }
@@ -3569,11 +3704,18 @@ impl ProcessKernel {
                     // only the resident target needs this kernel's authority.
                     self.with_resident_mut(pid, |process| {
                         process.record_incoming_monitor(ref_id, by, registered_name);
+                        // OTP's monitor arm adds two units before the common
+                        // incoming-signal arm unit.
+                        process.add_signal_count_units(3);
                     });
                 }
                 Signal::Demonitor { ref_id } => {
                     self.with_resident_mut(pid, |process| {
-                        process.remove_incoming_monitor(&ref_id);
+                        let removed = process.remove_incoming_monitor(&ref_id);
+                        // A process demonitor adds one arm unit, one more when
+                        // it also removes the matching target monitor, and the
+                        // common incoming-signal arm unit.
+                        process.add_signal_count_units(if removed { 3 } else { 2 });
                     });
                 }
                 Signal::Link { from, .. } => {
@@ -3594,6 +3736,8 @@ impl ProcessKernel {
                     };
                     self.with_resident_mut(pid, |process| {
                         process.rare_mut().links.insert(from);
+                        // The ordinary link arm has only the common unit.
+                        process.add_signal_count_units(1);
                     });
                     #[cfg(feature = "beam")]
                     {
@@ -3704,14 +3848,33 @@ impl ProcessKernel {
                                 .is_some_and(|rare| rare.links_unlinking.contains_key(&from))
                         })
                         .unwrap_or(false);
+                    let distributed = from
+                        .local_parts(self.state().identity_domain())
+                        .is_none();
+                    let mut unlinked = false;
                     if !unlinking_back {
                         self.with_resident_mut(pid, |process| {
                             if let Some(rare) = process.rare_opt_mut() {
-                                rare.links.remove(&from);
+                                unlinked = rare.links.remove(&from);
                                 rare.priority_links.remove(&from);
                             }
                         });
                     }
+                    // OTP's distributed unlink always charges its ack and
+                    // adds eight units when it removes the active link. A
+                    // local unlink adds four only for that removal. Both
+                    // paths also receive the common arm unit.
+                    self.with_resident_mut(pid, |process| {
+                        let units = 1
+                            + if distributed {
+                                1 + if unlinked { 8 } else { 0 }
+                            } else if unlinked {
+                                4
+                            } else {
+                                0
+                            };
+                        process.add_signal_count_units(units);
+                    });
 
                     {
                         let _ = id;
@@ -3738,7 +3901,10 @@ impl ProcessKernel {
                     }
                 }
                 Signal::UnlinkAck { from, id } => {
-                    self.with_resident_mut(pid, |process| {
+                    let distributed = from
+                        .local_parts(self.state().identity_domain())
+                        .is_none();
+                    let matched = self.with_resident_mut(pid, |process| {
                         let pending_id = process
                             .rare_opt()
                             .and_then(|rare| rare.links_unlinking.get(&from).copied());
@@ -3747,7 +3913,22 @@ impl ProcessKernel {
                             rare.links.remove(&from);
                             rare.links_unlinking.remove(&from);
                             rare.priority_links.remove(&from);
+                            true
+                        } else {
+                            false
                         }
+                    }).unwrap_or(false);
+                    // A matching ordinary acknowledgement adds four units;
+                    // a distributed match adds eight. Every accepted
+                    // acknowledgement gets the outer unit.
+                    self.with_resident_mut(pid, |process| {
+                        process.add_signal_count_units(
+                            1 + if matched {
+                                if distributed { 8 } else { 4 }
+                            } else {
+                                0
+                            },
+                        );
                     });
                 }
                 #[cfg(feature = "beam")]
@@ -3852,6 +4033,7 @@ impl ProcessKernel {
                     save_calls,
                     mut reply,
                 } => {
+                    let mut signal_units = 1;
                     if let Some(depth) = save_calls {
                         let previous = self
                             .with_rescheduled_resident_mut(pid, |process| {
@@ -3871,8 +4053,15 @@ impl ProcessKernel {
                             .flatten();
                         if let Some(previous) = previous {
                             reply.select_process_flag_previous(previous);
+                            // process_flag_aux reports one reduction for the
+                            // save-calls operation, in addition to the outer
+                            // signal arm unit.
+                            signal_units += 4;
                         }
                     }
+                    self.with_resident_mut(pid, |process| {
+                        process.add_signal_count_units(signal_units);
+                    });
                     if let Err(incident) = self.with_resident_owner(|owner| {
                         dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
                     }) {
@@ -3887,7 +4076,12 @@ impl ProcessKernel {
 
                 Signal::ProcessBooleanQuery { query, mut reply } => {
                     let value = match query {
-                        dreamvm_process::ProcessBooleanQuery::Alive => true,
+                        dreamvm_process::ProcessBooleanQuery::Alive => {
+                            self.with_resident_mut(pid, |process| {
+                                process.add_signal_count_units(1);
+                            });
+                            true
+                        }
                         dreamvm_process::ProcessBooleanQuery::SystemProcess => self
                             .with_resident(pid, |process| process.flags.system_process)
                             .unwrap_or(false),

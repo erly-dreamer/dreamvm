@@ -770,6 +770,7 @@ pub struct PreparedOwnerLocalDirectMessage {
     payload: ExecutionWord,
     installed: bool,
     fragment_words: u32,
+    fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -796,8 +797,12 @@ impl PreparedOwnerLocalDirectMessage {
         if built.cohort_len() != Some(1) {
             return Err(built);
         }
-        self.fragment_words = u32::try_from(built.fragment_words()).unwrap_or(u32::MAX);
-        let cohort = built.into_cohort().expect("one root is an output cohort");
+        let semantic_words = built.fragment_words();
+        self.fragment_words = u32::try_from(semantic_words).unwrap_or(u32::MAX);
+        let (cohort, source) = built
+            .into_cohort_and_fragment_span()
+            .expect("one root is an output cohort");
+        self.fragment_span = source;
         let value = cohort
             .into_values()
             .next()
@@ -1402,6 +1407,7 @@ impl PrevalidatedResidentInboxPublication {
             _ => None,
         };
         let mut fragment_words = 0usize;
+        let mut fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan> = None;
         let retirement_incident = match source {
             ResidentStagedMessageSource::NativeRecipe(recipe) => {
                 let source = ResidentStagedMessageSource::NativeRecipe(recipe.clone());
@@ -1544,6 +1550,7 @@ impl PrevalidatedResidentInboxPublication {
                     *label = outputs[1];
                 }
                 fragment_words = commit.fragment_words;
+                fragment_span = commit.fragment_span;
                 commit.retirement_incident
             }
         };
@@ -1557,6 +1564,7 @@ impl PrevalidatedResidentInboxPublication {
                     token,
                     publication_epoch: Some(publication_epoch),
                     fragment_words: u32::try_from(fragment_words).unwrap_or(u32::MAX),
+                    fragment_span,
                 },
                 priority,
                 from: Some(from),
@@ -1674,6 +1682,7 @@ impl<Parts: ResidentBuiltTermParts> PrevalidatedResidentBuiltTermPublication<Par
                     token: ResidentInboxMsgToken::Undefined,
                     publication_epoch: Some(publication_epoch),
                     fragment_words: 0,
+                    fragment_span: None,
                 },
                 priority,
                 from: None,
@@ -2568,6 +2577,7 @@ impl Inbox {
             token,
             publication_epoch: epoch,
             fragment_words: 0,
+            fragment_span: None,
         };
         if reservation.priority {
             let inner = reservation.index < self.receive_inner_end;
@@ -2617,6 +2627,7 @@ impl Inbox {
                     token: ResidentInboxMsgToken::Undefined,
                     publication_epoch: None,
                     fragment_words: 0,
+                    fragment_span: None,
                 },
             );
             self.adjust_receive_for_ordinary_insertion(reservation.index + offset);
@@ -2858,6 +2869,7 @@ impl Inbox {
             },
             publication_epoch: Some(reservation.reservation.epoch),
             fragment_words: 0,
+            fragment_span: None,
         };
         let Some(InboxEntry::Signal(placeholder)) = self.entries.get(reservation.index) else {
             unreachable!("one signal-fold terminal retains its exact marker")
@@ -2997,6 +3009,7 @@ impl Inbox {
             payload: placeholder,
             installed: false,
             fragment_words: 0,
+            fragment_span: None,
             _thread_bound: std::marker::PhantomData,
         })
     }
@@ -3213,7 +3226,7 @@ impl Inbox {
             }
             None => token,
         };
-        self.publish_reserved_message_entry(credit, priority, term, token, 0);
+        self.publish_reserved_message_entry(credit, priority, term, token, 0, None);
     }
 
     /// Publish one inline owner-local root into its exact preadmitted lane.
@@ -3227,6 +3240,7 @@ impl Inbox {
             payload,
             installed,
             fragment_words,
+            fragment_span,
             _thread_bound: _,
         } = prepared;
         assert!(
@@ -3250,6 +3264,7 @@ impl Inbox {
             payload,
             ResidentInboxMsgToken::Nil,
             fragment_words,
+            fragment_span,
         );
         bookmark
     }
@@ -3261,6 +3276,7 @@ impl Inbox {
         term: ExecutionWord,
         mut token: ResidentInboxMsgToken,
         fragment_words: u32,
+        fragment_span: Option<dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
     ) {
         credit
             .reservation
@@ -3282,6 +3298,7 @@ impl Inbox {
             token,
             publication_epoch: Some(credit.reservation.epoch),
             fragment_words,
+            fragment_span,
         };
         if priority {
             self.priority_messages.push_back(entry);

@@ -31,14 +31,32 @@ pub enum RegionSetLiteralAreaGcNeedRootSpan {
 /// Direct objects use their contiguous Young range. Cold objects retain exact
 /// generation-qualified slots because those slots can be reused independently.
 /// The owner layout generation makes the coordinates stale after relocation.
-#[doc(hidden)]
-#[derive(Debug)]
-pub struct RegionSetLiteralAreaFragmentSpan {
+struct RegionSetLiteralAreaFragmentSpanData {
     owner_generation: RegionOwnerGeneration,
     layout_generation: u64,
     direct_start: usize,
     direct_end: usize,
     cold_loci: BuildBox<(usize, DescriptorSlotGeneration)>,
+}
+
+/// Opaque, move-only custody for one attached fragment's source coordinates.
+///
+/// The payload is allocated during incoming term-copy preparation. Keeping the
+/// public receipt to one pointer lets Inbox retain it without copying the
+/// range metadata or cold-slot list.
+#[doc(hidden)]
+pub struct RegionSetLiteralAreaFragmentSpan(ControlBox<RegionSetLiteralAreaFragmentSpanData>);
+
+const _: () = assert!(
+    core::mem::size_of::<RegionSetLiteralAreaFragmentSpan>() == core::mem::size_of::<usize>()
+);
+
+impl core::fmt::Debug for RegionSetLiteralAreaFragmentSpan {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("RegionSetLiteralAreaFragmentSpan")
+            .finish_non_exhaustive()
+    }
 }
 
 impl RegionSetLiteralAreaFragmentSpan {
@@ -49,33 +67,36 @@ impl RegionSetLiteralAreaFragmentSpan {
         direct_start: usize,
         direct_end: usize,
         cold_loci: BuildBox<(usize, DescriptorSlotGeneration)>,
-    ) -> Result<Self, RegionSetCollectionRejection> {
+    ) -> Result<Self, RegionSetTermBuildRejection> {
         if direct_start > direct_end {
-            return Err(RegionSetCollectionRejection::OwnerStorageInvariant);
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
         }
-        Ok(Self {
+        let data = RegionSetLiteralAreaFragmentSpanData {
             owner_generation,
             layout_generation,
             direct_start,
             direct_end,
             cold_loci,
-        })
+        };
+        let handle = ControlBox::try_new_in(data, allocator_api2::alloc::Global)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        Ok(Self(handle))
     }
 
     pub(super) const fn owner_generation(&self) -> RegionOwnerGeneration {
-        self.owner_generation
+        self.0.owner_generation
     }
 
     pub(super) const fn layout_generation(&self) -> u64 {
-        self.layout_generation
+        self.0.layout_generation
     }
 
     pub(super) const fn direct_range(&self) -> (usize, usize) {
-        (self.direct_start, self.direct_end)
+        (self.0.direct_start, self.0.direct_end)
     }
 
     pub(super) fn cold_loci(&self) -> &[(usize, DescriptorSlotGeneration)] {
-        &self.cold_loci
+        &self.0.cold_loci
     }
 }
 
@@ -160,12 +181,7 @@ impl RegionSetOwner {
         if direct_start > direct_end || direct_end > source.descriptor.young_len {
             return Err(RegionSetCollectionRejection::OwnerStorageInvariant);
         }
-        let is_area_reference = |word| {
-            source
-                .literal_origins
-                .iter()
-                .any(|entry| entry.word == word && entry.origin.matches_literal_area(area))
-        };
+        let is_area_reference = |word| word_refers_to_literal_area(&source, word, area);
         let mut result = RegionSetLiteralAreaFragmentScan::default();
 
         let mut index = direct_start;
@@ -336,12 +352,7 @@ impl RegionSetOwner {
         }
 
         let source = LiveB5Source::open(self).map_err(map_production_collection_rejection)?;
-        let is_area_reference = |word| {
-            source
-                .literal_origins
-                .iter()
-                .any(|entry| entry.word == word && entry.origin.matches_literal_area(area))
-        };
+        let is_area_reference = |word| word_refers_to_literal_area(&source, word, area);
         let mut scan = LiteralAreaGcNeedScan::default();
 
         if !inspect_root_phase(
@@ -416,6 +427,26 @@ impl RegionSetOwner {
         }
         Ok(scan.finish())
     }
+}
+
+fn word_refers_to_literal_area(
+    source: &LiveB5Source<'_>,
+    word: crate::ExecutionWord,
+    area: &crate::ResidentLiteralArea,
+) -> bool {
+    if source
+        .literal_origins
+        .iter()
+        .any(|entry| entry.word == word && entry.origin.matches_literal_area(area))
+    {
+        return true;
+    }
+    let Ok(DecodedExecutionWord::External(reference)) = word.decode() else {
+        return false;
+    };
+    source
+        .literal_area_binding(reference, RelocationWordLocation::Root(0))
+        .is_ok_and(|(_, binding)| binding.same_source(area))
 }
 
 #[derive(Clone, Copy)]
@@ -600,15 +631,26 @@ fn direct_allocation_semantic_words_and_reference(
             view.visit_fields(|field| {
                 if !found {
                     found = match field {
-                        super::DirectMapAllocationField::PublicValue(word) => {
-                            is_area_reference(word)
+                        super::DirectMapAllocationField::PublicValue { value, .. } => {
+                            is_area_reference(value)
                         }
-                        super::DirectMapAllocationField::PrivateMapLink(reference) => {
-                            source.literal_origins.iter().any(|entry| {
-                                matches!(entry.word.decode(), Ok(DecodedExecutionWord::Direct(word)) if word == reference)
-                                    && entry.origin.matches_literal_area(area)
-                            })
+                        super::DirectMapAllocationField::PrivateMapLink {
+                            location,
+                            target:
+                                super::DirectMapAllocationLink::LiteralArea {
+                                    reference,
+                                    generation,
+                                    ..
+                                },
+                        } => {
+                            let (slot, binding) =
+                                source.literal_area_binding(reference, location)?;
+                            if slot.generation != generation {
+                                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                            }
+                            binding.same_source(area)
                         }
+                        super::DirectMapAllocationField::PrivateMapLink { .. } => false,
                     };
                 }
                 Ok(())
@@ -677,6 +719,7 @@ fn cold_literal_origin(source: &LiveB5Source<'_>, index: usize) -> bool {
 
 fn cold_allocation_semantic_words(record: &ColdRecord) -> Result<usize, B5RelocationRejection> {
     match record.kind() {
+        DescriptorRecordKind::ResidentLiteralArea => Ok(0),
         DescriptorRecordKind::ResidentMagicRef | DescriptorRecordKind::ResidentResource => {
             Ok(ERTS_MAGIC_REF_WORDS)
         }
@@ -702,6 +745,9 @@ fn cold_allocation_contains_area_reference(
     let (_, plan, _) = source
         .record_pointer(index)
         .map_err(map_production_collection_rejection)?;
+    if plan.kind == DescriptorRecordKind::ResidentLiteralArea {
+        return Ok(false);
+    }
     if matches!(
         plan.kind,
         DescriptorRecordKind::ResidentMapOrigin | DescriptorRecordKind::HamtMap
@@ -724,7 +770,60 @@ fn cold_allocation_contains_area_reference(
 
 #[cfg(test)]
 mod tests {
-    use super::{LiteralAreaGcNeedScan, RegionSetLiteralAreaGcNeed};
+    use super::{
+        LiteralAreaGcNeedScan, RegionSetLiteralAreaGcNeed, RegionSetLiteralAreaGcNeedRootSource,
+        RegionSetLiteralAreaGcNeedRootSpan, inspect_root_phase,
+    };
+
+    struct RootsWithoutException;
+
+    impl RegionSetLiteralAreaGcNeedRootSource for RootsWithoutException {
+        fn span_count(&self, span: RegionSetLiteralAreaGcNeedRootSpan) -> Option<usize> {
+            Some(if span == RegionSetLiteralAreaGcNeedRootSpan::Fvalue {
+                1
+            } else {
+                0
+            })
+        }
+
+        fn inspect_span(
+            &self,
+            span: RegionSetLiteralAreaGcNeedRootSpan,
+            ordinal: usize,
+            is_area_reference: &mut dyn FnMut(crate::ExecutionWord) -> bool,
+        ) -> Option<u64> {
+            if span != RegionSetLiteralAreaGcNeedRootSpan::Fvalue || ordinal != 0 {
+                return None;
+            }
+            let non_value = crate::ExecutionWord::non_value();
+            let _ = is_area_reference(non_value);
+            Some(1)
+        }
+    }
+
+    #[test]
+    fn absent_exception_still_scans_the_single_non_value_slot() {
+        let mut scan = LiteralAreaGcNeedScan::default();
+        assert!(
+            inspect_root_phase(
+                &RootsWithoutException,
+                RegionSetLiteralAreaGcNeedRootSpan::Fvalue,
+                &|_| false,
+                &mut scan,
+                true,
+                true,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            scan.finish(),
+            RegionSetLiteralAreaGcNeed {
+                needs_gc: false,
+                semantic_words_scanned: 1,
+                clear_fvalue: false,
+            }
+        );
+    }
 
     #[test]
     fn fvalue_hit_clears_and_continues_before_a_full_span_hit() {

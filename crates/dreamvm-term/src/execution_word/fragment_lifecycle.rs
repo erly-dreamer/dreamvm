@@ -125,8 +125,8 @@ use super::persistent_map_store::{
     PersistentMapStore, PersistentNestedStoreEdge,
 };
 use super::structural_fragment::{
-    FragmentBinaryProjection, FragmentManifestProjection, FragmentObjectShape, FragmentRootShape,
-    ResolvedFragmentRoot, ValidatedFragmentRootTable,
+    FragmentBinaryProjection, FragmentManifestProjection, FragmentObjectShape,
+    FragmentRootLocation, FragmentRootShape, ResolvedFragmentRoot, ValidatedFragmentRootTable,
 };
 use super::term_domain::{
     ActivatedModuleLiteralHamtCohort, FragmentHeapCopyBinding, FragmentHeapCopyBindingRejection,
@@ -6581,6 +6581,63 @@ impl ResidentLiteralArea {
             FragmentRootShape::Cons => ExternalKind::Cons,
         };
         ExecutionWord::external(kind, one_based_binding_slot, offset.get()).ok()
+    }
+
+    /// Resolve an exact boxed or cons object start addressed through this
+    /// area's process binding. The binding owner validates the slot and its
+    /// generation before calling this coordinate-only projection.
+    pub(in crate::execution_word) fn resolve_external_root(
+        &self,
+        reference: super::ExternalReference,
+    ) -> Option<ResolvedFragmentRoot> {
+        let shape = match reference.kind() {
+            ExternalKind::Boxed => FragmentRootShape::Boxed,
+            ExternalKind::Cons => FragmentRootShape::Cons,
+        };
+        let offset = WordOffset::new(reference.word_offset()).ok()?;
+        let location = FragmentRootLocation::from_region_set_detach(
+            shape,
+            self.inner.segment,
+            offset,
+        );
+        self.fragment_storage().resolve_location(location)
+    }
+
+    /// Re-encode one checked immutable-area object through its current process
+    /// binding. Private callers retain the source-qualified root kind.
+    pub(in crate::execution_word) fn external_word_for_root(
+        &self,
+        one_based_binding_slot: u32,
+        root: ResolvedFragmentRoot,
+    ) -> Option<ExecutionWord> {
+        if root.segment() != self.inner.segment.get() {
+            return None;
+        }
+        let kind = match root.root_shape() {
+            FragmentRootShape::Boxed => ExternalKind::Boxed,
+            FragmentRootShape::Cons => ExternalKind::Cons,
+        };
+        ExecutionWord::external(kind, one_based_binding_slot, root.word_offset()).ok()
+    }
+
+    /// Borrow one exact checked immutable object span for typed graph readers.
+    pub(in crate::execution_word) fn object_words(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Option<&[super::fragment_storage::FragmentStorageWord]> {
+        if root.segment() != self.inner.segment.get() {
+            return None;
+        }
+        self.fragment_storage().detach_object_words(root).ok()
+    }
+
+    /// Whether one checked immutable object coordinate is among the public
+    /// roots published into this area.
+    pub(in crate::execution_word) fn contains_public_root(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> bool {
+        self.inner.roots.contains(&root)
     }
 
     pub(in crate::execution_word) fn fragment_storage(&self) -> &FragmentBackingV1 {

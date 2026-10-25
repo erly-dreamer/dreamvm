@@ -1593,8 +1593,7 @@ impl RegionSetOwner {
                         offset,
                         kind: DirectKind::Boxed,
                     } = *placement
-                    else
-                    {
+                    else {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     };
                     let child_count = pair_count
@@ -1633,9 +1632,9 @@ impl RegionSetOwner {
                             key_tuple_index,
                         )
                         .map_err(|rejection| {
-                            map_term_build_relocation_rejection(
-                                B5RelocationRejection::from(rejection),
-                            )
+                            map_term_build_relocation_rejection(B5RelocationRejection::from(
+                                rejection,
+                            ))
                         })?;
                         ExecutionWord::direct(keys_pointer, DirectKind::Boxed)
                             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
@@ -1957,21 +1956,20 @@ impl RegionSetOwner {
             if !has_exact_build_capacity(&cold_loci, records.len()) {
                 return Err(RegionSetTermBuildRejection::Allocation);
             }
-            cold_loci.extend(records.iter().map(|(record, _, slot)| {
-                (record.index, slot.generation)
-            }));
+            cold_loci.extend(
+                records
+                    .iter()
+                    .map(|(record, _, slot)| (record.index, slot.generation)),
+            );
             let cold_loci = finish_exact_build_box(cold_loci, records.len())
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            Some(
-                RegionSetLiteralAreaFragmentSpan::from_committed_tail(
-                    source.marker().generation(),
-                    source.core.layout_generation,
-                    source.descriptor.young_len,
-                    young_end,
-                    cold_loci,
-                )
-                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
-            )
+            Some(RegionSetLiteralAreaFragmentSpan::from_committed_tail(
+                source.marker().generation(),
+                source.core.layout_generation,
+                source.descriptor.young_len,
+                young_end,
+                cold_loci,
+            )?)
         } else {
             None
         };

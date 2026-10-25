@@ -2920,6 +2920,14 @@ impl ProcessImpl {
         self.exception.is_some()
     }
 
+    /// Clear the live exception after OTP's literal-area check found its
+    /// value in a retiring Fragment. The semantic root inventory must be
+    /// dropped before calling this method so its borrowed term slots end.
+    #[doc(hidden)]
+    pub fn clear_exception_after_literal_gc_need_check(&mut self) -> bool {
+        self.exception.take().is_some()
+    }
+
     /// Publish one atomically installed exception into the empty resident slot.
     #[doc(hidden)]
     pub fn install_resident_exception(&mut self, exception: ResidentException) {

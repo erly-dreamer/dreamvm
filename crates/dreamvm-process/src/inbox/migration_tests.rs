@@ -1192,6 +1192,7 @@ fn message_postcommit(
                 token: ResidentInboxMsgToken::Nil,
                 publication_epoch: None,
                 fragment_words: 0,
+                fragment_span: None,
             },
             priority,
             from: None,

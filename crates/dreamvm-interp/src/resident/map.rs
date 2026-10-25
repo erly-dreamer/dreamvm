@@ -234,6 +234,13 @@ pub(crate) enum ResidentMapUpdateStage {
         overlay_candidates: usize,
         selected_base_candidate: Option<usize>,
     },
+    DirectHamtLeafHash {
+        selection: usize,
+    },
+    DirectHamtCollisionOrder {
+        selection: usize,
+        candidate: usize,
+    },
     PointReady {
         selection: usize,
         route: PreparedMapUpdatePointRoute,
@@ -268,6 +275,7 @@ pub(crate) enum ResidentMapUpdateSelectedRoute {
     FlatMembership(usize),
     ActivatedMembership(usize),
     HamtCandidate(usize),
+    DirectHamtCandidate(usize),
 }
 
 /// Complete resident authority for one selected map update.
@@ -316,6 +324,7 @@ pub(crate) struct ResidentMapUpdateHolder {
     pub(crate) pair_scratch: Box<[usize]>,
     pub(crate) selections: Vec<ResidentMapUpdateSelection>,
     pub(crate) semantic_plan: Option<PreparedMapUpdateSemanticPlanReceipt>,
+    pub(crate) direct_hamt_candidates: Option<PreparedDirectHamtPointCandidates>,
     pub(crate) source_kind: Option<PreparedMapUpdateSourceKind>,
     pub(crate) candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace,
     pub(crate) resident_candidate_root: Option<(usize, usize)>,
@@ -376,6 +385,7 @@ impl ResidentMapUpdateHolder {
         self.flat_promotion_roles.clear();
         self.flat_promotion_order.clear();
         self.semantic_plan = None;
+        self.direct_hamt_candidates = None;
         self.stage = match failure {
             ResidentMapUpdateExceptionKind::BadKey { pair_position } => {
                 ResidentMapUpdateStage::BadKey { pair_position }
@@ -392,6 +402,7 @@ impl ResidentMapUpdateHolder {
             && self.semantic_roots.len() == self.semantic_root_prefix
             && self.resident_candidate_root.is_none()
             && self.semantic_plan.is_none()
+            && self.direct_hamt_candidates.is_none()
             && self.candidate_semantics.is_clear()
             && self.flat_promotion_hashes.is_empty()
             && self.flat_promotion_roles.is_empty()
@@ -446,6 +457,12 @@ impl ResidentMapUpdateHolder {
     fn resident_candidate(&self, candidate: usize) -> Option<(usize, ProcessWord)> {
         let (bound_candidate, role) = self.resident_candidate_root?;
         (bound_candidate == candidate).then(|| self.category_word(role).map(|word| (role, word)))?
+    }
+
+    fn direct_hamt_candidate_root_matches(&self, candidate: usize, last_role: usize) -> bool {
+        self.resident_candidate_root.is_some_and(|(active, role)| {
+            active == candidate && role <= last_role && self.category_word(role).is_some()
+        })
     }
 
     fn retire_duplicate_resident_root(
@@ -855,6 +872,12 @@ pub enum MapUpdateSettlementAction {
     BadKey,
     /// The retained original source is not a map.
     BadMap,
+}
+
+enum MapUpdateSemanticPairStep {
+    Continue { allocation_retry: bool },
+    NeedResidentSemanticRoot(MapUpdateSemanticRootAdmission),
+    Ready(PreparedMapUpdateCandidateSemanticProgress),
 }
 
 /// One original bounded map-update drive under the current term lender.
@@ -2684,6 +2707,7 @@ impl ProcessImpl {
             pair_scratch: pair_scratch.into_boxed_slice(),
             selections,
             semantic_plan: None,
+            direct_hamt_candidates: None,
             source_kind: None,
             candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
             resident_candidate_root: None,
@@ -2982,7 +3006,9 @@ impl ProcessImpl {
             | ResidentMapUpdateStage::PointFlatQuery { .. }
             | ResidentMapUpdateStage::PointFlatInsertion { .. }
             | ResidentMapUpdateStage::PointFlatPromotionHash { .. }
-            | ResidentMapUpdateStage::PointFlatPromotionOrder { .. } => {
+            | ResidentMapUpdateStage::PointFlatPromotionOrder { .. }
+            | ResidentMapUpdateStage::DirectHamtLeafHash { .. }
+            | ResidentMapUpdateStage::DirectHamtCollisionOrder { .. } => {
                 Some(holder.current_result_category_ordinal()?)
             }
             ResidentMapUpdateStage::Hash { .. }
@@ -3244,7 +3270,9 @@ impl ProcessImpl {
             | ResidentMapUpdateStage::PointFlatQuery { .. }
             | ResidentMapUpdateStage::PointFlatInsertion { .. }
             | ResidentMapUpdateStage::PointFlatPromotionHash { .. }
-            | ResidentMapUpdateStage::PointFlatPromotionOrder { .. } => {
+            | ResidentMapUpdateStage::PointFlatPromotionOrder { .. }
+            | ResidentMapUpdateStage::DirectHamtLeafHash { .. }
+            | ResidentMapUpdateStage::DirectHamtCollisionOrder { .. } => {
                 Some(holder.current_result_category_ordinal()?)
             }
             ResidentMapUpdateStage::Hash { .. }
@@ -3309,11 +3337,13 @@ impl ProcessImpl {
             ResidentMapUpdateStage::PointQuery { candidate, .. }
             | ResidentMapUpdateStage::PointInsertion { candidate, .. }
             | ResidentMapUpdateStage::PointFlatInsertion { candidate, .. }
+            | ResidentMapUpdateStage::DirectHamtCollisionOrder { candidate, .. }
             | ResidentMapUpdateStage::PointFlatPromotionHash {
                 pair: candidate, ..
             } => Some(candidate),
             ResidentMapUpdateStage::PointFlatQuery { .. }
             | ResidentMapUpdateStage::PointFlatPromotionOrder { .. }
+            | ResidentMapUpdateStage::DirectHamtLeafHash { .. }
             | ResidentMapUpdateStage::Hash { .. }
             | ResidentMapUpdateStage::Ordering(_)
             | ResidentMapUpdateStage::Grouping { .. } => None,
@@ -3395,6 +3425,11 @@ impl ProcessImpl {
                 Some(PreparedMapUpdateSourceKind::Hamt),
                 Some(candidate),
             ) => ResidentMapUpdateSelectedRoute::HamtCandidate(candidate),
+            (
+                ResidentMapUpdateOperandLocus::Resident(_),
+                Some(PreparedMapUpdateSourceKind::DirectHamt),
+                Some(candidate),
+            ) => ResidentMapUpdateSelectedRoute::DirectHamtCandidate(candidate),
             (ResidentMapUpdateOperandLocus::Activated(_), None, Some(pair)) => {
                 ResidentMapUpdateSelectedRoute::ActivatedMembership(pair)
             }
@@ -3408,6 +3443,7 @@ impl ProcessImpl {
         holder.candidate_semantics.clear();
         holder.semantic_roots.truncate(holder.semantic_root_prefix);
         holder.resident_candidate_root = None;
+        holder.direct_hamt_candidates = None;
         if next_position < holder.pair_order.len() {
             holder.stage = ResidentMapUpdateStage::Grouping {
                 group_start: next_position,
@@ -4658,6 +4694,1152 @@ impl ProcessImpl {
         }
     }
 
+    fn advance_direct_hamt_semantic_pair(
+        &mut self,
+        request: &MapUpdateSettlementRequest,
+        progress: Result<
+            PreparedMapUpdateCandidateSemanticProgress,
+            PreparedMapUpdateCandidateSemanticFailure,
+        >,
+    ) -> Result<MapUpdateSemanticPairStep, MapUpdateSettlementFailure> {
+        let progress = progress.map_err(|failure| {
+            charge_lexical_semantic_work(
+                &mut self.fcalls,
+                &mut self.virtual_reduction_adjustment,
+                failure.work_charged,
+            );
+            MapUpdateSettlementFailure::InvalidInstruction
+        })?;
+        let reserve = |holder: &mut ResidentMapUpdateHolder,
+                       capacity: fn(
+            &mut PreparedMapUpdateCandidateSemanticWorkspace,
+        )
+            -> Result<(), PreparedMapUpdateSemanticPlanRejection>| {
+            match capacity(&mut holder.candidate_semantics) {
+                Ok(()) => Ok(false),
+                Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => Ok(true),
+                Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
+            }
+        };
+        match progress {
+            PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
+                Ok(MapUpdateSemanticPairStep::Continue {
+                    allocation_retry: false,
+                })
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
+                work_charged, ..
+            } => {
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
+                let retry = reserve(
+                    self.resident_map_update
+                        .as_mut()
+                        .ok_or(MapUpdateSettlementFailure::StaleRequest)?,
+                    PreparedMapUpdateCandidateSemanticWorkspace::try_reserve_pending_pair_capacity,
+                )?;
+                Ok(MapUpdateSemanticPairStep::Continue {
+                    allocation_retry: retry,
+                })
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity {
+                work_charged, ..
+            } => {
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
+                let retry = reserve(
+                    self.resident_map_update
+                        .as_mut()
+                        .ok_or(MapUpdateSettlementFailure::StaleRequest)?,
+                    PreparedMapUpdateCandidateSemanticWorkspace::try_reserve_pending_hash_capacity,
+                )?;
+                Ok(MapUpdateSemanticPairStep::Continue {
+                    allocation_retry: retry,
+                })
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
+                work_charged,
+                ..
+            } => {
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
+                let retry = reserve(
+                    self.resident_map_update
+                        .as_mut()
+                        .ok_or(MapUpdateSettlementFailure::StaleRequest)?,
+                    PreparedMapUpdateCandidateSemanticWorkspace::try_reserve_pending_binding_capacity,
+                )?;
+                Ok(MapUpdateSemanticPairStep::Continue {
+                    allocation_retry: retry,
+                })
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                work_charged,
+                need,
+            } => {
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
+                let admission = self.prepare_map_update_semantic_root_admission(request, need)?;
+                Ok(MapUpdateSemanticPairStep::NeedResidentSemanticRoot(
+                    admission,
+                ))
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
+                work_charged,
+            } => {
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
+                let retry = reserve(
+                    self.resident_map_update
+                        .as_mut()
+                        .ok_or(MapUpdateSettlementFailure::StaleRequest)?,
+                    PreparedMapUpdateCandidateSemanticWorkspace::try_reserve_pending_resident_identity_capacity,
+                )?;
+                Ok(MapUpdateSemanticPairStep::Continue {
+                    allocation_retry: retry,
+                })
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                work_charged,
+            } => {
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
+                let retry = reserve(
+                    self.resident_map_update
+                        .as_mut()
+                        .ok_or(MapUpdateSettlementFailure::StaleRequest)?,
+                    PreparedMapUpdateCandidateSemanticWorkspace::try_reserve_pending_hybrid_schedule_capacity,
+                )?;
+                Ok(MapUpdateSemanticPairStep::Continue {
+                    allocation_retry: retry,
+                })
+            }
+            PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
+                work_charged,
+                duplicate_role,
+                canonical_role,
+            } => {
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
+                self.resident_map_update
+                    .as_mut()
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?
+                    .retire_duplicate_resident_root(duplicate_role, canonical_role)?;
+                Ok(MapUpdateSemanticPairStep::Continue {
+                    allocation_retry: false,
+                })
+            }
+            ready @ (PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
+            | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
+            | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
+            | PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership {
+                ..
+            }
+            | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. }) => {
+                Ok(MapUpdateSemanticPairStep::Ready(ready))
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair { .. } => {
+                Err(MapUpdateSettlementFailure::InvalidInstruction)
+            }
+        }
+    }
+
+    fn ensure_direct_hamt_candidate_root(
+        &mut self,
+        update_generation: u64,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        source_role: usize,
+        receipt: &PreparedDirectHamtPointCandidates,
+        candidate: usize,
+        base_semantic_len: usize,
+    ) -> Result<Option<usize>, MapUpdateSettlementFailure> {
+        let existing_role = {
+            let holder = self
+                .resident_map_update
+                .as_mut()
+                .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+            let candidate_root = holder.resident_candidate_root;
+            if let Some((active, role)) = candidate_root {
+                if active != candidate
+                    || role
+                        > holder
+                            .roots
+                            .len()
+                            .checked_add(base_semantic_len)
+                            .ok_or(MapUpdateSettlementFailure::RootInventory)?
+                    || holder.category_word(role).is_none()
+                {
+                    return Err(MapUpdateSettlementFailure::StaleRequest);
+                }
+                Some(role)
+            } else {
+                if holder.semantic_root_admission.is_some()
+                    || holder.semantic_roots.len() != base_semantic_len
+                {
+                    return Err(MapUpdateSettlementFailure::StaleRequest);
+                }
+                if holder.semantic_roots.try_reserve(1).is_err() {
+                    return Ok(None);
+                }
+                None
+            }
+        };
+        let key = match terms.direct_hamt_point_candidate_key(
+            lease,
+            source,
+            update_generation,
+            source_role,
+            receipt,
+            candidate,
+        ) {
+            Ok(key) => key,
+            Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => return Ok(None),
+            Err(rejection) => return Err(map_map_update_semantic_plan_failure(rejection)),
+        };
+        let holder = self
+            .resident_map_update
+            .as_mut()
+            .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+        if let Some(role) = existing_role {
+            if holder.category_word(role) != Some(key) {
+                return Err(MapUpdateSettlementFailure::StaleRequest);
+            }
+            return Ok(Some(role));
+        }
+        if holder.resident_candidate_root.is_some()
+            || holder.semantic_root_admission.is_some()
+            || holder.semantic_roots.len() != base_semantic_len
+        {
+            return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
+        let semantic_ordinal = holder.semantic_roots.len();
+        let role = holder
+            .roots
+            .len()
+            .checked_add(semantic_ordinal)
+            .ok_or(MapUpdateSettlementFailure::RootInventory)?;
+        holder.semantic_roots.push(key);
+        holder.resident_candidate_root = Some((candidate, role));
+        Ok(Some(role))
+    }
+
+    fn prepare_direct_hamt_candidates(
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+    ) -> Result<PreparedDirectHamtPointCandidates, MapUpdateSettlementFailure> {
+        let receipt = terms
+            .prepare_direct_hamt_point_candidates(
+                lease,
+                source,
+                update_generation,
+                source_role,
+                hash,
+            )
+            .map_err(map_map_update_semantic_plan_failure)?;
+        let terminal_matches = match receipt.terminal() {
+            PreparedDirectHamtPointTerminal::EmptySlot => receipt.candidate_count() == 0,
+            PreparedDirectHamtPointTerminal::Leaf => receipt.candidate_count() == 1,
+            PreparedDirectHamtPointTerminal::Collision => receipt.candidate_count() != 0,
+        };
+        if receipt.update_generation() != update_generation
+            || receipt.source_role() != source_role
+            || receipt.hash() != hash
+            || receipt.candidate_count() > receipt.pair_count()
+            || !terminal_matches
+        {
+            return Err(MapUpdateSettlementFailure::InvalidInstruction);
+        }
+        Ok(receipt)
+    }
+
+    fn start_or_resume_direct_hamt_semantic_pair(
+        &mut self,
+        request: &MapUpdateSettlementRequest,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        lease: &SchedulerTermLease,
+        left: ResidentMapUpdateOperandLocus,
+        right_role: usize,
+        purpose: PreparedLexicalSemanticPurpose,
+    ) -> Result<MapUpdateSemanticPairStep, MapUpdateSettlementFailure> {
+        const SEMANTIC_SLICE_WORK: usize = 64;
+
+        let progress = {
+            let holder = self
+                .resident_map_update
+                .as_mut()
+                .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+            let right = holder
+                .category_word(right_role)
+                .ok_or(MapUpdateSettlementFailure::RootInventory)?;
+            let roots =
+                PreparedMapUpdateResidentRootSet::new(&holder.roots, &holder.semantic_roots);
+            let capability = holder
+                .owner
+                .activated_module()
+                .lexical_semantic_capability();
+            match left {
+                ResidentMapUpdateOperandLocus::Resident(role) => {
+                    let left = holder
+                        .category_word(role)
+                        .ok_or(MapUpdateSettlementFailure::RootInventory)?;
+                    terms.start_or_resume_map_update_semantic_pair(
+                        lease,
+                        request.generation.get(),
+                        &mut holder.candidate_semantics,
+                        roots,
+                        &capability,
+                        purpose,
+                        PreparedLexicalSemanticOperandRef::Resident(left),
+                        Some(role),
+                        None,
+                        PreparedLexicalSemanticOperandRef::Resident(right),
+                        Some(right_role),
+                        None,
+                        SEMANTIC_SLICE_WORK,
+                    )
+                }
+                ResidentMapUpdateOperandLocus::Activated(ordinal) => {
+                    let value = holder
+                        .activated_values
+                        .get(ordinal)
+                        .ok_or(MapUpdateSettlementFailure::RootInventory)?;
+                    let operand = holder
+                        .owner
+                        .activated_module()
+                        .operand(value)
+                        .map_err(|_| MapUpdateSettlementFailure::InvalidInstruction)?;
+                    operand
+                        .with_term_ref(|left| {
+                            terms.start_or_resume_map_update_semantic_pair(
+                                lease,
+                                request.generation.get(),
+                                &mut holder.candidate_semantics,
+                                roots,
+                                &capability,
+                                purpose,
+                                PreparedLexicalSemanticOperandRef::Activated(&left),
+                                None,
+                                Some(ordinal),
+                                PreparedLexicalSemanticOperandRef::Resident(right),
+                                Some(right_role),
+                                None,
+                                SEMANTIC_SLICE_WORK,
+                            )
+                        })
+                        .map_err(|_| MapUpdateSettlementFailure::InvalidInstruction)?
+                }
+            }
+        };
+        self.advance_direct_hamt_semantic_pair(request, progress)
+    }
+
+    fn start_or_resume_direct_hamt_map_update_query(
+        &mut self,
+        request: &MapUpdateSettlementRequest,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        source_role: usize,
+        source: ExecutionWord,
+        lease: &SchedulerTermLease,
+    ) -> Result<MapUpdateSettlementAction, MapUpdateSettlementFailure> {
+        let (pair_position, next_position, hash, candidate, prefix, retained) = {
+            let holder = self
+                .resident_map_update
+                .as_ref()
+                .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+            let ResidentMapUpdateStage::Query {
+                pair_position,
+                next_position,
+                hash,
+                candidate,
+            } = holder.stage
+            else {
+                return Err(MapUpdateSettlementFailure::StaleRequest);
+            };
+            if holder.source_kind != Some(PreparedMapUpdateSourceKind::DirectHamt)
+                || holder.semantic_plan.is_some()
+                || holder.resident_candidate_root.is_some()
+                || holder.semantic_root_admission.is_some()
+            {
+                return Err(MapUpdateSettlementFailure::StaleRequest);
+            }
+            (
+                pair_position,
+                next_position,
+                hash,
+                candidate,
+                holder.semantic_root_prefix,
+                holder.direct_hamt_candidates,
+            )
+        };
+        let receipt = match retained {
+            Some(receipt)
+                if receipt.update_generation() == request.generation.get()
+                    && receipt.source_role() == source_role
+                    && receipt.hash() == hash =>
+            {
+                receipt
+            }
+            Some(_) if candidate != 0 => {
+                return Err(MapUpdateSettlementFailure::StaleRequest);
+            }
+            _ if candidate == 0 => {
+                let receipt = Self::prepare_direct_hamt_candidates(
+                    terms,
+                    lease,
+                    source,
+                    request.generation.get(),
+                    source_role,
+                    hash,
+                )?;
+                self.resident_map_update
+                    .as_mut()
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?
+                    .direct_hamt_candidates = Some(receipt);
+                receipt
+            }
+            _ => return Err(MapUpdateSettlementFailure::StaleRequest),
+        };
+        let candidate_count = receipt.candidate_count();
+        if candidate > candidate_count {
+            return Err(MapUpdateSettlementFailure::InvalidInstruction);
+        }
+        if candidate == candidate_count {
+            let holder = self
+                .resident_map_update
+                .as_mut()
+                .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+            if holder.semantic_roots.len() != prefix || !holder.candidate_semantics.is_clear() {
+                return Err(MapUpdateSettlementFailure::StaleRequest);
+            }
+            holder.direct_hamt_candidates = None;
+            holder.stage = ResidentMapUpdateStage::Selected {
+                pair_position,
+                next_position,
+                hash,
+                candidate: None,
+            };
+            return Ok(MapUpdateSettlementAction::Service {
+                allocation_retry: false,
+            });
+        }
+        let pair_index = self
+            .resident_map_update
+            .as_ref()
+            .and_then(|holder| holder.pair_order.get(pair_position).copied())
+            .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
+        let left = self
+            .resident_map_update
+            .as_ref()
+            .and_then(|holder| holder.pairs.get(pair_index).map(|pair| pair.0))
+            .ok_or(MapUpdateSettlementFailure::InvalidInstruction)?;
+        let Some(candidate_role) = self.ensure_direct_hamt_candidate_root(
+            request.generation.get(),
+            terms,
+            lease,
+            source,
+            source_role,
+            &receipt,
+            candidate,
+            prefix,
+        )?
+        else {
+            return Ok(MapUpdateSettlementAction::Service {
+                allocation_retry: true,
+            });
+        };
+        let step = self.start_or_resume_direct_hamt_semantic_pair(
+            request,
+            terms,
+            lease,
+            left,
+            candidate_role,
+            PreparedLexicalSemanticPurpose::ExactEquality,
+        )?;
+        match step {
+            MapUpdateSemanticPairStep::Continue { allocation_retry } => {
+                Ok(MapUpdateSettlementAction::Service { allocation_retry })
+            }
+            MapUpdateSemanticPairStep::NeedResidentSemanticRoot(admission) => {
+                Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission })
+            }
+            MapUpdateSemanticPairStep::Ready(
+                PreparedMapUpdateCandidateSemanticProgress::Ready {
+                    work_charged,
+                    equal,
+                },
+            ) => {
+                charge_lexical_semantic_work(
+                    &mut self.fcalls,
+                    &mut self.virtual_reduction_adjustment,
+                    work_charged,
+                );
+                let holder = self
+                    .resident_map_update
+                    .as_mut()
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                if holder.stage
+                    != (ResidentMapUpdateStage::Query {
+                        pair_position,
+                        next_position,
+                        hash,
+                        candidate,
+                    })
+                    || holder.direct_hamt_candidates != Some(receipt)
+                    || !holder.direct_hamt_candidate_root_matches(
+                        candidate,
+                        holder
+                            .roots
+                            .len()
+                            .checked_add(prefix)
+                            .ok_or(MapUpdateSettlementFailure::RootInventory)?,
+                    )
+                {
+                    return Err(MapUpdateSettlementFailure::StaleRequest);
+                }
+                holder.candidate_semantics.clear();
+                holder.semantic_roots.truncate(prefix);
+                holder.resident_candidate_root = None;
+                if equal {
+                    holder.direct_hamt_candidates = None;
+                    holder.stage = ResidentMapUpdateStage::Selected {
+                        pair_position,
+                        next_position,
+                        hash,
+                        candidate: Some(candidate),
+                    };
+                } else if candidate + 1 < candidate_count {
+                    holder.stage = ResidentMapUpdateStage::Query {
+                        pair_position,
+                        next_position,
+                        hash,
+                        candidate: candidate + 1,
+                    };
+                } else {
+                    holder.direct_hamt_candidates = None;
+                    holder.stage = ResidentMapUpdateStage::Selected {
+                        pair_position,
+                        next_position,
+                        hash,
+                        candidate: None,
+                    };
+                }
+                Ok(MapUpdateSettlementAction::Service {
+                    allocation_retry: false,
+                })
+            }
+            MapUpdateSemanticPairStep::Ready(_) => {
+                Err(MapUpdateSettlementFailure::InvalidInstruction)
+            }
+        }
+    }
+
+    fn start_or_resume_direct_hamt_map_update_point(
+        &mut self,
+        request: &MapUpdateSettlementRequest,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<MapUpdateSettlementAction, MapUpdateSettlementFailure> {
+        const SEMANTIC_SLICE_WORK: usize = 64;
+
+        let stage = self
+            .resident_map_update
+            .as_ref()
+            .ok_or(MapUpdateSettlementFailure::StaleRequest)?
+            .stage;
+        if let ResidentMapUpdateStage::PointStart { selection } = stage {
+            let (current_role, current, hash) = {
+                let holder = self
+                    .resident_map_update
+                    .as_ref()
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                if holder.semantic_plan.is_some()
+                    || holder.direct_hamt_candidates.is_some()
+                    || holder.resident_candidate_root.is_some()
+                    || !holder.candidate_semantics.is_clear()
+                {
+                    return Err(MapUpdateSettlementFailure::StaleRequest);
+                }
+                let current_role = holder.current_result_category_ordinal()?;
+                let (_, _, hash) = holder.selected_point_roles(selection)?;
+                (current_role, holder.current_result_word()?, hash)
+            };
+            let receipt = Self::prepare_direct_hamt_candidates(
+                terms,
+                lease,
+                current,
+                request.generation.get(),
+                current_role,
+                hash,
+            )?;
+            let holder = self
+                .resident_map_update
+                .as_mut()
+                .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+            if holder.stage != stage
+                || holder.direct_hamt_candidates.is_some()
+                || holder.semantic_root_admission.is_some()
+            {
+                return Err(MapUpdateSettlementFailure::StaleRequest);
+            }
+            holder.direct_hamt_candidates = Some(receipt);
+            holder.stage = ResidentMapUpdateStage::PointQuery {
+                selection,
+                candidate: 0,
+                overlay_candidates: 0,
+                base_candidates: receipt.candidate_count(),
+            };
+            return Ok(MapUpdateSettlementAction::Service {
+                allocation_retry: false,
+            });
+        }
+
+        if let ResidentMapUpdateStage::PointQuery {
+            selection,
+            candidate,
+            overlay_candidates: 0,
+            base_candidates,
+        } = stage
+        {
+            let (current_role, current, key_role, hash, operation, receipt, base_semantic_len) = {
+                let holder = self
+                    .resident_map_update
+                    .as_ref()
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                let current_role = holder.current_result_category_ordinal()?;
+                let (key_role, _, hash) = holder.selected_point_roles(selection)?;
+                let receipt = holder
+                    .direct_hamt_candidates
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                if receipt.update_generation() != request.generation.get()
+                    || receipt.source_role() != current_role
+                    || receipt.hash() != hash
+                    || receipt.candidate_count() != base_candidates
+                    || holder.semantic_plan.is_some()
+                {
+                    return Err(MapUpdateSettlementFailure::StaleRequest);
+                }
+                let current_ordinal = holder
+                    .current_result_semantic_ordinal
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                let base_semantic_len = current_ordinal
+                    .checked_add(1)
+                    .ok_or(MapUpdateSettlementFailure::RootInventory)?;
+                (
+                    current_role,
+                    holder.current_result_word()?,
+                    key_role,
+                    hash,
+                    holder.operation,
+                    receipt,
+                    base_semantic_len,
+                )
+            };
+            if candidate > base_candidates {
+                return Err(MapUpdateSettlementFailure::InvalidInstruction);
+            }
+            if candidate == base_candidates {
+                let holder = self
+                    .resident_map_update
+                    .as_mut()
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                if holder.resident_candidate_root.is_some()
+                    || holder.semantic_roots.len() != base_semantic_len
+                    || !holder.candidate_semantics.is_clear()
+                {
+                    return Err(MapUpdateSettlementFailure::StaleRequest);
+                }
+                match operation {
+                    ResidentMapUpdateOperation::Remove => {
+                        holder.direct_hamt_candidates = None;
+                        holder.stage = ResidentMapUpdateStage::PointReady {
+                            selection,
+                            route: PreparedMapUpdatePointRoute::RemoveMissing,
+                        };
+                    }
+                    ResidentMapUpdateOperation::Assoc => match receipt.terminal() {
+                        PreparedDirectHamtPointTerminal::EmptySlot => {
+                            holder.direct_hamt_candidates = None;
+                            holder.stage = ResidentMapUpdateStage::PointReady {
+                                selection,
+                                route: PreparedMapUpdatePointRoute::DirectHamtInsert {
+                                    pair_count: receipt.pair_count(),
+                                    route: PreparedDirectHamtInsertRoute::EmptySlot,
+                                },
+                            };
+                        }
+                        PreparedDirectHamtPointTerminal::Leaf => {
+                            holder.stage = ResidentMapUpdateStage::DirectHamtLeafHash { selection };
+                        }
+                        PreparedDirectHamtPointTerminal::Collision => {
+                            holder.stage = ResidentMapUpdateStage::DirectHamtCollisionOrder {
+                                selection,
+                                candidate: 0,
+                            };
+                        }
+                    },
+                    ResidentMapUpdateOperation::Exact => {
+                        return Err(MapUpdateSettlementFailure::InvalidInstruction);
+                    }
+                }
+                return Ok(MapUpdateSettlementAction::Service {
+                    allocation_retry: false,
+                });
+            }
+
+            let Some(candidate_role) = self.ensure_direct_hamt_candidate_root(
+                request.generation.get(),
+                terms,
+                lease,
+                current,
+                current_role,
+                &receipt,
+                candidate,
+                base_semantic_len,
+            )?
+            else {
+                return Ok(MapUpdateSettlementAction::Service {
+                    allocation_retry: true,
+                });
+            };
+            let step = self.start_or_resume_direct_hamt_semantic_pair(
+                request,
+                terms,
+                lease,
+                ResidentMapUpdateOperandLocus::Resident(key_role),
+                candidate_role,
+                PreparedLexicalSemanticPurpose::ExactEquality,
+            )?;
+            return match step {
+                MapUpdateSemanticPairStep::Continue { allocation_retry } => {
+                    Ok(MapUpdateSettlementAction::Service { allocation_retry })
+                }
+                MapUpdateSemanticPairStep::NeedResidentSemanticRoot(admission) => {
+                    Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission })
+                }
+                MapUpdateSemanticPairStep::Ready(
+                    PreparedMapUpdateCandidateSemanticProgress::Ready {
+                        work_charged,
+                        equal,
+                    },
+                ) => {
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
+                    let holder = self
+                        .resident_map_update
+                        .as_mut()
+                        .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                    if holder.stage != stage
+                        || holder.direct_hamt_candidates != Some(receipt)
+                        || !holder.direct_hamt_candidate_root_matches(
+                            candidate,
+                            holder
+                                .roots
+                                .len()
+                                .checked_add(base_semantic_len)
+                                .ok_or(MapUpdateSettlementFailure::RootInventory)?,
+                        )
+                    {
+                        return Err(MapUpdateSettlementFailure::StaleRequest);
+                    }
+                    holder.candidate_semantics.clear();
+                    holder.clear_point_semantic_suffix()?;
+                    if equal {
+                        holder.direct_hamt_candidates = None;
+                        holder.stage = ResidentMapUpdateStage::PointReady {
+                            selection,
+                            route: if operation == ResidentMapUpdateOperation::Remove {
+                                PreparedMapUpdatePointRoute::DirectHamtRemove {
+                                    candidate,
+                                    pair_count: receipt.pair_count(),
+                                }
+                            } else {
+                                PreparedMapUpdatePointRoute::DirectHamtReplace {
+                                    candidate,
+                                    pair_count: receipt.pair_count(),
+                                }
+                            },
+                        };
+                    } else {
+                        holder.stage = ResidentMapUpdateStage::PointQuery {
+                            selection,
+                            candidate: candidate + 1,
+                            overlay_candidates: 0,
+                            base_candidates,
+                        };
+                    }
+                    Ok(MapUpdateSettlementAction::Service {
+                        allocation_retry: false,
+                    })
+                }
+                MapUpdateSemanticPairStep::Ready(_) => {
+                    Err(MapUpdateSettlementFailure::InvalidInstruction)
+                }
+            };
+        }
+
+        if let ResidentMapUpdateStage::DirectHamtLeafHash { selection } = stage {
+            let (current_role, current, hash, receipt, base_semantic_len) = {
+                let holder = self
+                    .resident_map_update
+                    .as_ref()
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                let current_role = holder.current_result_category_ordinal()?;
+                let (_, _, hash) = holder.selected_point_roles(selection)?;
+                let receipt = holder
+                    .direct_hamt_candidates
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                if receipt.terminal() != PreparedDirectHamtPointTerminal::Leaf
+                    || receipt.candidate_count() != 1
+                    || receipt.source_role() != current_role
+                    || receipt.hash() != hash
+                    || receipt.update_generation() != request.generation.get()
+                {
+                    return Err(MapUpdateSettlementFailure::StaleRequest);
+                }
+                let current_ordinal = holder
+                    .current_result_semantic_ordinal
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                let base_semantic_len = current_ordinal
+                    .checked_add(1)
+                    .ok_or(MapUpdateSettlementFailure::RootInventory)?;
+                (
+                    current_role,
+                    holder.current_result_word()?,
+                    hash,
+                    receipt,
+                    base_semantic_len,
+                )
+            };
+            let Some(candidate_role) = self.ensure_direct_hamt_candidate_root(
+                request.generation.get(),
+                terms,
+                lease,
+                current,
+                current_role,
+                &receipt,
+                0,
+                base_semantic_len,
+            )?
+            else {
+                return Ok(MapUpdateSettlementAction::Service {
+                    allocation_retry: true,
+                });
+            };
+            let progress = {
+                let holder = self
+                    .resident_map_update
+                    .as_mut()
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                let roots =
+                    PreparedMapUpdateResidentRootSet::new(&holder.roots, &holder.semantic_roots);
+                let capability = holder
+                    .owner
+                    .activated_module()
+                    .lexical_semantic_capability();
+                terms.start_or_resume_map_update_rooted_hash(
+                    lease,
+                    request.generation.get(),
+                    candidate_role,
+                    roots,
+                    &mut holder.candidate_semantics,
+                    &capability,
+                    SEMANTIC_SLICE_WORK,
+                )
+            };
+            let step = self.advance_direct_hamt_semantic_pair(request, progress)?;
+            return match step {
+                MapUpdateSemanticPairStep::Continue { allocation_retry } => {
+                    Ok(MapUpdateSettlementAction::Service { allocation_retry })
+                }
+                MapUpdateSemanticPairStep::NeedResidentSemanticRoot(admission) => {
+                    Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission })
+                }
+                MapUpdateSemanticPairStep::Ready(
+                    PreparedMapUpdateCandidateSemanticProgress::ReadyHash {
+                        work_charged,
+                        hash: existing_hash,
+                    },
+                ) => {
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
+                    let holder = self
+                        .resident_map_update
+                        .as_mut()
+                        .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                    if holder.stage != stage
+                        || holder.direct_hamt_candidates != Some(receipt)
+                        || !holder.direct_hamt_candidate_root_matches(
+                            0,
+                            holder
+                                .roots
+                                .len()
+                                .checked_add(base_semantic_len)
+                                .ok_or(MapUpdateSettlementFailure::RootInventory)?,
+                        )
+                    {
+                        return Err(MapUpdateSettlementFailure::StaleRequest);
+                    }
+                    holder.candidate_semantics.clear();
+                    if existing_hash == hash {
+                        holder.stage = ResidentMapUpdateStage::DirectHamtCollisionOrder {
+                            selection,
+                            candidate: 0,
+                        };
+                    } else {
+                        holder.clear_point_semantic_suffix()?;
+                        holder.direct_hamt_candidates = None;
+                        holder.stage = ResidentMapUpdateStage::PointReady {
+                            selection,
+                            route: PreparedMapUpdatePointRoute::DirectHamtInsert {
+                                pair_count: receipt.pair_count(),
+                                route: PreparedDirectHamtInsertRoute::SplitLeaf { existing_hash },
+                            },
+                        };
+                    }
+                    Ok(MapUpdateSettlementAction::Service {
+                        allocation_retry: false,
+                    })
+                }
+                MapUpdateSemanticPairStep::Ready(_) => {
+                    Err(MapUpdateSettlementFailure::InvalidInstruction)
+                }
+            };
+        }
+
+        if let ResidentMapUpdateStage::DirectHamtCollisionOrder {
+            selection,
+            candidate,
+        } = stage
+        {
+            let (current_role, current, key_role, hash, receipt, base_semantic_len) = {
+                let holder = self
+                    .resident_map_update
+                    .as_ref()
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                let current_role = holder.current_result_category_ordinal()?;
+                let (key_role, _, hash) = holder.selected_point_roles(selection)?;
+                let receipt = holder
+                    .direct_hamt_candidates
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                if receipt.update_generation() != request.generation.get()
+                    || receipt.source_role() != current_role
+                    || receipt.hash() != hash
+                    || !matches!(
+                        receipt.terminal(),
+                        PreparedDirectHamtPointTerminal::Leaf
+                            | PreparedDirectHamtPointTerminal::Collision
+                    )
+                {
+                    return Err(MapUpdateSettlementFailure::StaleRequest);
+                }
+                let current_ordinal = holder
+                    .current_result_semantic_ordinal
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                let base_semantic_len = current_ordinal
+                    .checked_add(1)
+                    .ok_or(MapUpdateSettlementFailure::RootInventory)?;
+                (
+                    current_role,
+                    holder.current_result_word()?,
+                    key_role,
+                    hash,
+                    receipt,
+                    base_semantic_len,
+                )
+            };
+            if candidate > receipt.candidate_count() {
+                return Err(MapUpdateSettlementFailure::InvalidInstruction);
+            }
+            if candidate == receipt.candidate_count() {
+                let holder = self
+                    .resident_map_update
+                    .as_mut()
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                if holder.resident_candidate_root.is_some()
+                    || holder.semantic_roots.len() != base_semantic_len
+                    || !holder.candidate_semantics.is_clear()
+                {
+                    return Err(MapUpdateSettlementFailure::StaleRequest);
+                }
+                let route = match receipt.terminal() {
+                    PreparedDirectHamtPointTerminal::Leaf => {
+                        PreparedDirectHamtInsertRoute::LeafCollision {
+                            existing_hash: hash,
+                            insertion: candidate,
+                        }
+                    }
+                    PreparedDirectHamtPointTerminal::Collision => {
+                        PreparedDirectHamtInsertRoute::Collision {
+                            insertion: candidate,
+                        }
+                    }
+                    PreparedDirectHamtPointTerminal::EmptySlot => {
+                        return Err(MapUpdateSettlementFailure::StaleRequest);
+                    }
+                };
+                holder.direct_hamt_candidates = None;
+                holder.stage = ResidentMapUpdateStage::PointReady {
+                    selection,
+                    route: PreparedMapUpdatePointRoute::DirectHamtInsert {
+                        pair_count: receipt.pair_count(),
+                        route,
+                    },
+                };
+                return Ok(MapUpdateSettlementAction::Service {
+                    allocation_retry: false,
+                });
+            }
+            let Some(candidate_role) = self.ensure_direct_hamt_candidate_root(
+                request.generation.get(),
+                terms,
+                lease,
+                current,
+                current_role,
+                &receipt,
+                candidate,
+                base_semantic_len,
+            )?
+            else {
+                return Ok(MapUpdateSettlementAction::Service {
+                    allocation_retry: true,
+                });
+            };
+            let step = self.start_or_resume_direct_hamt_semantic_pair(
+                request,
+                terms,
+                lease,
+                ResidentMapUpdateOperandLocus::Resident(key_role),
+                candidate_role,
+                PreparedLexicalSemanticPurpose::FlatMapKeyOrder,
+            )?;
+            return match step {
+                MapUpdateSemanticPairStep::Continue { allocation_retry } => {
+                    Ok(MapUpdateSettlementAction::Service { allocation_retry })
+                }
+                MapUpdateSemanticPairStep::NeedResidentSemanticRoot(admission) => {
+                    Ok(MapUpdateSettlementAction::NeedResidentSemanticRoot { admission })
+                }
+                MapUpdateSemanticPairStep::Ready(
+                    PreparedMapUpdateCandidateSemanticProgress::ReadyOrder {
+                        work_charged,
+                        order,
+                    },
+                ) => {
+                    charge_lexical_semantic_work(
+                        &mut self.fcalls,
+                        &mut self.virtual_reduction_adjustment,
+                        work_charged,
+                    );
+                    let holder = self
+                        .resident_map_update
+                        .as_mut()
+                        .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
+                    if holder.stage != stage
+                        || holder.direct_hamt_candidates != Some(receipt)
+                        || !holder.direct_hamt_candidate_root_matches(
+                            candidate,
+                            holder
+                                .roots
+                                .len()
+                                .checked_add(base_semantic_len)
+                                .ok_or(MapUpdateSettlementFailure::RootInventory)?,
+                        )
+                    {
+                        return Err(MapUpdateSettlementFailure::StaleRequest);
+                    }
+                    holder.candidate_semantics.clear();
+                    holder.clear_point_semantic_suffix()?;
+                    match order {
+                        core::cmp::Ordering::Less => {
+                            let route = match receipt.terminal() {
+                                PreparedDirectHamtPointTerminal::Leaf => {
+                                    PreparedDirectHamtInsertRoute::LeafCollision {
+                                        existing_hash: hash,
+                                        insertion: candidate,
+                                    }
+                                }
+                                PreparedDirectHamtPointTerminal::Collision => {
+                                    PreparedDirectHamtInsertRoute::Collision {
+                                        insertion: candidate,
+                                    }
+                                }
+                                PreparedDirectHamtPointTerminal::EmptySlot => {
+                                    return Err(MapUpdateSettlementFailure::StaleRequest);
+                                }
+                            };
+                            holder.direct_hamt_candidates = None;
+                            holder.stage = ResidentMapUpdateStage::PointReady {
+                                selection,
+                                route: PreparedMapUpdatePointRoute::DirectHamtInsert {
+                                    pair_count: receipt.pair_count(),
+                                    route,
+                                },
+                            };
+                        }
+                        core::cmp::Ordering::Greater => {
+                            holder.stage = ResidentMapUpdateStage::DirectHamtCollisionOrder {
+                                selection,
+                                candidate: candidate + 1,
+                            };
+                        }
+                        core::cmp::Ordering::Equal => {
+                            return Err(MapUpdateSettlementFailure::InvalidInstruction);
+                        }
+                    }
+                    Ok(MapUpdateSettlementAction::Service {
+                        allocation_retry: false,
+                    })
+                }
+                MapUpdateSemanticPairStep::Ready(_) => {
+                    Err(MapUpdateSettlementFailure::InvalidInstruction)
+                }
+            };
+        }
+
+        if matches!(stage, ResidentMapUpdateStage::PointReady { .. }) {
+            return self.start_or_resume_hamt_map_update_point(request, terms, lease);
+        }
+        Err(MapUpdateSettlementFailure::StaleRequest)
+    }
+
     fn start_or_resume_hamt_map_update_point(
         &mut self,
         request: &MapUpdateSettlementRequest,
@@ -5081,6 +6263,7 @@ impl ProcessImpl {
                     || !matches!(
                         route,
                         PreparedMapUpdatePointRoute::FlatRemove { .. }
+                            | PreparedMapUpdatePointRoute::DirectHamtRemove { .. }
                             | PreparedMapUpdatePointRoute::OverlayRemove { .. }
                             | PreparedMapUpdatePointRoute::BaseRemove { .. }
                             | PreparedMapUpdatePointRoute::RemoveMissing
@@ -6406,6 +7589,7 @@ impl ProcessImpl {
                     holder.result_initialized = true;
                 }
                 holder.semantic_plan = None;
+                holder.direct_hamt_candidates = None;
                 holder.stage = ResidentMapUpdateStage::PointStart { selection: 0 };
                 return Ok(MapUpdateSettlementAction::Service {
                     allocation_retry: false,
@@ -6430,6 +7614,9 @@ impl ProcessImpl {
                     PreparedMapUpdateSourceKind::Hamt => {
                         self.start_or_resume_hamt_map_update_point(request, terms, lease)
                     }
+                    PreparedMapUpdateSourceKind::DirectHamt => {
+                        self.start_or_resume_direct_hamt_map_update_point(request, terms, lease)
+                    }
                     PreparedMapUpdateSourceKind::NonMap => {
                         Err(MapUpdateSettlementFailure::InvalidInstruction)
                     }
@@ -6446,10 +7633,26 @@ impl ProcessImpl {
                     .current_result_word()?;
                 return self.start_or_resume_flat_map_update_point(request, terms, current, lease);
             }
-            ResidentMapUpdateStage::PointQuery { .. }
-            | ResidentMapUpdateStage::PointInsertion { .. }
+            ResidentMapUpdateStage::PointQuery { .. } => {
+                let direct = self
+                    .resident_map_update
+                    .as_ref()
+                    .ok_or(MapUpdateSettlementFailure::StaleRequest)?
+                    .direct_hamt_candidates
+                    .is_some();
+                return if direct {
+                    self.start_or_resume_direct_hamt_map_update_point(request, terms, lease)
+                } else {
+                    self.start_or_resume_hamt_map_update_point(request, terms, lease)
+                };
+            }
+            ResidentMapUpdateStage::PointInsertion { .. }
             | ResidentMapUpdateStage::PointReady { .. } => {
                 return self.start_or_resume_hamt_map_update_point(request, terms, lease);
+            }
+            ResidentMapUpdateStage::DirectHamtLeafHash { .. }
+            | ResidentMapUpdateStage::DirectHamtCollisionOrder { .. } => {
+                return self.start_or_resume_direct_hamt_map_update_point(request, terms, lease);
             }
             ResidentMapUpdateStage::PointsComplete => {
                 return Ok(
@@ -6509,6 +7712,15 @@ impl ProcessImpl {
         let source_kind = retained_source_kind.ok_or(MapUpdateSettlementFailure::StaleRequest)?;
         if source_kind == PreparedMapUpdateSourceKind::Flat {
             return self.start_or_resume_flat_map_update_query(
+                request,
+                terms,
+                source_role,
+                source,
+                lease,
+            );
+        }
+        if source_kind == PreparedMapUpdateSourceKind::DirectHamt {
+            return self.start_or_resume_direct_hamt_map_update_query(
                 request,
                 terms,
                 source_role,
@@ -7540,6 +8752,8 @@ impl ProcessImpl {
                 | ResidentMapUpdateStage::PointFlatInsertion { .. }
                 | ResidentMapUpdateStage::PointFlatPromotionHash { .. }
                 | ResidentMapUpdateStage::PointFlatPromotionOrder { .. }
+                | ResidentMapUpdateStage::DirectHamtLeafHash { .. }
+                | ResidentMapUpdateStage::DirectHamtCollisionOrder { .. }
         );
         if holder.generation != admission.generation
             || holder.resume_ip != admission.resume_ip
@@ -7794,6 +9008,7 @@ impl ProcessImpl {
             || holder.semantic_root_admission.is_some()
             || holder.resident_candidate_root.is_some()
             || holder.semantic_plan.is_some()
+            || holder.direct_hamt_candidates.is_some()
             || !holder.candidate_semantics.is_clear()
             || !holder.flat_promotion_hashes.is_empty()
             || !holder.flat_promotion_roles.is_empty()
@@ -8170,6 +9385,7 @@ impl ProcessImpl {
             return Err(MapUpdateSettlementFailure::StaleRequest);
         }
         holder.semantic_plan = None;
+        holder.direct_hamt_candidates = None;
         holder.candidate_semantics.clear();
         let next = selection
             .checked_add(1)
@@ -8254,6 +9470,8 @@ impl ProcessImpl {
                 | ResidentMapUpdateStage::PointFlatInsertion { .. }
                 | ResidentMapUpdateStage::PointFlatPromotionHash { .. }
                 | ResidentMapUpdateStage::PointFlatPromotionOrder { .. }
+                | ResidentMapUpdateStage::DirectHamtLeafHash { .. }
+                | ResidentMapUpdateStage::DirectHamtCollisionOrder { .. }
                 | ResidentMapUpdateStage::PointQuery { .. }
                 | ResidentMapUpdateStage::PointInsertion { .. }
                 | ResidentMapUpdateStage::PointReady { .. }
@@ -8571,6 +9789,7 @@ impl ProcessImpl {
                 pair_scratch: pair_scratch.into_boxed_slice(),
                 selections,
                 semantic_plan: None,
+                direct_hamt_candidates: None,
                 source_kind: None,
                 candidate_semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
                 resident_candidate_root: None,

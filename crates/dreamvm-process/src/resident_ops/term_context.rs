@@ -730,6 +730,49 @@ impl<'scope> ProcessTermContext<'scope> {
         self.borrow_mut().map_update_source_kind(lease, source)
     }
 
+    /// Prepare one source-free direct HAMT candidate route.
+    #[doc(hidden)]
+    pub fn prepare_direct_hamt_point_candidates(
+        &self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+    ) -> Result<
+        dreamvm_term::PreparedDirectHamtPointCandidates,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.borrow_mut().prepare_direct_hamt_point_candidates(
+            lease,
+            source,
+            update_generation,
+            source_role,
+            hash,
+        )
+    }
+
+    /// Revalidate a direct HAMT route and return one public candidate key.
+    #[doc(hidden)]
+    pub fn direct_hamt_point_candidate_key(
+        &self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        receipt: &dreamvm_term::PreparedDirectHamtPointCandidates,
+        candidate: usize,
+    ) -> Result<ExecutionWord, dreamvm_term::PreparedMapUpdateSemanticPlanRejection> {
+        self.borrow_mut().direct_hamt_point_candidate_key(
+            lease,
+            source,
+            update_generation,
+            source_role,
+            receipt,
+            candidate,
+        )
+    }
+
     /// Return one current resident Flat map's exact pair count.
     #[doc(hidden)]
     pub fn map_update_flat_pair_count(

@@ -62,6 +62,9 @@ impl RegionSetOwner {
         }
         self.shallow_validate_root_word(&identity, source)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        if self.map_update_direct_hamt_shape(source)?.is_some() {
+            return Ok(PreparedMapUpdateSourceKind::DirectHamt);
+        }
         let class = self
             .with_owner_term_ref(source, |source| source.class())
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
@@ -118,7 +121,7 @@ impl RegionSetOwner {
             return Ok(None);
         };
         if reference.kind() != DirectKind::Boxed || reference.word_offset() != 0 {
-            return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
+            return Ok(None);
         }
         let source = LiveB5Source::open_region_set_detach(self)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
@@ -178,6 +181,140 @@ impl RegionSetOwner {
             pair_count,
             keys_tuple,
         }))
+    }
+
+    fn map_update_direct_hamt_shape(
+        &self,
+        source_word: ExecutionWord,
+    ) -> Result<Option<(DirectSpace, usize, usize)>, PreparedMapUpdateSemanticPlanRejection> {
+        let DecodedExecutionWord::Direct(reference) = source_word
+            .decode()
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
+        else {
+            return Ok(None);
+        };
+        if reference.kind() != DirectKind::Boxed || reference.word_offset() != 0 {
+            return Ok(None);
+        }
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let (space, start, kind) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        if kind != DirectKind::Boxed {
+            return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
+        }
+        let Some(view) = DirectMapAllocationView::at(&source, space, start)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
+        else {
+            return Ok(None);
+        };
+        if view.is_private() {
+            return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
+        }
+        match view.kind() {
+            DirectMapAllocationKind::HamtHead { map_size, .. } => {
+                Ok(Some((space, start, map_size)))
+            }
+            DirectMapAllocationKind::FlatMap { .. } => Ok(None),
+            _ => Err(PreparedMapUpdateSemanticPlanRejection::MapRoot),
+        }
+    }
+
+    /// Capture the source-free candidate shape for one direct resident Hamt.
+    #[doc(hidden)]
+    pub fn prepare_direct_hamt_point_candidates(
+        &self,
+        lease: &SchedulerTermLease,
+        source_word: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+    ) -> Result<PreparedDirectHamtPointCandidates, PreparedMapUpdateSemanticPlanRejection> {
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
+        self.shallow_validate_root_word(&identity, source_word)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let (space, start, pair_count) = self
+            .map_update_direct_hamt_shape(source_word)?
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let live = LiveB5Source::open_region_set_detach(self)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let route = direct_hamt_point_route(&live, space, start, MapKeyHash64::from_raw(hash))
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let terminal = match route.terminal {
+            DirectHamtPointTerminal::EmptySlot => PreparedDirectHamtPointTerminal::EmptySlot,
+            DirectHamtPointTerminal::Leaf(_) => PreparedDirectHamtPointTerminal::Leaf,
+            DirectHamtPointTerminal::Collision { .. } => {
+                PreparedDirectHamtPointTerminal::Collision
+            }
+        };
+        Ok(PreparedDirectHamtPointCandidates {
+            update_generation,
+            source_role,
+            hash,
+            pair_count,
+            candidate_count: route.candidate_count(),
+            route_depth: route.route_depth,
+            terminal,
+        })
+    }
+
+    /// Reopen a direct Hamt route and return one ordinary key for rooting.
+    /// The caller must append this word to its existing collector-visible root
+    /// bank before starting a semantic hash/equality/order slice.
+    #[doc(hidden)]
+    pub fn direct_hamt_point_candidate_key(
+        &self,
+        lease: &SchedulerTermLease,
+        source_word: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        receipt: &PreparedDirectHamtPointCandidates,
+        candidate: usize,
+    ) -> Result<ExecutionWord, PreparedMapUpdateSemanticPlanRejection> {
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
+        self.shallow_validate_root_word(&identity, source_word)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let (space, start, pair_count) = self
+            .map_update_direct_hamt_shape(source_word)?
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        if pair_count != receipt.pair_count
+            || candidate >= receipt.candidate_count
+            || receipt.candidate_count == 0
+        {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        }
+        let live = LiveB5Source::open_region_set_detach(self)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let route = direct_hamt_point_route(
+            &live,
+            space,
+            start,
+            MapKeyHash64::from_raw(receipt.hash),
+        )
+        .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let terminal = match route.terminal {
+            DirectHamtPointTerminal::EmptySlot => PreparedDirectHamtPointTerminal::EmptySlot,
+            DirectHamtPointTerminal::Leaf(_) => PreparedDirectHamtPointTerminal::Leaf,
+            DirectHamtPointTerminal::Collision { .. } => {
+                PreparedDirectHamtPointTerminal::Collision
+            }
+        };
+        if receipt.update_generation != update_generation
+            || receipt.source_role != source_role
+            || terminal != receipt.terminal
+            || route.candidate_count() != receipt.candidate_count
+            || route.route_depth != receipt.route_depth
+        {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        }
+        route
+            .candidate_key(&live, candidate)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Candidate)
     }
 
     fn map_update_direct_flat_view(
@@ -567,6 +704,7 @@ impl RegionSetOwner {
         let removing = matches!(
             route,
             PreparedMapUpdatePointRoute::FlatRemove { .. }
+                | PreparedMapUpdatePointRoute::DirectHamtRemove { .. }
                 | PreparedMapUpdatePointRoute::OverlayRemove { .. }
                 | PreparedMapUpdatePointRoute::BaseRemove { .. }
                 | PreparedMapUpdatePointRoute::RemoveMissing
@@ -576,6 +714,7 @@ impl RegionSetOwner {
         }
         if matches!(route, PreparedMapUpdatePointRoute::RemoveMissing) {
             if self.map_update_direct_flat_shape(current_map).ok().flatten().is_none()
+                && self.map_update_direct_hamt_shape(current_map).ok().flatten().is_none()
                 && self.map_update_flat_descriptor(current_map).is_none()
                 && self.map_update_hamt_descriptor(current_map).is_none()
             {
@@ -590,6 +729,81 @@ impl RegionSetOwner {
                 route,
                 base_candidate_count: 0,
                 base_depth: 0,
+                overlay_candidate_count: 0,
+                overlay_depth: 0,
+                flat_promotion: None,
+            });
+        }
+        if matches!(
+            route,
+            PreparedMapUpdatePointRoute::DirectHamtReplace { .. }
+                | PreparedMapUpdatePointRoute::DirectHamtInsert { .. }
+                | PreparedMapUpdatePointRoute::DirectHamtRemove { .. }
+        ) {
+            let (space, start, observed_pair_count) = self
+                .map_update_direct_hamt_shape(current_map)
+                .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?
+                .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?;
+            let live = LiveB5Source::open_region_set_detach(self)
+                .map_err(map_map_update_point_relocation_rejection)?;
+            let direct_route = direct_hamt_point_route(&live, space, start, MapKeyHash64::from_raw(hash))
+                .map_err(map_map_update_point_relocation_rejection)?;
+            if let PreparedMapUpdatePointRoute::DirectHamtReplace {
+                candidate,
+                pair_count,
+            }
+            | PreparedMapUpdatePointRoute::DirectHamtRemove {
+                candidate,
+                pair_count,
+            } = route
+            {
+                if pair_count != observed_pair_count
+                    || candidate >= direct_route.candidate_count()
+                {
+                    return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
+                }
+            } else if let PreparedMapUpdatePointRoute::DirectHamtInsert {
+                pair_count,
+                route: insertion,
+            } = route
+            {
+                if pair_count != observed_pair_count {
+                    return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
+                }
+                let valid = match (insertion, direct_route.terminal) {
+                    (PreparedDirectHamtInsertRoute::EmptySlot, DirectHamtPointTerminal::EmptySlot) => {
+                        true
+                    }
+                    (
+                        PreparedDirectHamtInsertRoute::SplitLeaf { existing_hash },
+                        DirectHamtPointTerminal::Leaf(_),
+                    ) => existing_hash != hash,
+                    (
+                        PreparedDirectHamtInsertRoute::LeafCollision {
+                            existing_hash,
+                            insertion,
+                        },
+                        DirectHamtPointTerminal::Leaf(_),
+                    ) => existing_hash == hash && insertion <= 1,
+                    (
+                        PreparedDirectHamtInsertRoute::Collision { insertion },
+                        DirectHamtPointTerminal::Collision { entry_count, .. },
+                    ) => insertion <= entry_count,
+                    _ => false,
+                };
+                if !valid {
+                    return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
+                }
+            }
+            return Ok(PreparedMapUpdatePointReceipt {
+                update_generation,
+                current_map_role,
+                key_role,
+                value_role,
+                hash: MapKeyHash64::from_raw(hash),
+                route,
+                base_candidate_count: direct_route.candidate_count(),
+                base_depth: direct_route.route_depth,
                 overlay_candidate_count: 0,
                 overlay_depth: 0,
                 flat_promotion: None,
@@ -694,7 +908,10 @@ impl RegionSetOwner {
             PreparedMapUpdatePointRoute::FlatReplace { .. }
             | PreparedMapUpdatePointRoute::FlatRemove { .. }
             | PreparedMapUpdatePointRoute::FlatInsert { .. }
-            | PreparedMapUpdatePointRoute::FlatPromote { .. } => {
+            | PreparedMapUpdatePointRoute::FlatPromote { .. }
+            | PreparedMapUpdatePointRoute::DirectHamtReplace { .. }
+            | PreparedMapUpdatePointRoute::DirectHamtInsert { .. }
+            | PreparedMapUpdatePointRoute::DirectHamtRemove { .. } => {
                 unreachable!("Flat points returned before HAMT route validation")
             }
         }
@@ -732,6 +949,7 @@ impl RegionSetOwner {
         if !matches!(
             route,
             PreparedMapUpdatePointRoute::FlatRemove { .. }
+                | PreparedMapUpdatePointRoute::DirectHamtRemove { .. }
                 | PreparedMapUpdatePointRoute::OverlayRemove { .. }
                 | PreparedMapUpdatePointRoute::BaseRemove { .. }
                 | PreparedMapUpdatePointRoute::RemoveMissing
@@ -1104,10 +1322,15 @@ impl RegionSetOwner {
         faults: &RelocationFaultSelector,
         root_coverage: MapUpdatePointRootCoverage,
     ) -> Result<PreparedRegionSetMapUpdatePoint, RegionSetMapUpdatePointRejection> {
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(|_| RegionSetMapUpdatePointRejection::TermDomain)?;
         let current_map = existing_roots
             .get(receipt.current_map_role)
             .copied()
             .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
+        self.shallow_validate_root_word(&identity, current_map)
+            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
         let key = existing_roots
             .get(receipt.key_role)
             .copied()
@@ -1119,6 +1342,7 @@ impl RegionSetOwner {
         let removing = matches!(
             receipt.route,
             PreparedMapUpdatePointRoute::FlatRemove { .. }
+                | PreparedMapUpdatePointRoute::DirectHamtRemove { .. }
                 | PreparedMapUpdatePointRoute::OverlayRemove { .. }
                 | PreparedMapUpdatePointRoute::BaseRemove { .. }
                 | PreparedMapUpdatePointRoute::RemoveMissing
@@ -1138,6 +1362,7 @@ impl RegionSetOwner {
         }
         if matches!(receipt.route, PreparedMapUpdatePointRoute::RemoveMissing) {
             if self.map_update_direct_flat_shape(current_map).ok().flatten().is_none()
+                && self.map_update_direct_hamt_shape(current_map).ok().flatten().is_none()
                 && self.map_update_flat_descriptor(current_map).is_none()
                 && self.map_update_hamt_descriptor(current_map).is_none()
             {
@@ -1153,6 +1378,21 @@ impl RegionSetOwner {
                 | PreparedMapUpdatePointRoute::FlatPromote { .. }
         ) {
             return self.prepare_flat_map_update_point_candidate(
+                lease,
+                existing_roots,
+                receipt,
+                baseline,
+                faults,
+                root_coverage,
+            );
+        }
+        if matches!(
+            receipt.route,
+            PreparedMapUpdatePointRoute::DirectHamtReplace { .. }
+                | PreparedMapUpdatePointRoute::DirectHamtInsert { .. }
+                | PreparedMapUpdatePointRoute::DirectHamtRemove { .. }
+        ) {
+            return self.prepare_direct_hamt_map_update_point_candidate(
                 lease,
                 existing_roots,
                 receipt,
@@ -1300,6 +1540,9 @@ impl RegionSetOwner {
                 | PreparedMapUpdatePointRoute::FlatInsert { .. }
                 | PreparedMapUpdatePointRoute::FlatPromote { .. }
                 | PreparedMapUpdatePointRoute::FlatRemove { .. }
+                | PreparedMapUpdatePointRoute::DirectHamtReplace { .. }
+                | PreparedMapUpdatePointRoute::DirectHamtInsert { .. }
+                | PreparedMapUpdatePointRoute::DirectHamtRemove { .. }
                 | PreparedMapUpdatePointRoute::RemoveMissing => false,
             }
         } else {
@@ -1427,6 +1670,9 @@ impl RegionSetOwner {
             | PreparedMapUpdatePointRoute::FlatInsert { .. }
             | PreparedMapUpdatePointRoute::FlatPromote { .. }
             | PreparedMapUpdatePointRoute::FlatRemove { .. }
+            | PreparedMapUpdatePointRoute::DirectHamtReplace { .. }
+            | PreparedMapUpdatePointRoute::DirectHamtInsert { .. }
+            | PreparedMapUpdatePointRoute::DirectHamtRemove { .. }
             | PreparedMapUpdatePointRoute::RemoveMissing => {
                 unreachable!("Flat points take the separate stopped builder")
             }
@@ -2171,7 +2417,14 @@ impl RegionSetOwner {
                 (false, false, insertion, replacement_pair_count)
             }
             PreparedMapUpdatePointRoute::FlatPromote { .. } => {
-                return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
+                return self.prepare_direct_flat_map_promotion_candidate(
+                    existing_roots,
+                    receipt,
+                    view,
+                    baseline,
+                    faults,
+                    root_coverage,
+                );
             }
             _ => return Err(RegionSetMapUpdatePointRejection::RouteChanged),
         };
@@ -2359,6 +2612,324 @@ impl RegionSetOwner {
             return Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory);
         }
         Err(RegionSetMapUpdatePointRejection::Allocation)
+    }
+
+    fn prepare_direct_hamt_map_update_point_candidate(
+        &self,
+        lease: &SchedulerTermLease,
+        existing_roots: &[ExecutionWord],
+        receipt: &PreparedMapUpdatePointReceipt,
+        baseline: Option<RegionSetFragmentInstallVHeapBase>,
+        faults: &RelocationFaultSelector,
+        root_coverage: MapUpdatePointRootCoverage,
+    ) -> Result<PreparedRegionSetMapUpdatePoint, RegionSetMapUpdatePointRejection> {
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(|_| RegionSetMapUpdatePointRejection::TermDomain)?;
+        let current_map = existing_roots
+            .get(receipt.current_map_role)
+            .copied()
+            .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
+        self.shallow_validate_root_word(&identity, current_map)
+            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
+        let key = existing_roots
+            .get(receipt.key_role)
+            .copied()
+            .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
+        let value = existing_roots
+            .get(receipt.value_role)
+            .copied()
+            .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
+        let (space, start, pair_count) = self
+            .map_update_direct_hamt_shape(current_map)
+            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?
+            .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?;
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        let route = direct_hamt_point_route(&source, space, start, receipt.hash)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        if route.candidate_count() != receipt.base_candidate_count
+            || route.route_depth != receipt.base_depth
+        {
+            return Err(RegionSetMapUpdatePointRejection::RouteChanged);
+        }
+        let (new_pair_count, change) = match receipt.route {
+            PreparedMapUpdatePointRoute::DirectHamtReplace {
+                candidate,
+                pair_count: expected,
+            } if expected == pair_count && candidate < route.candidate_count() => (
+                pair_count,
+                DirectHamtPointChange::Replace {
+                    candidate,
+                    key,
+                    value,
+                },
+            ),
+            PreparedMapUpdatePointRoute::DirectHamtInsert {
+                pair_count: expected,
+                route: insertion,
+            } if expected == pair_count => (
+                pair_count
+                    .checked_add(1)
+                    .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?,
+                DirectHamtPointChange::Insert {
+                    key,
+                    value,
+                    route: insertion,
+                },
+            ),
+            PreparedMapUpdatePointRoute::DirectHamtRemove {
+                candidate,
+                pair_count: expected,
+            } if expected == pair_count && candidate < route.candidate_count() => (
+                pair_count
+                    .checked_sub(1)
+                    .ok_or(RegionSetMapUpdatePointRejection::RouteChanged)?,
+                DirectHamtPointChange::Remove { candidate },
+            ),
+            _ => return Err(RegionSetMapUpdatePointRejection::RouteChanged),
+        };
+        if !matches!(root_coverage, MapUpdatePointRootCoverage::Complete)
+            && baseline.is_none()
+        {
+            return Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory);
+        }
+        faults
+            .check(RelocationFaultPoint::BeforeAllocation)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        let descriptor = source.descriptor;
+        let allocation_start = descriptor.young_len;
+        let build = build_direct_hamt_point_change(
+            &source,
+            &route,
+            receipt.hash,
+            new_pair_count,
+            allocation_start,
+            change,
+        )
+        .map_err(map_map_update_point_relocation_rejection)?;
+        let end = allocation_start
+            .checked_add(build.words.len())
+            .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
+        if end > descriptor.young_capacity
+            || !collection::direct_tail_fits(descriptor, end)
+            || !source
+                .young_range_is_vacant(allocation_start, end)
+                .map_err(map_map_update_point_relocation_rejection)?
+        {
+            return if matches!(root_coverage, MapUpdatePointRootCoverage::Local) {
+                Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory)
+            } else {
+                Err(RegionSetMapUpdatePointRejection::Allocation)
+            };
+        }
+        let binary_vheap_words = match baseline {
+            Some(baseline) => (baseline.young_binary_words, baseline.old_binary_words),
+            None => {
+                let scan = source
+                    .scan_binary_vheap(existing_roots)
+                    .map_err(map_map_update_point_relocation_rejection)?;
+                (scan.young_words, scan.old_words)
+            }
+        };
+        let allocation_words = usize::try_from(build.semantic_words)
+            .map_err(|_| RegionSetMapUpdatePointRejection::CounterOverflow)?;
+        faults
+            .check(RelocationFaultPoint::BeforeCandidateValidation)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        faults
+            .check(RelocationFaultPoint::AfterCandidateValidation)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        faults
+            .check(RelocationFaultPoint::BeforeSwap)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        Ok(PreparedRegionSetMapUpdatePoint::FlatAppend {
+            tail: PreparedTermBuildTail {
+                placement: HeapObjectPlacement::Heap,
+                publication: source.marker().pin_receipt(),
+                descriptor,
+                young_end: end,
+                cold_end: descriptor.cold_len,
+                words: build.words,
+                starts: PreparedTermTailStarts::Owned(build.starts),
+                records: BuildVec::new_in(capture_allocator()),
+            },
+            result_word: build.root,
+            result_root_ordinal: receipt.current_map_role,
+            binary_vheap_words,
+            allocation_words,
+        })
+    }
+
+    fn prepare_direct_flat_map_promotion_candidate(
+        &self,
+        existing_roots: &[ExecutionWord],
+        receipt: &PreparedMapUpdatePointReceipt,
+        view: DirectFlatMapUpdateView,
+        baseline: Option<RegionSetFragmentInstallVHeapBase>,
+        faults: &RelocationFaultSelector,
+        root_coverage: MapUpdatePointRootCoverage,
+    ) -> Result<PreparedRegionSetMapUpdatePoint, RegionSetMapUpdatePointRejection> {
+        const FLAT_MAP_LIMIT: usize = 32;
+
+        let PreparedMapUpdatePointRoute::FlatPromote {
+            insertion,
+            pair_count,
+        } = receipt.route
+        else {
+            return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
+        };
+        let promotion = receipt
+            .flat_promotion
+            .as_ref()
+            .ok_or(RegionSetMapUpdatePointRejection::InvalidPoint)?;
+        let replacement_pair_count = pair_count
+            .checked_add(1)
+            .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
+        if pair_count < FLAT_MAP_LIMIT
+            || pair_count != view.pair_count
+            || insertion > pair_count
+            || promotion.hashes.len() != pair_count
+            || promotion.exact_order.len() != replacement_pair_count
+        {
+            return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
+        }
+
+        let incoming_key = existing_roots
+            .get(receipt.key_role)
+            .copied()
+            .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
+        let incoming_value = existing_roots
+            .get(receipt.value_role)
+            .copied()
+            .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
+        let mut entries = BuildVec::new_in(capture_allocator());
+        entries
+            .try_reserve_exact(replacement_pair_count)
+            .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
+        if !has_exact_capacity(&entries, replacement_pair_count) {
+            return Err(RegionSetMapUpdatePointRejection::Allocation);
+        }
+        for output_pair in promotion.exact_order.iter().copied() {
+            if output_pair == insertion {
+                entries.push(DirectHamtBuildEntry {
+                    hash: receipt.hash,
+                    key: incoming_key,
+                    value: incoming_value,
+                });
+                continue;
+            }
+            let source_pair = if output_pair > insertion {
+                output_pair - 1
+            } else {
+                output_pair
+            };
+            entries.push(DirectHamtBuildEntry {
+                hash: promotion
+                    .hash(source_pair)
+                    .ok_or(RegionSetMapUpdatePointRejection::InvalidPoint)?,
+                key: *view
+                    .keys
+                    .get(source_pair)
+                    .ok_or(RegionSetMapUpdatePointRejection::InvalidPoint)?,
+                value: *view
+                    .values
+                    .get(source_pair)
+                    .ok_or(RegionSetMapUpdatePointRejection::InvalidPoint)?,
+            });
+        }
+
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        let map_word = existing_roots
+            .get(receipt.current_map_role)
+            .copied()
+            .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
+        let DecodedExecutionWord::Direct(map_reference) = map_word
+            .decode()
+            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?
+        else {
+            return Err(RegionSetMapUpdatePointRejection::SourceChanged);
+        };
+        let (map_space, map_start, _) = source
+            .direct_coordinate(
+                map_reference,
+                RelocationWordLocation::Root(receipt.current_map_role),
+            )
+            .map_err(map_map_update_point_relocation_rejection)?;
+        if (map_space, map_start) != (view.space, view.start) {
+            return Err(RegionSetMapUpdatePointRejection::SourceChanged);
+        }
+
+        let descriptor = source.descriptor;
+        let start = descriptor.young_len;
+        let physical_words = direct_hamt_physical_words(&entries)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        let end = start
+            .checked_add(physical_words)
+            .ok_or(RegionSetMapUpdatePointRejection::CounterOverflow)?;
+        if !matches!(root_coverage, MapUpdatePointRootCoverage::Complete)
+            && baseline.is_none()
+        {
+            return Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory);
+        }
+        if end > descriptor.young_capacity
+            || !collection::direct_tail_fits(descriptor, end)
+            || !source
+                .young_range_is_vacant(start, end)
+                .map_err(map_map_update_point_relocation_rejection)?
+        {
+            return if matches!(root_coverage, MapUpdatePointRootCoverage::Local) {
+                Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory)
+            } else {
+                Err(RegionSetMapUpdatePointRejection::Allocation)
+            };
+        }
+
+        let binary_vheap_words = match baseline {
+            Some(baseline) => (baseline.young_binary_words, baseline.old_binary_words),
+            None => {
+                let scan = source
+                    .scan_binary_vheap(existing_roots)
+                    .map_err(map_map_update_point_relocation_rejection)?;
+                (scan.young_words, scan.old_words)
+            }
+        };
+        faults
+            .check(RelocationFaultPoint::BeforeAllocation)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        let build = build_direct_hamt(source.core, start, &entries)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        if build.words.len() != physical_words || build.starts.len() != physical_words {
+            return Err(RegionSetMapUpdatePointRejection::SourceChanged);
+        }
+        let allocation_words = usize::try_from(build.semantic_words)
+            .map_err(|_| RegionSetMapUpdatePointRejection::CounterOverflow)?;
+        faults
+            .check(RelocationFaultPoint::BeforeCandidateValidation)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        faults
+            .check(RelocationFaultPoint::AfterCandidateValidation)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        faults
+            .check(RelocationFaultPoint::BeforeSwap)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        Ok(PreparedRegionSetMapUpdatePoint::FlatAppend {
+            tail: PreparedTermBuildTail {
+                placement: HeapObjectPlacement::Heap,
+                publication: source.marker().pin_receipt(),
+                descriptor,
+                young_end: end,
+                cold_end: descriptor.cold_len,
+                words: build.words,
+                starts: PreparedTermTailStarts::Owned(build.starts),
+                records: BuildVec::new_in(capture_allocator()),
+            },
+            result_word: build.root,
+            result_root_ordinal: receipt.current_map_role,
+            binary_vheap_words,
+            allocation_words,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

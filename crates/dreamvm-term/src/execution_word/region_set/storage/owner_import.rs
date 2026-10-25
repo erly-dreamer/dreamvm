@@ -413,6 +413,7 @@ impl RegionSetOwner {
                                 .young_leases,
                             placed_in_fragment: success.placed_in_fragment,
                         },
+                        fragment_span: None,
                         retirement_incident: success.retirement_incident.is_some(),
                         heap_observation_workspace: success.heap_observation_workspace,
                     });
@@ -1533,6 +1534,7 @@ impl RegionSetOwner {
                         imported_young_binary_leases: 0,
                         placed_in_fragment: false,
                     },
+                    fragment_span: None,
                     retirement_incident,
                     heap_observation_workspace: None,
                 }))
@@ -1624,6 +1626,7 @@ impl RegionSetOwner {
             prepared,
             binary_base,
             faults,
+            None,
         ))
     }
 
@@ -1668,6 +1671,43 @@ impl RegionSetOwner {
             prepared,
             binary_base,
             OwnedTermImportBatchFaultSelector::default(),
+            None,
+        ))
+    }
+
+    /// Attempt the incoming message copy and reserve matched-fragment custody
+    /// only after its exact source span is prepared and before publication.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "source preparation and copy refusal preserve distinct original errors"
+    )]
+    pub fn try_install_same_vm_incoming_message_batch_with_fragment_slot<ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        owned: &mut Option<Vec<OwnedTerm>>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
+        allocation: Option<RegionSetIncomingMessageAllocation>,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        mut reserve_fragment_slot: impl FnMut() -> Result<(), RegionSetTermBuildRejection>,
+    ) -> Result<
+        Result<Option<RegionSetOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>,
+        OwnedTermImportBatchPreparationRejection<ResolveError>,
+    > {
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch_borrowed(
+            owned
+                .as_ref()
+                .expect("the original message batch remains owned"),
+            resolve_atom,
+        )?
+        .with_incoming_message_allocation(allocation);
+        Ok(self.try_install_prepared_owned_term_import_batch(
+            lease,
+            owned,
+            prepared,
+            binary_base,
+            OwnedTermImportBatchFaultSelector::default(),
+            Some(&mut reserve_fragment_slot),
         ))
     }
 
@@ -1678,6 +1718,9 @@ impl RegionSetOwner {
         prepared: PreparedOwnedTermImportBatch,
         binary_base: RegionSetFragmentInstallVHeapBase,
         faults: OwnedTermImportBatchFaultSelector,
+        mut reserve_fragment_slot: Option<
+            &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
+        >,
     ) -> Result<Option<RegionSetOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>
     {
         fn reject_pretransit_sources(
@@ -1925,6 +1968,34 @@ impl RegionSetOwner {
                             allocation.placement(copied_words)
                         });
             }
+            let fragment_span = if tail.placement == HeapObjectPlacement::Fragment
+                && imported_allocation_words > 0
+            {
+                let mut cold_loci = BuildVec::new_in(capture_allocator());
+                cold_loci
+                    .try_reserve_exact(tail.records.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                if !has_exact_build_capacity(&cold_loci, tail.records.len()) {
+                    return Err(FragmentHeapCopyRejection::Allocation);
+                }
+                cold_loci.extend(tail.records.iter().map(|(record, _, slot)| {
+                    (record.index, slot.generation)
+                }));
+                let cold_loci = finish_exact_build_box(cold_loci, tail.records.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                Some(
+                    RegionSetLiteralAreaFragmentSpan::from_committed_tail(
+                        source.marker().generation(),
+                        source.core.layout_generation,
+                        tail.descriptor.young_len,
+                        tail.young_end,
+                        cold_loci,
+                    )
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
+                )
+            } else {
+                None
+            };
             for (output, role) in outputs.iter_mut().zip(roles.iter()) {
                 if let PreparedOwnedTermImportRole::SharedRoot { source, root } = role {
                     let plan = plans
@@ -1960,8 +2031,15 @@ impl RegionSetOwner {
                     )
                 })?;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
+            if fragment_span.is_some()
+                && let Some(reserve_fragment_slot) = reserve_fragment_slot.as_deref_mut()
+            {
+                reserve_fragment_slot()
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            }
             Ok(Some((
                 tail,
+                fragment_span,
                 starts,
                 outputs,
                 imported_allocation_words,
@@ -1969,7 +2047,7 @@ impl RegionSetOwner {
             )))
         })();
         match attempt {
-            Ok(Some((tail, starts, outputs, imported_allocation_words, root_count))) => {
+            Ok(Some((tail, fragment_span, starts, outputs, imported_allocation_words, root_count))) => {
                 let tail = PreparedTermBuildTail {
                     starts: PreparedTermTailStarts::Borrowed(&starts),
                     ..tail
@@ -2026,6 +2104,7 @@ impl RegionSetOwner {
                         placed_in_fragment: matches!(placement, HeapObjectPlacement::Fragment)
                             && imported_allocation_words > 0,
                     },
+                    fragment_span,
                     retirement_incident,
                     heap_observation_workspace,
                 }))
@@ -2156,6 +2235,7 @@ impl RegionSetOwner {
                     imported_young_binary_leases: 0,
                     placed_in_fragment: false,
                 },
+                fragment_span: None,
                 retirement_incident: false,
                 heap_observation_workspace: None,
             });
@@ -2313,6 +2393,7 @@ impl RegionSetOwner {
                                 .young_leases,
                             placed_in_fragment: success.placed_in_fragment,
                         },
+                        fragment_span: None,
                         retirement_incident: success.retirement_incident.is_some(),
                         heap_observation_workspace: success.heap_observation_workspace,
                     });
@@ -3862,6 +3943,7 @@ impl RegionSetOwner {
                     imported_young_binary_leases: 0,
                     placed_in_fragment: false,
                 },
+            fragment_span: None,
                 retirement_incident: false,
                 heap_observation_workspace: None,
             });
@@ -4012,6 +4094,7 @@ impl RegionSetOwner {
                                 .young_leases,
                             placed_in_fragment: success.placed_in_fragment,
                         },
+                        fragment_span: None,
                         retirement_incident: success.retirement_incident.is_some(),
                         heap_observation_workspace: success.heap_observation_workspace,
                     });

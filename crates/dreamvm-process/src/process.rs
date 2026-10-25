@@ -1209,6 +1209,8 @@ pub struct PendingPersistentLiteralRelease {
     pub(crate) unread_scanned_messages: usize,
     /// A scanned message whose literal copy refused before publication.
     pub(crate) unread_partial: Option<dreamvm_term::RegionSetLiteralMessageProgress>,
+    /// Result of the one post-unread OTP literal-area GC-need check.
+    pub(crate) unread_gc_need: Option<bool>,
     /// Extra semantic release debit, settled after post-Major relocation.
     pub(crate) release_gc_reductions: Option<u32>,
     /// Whether the frozen unread prefix has captured this Inbox's lane ends.
@@ -5813,15 +5815,36 @@ impl ProcessExecutionRootCounts {
 /// remain explicit upper-layer seams before RootInventory may treat this
 /// census as complete.
 #[doc(hidden)]
-pub struct ProcessSelectedExecutionRootCensus {
-    inbox: crate::InboxFragmentRootAuthority,
+pub struct ProcessSelectedExecutionRootCensus<'roots> {
+    inbox: crate::InboxFragmentRootAuthority<'roots>,
 }
 
-impl ProcessSelectedExecutionRootCensus {
+impl ProcessSelectedExecutionRootCensus<'_> {
     /// Retain the selected process-holder proof while testing this slice.
     #[doc(hidden)]
     pub fn retain_selected(&self) {
         self.inbox.retain();
+    }
+
+    /// Reserve the matched-fragment slot for one prepared incoming Fragment.
+    #[doc(hidden)]
+    pub fn try_reserve_matched_fragment_slot(&mut self) -> Result<(), ()> {
+        self.inbox.try_reserve_matched_fragment_slot()
+    }
+
+    /// Borrow one matched fragment in OTP scan order.
+    #[doc(hidden)]
+    pub fn matched_fragment_span(
+        &self,
+        ordinal: usize,
+    ) -> Option<(&dreamvm_term::RegionSetLiteralAreaFragmentSpan, usize)> {
+        self.inbox.matched_fragment_span(ordinal)
+    }
+
+    /// Number of attached fragments retained by matched messages.
+    #[doc(hidden)]
+    pub fn matched_fragment_count(&self) -> usize {
+        self.inbox.matched_fragment_count()
     }
 }
 
@@ -6908,6 +6931,14 @@ impl Process {
             ),
         );
         counts
+    }
+
+    /// Count retained message-fragment span receipts before the complete root
+    /// walk reserves its borrowed projection.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn literal_area_fragment_span_counts(&self) -> (usize, usize) {
+        self.inbox.literal_area_fragment_span_counts()
     }
 
     /// Preadmit the original dictionary's native-home slot before execution.
@@ -8359,6 +8390,18 @@ impl Process {
         &mut self,
         request: ResidentSignalFoldRequest,
     ) -> Result<ResidentSignalFoldSource, ()> {
+        let count_outer_signal_unit = self
+            .resident_signal_fold_snapshot(request)
+            .is_ok_and(|snapshot| {
+                matches!(
+                    snapshot,
+                    ResidentSignalFoldSnapshot::TimeOffsetChange { .. }
+                        | ResidentSignalFoldSnapshot::Down { .. }
+                        | ResidentSignalFoldSnapshot::Exit { .. }
+                        | ResidentSignalFoldSnapshot::PortExit { .. }
+                        | ResidentSignalFoldSnapshot::AliasMessage { .. }
+                )
+            });
         let rare = self.rare.as_deref_mut().ok_or(())?;
         if rare
             .resident_signal_fold
@@ -8373,11 +8416,15 @@ impl Process {
         {
             return Err(());
         }
-        Ok(rare
+        let signal = rare
             .resident_signal_fold
             .take()
             .expect("one discarded signal fold retains its original source")
-            .signal)
+            .signal;
+        if count_outer_signal_unit {
+            self.add_signal_count_units(1);
+        }
+        Ok(signal)
     }
 
     /// Prepare one selected exit trace token without advancing process state.
@@ -8428,12 +8475,37 @@ impl Process {
     pub fn visit_execution_roots_mut<'roots>(
         &'roots mut self,
         visit: impl FnMut(ProcessExecutionRootKind, &'roots mut ExecutionWord),
-    ) -> ProcessSelectedExecutionRootCensus {
+    ) -> ProcessSelectedExecutionRootCensus<'roots> {
         self.visit_execution_roots_with_message_trace_pairs_mut(visit, |_, _, _, _, _, _, _| {})
     }
 
     #[doc(hidden)]
     pub fn visit_execution_roots_with_message_trace_pairs_mut<'roots>(
+        &'roots mut self,
+        visit: impl FnMut(ProcessExecutionRootKind, &'roots mut ExecutionWord),
+        retain_pair: impl FnMut(
+            ProcessExecutionRootKind,
+            u64,
+            usize,
+            usize,
+            usize,
+            usize,
+            &'roots mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        ),
+    ) -> ProcessSelectedExecutionRootCensus<'roots> {
+        self.visit_execution_roots_with_message_trace_pairs_and_fragment_spans_mut(
+            visit,
+            retain_pair,
+            |_, _, _, _| {},
+        )
+    }
+
+    /// Visit process roots while exposing the exact attached-fragment
+    /// custody nodes owned by its inbox. The callback borrows those existing
+    /// receipts for literal scanning or collection relocation.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_execution_roots_with_message_trace_pairs_and_fragment_spans_mut<'roots>(
         &'roots mut self,
         mut visit: impl FnMut(ProcessExecutionRootKind, &'roots mut ExecutionWord),
         mut retain_pair: impl FnMut(
@@ -8445,7 +8517,13 @@ impl Process {
             usize,
             &'roots mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
         ),
-    ) -> ProcessSelectedExecutionRootCensus {
+        mut visit_fragment: impl FnMut(
+            dreamvm_term::RegionSetLiteralAreaGcNeedRootSpan,
+            Option<dreamvm_term::RegionSetLiteralMessageOrdinal>,
+            Option<&'roots mut dreamvm_term::RegionSetLiteralAreaFragmentSpan>,
+            usize,
+        ),
+    ) -> ProcessSelectedExecutionRootCensus<'roots> {
         let expected = self.execution_root_counts();
         let inbox = &mut self.inbox;
         let active_seq_trace_token = &mut self.flags.seq_trace_token;
@@ -8459,11 +8537,16 @@ impl Process {
             );
             visited.increment(ProcessExecutionRootKind::ActiveSeqTraceLabel);
         }
-        let inbox_authority = inbox.visit_roots_mut(|kind, slot| {
-            let kind = process_inbox_root_kind(kind);
-            visit(kind, slot);
-            visited.increment(kind);
-        });
+        let inbox_authority = inbox.visit_roots_and_fragment_spans_mut(
+            |kind, slot| {
+                let kind = process_inbox_root_kind(kind);
+                visit(kind, slot);
+                visited.increment(kind);
+            },
+            |span, ordinal, fragment, words| {
+                visit_fragment(span, ordinal, fragment, words);
+            },
+        );
         if let Some(rare) = rare.as_deref_mut() {
             if let Some(owner) = &mut rare.selected_message_trace_roots {
                 let banks = owner.banks_mut();
@@ -9019,11 +9102,16 @@ impl Process {
         }
     }
 
-    /// Consume the committed raw units at one actual signal-fold boundary.
+    /// Consume the committed raw units at one actual signal-fold boundary and
+    /// apply OTP's single outer `/ 4 + 1` fold conversion.
     #[doc(hidden)]
-    pub fn take_signal_count_units(&mut self) -> u64 {
-        self.rare_opt_mut()
-            .map_or(0, |rare| std::mem::take(&mut rare.signal_count_units))
+    pub fn take_signal_count_reductions(&mut self) -> Option<u32> {
+        let raw_units = self
+            .rare_opt_mut()
+            .map_or(0, |rare| std::mem::take(&mut rare.signal_count_units));
+        (raw_units != 0).then(|| {
+            u32::try_from(raw_units / 4 + 1).unwrap_or(u32::MAX)
+        })
     }
 
     #[doc(hidden)]
@@ -9965,11 +10053,13 @@ impl Process {
     }
 
     /// Remove the complete target half of one incoming process monitor.
-    pub fn remove_incoming_monitor(&mut self, monitor_ref: &DreamRef) {
-        if let Some(rare) = self.rare_opt_mut() {
-            rare.monitors_in.remove(monitor_ref);
-            rare.name_monitors_in.remove(monitor_ref);
-        }
+    pub fn remove_incoming_monitor(&mut self, monitor_ref: &DreamRef) -> bool {
+        let Some(rare) = self.rare_opt_mut() else {
+            return false;
+        };
+        let removed_process_monitor = rare.monitors_in.remove(monitor_ref).is_some();
+        let removed_name_monitor = rare.name_monitors_in.remove(monitor_ref).is_some();
+        removed_process_monitor || removed_name_monitor
     }
 
     /// Non-materialising read access to the cold-state cluster.
@@ -11778,6 +11868,54 @@ impl Process {
         };
         let added = request.record_message_progress(progress);
         rare.signal_count_units = rare.signal_count_units.saturating_add(added);
+    }
+
+    /// Whether the original unread pass already completed the semantic
+    /// literal-area GC-need check.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn persistent_literal_release_gc_need(&self) -> Option<bool> {
+        let PendingInternalSystemTask::LiteralRelease(request) =
+            self.rare_opt()?.pending_internal_system_tasks.first()?
+        else {
+            return None;
+        };
+        request.unread_gc_need
+    }
+
+    /// Whether the original CLA unread pass has finished its semantic
+    /// reference check and may let the enclosing signal fold continue.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn persistent_literal_release_signal_check_complete(&self) -> bool {
+        self.persistent_literal_release_gc_need().is_some()
+    }
+
+    /// Record the semantic check once and add its raw OTP units to the same
+    /// selected signal-fold receipt as unread-message work.
+    #[doc(hidden)]
+    pub fn record_persistent_literal_release_gc_need(
+        &mut self,
+        needs_gc: bool,
+        check_reductions: u32,
+    ) {
+        let Some(rare) = self.rare_opt_mut() else {
+            panic!("literal GC-need progress belongs to the original release front");
+        };
+        let Some(PendingInternalSystemTask::LiteralRelease(request)) =
+            rare.pending_internal_system_tasks.first_mut()
+        else {
+            panic!("literal GC-need progress belongs to the original release front");
+        };
+        assert!(
+            request.unread_gc_need.replace(needs_gc).is_none(),
+            "one unread literal pass checks its GC need once"
+        );
+        let check_units = u64::from(check_reductions).saturating_mul(4);
+        rare.signal_count_units = rare
+            .signal_count_units
+            .saturating_add(1)
+            .saturating_add(check_units);
     }
 
     /// Native progress of the same ready request, without moving its source.
