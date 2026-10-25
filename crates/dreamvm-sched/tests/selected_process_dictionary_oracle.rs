@@ -145,39 +145,51 @@ fn selected_process_dictionary_matches_exact_otp_semantics() {
         }),
         "the pinned OTP fixture must contain the real Bif1 erlang:get/1 route"
     );
+    // OTP implements garbage_collect/0 in erlang.beam over the selected
+    // erts_internal:garbage_collect/1 provider used by run_graph/0.
+    let erlang = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
+        .expect("committed pinned OTP erlang fixture");
+    let erlang = dreamvm_loader::parse_beam(erlang).expect("parse pinned erlang.beam");
+    let erlang = lower(&erlang, &bifs).expect("lower real OTP garbage_collect/0 wrapper");
     let mut scheduler =
         Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
+    scheduler
+        .activate_portable_module(Arc::new(erlang))
+        .expect("activate pinned erlang owner for explicit collection");
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact process-dictionary owner");
-    let mut pending = ["run", "run_direct", "run_graph"]
-        .map(|function| {
-            let function = scheduler
-                .atom_table()
-                .intern(function)
-                .expect("intern process-dictionary entry");
-            scheduler.spawn_activated_module(
-                owner.clone(),
-                EntryPoint {
-                    function,
-                    args: Vec::new(),
-                },
-                SpawnOpts::default(),
-            )
-        })
-        .into_iter()
-        .collect::<Vec<_>>();
+    let entrypoints = ["run", "run_direct", "run_graph"];
+    let spawned = entrypoints.map(|function| {
+        let function = scheduler
+            .atom_table()
+            .intern(function)
+            .expect("intern process-dictionary entry");
+        scheduler.spawn_activated_module(
+            owner.clone(),
+            EntryPoint {
+                function,
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        )
+    });
+    let mut pending = spawned.to_vec();
     for _ in 0..DRIVE_BUDGET {
         match scheduler.run_one() {
             RunResult::Exited(pid, SchedulerExitReason::Normal, value)
                 if pending.contains(&pid) =>
             {
+                let entry = entrypoints[spawned
+                    .iter()
+                    .position(|candidate| *candidate == pid)
+                    .expect("the exiting process is an entrypoint")];
                 let mut visitor = AtomVisitor::default();
                 assert!(
                     value.visit_consuming(&mut visitor).is_ok(),
-                    "selected process-dictionary result is one atom"
+                    "selected process-dictionary {entry} pid {pid:?} result is one atom"
                 );
-                assert_eq!(visitor.0.as_deref(), Some("ok"));
+                assert_eq!(visitor.0.as_deref(), Some("ok"), "{entry} pid {pid:?}");
                 let index = pending
                     .iter()
                     .position(|entry| *entry == pid)
@@ -195,10 +207,32 @@ fn selected_process_dictionary_matches_exact_otp_semantics() {
                 }
             }
             RunResult::Exited(pid, reason, _) if pending.contains(&pid) => {
-                panic!("selected process-dictionary fixture exited abnormally: {reason:?}")
+                let entry = entrypoints[spawned
+                    .iter()
+                    .position(|candidate| *candidate == pid)
+                    .expect("the exiting process is an entrypoint")];
+                panic!(
+                    "selected process-dictionary fixture {entry} pid {pid:?} exited abnormally: {reason:?}"
+                )
             }
             RunResult::Exception(pid, error) if pending.contains(&pid) => {
-                panic!("selected process-dictionary fixture raised: {error:?}")
+                let entry = entrypoints[spawned
+                    .iter()
+                    .position(|candidate| *candidate == pid)
+                    .expect("the raising process is an entrypoint")];
+                match error {
+                    dreamvm_sched::InterpError::OwnedUncaughtException(exception) => {
+                        let (class, flags, reason, stacktrace) = exception.into_parts();
+                        let reason = dreamvm_etf::owned_to_etf(reason);
+                        let stacktrace = dreamvm_etf::owned_to_etf(stacktrace);
+                        panic!(
+                            "selected process-dictionary fixture {entry} pid {pid:?} raised class={class:?} flags={flags:?} reason={reason:?} stacktrace={stacktrace:?}"
+                        );
+                    }
+                    other => panic!(
+                        "selected process-dictionary fixture {entry} pid {pid:?} raised: {other:?}"
+                    ),
+                }
             }
             RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                 panic!("node terminated while driving selected process-dictionary fixture")
