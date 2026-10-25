@@ -386,7 +386,10 @@ fn expand_message_graph(
         allocation_words = allocation_words
             .checked_add(node.allocation_words()?)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        if let Some((shape, words)) = node.selected_seal_direct_shape()? {
+        for (shape, words) in node.selected_seal_direct_shapes()? {
+            if words == 0 {
+                continue;
+            }
             starts
                 .try_reserve(words)
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -885,7 +888,10 @@ impl RegionSetOwner {
                 &mut cold_descriptors,
                 &mut young_binary_words,
             )?);
-            if let Some((shape, words)) = prepared.selected_seal_direct_shape()? {
+            for (shape, words) in prepared.selected_seal_direct_shapes()? {
+                if words == 0 {
+                    continue;
+                }
                 starts
                     .try_reserve(words)
                     .map_err(|_| RegionSetTermBuildRejection::Allocation)?;

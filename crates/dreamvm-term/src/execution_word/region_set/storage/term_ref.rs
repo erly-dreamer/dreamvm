@@ -1115,16 +1115,14 @@ impl<'owner> RegionSetTermRef<'owner> {
                             let pair_count = usize::try_from(header.payload_words())
                                 .ok()
                                 .and_then(|payload| payload.checked_sub(2))
-                                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                             let stored_count = source
                                 .word(space, start + 1)
-                                .map_err(|_| {
-                                    RegionSetTermProjectionRejection::OwnerStorageMalformed
-                                })?
+                                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
                                 .raw();
                             if u64::try_from(pair_count).ok() != Some(stored_count) {
                                 return Err(
-                                    RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                    PersistentMapRejection::InvalidFragmentProjection,
                                 );
                             }
                             LexicalTermClass::Map { pairs: pair_count }

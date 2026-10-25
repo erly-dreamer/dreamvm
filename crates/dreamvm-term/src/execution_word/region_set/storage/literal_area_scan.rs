@@ -83,15 +83,15 @@ impl RegionSetLiteralAreaFragmentSpan {
         Ok(Self(handle))
     }
 
-    pub(super) const fn owner_generation(&self) -> RegionOwnerGeneration {
+    pub(super) fn owner_generation(&self) -> RegionOwnerGeneration {
         self.0.owner_generation
     }
 
-    pub(super) const fn layout_generation(&self) -> u64 {
+    pub(super) fn layout_generation(&self) -> u64 {
         self.0.layout_generation
     }
 
-    pub(super) const fn direct_range(&self) -> (usize, usize) {
+    pub(super) fn direct_range(&self) -> (usize, usize) {
         (self.0.direct_start, self.0.direct_end)
     }
 

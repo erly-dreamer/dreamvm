@@ -120,7 +120,7 @@ impl RegionSetOwner {
         else {
             return Ok(None);
         };
-        if reference.kind() != DirectKind::Boxed || reference.word_offset() != 0 {
+        if reference.kind() != DirectKind::Boxed {
             return Ok(None);
         }
         let source = LiveB5Source::open_region_set_detach(self)
@@ -193,7 +193,7 @@ impl RegionSetOwner {
         else {
             return Ok(None);
         };
-        if reference.kind() != DirectKind::Boxed || reference.word_offset() != 0 {
+        if reference.kind() != DirectKind::Boxed {
             return Ok(None);
         }
         let source = LiveB5Source::open_region_set_detach(self)
@@ -2726,8 +2726,7 @@ impl RegionSetOwner {
         let binary_vheap_words = match baseline {
             Some(baseline) => (baseline.young_binary_words, baseline.old_binary_words),
             None => {
-                let scan = source
-                    .scan_binary_vheap(existing_roots)
+                let scan = collection::scan_reachable_binary_leases(&source, existing_roots)
                     .map_err(map_map_update_point_relocation_rejection)?;
                 (scan.young_words, scan.old_words)
             }
@@ -2807,7 +2806,7 @@ impl RegionSetOwner {
         entries
             .try_reserve_exact(replacement_pair_count)
             .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
-        if !has_exact_capacity(&entries, replacement_pair_count) {
+        if !has_exact_build_capacity(&entries, replacement_pair_count) {
             return Err(RegionSetMapUpdatePointRejection::Allocation);
         }
         for output_pair in promotion.exact_order.iter().copied() {
@@ -2889,8 +2888,7 @@ impl RegionSetOwner {
         let binary_vheap_words = match baseline {
             Some(baseline) => (baseline.young_binary_words, baseline.old_binary_words),
             None => {
-                let scan = source
-                    .scan_binary_vheap(existing_roots)
+                let scan = collection::scan_reachable_binary_leases(&source, existing_roots)
                     .map_err(map_map_update_point_relocation_rejection)?;
                 (scan.young_words, scan.old_words)
             }

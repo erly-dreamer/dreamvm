@@ -1086,7 +1086,7 @@ impl<'source> LiveRegionSemanticSource<'source> {
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
             .decode_execution()
             .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
-        let SemanticValue::Object(keys) = self.word_value(keys)? else {
+        let SemanticValue::Object(LiveSemanticObject::Resident(keys)) = self.word_value(keys)? else {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
         self.resident_field_word(keys, pair)

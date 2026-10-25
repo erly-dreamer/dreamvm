@@ -5816,20 +5816,37 @@ impl ProcessExecutionRootCounts {
 /// census as complete.
 #[doc(hidden)]
 pub struct ProcessSelectedExecutionRootCensus<'roots> {
-    inbox: crate::InboxFragmentRootAuthority<'roots>,
+    inbox: Option<crate::InboxFragmentRootAuthority<'roots>>,
+    inbox_visited: bool,
 }
 
-impl ProcessSelectedExecutionRootCensus<'_> {
+impl<'roots> ProcessSelectedExecutionRootCensus<'roots> {
     /// Retain the selected process-holder proof while testing this slice.
     #[doc(hidden)]
     pub fn retain_selected(&self) {
-        self.inbox.retain();
+        assert!(self.inbox_visited, "the inbox root walk completed");
+        if let Some(inbox) = &self.inbox {
+            inbox.retain();
+        }
+    }
+
+    /// Move the matched-fragment reservation authority out after root sealing.
+    #[doc(hidden)]
+    pub fn take_fragment_slot_authority(
+        &mut self,
+    ) -> crate::InboxFragmentRootAuthority<'roots> {
+        self.inbox
+            .take()
+            .expect("the inbox traversal retains its matched-fragment authority")
     }
 
     /// Reserve the matched-fragment slot for one prepared incoming Fragment.
     #[doc(hidden)]
     pub fn try_reserve_matched_fragment_slot(&mut self) -> Result<(), ()> {
-        self.inbox.try_reserve_matched_fragment_slot()
+        self.inbox
+            .as_mut()
+            .expect("matched-fragment reservation remains available")
+            .try_reserve_matched_fragment_slot()
     }
 
     /// Borrow one matched fragment in OTP scan order.
@@ -5838,13 +5855,16 @@ impl ProcessSelectedExecutionRootCensus<'_> {
         &self,
         ordinal: usize,
     ) -> Option<(&dreamvm_term::RegionSetLiteralAreaFragmentSpan, usize)> {
-        self.inbox.matched_fragment_span(ordinal)
+        self.inbox.as_ref()?.matched_fragment_span(ordinal)
     }
 
     /// Number of attached fragments retained by matched messages.
     #[doc(hidden)]
     pub fn matched_fragment_count(&self) -> usize {
-        self.inbox.matched_fragment_count()
+        match self.inbox.as_ref() {
+            Some(inbox) => inbox.matched_fragment_count(),
+            None => 0,
+        }
     }
 }
 
@@ -8646,7 +8666,8 @@ impl Process {
             "selected process execution-word root categories drifted from their visitor"
         );
         ProcessSelectedExecutionRootCensus {
-            inbox: inbox_authority,
+            inbox: Some(inbox_authority),
+            inbox_visited: true,
         }
     }
 

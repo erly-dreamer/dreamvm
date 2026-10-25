@@ -113,11 +113,11 @@ pub(crate) struct NativeSelectedZeroRoots<'roots, 'owner> {
     timers: dreamvm_timer::TimerRootAuthority,
     store: NativeSelectedResidentStoreRootAuthority<'roots>,
     holder: NativeSelectedHolderRootAuthority<'owner>,
-    census: dreamvm_process::ProcessSelectedExecutionRootCensus,
+    census: dreamvm_process::ProcessSelectedExecutionRootCensus<'roots>,
 }
 
 #[cfg(not(feature = "beam"))]
-impl NativeSelectedZeroRoots<'_, '_> {
+impl<'roots, 'owner> NativeSelectedZeroRoots<'roots, 'owner> {
     pub(crate) fn retain(&self) {
         self.detached.retain();
         self.distribution.retain();
@@ -125,6 +125,12 @@ impl NativeSelectedZeroRoots<'_, '_> {
         self.store.retain();
         self.holder.retain();
         self.census.retain_selected();
+    }
+
+    pub(crate) fn take_fragment_slot_authority(
+        &mut self,
+    ) -> dreamvm_process::InboxFragmentRootAuthority<'roots> {
+        self.census.take_fragment_slot_authority()
     }
 }
 

@@ -1266,6 +1266,31 @@ impl RegionSetOwner {
                                         work_charged
                                     );
                                 }
+                                DescriptorRecordKind::ResidentLiteralArea => {
+                                    let (_, area) = live
+                                        .literal_area_binding(
+                                            reference,
+                                            RelocationWordLocation::Root(0),
+                                        )
+                                        .map_err(portable_hash_projection)?;
+                                    let resolved = area
+                                        .resolve_external_root(reference)
+                                        .ok_or(RegionSetPortableHashRejection::Projection)?;
+                                    let selected = area
+                                        .select_internal_root(resolved)
+                                        .ok_or(RegionSetPortableHashRejection::Projection)?;
+                                    need_traversal!(
+                                        1,
+                                        RegionSetPortableHashWork::Resident(root),
+                                        work_charged
+                                    );
+                                    session.work.push(RegionSetPortableHashWork::Immutable(
+                                        OwnedTermVisitCursor::new_for_portable_hash(
+                                            OwnedTerm::from_persistent_map_pair_fragment(selected),
+                                        ),
+                                    ));
+                                    work_charged += 1;
+                                }
                                 DescriptorRecordKind::Vacant => {
                                     return Err(RegionSetPortableHashRejection::Projection);
                                 }

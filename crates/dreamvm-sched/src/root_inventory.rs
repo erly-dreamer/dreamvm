@@ -6393,6 +6393,20 @@ impl<'roots> RootInventory<'roots> {
         (roots, zero_roots)
     }
 
+    /// Consume the admitted inventory and lend the exact matched-fragment
+    /// Vec authority to one incoming-message precommit callback.
+    pub(crate) fn into_process_region_install_parts_with_fragment_slot_authority(
+        self,
+    ) -> (
+        Rootset<'roots>,
+        RetainedZeroRoots<'roots>,
+        dreamvm_process::InboxFragmentRootAuthority<'roots>,
+    ) {
+        let (roots, mut zero_roots) = self.into_process_region_install_parts();
+        let authority = zero_roots.process.complete.take_fragment_slot_authority();
+        (roots, zero_roots, authority)
+    }
+
     /// Consume one admitted inventory for selected RegionSet collection.
     ///
     /// The post-rewrite operation is derived from the same verified category

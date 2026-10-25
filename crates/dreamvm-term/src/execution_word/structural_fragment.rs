@@ -1895,7 +1895,7 @@ impl ResolvedFragmentRoot {
         self.location.shape()
     }
 
-    pub(super) const fn segment_offset(self) -> (SegmentId, WordOffset) {
+    pub(super) fn segment_offset(self) -> (SegmentId, WordOffset) {
         (
             SegmentId::new(self.location.segment())
                 .expect("a resolved Fragment root has a nonzero segment"),

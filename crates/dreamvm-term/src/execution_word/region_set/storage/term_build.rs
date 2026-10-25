@@ -2673,6 +2673,7 @@ impl<'build> TermBuilder<'build> {
                             key_tuple_words - 1,
                         ));
                     }
+                    continue;
                 }
                 TermBuildNode::NativeRecord { .. } | TermBuildNode::NativeRecordUpdate { .. } => {
                     continue;

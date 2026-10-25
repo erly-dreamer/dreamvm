@@ -201,7 +201,7 @@ fn direct_hamt_word_count(
     if depth >= 16 {
         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
     }
-    let mut words = base;
+    let mut words: usize = base;
     for slot in 0..16 {
         let count = direct_hamt_slot_count(entries, depth, slot);
         if count == 0 {
@@ -1402,7 +1402,7 @@ fn direct_hamt_node_child_word(
     ordinal: usize,
 ) -> Result<ExecutionWord, B5RelocationRejection> {
     let kind = node_kind(node);
-    let (field_start, child_count) = match kind {
+    let (field_start, child_count): (usize, usize) = match kind {
         DirectMapAllocationKind::HamtHead { bitmap, .. }
         | DirectMapAllocationKind::Bitmap { bitmap } => {
             let start = if matches!(kind, DirectMapAllocationKind::HamtHead { .. }) {
@@ -1575,7 +1575,7 @@ impl<'area> LiteralAreaMapAllocationView<'area> {
 
     /// Qualify one exact public map root or private map link in an area.
     pub(super) fn at(
-        source: &LiveB5Source<'_>,
+        source: &LiveB5Source<'area>,
         reference: ExternalReference,
         kind: DirectMapAllocationKind,
         location: RelocationWordLocation,
@@ -1739,6 +1739,9 @@ impl<'area> LiteralAreaMapAllocationView<'area> {
                             reference.owner_slot(),
                             reference.word_offset(),
                         )
+                        .map_err(|_| {
+                            B5RelocationRejection::PrivateDescriptorEscaped { location }
+                        })
                     })
                     .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location });
             }

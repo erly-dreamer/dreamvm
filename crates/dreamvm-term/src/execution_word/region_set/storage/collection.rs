@@ -1644,6 +1644,9 @@ impl RegionSetOwner {
                 | DescriptorRecordKind::ResidentPort
                 | DescriptorRecordKind::ResidentResource
                 | DescriptorRecordKind::ResidentPid => {}
+                DescriptorRecordKind::ResidentLiteralArea => {
+                    let _ = record.literal_area();
+                }
                 DescriptorRecordKind::ResidentMagicRef => {
                     record
                         .magic_ref()
@@ -3406,6 +3409,41 @@ impl B5CollectionPlan {
                 }
                 index = end;
             }
+        }
+
+        for (index, mark) in reachability.descriptors.iter().copied().enumerate() {
+            if mark == 0 {
+                continue;
+            }
+            RegionSetOwner::visit_unread_descriptor_fields(source, index, |slot, fields| {
+                let one_based_slot = NonZeroU32::new(
+                    u32::try_from(slot + 1).map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                )
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                for (child, value) in fields.iter().copied().enumerate() {
+                    enqueue_public_literal_area_value(
+                        source,
+                        released,
+                        value,
+                        RelocationWordLocation::DescriptorChild {
+                            one_based_slot,
+                            index: child,
+                        },
+                        true,
+                        destination_space,
+                        direct_words,
+                        forwarding,
+                    )
+                    .map_err(map_fragment_relocation_rejection)?;
+                }
+                Ok(())
+            })
+            .map_err(|error| match error {
+                FragmentHeapCopyRejection::Allocation => {
+                    B5RelocationRejection::TraversalAllocationFailure
+                }
+                _ => B5RelocationRejection::CandidateReachabilityMismatch,
+            })?;
         }
 
         let mut cursor = 0;

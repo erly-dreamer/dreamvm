@@ -62,7 +62,7 @@ mod inline_exact;
 mod persistent_literal_copy;
 pub use inline_exact::{RegionSetInlineMapKey, RegionSetInlineMapQuery};
 mod map_allocation;
-pub(super) use map_allocation::{
+use map_allocation::{
     DirectHamtBuildEntry, DirectHamtNodeRef, DirectHamtPointBuild, DirectHamtPointChange,
     DirectHamtPointRoute, DirectHamtPointTerminal, DirectMapAllocationField,
     DirectMapAllocationKind, DirectMapAllocationLink, DirectMapAllocationView,
@@ -15366,7 +15366,7 @@ fn initialize_relocated_direct_space(
     let mut index = 0_usize;
     while index < live_len {
         let start = source.start(space, index)?;
-        if let Some(end) = super::collection::relocate_direct_map_allocation(
+        if let Some(end) = collection::relocate_direct_map_allocation(
             draft, source, space, index, faults, work,
         )? {
             index = end;
