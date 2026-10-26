@@ -372,6 +372,7 @@ fn fiber_receive_timeout_does_not_wait_for_the_idle_backstop() {
     let (timed_out_tx, timed_out_rx) = std::sync::mpsc::sync_channel(1);
     let (refs_tx, refs_rx) = std::sync::mpsc::sync_channel(1);
     let (slept_tx, slept_rx) = std::sync::mpsc::sync_channel(1);
+    let (timer_tx, timer_rx) = std::sync::mpsc::sync_channel(1);
     vm.node()
         .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
             assert!(
@@ -385,6 +386,14 @@ fn fiber_receive_timeout_does_not_wait_for_the_idle_backstop() {
             refs_tx.send(()).expect("test observes the selective receive deadline");
             fiber.sleep(RECEIVE_TIMEOUT);
             slept_tx.send(()).expect("test observes the sleep deadline");
+            fiber
+                .send_after(fiber.self_pid(), RECEIVE_TIMEOUT, atom("timer_message"))
+                .expect("self timer is armed");
+            assert!(matches!(
+                fiber.recv::<Atom>(),
+                Delivery::Info(value) if value == atom("timer_message")
+            ));
+            timer_tx.send(()).expect("test observes the timer delivery");
             Ok(())
         }))
         .expect("fiber starts");
@@ -398,6 +407,9 @@ fn fiber_receive_timeout_does_not_wait_for_the_idle_backstop() {
     slept_rx
         .recv_timeout(WAKE_DEADLINE)
         .expect("the fiber sleep must wake the scheduler before its idle backstop");
+    timer_rx
+        .recv_timeout(WAKE_DEADLINE)
+        .expect("the process timer must wake the scheduler before its idle backstop");
 
     drop(vm);
     drop(runtime);
