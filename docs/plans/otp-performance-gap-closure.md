@@ -75,9 +75,10 @@ remaining boundary. Large work is not a reason to substitute an easier task.
    Measure same-module lease traffic across schedulers.
 6. Remove attributed startup preparation and construction through current
    loader and persistent-value owners.
-7. Select map/literal ownership on complete update, collection and transfer
-   consumers. Compare the map directions early alongside general collection
-   work, before adding representation-specific age/custody machinery.
+7. Finish the selected map/literal ownership boundary through remaining
+   semantic consumers, exact accounting and the real young-data collector.
+   Do not add representation-specific age/custody machinery ahead of those
+   consumers.
 
 Correctness work begins at the affected boundaries: local MONITOR publication
 and logical schedule-out, compiler completion, Fiber self-call/late replies,
@@ -166,86 +167,45 @@ independent execution tier and oracle.
 
 ## Remaining data-operation work
 
-The active map/literal cut is not yet an integrated candidate. Canonical
-Fragment transport and direct/literal-area readers pass nested-map, private
-node and multi-root area-import controls. Remaining detach and binary-owner
-consumers, map/cold accounting and legacy producer deletion still need
-completion. Flat merge must retain the original right head for a left-key
-subset and co-age an equal-key literal keys tuple with an Old target.
-Queue conversion's complete-root growth and exact shared signal-cost
-settlement are implemented. The real Fiber apply and direct-kill controls
-pass; complete joined runtime qualification remains required. A settled
-Fiber retains its original BEAM task until conversion finishes.
-Permanent copy refusal must select the
-existing process terminal after lease restoration; allocation refusal remains
-retryable. Live successor accounting must retain original signal order
-without rescanning accepted lane prefixes on every adjustment slice.
-Retained message-fragment custody
-passes focused GC collection and observation controls, including unreachable
-attached direct and cold allocations. These checks do not establish
-young-only traversal or qualify the complete runtime cut.
+The joined candidate uses safe heap-owned Flat/HAMT nodes, canonical
+node-format Fragment transport and shared immutable literal Areas. Direct,
+Area and Store/Hybrid source roles use the rooted per-role schedule for bounded
+semantic map operations. Direct and Area ETF traversal binds cursors to public
+roots and publication receipts. Map updates, collection, detach/import, unread
+release and ordered queue conversion now reach the selected node and literal
+owners. Focused map, source, SDK and literal-release consumers exercise these
+paths; integrated workspace nextest and release qualification remain open.
 
 [S5](../design/s5-bounded-data-operations.md) and proposed
 [ADR 0063](../decisions/0063-bounded-data-operations.md) retain these outcomes:
 
-- Complete remaining map/list semantic consumers, decode claim/fill/publish,
+- Complete the Store-backed `RegionSetTermRef::visit_map_entries` consumer and
+  remaining map/list semantic consumers. Finish decode claim/fill/publish,
   binary part construction and inline short scans at the actual remaining
-  reduction budget. Equality and order BIFs are already synchronous; ETF
-  encoding already uses the selected movement fence and accounting owner.
-- Replace copied module and persistent-value literals with complete literal
-  areas, carrier mappings, accounting exclusion and purge/release consumers.
-  Existing literal-origin optimizations do not establish that cutover.
-- Complete OTP heap geometry with accurate shared-map and persistent-value
-  stocks, then remove Old traversal from the physical Old-preserving Minor
-  path. That path now retains the source Old buffer, stable cold slots and all
-  Old strong owners while conservatively tracing Old objects and children.
-  True young-only traversal still depends on closing its Old-to-Young writers,
-  literal-release edges and binary-vheap escalation rules.
+  reduction budget. Equality and order BIFs use synchronous paths; ETF uses its
+  selected movement fence and accounting owner.
+- Complete S5c for persistent values through the persistent-term producer,
+  carrier mapping, accounting exclusion and purge/release. Persistent-term writes
+  still copy flat values into the global binding; module-literal Areas do not
+  close this path.
+- Delete cold process HAMT and MapOrigin producer families that no admitted
+  production birth can reach. Keep the detached/table `PersistentMapStore`
+  and immutable literal Areas, and move useful semantic coverage to Direct or
+  Area roots.
+- Complete exact map/cold occupancy, shared-root debit and OTP heap geometry,
+  including shared-map and persistent-value stocks.
+- Preserve Flat merge identity for a left-key subset and co-age equal-key
+  literal key tuples with Old targets.
+- Complete young-only Minor by auditing real Old-to-Young writers, literal
+  release edges and binary-vheap escalation. Minor currently preserves the
+  original Old buffer and owners but conservatively traverses Old.
 
-Committed ordinary occupancy now serves reporting and policy through the
-existing selected-family census. Native-record admission charges retain their
-broader marked projection without leaking into ordinary stocks. Physical
-Old-buffer preservation can proceed before the complete map/literal redesign; retaining conservative Old traversal is an
-explicit intermediate boundary. Young-only Minor still needs complete strong
-Old retention, legal placement and mutation, literal release and binary-vheap
-escalation. Exclusive-unread accounting depends on shared-graph reachability
-and cannot be replaced by message receipts. Do not call a relocating literal
-exception preserving Minor. Reuse safe initialized buffers and typed cold
-records. Retired raw kernels and historical ADR exceptions grant no
-permission for new unsafe code.
-
-The active ownership cut uses safe heap-owned Flat/HAMT nodes, actual Flat
-keys tuples, typed private map links and canonical node-format Fragment
-transport. Qualified immutable literals share one published area; ordinary
-transport copies reachable allocations with one cohort-wide allocation memo.
-Complete projection, hashing, point updates, collection, detach/import and
-release consumers before removing the legacy resident map paths or ordinary
-Minor's conservative Old traversal. This implementation is not yet qualified.
-
-Module literal preparation emits the selected node format, with shared map-key
-and Flat/HAMT threshold qualification. Complete actual runtime qualification
-before treating the producer boundary as closed. Unread literal release scans whole attached
-allocations, including unreachable fields and typed area/private-map links;
-combined behavior and refusal qualification remain required. New copy fragments
-must stay with their original message through precommit capacity admission.
-The lower collector retains and remaps whole selected off-heap and signal-held
-cohorts, including unreachable allocations. Focused collection and retired-area
-copy tests qualify its receipt transaction; complete the joined runtime
-consumer before accepting it. Actual on-heap or matched-fragment incorporation
-clears their receipts. Coordinate-preserving growth keeps its layout generation;
-relocating collection advances it and publishes refreshed receipts in the same
-commit. The GC-need
-scan's process fragments and the collector's retained queued fragments have
-different source contracts. Ordered queue-mode conversion remains unfinished.
-
-The dictionary resource cut now uses one move-only bucket-root owner for
-native and interpreted processes. `put/2` builds heap-owned key/value tuples
-and collision conses, and the real bucket vector length supplies the scan
-extent retained after `erase/1`. The BIF result and changed heads share one
-fallible build cohort; native and BEAM custody move the same owner. Qualify
-the complete producer and consumer boundary with pinned-OTP BIF behavior,
-moving GC, binary/resource retention, native handoff and release accounting
-before treating this cut as complete.
+Ordinary occupancy already uses the selected-family census, but shared-map and
+cold-family accounting remains incomplete. Exclusive-unread accounting still
+depends on graph reachability and cannot be replaced by message receipts. Do
+not remove conservative Old traversal until strong Old retention, legal
+mutation, literal release and binary-vheap escalation are covered by the real
+consumers. Continue using safe initialized buffers and typed cold records.
 
 ## Startup and local costs
 

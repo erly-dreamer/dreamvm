@@ -649,12 +649,11 @@ reachability and subtract their exact difference; unread mailbox receipts
 cannot replace that query.
 
 Unread retired-literal copies retain Message placement and use a zero-free
-admission, so the copy can remain Fragment. A young Fragment Hamt may follow
-an origin token into an Old MapOrigin and the term graft can replace that old
-child with the Fragment copy. The current Minor collector retains and traces
-Old cold records implicitly. This is a known Old-to-young edge at the unread
-literal producer; the ordinary occupancy stock does not remove that traversal
-or establish young-only collection.
+admission, so the copy can remain Fragment. Minor conservatively retains and
+traces Old cold records. Young-only Minor remains open pending age audits of
+actual direct-field, NativeRecord, Fun and MatchContext grafts, plus literal-
+release and binary-vheap placement rules. Manually aged legacy descriptor
+fixtures do not establish a production Old-to-Young writer.
 
 Stopped collection receives the sealed per-root placement projection and the
 original selected carrier receipts separately. Exclusive attribution uses the
@@ -666,9 +665,12 @@ receipts publish through the original carrier seats with the collection commit.
 Focused controls cover repeated Minor, Full and Hibernate with attached tuple
 and float allocations unreachable from a message payload, followed by exact
 observation through the refreshed original carrier. Direct callers without a
-sealed placement inventory retain their supplied range exclusion. The complete
-runtime cut remains unqualified; ordered queue-mode conversion and complete
-map/cold accounting remain open.
+sealed placement inventory retain their supplied range exclusion. Ordered
+queue-mode conversion now uses its admitted Inbox marker, bounded lane scan,
+and same-owner or complete-root copy/reclassification path. Process, Scheduler,
+direct-kill and Fiber controls cover source ordering, refusal and terminal
+precedence. The integrated runtime cut and complete map/cold accounting remain
+open.
 
 The observation's young survivor length comes from the committed stock,
 including the original direct mature prefix and selected cold survivor slots.
@@ -1106,8 +1108,12 @@ capacity. Prepared imports retain Message purpose with or without an on-heap
 fit. An absent fit selects Fragment placement; it does not select Ordinary
 copying. Both the retained tail and guarded installer consume that same
 purpose. Generic Ordinary imports preserve aliases. Remaining cold families,
-trace-label literal copying outside the qualified graph, complete queue-mode
-transition behavior and physical cold-pressure admission remain unqualified.
+trace-label literal copying outside the qualified graph and physical cold-
+pressure admission remain unqualified. The queue conversion retains its
+acceptance frontier and lane cursors across bounded retries; allocation refusal
+keeps the original task, while terminal direct kill retires it before source
+mutation. Its interaction with binary-vheap pressure remains part of integrated
+qualification.
 Running PostDispatch and parked BEAM system-task collection admit the original
 pre-copy max-heap
 quantity using the same mark state and before-exclusion attribution. A refused
@@ -1318,7 +1324,7 @@ stay visible. The query does not change the original import policy receipt.
 
 Ordinary off-heap arrival already settles import credit before Inbox
 publication. The generic run-loop pressure check reads that stored policy
-counter directly. Low-minimum-binary-heap pressure timing and queue-mode
-transitions remain unqualified by these release and observation controls;
-these controls do not establish a pressure bug or select receive-time
+counter directly. These release and observation controls do not qualify
+low-minimum-binary-heap pressure timing or its interaction with queue-mode
+conversion. They do not establish a pressure bug or select receive-time
 activation.

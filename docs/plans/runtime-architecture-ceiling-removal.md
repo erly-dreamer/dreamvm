@@ -34,11 +34,12 @@ available SDK surface.
 
 ## Active shared work
 
-Remove recurring slot/call work, repeated ordinary heap censuses and inactive
-per-process storage through the existing execution and value owners. Complete
-the local request/reply transaction through its receiver fold and wake path.
-These costs affect same-pid Rust calls and native fallback as well as ordinary
-BEAM execution. The performance plan owns their priority and selection.
+Continue removing attributed slot/call work, repeated ordinary heap
+censuses and inactive per-process storage through the existing execution and
+value owners. The full S3 gen_server transaction still needs its receiver fold
+and native wake path. The typed monitored-request support is integrated. These
+costs affect same-pid Rust calls and native fallback as well as ordinary BEAM
+execution. The performance plan owns their priority and selection.
 
 Typed decoding retains nested native values and failed sources through the
 existing immutable owner. Native monitored requests use the resident
