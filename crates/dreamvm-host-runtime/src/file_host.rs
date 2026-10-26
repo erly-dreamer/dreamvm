@@ -394,6 +394,8 @@ pub struct FileDeviceDriver {
     closed: bool,
     /// One selected message retained while its receive event settles.
     pending_selected_message: Option<PendingSelectedFileDeviceMessage>,
+    /// The device whose bounded mailbox take needs another scheduler turn.
+    pending_mailbox_take: Option<DreamPid>,
     /// How to kill the tracked devices once the service is dropped.
     reaper: DeviceReaper,
 }
@@ -440,6 +442,7 @@ impl FileDeviceDriver {
             closed: false,
 
             pending_selected_message: None,
+            pending_mailbox_take: None,
             reaper,
         }
     }
@@ -505,6 +508,7 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
     }
 
     fn drive(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) -> u32 {
+        self.pending_mailbox_take = None;
         self.apply_lifecycle(context);
 
         if let Some(pending) = self.pending_selected_message.as_mut() {
@@ -552,7 +556,15 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
             loop {
                 let taken = match context.take_mailbox_message(pid) {
                     Ok(taken) => taken,
-                    Err(_) => {
+                    Err(error) => {
+                        if matches!(
+                            error,
+                            dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending
+                            )
+                        ) {
+                            self.pending_mailbox_take = Some(pid.clone());
+                        }
                         action = Some(SuffixAction::Keep);
                         return true;
                     }
@@ -585,6 +597,10 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
             true
         });
         messages
+    }
+
+    fn has_pending_mailbox_work(&self) -> bool {
+        self.pending_mailbox_take.is_some() || self.pending_selected_message.is_some()
     }
 
     fn take_pending_receive_settlement(&mut self) -> Option<SelectedFileDeviceReceiveSettlement> {

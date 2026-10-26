@@ -4405,4 +4405,11 @@ impl ProcessKernel {
         self.file_device_service = Some(service);
         progressed
     }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn file_device_mailbox_work_pending(&self) -> bool {
+        self.file_device_service
+            .as_ref()
+            .is_some_and(|service| service.has_pending_mailbox_work())
+    }
 }

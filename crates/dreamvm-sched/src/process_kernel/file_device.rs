@@ -204,6 +204,11 @@ pub trait FileDeviceServiceDriver: Send {
     /// Publish pending births and drain live device mailboxes once.
     fn drive(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) -> u32;
 
+    /// Whether an accepted mailbox operation needs another bounded pass.
+    fn has_pending_mailbox_work(&self) -> bool {
+        false
+    }
+
     /// Move pending selected receive settlement to the scheduler owner.
     fn take_pending_receive_settlement(&mut self) -> Option<SelectedFileDeviceReceiveSettlement> {
         None
