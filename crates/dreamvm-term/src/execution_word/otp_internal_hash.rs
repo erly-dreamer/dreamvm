@@ -25,6 +25,142 @@ use super::persistent_map_store::{
     SemanticScalar, SemanticValue, copy_semantic_binary,
 };
 
+/// A checked route into one immutable Store's actual HAMT. The map object
+/// remains the source authority; no Store pointer is kept in a work task.
+#[derive(Clone, Copy)]
+pub(super) struct OtpMapHashPath {
+    packed: u64,
+    depth: u8,
+}
+
+impl OtpMapHashPath {
+    pub(super) const ROOT: Self = Self {
+        packed: 0,
+        depth: 0,
+    };
+
+    fn child(self, index: usize) -> Result<Self, PersistentMapRejection> {
+        if index >= 16 || self.depth >= 16 {
+            return Err(PersistentMapRejection::InvalidHamtInvariant {
+                message: "OTP hash child path exceeds a 64-bit HAMT",
+            });
+        }
+        Ok(Self {
+            packed: self.packed | ((index as u64) << (u32::from(self.depth) * 4)),
+            depth: self.depth + 1,
+        })
+    }
+
+    fn resolve<'source>(
+        self,
+        root: OtpHamtHashNode<'source, PersistentRoot, PersistentRoot>,
+    ) -> Result<OtpHamtHashNode<'source, PersistentRoot, PersistentRoot>, PersistentMapRejection>
+    {
+        let mut node = root;
+        for level in 0..self.depth {
+            let index = ((self.packed >> (u32::from(level) * 4)) & 15) as usize;
+            let Some(OtpHamtHashChild::Node(child)) = node.child(index) else {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            };
+            node = child;
+        }
+        Ok(node)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OtpHashEntryRole {
+    Key,
+    Value,
+}
+
+/// Deferred source position, never a borrowed value from the current loan.
+pub(super) enum OtpHashValueLocation<Object> {
+    Field {
+        object: Object,
+        index: usize,
+    },
+    StoreEntry {
+        map: Object,
+        path: OtpMapHashPath,
+        index: usize,
+        role: OtpHashEntryRole,
+    },
+    ResidentEntry {
+        node: ResidentMapHashNode<Object>,
+        index: usize,
+        role: OtpHashEntryRole,
+    },
+}
+
+/// One event in OTP's continuous alpha/beta/ticks stream. The original
+/// semantic workspace retains these tasks across refused bulk publication.
+pub(super) enum OtpHashTask<Object> {
+    Value(OtpHashValueLocation<Object>),
+    ExitObject(Object),
+    CdrMarker,
+    StoreNode {
+        map: Object,
+        path: OtpMapHashPath,
+    },
+    ResidentNode(ResidentMapHashNode<Object>),
+    StoreCollisionEntry {
+        map: Object,
+        path: OtpMapHashPath,
+        index: usize,
+    },
+    ResidentCollisionEntry {
+        node: ResidentMapHashNode<Object>,
+        index: usize,
+    },
+}
+
+fn otp_hash_store_node<'source, Source: ExactMapKeySemanticSource>(
+    source: &'source Source,
+    map: Source::Object,
+    path: OtpMapHashPath,
+) -> Result<OtpHamtHashNode<'source, PersistentRoot, PersistentRoot>, PersistentMapRejection> {
+    let root = source
+        .map_hash_node(map)?
+        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+    path.resolve(root)
+}
+
+fn otp_hash_value_at<'source, Source: ExactMapKeySemanticSource>(
+    source: &'source Source,
+    location: &OtpHashValueLocation<Source::Object>,
+) -> Result<SemanticValue<'source, Source::Object>, PersistentMapRejection> {
+    match location {
+        OtpHashValueLocation::Field { object, index } => source.object_field_value(*object, *index),
+        OtpHashValueLocation::StoreEntry {
+            map,
+            path,
+            index,
+            role,
+        } => {
+            let node = otp_hash_store_node(source, *map, *path)?;
+            let Some(OtpHamtHashChild::Entry(entry)) = node.child(*index) else {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            };
+            source.map_hash_entry_value(match role {
+                OtpHashEntryRole::Key => entry.key(),
+                OtpHashEntryRole::Value => entry.value(),
+            })
+        }
+        OtpHashValueLocation::ResidentEntry { node, index, role } => {
+            let ResidentMapHashChild::Entry { key, value } =
+                source.resident_map_hash_child(*node, *index)?
+            else {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            };
+            Ok(match role {
+                OtpHashEntryRole::Key => key,
+                OtpHashEntryRole::Value => value,
+            })
+        }
+    }
+}
+
 pub(crate) const IHASH_C1: u64 = 0x87c3_7b91_1142_53d5;
 pub(crate) const IHASH_C2: u64 = 0x4cf5_ad43_2745_937f;
 
