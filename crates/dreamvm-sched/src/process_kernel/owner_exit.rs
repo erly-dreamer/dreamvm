@@ -2361,6 +2361,51 @@ pub(crate) enum ClaimedSelectedOwnerExitAdvance {
     Contained,
 }
 
+/// Mark a rejected selected terminal for containment and report whether its
+/// current claim can safely make the immediate retry. A failed detach keeps
+/// its cancellation on the claim until the RunLease is released, so that case
+/// must repark and retry from a fresh claim.
+pub(crate) fn arm_claimed_owner_exit_containment_retry(
+    claim: &mut PendingSelectedOwnerExitClaim<'_>,
+    disposition: SelectedOwnerExitPrepareDisposition,
+) -> bool {
+    if !matches!(
+        disposition,
+        SelectedOwnerExitPrepareDisposition::Capacity
+            | SelectedOwnerExitPrepareDisposition::Invariant
+    ) {
+        return false;
+    }
+    match claim
+        .work
+        .as_mut()
+        .expect("a rejected selected claim retains its pending purpose")
+    {
+        ClaimedSelectedOwnerExitWork::Prepare {
+            selected,
+            containment,
+            ..
+        } => {
+            *containment = true;
+            selected
+                .as_mut()
+                .expect("containment retains its selected terminal")
+                .replace_reason(ExitReason::SystemLimit);
+        }
+        ClaimedSelectedOwnerExitWork::LivePanic {
+            selected, payload, ..
+        } => {
+            payload.require_containment();
+            selected
+                .as_mut()
+                .expect("containment retains its selected terminal")
+                .replace_reason(ExitReason::SystemLimit);
+        }
+        _ => unreachable!("only selected preparation can enter containment"),
+    }
+    claim.detach_retirement.is_none()
+}
+
 /// Advance cold-storage admission without withdrawing a terminal input first.
 /// The armed canonical claim restores its original phase and root on refusal.
 pub(crate) fn admit_pending_terminal_cleanup(

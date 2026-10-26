@@ -3391,53 +3391,25 @@ impl ProcessKernel {
                         disposition,
                         SelectedOwnerExitPrepareDisposition::Capacity
                             | SelectedOwnerExitPrepareDisposition::Invariant
-                    ) {
-                        match claim
-                            .work
-                            .as_mut()
-                            .expect("containment retains its selected seed")
-                        {
-                            ClaimedSelectedOwnerExitWork::Prepare {
-                                selected,
-                                containment,
-                                ..
-                            } => {
-                                *containment = true;
-                                selected
-                                    .as_mut()
-                                    .expect("containment retains its exact selected terminal")
-                                    .replace_reason(ExitReason::SystemLimit);
+                    ) && arm_claimed_owner_exit_containment_retry(&mut claim, disposition)
+                    {
+                        match advance_claimed_selected_owner_exit(
+                            &mut self.state,
+                            &mut self.host_attachments,
+                            &mut self.fibers,
+                            &mut claim,
+                            true,
+                        ) {
+                            ClaimedSelectedOwnerExitAdvance::Prepared
+                            | ClaimedSelectedOwnerExitAdvance::Contained => {
+                                return Some(PendingSelectedOwnerExitDrive::Contained(
+                                    claim.commit_prepared(),
+                                ));
                             }
-                            ClaimedSelectedOwnerExitWork::LivePanic {
-                                selected, payload, ..
-                            } => {
-                                payload.require_containment();
-                                selected
-                                    .as_mut()
-                                    .expect("containment retains its exact selected terminal")
-                                    .replace_reason(ExitReason::SystemLimit);
+                            ClaimedSelectedOwnerExitAdvance::Deferred => {
+                                unreachable!("forced containment cannot defer")
                             }
-                            _ => unreachable!("containment retains selected work"),
-                        }
-                        if claim.detach_retirement.is_none() {
-                            match advance_claimed_selected_owner_exit(
-                                &mut self.state,
-                                &mut self.host_attachments,
-                                &mut self.fibers,
-                                &mut claim,
-                                true,
-                            ) {
-                                ClaimedSelectedOwnerExitAdvance::Prepared
-                                | ClaimedSelectedOwnerExitAdvance::Contained => {
-                                    return Some(PendingSelectedOwnerExitDrive::Contained(
-                                        claim.commit_prepared(),
-                                    ));
-                                }
-                                ClaimedSelectedOwnerExitAdvance::Deferred => {
-                                    unreachable!("forced containment cannot defer")
-                                }
-                                ClaimedSelectedOwnerExitAdvance::Rejected(_) => {}
-                            }
+                            ClaimedSelectedOwnerExitAdvance::Rejected(_) => {}
                         }
                     }
                     let next_attempt = attempt.saturating_add(1);
@@ -3710,53 +3682,26 @@ impl ProcessKernel {
                         | Some(ClaimedSelectedOwnerExitWork::LivePanic { attempt, .. }) => *attempt,
                         _ => unreachable!("rejected native fanout retains selected work"),
                     };
-                    if disposition != SelectedOwnerExitPrepareDisposition::Retry {
-                        match claim
-                            .work
-                            .as_mut()
-                            .expect("native containment retains selected work")
-                        {
-                            ClaimedSelectedOwnerExitWork::Prepare {
-                                selected,
-                                containment,
-                                ..
-                            } => {
-                                *containment = true;
-                                selected
-                                    .as_mut()
-                                    .expect("native containment retains its selected terminal")
-                                    .replace_reason(ExitReason::SystemLimit);
+                    if disposition != SelectedOwnerExitPrepareDisposition::Retry
+                        && arm_claimed_owner_exit_containment_retry(&mut claim, disposition)
+                    {
+                        match advance_claimed_selected_owner_exit(
+                            &mut self.state,
+                            &mut self.host_attachments,
+                            &mut self.fibers,
+                            &mut claim,
+                            true,
+                        ) {
+                            ClaimedSelectedOwnerExitAdvance::Prepared
+                            | ClaimedSelectedOwnerExitAdvance::Contained => {
+                                return Some(PendingSelectedOwnerExitDrive::Contained(
+                                    claim.commit_prepared(),
+                                ));
                             }
-                            ClaimedSelectedOwnerExitWork::LivePanic {
-                                selected, payload, ..
-                            } => {
-                                payload.require_containment();
-                                selected
-                                    .as_mut()
-                                    .expect("native containment retains its selected terminal")
-                                    .replace_reason(ExitReason::SystemLimit);
+                            ClaimedSelectedOwnerExitAdvance::Deferred => {
+                                unreachable!("native containment cannot defer")
                             }
-                            _ => unreachable!("native containment retains selected work"),
-                        }
-                        if claim.detach_retirement.is_none() {
-                            match advance_claimed_selected_owner_exit(
-                                &mut self.state,
-                                &mut self.host_attachments,
-                                &mut self.fibers,
-                                &mut claim,
-                                true,
-                            ) {
-                                ClaimedSelectedOwnerExitAdvance::Prepared
-                                | ClaimedSelectedOwnerExitAdvance::Contained => {
-                                    return Some(PendingSelectedOwnerExitDrive::Contained(
-                                        claim.commit_prepared(),
-                                    ));
-                                }
-                                ClaimedSelectedOwnerExitAdvance::Deferred => {
-                                    unreachable!("native containment cannot defer")
-                                }
-                                ClaimedSelectedOwnerExitAdvance::Rejected(_) => {}
-                            }
+                            ClaimedSelectedOwnerExitAdvance::Rejected(_) => {}
                         }
                     }
                     let next_attempt = attempt.saturating_add(1);

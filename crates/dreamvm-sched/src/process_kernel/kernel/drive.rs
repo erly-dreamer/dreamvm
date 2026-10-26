@@ -574,20 +574,10 @@ impl ProcessKernel {
                         | SelectedOwnerExitPrepareDisposition::Invariant
                 )
             ) {
-                let Some(ClaimedSelectedOwnerExitWork::Prepare {
-                    selected,
-                    containment,
-                    ..
-                }) = claim.work.as_mut()
-                else {
-                    unreachable!("active containment retains its selected source")
+                let ClaimedSelectedOwnerExitAdvance::Rejected(disposition) = &advance else {
+                    unreachable!("the selected exit was rejected")
                 };
-                selected
-                    .as_mut()
-                    .expect("active containment retains its selected terminal")
-                    .replace_reason(ExitReason::SystemLimit);
-                *containment = true;
-                if claim.detach_retirement.is_none() {
+                if arm_claimed_owner_exit_containment_retry(&mut claim, *disposition) {
                     advance = advance_claimed_selected_owner_exit(
                         state,
                         host_attachments,

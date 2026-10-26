@@ -2797,6 +2797,96 @@ fn terminal_cleanup_refusal_retains_inputs_until_once_only_close() {
 
 #[cfg(feature = "beam")]
 #[test]
+fn owner_exit_invariant_with_detach_cancellation_retries_from_fresh_claim() {
+    let mut kernel = claimed_kernel();
+    let pid = kernel.spawn_resident(SpawnOpts::default());
+
+    // A valid first root followed by a non-value exercises failure after the
+    // bounded cohort session starts and leaves its cancellation in custody.
+    let term_lease = kernel.state.term_domain_lease();
+    let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(term_lease).unwrap();
+    let proof = dreamvm_term::execution_word_proof();
+    let roots = [proof.small(19).unwrap(), proof.non_value()];
+    let mut cancellation = None;
+    let failed = source_heap.with_term_scope(|mut scope| {
+        scope.detach_owned_term_cohort(term_lease, &roots, &mut cancellation)
+    });
+    assert!(failed.result.is_err());
+    let cancellation = cancellation.expect("partial cohort preparation retains custody");
+
+    let mut selected = match kernel
+        .select_resident_exit(&pid, ExitReason::Normal)
+        .unwrap()
+    {
+        ResidentTerminalStart::Ready(selected) => selected,
+        _ => panic!("the resident selects one retryable terminal"),
+    };
+    let retry = selected
+        .retry
+        .take()
+        .expect("the selected terminal retains its retry reservation");
+    let lease = kernel
+        .residents
+        .lease_pid(&pid)
+        .unwrap()
+        .expect("the selected owner remains leaseable before close preparation");
+    let mut claim = PendingSelectedOwnerExitClaim {
+        lease: Some(lease),
+        pending: None,
+        reason: None,
+        work: Some(ClaimedSelectedOwnerExitWork::LivePanic {
+            selected: Some(selected),
+            payload: LivePanicOwnerExitPayload::Owned {
+                reason: Some(OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                    "panic_reason",
+                ))),
+                containment: false,
+            },
+            attempt: 0,
+            retry_not_before_ms: 0,
+        }),
+        retry: Some(retry),
+        post_close: None,
+        post_prepared: None,
+        detach_retirement: Some(cancellation),
+        native_apply_ack: None,
+    };
+
+    assert!(!arm_claimed_owner_exit_containment_retry(
+        &mut claim,
+        SelectedOwnerExitPrepareDisposition::Invariant,
+    ));
+    assert!(matches!(
+        claim.work.as_ref(),
+        Some(ClaimedSelectedOwnerExitWork::LivePanic {
+            payload: LivePanicOwnerExitPayload::Owned {
+                containment: true,
+                ..
+            },
+            ..
+        })
+    ));
+    assert!(claim.detach_retirement.is_some());
+
+    claim.repark_selected(1, 0);
+    drop(claim);
+    drop(source_heap);
+    assert_eq!(kernel.pending_owner_exit_retry_len(), 1);
+    assert!(kernel.resident_is_alive(&pid));
+
+    let due = kernel.pending_owner_exit_retry_deadline().unwrap();
+    let prepared = match kernel.drive_due_pending_owner_exit(due) {
+        Some(PendingSelectedOwnerExitDrive::Prepared(prepared))
+        | Some(PendingSelectedOwnerExitDrive::Contained(prepared)) => prepared,
+        _ => panic!("the fresh claim advances retained containment without reusing its sink"),
+    };
+    kernel.finish_prepared_selected_resident_terminal(prepared);
+    assert!(!kernel.resident_is_alive(&pid));
+    assert_eq!(kernel.pending_owner_exit_retry_len(), 0);
+}
+
+#[cfg(feature = "beam")]
+#[test]
 fn selected_receive_trace_settles_before_first_terminal_and_retires_callback() {
     use dreamvm_process::ResidentSeqTraceReceiveRecipe;
     use dreamvm_trace::message::TraceTimestampSnapshot;
