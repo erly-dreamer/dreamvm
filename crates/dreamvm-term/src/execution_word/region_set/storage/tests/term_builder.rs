@@ -5078,53 +5078,136 @@ fn canonical_large_map_build_hashes_nested_keys_through_its_output_routes() {
     let budget = CanonicalMapBuildBudget::new(64, 4096, usize::MAX, 1 << 20);
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let mut inner = Vec::new();
-        for key in 0..33 { inner.push((builder.small(key)?, builder.small(key + 100)?)); }
+        for key in 0..33 {
+            inner.push((builder.small(key)?, builder.small(key + 100)?));
+        }
         let inner = builder.canonical_map(&inner, budget)?;
         let mut outer = Vec::new();
-        for key in 0..32 { outer.push((builder.small(key)?, builder.small(key + 200)?)); }
+        for key in 0..32 {
+            outer.push((builder.small(key)?, builder.small(key + 200)?));
+        }
         outer.push((inner, builder.small(777)?));
         let outer = builder.canonical_map(&outer, budget)?;
         builder.select_result(outer)
-    }).unwrap();
-    assert_eq!(plan.nodes.iter().filter(|node| matches!(node, TermBuildNode::HamtMap { .. })).count(), 2);
+    })
+    .unwrap();
+    assert_eq!(
+        plan.nodes
+            .iter()
+            .filter(|node| matches!(node, TermBuildNode::HamtMap { .. }))
+            .count(),
+        2
+    );
     assert!(!plan.direct_private_starts.is_empty());
-    let plan = plan.prepare_same_vm_process_term_build(
-        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
-    ).unwrap();
+    let plan = plan
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let commit = owner.install_prepared_term_build(&domain.lease, Box::new([]),
-        RegionSetFragmentInstallVHeapBase::default(), plan).unwrap();
-    let inner = PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(Arc::new(
-        PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), (0..33)
-            .map(|key| (persistent_small(key), persistent_small(key + 100))).collect()).unwrap(),
-    )));
-    let expected = PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(Arc::new(
-        PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), (0..32)
-            .map(|key| (persistent_small(key), persistent_small(key + 200)))
-            .chain([(inner, persistent_small(777))]).collect()).unwrap(),
-    )));
+    let commit = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    let inner =
+        PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                (0..33)
+                    .map(|key| (persistent_small(key), persistent_small(key + 100)))
+                    .collect(),
+            )
+            .unwrap(),
+        )));
+    let expected =
+        PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                (0..32)
+                    .map(|key| (persistent_small(key), persistent_small(key + 200)))
+                    .chain([(inner, persistent_small(777))])
+                    .collect(),
+            )
+            .unwrap(),
+        )));
     let hash_source = PersistentMapStore::new_dynamic(domain.vm.clone());
     let expected_hash = hash_source.map_update_hash_for_test(&expected).unwrap();
-    assert_eq!(owner.with_owner_term_ref(commit.exported_root, |term| term.exact_hash().unwrap()).unwrap(), expected_hash);
+    assert_eq!(
+        owner
+            .with_owner_term_ref(commit.exported_root, |term| term.exact_hash().unwrap())
+            .unwrap(),
+        expected_hash
+    );
     let before_copy = owner_projection_state(&owner);
-    let mut receiver = RegionSetOwner::build(&domain.lease, FreshB5Input {
-        young: direct_input_with_capacity(0, 4096, DirectStartShape::Boxed),
-        old: FreshDirectInput::empty(), resident_descriptors: Box::new([]),
-        hamt_descriptors: Box::new([]), descriptor_capacity: 0,
-    }).unwrap();
-    let copied = receiver.try_copy_resident_graph_from(&owner, &domain.lease,
-        &[commit.exported_root], RegionSetFragmentInstallVHeapBase::default()).unwrap()
+    let mut receiver = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(0, 4096, DirectStartShape::Boxed),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let copied = receiver
+        .try_copy_resident_graph_from(
+            &owner,
+            &domain.lease,
+            &[commit.exported_root],
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
         .expect("the receiver has room for the actual HAMT output graph");
     assert_eq!(owner_projection_state(&owner), before_copy);
-    assert_eq!(receiver.map_update_direct_hamt_shape(copied.exported_root).unwrap().unwrap().1, 33);
-    assert_eq!(receiver.with_owner_term_ref(copied.exported_root, |term| term.exact_hash().unwrap()).unwrap(), expected_hash);
+    assert_eq!(
+        receiver
+            .map_update_direct_hamt_shape(copied.exported_root)
+            .unwrap()
+            .unwrap()
+            .1,
+        33
+    );
+    assert_eq!(
+        receiver
+            .with_owner_term_ref(copied.exported_root, |term| term.exact_hash().unwrap())
+            .unwrap(),
+        expected_hash
+    );
     receiver.close();
-    let detached = owner.detach_fragment_root_batch(&domain.lease, &[commit.exported_root]).unwrap();
-    let actual = PersistentRoot::from_fragment_group(detached.fragment.into_shared().unwrap().publish_roots().unwrap(), 0).unwrap();
-    let table = PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(),
-        vec![(expected, persistent_small(999))]).unwrap();
-    assert_eq!(table.lookup_root(&actual).unwrap().unwrap().as_inline().unwrap().as_small(), Some(999));
+    let detached = owner
+        .detach_fragment_root_batch(&domain.lease, &[commit.exported_root])
+        .unwrap();
+    let actual = PersistentRoot::from_fragment_group(
+        detached
+            .fragment
+            .into_shared()
+            .unwrap()
+            .publish_roots()
+            .unwrap(),
+        0,
+    )
+    .unwrap();
+    let table = PersistentMapStore::from_hamt_pairs_last_wins(
+        domain.vm.clone(),
+        vec![(expected, persistent_small(999))],
+    )
+    .unwrap();
+    assert_eq!(
+        table
+            .lookup_root(&actual)
+            .unwrap()
+            .unwrap()
+            .as_inline()
+            .unwrap()
+            .as_small(),
+        Some(999)
+    );
     owner.close();
 }
 
@@ -5132,26 +5215,42 @@ fn canonical_large_map_build_hashes_nested_keys_through_its_output_routes() {
 fn selected_large_map_build_yields_inside_hashes_and_route_placement() {
     let mut session = SelectedTermBuildSession::new();
     for key in (0..40).rev() {
-        session.apply_bounded(SelectedTermBuildStep::Small(key), 1).unwrap();
-        session.apply_bounded(SelectedTermBuildStep::Small(key + 100), 1).unwrap();
+        session
+            .apply_bounded(SelectedTermBuildStep::Small(key), 1)
+            .unwrap();
+        session
+            .apply_bounded(SelectedTermBuildStep::Small(key + 100), 1)
+            .unwrap();
     }
     let mut saw_hash = false;
     let mut saw_route = false;
     loop {
-        let progress = session.apply_bounded(SelectedTermBuildStep::Map { pair_count: 40,
-            budget: CanonicalMapBuildBudget::new(64, 4096, usize::MAX, 1 << 20) }, 1).unwrap();
+        let progress = session
+            .apply_bounded(
+                SelectedTermBuildStep::Map {
+                    pair_count: 40,
+                    budget: CanonicalMapBuildBudget::new(64, 4096, usize::MAX, 1 << 20),
+                },
+                1,
+            )
+            .unwrap();
         if let Some(SelectedTermBuildPending::MapSort(sort)) = &session.pending {
             saw_hash |= matches!(sort.phase, SelectedTermBuildMapPhase::Hash { .. });
             saw_route |= matches!(sort.phase, SelectedTermBuildMapPhase::Route { .. });
         }
         match progress {
             SelectedTermBuildProgress::Pending { work } => assert_eq!(work, 1),
-            SelectedTermBuildProgress::Complete { work } => { assert_eq!(work, 1); break; }
+            SelectedTermBuildProgress::Complete { work } => {
+                assert_eq!(work, 1);
+                break;
+            }
         }
     }
     assert!(saw_hash && saw_route);
     let plan = session.finish().unwrap();
-    let TermBuildValue::Node(map) = plan.values[plan.root] else { panic!("a map has a node"); };
+    let TermBuildValue::Node(map) = plan.values[plan.root] else {
+        panic!("a map has a node");
+    };
     assert!(matches!(plan.nodes[map], TermBuildNode::HamtMap { .. }));
     assert!(!plan.direct_private_starts.is_empty());
 }

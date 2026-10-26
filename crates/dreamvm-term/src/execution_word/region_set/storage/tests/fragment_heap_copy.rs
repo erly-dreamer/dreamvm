@@ -3674,42 +3674,42 @@ fn fragment_heap_copy_hashes_nested_raw_hamt_key_through_its_typed_nodes() {
         .unwrap();
 
     for shape in [FragmentObjectShape::FlatMap, FragmentObjectShape::HamtMap] {
-    let (fragment, probe) = fragments.sealed_flat_map_with_map_key(shape, &inner, &outer);
-    let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let transit = owner
-        .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
-        .unwrap();
-    let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
-        Ok(success) => success,
-        Err(failure) => panic!("nested raw HAMT copy failed: {:?}", failure.rejection),
-    };
-    assert!(probe.upgrade().is_none());
-    let map = success.exported_roots[0];
-    let mut nested_hash = None;
-    let copied_hash = success
-        .owner
-        .with_owner_term_ref(map, |term| {
-            assert_eq!(
-                term.visit_map_entries(|key, value| {
-                    if matches!(key.class().unwrap(), LexicalTermClass::Map { pairs: 64 }) {
-                        assert_eq!(value.as_small().unwrap(), 777);
-                        nested_hash = Some(key.exact_hash().unwrap());
-                    }
-                    true
-                })
-                .unwrap(),
-                Some(33)
-            );
-            term.exact_hash().unwrap()
-        })
-        .unwrap();
-    assert!(
-        nested_hash.is_some(),
-        "the copied map retains its nested key"
-    );
-    assert_eq!(nested_hash, Some(expected_inner_hash));
-    assert_eq!(copied_hash, expected_hash);
-    success.owner.close();
+        let (fragment, probe) = fragments.sealed_flat_map_with_map_key(shape, &inner, &outer);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
+            Ok(success) => success,
+            Err(failure) => panic!("nested raw HAMT copy failed: {:?}", failure.rejection),
+        };
+        assert!(probe.upgrade().is_none());
+        let map = success.exported_roots[0];
+        let mut nested_hash = None;
+        let copied_hash = success
+            .owner
+            .with_owner_term_ref(map, |term| {
+                assert_eq!(
+                    term.visit_map_entries(|key, value| {
+                        if matches!(key.class().unwrap(), LexicalTermClass::Map { pairs: 64 }) {
+                            assert_eq!(value.as_small().unwrap(), 777);
+                            nested_hash = Some(key.exact_hash().unwrap());
+                        }
+                        true
+                    })
+                    .unwrap(),
+                    Some(33)
+                );
+                term.exact_hash().unwrap()
+            })
+            .unwrap();
+        assert!(
+            nested_hash.is_some(),
+            "the copied map retains its nested key"
+        );
+        assert_eq!(nested_hash, Some(expected_inner_hash));
+        assert_eq!(copied_hash, expected_hash);
+        success.owner.close();
     }
 }
 
@@ -3749,7 +3749,10 @@ fn fragment_heap_copy_rebuilds_and_retires_ten_thousand_nested_structural_maps()
         let view = DirectMapAllocationView::at(&source, space, start)
             .unwrap()
             .expect("the nested map root is a checked direct allocation");
-        assert_eq!(view.kind(), DirectMapAllocationKind::FlatMap { pair_count: 1 });
+        assert_eq!(
+            view.kind(),
+            DirectMapAllocationKind::FlatMap { pair_count: 1 }
+        );
         assert!(!view.is_private());
 
         let descriptor = LiveB5Source::open(&success.owner).unwrap().descriptor;

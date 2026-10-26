@@ -1230,7 +1230,10 @@ impl RegionSetOwner {
             young_end,
             cold_end,
             words,
-            starts: PreparedTermTailStarts::Fragment { shapes: &plan.direct_starts, private_map_starts: &plan.direct_private_starts },
+            starts: PreparedTermTailStarts::Fragment {
+                shapes: &plan.direct_starts,
+                private_map_starts: &plan.direct_private_starts,
+            },
             records,
         });
         let cohort_outputs = plan.cohort_outputs.take().and_then(|outputs| outputs.words);
@@ -1375,7 +1378,7 @@ impl RegionSetOwner {
                 TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
                 | TermBuildNode::FlatMap { .. }
-                        | TermBuildNode::HamtMap { .. }
+                | TermBuildNode::HamtMap { .. }
                 | TermBuildNode::BinaryView { .. }
                 | TermBuildNode::Binary {
                     payload: Some(TermBuildBinaryPayload::Inline(_)),
@@ -1740,14 +1743,29 @@ impl RegionSetOwner {
                     None
                 }
                 TermBuildNode::HamtMap { children, route } => {
-                    let TermBuildNodePlacement::Direct { offset, kind: DirectKind::Boxed } = *placement else {
+                    let TermBuildNodePlacement::Direct {
+                        offset,
+                        kind: DirectKind::Boxed,
+                    } = *placement
+                    else {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     };
                     if offset.checked_sub(route.head_offset()) != Some(words.len()) {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
-                    let build = prepare_term_build_hamt_words(source, source.core, plan, roots, imported_roots, children, route,
-                        descriptor.young_len, descriptor.cold_len, offset, &mut work)?;
+                    let build = prepare_term_build_hamt_words(
+                        source,
+                        source.core,
+                        plan,
+                        roots,
+                        imported_roots,
+                        children,
+                        route,
+                        descriptor.young_len,
+                        descriptor.cold_len,
+                        offset,
+                        &mut work,
+                    )?;
                     words.extend(build.words);
                     None
                 }

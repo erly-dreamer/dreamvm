@@ -472,8 +472,9 @@ fn append_copied_map_graph(
                 value: copied_map_field_word(plans, *value, destination)?,
             });
         }
-        let build = map_allocation::build_direct_hamt_layout(destination, graph.base, &entries, route)
-            .map_err(map_fragment_relocation_rejection)?;
+        let build =
+            map_allocation::build_direct_hamt_layout(destination, graph.base, &entries, route)
+                .map_err(map_fragment_relocation_rejection)?;
         let expected_root = ExecutionWord::direct(
             destination_direct_pointer(destination, DirectSpace::Young, graph.root_index)
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?,
@@ -3909,11 +3910,15 @@ impl RegionSetOwner {
                 let additional_base = starts.len();
                 starts.extend_from_slice(&plan.direct_starts);
                 let mut private_map_starts = private_map_starts.into_vec();
-                private_map_starts.try_reserve_exact(plan.direct_private_starts.len())
+                private_map_starts
+                    .try_reserve_exact(plan.direct_private_starts.len())
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                 for offset in plan.direct_private_starts.iter().copied() {
-                    private_map_starts.push(additional_base.checked_add(offset)
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?);
+                    private_map_starts.push(
+                        additional_base
+                            .checked_add(offset)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                    );
                 }
                 let private_count = private_map_starts.len();
                 let private_map_starts = finish_exact_box(private_map_starts, private_count)

@@ -285,7 +285,14 @@ fn expand_direct_map(
         | DirectMapAllocationKind::Collision { .. } => return Ok(None),
     };
     if pair_count > PERSISTENT_FLAT_MAP_LIMIT {
-        return super::message_flat_map::expand_flat_map(reader, word, allocator, values, work, reuse_literal);
+        return super::message_flat_map::expand_flat_map(
+            reader,
+            word,
+            allocator,
+            values,
+            work,
+            reuse_literal,
+        );
     }
     let child_count = pair_count
         .checked_mul(2)
@@ -1228,25 +1235,37 @@ fn expand_message_graph(
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         if let TermBuildNode::HamtMap { route, .. } = &node {
             let base = starts.len();
-            starts.try_reserve(route.physical_words()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            starts
+                .try_reserve(route.physical_words())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
             starts.resize(base + route.physical_words(), DirectStartShape::Interior);
-            private_starts.try_reserve(route.starts().len() - 1).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            private_starts
+                .try_reserve(route.starts().len() - 1)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
             for start in route.starts() {
-                let offset = base.checked_add(start.offset).ok_or(RegionSetTermBuildRejection::Capacity)?;
-                starts[offset] = if start.shape == FragmentObjectShape::Cons { DirectStartShape::Cons } else { DirectStartShape::Boxed };
-                if start.private { private_starts.push(offset); }
+                let offset = base
+                    .checked_add(start.offset)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                starts[offset] = if start.shape == FragmentObjectShape::Cons {
+                    DirectStartShape::Cons
+                } else {
+                    DirectStartShape::Boxed
+                };
+                if start.private {
+                    private_starts.push(offset);
+                }
             }
         } else {
-        for (shape, words) in node.selected_seal_direct_shapes()? {
-            if words == 0 {
-                continue;
+            for (shape, words) in node.selected_seal_direct_shapes()? {
+                if words == 0 {
+                    continue;
+                }
+                starts
+                    .try_reserve(words)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                starts.push(shape);
+                starts.extend(core::iter::repeat_n(DirectStartShape::Interior, words - 1));
             }
-            starts
-                .try_reserve(words)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            starts.push(shape);
-            starts.extend(core::iter::repeat_n(DirectStartShape::Interior, words - 1));
-        }
         }
         reserve_one(&mut nodes)?;
         reserve_one(&mut placements)?;

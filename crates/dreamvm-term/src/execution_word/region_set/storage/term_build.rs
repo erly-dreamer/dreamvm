@@ -2033,7 +2033,7 @@ impl<'build> TermBuilder<'build> {
             children.push(pairs[pair].0.value);
             children.push(pairs[pair].1.value);
         }
-        self.canonical_map_from_prepared_children(children, budget.semantic_workspace_bytes)
+        self.canonical_map_from_prepared_children(children, budget)
     }
 
     fn check_canonical_map_budget(
@@ -2119,28 +2119,22 @@ impl<'build> TermBuilder<'build> {
     fn canonical_map_from_prepared_children(
         &mut self,
         children: BuildVec<usize>,
-        semantic_workspace_bytes: usize,
+        budget: CanonicalMapBuildBudget,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let child_count = children.len();
         if !child_count.is_multiple_of(2) {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
         let route = if child_count / 2 > PERSISTENT_FLAT_MAP_LIMIT {
-            let mut entries = Vec::new();
-            entries.try_reserve_exact(child_count / 2)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            for pair in children.chunks_exact(2) {
-                let source = TermBuildSemanticSource { values: &self.values, nodes: &self.nodes, root: pair[0] };
-                let operation = PreparedSemanticOperation::try_prepare_with_limit(
-                    |_budget| Ok(source),
-                    semantic_workspace_bytes,
-                ).map_err(map_term_build_semantic_rejection)?;
-                let hash = semantic_hash_prepared_operation(&operation)
-                    .map_err(map_term_build_semantic_rejection)?.0;
-                entries.push(DirectHamtBuildEntry { hash: MapKeyHash64::from_raw(hash), key: ExecutionWord::nil(), value: ExecutionWord::nil() });
+            let mut preparation = TermBuildMapRoutePreparation::new(child_count / 2, budget)?;
+            loop {
+                if let (Some(route), _) = preparation.advance(self, &children, usize::MAX)? {
+                    break Some(route);
+                }
             }
-            Some(prepare_direct_hamt_route(&entries).map_err(map_term_build_relocation_rejection)?)
-        } else { None };
+        } else {
+            None
+        };
         self.canonical_map_from_routed_children(children, route)
     }
 
@@ -2162,7 +2156,10 @@ impl<'build> TermBuilder<'build> {
         let node = self.nodes.len();
         self.nodes.push(match route {
             Some(route) => TermBuildNode::HamtMap { children, route },
-            None => TermBuildNode::FlatMap { pair_count: child_count / 2, children },
+            None => TermBuildNode::FlatMap {
+                pair_count: child_count / 2,
+                children,
+            },
         });
         let value = self.values.len();
         self.values.push(TermBuildValue::Node(node));
@@ -2219,7 +2216,10 @@ impl<'build> TermBuilder<'build> {
             .try_reserve(1)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let node = self.nodes.len();
-        self.nodes.push(TermBuildNode::FlatMap { pair_count: pairs.len(), children });
+        self.nodes.push(TermBuildNode::FlatMap {
+            pair_count: pairs.len(),
+            children,
+        });
         self.push_value(TermBuildValue::Node(node))
     }
 
@@ -2286,7 +2286,15 @@ impl<'build> TermBuilder<'build> {
             children.push(key_index);
             children.push(value);
         }
-        self.canonical_map_from_prepared_children(children, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES)
+        self.canonical_map_from_prepared_children(
+            children,
+            CanonicalMapBuildBudget::new(
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+            ),
+        )
     }
 
     /// Select ordered outputs for a canonical cohort plan without a heap tuple.
@@ -2445,7 +2453,8 @@ impl<'build> TermBuilder<'build> {
                         visit(value)?;
                     }
                 }
-                TermBuildNode::FlatMap { children, .. } | TermBuildNode::HamtMap { children, .. } => {
+                TermBuildNode::FlatMap { children, .. }
+                | TermBuildNode::HamtMap { children, .. } => {
                     for child in children.iter().copied() {
                         visit(child)?;
                     }
@@ -2555,7 +2564,9 @@ impl<'build> TermBuilder<'build> {
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 }
                 TermBuildNode::HamtMap { .. } => placements.push(node.selected_seal_placement(
-                    &mut direct_words, &mut cold_descriptors, &mut young_binary_words,
+                    &mut direct_words,
+                    &mut cold_descriptors,
+                    &mut young_binary_words,
                 )?),
                 TermBuildNode::FlatMap { pair_count, .. } => {
                     placements.push(TermBuildNodePlacement::Direct {
@@ -2649,11 +2660,17 @@ impl<'build> TermBuilder<'build> {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
         let private_count = self.nodes.iter().try_fold(0usize, |count, node| {
-            count.checked_add(match node { TermBuildNode::HamtMap { route, .. } => route.starts().len() - 1, _ => 0 })
+            count
+                .checked_add(match node {
+                    TermBuildNode::HamtMap { route, .. } => route.starts().len() - 1,
+                    _ => 0,
+                })
                 .ok_or(RegionSetTermBuildRejection::Capacity)
         })?;
         let mut private_starts = BuildVec::new_in(self.values.allocator().clone());
-        private_starts.try_reserve_exact(private_count).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        private_starts
+            .try_reserve_exact(private_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         for node in &self.nodes {
             let (first, words) = match node {
                 TermBuildNode::Tuple { fields } if fields.is_empty() => continue,
@@ -2685,8 +2702,14 @@ impl<'build> TermBuilder<'build> {
                     let base = starts.len();
                     starts.resize(base + route.physical_words(), DirectStartShape::Interior);
                     for start in route.starts() {
-                        starts[base + start.offset] = if start.shape == FragmentObjectShape::Cons { DirectStartShape::Cons } else { DirectStartShape::Boxed };
-                        if start.private { private_starts.push(base + start.offset); }
+                        starts[base + start.offset] = if start.shape == FragmentObjectShape::Cons {
+                            DirectStartShape::Cons
+                        } else {
+                            DirectStartShape::Boxed
+                        };
+                        if start.private {
+                            private_starts.push(base + start.offset);
+                        }
                     }
                     continue;
                 }
@@ -3061,7 +3084,9 @@ impl SelectedTermBuildSeal {
                 SelectedTermBuildSealPhase::Place { mut next } => {
                     if let Some(node) = builder.nodes.get(next) {
                         if let TermBuildNode::HamtMap { route, .. } = node {
-                            self.private_start_count = self.private_start_count.checked_add(route.starts().len() - 1)
+                            self.private_start_count = self
+                                .private_start_count
+                                .checked_add(route.starts().len() - 1)
                                 .ok_or(RegionSetTermBuildRejection::Capacity)?;
                         }
                         self.allocation_words = self
@@ -3083,7 +3108,8 @@ impl SelectedTermBuildSeal {
                         if !has_exact_build_capacity(&self.starts, self.direct_words) {
                             return Err(RegionSetTermBuildRejection::Allocation);
                         }
-                        self.private_starts.try_reserve_exact(self.private_start_count)
+                        self.private_starts
+                            .try_reserve_exact(self.private_start_count)
                             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                         self.phase = SelectedTermBuildSealPhase::Starts {
                             node: 0,
@@ -3103,14 +3129,32 @@ impl SelectedTermBuildSeal {
                             .extend(core::iter::repeat_n(DirectStartShape::Interior, take));
                         interior -= take;
                         charged += take;
-                    } else if let Some(TermBuildNode::HamtMap { route, .. }) = builder.nodes.get(node) {
-                        let start = route.starts().get(shape).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                        let end = route.starts().get(shape + 1).map_or(route.physical_words(), |start| start.offset);
-                        if start.private { self.private_starts.push(self.starts.len()); }
-                        self.starts.push(if start.shape == FragmentObjectShape::Cons { DirectStartShape::Cons } else { DirectStartShape::Boxed });
+                    } else if let Some(TermBuildNode::HamtMap { route, .. }) =
+                        builder.nodes.get(node)
+                    {
+                        let start = route
+                            .starts()
+                            .get(shape)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let end = route
+                            .starts()
+                            .get(shape + 1)
+                            .map_or(route.physical_words(), |start| start.offset);
+                        if start.private {
+                            self.private_starts.push(self.starts.len());
+                        }
+                        self.starts
+                            .push(if start.shape == FragmentObjectShape::Cons {
+                                DirectStartShape::Cons
+                            } else {
+                                DirectStartShape::Boxed
+                            });
                         interior = end - start.offset - 1;
                         shape += 1;
-                        if shape == route.starts().len() { node += 1; shape = 0; }
+                        if shape == route.starts().len() {
+                            node += 1;
+                            shape = 0;
+                        }
                         charged += 1;
                     } else if let Some(selected) = builder.nodes.get(node) {
                         let shapes = selected.selected_seal_direct_shapes()?;
@@ -3161,8 +3205,9 @@ impl SelectedTermBuildSeal {
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let direct_starts = finish_exact_build_box(self.starts, self.direct_words)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        let direct_private_starts = finish_exact_build_box(self.private_starts, self.private_start_count)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let direct_private_starts =
+            finish_exact_build_box(self.private_starts, self.private_start_count)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         Ok(PreparedTermBuildPlan {
             cohort_outputs: builder.cohort_outputs,
             values: builder.values,
@@ -3505,6 +3550,137 @@ impl SelectedTermBuildMapCensus {
     }
 }
 
+// Canonical route preparation is shared by synchronous builders and selected
+// sessions. Only source-free hash tasks and the actual writer layout survive
+// an advance; no destination word or alternate map topology is retained.
+struct TermBuildMapRoutePreparation {
+    tasks: Vec<OtpHashTask<usize>>,
+    visits: HashMap<usize, OtpHashVisit>,
+    stream: OtpHashStream,
+    workspace: super::super::super::persistent_map_store::SemanticWorkspaceBudget,
+    hashes: Vec<u64>,
+    order: Vec<usize>,
+    route: Option<super::super::super::hamt_layout::HamtRouteLayoutPreparation>,
+    remaining_work: usize,
+}
+
+impl TermBuildMapRoutePreparation {
+    fn new(
+        pair_count: usize,
+        budget: CanonicalMapBuildBudget,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        let mut hashes = Vec::new();
+        let mut order = Vec::new();
+        hashes
+            .try_reserve_exact(pair_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        order
+            .try_reserve_exact(pair_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        Ok(Self {
+            tasks: Vec::new(),
+            visits: HashMap::new(),
+            stream: OtpHashStream::default(),
+            workspace: super::super::super::persistent_map_store::SemanticWorkspaceBudget::new(
+                budget.semantic_workspace_bytes,
+            ),
+            hashes,
+            order,
+            route: None,
+            remaining_work: budget.maximum_semantic_work,
+        })
+    }
+
+    fn advance(
+        &mut self,
+        builder: &TermBuilder<'_>,
+        children: &[usize],
+        budget: usize,
+    ) -> Result<(Option<map_allocation::DirectHamtRouteLayout>, usize), RegionSetTermBuildRejection>
+    {
+        use super::super::super::otp_internal_hash::{
+            OtpDirectPositions, OtpHashStep, OtpHashValueLocation, otp_hash_step,
+        };
+        let mut work = 0;
+        while work < budget {
+            if self.remaining_work == 0 {
+                return Err(RegionSetTermBuildRejection::Capacity);
+            }
+            if let Some(route) = &mut self.route {
+                let (layout, charged) = route
+                    .advance(
+                        &self.hashes,
+                        &self.order,
+                        (budget - work).min(self.remaining_work),
+                    )
+                    .map_err(map_term_build_hamt_layout_rejection)?;
+                self.remaining_work -= charged;
+                work += charged;
+                if let Some(layout) = layout {
+                    return Ok((
+                        Some(map_allocation::DirectHamtRouteLayout::from_layout(layout)),
+                        work,
+                    ));
+                }
+                continue;
+            }
+            let next = self.hashes.len();
+            if next == children.len() / 2 {
+                self.route = Some(
+                    super::super::super::hamt_layout::HamtRouteLayoutPreparation::new(next)
+                        .map_err(map_term_build_hamt_layout_rejection)?,
+                );
+            } else {
+                if self.tasks.is_empty() {
+                    self.stream = OtpHashStream::default();
+                    super::super::super::persistent_map_store::reserve_semantic_vec_with_budget(
+                        &mut self.tasks,
+                        1,
+                        false,
+                        "term-build key hash",
+                        Some(&self.workspace),
+                    )
+                    .map_err(map_term_build_semantic_rejection)?;
+                    self.tasks
+                        .push(OtpHashTask::RootValue(OtpHashValueLocation::BorrowedRoot));
+                }
+                let source = TermBuildSemanticSource {
+                    values: &builder.values,
+                    nodes: &builder.nodes,
+                    root: children[next * 2],
+                };
+                let root = source
+                    .root_value()
+                    .map_err(map_term_build_semantic_rejection)?;
+                match otp_hash_step(
+                    &source,
+                    Some(&root),
+                    &OtpDirectPositions,
+                    &mut self.stream,
+                    &mut self.tasks,
+                    &mut self.visits,
+                    true,
+                    Some(&self.workspace),
+                )
+                .map_err(map_term_build_semantic_rejection)?
+                {
+                    OtpHashStep::Pending => {}
+                    OtpHashStep::Done { hash, .. } => {
+                        self.hashes.push(hash);
+                        self.order.push(next);
+                    }
+                    OtpHashStep::NeedCapacity { .. } => {
+                        unreachable!("growing hash event reserves before mutation")
+                    }
+                }
+            }
+            self.remaining_work -= 1;
+            work += 1;
+        }
+        Ok((None, work))
+    }
+}
+
 pub(super) struct SelectedTermBuildMapSort {
     start: usize,
     budget: CanonicalMapBuildBudget,
@@ -3513,13 +3689,7 @@ pub(super) struct SelectedTermBuildMapSort {
     scratch: BuildVec<usize>,
     comparisons: usize,
     pair_cursor: OwnedSemanticPairCursor<usize>,
-    hash_tasks: Vec<OtpHashTask<usize>>,
-    hash_visits: HashMap<usize, OtpHashVisit>,
-    hash_stream: OtpHashStream,
-    hash_budget: super::super::super::persistent_map_store::SemanticWorkspaceBudget,
-    hashes: Vec<u64>,
-    hash_order: Vec<usize>,
-    route_preparation: Option<super::super::super::hamt_layout::HamtRouteLayoutPreparation>,
+    map_route: Option<TermBuildMapRoutePreparation>,
     pub(super) phase: SelectedTermBuildMapPhase,
 }
 
@@ -3549,7 +3719,6 @@ pub(super) enum SelectedTermBuildMapPhase {
         children: BuildVec<usize>,
     },
     Hash {
-        next: usize,
         children: BuildVec<usize>,
     },
     Route {
@@ -3585,13 +3754,7 @@ impl SelectedTermBuildMapSort {
             scratch,
             comparisons: 0,
             pair_cursor: OwnedSemanticPairCursor::new(),
-            hash_tasks: Vec::new(),
-            hash_visits: HashMap::new(),
-            hash_stream: OtpHashStream::default(),
-            hash_budget: super::super::super::persistent_map_store::SemanticWorkspaceBudget::new(budget.semantic_workspace_bytes),
-            hashes: Vec::new(),
-            hash_order: Vec::new(),
-            route_preparation: None,
+            map_route: None,
             phase: SelectedTermBuildMapPhase::Initialize { next: 0 },
         })
     }
@@ -3895,61 +4058,40 @@ impl SelectedTermBuildMapSort {
                     }
                     if next == unique {
                         if unique <= PERSISTENT_FLAT_MAP_LIMIT {
-                            let value = builder.canonical_map_from_routed_children(children, None)?;
+                            let value =
+                                builder.canonical_map_from_routed_children(children, None)?;
                             return Ok((Some(value), work.max(1)));
                         }
-                        self.hashes.try_reserve_exact(unique).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                        self.hash_order.try_reserve_exact(unique).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                        self.phase = SelectedTermBuildMapPhase::Hash { next: 0, children };
+                        self.map_route =
+                            Some(TermBuildMapRoutePreparation::new(unique, self.budget)?);
+                        self.phase = SelectedTermBuildMapPhase::Hash { children };
                     } else {
-                        self.phase = SelectedTermBuildMapPhase::Children { next, unique, children };
+                        self.phase = SelectedTermBuildMapPhase::Children {
+                            next,
+                            unique,
+                            children,
+                        };
                     }
                 }
-                SelectedTermBuildMapPhase::Hash { next, children } => {
-                    use super::super::super::otp_internal_hash::{OtpDirectPositions, OtpHashStep, OtpHashValueLocation, otp_hash_step};
-                    if next == children.len() / 2 {
-                        self.route_preparation = Some(super::super::super::hamt_layout::HamtRouteLayoutPreparation::new(next)
-                            .map_err(map_term_build_hamt_layout_rejection)?);
-                        self.phase = SelectedTermBuildMapPhase::Route { children };
-                        work += 1;
-                        continue;
-                    }
-                    if self.hash_tasks.is_empty() {
-                        self.hash_stream = OtpHashStream::default();
-                        super::super::super::persistent_map_store::reserve_semantic_vec_with_budget(
-                            &mut self.hash_tasks, 1, false, "selected term-build key hash", Some(&self.hash_budget))
-                            .map_err(map_term_build_semantic_rejection)?;
-                        self.hash_tasks.push(OtpHashTask::RootValue(OtpHashValueLocation::BorrowedRoot));
-                    }
-                    let source = TermBuildSemanticSource { values: &builder.values, nodes: &builder.nodes, root: children[next * 2] };
-                    let root = source.root_value().map_err(map_term_build_semantic_rejection)?;
-                    let step = otp_hash_step(&source, Some(&root), &OtpDirectPositions,
-                        &mut self.hash_stream, &mut self.hash_tasks, &mut self.hash_visits,
-                        true, Some(&self.hash_budget)).map_err(map_term_build_semantic_rejection)?;
-                    let next = match step {
-                        OtpHashStep::Pending => next,
-                        OtpHashStep::Done { hash, .. } => {
-                            self.hashes.push(hash);
-                            self.hash_order.push(next);
-                            next + 1
-                        }
-                        OtpHashStep::NeedCapacity { .. } => unreachable!("growing hash event reserves before mutation"),
-                    };
-                    self.phase = SelectedTermBuildMapPhase::Hash { next, children };
-                    work += 1;
-                }
-                SelectedTermBuildMapPhase::Route { children } => {
-                    let (route, charged) = self.route_preparation.as_mut()
-                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
-                        .advance(&self.hashes, &self.hash_order, budget - work)
-                        .map_err(map_term_build_hamt_layout_rejection)?;
+                SelectedTermBuildMapPhase::Hash { children }
+                | SelectedTermBuildMapPhase::Route { children } => {
+                    let preparation = self
+                        .map_route
+                        .as_mut()
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let (route, charged) =
+                        preparation.advance(builder, &children, budget - work)?;
                     work += charged;
                     if let Some(route) = route {
-                        let value = builder.canonical_map_from_routed_children(children,
-                            Some(map_allocation::DirectHamtRouteLayout::from_layout(route)))?;
+                        let value =
+                            builder.canonical_map_from_routed_children(children, Some(route))?;
                         return Ok((Some(value), work));
                     }
-                    self.phase = SelectedTermBuildMapPhase::Route { children };
+                    self.phase = if preparation.route.is_some() {
+                        SelectedTermBuildMapPhase::Route { children }
+                    } else {
+                        SelectedTermBuildMapPhase::Hash { children }
+                    };
                 }
                 SelectedTermBuildMapPhase::Done => {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -4042,6 +4184,7 @@ impl SelectedTermBuildSession {
         };
         match self.builder.nodes.get(*node)? {
             TermBuildNode::FlatMap { pair_count, .. } => Some(*pair_count),
+            TermBuildNode::HamtMap { children, .. } => Some(children.len() / 2),
             _ => None,
         }
     }
@@ -5117,7 +5260,9 @@ mod tests {
     }
 }
 
-fn map_term_build_hamt_layout_rejection(rejection: super::super::super::hamt_layout::HamtLayoutRejection) -> RegionSetTermBuildRejection {
+fn map_term_build_hamt_layout_rejection(
+    rejection: super::super::super::hamt_layout::HamtLayoutRejection,
+) -> RegionSetTermBuildRejection {
     use super::super::super::hamt_layout::HamtLayoutRejection;
     match rejection {
         HamtLayoutRejection::Allocation => RegionSetTermBuildRejection::Allocation,

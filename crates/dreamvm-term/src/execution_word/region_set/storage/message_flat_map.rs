@@ -74,10 +74,16 @@ pub(super) fn expand_flat_map(
     let children = finish_exact_build_box(children, expected_children)
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     Ok(Some(if pair_count > PERSISTENT_FLAT_MAP_LIMIT {
-        if entries.len() != pair_count { return Err(invalid()); }
-        let route = prepare_direct_hamt_route(&entries).map_err(map_term_build_relocation_rejection)?;
+        if entries.len() != pair_count {
+            return Err(invalid());
+        }
+        let route =
+            prepare_direct_hamt_route(&entries).map_err(map_term_build_relocation_rejection)?;
         TermBuildNode::HamtMap { children, route }
     } else {
-        TermBuildNode::FlatMap { pair_count, children }
+        TermBuildNode::FlatMap {
+            pair_count,
+            children,
+        }
     }))
 }

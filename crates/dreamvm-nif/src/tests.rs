@@ -1429,14 +1429,23 @@ fn rustler_call_maps_with_ordinary_keys_are_not_refused_by_a_fixed_work_budget()
 
 #[test]
 fn selected_native_map_encoder_preserves_large_nested_maps() {
-    let expected = (0_u64..40).map(|key| (key, (0_u64..33)
-        .map(|child| (child, key + child)).collect::<std::collections::HashMap<_, _>>()))
+    let expected = (0_u64..40)
+        .map(|key| {
+            (
+                key,
+                (0_u64..33)
+                    .map(|child| (child, key + child))
+                    .collect::<std::collections::HashMap<_, _>>(),
+            )
+        })
         .collect::<std::collections::HashMap<_, _>>();
     let recipe = EncodeRecipe::try_from_borrowed(&expected)
-        .unwrap_or_else(|failure| panic!("large canonical map recipe: {:?}", failure.rejection));
+        .unwrap_or_else(|failure| panic!("large canonical map recipe: {:?}", failure.into_parts().1));
     let (roles, plan) = recipe.into_parts();
     assert!(roles.is_empty());
     let (source, _fixture) = materialize(plan);
-    let (_, actual) = drive::<std::collections::HashMap<u64, std::collections::HashMap<u64, u64>>>(OwnedDecodeSession::new(source));
+    let (_, actual) = drive::<std::collections::HashMap<u64, std::collections::HashMap<u64, u64>>>(
+        OwnedDecodeSession::new(source),
+    );
     assert_eq!(actual, expected);
 }

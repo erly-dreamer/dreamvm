@@ -832,15 +832,43 @@ impl HamtFragmentDomain {
         let inner_offset = if shape == FragmentObjectShape::FlatMap {
             words.clear();
             starts.clear();
-            starts.push(proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple));
-            words.push(proof.fragment_header(ObjectKind::Tuple, inner.len() as u64).unwrap());
-            words.extend(inner.iter().map(|(key, _)| proof.fragment_small(*key).unwrap()));
+            starts.push(
+                proof
+                    .fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
+            );
+            words.push(
+                proof
+                    .fragment_header(ObjectKind::Tuple, inner.len() as u64)
+                    .unwrap(),
+            );
+            words.extend(
+                inner
+                    .iter()
+                    .map(|(key, _)| proof.fragment_small(*key).unwrap()),
+            );
             let offset = words.len();
-            starts.push(proof.fragment_object_start(WordOffset::new(offset as u64).unwrap(), FragmentObjectShape::FlatMap));
-            words.push(proof.fragment_header(ObjectKind::FlatMap, inner.len() as u64 + 2).unwrap());
-            words.push(FragmentStorageWord::from_region_set_scalar(inner.len() as u64));
-            words.push(proof.fragment_local(FragmentReferenceKind::Boxed, segment, WordOffset::new(0).unwrap()));
-            words.extend(inner.iter().map(|(_, value)| proof.fragment_small(*value).unwrap()));
+            starts.push(proof.fragment_object_start(
+                WordOffset::new(offset as u64).unwrap(),
+                FragmentObjectShape::FlatMap,
+            ));
+            words.push(
+                proof
+                    .fragment_header(ObjectKind::FlatMap, inner.len() as u64 + 2)
+                    .unwrap(),
+            );
+            words.push(FragmentStorageWord::from_region_set_scalar(
+                inner.len() as u64
+            ));
+            words.push(proof.fragment_local(
+                FragmentReferenceKind::Boxed,
+                segment,
+                WordOffset::new(0).unwrap(),
+            ));
+            words.extend(
+                inner
+                    .iter()
+                    .map(|(_, value)| proof.fragment_small(*value).unwrap()),
+            );
             offset
         } else {
             assert_eq!(shape, FragmentObjectShape::HamtMap);

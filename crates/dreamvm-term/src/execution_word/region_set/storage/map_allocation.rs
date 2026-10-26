@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::execution_word::hamt_layout::{
-    HamtLayoutRejection, HamtRouteLayout, HamtRouteLeaf, HamtRouteNode, HamtRouteStart, build_hamt_route_layout,
-    hamt_route_index,
+    HamtLayoutRejection, HamtRouteLayout, HamtRouteLeaf, HamtRouteNode, HamtRouteStart,
+    build_hamt_route_layout, hamt_route_index,
 };
 
 /// One checked target for a private map edge.
@@ -88,8 +88,12 @@ pub(super) struct DirectHamtBuild {
 pub(super) struct DirectHamtRouteLayout(HamtRouteLayout);
 
 impl DirectHamtRouteLayout {
-    pub(super) fn from_layout(layout: HamtRouteLayout) -> Self { Self(layout) }
-    pub(super) fn into_layout(self) -> HamtRouteLayout { self.0 }
+    pub(super) fn from_layout(layout: HamtRouteLayout) -> Self {
+        Self(layout)
+    }
+    pub(super) fn into_layout(self) -> HamtRouteLayout {
+        self.0
+    }
     pub(super) const fn physical_words(&self) -> usize {
         self.0.physical_words
     }
@@ -113,7 +117,9 @@ impl DirectHamtRouteLayout {
                     HamtRouteNode::Leaf { pair, offset } => visit(*pair, *offset),
                     HamtRouteNode::Bitmap { children, .. } => walk(children, visit),
                     HamtRouteNode::Collision { pairs, .. } => {
-                        for leaf in pairs { visit(leaf.pair, leaf.offset); }
+                        for leaf in pairs {
+                            visit(leaf.pair, leaf.offset);
+                        }
                     }
                 }
             }
@@ -132,27 +138,36 @@ impl DirectHamtRouteLayout {
                         pair: *pair,
                         offset: *offset,
                     },
-                    HamtRouteNode::Bitmap { bitmap, children: nested, offset } => HamtRouteNode::Bitmap {
+                    HamtRouteNode::Bitmap {
+                        bitmap,
+                        children: nested,
+                        offset,
+                    } => HamtRouteNode::Bitmap {
                         bitmap: *bitmap,
                         children: children(nested)?,
                         offset: *offset,
                     },
                     HamtRouteNode::Collision { pairs, offset } => {
                         let mut leaves = Vec::new();
-                        leaves.try_reserve_exact(pairs.len())
+                        leaves
+                            .try_reserve_exact(pairs.len())
                             .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
                         leaves.extend(pairs.iter().map(|leaf| HamtRouteLeaf {
                             pair: leaf.pair,
                             offset: leaf.offset,
                         }));
-                        HamtRouteNode::Collision { pairs: leaves, offset: *offset }
+                        HamtRouteNode::Collision {
+                            pairs: leaves,
+                            offset: *offset,
+                        }
                     }
                 });
             }
             Ok(copy)
         }
         let mut starts = Vec::new();
-        starts.try_reserve_exact(self.0.starts.len())
+        starts
+            .try_reserve_exact(self.0.starts.len())
             .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
         starts.extend(self.0.starts.iter().map(|start| HamtRouteStart {
             offset: start.offset,
@@ -169,11 +184,20 @@ impl DirectHamtRouteLayout {
         }))
     }
 
-    pub(super) fn hash_root<Object: Copy>(&self, object: Object, pair_count: usize) -> ResidentMapHashNode<Object> {
+    pub(super) fn hash_root<Object: Copy>(
+        &self,
+        object: Object,
+        pair_count: usize,
+    ) -> ResidentMapHashNode<Object> {
         self.0.hash_root(object, pair_count)
     }
 
-    pub(super) fn hash_child<Object: Copy>(&self, parent: ResidentMapHashNode<Object>, index: usize) -> Result<super::super::super::hamt_layout::HamtRouteHashChild<Object>, PersistentMapRejection> {
+    pub(super) fn hash_child<Object: Copy>(
+        &self,
+        parent: ResidentMapHashNode<Object>,
+        index: usize,
+    ) -> Result<super::super::super::hamt_layout::HamtRouteHashChild<Object>, PersistentMapRejection>
+    {
         self.0.hash_child(parent, index)
     }
 }
