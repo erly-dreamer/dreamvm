@@ -4621,6 +4621,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     && matches!(object, LiveSemanticObject::Resident(_))
                     && self.resident_identity_has_spare_for(2)
                     && children[2].is_none()
+                    && children[3].is_none()
                     && let Some((
                         PreparedMapUpdateResidentSemanticTaskSide::PairRight,
                         sibling_parent_role,
@@ -4771,6 +4772,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         let [
             Some((PreparedMapUpdateResidentSemanticTaskSide::PairLeft, left_parent, left_field)),
             Some((PreparedMapUpdateResidentSemanticTaskSide::PairRight, right_parent, right_field)),
+            None,
             None,
         ] = children
         else {

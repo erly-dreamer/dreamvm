@@ -1841,6 +1841,43 @@ fn rooted_hash_for_detach_test(
 }
 
 #[test]
+fn rooted_hash_admits_cons_tail_and_peeks_compound_string_head() {
+    let domain = Domain::new();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let nil = builder.nil()?;
+        let last = builder.small(66)?;
+        let last = builder.cons(last, nil)?;
+        let field = builder.small(7)?;
+        let compound = builder.tuple(&[field])?;
+        let middle = builder.cons(compound, last)?;
+        let first = builder.small(65)?;
+        let list = builder.cons(first, middle)?;
+        builder.select_result(list)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let root = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    let expected = owner
+        .with_owner_term_ref(root, |term| term.exact_hash().unwrap())
+        .unwrap();
+    assert_eq!(rooted_hash_for_detach_test(&owner, &domain, root), expected);
+    owner.close();
+}
+
+#[test]
 fn detached_head_reuses_resident_literal_after_graft_discovery() {
     for child_first in [false, true] {
         let domain = Domain::new();

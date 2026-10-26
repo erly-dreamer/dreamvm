@@ -3117,6 +3117,25 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         }
     }
 
+    pub(super) fn rooted_object_field_small_byte(
+        &self,
+        role: usize,
+        index: usize,
+    ) -> Result<Option<u8>, PersistentMapRejection> {
+        let word = self
+            .roots
+            .word(role)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        Ok(match self.source.rooted_object_field_value(word, index)? {
+            SemanticValue::Scalar(SemanticScalar::Small(small))
+                if (0..=255).contains(&small.value()) =>
+            {
+                Some(small.value() as u8)
+            }
+            _ => None,
+        })
+    }
+
     pub(super) fn loader_value(
         &self,
         locus: PreparedLexicalSemanticValueLocus,

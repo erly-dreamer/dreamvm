@@ -279,7 +279,7 @@ impl PreparedLexicalSemanticWorkspace {
 
     pub(super) fn pending_rooted_resident_children(
         &self,
-    ) -> [Option<(PreparedMapUpdateResidentSemanticTaskSide, usize, usize)>; 3] {
+    ) -> [Option<(PreparedMapUpdateResidentSemanticTaskSide, usize, usize)>; 4] {
         let pair = match self.pair_tasks.last() {
             Some(PreparedLexicalSemanticPairTask::Values { left, right, .. }) => [
                 Some((PreparedMapUpdateResidentSemanticTaskSide::PairLeft, left)),
@@ -287,11 +287,25 @@ impl PreparedLexicalSemanticWorkspace {
             ],
             _ => [None, None],
         };
-        let hash_locus = self.pending_hash_locus();
-        let hash = hash_locus
-            .as_ref()
-            .map(|locus| (PreparedMapUpdateResidentSemanticTaskSide::HashValue, locus));
-        [pair[0], pair[1], hash].map(|candidate| {
+        // A cons event reads both fields before it can choose the string
+        // path. Admit both children, including an object tail after a scalar
+        // head, before the shared hash pump enters that event.
+        let hash_loci = match self.hash_tasks.last() {
+            Some(OtpHashTask::ConsPair { head, tail, .. }) => {
+                let source = |location: &OtpHashValueLocation<_, _>| match location {
+                    OtpHashValueLocation::Source(locus) => Some(*locus),
+                    _ => None,
+                };
+                [source(head), source(tail)]
+            }
+            _ => [self.pending_hash_locus(), None],
+        };
+        let hash = hash_loci.each_ref().map(|locus| {
+            locus
+                .as_ref()
+                .map(|locus| (PreparedMapUpdateResidentSemanticTaskSide::HashValue, locus))
+        });
+        [pair[0], pair[1], hash[0], hash[1]].map(|candidate| {
             let (task, locus) = candidate?;
             let PreparedLexicalSemanticValueLocus::Child {
                 object: PreparedLexicalSemanticObjectLocus::RootedResident(parent_role),
@@ -1451,6 +1465,28 @@ impl ExactMapKeySemanticSource for PreparedLexicalSemanticSource<'_> {
         index: usize,
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
         self.value(PreparedLexicalSemanticValueLocus::Child { object, index })
+    }
+
+    fn object_field_small_byte(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<Option<u8>, PersistentMapRejection> {
+        if let (
+            Self::RootedResident(source),
+            PreparedLexicalSemanticObjectLocus::RootedResident(role),
+        ) = (self, object)
+        {
+            return source.rooted_object_field_small_byte(role, index);
+        }
+        Ok(match self.object_field_value(object, index)? {
+            SemanticValue::Scalar(SemanticScalar::Small(small))
+                if (0..=255).contains(&small.value()) =>
+            {
+                Some(small.value() as u8)
+            }
+            _ => None,
+        })
     }
 
     fn map_hash_node(

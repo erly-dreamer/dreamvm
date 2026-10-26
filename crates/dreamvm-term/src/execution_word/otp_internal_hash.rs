@@ -596,25 +596,17 @@ where
         OtpHashTask::StoreChild { .. } | OtpHashTask::ResidentChild { .. } => (3, false),
         OtpHashTask::ConsPair { .. } => (4, false),
         OtpHashTask::StringScan { current_tail, .. } => {
-            let new_visit = otp_with_value_at(
-                source,
-                root_override,
-                resolver,
-                &current_tail,
-                |value| {
+            let new_visit =
+                otp_with_value_at(source, root_override, resolver, &current_tail, |value| {
                     let SemanticValue::Object(object) = value else {
                         return Ok(false);
                     };
                     if !matches!(source.object_header(*object)?, SemanticObjectHeader::Cons) {
                         return Ok(false);
                     }
-                    let car = source.object_field_value(*object, 0)?;
-                    Ok(
-                        matches!(car, SemanticValue::Scalar(SemanticScalar::Small(small)) if (0..=255).contains(&small.value()))
-                            && !visited.contains_key(object),
-                    )
-                },
-            )?;
+                    Ok(source.object_field_small_byte(*object, 0)?.is_some()
+                        && !visited.contains_key(object))
+                })?;
             (1, new_visit)
         }
         OtpHashTask::StringRelease { .. }
@@ -1171,15 +1163,9 @@ where
         if !matches!(source.object_header(*object)?, SemanticObjectHeader::Cons) {
             return Ok(None);
         }
-        let car = source.object_field_value(*object, 0)?;
-        Ok(match car {
-            SemanticValue::Scalar(SemanticScalar::Small(small))
-                if (0..=255).contains(&small.value()) =>
-            {
-                Some((*object, small.value() as u8))
-            }
-            _ => None,
-        })
+        Ok(source
+            .object_field_small_byte(*object, 0)?
+            .map(|byte| (*object, byte)))
     })?;
     if let Some((object, byte)) = next {
         otp_enter_object(visited, object, 2, &mut stream.report, allow_growth, budget)?;

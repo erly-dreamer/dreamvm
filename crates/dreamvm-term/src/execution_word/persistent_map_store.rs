@@ -2381,6 +2381,24 @@ pub(super) trait ExactMapKeySemanticSource {
         index: usize,
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection>;
 
+    /// Inspect the next byte of a possible string without requiring an
+    /// unrelated object head to be admitted as a semantic child. The full
+    /// field is visited later if the list is not a byte string.
+    fn object_field_small_byte(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<Option<u8>, PersistentMapRejection> {
+        Ok(match self.object_field_value(object, index)? {
+            SemanticValue::Scalar(SemanticScalar::Small(small))
+                if (0..=255).contains(&small.value()) =>
+            {
+                Some(small.value() as u8)
+            }
+            _ => None,
+        })
+    }
+
     /// Visit the map's physical entries without building an indexed pair
     /// cache. The callback returns `true` to continue and `false` to stop;
     /// this method returns whether the complete map was visited. Resident
