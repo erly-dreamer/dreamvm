@@ -1211,6 +1211,51 @@ mod tests {
     }
 
     #[test]
+    fn busy_device_yields_to_another_device_with_unread_mail() {
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("test VM clock");
+        let first = scheduler.test_admit_resident(SpawnOpts::default());
+        let second = scheduler.test_admit_resident(SpawnOpts::default());
+        for (pid, value) in [(&first, "first_1"), (&first, "first_2"), (&second, "second_1")] {
+            assert!(scheduler.test_deliver_owned_message(
+                pid,
+                OwnedTerm::portable_atom(Atom::known(value)),
+            ));
+        }
+        for _ in 0..128 {
+            let _ = scheduler.run_one();
+            let first_len = scheduler.test_with_resident(&first, |p| p.inbox.message_len());
+            let second_len = scheduler.test_with_resident(&second, |p| p.inbox.message_len());
+            if first_len == Some(2) && second_len == Some(1) {
+                break;
+            }
+        }
+        assert_eq!(scheduler.test_with_resident(&first, |p| p.inbox.message_len()), Some(2));
+        assert_eq!(scheduler.test_with_resident(&second, |p| p.inbox.message_len()), Some(1));
+
+        let (_lifecycle_tx, lifecycle_rx) = std_channel();
+        let (device_msg_tx, mut device_msg_rx) = tokio_unbounded_channel();
+        let mut driver = FileDeviceDriver::new(lifecycle_rx, device_msg_tx, test_reaper(&scheduler));
+        driver.devices.extend([first.clone(), second.clone()]);
+        scheduler.install_file_device_service(Box::new(driver));
+        let mut delivered = Vec::new();
+        for _ in 0..128 {
+            let _ = scheduler.run_one();
+            while let Ok((pid, message)) = device_msg_rx.try_recv() {
+                delivered.push((pid, owned_to_etf(message).expect("device source projects")));
+            }
+            if delivered.len() == 3 {
+                break;
+            }
+        }
+        assert_eq!(delivered, vec![
+            (first.clone(), erly_etf::Term::Atom(Atom::known("first_1"))),
+            (second, erly_etf::Term::Atom(Atom::known("second_1"))),
+            (first, erly_etf::Term::Atom(Atom::known("first_2"))),
+        ]);
+    }
+
+    #[test]
     fn disconnected_device_service_has_no_resident_identity_and_is_reaped() {
         let mut scheduler =
             Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
