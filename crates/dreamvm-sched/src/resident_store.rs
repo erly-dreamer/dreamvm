@@ -902,13 +902,12 @@ impl ResidentExecution {
     }
 
     /// Retire one selected terminal's execution holder into the taskless
-    /// projection after its separately prepared attachment is consumed.
+    /// projection after terminal preflight.
     ///
-    /// Terminal selection has already made the process non-runnable and has
-    /// moved a Rust host into a terminal phase. The caller first removes that
-    /// exact host or fiber from its registry, then this infallible transition
-    /// removes the execution union which otherwise prevents a complete
-    /// taskless root inventory from preparing the owner-exit fanout.
+    /// A deferred tombstone, pending startup host, or fiber may be withdrawn
+    /// before this transition. An immediate host stays keyed until the composite
+    /// physical close consumes it. This swap removes only the resident
+    /// execution tag needed for taskless root work.
     fn prevalidate_selected_terminal_holder(
         &self,
         expected: ResidentTerminalAttachment,

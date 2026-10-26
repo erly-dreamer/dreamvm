@@ -396,6 +396,13 @@ collection; lower workspaces carry coordinates and progress, not escaped heap
 words. `select_val` preserves bytecode order and the first duplicate even when
 using a dense small-integer index.
 
+GetMapElements, HasMapFields and key-test BIFs share the resident query holder.
+For Direct and literal-area HAMTs they consume the term owner's routed
+presence result; only value queries project the matched value. Key-only
+terminals clear the selection without importing a value. Flat and activated
+maps keep their existing membership paths. Mutation consumers that require
+physical pair ordinals retain their separate membership contract.
+
 Native records retain the exact defining activated generation, including
 foreign definitions and defaults. Validation preserves OTP's ordering between
 `badrecord`, unknown fields and delayed `novalue`. Updates use the source

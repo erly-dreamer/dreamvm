@@ -10541,6 +10541,7 @@ fn direct_and_area_map_alias_queries_keep_the_original_candidate_after_collectio
             let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
             let mut collected = false;
             let mut overlapping_facets = false;
+            let mut retired_query_alias = false;
             let mut complete = false;
             for _ in 0..100_000 {
                 let progress = owner
@@ -10560,6 +10561,13 @@ fn direct_and_area_map_alias_queries_keep_the_original_candidate_after_collectio
                         1,
                     )
                     .unwrap();
+                if let Some(prefix) = workspace.routed_lookup_retained_root_prefix() {
+                    assert_eq!(
+                        prefix, 3,
+                        "only admitted hash/comparison descendants retire"
+                    );
+                    roots.truncate(prefix);
+                }
                 let both = workspace
                     .map_schedules
                     .iter()
@@ -10583,6 +10591,9 @@ fn direct_and_area_map_alias_queries_keep_the_original_candidate_after_collectio
                     PreparedMapUpdateCandidateSemanticProgress::Pending { .. } => {}
                     PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity { .. } => {
                         workspace.try_reserve_pending_pair_capacity().unwrap()
+                    }
+                    PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. } => {
+                        workspace.try_reserve_pending_hash_capacity().unwrap()
                     }
                     PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity { .. } => {
                         workspace.try_reserve_pending_binding_capacity().unwrap()
@@ -10640,16 +10651,26 @@ fn direct_and_area_map_alias_queries_keep_the_original_candidate_after_collectio
                     }
                     PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
                         duplicate_role,
+                        canonical_role,
                         ..
                     } => {
+                        retired_query_alias |= canonical_role == 1;
                         assert_eq!(duplicate_role + 1, roots.len());
                         roots.pop();
                     }
                     PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
-                        selected,
+                        selected: None,
                         ..
-                    } => {
-                        assert_eq!(selected.is_some(), expected.is_some());
+                    } if purpose == PreparedLexicalSemanticPurpose::MapMembership => {
+                        assert!(expected.is_none());
+                        complete = true;
+                        break;
+                    }
+                    PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership {
+                        found,
+                        ..
+                    } if purpose == PreparedLexicalSemanticPurpose::GetMapElements => {
+                        assert_eq!(found, expected.is_some());
                         if let Some(value) = expected {
                             let selection = owner
                                 .finish_map_update_get_map_elements_selection(
@@ -10687,11 +10708,647 @@ fn direct_and_area_map_alias_queries_keep_the_original_candidate_after_collectio
                     "M is both an outer physical cursor and a nested canonical operand"
                 );
             }
+            if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
+                assert!(
+                    retired_query_alias,
+                    "the candidate reuses the original query-key role"
+                );
+            }
             map = roots[0];
             key = roots[2];
             workspace.clear();
             assert!(workspace.is_clear());
         }
         owner.close();
+    }
+}
+
+// A scalar query has the same work bound for a small or large source. Its
+// actual last physical key makes a sequential fallback fail this law.
+#[test]
+fn direct_and_area_get_map_elements_routes_only_the_requested_key() {
+    for area in [false, true] {
+        for size in [33, 4096] {
+            let domain = Domain::new();
+            let pairs = (1..=size)
+                .map(|key| (EtfTerm::Integer(key), EtfTerm::Integer(key + 10_000)))
+                .collect();
+            let literal = EtfTerm::Tuple(vec![EtfTerm::Integer(-1), EtfTerm::Map(pairs)]);
+            let qualification = domain
+                .lease
+                .activate_module_literal_image(
+                    &[ModuleLiteralInput::etf(&literal)],
+                    module_literal_activation_identity(),
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                )
+                .unwrap();
+            if area {
+                qualification.enable_literal_area_admission_for_test();
+            }
+            let capability = qualification.lexical_semantic_capability();
+            let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let tuple = owner
+                .install_prepared_same_vm_module_literal_batch(
+                    &domain.lease,
+                    Box::new([]),
+                    prepare_module_literal_batch(&qualification, &[0], &domain.lease),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap()
+                .exported_roots[0];
+            let mut map = owner
+                .with_owner_term_ref(tuple, |term| term.tuple_element_word(1).unwrap().unwrap())
+                .unwrap();
+            if area {
+                let DecodedExecutionWord::External(reference) = map.decode().unwrap() else {
+                    panic!("the original map retains its literal-area source");
+                };
+                assert!(reference.word_offset() > 0);
+            }
+            assert_eq!(
+                owner.map_update_source_kind(&domain.lease, map).unwrap(),
+                PreparedMapUpdateSourceKind::DirectHamt
+            );
+            let key = resident_map_pairs(&owner, map).last().unwrap().0;
+            let DecodedExecutionWord::Small(key_number) = key.decode().unwrap() else {
+                panic!("the actual map has integer keys");
+            };
+            let found = finish_direct_routed_value_for_test(
+                &mut owner,
+                &domain,
+                &capability,
+                &mut map,
+                PreparedLexicalSemanticOperandRef::Resident(key),
+                false,
+            );
+            assert_eq!(
+                found.value,
+                Some(ExecutionWord::small(key_number + 10_000).unwrap())
+            );
+            assert!(
+                found.work <= 128,
+                "point selection cannot scan the map: {}",
+                found.work
+            );
+            assert!(
+                !found.refused,
+                "an immediate key needs no descendant admission"
+            );
+            let missing = finish_direct_routed_value_for_test(
+                &mut owner,
+                &domain,
+                &capability,
+                &mut map,
+                PreparedLexicalSemanticOperandRef::Resident(ExecutionWord::small(-999).unwrap()),
+                false,
+            );
+            assert_eq!(missing.value, None);
+            assert!(
+                missing.work <= 128,
+                "a missing point cannot scan the map: {}",
+                missing.work
+            );
+            assert_eq!(resident_map_pairs(&owner, map).len(), size as usize);
+            owner.close();
+        }
+    }
+}
+
+#[test]
+fn direct_and_area_routed_collision_keys_retry_and_collect_exactly() {
+    // Each second word inverts the current routing mix after the first
+    // word, producing distinct complete hash collisions without a hash hook.
+    let collisions = [
+        (0_u64, 0_u64),
+        (1, 13273473002673812088),
+        (2, 6749343866351747214),
+        (3, 371743567440782575),
+        (4, 6791781362157196554),
+    ]
+    .map(|(first, second)| {
+        let mut bytes = first.to_be_bytes().to_vec();
+        bytes.extend_from_slice(&second.to_be_bytes());
+        bytes
+    });
+    for area in [false, true] {
+        for query_area in [false, true] {
+            let domain = Domain::new();
+            let mut pairs = (0..33)
+                .map(|key| (EtfTerm::Integer(key), EtfTerm::Integer(key)))
+                .collect::<Vec<_>>();
+            pairs.extend(collisions[..4].iter().enumerate().map(|(index, bytes)| {
+                (
+                    EtfTerm::Binary(bytes.clone()),
+                    EtfTerm::Integer(111 * (i32::try_from(index).unwrap() + 1)),
+                )
+            }));
+            let literal = EtfTerm::Tuple(vec![EtfTerm::Integer(-1), EtfTerm::Map(pairs)]);
+            let qualification = domain
+                .lease
+                .activate_module_literal_image(
+                    &[ModuleLiteralInput::etf(&literal)],
+                    module_literal_activation_identity(),
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                )
+                .unwrap();
+            if area {
+                qualification.enable_literal_area_admission_for_test();
+            }
+            let capability = qualification.lexical_semantic_capability();
+            let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let tuple = owner
+                .install_prepared_same_vm_module_literal_batch(
+                    &domain.lease,
+                    Box::new([]),
+                    prepare_module_literal_batch(&qualification, &[0], &domain.lease),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap()
+                .exported_roots[0];
+            let mut map = owner
+                .with_owner_term_ref(tuple, |term| term.tuple_element_word(1).unwrap().unwrap())
+                .unwrap();
+            // The query is equal to the last collision member but comes from
+            // a separate source, including a different Area in the Area pair.
+            let query_literal = EtfTerm::Tuple(vec![
+                EtfTerm::Integer(-1),
+                EtfTerm::Binary(collisions[3].clone()),
+            ]);
+            let query_qualification = domain
+                .lease
+                .activate_module_literal_image(
+                    &[ModuleLiteralInput::etf(&query_literal)],
+                    module_literal_activation_identity(),
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                )
+                .unwrap();
+            if query_area {
+                query_qualification.enable_literal_area_admission_for_test();
+            }
+            let query = owner
+                .install_prepared_same_vm_module_literal_batch(
+                    &domain.lease,
+                    Box::new([map]),
+                    prepare_module_literal_batch(&query_qualification, &[0], &domain.lease),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap();
+            if let Some(roots) = query.rewritten_existing_roots {
+                map = roots[0];
+            }
+            let key = owner
+                .with_owner_term_ref(query.exported_roots[0], |term| {
+                    term.tuple_element_word(1).unwrap().unwrap()
+                })
+                .unwrap();
+            if area && query_area {
+                let DecodedExecutionWord::External(map_ref) = map.decode().unwrap() else {
+                    panic!("the original map retains its Area");
+                };
+                let DecodedExecutionWord::External(key_ref) = key.decode().unwrap() else {
+                    panic!("the original key retains its independent Area");
+                };
+                let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+                let (_, map_area) = source
+                    .literal_area_binding(map_ref, RelocationWordLocation::Root(0))
+                    .unwrap();
+                let (_, key_area) = source
+                    .literal_area_binding(key_ref, RelocationWordLocation::Root(1))
+                    .unwrap();
+                assert!(!map_area.same_source(key_area));
+            }
+            let pairs = resident_map_pairs(&owner, map);
+            let collision_keys = pairs
+                .iter()
+                .filter_map(|(key, _)| {
+                    owner
+                        .with_owner_term_ref(*key, |term| {
+                            matches!(term.class().unwrap(), LexicalTermClass::Binary { .. })
+                                .then_some(*key)
+                        })
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(collision_keys.len(), 4);
+            let hashes = collision_keys
+                .iter()
+                .map(|key| {
+                    owner
+                        .with_owner_term_ref(*key, |term| term.exact_hash().unwrap())
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                hashes.iter().all(|hash| *hash == hashes[0]),
+                "the original keys share an exact hash"
+            );
+            let found = finish_direct_routed_value_for_test(
+                &mut owner,
+                &domain,
+                &capability,
+                &mut map,
+                PreparedLexicalSemanticOperandRef::Resident(key),
+                true,
+            );
+            assert_eq!(found.value, Some(ExecutionWord::small(444).unwrap()));
+            assert_eq!(
+                found.matched_candidate,
+                Some(3),
+                "unequal collision members cannot restart the query"
+            );
+            assert!(
+                found.refused,
+                "the original pending candidate survives admission refusal"
+            );
+            assert_eq!(resident_map_pairs(&owner, map).len(), 37);
+            if !query_area {
+                let activated = domain
+                    .lease
+                    .activate_module_literal_image(
+                        &[ModuleLiteralInput::etf(&EtfTerm::Binary(
+                            collisions[3].clone(),
+                        ))],
+                        module_literal_activation_identity(),
+                        |atom| {
+                            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+                        },
+                    )
+                    .unwrap();
+                let operand = activated.select_role(&activated.roles()[0]).unwrap();
+                let found = operand
+                    .with_term_ref(|key| {
+                        finish_direct_routed_value_for_test(
+                            &mut owner,
+                            &domain,
+                            &activated.lexical_semantic_capability(),
+                            &mut map,
+                            PreparedLexicalSemanticOperandRef::Activated(&key),
+                            true,
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(found.value, Some(ExecutionWord::small(444).unwrap()));
+                assert_eq!(found.matched_candidate, Some(3));
+                assert!(found.refused);
+            }
+            if !query_area {
+                let absent = domain
+                    .lease
+                    .activate_module_literal_image(
+                        &[ModuleLiteralInput::etf(&EtfTerm::Binary(
+                            collisions[4].clone(),
+                        ))],
+                        module_literal_activation_identity(),
+                        |atom| {
+                            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+                        },
+                    )
+                    .unwrap();
+                let operand = absent.select_role(&absent.roles()[0]).unwrap();
+                let missing = operand
+                    .with_term_ref(|key| {
+                        finish_direct_routed_value_for_test(
+                            &mut owner,
+                            &domain,
+                            &absent.lexical_semantic_capability(),
+                            &mut map,
+                            PreparedLexicalSemanticOperandRef::Activated(&key),
+                            true,
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(missing.value, None);
+                assert!(missing.refused);
+            }
+            owner.close();
+        }
+    }
+}
+
+#[test]
+fn direct_and_area_routed_value_reprojects_the_selected_boxed_child() {
+    for area in [false, true] {
+        let domain = Domain::new();
+        let pairs = (0..33)
+            .map(|key| {
+                (
+                    EtfTerm::Integer(key),
+                    EtfTerm::Tuple(vec![EtfTerm::Integer(key + 100)]),
+                )
+            })
+            .collect();
+        let literal = EtfTerm::Tuple(vec![EtfTerm::Integer(-1), EtfTerm::Map(pairs)]);
+        let qualification = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        if area {
+            qualification.enable_literal_area_admission_for_test();
+        }
+        let capability = qualification.lexical_semantic_capability();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let tuple = owner
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                Box::new([]),
+                prepare_module_literal_batch(&qualification, &[0], &domain.lease),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap()
+            .exported_roots[0];
+        let mut map = owner
+            .with_owner_term_ref(tuple, |term| term.tuple_element_word(1).unwrap().unwrap())
+            .unwrap();
+        let found = finish_direct_routed_value_for_test(
+            &mut owner,
+            &domain,
+            &capability,
+            &mut map,
+            PreparedLexicalSemanticOperandRef::Resident(ExecutionWord::small(32).unwrap()),
+            false,
+        );
+        let value = found
+            .value
+            .expect("the original boxed value remains present");
+        let expected = resident_map_pairs(&owner, map)
+            .into_iter()
+            .find(|(key, _)| *key == ExecutionWord::small(32).unwrap())
+            .unwrap()
+            .1;
+        assert_eq!(
+            value, expected,
+            "selection retains the original value identity"
+        );
+        assert_eq!(
+            owner
+                .with_owner_term_ref(value, |term| {
+                    term.tuple_element_word(0).unwrap().unwrap()
+                })
+                .unwrap(),
+            ExecutionWord::small(132).unwrap()
+        );
+        if area {
+            let DecodedExecutionWord::External(reference) = value.decode().unwrap() else {
+                panic!("the original boxed value keeps its Area source");
+            };
+            LiveB5Source::open_region_set_detach(&owner)
+                .unwrap()
+                .literal_area_binding(reference, RelocationWordLocation::Root(0))
+                .unwrap();
+        }
+        owner.close();
+    }
+}
+
+struct DirectRoutedValueForTest {
+    value: Option<ExecutionWord>,
+    work: usize,
+    refused: bool,
+    matched_candidate: Option<usize>,
+}
+
+fn finish_direct_routed_value_for_test(
+    owner: &mut RegionSetOwner,
+    domain: &Domain,
+    capability: &crate::ActivatedModuleLiteralSemanticCapability<'_>,
+    map: &mut ExecutionWord,
+    key: PreparedLexicalSemanticOperandRef<'_>,
+    refuse_candidate_once: bool,
+) -> DirectRoutedValueForTest {
+    const GENERATION: u64 = 1_741;
+    let resident_key = match key {
+        PreparedLexicalSemanticOperandRef::Resident(word) => word,
+        PreparedLexicalSemanticOperandRef::Activated(_) => ExecutionWord::nil(),
+    };
+    let mut seeds = [*map, resident_key];
+    let mut semantic_roots = Vec::new();
+    let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+    let mut work = 0_usize;
+    let mut refused = false;
+    let mut collected_pending = false;
+    let mut found = None;
+    let mut matched_candidate = None;
+    for _ in 0..4096 {
+        let mut refused_now = false;
+        let refuse_this_candidate = workspace.routed_lookup.as_ref().is_some_and(|query| {
+            matches!(query.stage,
+                PreparedRoutedMapLookupStage::RetireRoots { candidate, .. }
+                    | PreparedRoutedMapLookupStage::Collision { candidate, .. } if candidate >= 2)
+        });
+        let before = refuse_candidate_once.then(|| owner_projection_state(owner));
+        let bank_len = semantic_roots.len();
+        let (incoming, incoming_role, incoming_ordinal) = match key {
+            PreparedLexicalSemanticOperandRef::Resident(_) => (
+                PreparedLexicalSemanticOperandRef::Resident(seeds[1]),
+                Some(1),
+                None,
+            ),
+            PreparedLexicalSemanticOperandRef::Activated(operand) => (
+                PreparedLexicalSemanticOperandRef::Activated(operand),
+                None,
+                Some(0),
+            ),
+        };
+        let result = owner.with_yielding_semantic_pair_loan(|loan| {
+            loan.advance_lexical_with_resident_root_bank(
+                &domain.lease,
+                GENERATION,
+                &mut workspace,
+                seeds,
+                &mut semantic_roots,
+                capability,
+                PreparedLexicalSemanticPurpose::GetMapElements,
+                PreparedLexicalSemanticOperandRef::Resident(seeds[0]),
+                Some(0),
+                None,
+                incoming,
+                incoming_role,
+                incoming_ordinal,
+                1,
+                |_| {
+                    if refuse_candidate_once && refuse_this_candidate && !refused {
+                        refused = true;
+                        refused_now = true;
+                        false
+                    } else {
+                        true
+                    }
+                },
+            )
+        });
+        let progress = match result {
+            Ok(step) => {
+                assert!(
+                    step.work <= 1,
+                    "each physical slice preserves its original bound"
+                );
+                work += step.work;
+                step.progress
+            }
+            Err(PreparedMapUpdateCandidateSemanticRootBankFailure::Plan(
+                PreparedMapUpdateSemanticPlanRejection::Allocation,
+            )) if refused_now => {
+                assert_eq!(owner_projection_state(owner), before.unwrap());
+                assert_eq!(semantic_roots.len(), bank_len);
+                assert!(matches!(
+                    workspace
+                        .pending_resident_root
+                        .as_ref()
+                        .map(|need| &need.locus),
+                    Some(PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate { .. })
+                ));
+                PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged: 0 }
+            }
+            Err(error) => panic!("the original routed point failed: {error:?}"),
+        };
+        assert!(
+            semantic_roots.len() <= 1,
+            "only the active binary candidate occupies the appended bank"
+        );
+        if let Some(prefix) = workspace.routed_lookup_retained_root_prefix() {
+            assert_eq!(prefix, seeds.len());
+            assert!(
+                semantic_roots.is_empty(),
+                "each completed phase retires to its input prefix"
+            );
+        }
+        let query = workspace
+            .routed_lookup
+            .as_ref()
+            .expect("the original query remains routed");
+        assert!(matches!(
+            query.source,
+            PreparedRoutedMapLookupSource::Direct { .. }
+        ));
+        // Refusal must leave the actual pending child live across relocation.
+        // Scalar controls collect at the hash-to-route handoff instead.
+        if !collected_pending
+            && matches!(
+                query.stage,
+                PreparedRoutedMapLookupStage::RetireRoots { .. }
+                    | PreparedRoutedMapLookupStage::Collision { .. }
+            )
+            && (!refuse_candidate_once || refused)
+        {
+            let before = query.stage;
+            let need = workspace.pending_resident_root.clone();
+            let mut all_roots = seeds.to_vec();
+            all_roots.extend_from_slice(&semantic_roots);
+            owner
+                .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut all_roots)
+                .unwrap();
+            seeds.copy_from_slice(&all_roots[..2]);
+            semantic_roots.copy_from_slice(&all_roots[2..]);
+            owner
+                .refresh_lexical_map_update_candidate_semantics_after_collection(
+                    &domain.lease,
+                    capability,
+                    GENERATION,
+                    &mut workspace,
+                    &seeds,
+                    &semantic_roots,
+                )
+                .unwrap();
+            assert_eq!(before, workspace.routed_lookup.as_ref().unwrap().stage);
+            if let Some(need) = need {
+                assert!(workspace.expects_resident_semantic_root(&need));
+            }
+            collected_pending = true;
+        }
+        use PreparedMapUpdateCandidateSemanticProgress as Progress;
+        match progress {
+            Progress::Pending { .. } => {}
+            Progress::NeedPairCapacity { .. } => {
+                workspace.try_reserve_pending_pair_capacity().unwrap()
+            }
+            Progress::NeedHashCapacity { .. } => {
+                workspace.try_reserve_pending_hash_capacity().unwrap()
+            }
+            Progress::NeedBindingCapacity { .. } => {
+                workspace.try_reserve_pending_binding_capacity().unwrap()
+            }
+            Progress::NeedResidentIdentityCapacity { .. } => workspace
+                .try_reserve_pending_resident_identity_capacity()
+                .unwrap(),
+            Progress::NeedHybridScheduleCapacity { .. } => workspace
+                .try_reserve_pending_hybrid_schedule_capacity()
+                .unwrap(),
+            Progress::RetireDuplicateResidentRoot { duplicate_role, .. } => {
+                assert_eq!(duplicate_role + 1, seeds.len() + semantic_roots.len());
+                semantic_roots.pop();
+            }
+            Progress::ReadyRoutedMembership {
+                found: selected, ..
+            } => {
+                found = Some(selected);
+                if let Some(PreparedRoutedMapLookup {
+                    stage: PreparedRoutedMapLookupStage::Matched { candidate, .. },
+                    ..
+                }) = workspace.routed_lookup.as_ref()
+                {
+                    matched_candidate = Some(*candidate);
+                }
+                break;
+            }
+            other => panic!("the existing root bank must contain every descendant: {other:?}"),
+        }
+    }
+    let found = found.expect("the original routed query terminates");
+    assert!(collected_pending);
+    let mut all_roots = seeds.to_vec();
+    all_roots.extend_from_slice(&semantic_roots);
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut all_roots)
+        .unwrap();
+    seeds.copy_from_slice(&all_roots[..2]);
+    semantic_roots.copy_from_slice(&all_roots[2..]);
+    owner
+        .refresh_lexical_map_update_candidate_semantics_after_collection(
+            &domain.lease,
+            capability,
+            GENERATION,
+            &mut workspace,
+            &seeds,
+            &semantic_roots,
+        )
+        .unwrap();
+    *map = seeds[0];
+    if !found {
+        workspace.clear();
+        assert!(workspace.is_clear());
+        return DirectRoutedValueForTest {
+            value: None,
+            work,
+            refused,
+            matched_candidate,
+        };
+    }
+    let selection = owner
+        .finish_map_update_get_map_elements_selection(
+            &domain.lease,
+            GENERATION,
+            &mut workspace,
+            PreparedMapUpdateResidentRootSet::new(&seeds, &semantic_roots),
+            capability,
+            PreparedLexicalSemanticOperandRef::Resident(seeds[0]),
+            Some(0),
+            None,
+        )
+        .unwrap();
+    assert!(workspace.is_clear());
+    let Ok(Ok(values)) =
+        owner.try_install_resident_get_map_elements_selection(&domain.lease, selection)
+    else {
+        panic!("the actual selected value remains under its original resident owner");
+    };
+    DirectRoutedValueForTest {
+        value: Some(values[0]),
+        work,
+        refused,
+        matched_candidate,
     }
 }

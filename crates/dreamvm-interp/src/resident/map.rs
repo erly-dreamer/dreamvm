@@ -73,6 +73,24 @@ impl ResidentGetMapElementsHolder {
         }
     }
 
+    fn retire_completed_query_roots(&mut self) -> Result<(), GetMapElementsSettlementFailure> {
+        let Some(prefix) = self
+            .candidate_semantics
+            .routed_lookup_retained_root_prefix()
+        else {
+            return Ok(());
+        };
+        let retained = prefix
+            .checked_sub(self.roots.len())
+            .filter(|retained| *retained <= self.semantic_roots.len())
+            .ok_or(GetMapElementsSettlementFailure::RootInventory)?;
+        if self.semantic_root_admission.is_some() {
+            return Err(GetMapElementsSettlementFailure::StaleRequest);
+        }
+        self.semantic_roots.truncate(retained);
+        Ok(())
+    }
+
     fn retire_duplicate_resident_root(
         &mut self,
         duplicate_role: usize,
@@ -1726,15 +1744,29 @@ impl ProcessImpl {
                 .owner
                 .activated_module()
                 .lexical_semantic_capability();
-            let purpose = match holder.kind {
-                ResidentMapQueryKind::GetMapElements => {
-                    PreparedLexicalSemanticPurpose::GetMapElements
-                }
-                ResidentMapQueryKind::HasMapFields => PreparedLexicalSemanticPurpose::MapMembership,
-                ResidentMapQueryKind::Bif { operation, .. } if operation.is_key_test() => {
-                    PreparedLexicalSemanticPurpose::MapMembership
-                }
-                ResidentMapQueryKind::Bif { .. } => PreparedLexicalSemanticPurpose::GetMapElements,
+            let key_only = matches!(holder.kind, ResidentMapQueryKind::HasMapFields)
+                || matches!(holder.kind, ResidentMapQueryKind::Bif { operation, .. }
+                    if operation.is_key_test());
+            let routed_key_only = if key_only
+                && let ResidentMapUpdateOperandLocus::Resident(map_role) = holder.source
+            {
+                let map = holder
+                    .category_word(map_role)
+                    .ok_or(GetMapElementsSettlementFailure::RootInventory)?;
+                terms
+                    .map_update_source_kind(lease, map)
+                    .map_err(|_| GetMapElementsSettlementFailure::StaleRequest)?
+                    == PreparedMapUpdateSourceKind::DirectHamt
+            } else {
+                false
+            };
+            // Key-only HAMT queries consume the same routed presence result.
+            // Their terminal clears the selection before projecting a value.
+            // Flat queries keep their existing immediate membership shortcut.
+            let purpose = if !key_only || routed_key_only {
+                PreparedLexicalSemanticPurpose::GetMapElements
+            } else {
+                PreparedLexicalSemanticPurpose::MapMembership
             };
             match (holder.source, key) {
                 (
@@ -1871,6 +1903,10 @@ impl ProcessImpl {
             );
             GetMapElementsSettlementFailure::StaleRequest
         })?;
+        self.resident_get_map_elements
+            .as_mut()
+            .ok_or(GetMapElementsSettlementFailure::StaleRequest)?
+            .retire_completed_query_roots()?;
         match progress {
             PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
                 charge_lexical_semantic_work(

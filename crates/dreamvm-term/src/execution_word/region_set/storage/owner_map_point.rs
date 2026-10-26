@@ -446,24 +446,62 @@ impl RegionSetOwner {
         receipt: &PreparedDirectHamtPointCandidates,
         candidate: usize,
     ) -> Result<ExecutionWord, PreparedMapUpdateSemanticPlanRejection> {
+        let (live, route) = self.revalidate_direct_hamt_point_route(
+            lease,
+            source_word,
+            update_generation,
+            source_role,
+            receipt,
+        )?;
+        route
+            .candidate_key(&live, candidate)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Candidate)
+    }
+
+    // The immutable route is rederived from the original inventoried root.
+    // Only its source-free shape survives a yield or collection.
+    pub(super) fn revalidate_direct_hamt_point_route(
+        &self,
+        lease: &SchedulerTermLease,
+        source_word: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        receipt: &PreparedDirectHamtPointCandidates,
+    ) -> Result<(LiveB5Source<'_>, DirectHamtPointRoute), PreparedMapUpdateSemanticPlanRejection>
+    {
         let identity = self
             .root_scan_identity(lease)
             .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
         self.shallow_validate_root_word(&identity, source_word)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let live = LiveB5Source::open_region_set_detach(self)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let route = self.revalidate_direct_hamt_point_route_in_source(
+            &live,
+            source_word,
+            update_generation,
+            source_role,
+            receipt,
+        )?;
+        Ok((live, route))
+    }
+
+    pub(super) fn revalidate_direct_hamt_point_route_in_source(
+        &self,
+        live: &LiveB5Source<'_>,
+        source_word: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        receipt: &PreparedDirectHamtPointCandidates,
+    ) -> Result<DirectHamtPointRoute, PreparedMapUpdateSemanticPlanRejection> {
         let (root, pair_count) = self
             .map_update_direct_hamt_shape(source_word)?
             .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-        if pair_count != receipt.pair_count
-            || candidate >= receipt.candidate_count
-            || receipt.candidate_count == 0
-        {
+        if pair_count != receipt.pair_count {
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         }
-        let live = LiveB5Source::open_region_set_detach(self)
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         let route =
-            direct_hamt_point_route_from_node(&live, root, MapKeyHash64::from_raw(receipt.hash))
+            direct_hamt_point_route_from_node(live, root, MapKeyHash64::from_raw(receipt.hash))
                 .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         let terminal = match route.terminal {
             DirectHamtPointTerminal::EmptySlot => PreparedDirectHamtPointTerminal::EmptySlot,
@@ -478,9 +516,7 @@ impl RegionSetOwner {
         {
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         }
-        route
-            .candidate_key(&live, candidate)
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Candidate)
+        Ok(route)
     }
 
     fn map_update_direct_flat_view(

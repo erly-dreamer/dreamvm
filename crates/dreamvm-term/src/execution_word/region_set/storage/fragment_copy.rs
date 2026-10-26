@@ -2515,6 +2515,34 @@ impl FragmentCopyPlan {
                             unreachable!("binary placement is handled separately")
                         }
                     };
+                    if LiveB5Source::literal_origin_for_fragment(source, root).is_none() {
+                        // These cold shells contribute no direct words, but
+                        // remain part of this copy's full semantic extent.
+                        // Ref, PID, Port and Fun already charge their qualified
+                        // identity or carrier above.
+                        let words = match &input {
+                            PreparedFragmentDescriptor::Resident(
+                                ResidentDescriptorInput::BigInt(integer),
+                            ) => normalized_bigint_heap_words(integer.limbs.len())
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                            PreparedFragmentDescriptor::Resident(
+                                ResidentDescriptorInput::Float(_),
+                            ) => FLOAT_HEAP_WORDS,
+                            PreparedFragmentDescriptor::Resident(
+                                ResidentDescriptorInput::MagicRef(_)
+                                | ResidentDescriptorInput::Resource(_),
+                            ) => ERTS_MAGIC_REF_WORDS,
+                            PreparedFragmentDescriptor::NativeRecord(record) => record
+                                .source_children
+                                .len()
+                                .checked_add(RECORD_INST_HEADER_WORDS - 1)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                            _ => 0,
+                        };
+                        imported_allocation_words = imported_allocation_words
+                            .checked_add(words)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    }
                     descriptor_inputs.push(Some(input));
                     FragmentCopyPlacement::Cold { zero_based_slot }
                 }

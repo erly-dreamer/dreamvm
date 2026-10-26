@@ -385,7 +385,8 @@ fn proof_with_partition_and_retained(
             #[cfg(feature = "test-observability")]
             let observe_geometry = keys == "inline"
                 || (matches!(keys, "compound" | "collision")
-                    && (kind == Kind::Flat || _expected_partition.is_some()));
+                    && (matches!(kind, Kind::Flat | Kind::DirectHamt)
+                        || _expected_partition.is_some()));
             #[cfg(feature = "test-observability")]
             let mut previous_appends = scheduler
                 .kernel
@@ -529,12 +530,12 @@ fn exact_builder_bulk32_stays_flat() {
     proof("bulk", "scalar", 32, Kind::Flat);
 }
 #[test]
-fn exact_builder_bulk1024_stays_flat() {
-    proof("bulk", "scalar", 1024, Kind::Flat);
+fn exact_builder_bulk1024_uses_direct_hamt() {
+    proof("bulk", "scalar", 1024, Kind::DirectHamt);
 }
 #[test]
-fn exact_builder_bulk_compound1024_stays_flat() {
-    proof("bulk", "compound", 1024, Kind::Flat);
+fn exact_builder_bulk_compound1024_uses_direct_hamt() {
+    proof("bulk", "compound", 1024, Kind::DirectHamt);
 }
 #[test]
 fn exact_builder_mutated33_stays_direct_hamt() {
@@ -558,45 +559,55 @@ fn exact_builder_mutated_compound1024_stays_direct_hamt() {
 fn snapshot_association_exact_live_source_partition_and_major_gc() {
     for keys in ["inline", "compound", "collision"] {
         for size in [3, 32, 33, 256, 1024, 4096] {
-            // Bulk construction can remain physically Flat above 32.
-            proof_with_partition("bulk", keys, size, Kind::Flat, None);
+            let bulk_kind = if size <= 32 {
+                Kind::Flat
+            } else {
+                Kind::DirectHamt
+            };
+            proof_with_partition("bulk", keys, size, bulk_kind, None);
             if size > 32 {
                 proof_with_partition("mutated", keys, size, Kind::DirectHamt, None);
             }
         }
     }
     for size in [33, 256, 1024, 4096] {
-        proof_with_partition("persistent", "inline", size, Kind::Hamt, Some((0, size)));
-        proof_with_partition(
-            "persistent_updated",
-            "inline",
-            size,
-            Kind::Hamt,
-            Some((0, size)),
-        );
+        proof_with_partition("persistent", "inline", size, Kind::DirectHamt, None);
+        proof_with_partition("persistent_updated", "inline", size, Kind::DirectHamt, None);
+    }
+}
+
+#[cfg(feature = "test-observability")]
+fn proof_runtime_persistent_native_send_key_family(keys: &'static str) {
+    for size in [33, 256, 1024, 4096] {
+        for retained_cells in [0, 4096] {
+            for builder in ["host_persistent", "host_updated"] {
+                proof_with_partition_and_retained(
+                    builder,
+                    keys,
+                    size,
+                    Kind::DirectHamt,
+                    None,
+                    retained_cells,
+                );
+            }
+        }
     }
 }
 
 #[cfg(feature = "test-observability")]
 #[test]
-fn snapshot_association_runtime_persistent_value_native_send_preserves_store_base() {
-    for keys in ["inline", "compound", "collision"] {
-        for size in [33, 256, 1024, 4096] {
-            for retained_cells in [0, 4096] {
-                for (builder, partition) in [
-                    ("host_persistent", (size, 0)),
-                    ("host_updated", (size - 1, 1)),
-                ] {
-                    proof_with_partition_and_retained(
-                        builder,
-                        keys,
-                        size,
-                        Kind::Hamt,
-                        Some(partition),
-                        retained_cells,
-                    );
-                }
-            }
-        }
-    }
+fn snapshot_association_runtime_persistent_value_native_send_materializes_direct_hamt_inline() {
+    proof_runtime_persistent_native_send_key_family("inline");
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn snapshot_association_runtime_persistent_value_native_send_materializes_direct_hamt_compound() {
+    proof_runtime_persistent_native_send_key_family("compound");
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn snapshot_association_runtime_persistent_value_native_send_materializes_direct_hamt_collision() {
+    proof_runtime_persistent_native_send_key_family("collision");
 }

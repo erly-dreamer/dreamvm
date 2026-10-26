@@ -2006,6 +2006,157 @@ impl RegionSetOwner {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn start_or_resume_direct_routed_map_equality(
+        &self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: PreparedMapUpdateResidentRootSet<'_>,
+        capability: &crate::execution_word::ActivatedModuleLiteralSemanticCapability<'_>,
+        map_role: usize,
+        receipt: &PreparedDirectHamtPointCandidates,
+        candidate: usize,
+        candidate_role: Option<usize>,
+        incoming: PreparedLexicalSemanticOperandRef<'_>,
+        incoming_role: Option<usize>,
+        incoming_activated: Option<usize>,
+        work_budget: usize,
+    ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
+    {
+        let fail = |rejection| PreparedMapUpdateCandidateSemanticFailure {
+            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(rejection),
+            work_charged: 0,
+        };
+        let map = roots
+            .word(map_role)
+            .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::RoleMismatch))?;
+        let candidate_word = self
+            .direct_hamt_point_candidate_key(
+                lease,
+                map,
+                update_generation,
+                map_role,
+                receipt,
+                candidate,
+            )
+            .map_err(fail)?;
+        let Some(candidate_role) = candidate_role else {
+            // Route qualification above proves which actual key is compared.
+            // A never-started immediate comparison needs no descendant root.
+            if workspace.pending_resident_root.is_none()
+                && workspace.pending_resident_role.is_none()
+                && workspace.semantic.is_clear()
+                && let PreparedLexicalSemanticOperandRef::Resident(incoming) = incoming
+                && is_immediate_execution_word(incoming)
+                && is_immediate_execution_word(candidate_word)
+            {
+                return Ok(PreparedMapUpdateCandidateSemanticProgress::Ready {
+                    work_charged: 1,
+                    equal: incoming.raw() == candidate_word.raw(),
+                });
+            }
+            let need = PreparedMapUpdateResidentSemanticRootNeed {
+                update_generation,
+                source_role: map_role,
+                locus: PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate {
+                    receipt: *receipt,
+                    candidate,
+                },
+            };
+            match workspace.pending_resident_root.as_ref() {
+                None => workspace.pending_resident_root = Some(need.clone()),
+                Some(pending) if pending.matches(&need) => {}
+                Some(_) => return Err(fail(PreparedMapUpdateSemanticPlanRejection::Candidate)),
+            }
+            return Ok(
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                    work_charged: 0,
+                    need,
+                },
+            );
+        };
+        if roots.word(candidate_role) != Some(candidate_word) {
+            return Err(fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged));
+        }
+        // Canonicalize the newly admitted route key before the equality pair
+        // captures its roles. Its actual query-key alias can retire the new
+        // slot without changing an already-started comparison's identity.
+        if workspace
+            .pending_resident_root
+            .as_ref()
+            .is_some_and(|need| {
+                matches!(
+                    need.locus,
+                    PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate { .. }
+                )
+            })
+        {
+            if workspace.pending_resident_role != Some(candidate_role) {
+                return Err(fail(PreparedMapUpdateSemanticPlanRejection::Candidate));
+            }
+            if let Some(incoming_role) = incoming_role
+                && matches!(
+                    workspace
+                        .canonicalize_resident_role(self, roots, incoming_role)
+                        .map_err(fail)?,
+                    PreparedResidentRoleCanonicalization::NeedCapacity
+                )
+            {
+                return Ok(
+                    PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
+                        work_charged: 0,
+                    },
+                );
+            }
+            let canonical = workspace
+                .canonicalize_resident_role(self, roots, candidate_role)
+                .map_err(fail)?;
+            match canonical {
+                PreparedResidentRoleCanonicalization::NeedCapacity => {
+                    return Ok(
+                        PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
+                            work_charged: 0,
+                        },
+                    );
+                }
+                PreparedResidentRoleCanonicalization::Canonical(canonical)
+                    if canonical != candidate_role =>
+                {
+                    workspace.pending_resident_root = None;
+                    workspace.pending_resident_role = None;
+                    return Ok(
+                        PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
+                            work_charged: 0,
+                            duplicate_role: candidate_role,
+                            canonical_role: canonical,
+                        },
+                    );
+                }
+                PreparedResidentRoleCanonicalization::Scalar
+                | PreparedResidentRoleCanonicalization::Canonical(_) => {
+                    workspace.pending_resident_root = None;
+                    workspace.pending_resident_role = None;
+                }
+            }
+        }
+        self.start_or_resume_map_update_semantic_pair(
+            lease,
+            update_generation,
+            workspace,
+            roots,
+            capability,
+            PreparedLexicalSemanticPurpose::ExactEquality,
+            incoming,
+            incoming_role,
+            incoming_activated,
+            PreparedLexicalSemanticOperandRef::Resident(candidate_word),
+            Some(candidate_role),
+            None,
+            work_budget,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn start_or_resume_routed_map_lookup(
         &self,
         lease: &SchedulerTermLease,
@@ -2072,14 +2223,31 @@ impl RegionSetOwner {
                 workspace.clear();
                 return Err(fail(PreparedMapUpdateSemanticPlanRejection::RoleMismatch));
             }
-            let receipt = self
-                .prepare_map_update_semantic_plan_receipt(
-                    lease,
-                    source,
-                    update_generation,
-                    map_role,
+            let source_receipt = if self.map_update_hamt_descriptor(source).is_some() {
+                PreparedRoutedMapLookupSource::Store(
+                    self.prepare_map_update_semantic_plan_receipt(
+                        lease,
+                        source,
+                        update_generation,
+                        map_role,
+                    )
+                    .map_err(fail)?,
                 )
-                .map_err(fail)?;
+            } else {
+                let (_, pair_count) = self
+                    .map_update_direct_hamt_shape(source)
+                    .map_err(fail)?
+                    .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::MapRoot))?;
+                PreparedRoutedMapLookupSource::Direct {
+                    pair_count,
+                    candidates: None,
+                    root_prefix: roots
+                        .roots
+                        .len()
+                        .checked_add(roots.semantic_roots.len())
+                        .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::Candidate))?,
+                }
+            };
             if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
                 let barrier = usize::try_from(update_generation)
                     .map_err(|_| fail(PreparedMapUpdateSemanticPlanRejection::Candidate))?;
@@ -2106,19 +2274,58 @@ impl RegionSetOwner {
                 key,
                 purpose,
                 qualification: Arc::clone(capability.qualification()),
-                receipt,
+                source: source_receipt,
                 stage: PreparedRoutedMapLookupStage::Hash,
                 candidate_role: None,
             }
         };
-        self.revalidate_map_update_semantic_plan(
-            lease,
-            &query.receipt,
-            source,
-            update_generation,
-            map_role,
-        )
-        .map_err(|rejection| fail(map_map_update_plan_rejection(rejection)))?;
+        match &query.source {
+            PreparedRoutedMapLookupSource::Store(receipt) => {
+                self.revalidate_map_update_semantic_plan(
+                    lease,
+                    receipt,
+                    source,
+                    update_generation,
+                    map_role,
+                )
+                .map_err(|rejection| fail(map_map_update_plan_rejection(rejection)))?;
+            }
+            PreparedRoutedMapLookupSource::Direct {
+                pair_count,
+                candidates,
+                ..
+            } => {
+                let (_, observed_count) = self
+                    .map_update_direct_hamt_shape(source)
+                    .map_err(fail)?
+                    .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?;
+                if observed_count != *pair_count {
+                    workspace.clear();
+                    return Err(fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged));
+                }
+                if let Some(receipt) = candidates {
+                    self.revalidate_direct_hamt_point_route(
+                        lease,
+                        source,
+                        update_generation,
+                        map_role,
+                        receipt,
+                    )
+                    .map_err(fail)?;
+                }
+            }
+        }
+        if let PreparedRoutedMapLookupStage::RetireRoots { hash, candidate } = query.stage {
+            let PreparedRoutedMapLookupSource::Direct { root_prefix, .. } = &query.source else {
+                workspace.clear();
+                return Err(fail(PreparedMapUpdateSemanticPlanRejection::Candidate));
+            };
+            if roots.roots.len().checked_add(roots.semantic_roots.len()) != Some(*root_prefix) {
+                workspace.clear();
+                return Err(fail(PreparedMapUpdateSemanticPlanRejection::RoleMismatch));
+            }
+            query.stage = PreparedRoutedMapLookupStage::Collision { hash, candidate };
+        }
         // The outer selection envelope is temporarily moved out while the
         // existing hash or collision engine owns operation-local state.
         let barrier = workspace.semantic.instruction_barrier.take();
@@ -2147,47 +2354,81 @@ impl RegionSetOwner {
                         work_budget,
                     ),
             },
-            PreparedRoutedMapLookupStage::Collision { hash, candidate } => {
-                let count = self
-                    .map_update_candidate_count(
-                        lease,
-                        &query.receipt,
-                        source,
-                        update_generation,
-                        map_role,
-                        hash,
-                    )
-                    .map_err(fail);
-                match count {
-                    Err(failure) => Err(failure),
-                    Ok(count) if candidate == count => Ok(
-                        PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership {
-                            work_charged: 1,
-                            found: false,
-                        },
-                    ),
-                    Ok(count) if candidate < count => self
-                        .start_or_resume_map_update_candidate_equality(
+            PreparedRoutedMapLookupStage::Collision { hash, candidate } => match &query.source {
+                PreparedRoutedMapLookupSource::Store(receipt) => {
+                    let count = self
+                        .map_update_candidate_count(
                             lease,
-                            &query.receipt,
+                            receipt,
                             source,
                             update_generation,
                             map_role,
                             hash,
-                            candidate,
+                        )
+                        .map_err(fail);
+                    match count {
+                        Err(failure) => Err(failure),
+                        Ok(count) if candidate == count => Ok(
+                            PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership {
+                                work_charged: 1,
+                                found: false,
+                            },
+                        ),
+                        Ok(count) if candidate < count => self
+                            .start_or_resume_map_update_candidate_equality(
+                                lease,
+                                receipt,
+                                source,
+                                update_generation,
+                                map_role,
+                                hash,
+                                candidate,
+                                workspace,
+                                Some(roots),
+                                capability,
+                                incoming,
+                                incoming_role,
+                                query.candidate_role.and_then(|role| roots.word(role)),
+                                query.candidate_role,
+                                work_budget,
+                            ),
+                        Ok(_) => Err(fail(PreparedMapUpdateSemanticPlanRejection::Candidate)),
+                    }
+                }
+                PreparedRoutedMapLookupSource::Direct { candidates, .. } => {
+                    let receipt = candidates
+                        .as_ref()
+                        .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::Candidate))?;
+                    if receipt.hash != hash || candidate > receipt.candidate_count {
+                        Err(fail(PreparedMapUpdateSemanticPlanRejection::Candidate))
+                    } else if candidate == receipt.candidate_count {
+                        Ok(
+                            PreparedMapUpdateCandidateSemanticProgress::ReadyRoutedMembership {
+                                work_charged: 1,
+                                found: false,
+                            },
+                        )
+                    } else {
+                        self.start_or_resume_direct_routed_map_equality(
+                            lease,
+                            update_generation,
                             workspace,
-                            Some(roots),
+                            roots,
                             capability,
+                            map_role,
+                            receipt,
+                            candidate,
+                            query.candidate_role,
                             incoming,
                             incoming_role,
-                            query.candidate_role.and_then(|role| roots.word(role)),
-                            query.candidate_role,
+                            incoming_activated,
                             work_budget,
-                        ),
-                    Ok(_) => Err(fail(PreparedMapUpdateSemanticPlanRejection::Candidate)),
+                        )
+                    }
                 }
-            }
-            PreparedRoutedMapLookupStage::Matched { .. } => {
+            },
+            PreparedRoutedMapLookupStage::RetireRoots { .. }
+            | PreparedRoutedMapLookupStage::Matched { .. } => {
                 Err(fail(PreparedMapUpdateSemanticPlanRejection::Candidate))
             }
         };
@@ -2206,6 +2447,37 @@ impl RegionSetOwner {
                         work_charged,
                         hash,
                     } => {
+                        if let PreparedRoutedMapLookupSource::Direct {
+                            pair_count,
+                            candidates,
+                            ..
+                        } = &mut query.source
+                        {
+                            let receipt = self
+                                .prepare_direct_hamt_point_candidates(
+                                    lease,
+                                    source,
+                                    update_generation,
+                                    map_role,
+                                    hash,
+                                )
+                                .map_err(|rejection| PreparedMapUpdateCandidateSemanticFailure {
+                                    rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                                        rejection,
+                                    ),
+                                    work_charged,
+                                })?;
+                            if receipt.pair_count != *pair_count {
+                                workspace.clear();
+                                return Err(PreparedMapUpdateCandidateSemanticFailure {
+                                    rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                                        PreparedMapUpdateSemanticPlanRejection::SourceChanged,
+                                    ),
+                                    work_charged,
+                                });
+                            }
+                            *candidates = Some(receipt);
+                        }
                         // Move only the outer envelope across the hash-to-route
                         // handoff; the old key operation and receipts are retired.
                         let barrier = workspace.semantic.instruction_barrier.take();
@@ -2217,7 +2489,12 @@ impl RegionSetOwner {
                         workspace.semantic.get_map_elements = selection;
                         workspace.resident_publication = Some(observed.clone());
                         query.stage =
-                            PreparedRoutedMapLookupStage::Collision { hash, candidate: 0 };
+                            if matches!(query.source, PreparedRoutedMapLookupSource::Direct { .. })
+                            {
+                                PreparedRoutedMapLookupStage::RetireRoots { hash, candidate: 0 }
+                            } else {
+                                PreparedRoutedMapLookupStage::Collision { hash, candidate: 0 }
+                            };
                         PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }
                     }
                     PreparedMapUpdateCandidateSemanticProgress::Ready {
@@ -2237,12 +2514,28 @@ impl RegionSetOwner {
                                 found: true,
                             }
                         } else {
+                            if matches!(query.source, PreparedRoutedMapLookupSource::Direct { .. })
+                            {
+                                let barrier = workspace.semantic.instruction_barrier.take();
+                                let sequence = workspace.semantic.operand_sequence.take();
+                                let selection = workspace.semantic.get_map_elements.take();
+                                workspace.clear();
+                                workspace.semantic.instruction_barrier = barrier;
+                                workspace.semantic.operand_sequence = sequence;
+                                workspace.semantic.get_map_elements = selection;
+                                workspace.resident_publication = Some(observed.clone());
+                            }
                             query.candidate_role = None;
-                            query.stage = PreparedRoutedMapLookupStage::Collision {
-                                hash,
-                                candidate: candidate.checked_add(1).ok_or_else(|| {
-                                    fail(PreparedMapUpdateSemanticPlanRejection::Candidate)
-                                })?,
+                            let candidate = candidate.checked_add(1).ok_or_else(|| {
+                                fail(PreparedMapUpdateSemanticPlanRejection::Candidate)
+                            })?;
+                            query.stage = if matches!(
+                                query.source,
+                                PreparedRoutedMapLookupSource::Direct { .. }
+                            ) {
+                                PreparedRoutedMapLookupStage::RetireRoots { hash, candidate }
+                            } else {
+                                PreparedRoutedMapLookupStage::Collision { hash, candidate }
                             };
                             PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }
                         }
@@ -2419,6 +2712,9 @@ impl RegionSetOwner {
             });
         }
 
+        // Direct MapMembership consumers can require physical pair ordinals
+        // for mutation. Value selection and key-only queries use GetMapElements
+        // and consume a routed presence result without that whole-map scan.
         if matches!(
             purpose,
             PreparedLexicalSemanticPurpose::MapMembership
@@ -2426,7 +2722,15 @@ impl RegionSetOwner {
         ) && let (PreparedLexicalSemanticOperandRef::Resident(map), Some(map_role), None) =
             (left, left_resident_role, left_activated_ordinal)
             && roots.word(map_role).map(ExecutionWord::raw) == Some(map.raw())
-            && self.map_update_hamt_descriptor(map).is_some()
+            && (self.map_update_hamt_descriptor(map).is_some()
+                || (purpose == PreparedLexicalSemanticPurpose::GetMapElements
+                    && self
+                        .map_update_direct_hamt_shape(map)
+                        .map_err(|rejection| PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(rejection),
+                            work_charged: 0,
+                        })?
+                        .is_some()))
         {
             let result = self.start_or_resume_routed_map_lookup(
                 lease,
@@ -3778,14 +4082,6 @@ impl RegionSetOwner {
             workspace.clear();
             return Err(fail(PreparedMapUpdateSemanticPlanRejection::RoleMismatch));
         }
-        self.revalidate_map_update_semantic_plan(
-            lease,
-            &query.receipt,
-            source,
-            update_generation,
-            map_role,
-        )
-        .map_err(|rejection| fail(map_map_update_plan_rejection(rejection)))?;
         let observed = self
             .root_scan_identity(lease)
             .map_err(|_| fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?;
@@ -3804,59 +4100,99 @@ impl RegionSetOwner {
                 rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(rejection),
                 work_charged: 0,
             })?;
-        let descriptor = self
-            .map_update_hamt_descriptor(source)
-            .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?;
-        let hash = MapKeyHash64::from_raw(hash);
-        let overlay = descriptor
-            .origins
-            .map
-            .prepare_query_route(hash)
-            .map_err(|rejection| {
-                fail(map_map_update_plan_rejection(map_overlay_query_rejection(
-                    rejection,
-                )))
-            })?;
-        let value = if candidate < overlay.candidate_count() {
-            let selected = overlay
-                .candidate(candidate)
-                .map_err(|rejection| {
-                    fail(map_map_update_plan_rejection(map_overlay_query_rejection(
-                        rejection,
-                    )))
-                })?
-                .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::Candidate))?;
-            let live = LiveB5Source::open_region_set_detach(self)
-                .map_err(|_| fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?;
-            let child = live
-                .qualify_resident_map_origin(
-                    descriptor,
-                    *selected.value(),
-                    ResidentMapOriginRole::Value,
-                    RelocationWordLocation::Root(map_role),
+        let value = match &query.source {
+            PreparedRoutedMapLookupSource::Direct {
+                pair_count,
+                candidates,
+                ..
+            } => {
+                let receipt = candidates
+                    .as_ref()
+                    .filter(|receipt| receipt.hash == hash && receipt.pair_count == *pair_count)
+                    .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::Candidate))?;
+                let (live, route) = self
+                    .revalidate_direct_hamt_point_route(
+                        lease,
+                        source,
+                        update_generation,
+                        map_role,
+                        receipt,
+                    )
+                    .map_err(fail)?;
+                let word = route
+                    .candidate_value(&live, candidate)
+                    .map_err(|_| fail(PreparedMapUpdateSemanticPlanRejection::Candidate))?;
+                let pin = self
+                    .with_owner_term_ref(word, |term| term.pin())
+                    .map_err(|_| fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?
+                    .map_err(|_| fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?;
+                PreparedGetMapElementsValueSelection::Resident(pin)
+            }
+            PreparedRoutedMapLookupSource::Store(receipt) => {
+                self.revalidate_map_update_semantic_plan(
+                    lease,
+                    receipt,
+                    source,
+                    update_generation,
+                    map_role,
                 )
-                .map_err(|_| fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?;
-            let word = child
-                .descriptor
-                .child(child.offset)
-                .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::Candidate))?;
-            let pin = self
-                .with_owner_term_ref(word, |term| term.pin())
-                .map_err(|_| fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?
-                .map_err(|_| fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?;
-            PreparedGetMapElementsValueSelection::Resident(pin)
-        } else {
-            let base = descriptor
-                .store
-                .prepare_map_update_query_route(hash)
                 .map_err(|rejection| fail(map_map_update_plan_rejection(rejection)))?;
-            let ordinal = candidate
-                .checked_sub(overlay.candidate_count())
-                .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::Candidate))?;
-            PreparedGetMapElementsValueSelection::Imported(
-                base.candidate_value_import(ordinal)
-                    .map_err(|rejection| fail(map_map_update_plan_rejection(rejection)))?,
-            )
+                let descriptor = self
+                    .map_update_hamt_descriptor(source)
+                    .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?;
+                let hash = MapKeyHash64::from_raw(hash);
+                let overlay =
+                    descriptor
+                        .origins
+                        .map
+                        .prepare_query_route(hash)
+                        .map_err(|rejection| {
+                            fail(map_map_update_plan_rejection(map_overlay_query_rejection(
+                                rejection,
+                            )))
+                        })?;
+                if candidate < overlay.candidate_count() {
+                    let selected = overlay
+                        .candidate(candidate)
+                        .map_err(|rejection| {
+                            fail(map_map_update_plan_rejection(map_overlay_query_rejection(
+                                rejection,
+                            )))
+                        })?
+                        .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::Candidate))?;
+                    let live = LiveB5Source::open_region_set_detach(self)
+                        .map_err(|_| fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?;
+                    let child = live
+                        .qualify_resident_map_origin(
+                            descriptor,
+                            *selected.value(),
+                            ResidentMapOriginRole::Value,
+                            RelocationWordLocation::Root(map_role),
+                        )
+                        .map_err(|_| fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?;
+                    let word = child
+                        .descriptor
+                        .child(child.offset)
+                        .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::Candidate))?;
+                    let pin = self
+                        .with_owner_term_ref(word, |term| term.pin())
+                        .map_err(|_| fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?
+                        .map_err(|_| fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged))?;
+                    PreparedGetMapElementsValueSelection::Resident(pin)
+                } else {
+                    let base = descriptor
+                        .store
+                        .prepare_map_update_query_route(hash)
+                        .map_err(|rejection| fail(map_map_update_plan_rejection(rejection)))?;
+                    let ordinal = candidate
+                        .checked_sub(overlay.candidate_count())
+                        .ok_or_else(|| fail(PreparedMapUpdateSemanticPlanRejection::Candidate))?;
+                    PreparedGetMapElementsValueSelection::Imported(
+                        base.candidate_value_import(ordinal)
+                            .map_err(|rejection| fail(map_map_update_plan_rejection(rejection)))?,
+                    )
+                }
+            }
         };
         let mut state = workspace
             .semantic
@@ -4505,6 +4841,30 @@ impl RegionSetOwner {
         };
         validation.map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
         let word = match &need.locus {
+            PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate {
+                receipt,
+                candidate,
+            } => {
+                if open_source.is_none() {
+                    *open_source = Some(
+                        LiveB5Source::open_region_set_detach(self)
+                            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?,
+                    );
+                }
+                let live = open_source
+                    .as_ref()
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+                let route = self.revalidate_direct_hamt_point_route_in_source(
+                    live,
+                    source,
+                    need.update_generation,
+                    source_role,
+                    receipt,
+                )?;
+                route
+                    .candidate_key(live, *candidate)
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Candidate)?
+            }
             PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
                 hash,
                 candidate,

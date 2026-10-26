@@ -1374,8 +1374,7 @@ fn discarded_fragment_trace_reclamation_includes_message_words() {
     .unwrap();
     let (plan, owned) = source.prepare_incoming_message_copy(&[]).unwrap();
     assert!(owned.is_empty());
-    let mut root = heap.with_term_scope(|scope| scope.nil());
-    heap.with_term_scope(|mut scope| {
+    let discarded = heap.with_term_scope(|mut scope| {
         scope
             .prepare_term_build(
                 &lease,
@@ -1391,10 +1390,8 @@ fn discarded_fragment_trace_reclamation_includes_message_words() {
             ))
             .build()
             .unwrap()
-            .into_parts()
-            .0
-            .publish_into(&mut root)
     });
+    drop(discarded);
     let before = heap.with_term_scope(|scope| scope.gc_info_observation());
     let start = selected_gc_trace_info(before, 0, 0);
     assert_eq!(
@@ -13803,7 +13800,7 @@ mod selected_hibernate_source_tests {
             .find("let mut retained_zero_roots = None;")
             .expect("the inventory callback owns zero-root retention");
         let collect = selected
-            .find("collect_with_region_root_inventory(")
+            .find("collect_with_region_root_inventory_and_max_heap_semantics(")
             .expect("the selected hibernate path collects RegionSet roots");
         let release = selected
             .find("drop(retained_zero_roots);")

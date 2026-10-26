@@ -1540,9 +1540,6 @@ impl ProcessKernel {
                 .prepared
                 .as_mut()
                 .expect("an armed deferred completion retains its transaction");
-            prepared
-                .prepared
-                .refresh_selected_host_phase(host_attachments)?;
             prepared.prepared.reproject_selected_holder(
                 lease,
                 state.term_domain_lease(),

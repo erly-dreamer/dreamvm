@@ -63,16 +63,41 @@ fn only_the_monitor_down_reservation_can_mint_the_scalar_tag() {
         .split_whitespace()
         .collect::<String>();
     assert!(down_mode_code.contains("ResidentMonitorDownMessageBox::try_new(monitor_ref)"));
-    assert!(down_mode_code.contains(
-        "reserve_message_insertion_with_monitor(token,Some(monitor_down),priority,root_count,data_mode)"
-    ));
+    assert!(
+        down_mode_code.contains(
+            "reserve_message_insertion_with_monitor(token,Some(monitor_down),priority,root_count,data_mode,)"
+        ) || down_mode_code.contains(
+            "reserve_message_insertion_with_monitor(token,Some(monitor_down),priority,root_count,data_mode)"
+        )
+    );
     assert!(!down_mode_code.contains("ExecutionWord"));
     assert!(!down_mode_code.contains("Term"));
     assert!(!down_mode_code.contains("OwnedTerm"));
 
-    let publish = rust_source::item(&inbox, "pub fn publish_reserved_messages(");
-    assert!(publish.contains("ResidentInboxMsgToken::MonitorDown("));
-    assert!(publish.contains("monitor_down.install_token(token)"));
+    let publication = process_source("inbox/publication.rs");
+    let publish = rust_source::item(&publication, "pub fn publish_reserved_messages(");
+    let publish_code = rust_source::code(&publish)
+        .split_whitespace()
+        .collect::<String>();
+    assert!(
+        publish_code
+            .contains("publish_reserved_messages_with_fragment_span(reservation,roots,0,None)")
+    );
+    assert!(!publish_code.contains("ResidentInboxMsgToken::MonitorDown("));
+    assert!(!publish_code.contains("install_token("));
+
+    let publish_with_fragment_span = rust_source::item(
+        &publication,
+        "pub fn publish_reserved_messages_with_fragment_span(",
+    );
+    let publish_with_fragment_span_code = rust_source::code(&publish_with_fragment_span)
+        .split_whitespace()
+        .collect::<String>();
+    assert!(publish_with_fragment_span_code.contains("lettoken=matchmonitor_down"));
+    assert!(
+        publish_with_fragment_span_code
+            .contains("ResidentInboxMsgToken::MonitorDown(monitor_down.install_token(token))")
+    );
 }
 
 #[test]

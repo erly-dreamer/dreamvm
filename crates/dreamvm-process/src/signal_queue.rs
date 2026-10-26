@@ -739,11 +739,13 @@ impl Signal {
             | Self::ProcessFlagRequest { .. }
             | Self::IntrospectRequest { .. }
             | Self::ProcessSuspensionRequest { .. }
-            | Self::ImplicitReceiveMarker { .. }
             | Self::ProcessBooleanQuery {
                 query: crate::ProcessBooleanQuery::Alive,
                 ..
             } => 1,
+            // This transports OTP's receive SaveEnd boundary; it is not
+            // itself a signal charged to the waiting caller.
+            Self::ImplicitReceiveMarker { .. } => 0,
             Self::AliasMsg { .. } => 1,
             Self::SelectedTraceChange { request } => match &request.request.target {
                 dreamvm_error::YieldingTraceTarget::Port(_)

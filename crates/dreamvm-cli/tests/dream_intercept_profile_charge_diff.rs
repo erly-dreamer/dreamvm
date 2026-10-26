@@ -36,20 +36,13 @@
 //! EXCLUDED from its caller's rather than folded into it. A double charge would
 //! show up as `wrap` exceeding `build`.
 //!
-//! Two values are deliberately outside the compared set:
-//!
-//! * The `call_time` MICROSECONDS. OTP reported `erlang:put/2` as both charged
-//!   and uncharged across runs of this very probe, because the call is faster
-//!   than its clock's resolution. The per-pid COUNT in the `call_time` registry
-//!   is the stable half, and a count of 5 there is what proves the class opened
-//!   a row at all.
-//! * The intercept's allocated WORDS. OTP charges what the native body
-//!   allocated (3 words for these five `erlang:put/2` calls); DREAM's word
-//!   counter only observes interpreter data-construction opcodes, so a body
-//!   that allocates in Rust contributes 0. That is the separate, already
-//!   registered `call_memory` gap, and it applies to every native BIF, not to
-//!   intercepts specifically. It is asserted here per-engine so that closing
-//!   that gap fails this test rather than silently passing it.
+//! `call_time` MICROSECONDS are deliberately outside the compared set. OTP
+//! reported `erlang:put/2` as both charged and uncharged across runs of this
+//! probe, because the call is faster than its clock's resolution. The per-pid
+//! COUNT in the `call_time` registry is stable, and a count of 5 proves that
+//! the class opened a row at all. Allocation words remain part of the oracle:
+//! both engines must report the three words committed by these five native
+//! `erlang:put/2` calls.
 
 mod support;
 
@@ -234,10 +227,6 @@ fn an_intercepted_mfa_is_charged_by_both_profile_classes() {
          ===\n{oracle_text}"
     );
 
-    // The one value that is not expected to agree yet: OTP counts words the
-    // native body allocated, DREAM's counter only sees interpreter-built data.
-    // Registered as the `call_memory`-native-words gap, which is not specific to
-    // intercepts. When it closes, DREAM's line becomes OTP's and this fails.
     assert_eq!(
         engine_specific(&oracle_text, "engine_specific_mem_words_put"),
         "engine_specific_mem_words_put -> 3",
@@ -245,9 +234,8 @@ fn an_intercepted_mfa_is_charged_by_both_profile_classes() {
     );
     assert_eq!(
         engine_specific(&dream_text, "engine_specific_mem_words_put"),
-        "engine_specific_mem_words_put -> 0",
-        "DREAM's native-allocation column moved; if `call_memory` learned to \
-         count words allocated inside a native body, retire the registered gap \
-         and make this equal OTP's 3\n{dream_text}"
+        engine_specific(&oracle_text, "engine_specific_mem_words_put"),
+        "DREAM must count the words committed by the intercepted native body\n\
+         {dream_text}"
     );
 }

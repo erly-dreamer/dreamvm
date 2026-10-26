@@ -9290,16 +9290,44 @@ fn selected_early_service_finish_folds_base_reductions_once() {
     let metrics = scenario.scheduler.vm_registries().runtime_metrics.clone();
     let before = metrics.reductions_total();
 
-    let first = scenario.scheduler.run_one();
+    // The compound-key comparison may first exhaust an ordinary scheduler
+    // slice. Only that same process's Yielded slices can precede its service
+    // park; exit, another pid, or any other outcome stops and fails below.
+    let mut first = None;
+    for _ in 0..DRIVE_BUDGET {
+        let outcome = scenario.scheduler.run_one();
+        if matches!(&outcome, RunResult::Yielded(pid) if pid == &entry) {
+            continue;
+        }
+        first = Some(outcome);
+        break;
+    }
+    let first =
+        first.expect("the map-update service boundary must occur within the scheduler budget");
     assert!(
         matches!(first, RunResult::Waiting(ref pid) if pid == &entry),
-        "the first map-update service boundary must park the selected process: {first:?}",
+        "only same-process yields may precede the map-update service boundary: {first:?}",
     );
     let vm_delta = metrics.reductions_total() - before;
-    let process_delta = scenario
+    let (status, synchronous_port_call, process_delta) = scenario
         .scheduler
-        .test_with_resident(&entry, |process| process.reductions)
+        .test_with_resident(&entry, |process| {
+            (
+                process.status.clone(),
+                process.synchronous_port_call,
+                process.reductions,
+            )
+        })
         .expect("the service-boundary process remains resident");
+    assert_eq!(
+        status,
+        dreamvm_process::ProcessStatus::Waiting,
+        "the selected process remains parked at the service boundary",
+    );
+    assert!(
+        synchronous_port_call,
+        "this Waiting result is the map-update service park, not terminal exit",
+    );
     assert!(
         vm_delta > 0,
         "the early slot must fold its spent reductions before returning Waiting"

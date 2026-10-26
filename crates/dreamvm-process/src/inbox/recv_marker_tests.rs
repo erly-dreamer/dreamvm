@@ -281,9 +281,10 @@ fn recv_marker_preserved_and_adjusted_across_message_flush() {
 fn publish_required_marker(inbox: &mut Inbox, reference: Ref) {
     let words = reference.ids().try_into().unwrap();
     assert!(inbox.reserve_required_recv_marker(words));
-    let entry = StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(
-        Signal::ImplicitReceiveMarker { reference },
-    )));
+    let signal = Signal::ImplicitReceiveMarker { reference };
+    assert_eq!(signal.otp_selected_outer_count_units(), 0);
+    assert!(!signal.is_otp_message_queue_entry());
+    let entry = StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(signal)));
     let publication = inbox
         .prepare_selected_staged_publication(
             dreamvm_term::execution_word_proof().nil(),

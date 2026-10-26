@@ -915,6 +915,10 @@ impl core::fmt::Debug for PreparedMapUpdateResidentSemanticRootNeed {
             .field(
                 "locus",
                 &match self.locus {
+                    PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate {
+                        candidate,
+                        ..
+                    } => ("direct-hamt-candidate", candidate),
                     PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
                         candidate,
                         ..
@@ -987,6 +991,16 @@ impl PreparedMapUpdateResidentSemanticRootNeed {
         self.update_generation == other.update_generation
             && self.source_role == other.source_role
             && match (&self.locus, &other.locus) {
+                (
+                    PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate {
+                        receipt: left_receipt,
+                        candidate: left_candidate,
+                    },
+                    PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate {
+                        receipt: right_receipt,
+                        candidate: right_candidate,
+                    },
+                ) => left_receipt == right_receipt && left_candidate == right_candidate,
                 (
                     PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
                         hash: left_hash,
@@ -1208,6 +1222,25 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             pending_binding_need: None,
             bindings: PersistentSemanticPlanBindingSession::new(),
             semantic: PreparedLexicalSemanticWorkspace::new(),
+        }
+    }
+
+    /// Return the input-role prefix retained after a routed phase completes.
+    ///
+    /// Hash and rejected-candidate completion clear every comparison task,
+    /// identity and schedule before exposing this prefix. The upper holder
+    /// must truncate only its appended semantic suffix before advancing again.
+    /// Original input roles, including candidate aliases, remain in the prefix.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn routed_lookup_retained_root_prefix(&self) -> Option<usize> {
+        let query = self.routed_lookup.as_ref()?;
+        match (&query.source, query.stage) {
+            (
+                PreparedRoutedMapLookupSource::Direct { root_prefix, .. },
+                PreparedRoutedMapLookupStage::RetireRoots { .. },
+            ) => Some(*root_prefix),
+            _ => None,
         }
     }
 
@@ -4751,6 +4784,30 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         {
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         }
+        if let PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate {
+            receipt,
+            candidate,
+        } = &need.locus
+        {
+            let query = self
+                .routed_lookup
+                .as_mut()
+                .filter(|query| {
+                    query.generation == need.update_generation
+                        && query.map_role == need.source_role
+                        && matches!(query.source, PreparedRoutedMapLookupSource::Direct {
+                        candidates: Some(saved), ..
+                    } if saved == *receipt)
+                        && matches!(query.stage, PreparedRoutedMapLookupStage::Collision {
+                        hash, candidate: saved_candidate,
+                    } if hash == receipt.hash && saved_candidate == *candidate)
+                        && query.candidate_role.is_none()
+                })
+                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+            query.candidate_role = Some(child_role);
+            self.pending_resident_role = Some(child_role);
+            return Ok(());
+        }
         if let PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
             hash,
             candidate,
@@ -4925,7 +4982,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     Some((schedule_index, *pair, *side)),
                 )
             }
-            PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate { .. }
+            PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate { .. }
+            | PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate { .. }
             | PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry { .. }
             | PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry { .. }
             | PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry { .. }
@@ -5356,7 +5414,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     target, ..
                 }) => (*target, None),
                 Some(
-                    PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate { .. }
+                    PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate { .. }
+                    | PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate { .. }
                     | PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry { .. }
                     | PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry { .. }
                     | PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry { .. }

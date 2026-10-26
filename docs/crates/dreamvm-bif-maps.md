@@ -67,7 +67,9 @@ ordered iteration. Physical Flat maps retain representation-order snapshots
 and the existing hash-route/exact-collision reconstruction, including valid
 large Flat maps. Small enumeration retains exact-key snapshots.
 Ordered/custom-key iteration uses the existing resident exact-key point
-transaction for each admitted key.
+transaction for each admitted key. Direct and literal-area HAMTs rederive the
+requested key's actual route after bounded hashing and compare only its
+collision candidates. They do not enumerate the whole map for each key.
 The owning `map_snapshot` consumer uses real committed BEAM builders and
 traversals. Its separate original-root source-kind and collection laws qualify
 physical representation without adding a map owner, cache or production

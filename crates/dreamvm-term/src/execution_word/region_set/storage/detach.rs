@@ -279,7 +279,10 @@ impl RegionSetFragmentDetachSession {
             route_plan = workspace
                 .routed_lookup
                 .take()
-                .map(|route| route.receipt.plan);
+                .and_then(|route| match route.source {
+                    PreparedRoutedMapLookupSource::Store(receipt) => Some(receipt.plan),
+                    PreparedRoutedMapLookupSource::Direct { .. } => None,
+                });
             bindings = Some(core::mem::replace(
                 &mut workspace.bindings,
                 PersistentSemanticPlanBindingSession::new(),

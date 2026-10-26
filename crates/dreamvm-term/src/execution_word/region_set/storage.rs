@@ -4769,14 +4769,24 @@ struct PreparedRoutedMapLookup {
     key: PreparedMapUpdateSemanticReceiptSource,
     purpose: PreparedLexicalSemanticPurpose,
     qualification: Arc<ModuleLiteralSourceQualification>,
-    receipt: PreparedMapUpdateSemanticPlanReceipt,
+    source: PreparedRoutedMapLookupSource,
     stage: PreparedRoutedMapLookupStage,
     candidate_role: Option<usize>,
 }
 
-#[derive(Clone, Copy)]
+enum PreparedRoutedMapLookupSource {
+    Store(PreparedMapUpdateSemanticPlanReceipt),
+    Direct {
+        pair_count: usize,
+        candidates: Option<PreparedDirectHamtPointCandidates>,
+        root_prefix: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreparedRoutedMapLookupStage {
     Hash,
+    RetireRoots { hash: u64, candidate: usize },
     Collision { hash: u64, candidate: usize },
     Matched { hash: u64, candidate: usize },
 }
@@ -5571,6 +5581,10 @@ struct PreparedMapUpdatePendingHybridSchedule {
 
 #[derive(Clone)]
 enum PreparedMapUpdateResidentSemanticRootLocus {
+    DirectHamtCandidate {
+        receipt: PreparedDirectHamtPointCandidates,
+        candidate: usize,
+    },
     OverlayCandidate {
         hash: MapKeyHash64,
         candidate: usize,
@@ -16009,6 +16023,14 @@ impl RegionSetSemanticPairLoan<'_> {
                     true,
                 )
                 .map_err(PreparedMapUpdateCandidateSemanticRootBankFailure::Candidate)?;
+            if let Some(prefix) = workspace.routed_lookup_retained_root_prefix() {
+                let retained = prefix
+                    .checked_sub(seed_roots.len())
+                    .filter(|retained| *retained <= semantic_roots.len())
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)?;
+                semantic_roots.truncate(retained);
+                self.parent_projection_cache = RootedSemanticParentProjectionCache::new();
+            }
             match progress {
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                     work_charged,

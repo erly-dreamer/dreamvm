@@ -506,6 +506,14 @@ the check selects GC before a first-hit reference scan or exception clear.
 Otherwise the ordered scan reports complete span charges through its first
 non-exception hit.
 
+Fragment copy receipts retain the complete semantic allocation extent,
+including normalized boxed numbers, magic-reference/resource shells and native
+record instances. Mixed graphs that cannot use occurrence expansion still
+charge those original copied allocations. This quantity is separate from the
+partial ordinary occupancy stock above; GC-need validates it against the
+carrier's complete allocation span, including allocations no longer reachable
+from its payload.
+
 `erts_debug:flat_size/1` counts logical copied words, repeating shared edges and
 including literals. The global empty tuple contributes zero. Map geometry joins
 Store and resident routes as one logical head. `erts_debug:size_shared/1`
@@ -597,9 +605,20 @@ schedule another map without borrowing the outer comparator again. Physical
 and canonical facets coexist when a lookup queries its own outer map.
 The actual membership candidate task selects physical order; a role alone does
 not select order. Scalar tasks and pending root needs retain the same selected
-checkpoint, and GetMapElements keeps its physical checkpoint through value
-selection after comparison. Collection refresh requalifies the original
-inventoried source role and publication receipt before projecting checkpoints.
+checkpoint. Direct and literal-area GetMapElements lookups hash the requested
+key through the existing bounded semantic workspace and compare only its
+actual route candidates. Compound candidate keys enter the existing resident
+root bank before exact comparison; immediate keys need no child admission.
+The source-free point receipt preserves collision progress, and final value
+selection rederives that route from the current rooted map. Hash completion
+and each rejected candidate release their admitted semantic-root suffix through
+the existing holder bank. The next comparison requires the exact original
+input prefix, including aliases, before reusing descendant roles. Store
+lookups keep
+their immutable plan and overlay-first route. General MapMembership retains
+physical pair ordinals for mutation consumers. Collection refresh requalifies
+the original inventoried source role and publication receipt before projecting
+checkpoints or routes.
 No full-pair cache lives in a freshly opened semantic source. Synchronous full
 map consumers use checked visitation; the bounded resource/buffer magic-field
 probe retains its existing indexed projection.

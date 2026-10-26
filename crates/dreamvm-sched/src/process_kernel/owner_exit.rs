@@ -2915,16 +2915,7 @@ pub(crate) fn advance_claimed_selected_owner_exit(
             );
         #[cfg(not(feature = "beam"))]
         let preserve_beam = false;
-        if matches!(
-            prepared.prepared.attachment,
-            PreparedTerminalAttachment::RustHost(_)
-        ) && prepared
-            .prepared
-            .refresh_selected_host_phase(host_attachments)
-            .is_err()
-        {
-            Err(())
-        } else if preserve_beam {
+        if preserve_beam {
             #[cfg(feature = "beam")]
             if prepared.prepared.port_signal_terminal
                 && prepared.prepared.cleanup.active_completion.is_none()
@@ -3020,15 +3011,6 @@ pub(crate) fn advance_deferred_owner_exit_override(
         let ClaimedSelectedOwnerExitWork::DeferredOverride { prepared, .. } = work else {
             unreachable!("the deferred override driver receives its exact purpose")
         };
-        if matches!(
-            prepared.prepared.attachment,
-            PreparedTerminalAttachment::RustHost(_)
-        ) {
-            prepared
-                .prepared
-                .refresh_selected_host_phase(host_attachments)
-                .map_err(|_| DeferredOwnerExitOverrideFailure::Invariant)?;
-        }
         prepared
             .prepared
             .reproject_selected_holder(lease, state.term_domain_lease(), host_attachments, fibers)
@@ -5830,10 +5812,9 @@ impl PreparedResidentTerminal {
         Ok(())
     }
 
-    /// Remove the selected holder from its exact registry before rewriting the
-    /// execution union to Taskless. A completed rootless native fiber waits in
-    /// the terminal cleanup until `Exited`; a suspended opaque fiber retires
-    /// before any moving owner-exit heap work.
+    /// Reproject the selected holder to Taskless before moving owner-exit work.
+    /// A deferred tombstone, pending startup host, and fiber retire here. An
+    /// immediate host remains keyed until the composite physical close.
     pub(crate) fn reproject_selected_holder(
         &mut self,
         lease: &mut RunLease<'_>,
@@ -5842,6 +5823,9 @@ impl PreparedResidentTerminal {
         fibers: &mut NativeFiberRegistry,
     ) -> Result<(), ResidentTerminalPrepareError> {
         let _ = term_lease;
+        if matches!(&self.attachment, PreparedTerminalAttachment::RustHost(_)) {
+            self.refresh_selected_host_phase(hosts)?;
+        }
         let expected = match &self.attachment {
             PreparedTerminalAttachment::None => ResidentTerminalAttachment::None,
             PreparedTerminalAttachment::RustHost(_) => lease.terminal_attachment(),
@@ -5850,6 +5834,10 @@ impl PreparedResidentTerminal {
         lease
             .prevalidate_selected_terminal_holder(expected)
             .map_err(ResidentTerminalPrepareError::Resident)?;
+        let retain_host_until_close = matches!(
+            &self.attachment,
+            PreparedTerminalAttachment::RustHost(host) if host.is_terminal_pending()
+        );
         let attachment_drop = match &self.attachment {
             PreparedTerminalAttachment::None => None,
             PreparedTerminalAttachment::RustHost(host) => {
@@ -5865,10 +5853,17 @@ impl PreparedResidentTerminal {
                     .ok_or(ResidentTerminalPrepareError::MissingFiberAttachment)?,
             ),
         };
-        let attachment = std::mem::replace(&mut self.attachment, PreparedTerminalAttachment::None);
-        let host = match attachment {
-            PreparedTerminalAttachment::RustHost(host) => Some(hosts.take_prepared_terminal(host)),
-            PreparedTerminalAttachment::None | PreparedTerminalAttachment::Fiber(_) => None,
+        let host = if retain_host_until_close {
+            None
+        } else {
+            let attachment =
+                std::mem::replace(&mut self.attachment, PreparedTerminalAttachment::None);
+            match attachment {
+                PreparedTerminalAttachment::RustHost(host) => {
+                    Some(hosts.take_prepared_terminal(host))
+                }
+                PreparedTerminalAttachment::None | PreparedTerminalAttachment::Fiber(_) => None,
+            }
         };
         #[cfg(feature = "beam")]
         self.withdraw_nif_init_retirement(lease, term_lease);

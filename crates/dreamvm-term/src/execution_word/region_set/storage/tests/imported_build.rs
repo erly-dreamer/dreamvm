@@ -9446,7 +9446,7 @@ fn imported_store_map_reuses_its_original_binary_shell(
         let mut found = false;
         for _ in 0..4096 {
             use PreparedMapUpdateCandidateSemanticProgress as Progress;
-            match owner
+            let progress = owner
                 .start_or_resume_map_update_semantic_pair(
                     &domain.lease,
                     generation,
@@ -9462,8 +9462,11 @@ fn imported_store_map_reuses_its_original_binary_shell(
                     None,
                     64,
                 )
-                .unwrap()
-            {
+                .unwrap();
+            if let Some(prefix) = workspace.routed_lookup_retained_root_prefix() {
+                roots.truncate(prefix);
+            }
+            match progress {
                 Progress::Pending { .. } => {}
                 Progress::NeedPairCapacity { .. } => {
                     workspace.try_reserve_pending_pair_capacity().unwrap()
@@ -11148,4 +11151,230 @@ fn measure_literal_origin_owned_import() {
         initial.live_manifest_retained_binary_bytes
     );
     println!("work_digest={work_digest}");
+}
+
+#[test]
+fn incoming_magic_reference_carrier_retains_complete_semantic_extent() {
+    let domain = Domain::new();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let first = builder.magic_reference(
+            domain.vm.mint_ref([11, 13, 17]).unwrap(),
+            MagicPayload::new(Arc::new(23_u64)),
+        )?;
+        let second = builder.magic_reference(
+            domain.vm.mint_ref([29, 31, 37]).unwrap(),
+            MagicPayload::new(Arc::new(41_u64)),
+        )?;
+        let message = builder.tuple(&[first, second])?;
+        builder.select_result(message)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let root = sender
+        .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
+        .unwrap()
+        .exported_root;
+    let owned = sender
+        .detach_fragment_root_batch(&domain.lease, &[root])
+        .unwrap()
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![owned],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap()
+    .with_incoming_message_allocation(None);
+    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let commit = receiver
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            base,
+        )
+        .unwrap();
+    // OTP erl_term.h gives each magic-reference shell three words. Both
+    // shells belong to this carrier even though ordinary occupancy omits them.
+    assert_eq!(commit.report.imported_allocation_words, 9);
+    let fragment = commit.fragment_span.as_ref().unwrap();
+    let source = LiveB5Source::open(&receiver).unwrap();
+    let mut direct_words = 0;
+    let mut cold_words = 0;
+    literal_area_scan::visit_fragment_allocations(
+        &source,
+        fragment,
+        |error| error,
+        |allocation| {
+            match allocation {
+                literal_area_scan::FragmentAllocation::Direct { start, end, .. } => {
+                    direct_words += collection::direct_object_heap_words(
+                        &source,
+                        DirectSpace::Young,
+                        start,
+                        end,
+                    )?;
+                }
+                literal_area_scan::FragmentAllocation::Cold { record, .. } => {
+                    assert_eq!(record.kind(), DescriptorRecordKind::ResidentMagicRef);
+                    cold_words += ERTS_MAGIC_REF_WORDS;
+                }
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(direct_words, 3);
+    assert_eq!(cold_words, 6);
+    assert_eq!(
+        commit.report.imported_allocation_words,
+        direct_words + cold_words
+    );
+    receiver.close();
+    sender.close();
+}
+
+#[test]
+fn imported_mixed_cold_shells_keep_extent_and_refusal_across_copy_purposes() {
+    let domain = Domain::new();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let (resource, _close_calls, _drops) = resource_fixture(None);
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let magic = builder.magic_reference(
+            domain.vm.mint_ref([43, 47, 53]).unwrap(),
+            MagicPayload::new(Arc::new(59_u64)),
+        )?;
+        let resource = builder.resource(resource)?;
+        let number = builder.float(13.25)?;
+        let integer = builder.bigint(NumBigInt::from(1_u8) << 80_usize)?;
+        let module = builder.atom(Atom::known("copy_extent"))?;
+        let name = builder.atom(Atom::known("record"))?;
+        let field = builder.atom(Atom::known("value"))?;
+        let record = builder.native_record(module, name, true, &[(field, number)])?;
+        let fun = builder.local_fun(
+            Atom::known("copy_extent"),
+            domain.vm.mint_pid(0, 0).unwrap(),
+            0,
+            1,
+            0,
+            0,
+            [0x5a; 16],
+            &[number, integer],
+        )?;
+        let message = builder.tuple(&[magic, resource, number, integer, record, fun])?;
+        builder.select_result(message)
+    })
+    .unwrap();
+    // Root tuple, magic and resource shells, boxed numeric values, native
+    // record instance and definition, and local fun with its environment.
+    let expected_words = 7 + 3 + 3 + 2 + 3 + 12 + 4;
+    assert_eq!(plan.allocation_words, expected_words);
+    let prepared = plan
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            0,
+            0,
+        )
+        .unwrap();
+    let root = sender
+        .install_prepared_term_build(&domain.lease, Box::new([]), base, prepared)
+        .unwrap()
+        .exported_root;
+    let owned = sender
+        .detach_fragment_root_batch(&domain.lease, &[root])
+        .unwrap()
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+
+    // The scan needs a retired area, but its complete allocation extent does
+    // not depend on whether this particular carrier references that area.
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (unrelated, _probe) = fragments.tuple_root(&[7]);
+    let version = publish_persistent_term_mutation(
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(
+                OwnedTerm::portable_small(1).unwrap(),
+                unrelated.into_persistent_term_owned().unwrap(),
+            )
+            .unwrap(),
+    );
+    let (_, release) = version
+        .erase(OwnedTerm::portable_small(1).unwrap())
+        .unwrap()
+        .into_parts();
+    let release = release.unwrap();
+    release.retire();
+
+    for message in [false, true] {
+        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let prepare = || {
+            let prepared =
+                OwnedTerm::prepare_same_vm_process_import_batch(vec![owned.clone()], |atom| {
+                    Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+                })
+                .unwrap();
+            if message {
+                prepared.with_incoming_message_allocation(None)
+            } else {
+                prepared
+            }
+        };
+        let before = owner_projection_state(&receiver);
+        let source_before = owner_projection_state(&sender);
+        assert!(
+            receiver
+                .install_prepared_same_vm_owned_term_import_batch_with_fault(
+                    &domain.lease,
+                    Box::new([]),
+                    prepare(),
+                    base,
+                    OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+                )
+                .is_err()
+        );
+        assert_eq!(owner_projection_state(&receiver), before);
+        assert_eq!(owner_projection_state(&sender), source_before);
+        let commit = receiver
+            .install_prepared_same_vm_owned_term_import_batch(
+                &domain.lease,
+                Box::new([]),
+                prepare(),
+                base,
+            )
+            .unwrap();
+        assert_eq!(commit.report.imported_allocation_words, expected_words);
+        assert_eq!(commit.report.placed_in_fragment, message);
+        if message {
+            let scan = receiver
+                .inspect_literal_area_fragment_span(
+                    &domain.lease,
+                    commit.fragment_span.as_ref().unwrap(),
+                    release.area().unwrap(),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(scan.semantic_words, expected_words as u64);
+            assert!(!scan.references_area);
+        } else {
+            assert!(commit.fragment_span.is_none());
+        }
+        receiver.close();
+    }
+    sender.close();
 }
