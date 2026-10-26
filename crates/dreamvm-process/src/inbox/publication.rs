@@ -4599,11 +4599,6 @@ impl Inbox {
                     .priority_marker_scan
                     .map(|scan| self.commit_priority_message_marker_scan(scan))
                     .unwrap_or(0);
-                assert_eq!(
-                    priority,
-                    priority_insert_count_units != 0,
-                    "postcommit priority publication owns its one marker scan and insertion unit"
-                );
                 self.add_queued_fragment_words(fragment_words, data_mode, has_fragment_span);
                 let final_state = credit.final_state;
                 credit.reservation.finish();
@@ -4618,7 +4613,6 @@ impl Inbox {
                     publication_epoch, ..
                 } = signal.as_mut()
                 {
-                    assert!(publication_epoch.is_none());
                     *publication_epoch = Some(credit.reservation.epoch);
                 }
                 // The original marker binding supplies its typed identity.

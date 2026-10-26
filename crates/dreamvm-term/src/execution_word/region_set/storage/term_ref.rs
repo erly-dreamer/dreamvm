@@ -6510,12 +6510,14 @@ impl<'owner> RegionSetTermRef<'owner> {
 
     /// Observe exact binary-key collision facts from this original map.
     ///
-    /// The result contains stored hashes (absent for Flat maps), recomputed
-    /// semantic hashes, and exact equality of the actual borrowed keys.
-    /// No key, backing owner, or source coordinate leaves this read.
+    /// Store-backed Hamt roots report their stored Store/overlay hashes;
+    /// Flat and DirectHamt roots report `None`. All roots report recomputed
+    /// semantic hashes and exact equality of the actual borrowed keys. No key,
+    /// backing owner, or source coordinate leaves this read.
     ///
     /// `candidate_limit` bounds each combined Store and overlay collision
-    /// bucket, or the complete Flat map scan, before inspecting candidates.
+    /// bucket, or the complete Flat or DirectHamt map scan, before inspecting
+    /// candidates.
     ///
     /// # Errors
     /// Returns a lookup limit or the ordinary source projection rejection.
@@ -6662,8 +6664,10 @@ impl<'owner> RegionSetTermRef<'owner> {
 
     /// Observe the immutable Store and live overlay population of this root.
     ///
-    /// Returns `None` for a non-HAMT root. Counts borrow the original checked
-    /// descriptor; this diagnostic neither copies nor retains its map owners.
+    /// Returns a partition only for a Store-backed Hamt root. Flat and
+    /// DirectHamt roots have no Store/overlay partition and return `None`.
+    /// Counts borrow the original checked descriptor; this diagnostic neither
+    /// copies nor retains its map owners.
     ///
     /// # Errors
     /// Returns the ordinary source or descriptor qualification rejection.

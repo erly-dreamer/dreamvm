@@ -193,7 +193,10 @@ fn check_partition_and_appends(
                                     "the stored route hash matches the actual retained key"
                                 );
                             } else {
-                                assert!(partition.is_none(), "only Flat keys lack stored hashes");
+                                assert!(
+                                    partition.is_none(),
+                                    "a missing stored hash is only valid without a Store partition"
+                                );
                             }
                         }
                     }
@@ -534,20 +537,20 @@ fn exact_builder_bulk_compound1024_stays_flat() {
     proof("bulk", "compound", 1024, Kind::Flat);
 }
 #[test]
-fn exact_builder_mutated33_stays_hamt() {
-    proof("mutated", "scalar", 33, Kind::Hamt);
+fn exact_builder_mutated33_stays_direct_hamt() {
+    proof("mutated", "scalar", 33, Kind::DirectHamt);
 }
 #[test]
-fn exact_builder_mutated1024_stays_hamt() {
-    proof("mutated", "scalar", 1024, Kind::Hamt);
+fn exact_builder_mutated1024_stays_direct_hamt() {
+    proof("mutated", "scalar", 1024, Kind::DirectHamt);
 }
 #[test]
-fn exact_builder_mutated10000_stays_hamt() {
-    proof("mutated", "scalar", 10000, Kind::Hamt);
+fn exact_builder_mutated10000_stays_direct_hamt() {
+    proof("mutated", "scalar", 10000, Kind::DirectHamt);
 }
 #[test]
-fn exact_builder_mutated_compound1024_stays_hamt() {
-    proof("mutated", "compound", 1024, Kind::Hamt);
+fn exact_builder_mutated_compound1024_stays_direct_hamt() {
+    proof("mutated", "compound", 1024, Kind::DirectHamt);
 }
 
 #[cfg(feature = "test-observability")]
@@ -558,7 +561,7 @@ fn snapshot_association_exact_live_source_partition_and_major_gc() {
             // Bulk construction can remain physically Flat above 32.
             proof_with_partition("bulk", keys, size, Kind::Flat, None);
             if size > 32 {
-                proof_with_partition("mutated", keys, size, Kind::Hamt, Some((0, size)));
+                proof_with_partition("mutated", keys, size, Kind::DirectHamt, None);
             }
         }
     }

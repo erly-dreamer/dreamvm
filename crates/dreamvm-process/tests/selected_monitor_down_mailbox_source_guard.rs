@@ -34,15 +34,41 @@ fn monitor_down_identity_has_one_dedicated_private_carrier() {
 fn only_the_monitor_down_reservation_can_mint_the_scalar_tag() {
     let inbox = process_source("inbox.rs");
     let ordinary = rust_source::item(&inbox, "pub fn reserve_message_insertion(");
-    assert!(ordinary.contains("reserve_message_insertion_with_monitor(token, None"));
-    assert!(!ordinary.contains("monitor_ref"));
+    let ordinary_code = rust_source::code(&ordinary)
+        .split_whitespace()
+        .collect::<String>();
+    assert!(ordinary_code.contains("reserve_message_insertion_with_mode("));
+    assert!(!ordinary_code.contains("monitor_ref"));
+
+    let ordinary_mode = rust_source::item(&inbox, "pub fn reserve_message_insertion_with_mode(");
+    let ordinary_mode_code = rust_source::code(&ordinary_mode)
+        .split_whitespace()
+        .collect::<String>();
+    assert!(ordinary_mode_code.contains(
+        "reserve_message_insertion_with_monitor(token,None,priority,root_count,data_mode)"
+    ));
+    assert!(!ordinary_mode_code.contains("monitor_ref"));
 
     let down = rust_source::item(&inbox, "pub fn reserve_monitor_down_message_insertion(");
-    assert!(down.contains("ResidentMonitorDownMessageBox::try_new(monitor_ref)"));
-    assert!(down.contains("Some(monitor_down)"));
-    assert!(!down.contains("ExecutionWord"));
-    assert!(!down.contains("Term"));
-    assert!(!down.contains("OwnedTerm"));
+    let down_code = rust_source::code(&down)
+        .split_whitespace()
+        .collect::<String>();
+    assert!(down_code.contains("reserve_monitor_down_message_insertion_with_mode("));
+
+    let down_mode = rust_source::item(
+        &inbox,
+        "pub fn reserve_monitor_down_message_insertion_with_mode(",
+    );
+    let down_mode_code = rust_source::code(&down_mode)
+        .split_whitespace()
+        .collect::<String>();
+    assert!(down_mode_code.contains("ResidentMonitorDownMessageBox::try_new(monitor_ref)"));
+    assert!(down_mode_code.contains(
+        "reserve_message_insertion_with_monitor(token,Some(monitor_down),priority,root_count,data_mode)"
+    ));
+    assert!(!down_mode_code.contains("ExecutionWord"));
+    assert!(!down_mode_code.contains("Term"));
+    assert!(!down_mode_code.contains("OwnedTerm"));
 
     let publish = rust_source::item(&inbox, "pub fn publish_reserved_messages(");
     assert!(publish.contains("ResidentInboxMsgToken::MonitorDown("));
