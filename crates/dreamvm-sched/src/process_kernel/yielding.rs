@@ -3492,6 +3492,25 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             indices.extend(0..pairs.len());
         }
 
+        if indices.len() > 32 {
+            let mut canonical_roots = Vec::new();
+            canonical_roots.try_reserve_exact(indices.len().saturating_mul(2).saturating_add(1))
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+            let mut hashes = Vec::new();
+            hashes.try_reserve_exact(indices.len())
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+            canonical_roots.push(target);
+            for pair in indices {
+                let (key, value) = pairs[pair];
+                hashes.push(self.task.interp.resident_yielding_root_hash(self.heap_scope, key)?);
+                canonical_roots.push(key);
+                canonical_roots.push(value);
+            }
+            self.install_ordered_hamt_map(target_partition, &canonical_roots, &hashes)?;
+            self.task.interp.consume_resident_yielding_canonical_map_roots(pairs);
+            return Ok(());
+        }
+
         let plan = PreparedTermBuildPlan::build(roots.len(), move |builder, local| {
             let mut ordered = Vec::new();
             ordered

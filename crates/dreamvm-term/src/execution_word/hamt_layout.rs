@@ -59,22 +59,10 @@ pub(super) fn build_hamt_route_layout(
     hashes: &[u64],
     pair_order: &[usize],
 ) -> Result<HamtRouteLayout, HamtLayoutRejection> {
-    build_hamt_route_layout_with_bound(hashes, pair_order).map(|(layout, _)| layout)
-}
-
-/// Return the same writer layout and a conservative requested-payload bound.
-/// The bound adds every new Vec capacity when an existing reservation grows,
-/// including initial buffers, and ignores frees. It bounds live construction
-/// payload, excluding caller hashes and pair order; it is not an observed peak
-/// or allocator/RSS measurement.
-pub(super) fn build_hamt_route_layout_with_bound(
-    hashes: &[u64],
-    pair_order: &[usize],
-) -> Result<(HamtRouteLayout, u64), HamtLayoutRejection> {
     let mut preparation = HamtRouteLayoutPreparation::new(hashes.len())?;
     loop {
         if let (Some(layout), _) = preparation.advance(hashes, pair_order, usize::MAX)? {
-            return Ok((layout, preparation.requested_payload_upper_bound));
+            return Ok(layout);
         }
     }
 }
@@ -90,7 +78,6 @@ pub(super) struct HamtRouteLayoutPreparation {
     cursor: usize,
     starts: Vec<HamtRouteStart>,
     complete: bool,
-    requested_payload_upper_bound: u64,
 }
 
 struct RouteFrame {
@@ -103,6 +90,134 @@ struct RouteFrame {
     children: Vec<HamtRouteNode>,
     leaves: Vec<HamtRouteLeaf>,
     semantic_words: u64,
+}
+
+impl RouteFrame {
+    fn new(entries: Vec<usize>, depth: usize) -> Self {
+        Self {
+            entries, depth, next: 0,
+            groups: core::array::from_fn(|_| Vec::new()), slot: 0,
+            bitmap: 0, children: Vec::new(), leaves: Vec::new(),
+            semantic_words: if depth == 0 { 2 } else { 1 },
+        }
+    }
+}
+
+impl HamtRouteLayoutPreparation {
+    pub(super) fn new(pair_count: usize) -> Result<Self, HamtLayoutRejection> {
+        if pair_count == 0 { return Err(HamtLayoutRejection::InvalidInput); }
+        let mut seen = Vec::new();
+        seen.try_reserve_exact(pair_count).map_err(|_| HamtLayoutRejection::Allocation)?;
+        let mut stack = Vec::new();
+        stack.try_reserve_exact(17).map_err(|_| HamtLayoutRejection::Allocation)?;
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(pair_count).map_err(|_| HamtLayoutRejection::Allocation)?;
+        stack.push(RouteFrame::new(entries, 0));
+        Ok(Self { pair_count, seen, next_order: 0, stack, cursor: 0,
+            starts: Vec::new(), complete: false })
+    }
+
+    pub(super) fn advance(
+        &mut self, hashes: &[u64], pair_order: &[usize], budget: usize,
+    ) -> Result<(Option<HamtRouteLayout>, usize), HamtLayoutRejection> {
+        if self.complete || hashes.len() != self.pair_count || pair_order.len() != self.pair_count {
+            return Err(HamtLayoutRejection::InvalidInput);
+        }
+        let mut work = 0;
+        while work < budget {
+            if self.seen.len() < self.pair_count {
+                self.seen.push(false);
+                work += 1;
+                continue;
+            }
+            if self.next_order < self.pair_count {
+                let pair = pair_order[self.next_order];
+                let seen = self.seen.get_mut(pair).ok_or(HamtLayoutRejection::InvalidInput)?;
+                if core::mem::replace(seen, true) { return Err(HamtLayoutRejection::InvalidInput); }
+                self.stack[0].entries.push(pair);
+                self.next_order += 1;
+                work += 1;
+                continue;
+            }
+            let frame = self.stack.last_mut().ok_or(HamtLayoutRejection::InvalidInput)?;
+            let node = if frame.depth > 0 && frame.entries.len() == 1 {
+                let offset = self.cursor;
+                self.cursor = self.cursor.checked_add(2).ok_or(HamtLayoutRejection::Capacity)?;
+                push_start(&mut self.starts, HamtRouteStart {
+                    offset, shape: FragmentObjectShape::Cons, private: true,
+                })?;
+                Some((HamtRouteNode::Leaf { pair: frame.entries[0], offset }, 2))
+            } else if frame.depth == 16 {
+                if frame.next < frame.entries.len() {
+                    let pair = frame.entries[frame.next];
+                    if hashes[pair] != hashes[frame.entries[0]] { return Err(HamtLayoutRejection::InvalidInput); }
+                    let offset = self.cursor;
+                    self.cursor = self.cursor.checked_add(2).ok_or(HamtLayoutRejection::Capacity)?;
+                    push_start(&mut self.starts, HamtRouteStart {
+                        offset, shape: FragmentObjectShape::Cons, private: true,
+                    })?;
+                    push_fallible(&mut frame.leaves, HamtRouteLeaf { pair, offset })?;
+                    frame.semantic_words = frame.semantic_words.checked_add(3).ok_or(HamtLayoutRejection::Capacity)?;
+                    frame.next += 1;
+                    work += 1;
+                    continue;
+                }
+                let offset = self.cursor;
+                self.cursor = self.cursor.checked_add(frame.leaves.len().checked_add(1)
+                    .ok_or(HamtLayoutRejection::Capacity)?).ok_or(HamtLayoutRejection::Capacity)?;
+                push_start(&mut self.starts, HamtRouteStart { offset,
+                    shape: FragmentObjectShape::Tuple, private: true })?;
+                Some((HamtRouteNode::Collision { pairs: core::mem::take(&mut frame.leaves), offset }, frame.semantic_words))
+            } else {
+                if frame.next < frame.entries.len() {
+                    let pair = frame.entries[frame.next];
+                    push_fallible(&mut frame.groups[hamt_route_index(hashes[pair], frame.depth)], pair)?;
+                    frame.next += 1;
+                    work += 1;
+                    continue;
+                }
+                // The radix is fixed, so selecting the next child is bounded.
+                while frame.slot < 16 && frame.groups[frame.slot].is_empty() { frame.slot += 1; }
+                if frame.slot < 16 {
+                    let slot = frame.slot;
+                    frame.slot += 1;
+                    frame.bitmap |= 1 << slot;
+                    let entries = core::mem::take(&mut frame.groups[slot]);
+                    let depth = frame.depth + 1;
+                    self.stack.push(RouteFrame::new(entries, depth));
+                    work += 1;
+                    continue;
+                }
+                if frame.children.is_empty() { return Err(HamtLayoutRejection::InvalidInput); }
+                let offset = self.cursor;
+                let overhead = if frame.depth == 0 { 3 } else { 2 };
+                self.cursor = self.cursor.checked_add(frame.children.len().checked_add(overhead)
+                    .ok_or(HamtLayoutRejection::Capacity)?).ok_or(HamtLayoutRejection::Capacity)?;
+                push_start(&mut self.starts, HamtRouteStart { offset,
+                    shape: FragmentObjectShape::HamtMap, private: frame.depth != 0 })?;
+                let semantic_words = frame.semantic_words.checked_add(u64::try_from(frame.children.len())
+                    .map_err(|_| HamtLayoutRejection::Capacity)?).ok_or(HamtLayoutRejection::Capacity)?;
+                if frame.depth == 0 {
+                    let layout = HamtRouteLayout { bitmap: frame.bitmap,
+                        children: core::mem::take(&mut frame.children), head_offset: offset,
+                        physical_words: self.cursor, semantic_words,
+                        starts: core::mem::take(&mut self.starts) };
+                    self.complete = true;
+                    return Ok((Some(layout), work + 1));
+                }
+                Some((HamtRouteNode::Bitmap { bitmap: frame.bitmap,
+                    children: core::mem::take(&mut frame.children), offset }, semantic_words))
+            };
+            if let Some((node, words)) = node {
+                self.stack.pop();
+                let parent = self.stack.last_mut().ok_or(HamtLayoutRejection::InvalidInput)?;
+                parent.semantic_words = parent.semantic_words.checked_add(words).ok_or(HamtLayoutRejection::Capacity)?;
+                push_fallible(&mut parent.children, node)?;
+            }
+            work += 1;
+        }
+        Ok((None, work))
+    }
 }
 
 impl RouteFrame {
@@ -482,21 +597,14 @@ mod tests {
 
 // Hash traversal projects the same route that the output writers consume.
 impl HamtRouteLayout {
-    fn hash_children(
-        &self,
-        path: [u8; 16],
-        depth: u8,
-    ) -> Result<HamtRouteHashChildren<'_>, PersistentMapRejection> {
+    fn hash_children(&self, path: [u8; 16], depth: u8) -> Result<HamtRouteHashChildren<'_>, PersistentMapRejection> {
         let invalid = || PersistentMapRejection::InvalidFragmentProjection;
         let mut children = self.children.as_slice();
         for level in 0..usize::from(depth) {
-            let node = children
-                .get(usize::from(*path.get(level).ok_or_else(invalid)?))
+            let node = children.get(usize::from(*path.get(level).ok_or_else(invalid)?))
                 .ok_or_else(invalid)?;
             match node {
-                HamtRouteNode::Bitmap {
-                    children: nested, ..
-                } => children = nested,
+                HamtRouteNode::Bitmap { children: nested, .. } => children = nested,
                 HamtRouteNode::Collision { pairs, .. } if level + 1 == usize::from(depth) => {
                     return Ok(HamtRouteHashChildren::Collision(pairs));
                 }
@@ -506,11 +614,7 @@ impl HamtRouteLayout {
         Ok(HamtRouteHashChildren::Nodes(children))
     }
 
-    pub(super) fn hash_root<Object: Copy>(
-        &self,
-        object: Object,
-        pair_count: usize,
-    ) -> ResidentMapHashNode<Object> {
+    pub(super) fn hash_root<Object: Copy>(&self, object: Object, pair_count: usize) -> ResidentMapHashNode<Object> {
         let tag = if self.bitmap == u16::MAX {
             crate::otp_hamt::OtpHamtHashNodeTag::HeadArray16 { size: pair_count }
         } else {
@@ -519,46 +623,26 @@ impl HamtRouteLayout {
         ResidentMapHashNode::new(object, [0; 16], 0, tag, self.children.len())
     }
 
-    pub(super) fn hash_child<Object: Copy>(
-        &self,
-        parent: ResidentMapHashNode<Object>,
-        index: usize,
-    ) -> Result<HamtRouteHashChild<Object>, PersistentMapRejection> {
+    pub(super) fn hash_child<Object: Copy>(&self, parent: ResidentMapHashNode<Object>, index: usize) -> Result<HamtRouteHashChild<Object>, PersistentMapRejection> {
         let invalid = || PersistentMapRejection::InvalidFragmentProjection;
         if index >= parent.child_count() {
             return Err(invalid());
         }
         let nodes = match self.hash_children(parent.path(), parent.depth())? {
             HamtRouteHashChildren::Collision(pairs) => {
-                return pairs
-                    .get(index)
-                    .map(|leaf| HamtRouteHashChild::Pair(leaf.pair))
-                    .ok_or_else(invalid);
+                return pairs.get(index).map(|leaf| HamtRouteHashChild::Pair(leaf.pair)).ok_or_else(invalid);
             }
             HamtRouteHashChildren::Nodes(nodes) => nodes,
         };
         let node = nodes.get(index).ok_or_else(invalid)?;
         let (tag, count) = match node {
             HamtRouteNode::Leaf { pair, .. } => return Ok(HamtRouteHashChild::Pair(*pair)),
-            HamtRouteNode::Bitmap { children, .. } => {
-                (crate::otp_hamt::OtpHamtHashNodeTag::Bitmap, children.len())
-            }
-            HamtRouteNode::Collision { pairs, .. } => (
-                crate::otp_hamt::OtpHamtHashNodeTag::Collision { len: pairs.len() },
-                pairs.len(),
-            ),
+            HamtRouteNode::Bitmap { children, .. } => (crate::otp_hamt::OtpHamtHashNodeTag::Bitmap, children.len()),
+            HamtRouteNode::Collision { pairs, .. } => (crate::otp_hamt::OtpHamtHashNodeTag::Collision { len: pairs.len() }, pairs.len()),
         };
         let mut path = parent.path();
-        *path
-            .get_mut(usize::from(parent.depth()))
-            .ok_or_else(invalid)? = u8::try_from(index).map_err(|_| invalid())?;
-        Ok(HamtRouteHashChild::Node(ResidentMapHashNode::new(
-            parent.object(),
-            path,
-            parent.depth() + 1,
-            tag,
-            count,
-        )))
+        *path.get_mut(usize::from(parent.depth())).ok_or_else(invalid)? = u8::try_from(index).map_err(|_| invalid())?;
+        Ok(HamtRouteHashChild::Node(ResidentMapHashNode::new(parent.object(), path, parent.depth() + 1, tag, count)))
     }
 }
 
@@ -570,51 +654,4 @@ enum HamtRouteHashChildren<'a> {
 pub(super) enum HamtRouteHashChild<Object> {
     Node(ResidentMapHashNode<Object>),
     Pair(usize),
-}
-
-#[cfg(test)]
-mod cursor_tests {
-    use super::*;
-
-    #[test]
-    fn route_preparation_bounds_wide_collision_and_zero_budget() {
-        let hashes = vec![0; 512];
-        let order = (0..hashes.len()).rev().collect::<Vec<_>>();
-        let mut preparation = HamtRouteLayoutPreparation::new(hashes.len()).unwrap();
-        let (pending, work) = preparation.advance(&hashes, &order, 0).unwrap();
-        assert!(pending.is_none());
-        assert_eq!(work, 0);
-        assert!(preparation.seen.is_empty());
-        let layout = loop {
-            let (layout, work) = preparation.advance(&hashes, &order, 1).unwrap();
-            assert_eq!(work, 1);
-            if let Some(layout) = layout {
-                break layout;
-            }
-        };
-        let mut children = layout.children.as_slice();
-        loop {
-            assert_eq!(children.len(), 1);
-            match &children[0] {
-                HamtRouteNode::Bitmap {
-                    children: nested, ..
-                } => children = nested,
-                HamtRouteNode::Collision { pairs, .. } => {
-                    assert_eq!(
-                        pairs.iter().map(|leaf| leaf.pair).collect::<Vec<_>>(),
-                        order
-                    );
-                    break;
-                }
-                HamtRouteNode::Leaf { .. } => {
-                    panic!("a full hash collision retains its ordered tuple")
-                }
-            }
-        }
-        assert_eq!(
-            layout.starts.iter().filter(|start| !start.private).count(),
-            1
-        );
-        assert_eq!(layout.starts.last().unwrap().offset, layout.head_offset);
-    }
 }

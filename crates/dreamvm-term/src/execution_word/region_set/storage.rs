@@ -151,6 +151,7 @@ use semantic_source::{
 };
 use semantic_source::{qualified_decoded_immediate_term_class, qualified_immediate_term_class};
 use term_build_plan::{
+    initialize_term_build_hamt_map, prepare_term_build_hamt_words,
     canonical_map_comparison_bound, canonical_map_semantic_source_work,
     map_term_build_semantic_rejection,
 };
@@ -251,7 +252,7 @@ use super::super::persistent_map_store::{
     PersistentMapExternalLeaseObservation, PersistentMapObservation, PersistentMapRejection,
     PersistentMapSnapshotBorrowedSelection, PersistentMapSnapshotCheckpoint,
     PersistentMapSnapshotDirection, PersistentMapSnapshotImport, PersistentMapSnapshotRole,
-    PersistentMapSnapshotSelection, PersistentMapStore, PersistentMapUpdateQueryRoute,
+    PersistentMapSnapshotSelection, PersistentMapStore, PersistentMapUpdateQueryRoute, PERSISTENT_FLAT_MAP_LIMIT,
     PersistentNestedStoreEdge, PersistentSemanticForest, PersistentSemanticPlan,
     PersistentSemanticPlanBindingSession, PreparedSemanticObject, PreparedSemanticOperation,
     ReachableSemanticBindingFamily, ReachableSemanticBindingNeed, ResidentMapHashChild,
@@ -10662,6 +10663,24 @@ fn remap_prepared_term_build_tail_slots(
                     words[offset + 1 + field] = ObjectStorageWord::execution(word_slot);
                 }
             }
+            (TermBuildNode::HamtMap { children, route }, TermBuildNodePlacement::Direct { offset, .. }) => {
+                let base = offset.checked_sub(route.head_offset()).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let mut outcome = Ok(());
+                route.visit_leaves(|pair, leaf| {
+                    if outcome.is_err() { return; }
+                    outcome = (|| {
+                        for side in 0..2 {
+                            let position = base + leaf + side;
+                            let slot = words.get_mut(position).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                            let mut word = slot.decode_execution().map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                            remap_value(children[pair * 2 + side], &mut word)?;
+                            *slot = ObjectStorageWord::execution(word);
+                        }
+                        Ok(())
+                    })();
+                });
+                outcome?;
+            }
             (
                 TermBuildNode::FlatMap {
                     pair_count,
@@ -12869,9 +12888,9 @@ impl RegionSetOwner {
             values,
             nodes: BuildVec::new_in(allocator.clone()),
             root: 0,
-            node_placements: BuildVec::new_in(allocator).into_boxed_slice(),
+            node_placements: BuildVec::new_in(allocator.clone()).into_boxed_slice(),
             direct_starts,
-            direct_private_starts,
+            direct_private_starts: BuildVec::new_in(allocator).into_boxed_slice(),
             direct_words: 7,
             allocation_words: 0,
             cold_descriptors: 0,
@@ -14243,6 +14262,7 @@ impl RegionSetOwner {
                 | TermBuildNode::Tuple { .. }
                 | TermBuildNode::TupleUpdate { .. }
                 | TermBuildNode::FlatMap { .. }
+                | TermBuildNode::HamtMap { .. }
                 | TermBuildNode::BinaryView { .. } => {}
             }
         }
@@ -14692,6 +14712,13 @@ impl RegionSetOwner {
                         record,
                         &faults,
                     )?;
+                }
+                TermBuildNode::HamtMap { children, route } => {
+                    let TermBuildNodePlacement::Direct { offset, kind: DirectKind::Boxed } = placement else {
+                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                    };
+                    initialize_term_build_hamt_map(&mut draft, &source, &plan, existing_roots, &[], children, route,
+                        source.descriptor.young_len, source.descriptor.cold_len, offset, &faults, &mut work)?;
                 }
                 TermBuildNode::FlatMap {
                     pair_count,
@@ -17989,6 +18016,7 @@ fn validate_term_build_identities(
             | TermBuildNode::Tuple { .. }
             | TermBuildNode::TupleUpdate { .. }
             | TermBuildNode::FlatMap { .. }
+                | TermBuildNode::HamtMap { .. }
             | TermBuildNode::NativeRecord { .. }
             | TermBuildNode::NativeRecordUpdate { .. }
             | TermBuildNode::BigInt { .. }
@@ -19593,6 +19621,13 @@ fn initialize_term_build_nodes(
                 );
                 install_initial_term_build_descriptor(draft, destination_index, record, faults)?;
             }
+            TermBuildNode::HamtMap { children, route } => {
+                let TermBuildNodePlacement::Direct { offset, kind: DirectKind::Boxed } = placement else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                initialize_term_build_hamt_map(draft, source, plan, existing_roots, imported_module_literals, children, route,
+                    first_direct_index, first_descriptor_index, offset, faults, work)?;
+            }
             TermBuildNode::FlatMap {
                 pair_count,
                 children,
@@ -19912,7 +19947,9 @@ fn initialize_term_build_starts(
                 plan.direct_starts
                     .get(index - source.descriptor.young_len)
                     .copied()
-                    .map(|shape| DirectStartMetadata::allocated(shape, draft.new_object_placement))
+                    .map(|shape| if plan.direct_private_starts.binary_search(&(index - source.descriptor.young_len)).is_ok() {
+                        DirectStartMetadata::private_map_allocation(shape, draft.new_object_placement)
+                    } else { DirectStartMetadata::allocated(shape, draft.new_object_placement) })
                     .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?
             } else {
                 DirectStartMetadata::heap(DirectStartShape::Vacant)
@@ -20455,6 +20492,7 @@ fn initialize_multi_fragment_starts(
     source: &LiveB5Source<'_>,
     plans: &[FragmentCopyPlan],
     additional_starts: &[DirectStartShape],
+    additional_private_starts: &[usize],
     young_capacity: usize,
     young_len: usize,
     copy_faults: &FragmentHeapCopyFaultSelector,
@@ -20481,7 +20519,8 @@ fn initialize_multi_fragment_starts(
             additional_starts
                 .iter()
                 .copied()
-                .map(|shape| (shape, false)),
+                .enumerate()
+                .map(|(offset, shape)| (shape, additional_private_starts.binary_search(&offset).is_ok())),
         );
     for byte_index in 0..draft.core().young.starts.len() {
         let packed = pack_start_byte(byte_index, |index| {

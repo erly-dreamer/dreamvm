@@ -29,7 +29,9 @@ use super::super::fragment_lifecycle::{
     ModuleLiteralImportPreparationRejection, ModuleLiteralManifestEntry,
     ModuleLiteralSourceQualification, PreparedSharedModuleLiteralImport, ResidentLiteralArea,
 };
-use super::super::hamt_layout::{HamtRouteLayout, HamtRouteNode};
+use super::super::hamt_layout::{
+    HamtRouteLayout, HamtRouteNode,
+};
 use super::super::otp_internal_hash::{OtpHashEntryRole, OtpMapHashPath};
 use super::super::persistent_map::{PersistentRoot, PortableImmediate};
 use super::super::persistent_map_store::{
@@ -3502,10 +3504,7 @@ fn module_hamt_layout<Error>(
     {
         return Err(ModuleLiteralActivationRejection::MapSemantics);
     }
-    route
-        .hamt
-        .clone()
-        .ok_or(ModuleLiteralActivationRejection::MapSemantics)
+    route.hamt.clone().ok_or(ModuleLiteralActivationRejection::MapSemantics)
 }
 
 fn module_hamt_node_word<Error>(

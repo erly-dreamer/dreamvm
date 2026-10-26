@@ -758,8 +758,8 @@ impl ExactMapKeySemanticSource for TermBuildSemanticSource<'_> {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
         match route.hash_child(node, index)? {
-            map_allocation::RouteHashChild::Node(child) => Ok(ResidentMapHashChild::Node(child)),
-            map_allocation::RouteHashChild::Pair(pair) => {
+            super::super::super::hamt_layout::HamtRouteHashChild::Node(child) => Ok(ResidentMapHashChild::Node(child)),
+            super::super::super::hamt_layout::HamtRouteHashChild::Pair(pair) => {
                 let fields = children.get(pair * 2..pair * 2 + 2).ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                 Ok(ResidentMapHashChild::Entry { key: self.value(fields[0])?, value: self.value(fields[1])? })
             }
@@ -2354,6 +2354,7 @@ impl PreparedTermBuildPlan {
             local_root_count: self.local_root_count,
             node_placements: exact_copy_control_box(&self.node_placements)?,
             direct_starts: exact_copy_control_box(&self.direct_starts)?,
+            direct_private_starts: exact_copy_control_box(&self.direct_private_starts)?,
             direct_words: self.direct_words,
             allocation_words: self.allocation_words,
             cold_descriptors: self.cold_descriptors,
@@ -2772,4 +2773,66 @@ fn prepare_imported_term_build_sources<Source>(
     }
     imported.extend(shared.into_iter().map(wrap));
     finish_exact_box(imported, source_count).map_err(|_| ())
+}
+
+// Resolve the original pair roles once, then let the existing direct HAMT
+// writer emit the exact route prepared before layout and capacity admission.
+#[allow(clippy::too_many_arguments, reason = "the map writer retains its exact source roles and destination")]
+pub(super) fn prepare_term_build_hamt_words(
+    source: &LiveB5Source<'_>,
+    destination: &RegionSetCore,
+    plan: &PreparedTermBuild,
+    existing_roots: &[ExecutionWord],
+    imported_roots: &[ExecutionWord],
+    children: &[usize],
+    route: &map_allocation::DirectHamtRouteLayout,
+    first_direct_index: usize,
+    first_descriptor_index: usize,
+    head_offset: usize,
+    work: &mut B5RelocationWork,
+) -> Result<map_allocation::DirectHamtBuild, RegionSetTermBuildRejection> {
+    if !children.len().is_multiple_of(2) || children.len() / 2 <= PERSISTENT_FLAT_MAP_LIMIT {
+        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+    }
+    let offset = head_offset.checked_sub(route.head_offset()).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+    let start = first_direct_index.checked_add(offset).ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(children.len() / 2).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    for fields in children.chunks_exact(2) {
+        let mut resolve = |value| resolve_term_build_value(plan, existing_roots, imported_roots, value, source, destination,
+            first_direct_index, first_descriptor_index, RelocationWordLocation::Root(existing_roots.len()), work);
+        entries.push(DirectHamtBuildEntry {
+            // Routing is complete. The shared word writer reads this plan's
+            // actual leaf ordinals and never hashes a destination placeholder.
+            hash: MapKeyHash64::from_raw(0),
+            key: resolve(fields[0])?,
+            value: resolve(fields[1])?,
+        });
+    }
+    build_direct_hamt(destination, start, &entries, route).map_err(map_term_build_relocation_rejection)
+}
+
+#[allow(clippy::too_many_arguments, reason = "the map writer retains its exact source roles and destination")]
+pub(super) fn initialize_term_build_hamt_map(
+    draft: &mut B5Draft,
+    source: &LiveB5Source<'_>,
+    plan: &PreparedTermBuild,
+    existing_roots: &[ExecutionWord],
+    imported_roots: &[ExecutionWord],
+    children: &[usize],
+    route: &map_allocation::DirectHamtRouteLayout,
+    first_direct_index: usize,
+    first_descriptor_index: usize,
+    head_offset: usize,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let build = prepare_term_build_hamt_words(source, draft.core(), plan, existing_roots, imported_roots, children, route,
+        first_direct_index, first_descriptor_index, head_offset, work)?;
+    let start = first_direct_index + head_offset - route.head_offset();
+    for (offset, word) in build.words.into_iter().enumerate() {
+        write_relocated_direct_word(draft, DirectSpace::Young, start + offset, word, faults)
+            .map_err(map_term_build_relocation_rejection)?;
+    }
+    Ok(())
 }

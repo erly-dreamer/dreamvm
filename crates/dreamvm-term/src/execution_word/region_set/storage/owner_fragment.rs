@@ -472,9 +472,8 @@ fn append_copied_map_graph(
                 value: copied_map_field_word(plans, *value, destination)?,
             });
         }
-        let build =
-            map_allocation::build_direct_hamt_layout(destination, graph.base, &entries, route)
-                .map_err(map_fragment_relocation_rejection)?;
+        let build = map_allocation::build_direct_hamt_layout(destination, graph.base, &entries, route)
+            .map_err(map_fragment_relocation_rejection)?;
         let expected_root = ExecutionWord::direct(
             destination_direct_pointer(destination, DirectSpace::Young, graph.root_index)
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?,
@@ -3907,7 +3906,18 @@ impl RegionSetOwner {
                 starts
                     .try_reserve_exact(plan.direct_starts.len())
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                let additional_base = starts.len();
                 starts.extend_from_slice(&plan.direct_starts);
+                let mut private_map_starts = private_map_starts.into_vec();
+                private_map_starts.try_reserve_exact(plan.direct_private_starts.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                for offset in plan.direct_private_starts.iter().copied() {
+                    private_map_starts.push(additional_base.checked_add(offset)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?);
+                }
+                let private_count = private_map_starts.len();
+                let private_map_starts = finish_exact_box(private_map_starts, private_count)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                 let starts = finish_exact_box(starts, next_direct - source.descriptor.young_len)
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                 tail.young_end = next_direct;
@@ -4194,6 +4204,7 @@ impl RegionSetOwner {
                         | TermBuildNode::Tuple { .. }
                         | TermBuildNode::TupleUpdate { .. }
                         | TermBuildNode::FlatMap { .. }
+                        | TermBuildNode::HamtMap { .. }
                         | TermBuildNode::BinaryView { .. } => {}
                     }
                 }
@@ -4303,6 +4314,7 @@ impl RegionSetOwner {
         let fragment_descriptor_end = first_descriptor;
         let mut imported_snapshot_roots = None;
         let mut imported_source_roots = None;
+        let mut additional_private_starts: &[usize] = &[];
         let additional_starts: &[DirectStartShape] = match output_plan {
             MultiFragmentOutputPlan::ExportSelectedRoots { .. } => &[],
             MultiFragmentOutputPlan::ImportedTermBuild { roles, plan } => {
@@ -4363,6 +4375,7 @@ impl RegionSetOwner {
                     .ok_or(FragmentHeapCopyRejection::Capacity)?;
                 exported_roots.push(exported_root);
                 imported_source_roots = Some(literal_roots);
+                additional_private_starts = &plan.direct_private_starts;
                 &plan.direct_starts
             }
             MultiFragmentOutputPlan::PersistentMapSnapshot(plan) => {
@@ -4546,6 +4559,7 @@ impl RegionSetOwner {
             &source,
             &plans,
             additional_starts,
+            additional_private_starts,
             descriptor.young_capacity,
             descriptor.young_len,
             copy_faults,

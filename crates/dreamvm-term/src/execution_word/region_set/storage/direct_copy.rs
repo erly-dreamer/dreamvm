@@ -1252,6 +1252,7 @@ fn expand_message_graph(
         root,
         node_placements: finish_message_array(placements)?,
         direct_starts: finish_message_array(starts)?,
+        direct_private_starts: BuildVec::new_in(allocator.clone()).into_boxed_slice(),
         direct_words,
         allocation_words,
         cold_descriptors,
@@ -1775,6 +1776,7 @@ impl RegionSetOwner {
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
             direct_starts: finish_exact_build_box(starts, start_count)
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+            direct_private_starts: BuildVec::new_in(capture_allocator()).into_boxed_slice(),
             direct_words,
             allocation_words,
             cold_descriptors,

@@ -88,9 +88,8 @@ pub(super) struct DirectHamtBuild {
 pub(super) struct DirectHamtRouteLayout(HamtRouteLayout);
 
 impl DirectHamtRouteLayout {
-    pub(super) fn into_layout(self) -> HamtRouteLayout {
-        self.0
-    }
+    pub(super) fn from_layout(layout: HamtRouteLayout) -> Self { Self(layout) }
+    pub(super) fn into_layout(self) -> HamtRouteLayout { self.0 }
     pub(super) const fn physical_words(&self) -> usize {
         self.0.physical_words
     }
@@ -105,6 +104,21 @@ impl DirectHamtRouteLayout {
 
     pub(super) fn starts(&self) -> &[HamtRouteStart] {
         &self.0.starts
+    }
+
+    pub(super) fn visit_leaves(&self, mut visit: impl FnMut(usize, usize)) {
+        fn walk(nodes: &[HamtRouteNode], visit: &mut impl FnMut(usize, usize)) {
+            for node in nodes {
+                match node {
+                    HamtRouteNode::Leaf { pair, offset } => visit(*pair, *offset),
+                    HamtRouteNode::Bitmap { children, .. } => walk(children, visit),
+                    HamtRouteNode::Collision { pairs, .. } => {
+                        for leaf in pairs { visit(leaf.pair, leaf.offset); }
+                    }
+                }
+            }
+        }
+        walk(&self.0.children, &mut visit);
     }
 
     pub(super) fn try_clone(&self) -> Result<Self, B5RelocationRejection> {
@@ -155,63 +169,13 @@ impl DirectHamtRouteLayout {
         }))
     }
 
-    fn hash_children(&self, path: [u8; 16], depth: u8) -> Result<RouteHashChildren<'_>, PersistentMapRejection> {
-        let invalid = || PersistentMapRejection::InvalidFragmentProjection;
-        let mut children = self.0.children.as_slice();
-        for level in 0..usize::from(depth) {
-            let node = children.get(usize::from(*path.get(level).ok_or_else(invalid)?))
-                .ok_or_else(invalid)?;
-            match node {
-                HamtRouteNode::Bitmap { children: nested, .. } => children = nested,
-                HamtRouteNode::Collision { pairs, .. } if level + 1 == usize::from(depth) => {
-                    return Ok(RouteHashChildren::Collision(pairs));
-                }
-                _ => return Err(invalid()),
-            }
-        }
-        Ok(RouteHashChildren::Nodes(children))
-    }
-
     pub(super) fn hash_root<Object: Copy>(&self, object: Object, pair_count: usize) -> ResidentMapHashNode<Object> {
-        let tag = if self.0.bitmap == u16::MAX {
-            crate::otp_hamt::OtpHamtHashNodeTag::HeadArray16 { size: pair_count }
-        } else {
-            crate::otp_hamt::OtpHamtHashNodeTag::HeadBitmap { size: pair_count }
-        };
-        ResidentMapHashNode::new(object, [0; 16], 0, tag, self.0.children.len())
+        self.0.hash_root(object, pair_count)
     }
 
-    pub(super) fn hash_child<Object: Copy>(&self, parent: ResidentMapHashNode<Object>, index: usize) -> Result<RouteHashChild<Object>, PersistentMapRejection> {
-        let invalid = || PersistentMapRejection::InvalidFragmentProjection;
-        if index >= parent.child_count() {
-            return Err(invalid());
-        }
-        let nodes = match self.hash_children(parent.path(), parent.depth())? {
-            RouteHashChildren::Collision(pairs) => {
-                return pairs.get(index).map(|leaf| RouteHashChild::Pair(leaf.pair)).ok_or_else(invalid);
-            }
-            RouteHashChildren::Nodes(nodes) => nodes,
-        };
-        let node = nodes.get(index).ok_or_else(invalid)?;
-        let (tag, count) = match node {
-            HamtRouteNode::Leaf { pair, .. } => return Ok(RouteHashChild::Pair(*pair)),
-            HamtRouteNode::Bitmap { children, .. } => (crate::otp_hamt::OtpHamtHashNodeTag::Bitmap, children.len()),
-            HamtRouteNode::Collision { pairs, .. } => (crate::otp_hamt::OtpHamtHashNodeTag::Collision { len: pairs.len() }, pairs.len()),
-        };
-        let mut path = parent.path();
-        *path.get_mut(usize::from(parent.depth())).ok_or_else(invalid)? = u8::try_from(index).map_err(|_| invalid())?;
-        Ok(RouteHashChild::Node(ResidentMapHashNode::new(parent.object(), path, parent.depth() + 1, tag, count)))
+    pub(super) fn hash_child<Object: Copy>(&self, parent: ResidentMapHashNode<Object>, index: usize) -> Result<super::super::super::hamt_layout::HamtRouteHashChild<Object>, PersistentMapRejection> {
+        self.0.hash_child(parent, index)
     }
-}
-
-enum RouteHashChildren<'a> {
-    Nodes(&'a [HamtRouteNode]),
-    Collision(&'a [HamtRouteLeaf]),
-}
-
-pub(super) enum RouteHashChild<Object> {
-    Node(ResidentMapHashNode<Object>),
-    Pair(usize),
 }
 
 /// Build one complete direct HAMT from canonically ordered public pairs.
