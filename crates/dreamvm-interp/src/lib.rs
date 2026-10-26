@@ -4426,6 +4426,12 @@ impl SavedDebuggerXContext {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SavedOtpArgumentRegisters {
+    prefix: u16,
+    additional_x_register: Option<u16>,
+}
+
 /// Per-process interpreter state.
 pub struct ProcessImpl {
     x_regs: Vec<ProcessWord>,
@@ -4945,12 +4951,10 @@ pub struct ProcessImpl {
     /// `X_REG_COUNT` slots -- conservative but safe.
     pub gc_live_hint: Option<u16>,
 
-    /// OTP's saved `p->arity` value at the last real interpreter context
-    /// switch. This is distinct from `gc_live_hint`: literal-GC checks scan
-    /// the saved argument-register prefix, whose producer is a call, receive,
-    /// trap, or hibernate boundary rather than the next opcode's live hint.
-    /// `None` means this execution has not published an exactly sourced value.
-    saved_otp_argument_register_count: Option<u16>,
+    /// Saved register words for a parked literal-area check. `prefix` is the
+    /// live X prefix; an unresolved fun call may retain one additional X fun
+    /// operand outside that prefix. `None` means no exact source was published.
+    saved_otp_argument_registers: Option<SavedOtpArgumentRegisters>,
 }
 
 /// Map a BIF's module name to the `format_module` OTP `save_stacktrace` stamps
@@ -6169,9 +6173,10 @@ impl ProcessImpl {
             trace_flags: _trace_flags,
             save_calls_depth: _save_calls_depth,
             gc_live_hint: _gc_live_hint,
-            saved_otp_argument_register_count: _saved_otp_argument_register_count,
+            saved_otp_argument_registers: _saved_otp_argument_registers,
         } = self;
         _gates.assert_detached_root_contracts();
+        let _: &Option<SavedOtpArgumentRegisters> = _saved_otp_argument_registers;
         let _: &Option<dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement> =
             _pending_on_load_trace_retirement;
         let _: &Option<ResidentEtsClearRetirementOwner> = _pending_ets_clear_retirement;
@@ -6664,7 +6669,7 @@ impl ProcessImpl {
             trace_flags: 0,
             save_calls_depth: None,
             gc_live_hint: None,
-            saved_otp_argument_register_count: None,
+            saved_otp_argument_registers: None,
         }
     }
 
@@ -6859,21 +6864,52 @@ impl ProcessImpl {
         self.gc_live_hint.take()
     }
 
-    /// Return the exact argument-register prefix saved by the last real
-    /// context-switch producer, when that boundary supplied one.
+    /// Return the exact argument-register prefix published for a scheduler
+    /// boundary, when that producer supplied one.
     #[doc(hidden)]
     #[must_use]
     pub fn saved_otp_argument_register_count(&self) -> Option<usize> {
-        self.saved_otp_argument_register_count.map(usize::from)
+        self.saved_otp_argument_registers
+            .map(|registers| usize::from(registers.prefix))
     }
 
-    /// Record an OTP-equivalent context-switch prefix. An unrepresentable
+    /// One retained X callable outside the published argument prefix, if any.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn saved_otp_additional_x_register(&self) -> Option<usize> {
+        self.saved_otp_argument_registers
+            .and_then(|registers| registers.additional_x_register.map(usize::from))
+    }
+
+    /// Record an exact OTP argument-register prefix. An unrepresentable
     /// source stays unavailable instead of being clamped into a false prefix.
     #[inline]
     pub(crate) fn record_saved_otp_argument_register_count(&mut self, count: usize) {
-        self.saved_otp_argument_register_count = u16::try_from(count)
+        self.record_saved_otp_argument_registers(count, None);
+    }
+
+    /// Record a retained argument prefix and one disjoint X callable operand.
+    #[inline]
+    pub(crate) fn record_saved_otp_argument_registers(
+        &mut self,
+        count: usize,
+        additional_x_register: Option<u16>,
+    ) {
+        self.saved_otp_argument_registers = u16::try_from(count)
             .ok()
-            .filter(|count| usize::from(*count) <= X_REG_COUNT);
+            .filter(|prefix| usize::from(*prefix) <= X_REG_COUNT)
+            .and_then(|prefix| {
+                if additional_x_register
+                    .is_some_and(|register| usize::from(register) >= X_REG_COUNT)
+                {
+                    return None;
+                }
+                Some(SavedOtpArgumentRegisters {
+                    prefix,
+                    additional_x_register: additional_x_register
+                        .filter(|register| usize::from(*register) >= count),
+                })
+            });
     }
 
     /// D1b auto-load decision: if a prior scheduler load attempt for `module`
@@ -9069,6 +9105,20 @@ struct MfaDispatchHints {
     process_bif: Option<u32>,
 }
 
+fn parked_call_requires_register_publication(step: &Result<DispatchStep, InterpError>) -> bool {
+    matches!(
+        step,
+        Err(InterpError::ModuleNotLoaded { .. } | InterpError::CallablePurgePending { .. })
+    )
+}
+
+fn retained_callable_x_register(register: Register, argument_count: usize) -> Option<u16> {
+    match register {
+        Register::X(index) if usize::from(index) >= argument_count => Some(index),
+        Register::X(_) | Register::Y(_) => None,
+    }
+}
+
 fn runtime_dispatch_requires_register_restore(step: &Result<DispatchStep, InterpError>) -> bool {
     if matches!(step, Err(InterpError::ModuleNotLoaded { .. })) {
         return true;
@@ -10890,8 +10940,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .cur_module
             .function_at_ip(ip)
             .map(|function| function.arity as usize);
-        self.process.saved_otp_argument_register_count =
-            count.and_then(|count| u16::try_from(count).ok());
+        self.process.saved_otp_argument_registers = count
+            .and_then(|count| u16::try_from(count).ok())
+            .map(|prefix| SavedOtpArgumentRegisters {
+                prefix,
+                additional_x_register: None,
+            });
     }
 
     fn finish_successful_instruction_postlude(
@@ -11353,6 +11407,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let Some(target) = target else {
             {
                 if can_autoload && !self.process.autoload_already_failed(&module) {
+                    self.process
+                        .record_saved_otp_argument_register_count(arity as usize);
                     trace_dispatch(
                         if is_tail { "CallExtOnly" } else { "CallExt" },
                         module.atom().as_str(),
@@ -11920,6 +11976,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 )
                 .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
         }
+        self.process
+            .record_saved_otp_argument_register_count(arity as usize);
         self.signal_stock_autoload(site, target_module, function_atom, arity)
     }
 
@@ -11978,7 +12036,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         target_module: AtomIndex,
         function_atom: AtomIndex,
         arity: u32,
+        fun_register: Register,
     ) -> Result<DispatchStep, InterpError> {
+        self.process.record_saved_otp_argument_registers(
+            arity as usize,
+            retained_callable_x_register(fun_register, arity as usize),
+        );
         if !self.is_running_pending_on_load_for(target_module.atom())
             && let Some(retry) = self.first_load_on_load_retry(target_module.atom())
         {
@@ -16832,6 +16895,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 if context.code_server.is_some()
                     && !self.process.autoload_already_failed(&module) =>
             {
+                self.process.record_saved_otp_argument_register_count(2);
                 self.save_dispatch_module();
                 return Some(Err(InterpError::ModuleNotLoaded {
                     module,
@@ -17206,6 +17270,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             self.process.x_regs[0] = apply_m;
             self.process.x_regs[1] = apply_f;
             self.process.x_regs[2] = apply_a;
+            self.process.record_saved_otp_argument_register_count(3);
         }
         Some(step)
     }
@@ -17369,6 +17434,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         if retry_same_instruction {
             self.process.x_regs[0] = apply_fun;
             self.process.x_regs[1] = apply_arguments;
+            self.process.record_saved_otp_argument_register_count(2);
         }
         Some(step)
     }
@@ -18565,6 +18631,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         .as_ref()
                         .is_some_and(|ctx| ctx.code_server.is_some());
                 if can_autoload && !self.process.autoload_already_failed(&module) {
+                    self.process.record_saved_otp_argument_register_count(2);
                     self.save_dispatch_module();
                     return Err(InterpError::ModuleNotLoaded {
                         module,
@@ -20000,7 +20067,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // ordered intercept chain + static BIF / process-BIF / HO tables /
         // ETS / runtime BIF. On `FallThrough` (none of those) run the
         // CallExt-specific user-module / autoload Fallback 3 below.
-        match self.dispatch_resolved_mfa_after_preflight(
+        let step = match self.dispatch_resolved_mfa_after_preflight(
             target_module.atom(),
             target_function.atom(),
             dest.arity,
@@ -20015,7 +20082,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             MfaDispatchOutcome::FallThrough => {
                 self.op_call_ext_user_module_fallback(dest, target_module, target_function)
             }
+        };
+        if parked_call_requires_register_publication(&step) {
+            self.process
+                .record_saved_otp_argument_register_count(dest.arity as usize);
         }
+        step
     }
 
     /// Commit the original resolved user call after its source admission.
@@ -20393,7 +20465,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // Resolve the MFA through the shared dispatch choke-point (tail
         // site). On `FallThrough` run the CallExtOnly-specific user-module /
         // autoload Fallback 3 below.
-        match self.dispatch_resolved_mfa_after_preflight(
+        let step = match self.dispatch_resolved_mfa_after_preflight(
             target_module.atom(),
             target_function.atom(),
             dest.arity,
@@ -20408,7 +20480,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             MfaDispatchOutcome::FallThrough => {
                 self.op_call_ext_only_user_module_fallback(dest, target_module, target_function)
             }
+        };
+        if parked_call_requires_register_publication(&step) {
+            self.process
+                .record_saved_otp_argument_register_count(dest.arity as usize);
         }
+        step
     }
 
     /// CallExtOnly user-module / autoload tail (Fallback 3, tail-call variant),
@@ -22440,7 +22517,15 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 None,
                 None,
             ) {
-                MfaDispatchOutcome::Handled(step) => return step,
+                MfaDispatchOutcome::Handled(step) => {
+                    if parked_call_requires_register_publication(&step) {
+                        self.process.record_saved_otp_argument_registers(
+                            arity_usize,
+                            retained_callable_x_register(fun_register, arity_usize),
+                        );
+                    }
+                    return step;
+                }
                 MfaDispatchOutcome::FallThrough => {}
             }
 
@@ -22512,7 +22597,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
 
             let already_failed = self.process.autoload_already_failed(&metadata.module);
             if !module_present && self.proc_ctx.is_some() && !already_failed {
-                return self.signal_autoload(
+                let step = self.signal_autoload(
                     label,
                     metadata.module,
                     metadata.function,
@@ -22520,6 +22605,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     true,
                     site.is_tail(),
                 );
+                if parked_call_requires_register_publication(&step) {
+                    self.process.record_saved_otp_argument_registers(
+                        arity_usize,
+                        retained_callable_x_register(fun_register, arity_usize),
+                    );
+                }
+                return step;
             }
             let dispatched_to_handler = match self.try_dispatch_error_handler(
                 &metadata.module,
@@ -22571,6 +22663,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let target_owner = match acquire_selected_local_fun_generation(&metadata, code_server) {
             LocalFunGeneration::Callable(owner) => owner,
             LocalFunGeneration::Pending(retry) => {
+                self.process.record_saved_otp_argument_registers(
+                    arity_usize,
+                    retained_callable_x_register(fun_register, arity_usize),
+                );
                 self.process.park_direct_callable_admission(retry);
                 self.save_dispatch_module();
                 return Err(InterpError::CallablePurgePending {
@@ -22597,6 +22693,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         metadata.module,
                         metadata.function,
                         arity,
+                        fun_register,
                     );
                 }
                 return Err(self
@@ -22843,7 +22940,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             None,
             None,
         ) {
-            MfaDispatchOutcome::Handled(step) => step,
+            MfaDispatchOutcome::Handled(step) => {
+                if parked_call_requires_register_publication(&step) {
+                    self.process
+                        .record_saved_otp_argument_register_count(arity_usize);
+                }
+                step
+            }
             MfaDispatchOutcome::FallThrough => {
                 let (code_server, module_table) = match self.proc_ctx.as_ref() {
                     Some(context) => (
@@ -22986,7 +23089,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             None,
             None,
         ) {
-            MfaDispatchOutcome::Handled(step) => step,
+            MfaDispatchOutcome::Handled(step) => {
+                if parked_call_requires_register_publication(&step) {
+                    self.process
+                        .record_saved_otp_argument_register_count(arity_usize);
+                }
+                step
+            }
             MfaDispatchOutcome::FallThrough => {
                 // Resolve before mutating the tail frame. Only an exact callee
                 // or handler entry commits the opcode's physical deallocation;
@@ -23049,6 +23158,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                     && !self.process.autoload_already_failed(&mod_idx)
                                     && !self.is_self_pending_first_load_on_load(mod_idx.atom())
                                 {
+                                    self.process
+                                        .record_saved_otp_argument_register_count(arity_usize);
                                     return self.signal_stock_autoload(
                                         "ApplyLast",
                                         mod_idx,

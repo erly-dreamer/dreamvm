@@ -109,6 +109,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             DirectMfaTargetResolution::Absent
                 if !self.process.autoload_already_failed(&helper_module) =>
             {
+                let live = usize::try_from(live)
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                if live > X_REG_COUNT {
+                    return Err(ResidentStatelessBifFailure::TerminalInstall.into());
+                }
+                self.process.record_saved_otp_argument_register_count(live);
                 return self.signal_stock_autoload("debug_line", helper_module, helper_function, 4);
             }
             _ => {

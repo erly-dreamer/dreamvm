@@ -321,10 +321,14 @@ flush without removing or reselecting its original receive candidate.
 
 A successful instruction that stops for signal service or a GC/system-task
 yield records the active MFA's argument prefix alongside its IP and reduction
-counter. Parked literal-release inspection uses that semantic prefix within
-the complete physical root inventory. An exact persistent-term holder awaited
-by a release may finish its original continuation; the retained prefix stays
-armed and the postlude stops before the following instruction.
+counter. A missing external call publishes the target's argument prefix before
+the scheduler parks it. A missing local fun also publishes its X fun operand
+when it lies outside that prefix. Dynamic apply retries publish the restored
+public apply arguments after replacing the expanded target registers. Parked
+literal-release inspection uses this semantic span within the complete
+physical root inventory. An exact persistent-term holder awaited by a release
+may finish its original continuation; the retained span stays armed and the
+postlude stops before the following instruction.
 
 Foreign process-info uses the real loaded `erts_internal:await_result/1`
 helper. Its return authorizes the current save cursor rather than restoring an

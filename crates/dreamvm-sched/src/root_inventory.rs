@@ -852,6 +852,16 @@ impl<'roots> RootScope<'roots> {
         }
     }
 
+    fn additional_argument_register(&self) -> Option<usize> {
+        match &self.execution {
+            ExecutionRoots::Running { interp, .. } => interp.saved_otp_additional_x_register(),
+            ExecutionRoots::Hibernate0 { .. }
+            | ExecutionRoots::Hibernate3 { .. }
+            | ExecutionRoots::Taskless { .. }
+            | ExecutionRoots::RustHost { .. } => None,
+        }
+    }
+
     fn otp_stack_scan_words(&self) -> usize {
         match &self.execution {
             ExecutionRoots::Running { interp, .. }
@@ -2363,6 +2373,7 @@ pub(crate) struct RootInventory<'roots> {
 
     ranges: RootCategoryRanges,
     argument_register_count: Option<usize>,
+    additional_argument_register: Option<usize>,
     stack_semantic_words: usize,
     literal_area_fragment_roots: LiteralAreaFragmentRoots<'roots>,
     retain_off_heap_messages: bool,
@@ -2373,6 +2384,47 @@ pub(crate) struct RootInventory<'roots> {
     >,
     #[cfg(feature = "test-observability")]
     report: RootReport,
+}
+
+fn argument_register_span_words(
+    registers: RootCategoryRange,
+    root_extent: usize,
+    prefix: usize,
+    additional: Option<usize>,
+) -> Option<usize> {
+    if registers.start.checked_add(registers.len)? > root_extent
+        || prefix > registers.len
+        || additional.is_some_and(|register| register < prefix || register >= registers.len)
+    {
+        return None;
+    }
+    prefix.checked_add(usize::from(additional.is_some()))
+}
+
+fn inspect_argument_register_span(
+    roots: &Rootset<'_>,
+    registers: RootCategoryRange,
+    prefix: usize,
+    additional: Option<usize>,
+    is_area_reference: &mut dyn FnMut(RootWord) -> bool,
+) -> Option<u64> {
+    let semantic_words =
+        argument_register_span_words(registers, roots.len(), prefix, additional)?;
+    let mut needs_collection = false;
+    for index in 0..prefix {
+        let word = roots.copied_word(registers.start.checked_add(index)?)?;
+        if is_area_reference(word) {
+            needs_collection = true;
+            break;
+        }
+    }
+    if !needs_collection
+        && let Some(register) = additional
+    {
+        let word = roots.copied_word(registers.start.checked_add(register)?)?;
+        let _ = is_area_reference(word);
+    }
+    u64::try_from(semantic_words).ok()
 }
 
 impl RegionSetLiteralAreaGcNeedRootSource for RootInventory<'_> {
@@ -2389,9 +2441,14 @@ impl RegionSetLiteralAreaGcNeedRootSource for RootInventory<'_> {
                 Some(self._zero_roots.process.complete.matched_fragment_count())
             }
             RegionSetLiteralAreaGcNeedRootSpan::ArgumentRegisters => {
-                let count = self.argument_register_count?;
-                let extent = self.ranges.ranges[RootCategory::XRegister.index()].len;
-                (count <= extent).then_some(1)
+                let registers = self.ranges.ranges[RootCategory::XRegister.index()];
+                argument_register_span_words(
+                    registers,
+                    self.adapter.roots.len(),
+                    self.argument_register_count?,
+                    self.additional_argument_register,
+                )
+                .map(|_| 1)
             }
         }
     }
@@ -2441,14 +2498,13 @@ impl RegionSetLiteralAreaGcNeedRootSource for RootInventory<'_> {
                 let buckets = self.ranges.ranges[RootCategory::ProcessDictionaryBucket.index()];
                 checked_words(buckets.start, buckets.len, buckets.len, is_area_reference)
             }
-            RegionSetLiteralAreaGcNeedRootSpan::ArgumentRegisters => {
-                let count = self.argument_register_count?;
-                let registers = self.ranges.ranges[RootCategory::XRegister.index()];
-                if count > registers.len {
-                    return None;
-                }
-                checked_words(registers.start, count, count, is_area_reference)
-            }
+            RegionSetLiteralAreaGcNeedRootSpan::ArgumentRegisters => inspect_argument_register_span(
+                &self.adapter.roots,
+                self.ranges.ranges[RootCategory::XRegister.index()],
+                self.argument_register_count?,
+                self.additional_argument_register,
+                is_area_reference,
+            ),
             RegionSetLiteralAreaGcNeedRootSpan::MbufFragment
             | RegionSetLiteralAreaGcNeedRootSpan::MatchedMessageFragment => None,
         }
@@ -6363,6 +6419,7 @@ impl<'roots> RootInventory<'roots> {
     ) -> Result<Self, RootInventoryAdmissionError> {
         let (lifecycle, x_extent, y_extent) = scope.metadata();
         let argument_register_count = scope.argument_register_prefix();
+        let additional_argument_register = scope.additional_argument_register();
         let stack_semantic_words = scope.otp_stack_scan_words();
         let retain_off_heap_messages = scope.process.process.flags.message_queue_data_off_heap;
         if capture_message_carriers && plan.inbox_roots != 0 {
@@ -6482,6 +6539,7 @@ impl<'roots> RootInventory<'roots> {
             _zero_roots: zero_roots,
             ranges,
             argument_register_count,
+            additional_argument_register,
             stack_semantic_words,
             literal_area_fragment_roots,
             retain_off_heap_messages,
@@ -6688,6 +6746,7 @@ impl<'roots> RootInventory<'roots> {
             mut _zero_roots,
             ranges,
             argument_register_count: _,
+            additional_argument_register: _,
             stack_semantic_words: _,
             literal_area_fragment_roots,
             retain_off_heap_messages,
@@ -7377,6 +7436,98 @@ mod selected_tests {
     };
 
     use super::*;
+
+    #[test]
+    fn argument_register_span_scans_the_fun_without_billing_x_holes() {
+        let range = RootCategoryRange { start: 2, len: 6 };
+        assert_eq!(argument_register_span_words(range, 8, 7, None), None);
+        assert_eq!(argument_register_span_words(range, 8, 3, Some(2)), None);
+        assert_eq!(argument_register_span_words(range, 8, 0, Some(6)), None);
+        assert_eq!(
+            argument_register_span_words(
+                RootCategoryRange { start: 7, len: 2 },
+                8,
+                0,
+                None,
+            ),
+            None,
+        );
+
+        let proof = execution_word_proof();
+        let area_word = proof.small(31).unwrap();
+        let ordinary_word = proof.small(37).unwrap();
+
+        let mut words = [
+            ordinary_word,
+            ordinary_word,
+            ordinary_word,
+            area_word,
+            area_word,
+            area_word,
+            area_word,
+            ordinary_word,
+        ];
+        let roots = {
+            let mut roots = Rootset::with_capacity(words.len());
+            roots.extend(words.iter_mut());
+            roots
+        };
+        let mut visited = Vec::new();
+        let semantic_words = inspect_argument_register_span(
+            &roots,
+            range,
+            0,
+            Some(5),
+            &mut |word| {
+                visited.push(word);
+                word == area_word
+            },
+        );
+        assert_eq!(semantic_words, Some(1));
+        assert_eq!(visited, [ordinary_word], "area words in X1..X4 are holes, not roots");
+        drop(roots);
+
+        words[7] = area_word;
+        let roots = {
+            let mut roots = Rootset::with_capacity(words.len());
+            roots.extend(words.iter_mut());
+            roots
+        };
+        let mut visited = Vec::new();
+        let semantic_words = inspect_argument_register_span(
+            &roots,
+            range,
+            0,
+            Some(5),
+            &mut |word| {
+                visited.push(word);
+                word == area_word
+            },
+        );
+        assert_eq!(semantic_words, Some(1));
+        assert_eq!(visited, [area_word], "the singleton X fun is inspected");
+        drop(roots);
+
+        words[2] = area_word;
+        let roots = {
+            let mut roots = Rootset::with_capacity(words.len());
+            roots.extend(words.iter_mut());
+            roots
+        };
+        let mut visited = Vec::new();
+        let semantic_words = inspect_argument_register_span(
+            &roots,
+            range,
+            2,
+            Some(5),
+            &mut |word| {
+                visited.push(word);
+                word == area_word
+            },
+        );
+        assert_eq!(semantic_words, Some(3));
+        assert_eq!(visited, [area_word], "the prefix hit stops probing but keeps full billing");
+    }
 
     fn admitted_rootset<'roots>(
         admission: &mut ProcessRegionRootAdmission<'_>,

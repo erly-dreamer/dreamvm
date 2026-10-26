@@ -5973,6 +5973,18 @@ fn error_register_out_of_bounds_y_read() {
 // ProcessImpl field / method unit tests
 // -----------------------------------------------------------------------
 
+#[test]
+fn ordinary_argument_prefix_publication_clears_the_saved_x_fun() {
+    let mut process = make_process();
+    process.record_saved_otp_argument_registers(0, Some(5));
+    assert_eq!(process.saved_otp_argument_register_count(), Some(0));
+    assert_eq!(process.saved_otp_additional_x_register(), Some(5));
+
+    process.record_saved_otp_argument_register_count(2);
+    assert_eq!(process.saved_otp_argument_register_count(), Some(2));
+    assert_eq!(process.saved_otp_additional_x_register(), None);
+}
+
 /// `charge_reductions` does not wrap into positive territory under a
 /// charge wider than the signed slot counter.
 ///

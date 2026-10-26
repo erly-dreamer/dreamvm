@@ -1175,6 +1175,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             });
         let Some(activated) = activated else {
             if stripped {
+                self.process
+                    .record_saved_otp_argument_register_count(arity as usize);
                 self.save_dispatch_module();
                 return Err(InterpError::ModuleNotLoaded {
                     module: module_index,

@@ -428,20 +428,27 @@ fn auto_load_non_ok_hook_aborts_candidate_and_resumes_caller_with_undef() {
         "the caller parks before the hook result is known"
     );
 
-    let mut raised = false;
-    for _ in 0..100 {
-        match sched.run_one() {
-            RunResult::Exception(pid, _) if pid == entry_pid => {
-                raised = true;
-                break;
+    let exception = (0..100)
+        .find_map(|_| match sched.run_one() {
+            RunResult::Exception(
+                pid,
+                dreamvm_sched::InterpError::OwnedUncaughtException(exception),
+            ) if pid == entry_pid => Some(exception),
+            RunResult::Exception(pid, error) if pid == entry_pid => {
+                panic!("caller raised an unexpected interpreter error: {error:?}")
             }
-            RunResult::Drained => sched.park_for_io_public(10),
-            _ => {}
-        }
-    }
-    assert!(
-        raised,
-        "the aborted load must resume the caller and raise undef"
+            RunResult::Drained => {
+                sched.park_for_io_public(10);
+                None
+            }
+            _ => None,
+        })
+        .expect("the aborted load must resume the caller and raise undef");
+    let (class, _, reason, _) = exception.into_parts();
+    assert_eq!(class, dreamvm_error::Class::Error);
+    assert_eq!(
+        atom_name(&owned_to_etf(reason).expect("portable exception reason")),
+        Some("undef")
     );
     let name = erly_symbols::Atom::from_utf8(b"on_load_fail").unwrap();
     let idx = sched.atom_table().intern("on_load_fail").unwrap();
