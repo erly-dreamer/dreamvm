@@ -50,6 +50,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// suffix and asks the caller to replace the terminal with `system_limit`.
     pub(crate) fn service_current_selected_receive_trace(
         &mut self,
+        task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> std::thread::Result<bool> {
         use dreamvm_trace::registry::SelectedTraceDestination;
@@ -73,10 +74,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return Ok(false);
         }
         if holder.message_source.is_none() {
-            let source = match resident.process().detach_selected_receive_trace_message(
+            let mut detach_retirement = None;
+            let source = resident.process().detach_selected_receive_trace_message(
                 heap_scope,
                 self.context.state.term_domain_lease(),
-            ) {
+                &mut detach_retirement,
+            );
+            if let Some(cancellation) = detach_retirement {
+                task.interp.retain_resident_code_mutation_retirement(
+                    dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                        cancellation,
+                    ),
+                );
+            }
+            let source = match source {
                 Ok(Some(source)) => source,
                 Ok(None) => unreachable!("one observed holder remains installed"),
                 Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Cohort(

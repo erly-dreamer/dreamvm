@@ -1725,6 +1725,7 @@ impl ProcessKernel {
             return SelectedSystemTaskService::Completed;
         };
         let term_lease = state.term_domain_lease();
+        let mut detach_retirement = None;
         let prepared_replies =
             lease.with_taskless_gc_scope(|process, mut heap_scope, store_roots| {
                 let pending_gc = process.prepare_selected_pending_system_gc().ok()?;
@@ -1768,7 +1769,7 @@ impl ProcessKernel {
                 );
                 let inventory = RunningRootInventory::new(scope, plan);
                 let ids = heap_scope
-                    .detach_owned_term_cohort(term_lease, &roots)
+                    .detach_owned_term_cohort(term_lease, &roots, &mut detach_retirement)
                     .result
                     .ok()?;
                 #[allow(
@@ -1794,12 +1795,17 @@ impl ProcessKernel {
                 }
                 Some((pending_gc, pending_code, internal_modules, deliveries))
             });
+        lease
+            .restore_origin()
+            .expect("taskless system-task preparation restores resident membership");
+        if let Some(cancellation) = detach_retirement {
+            if let Err(payload) = cancellation.retire() {
+                return SelectedSystemTaskService::Contained(payload);
+            }
+        }
         let Ok(Some((mut pending_gc, mut pending_code, mut internal_modules, deliveries))) =
             prepared_replies
         else {
-            lease
-                .restore_origin()
-                .expect("taskless system-task preparation restores resident membership");
             return SelectedSystemTaskService::Retry;
         };
         let gc_count = pending_gc.len();
@@ -2562,6 +2568,7 @@ impl ProcessKernel {
             .map_err(|_| TasklessGcBlock::NotBeam)?;
         let term_lease = state.term_domain_lease();
         let native_owner = TaskNativeOwnerAuthority { absence };
+        let mut detach_retirement = None;
         let prepared_replies = lease
             .with_active_beam(|scope| {
                 let (task, mut heap_scope, store, mut resident) = scope.into_parts();
@@ -2605,7 +2612,7 @@ impl ProcessKernel {
                 );
                 let inventory = RunningRootInventory::new(scope, root_plan);
                 let ids = heap_scope
-                    .detach_owned_term_cohort(term_lease, &roots)
+                    .detach_owned_term_cohort(term_lease, &roots, &mut detach_retirement)
                     .result
                     .ok()?;
                 #[allow(
@@ -2636,6 +2643,11 @@ impl ProcessKernel {
         lease
             .restore_origin()
             .expect("parked completed GC restores exact resident membership");
+        if let Some(cancellation) = detach_retirement {
+            if let Err(payload) = cancellation.retire() {
+                return Ok(SelectedSystemTaskService::Contained(payload));
+            }
+        }
         let Some(deliveries) = prepared_replies else {
             return Ok(SelectedSystemTaskService::Retry);
         };
@@ -3825,6 +3837,7 @@ impl ProcessKernel {
         let term_lease = state.term_domain_lease();
         let state_roots = state.gc_root_authorities();
         let native_owner = TaskNativeOwnerAuthority { absence };
+        let mut detach_retirement = None;
         let prepared = lease
             .with_active_beam(|scope| {
                 let (task, mut heap_scope, store, mut resident) = scope.into_parts();
@@ -3915,7 +3928,7 @@ impl ProcessKernel {
                 );
                 let inventory = RunningRootInventory::new(scope, root_plan);
                 let ids = heap_scope
-                    .detach_owned_term_cohort(term_lease, &roots)
+                    .detach_owned_term_cohort(term_lease, &roots, &mut detach_retirement)
                     .result
                     .ok()?;
                 #[allow(
@@ -3951,6 +3964,14 @@ impl ProcessKernel {
         lease
             .restore_origin()
             .expect("parked code-check completion restores resident membership");
+        if let Some(cancellation) = detach_retirement {
+            if let Err(payload) = cancellation.retire() {
+                return Ok(Some(SelectedSystemCodeCheckCompletion {
+                    reductions: 0,
+                    publication_incident: Some(payload),
+                }));
+            }
+        }
         let Some((reductions, deliveries, internal, internal_results)) = prepared else {
             return Ok(None);
         };

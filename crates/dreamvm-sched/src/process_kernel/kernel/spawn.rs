@@ -1417,6 +1417,7 @@ impl ProcessKernel {
             dictionary: &dreamvm_term::ResidentProcessDictionary,
             heap: &mut dreamvm_gc::ProcessTermScope<'_>,
             term_lease: &dreamvm_term::SchedulerTermLease,
+            retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
         ) -> Result<OwnedTerm, Error> {
             let mut pairs = Vec::new();
             pairs
@@ -1442,7 +1443,7 @@ impl ProcessKernel {
                         dreamvm_term::LexicalTermClass::Nil
                             | dreamvm_term::LexicalTermClass::ListCell
                     ) {
-                        heap.detach_owned_term(term_lease, value)
+                        heap.detach_owned_term(term_lease, value, retirement)
                             .result
                             .map_err(|_| Error::StartupMetadata)
                     } else {
@@ -1451,6 +1452,15 @@ impl ProcessKernel {
                 }
             }
             Ok(OwnedTerm::portable_nil())
+        }
+        fn finish_detach(
+            result: Result<OwnedTerm, Error>,
+            retirement: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+        ) -> Result<OwnedTerm, Error> {
+            if retirement.is_some_and(|cancellation| cancellation.retire().is_err()) {
+                return Err(Error::StartupMetadata);
+            }
+            result
         }
         let generation = self
             .state
@@ -1467,17 +1477,21 @@ impl ProcessKernel {
                 .lease_pid(pid)
                 .map_err(|_| Error::RequesterGone)?
                 .ok_or(Error::RequesterGone)?;
+            let mut retirement = None;
             let result = lease
                 .with_rust_host_gc_scope(key, |process, mut heap, _store| {
                     match process.native_process_dictionary() {
                         Some(dictionary) => {
-                            detach(dictionary, &mut heap, state.term_domain_lease())
+                            detach(dictionary, &mut heap, state.term_domain_lease(), &mut retirement)
                         }
                         None => Ok(OwnedTerm::portable_nil()),
                     }
                 })
-                .map_err(|_| Error::StartupMetadata)?;
-            lease.restore_origin().map_err(|_| Error::RequesterGone)?;
+                .map_err(|_| Error::StartupMetadata)
+                .and_then(core::convert::identity);
+            let restored = lease.restore_origin();
+            let result = finish_detach(result, retirement);
+            restored.map_err(|_| Error::RequesterGone)?;
             return result;
         }
         #[cfg(feature = "beam")]
@@ -1489,6 +1503,7 @@ impl ProcessKernel {
                 .lease_pid(pid)
                 .map_err(|_| Error::RequesterGone)?
                 .ok_or(Error::RequesterGone)?;
+            let mut retirement = None;
             let result = lease
                 .with_active_beam(|scope| {
                     let (task, mut heap, _store, _resident) = scope.into_parts();
@@ -1496,10 +1511,14 @@ impl ProcessKernel {
                         task.interp.process_dictionary_for_home(),
                         &mut heap,
                         state.term_domain_lease(),
+                        &mut retirement,
                     )
                 })
-                .map_err(|_| Error::StartupMetadata)?;
-            lease.restore_origin().map_err(|_| Error::RequesterGone)?;
+                .map_err(|_| Error::StartupMetadata)
+                .and_then(core::convert::identity);
+            let restored = lease.restore_origin();
+            let result = finish_detach(result, retirement);
+            restored.map_err(|_| Error::RequesterGone)?;
             result
         }
         #[cfg(not(feature = "beam"))]
@@ -1510,17 +1529,24 @@ impl ProcessKernel {
                 .lease_pid(pid)
                 .map_err(|_| Error::RequesterGone)?
                 .ok_or(Error::RequesterGone)?;
+            let mut retirement = None;
             let result = lease
                 .with_native_selected_action_gc_scope(|process, mut heap, _store, _action| {
                     match process.native_process_dictionary() {
-                        Some(dictionary) => {
-                            detach(dictionary, &mut heap, state.term_domain_lease())
-                        }
+                        Some(dictionary) => detach(
+                            dictionary,
+                            &mut heap,
+                            state.term_domain_lease(),
+                            &mut retirement,
+                        ),
                         None => Ok(OwnedTerm::portable_nil()),
                     }
                 })
-                .map_err(|_| Error::StartupMetadata)?;
-            lease.restore_origin().map_err(|_| Error::RequesterGone)?;
+                .map_err(|_| Error::StartupMetadata)
+                .and_then(core::convert::identity);
+            let restored = lease.restore_origin();
+            let result = finish_detach(result, retirement);
+            restored.map_err(|_| Error::RequesterGone)?;
             result
         }
     }

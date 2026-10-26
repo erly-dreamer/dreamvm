@@ -218,6 +218,22 @@ pub struct ProcessOwnedTermCohortDetachCancellation {
 }
 
 impl ProcessOwnedTermCohortDetachCancellation {
+    pub(super) fn from_fragment_detach(
+        detach: dreamvm_term::RegionSetFragmentDetachCancellation,
+    ) -> Self {
+        Self {
+            roots: Vec::new(),
+            roles: Vec::new(),
+            compound_roots: Vec::new(),
+            outputs: Vec::new(),
+            detach: Some(detach),
+            publication: None,
+            root_iter: None,
+            cohort_preparation: None,
+            prepared_cohort: None,
+        }
+    }
+
     /// Retire all partial outputs, preserving the first cleanup incident.
     ///
     /// # Errors
@@ -566,13 +582,22 @@ impl ProcessTermScope<'_> {
         payload: ExecutionWord,
         live_label: Option<ExecutionWord>,
         io_reply_tag: &AtomIndex,
+        retirement: &mut Option<ProcessOwnedTermCohortDetachCancellation>,
     ) -> RegionSetFragmentDetachStep<ProcessDetachedMessageRootBatch> {
+        assert!(retirement.is_none(), "one detach uses one cancellation slot");
+        let mut fragment_retirement = None;
         let commit = self.region.owner_mut().detach_process_message_root_batch(
             lease,
             payload,
             live_label,
             io_reply_tag,
+            &mut fragment_retirement,
         );
+        if let Some(detach) = fragment_retirement {
+            *retirement = Some(ProcessOwnedTermCohortDetachCancellation::from_fragment_detach(
+                detach,
+            ));
+        }
         RegionSetFragmentDetachStep {
             work_performed: commit.work_performed,
             result: commit
@@ -597,7 +622,9 @@ impl ProcessTermScope<'_> {
         &mut self,
         lease: &SchedulerTermLease,
         root: ExecutionWord,
+        retirement: &mut Option<ProcessOwnedTermCohortDetachCancellation>,
     ) -> ProcessOwnedTermDetachStep<OwnedTerm> {
+        assert!(retirement.is_none(), "one detach uses one cancellation slot");
         let projection = self
             .region
             .with_term_ref(root, |term| {
@@ -640,7 +667,7 @@ impl ProcessTermScope<'_> {
                 result: owned.map_err(ProcessOwnedTermDetachFailure::PortableImmediate),
             },
             ProcessOwnedTermProjection::Compound => {
-                let cohort = self.detach_owned_term_cohort(lease, &[root]);
+                let cohort = self.detach_owned_term_cohort(lease, &[root], retirement);
                 let work_performed = cohort.work_performed;
                 let result = cohort
                     .result
@@ -679,8 +706,19 @@ impl ProcessTermScope<'_> {
         &mut self,
         lease: &SchedulerTermLease,
         root: ExecutionWord,
+        retirement: &mut Option<ProcessOwnedTermCohortDetachCancellation>,
     ) -> ProcessDetachedTermDetachStep<DetachedTerm> {
-        let detached = self.region.owner_mut().detach_term(lease, root);
+        assert!(retirement.is_none(), "one detach uses one cancellation slot");
+        let mut fragment_retirement = None;
+        let detached = self
+            .region
+            .owner_mut()
+            .detach_term(lease, root, &mut fragment_retirement);
+        if let Some(detach) = fragment_retirement {
+            *retirement = Some(ProcessOwnedTermCohortDetachCancellation::from_fragment_detach(
+                detach,
+            ));
+        }
         ProcessDetachedTermDetachStep {
             work_performed: detached.work_performed,
             result: detached
@@ -705,7 +743,9 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         tuple: ExecutionWord,
         index: usize,
+        retirement: &mut Option<ProcessOwnedTermCohortDetachCancellation>,
     ) -> ProcessOwnedTupleElementDetachStep<OwnedTerm> {
+        assert!(retirement.is_none(), "one detach uses one cancellation slot");
         let mut child = self.nil();
         match self.project_tuple_element_into(tuple, index, &mut child) {
             Err(rejection) => {
@@ -722,7 +762,7 @@ impl ProcessTermScope<'_> {
             }
             Ok(true) => {}
         }
-        let detached = self.detach_owned_term(lease, child);
+        let detached = self.detach_owned_term(lease, child, retirement);
         ProcessOwnedTupleElementDetachStep {
             work_performed: detached.work_performed,
             result: detached
@@ -1187,7 +1227,9 @@ impl ProcessTermScope<'_> {
         &mut self,
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
+        retirement: &mut Option<ProcessOwnedTermCohortDetachCancellation>,
     ) -> ProcessOwnedTermCohortDetachStep<OwnedTermCohort> {
+        assert!(retirement.is_none(), "one detach uses one cancellation slot");
         let mut owned_roots = Vec::new();
         if owned_roots.try_reserve_exact(roots.len()).is_err()
             || owned_roots.capacity() != roots.len()
@@ -1213,6 +1255,7 @@ impl ProcessTermScope<'_> {
             work_performed = work_performed.saturating_add(step.work_performed);
             match step.result {
                 Err(error) => {
+                    *retirement = Some(session.into_cancellation());
                     return ProcessOwnedTermCohortDetachStep {
                         work_performed,
                         result: Err(error),
@@ -1223,10 +1266,7 @@ impl ProcessTermScope<'_> {
                     let finish = self.finish_owned_term_cohort_detach(lease, &mut session);
                     work_performed = work_performed.saturating_add(finish.work_performed);
                     if finish.result.is_err() {
-                        let cancellation = session.into_cancellation();
-                        if let Err(payload) = cancellation.retire() {
-                            std::panic::resume_unwind(payload);
-                        }
+                        *retirement = Some(session.into_cancellation());
                     }
                     return ProcessOwnedTermCohortDetachStep {
                         work_performed,
@@ -1245,6 +1285,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
         destination_arities: &[core::num::NonZeroUsize],
+        retirement: &mut Option<ProcessOwnedTermCohortDetachCancellation>,
     ) -> Result<OwnedTermFanout, ProcessOwnedTermFanoutDetachFailure> {
         let result = (|| {
             if roots.is_empty() {
@@ -1288,7 +1329,7 @@ impl ProcessTermScope<'_> {
                 return Err(ProcessOwnedTermFanoutDetachFailure::Scratch);
             }
 
-            let detached = self.detach_owned_term_cohort(lease, roots);
+            let detached = self.detach_owned_term_cohort(lease, roots, retirement);
             let source = detached
                 .result
                 .map_err(ProcessOwnedTermFanoutDetachFailure::Detach)?

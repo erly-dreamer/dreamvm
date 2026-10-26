@@ -400,7 +400,7 @@ fn moving_message_fragment_reserves_cold_custody_before_commit() {
                 .unwrap()
         };
         let owned = sender
-            .detach_fragment_root_batch(&domain.lease, &[source_root])
+            .detach_fragment_root_batch_for_test(&domain.lease, &[source_root])
             .result
             .unwrap()
             .fragment
@@ -1335,7 +1335,7 @@ fn lexical_peer_message_copy_copies_unpublished_module_literal() {
         })
         .unwrap();
     let owned = sender
-        .detach_fragment_root_batch(&domain.lease, &[root])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[root])
         .result
         .unwrap()
         .fragment
@@ -1566,7 +1566,7 @@ fn lexical_peer_message_copy_refuses_flattened_overflow_without_mutation() {
     // The original detached arrival must refuse the same compact DAG before
     // allocating or publishing its exponentially expanded destination graph.
     let detached = sender
-        .detach_fragment_root_batch(&domain.lease, &[root])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[root])
         .result
         .unwrap();
     let owned = detached
@@ -2603,7 +2603,7 @@ fn lexical_map_list_visits_hybrid_base_and_overlay_after_collection() {
         .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
         .unwrap();
     let detached = base_owner
-        .detach_fragment_root_batch(&domain.lease, &[base_list])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[base_list])
         .result
         .unwrap();
     let shared = detached.fragment.into_shared().unwrap();
@@ -2837,7 +2837,7 @@ fn direct_identity_admission_refusal_retries_and_fragment_copy_retains_vm_nodes(
     // clones retain no external membership.
     assert_eq!(domain.vm.retained_node_identity_count(&node), 4);
     let detached = owner
-        .detach_fragment_root_batch(&domain.lease, &[commit.exported_root])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[commit.exported_root])
         .result
         .unwrap();
     owner.close();
@@ -3024,7 +3024,7 @@ fn direct_term_builder_preserves_local_and_external_pid_identity_with_root_reloc
     assert_resident_pid(&owner, local_root, &local);
     assert_resident_pid(&owner, external_root, &external);
     let detached = owner
-        .detach_fragment_root_batch(&domain.lease, &[external_root])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[external_root])
         .result
         .unwrap();
     let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();

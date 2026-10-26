@@ -1916,6 +1916,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     task.parked_apply_task(),
                 );
                 let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+                let mut detach_retirement = None;
                 let sources = self.with_running_root_inventory(
                     task,
                     x_extent,
@@ -1927,9 +1928,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             term_lease,
                             source,
                             0,
+                            &mut detach_retirement,
                         )
                     },
                 );
+                if let Some(cancellation) = detach_retirement.take() {
+                    task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                            cancellation,
+                        ),
+                    );
+                }
                 match sources {
                     Ok(step) => match step.result {
                         Ok(sources) => PendingResidentFiberExit::SourcesPrepared {
@@ -2469,6 +2478,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     } else {
                         dreamvm_process::ResidentFiberReceiveSelection::Refs(&refs)
                     };
+                    let mut detach_retirement = None;
                     let prepared = self.with_running_root_inventory(
                         task,
                         x_extent,
@@ -2480,9 +2490,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 term_lease,
                                 selection,
                                 &identity_domain,
+                                &mut detach_retirement,
                             )
                         },
                     );
+                    if let Some(cancellation) = detach_retirement.take() {
+                        task.interp.retain_resident_code_mutation_retirement(
+                            dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                                cancellation,
+                            ),
+                        );
+                    }
                     let prepared = match prepared {
                         Ok(prepared) => {
                             work_performed = prepared.work_performed;

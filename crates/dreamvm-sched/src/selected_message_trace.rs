@@ -637,6 +637,7 @@ impl PendingMessageTraceEvaluation {
         atoms: &AtomTable,
         kind: dreamvm_process::selected_message_trace_roots::SelectedMessageTraceKind,
         dump: &[u8],
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> Result<MessageTraceServiceStep, (Failure, usize)> {
         use MessageTraceServiceStep as Step;
         use dreamvm_error::YieldingResumeFailure;
@@ -695,7 +696,7 @@ impl PendingMessageTraceEvaluation {
             }
             if primitive.continuation.is_some() {
                 return primitive
-                    .resume_yielding(bank, scope, lease, atoms, &mut self.trace_action)
+                    .resume_yielding(bank, scope, lease, atoms, &mut self.trace_action, retirement)
                     .map(|work| Step::Pending {
                         work,
                         allocation_retry: primitive.allocation_retry,
@@ -1271,6 +1272,7 @@ impl PendingMessageTracePrimitive {
         lease: &SchedulerTermLease,
         atoms: &AtomTable,
         trace_action: &mut MessageTraceAction,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> Result<usize, (dreamvm_error::YieldingResumeFailure, usize)> {
         let mut observed_work = 0;
         let continuation = self
@@ -1289,6 +1291,7 @@ impl PendingMessageTracePrimitive {
                 observed_work: &mut observed_work,
                 allocation_retry: &mut self.allocation_retry,
                 trace_action,
+                retirement,
             };
         let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
         match continuation

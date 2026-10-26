@@ -692,8 +692,19 @@ mod tests {
                     prepared,
                 )
                 .unwrap();
-            let value = heap
-                .detach_fragment_root_batch(&lease, &[built.exported_root])
+            let mut retirement = None;
+            let detached = heap.detach_fragment_root_batch(
+                &lease,
+                &[built.exported_root],
+                &mut retirement,
+            );
+            if let Some(cancellation) = retirement.take() {
+                cancellation
+                    .retire()
+                    .expect("query candidate cancellation retires after owner use");
+            }
+            let value = detached
+                .result
                 .unwrap()
                 .fragment
                 .into_owned_roots()
@@ -886,11 +897,21 @@ mod tests {
                     RegionSetFragmentInstallVHeapBase::default(),
                 )
                 .unwrap();
-            let detached = owner
-                .detach_fragment_root_batch(&lease, &[committed.exported_root])
-                .unwrap();
+            let mut retirement = None;
+            let detached = owner.detach_fragment_root_batch(
+                &lease,
+                &[committed.exported_root],
+                &mut retirement,
+            );
             drop(owner);
+            if let Some(cancellation) = retirement.take() {
+                cancellation
+                    .retire()
+                    .expect("copy-only candidate cancellation retires after owner drop");
+            }
             detached
+                .result
+                .unwrap()
                 .fragment
                 .into_owned_roots()
                 .unwrap()

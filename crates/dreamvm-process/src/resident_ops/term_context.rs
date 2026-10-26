@@ -1341,8 +1341,10 @@ impl<'scope> ProcessTermContext<'scope> {
         &self,
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep<OwnedTermCohort> {
-        self.borrow_mut().detach_owned_term_cohort(lease, roots)
+        self.borrow_mut()
+            .detach_owned_term_cohort(lease, roots, retirement)
     }
 
     pub(super) fn start_owned_term_cohort_detach(

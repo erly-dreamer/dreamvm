@@ -1004,6 +1004,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         if phase == Phase::Matched {
+            let mut detach_retirement = None;
             let trace = {
                 let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
                 let lease = self.context.state.term_domain_lease();
@@ -1014,8 +1015,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     resident.process_mut(),
                     lease,
                     generation,
+                    &mut detach_retirement,
                 )
             };
+            if let Some(cancellation) = detach_retirement.take() {
+                task.interp.retain_resident_code_mutation_retirement(
+                    dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                        cancellation,
+                    ),
+                );
+            }
             let trace = {
                 let _physical_work_performed = trace.work_performed;
                 trace.result

@@ -728,10 +728,19 @@ fn materialize_compiler_source(plan: dreamvm_term::PreparedTermBuildPlan) -> Own
             plan,
         )
         .unwrap();
-    heap.detach_term(&lease, installed.exported_root)
-        .unwrap()
+    let mut detach_retirement = None;
+    let detached = heap.detach_term(&lease, installed.exported_root, &mut detach_retirement);
+    drop(heap);
+    if let Some(cancellation) = detach_retirement {
+        cancellation
+            .retire()
+            .expect("compiler source detach cancellation retires after heap use");
+    }
+    detached
+        .result
+        .expect("compiler source detaches")
         .into_owned()
-        .unwrap()
+        .expect("compiler source has selected owned publication")
 }
 
 #[test]

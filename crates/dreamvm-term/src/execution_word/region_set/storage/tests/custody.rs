@@ -201,7 +201,7 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
         assert_eq!(detach_progress_marker(&session), marker);
         finish_fragment_detach_session_for_test(&mut owner, &lease, &mut session);
         let detached = owner
-            .finish_fragment_root_batch_detach(&lease, session)
+            .finish_fragment_root_batch_detach(&lease, &mut session)
             .result
             .unwrap();
         (owner, detached)
@@ -235,7 +235,10 @@ fn detach_session_custody_storage_must_match_the_converted_source() {
         panicked.is_err(),
         "populated storage cannot convert an empty session"
     );
-    owner.cancel_fragment_root_batch_detach(midway);
+    midway
+        .into_cancellation()
+        .retire()
+        .expect("midway detach cancellation retires after owner access ends");
     owner.close();
 }
 

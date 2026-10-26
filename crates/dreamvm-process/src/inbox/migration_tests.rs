@@ -1263,7 +1263,8 @@ fn live_persistent_literal_signal_source(
     let lease = table.term_domain_lease();
     let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease)
         .expect("the source heap uses the table's term domain");
-    let value = source_heap.with_term_scope(|mut scope| {
+    let mut detach_retirement = None;
+    let detached_value = source_heap.with_term_scope(|mut scope| {
         let plan = PreparedTermBuildPlan::build(0, |builder, _| {
             let field = builder.small(7)?;
             let value = builder.tuple(&[field])?;
@@ -1289,11 +1290,16 @@ fn live_persistent_literal_signal_source(
             .into_parts()
             .0
             .publish_into(&mut root);
-        scope
-            .detach_owned_term(lease, root)
-            .result
-            .expect("the tuple fixture detaches into one owned source")
+        scope.detach_owned_term(lease, root, &mut detach_retirement)
     });
+    if let Some(cancellation) = detach_retirement {
+        cancellation
+            .retire()
+            .expect("tuple fixture detach cancellation retires");
+    }
+    let value = detached_value
+        .result
+        .expect("the tuple fixture detaches into one owned source");
 
     let mutation = ResidentPersistentTermStoreVersion::new(lease.fragment_publication_domain())
         .put(

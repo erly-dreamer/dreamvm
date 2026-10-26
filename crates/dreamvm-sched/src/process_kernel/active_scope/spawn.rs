@@ -185,11 +185,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let seq_trace =
             if let Some(prepared) = self.process().prepare_selected_dist_spawn_seq_trace() {
-                let label = match self.process().detach_selected_seq_trace_spawn_label(
+                let mut detach_retirement = None;
+                let label = self.process().detach_selected_seq_trace_spawn_label(
                     &prepared,
                     heap_scope,
                     self.context.state.term_domain_lease(),
-                ) {
+                    &mut detach_retirement,
+                );
+                if let Some(cancellation) = detach_retirement {
+                    task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                            cancellation,
+                        ),
+                    );
+                }
+                let label = match label {
                     Ok(label) => label,
                     Err(_) => {
                         return RunningResidentMaterialization::Retry(
@@ -1002,14 +1012,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let parent_seq_trace =
             if let Some(token) = self.process().prepare_selected_seq_trace_spawn() {
+                let mut detach_retirement = None;
                 let label = self
                     .process()
                     .detach_selected_seq_trace_spawn_label(
                         &token,
                         heap_scope,
                         self.context.state.term_domain_lease(),
+                        &mut detach_retirement,
                     )
-                    .map_err(|_| Failure::RootInventory)?;
+                    ;
+                if let Some(cancellation) = detach_retirement {
+                    task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                            cancellation,
+                        ),
+                    );
+                }
+                let label = label.map_err(|_| Failure::RootInventory)?;
                 Some(crate::resident_store::PendingBeamSeqTrace {
                     label,
                     metadata: token.selected_metadata(),
@@ -1707,10 +1727,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 })
         } else if let Some(prepared) = parent_token.as_ref() {
             let lease = self.context.state.term_domain_lease();
+            let mut detach_retirement = None;
             let label = self
                 .process()
-                .detach_selected_seq_trace_spawn_label(prepared, heap_scope, lease)
-                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                .detach_selected_seq_trace_spawn_label(
+                    prepared,
+                    heap_scope,
+                    lease,
+                    &mut detach_retirement,
+                );
+            if let Some(cancellation) = detach_retirement {
+                task.interp.retain_resident_code_mutation_retirement(
+                    dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                        cancellation,
+                    ),
+                );
+            }
+            let label = label.map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
             Some(crate::resident_store::PendingBeamSeqTrace {
                 label,
                 metadata: prepared.selected_metadata(),

@@ -453,9 +453,10 @@ impl PreparedResidentPortArgumentDetach {
         self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
         scope
-            .detach_owned_term(lease, self.word)
+            .detach_owned_term(lease, self.word, retirement)
             .result
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
@@ -471,6 +472,7 @@ impl PreparedResidentPortArgumentDetach {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
         path: &[usize],
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
         let mut word = self.word;
         for &index in path {
@@ -484,7 +486,7 @@ impl PreparedResidentPortArgumentDetach {
             word = child;
         }
         scope
-            .detach_owned_term(lease, word)
+            .detach_owned_term(lease, word, retirement)
             .result
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }

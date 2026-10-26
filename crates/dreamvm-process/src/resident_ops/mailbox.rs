@@ -1354,6 +1354,7 @@ impl ProcessTermContext<'_> {
         lease: &SchedulerTermLease,
         source: &dyn dreamvm_resources::inet_control::SelectedPausedInetControlSource,
         identity_domain: &VmIdentityDomain,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> ResidentDetachStep<
         ResidentInetControlMailboxPreparation,
         ResidentInetControlMailboxPreparationFailure,
@@ -1400,7 +1401,8 @@ impl ProcessTermContext<'_> {
                         live_trace.as_ref().map_or(payload, |(label, _)| *label),
                     ];
                     let root_count = if live_trace.is_some() { 3 } else { 1 };
-                    let cohort = self.detach_owned_term_cohort(lease, &roots[..root_count]);
+                    let cohort =
+                        self.detach_owned_term_cohort(lease, &roots[..root_count], retirement);
                     work_performed = cohort.work_performed;
                     let cohort = cohort
                         .result
@@ -1474,6 +1476,7 @@ impl ProcessTermContext<'_> {
         lease: &SchedulerTermLease,
         selection: ResidentFiberReceiveSelection<'_>,
         identity_domain: &VmIdentityDomain,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> ResidentDetachStep<ResidentFiberReceivePreparation, ResidentFiberReceivePreparationFailure>
     {
         let mut work_performed = 0;
@@ -1531,7 +1534,8 @@ impl ProcessTermContext<'_> {
                         live_trace.as_ref().map_or(payload, |(label, _)| *label),
                     ];
                     let root_count = if live_trace.is_some() { 3 } else { 1 };
-                    let cohort = self.detach_owned_term_cohort(lease, &roots[..root_count]);
+                    let cohort =
+                        self.detach_owned_term_cohort(lease, &roots[..root_count], retirement);
                     work_performed = cohort.work_performed;
                     let cohort = cohort
                         .result
@@ -1693,6 +1697,7 @@ impl ProcessTermContext<'_> {
         process: &mut Process,
         lease: &SchedulerTermLease,
         generation: core::num::NonZeroU64,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> ResidentDetachStep<
         Option<(OwnedTerm, crate::OwnedSeqTraceToken)>,
         ResidentMailboxAwaitReceiveTracePreparationFailure,
@@ -1706,7 +1711,8 @@ impl ProcessTermContext<'_> {
                         let Some((label, metadata)) = live_trace else {
                             return Ok(None);
                         };
-                        let cohort = self.detach_owned_term_cohort(lease, &[message, label]);
+                        let cohort =
+                            self.detach_owned_term_cohort(lease, &[message, label], retirement);
                         work_performed = cohort.work_performed;
                         let cohort = cohort
                             .result
@@ -2201,6 +2207,7 @@ impl ProcessTermContext<'_> {
         lease: &SchedulerTermLease,
         message: ExecutionWord,
         ordinary_trace_count: usize,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> ResidentSendSourceDetachStep<ResidentSendSources> {
         let mut work_performed = 0;
         let result = (|| {
@@ -2223,7 +2230,7 @@ impl ProcessTermContext<'_> {
             }
             roots.push(message);
             roots.extend(std::iter::repeat_n(message, ordinary_trace_count));
-            let cohort = self.detach_owned_term_cohort(lease, &roots);
+            let cohort = self.detach_owned_term_cohort(lease, &roots, retirement);
             work_performed = cohort.work_performed;
             let cohort = cohort
                 .result
@@ -2268,6 +2275,7 @@ impl ProcessTermContext<'_> {
         lease: &SchedulerTermLease,
         source: OwnedTerm,
         ordinary_trace_count: usize,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> ResidentSendSourceDetachStep<ResidentSendSources, ResidentOwnedSendSourcePreparationFailure>
     {
         let fail = |source, failure| ResidentOwnedSendSourcePreparationFailure { source, failure };
@@ -2284,7 +2292,8 @@ impl ProcessTermContext<'_> {
         }
         let result = process.with_prepared_resident_seq_trace_for_send(|token| {
             let labels = if let Some(token) = token {
-                let labels = self.detach_owned_term_cohort(lease, &[token.label, token.label]);
+                let labels = self
+                    .detach_owned_term_cohort(lease, &[token.label, token.label], retirement);
                 work_performed = labels.work_performed;
                 match labels.result {
                     Ok(labels) => Some(labels),
@@ -2390,6 +2399,7 @@ impl ProcessTermContext<'_> {
         lease: &SchedulerTermLease,
         candidate: &crate::ResidentReceiveCandidate,
         identity_domain: &VmIdentityDomain,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> ResidentDetachStep<
         (
             PreparedResidentReceiveRemoval,
@@ -2414,7 +2424,8 @@ impl ProcessTermContext<'_> {
                 let trace = match live_trace {
                     None => None,
                     Some((label, metadata)) => {
-                        let cohort = self.detach_owned_term_cohort(lease, &[payload, label]);
+                        let cohort =
+                            self.detach_owned_term_cohort(lease, &[payload, label], retirement);
                         work_performed = cohort.work_performed;
                         let cohort = cohort
                             .result

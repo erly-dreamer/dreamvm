@@ -72,10 +72,16 @@ impl Resident {
     }
 
     pub fn project(&mut self, word: ExecutionWord) -> Term {
+        let mut detach_retirement = None;
         let detached = self
             .owner
-            .detach_term(&self.lease, word)
-            .expect("exact resident detach");
+            .detach_term(&self.lease, word, &mut detach_retirement);
+        if let Some(cancellation) = detach_retirement {
+            cancellation
+                .retire()
+                .expect("resident fixture detach cancellation retires after owner use");
+        }
+        let detached = detached.result.expect("exact resident detach");
         let owned = detached.into_owned().expect("selected owned publication");
         dreamvm_etf::owned_to_etf(owned).expect("portable fixture result")
     }

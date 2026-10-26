@@ -2,7 +2,10 @@
 
 use std::num::NonZeroU64;
 
-use dreamvm_gc::{INITIAL_HEAP_SIZE, ProcessHeap, ProcessRegionPostCollection, Rootset};
+use dreamvm_gc::{
+    INITIAL_HEAP_SIZE, ProcessHeap, ProcessOwnedTermCohortDetachCancellation,
+    ProcessRegionPostCollection, ProcessTermScope, Rootset,
+};
 use dreamvm_term::external_manifest::ExternalManifestVmOwner;
 use dreamvm_term::{
     ActivatedModuleLiteralCohort, ActivatedModuleLiteralSelection, AtomIndex, ExecutionWord,
@@ -16,6 +19,21 @@ use dreamvm_term::{
     WordCount, WordOffset, atom_registry, execution_word_proof,
 };
 use erly_etf::Term as EtfTerm;
+
+fn with_detach_scope<R>(
+    heap: &mut ProcessHeap,
+    run: impl for<'scope> FnOnce(
+        ProcessTermScope<'scope>,
+        &mut Option<ProcessOwnedTermCohortDetachCancellation>,
+    ) -> R,
+) -> R {
+    let mut cancellation = None;
+    let result = heap.with_term_scope(|scope| run(scope, &mut cancellation));
+    if let Some(cancellation) = cancellation {
+        assert!(cancellation.retire().is_ok());
+    }
+    result
+}
 
 fn activation(generation: u64) -> ModuleLiteralActivationIdentity {
     ModuleLiteralActivationIdentity::new(
@@ -2192,10 +2210,15 @@ fn detached_selected_fragment_root_installs_only_the_reply_body() {
                 )
             })
             .unwrap();
-        let batch = source
-            .with_term_scope(|mut scope| {
-                scope.detach_message_root_batch(&lease, roots[0], Some(roots[1]), &io_reply)
-            })
+        let batch = with_detach_scope(&mut source, |mut scope, retirement| {
+            scope.detach_message_root_batch(
+                &lease,
+                roots[0],
+                Some(roots[1]),
+                &io_reply,
+                retirement,
+            )
+        })
             .result
             .unwrap();
         batch
@@ -2391,10 +2414,15 @@ fn detached_mailbox_cohort_installs_inline_and_mixed_roles_atomically() {
     let (inline_payload, inline_label) = all_inline_source
         .with_term_scope(|scope| (scope.small(41).unwrap(), scope.atom(&label_atom).unwrap()));
     let lifecycle_before_inline = fragment_domain.lifecycle_snapshot();
-    let all_inline = all_inline_source
-        .with_term_scope(|mut scope| {
-            scope.detach_message_root_batch(&lease, inline_payload, Some(inline_label), &io_reply)
-        })
+    let all_inline = with_detach_scope(&mut all_inline_source, |mut scope, retirement| {
+        scope.detach_message_root_batch(
+            &lease,
+            inline_payload,
+            Some(inline_label),
+            &io_reply,
+            retirement,
+        )
+    })
         .result
         .unwrap()
         .into_mailbox();
@@ -2450,14 +2478,19 @@ fn detached_mailbox_cohort_installs_inline_and_mixed_roles_atomically() {
             })
             .unwrap();
         let inline = source.with_term_scope(|scope| scope.small(73).unwrap());
-        let batch = source
-            .with_term_scope(|mut scope| {
+        let batch = with_detach_scope(&mut source, |mut scope, retirement| {
                 let (payload, label) = if compound_payload {
                     (roots[0], inline)
                 } else {
                     (inline, roots[1])
                 };
-                scope.detach_message_root_batch(&lease, payload, Some(label), &io_reply)
+                scope.detach_message_root_batch(
+                    &lease,
+                    payload,
+                    Some(label),
+                    &io_reply,
+                    retirement,
+                )
             })
             .result
             .unwrap();
@@ -2576,10 +2609,9 @@ fn detached_io_reply_inline_atom_preserves_exact_registry_identity() {
             )
         })
         .unwrap();
-    let detached = source
-        .with_term_scope(|mut scope| {
-            scope.detach_message_root_batch(&lease, payload, None, &io_reply)
-        })
+    let detached = with_detach_scope(&mut source, |mut scope, retirement| {
+        scope.detach_message_root_batch(&lease, payload, None, &io_reply, retirement)
+    })
         .result
         .unwrap();
     detached

@@ -521,7 +521,8 @@ mod tests {
     fn prepared_area(table: &ProcessTable) -> ResidentLiteralArea {
         let lease = table.term_domain_lease();
         let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
-        let value = heap.with_term_scope(|mut scope| {
+        let mut detach_retirement = None;
+        let detached = heap.with_term_scope(|mut scope| {
             let plan = PreparedTermBuildPlan::build(0, |builder, _| {
                 let field = builder.small(7)?;
                 let value = builder.tuple(&[field])?;
@@ -547,8 +548,14 @@ mod tests {
                 .into_parts()
                 .0;
             built.publish_into(&mut root);
-            scope.detach_owned_term(lease, root).result.unwrap()
+            scope.detach_owned_term(lease, root, &mut detach_retirement)
         });
+        if let Some(cancellation) = detach_retirement.take() {
+            cancellation
+                .retire()
+                .expect("literal-release fixture cancellation retires after heap scope");
+        }
+        let value = detached.result.unwrap();
         let mutation = ResidentPersistentTermStoreVersion::new(lease.fragment_publication_domain())
             .put(OwnedTerm::portable_small(1).unwrap(), value)
             .unwrap();

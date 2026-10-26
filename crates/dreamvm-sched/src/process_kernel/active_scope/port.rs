@@ -54,6 +54,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let identity_domain = self.identity_domain().clone();
             let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
             let source = pending.source.as_ref();
+            let mut detach_retirement = None;
             let prepared = self.with_running_root_inventory(
                 task,
                 x_extent,
@@ -65,9 +66,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         term_lease,
                         source,
                         &identity_domain,
+                        &mut detach_retirement,
                     )
                 },
             );
+            if let Some(cancellation) = detach_retirement.take() {
+                task.interp.retain_resident_code_mutation_retirement(
+                    dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                        cancellation,
+                    ),
+                );
+            }
             let prepared = match prepared {
                 Ok(step) => {
                     let _physical_work_performed = step.work_performed;

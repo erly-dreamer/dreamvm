@@ -4223,6 +4223,7 @@ impl<'roots> RunningRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         request: &dreamvm_interp::ResidentReceiveRemovalRequest,
         identity_domain: &dreamvm_term::VmIdentityDomain,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> dreamvm_process::ResidentDetachStep<
         (
             dreamvm_process::PreparedResidentReceiveRemoval,
@@ -4264,6 +4265,7 @@ impl<'roots> RunningRootInventory<'roots> {
                     term_lease,
                     candidate,
                     identity_domain,
+                    retirement,
                 )
             }) {
             Ok(step) => step,
@@ -4301,6 +4303,7 @@ impl<'roots> RunningRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         selection: dreamvm_process::ResidentFiberReceiveSelection<'_>,
         identity_domain: &dreamvm_term::VmIdentityDomain,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> dreamvm_process::ResidentDetachStep<
         dreamvm_process::ResidentFiberReceivePreparation,
         dreamvm_process::ResidentFiberReceivePreparationFailure,
@@ -4337,6 +4340,7 @@ impl<'roots> RunningRootInventory<'roots> {
             term_lease,
             selection,
             identity_domain,
+            retirement,
         );
         // Consume the lexical proofs before resuming access to their owners.
         let _ = (interp, zero, table);
@@ -4354,6 +4358,7 @@ impl<'roots> RunningRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         source: &dyn dreamvm_resources::inet_control::SelectedPausedInetControlSource,
         identity_domain: &dreamvm_term::VmIdentityDomain,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> dreamvm_process::ResidentDetachStep<
         dreamvm_process::ResidentInetControlMailboxPreparation,
         dreamvm_process::ResidentInetControlMailboxPreparationFailure,
@@ -4391,6 +4396,7 @@ impl<'roots> RunningRootInventory<'roots> {
             term_lease,
             source,
             identity_domain,
+            retirement,
         );
         // Consume the lexical proofs before resuming access to their owners.
         let _ = (interp, zero, table);
@@ -5586,6 +5592,7 @@ impl<'roots> RunningRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         request: &dreamvm_interp::RuntimeDebuggerSendRequest,
         ordinary_trace_count: usize,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> Result<dreamvm_process::ResidentSendSourceDetachStep<dreamvm_process::ResidentSendSources>, RunningResidentSendPreparationFailure> {
         let Self { scope, plan } = self;
         let RootScope {
@@ -5616,6 +5623,7 @@ impl<'roots> RunningRootInventory<'roots> {
             term_lease,
             message,
             ordinary_trace_count,
+            retirement,
         );
         // Consume the lexical proofs before resuming access to their owners.
         let _ = (process, zero, table);
@@ -5634,6 +5642,7 @@ impl<'roots> RunningRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         source: dreamvm_term::OwnedTerm,
         ordinary_trace_count: usize,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> dreamvm_process::ResidentSendSourceDetachStep<
         dreamvm_process::ResidentSendSources,
         RunningResidentOwnedSendPreparationFailure,
@@ -5665,6 +5674,7 @@ impl<'roots> RunningRootInventory<'roots> {
             term_lease,
             source,
             ordinary_trace_count,
+            retirement,
         );
         let result = dreamvm_process::ResidentSendSourceDetachStep {
             work_performed: result.work_performed,

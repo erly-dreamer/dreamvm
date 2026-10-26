@@ -237,7 +237,9 @@ impl ProcessTermScope<'_> {
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
         resolve_atom: impl AtomResolver<Error = ResolveError>,
+        retirement: &mut Option<ProcessOwnedTermCohortDetachCancellation>,
     ) -> Result<(DetachedTerm, bool), ProcessDetachedReplyBuildFailure<ResolveError>> {
+        assert!(retirement.is_none(), "one build owns one detach cancellation");
         use ProcessDetachedReplyBuildFailure as Failure;
         let identity = self
             .region
@@ -252,7 +254,7 @@ impl ProcessTermScope<'_> {
         let sources = if roots.is_empty() {
             Vec::new()
         } else {
-            self.detach_owned_term_cohort(lease, &roots)
+            self.detach_owned_term_cohort(lease, &roots, retirement)
                 .result
                 .map_err(Failure::Sources)?
                 .into_exact_terms()
@@ -276,7 +278,7 @@ impl ProcessTermScope<'_> {
             literal_area_admissions = built.take_literal_area_admission_custody();
             built.publish_into(&mut result);
             let detached = destination
-                .detach_term(lease, result)
+                .detach_term(lease, result, retirement)
                 .result
                 .map_err(|failure| Failure::Detach {
                     failure,
@@ -3122,7 +3124,9 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
     /// fatal containment by the scheduler; no detached result was published.
     pub fn build_detached(
         self,
+        retirement: &mut Option<ProcessOwnedTermCohortDetachCancellation>,
     ) -> Result<(DetachedTerm, usize, usize, bool), ProcessDetachedTermBuildFailure> {
+        assert!(retirement.is_none(), "one build owns one detach cancellation");
         let Self {
             mut heap,
             lease,
@@ -3148,10 +3152,18 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
         );
+        let mut fragment_retirement = None;
         let detached = heap
             .region
             .owner_mut()
-            .detach_term(lease, commit.exported_root)
+            .detach_term(lease, commit.exported_root, &mut fragment_retirement);
+        if let Some(detach) = fragment_retirement {
+            assert!(retirement.is_none(), "one build owns one detach cancellation");
+            *retirement = Some(ProcessOwnedTermCohortDetachCancellation::from_fragment_detach(
+                detach,
+            ));
+        }
+        let detached = detached
             .result
             .map_err(ProcessDetachedTermBuildFailure::Detach)?;
         Ok((
@@ -3497,7 +3509,9 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
     )]
     pub fn build_owned(
         self,
+        retirement: &mut Option<ProcessOwnedTermCohortDetachCancellation>,
     ) -> Result<(OwnedTerm, usize, usize, bool), ProcessRecoverableOwnedTermBuildFailure> {
+        assert!(retirement.is_none(), "one build owns one detach cancellation");
         let Self {
             mut heap,
             lease,
@@ -3542,10 +3556,18 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         // Keep admitted source ownership through detachment into the returned
         // OwnedTerm. A later process import acquires its own claim or copies.
         let _literal_area_admissions = literal_area_admissions;
+        let mut fragment_retirement = None;
         let detached = heap
             .region
             .owner_mut()
-            .detach_term(lease, exported_root)
+            .detach_term(lease, exported_root, &mut fragment_retirement);
+        if let Some(detach) = fragment_retirement {
+            assert!(retirement.is_none(), "one build owns one detach cancellation");
+            *retirement = Some(ProcessOwnedTermCohortDetachCancellation::from_fragment_detach(
+                detach,
+            ));
+        }
+        let detached = detached
             .result
             .map_err(|failure| ProcessRecoverableOwnedTermBuildFailure::Detach {
                 failure,

@@ -1519,6 +1519,7 @@ pub(crate) fn prepare_selected_owner_exit_close_on_lease(
         "one selected preparation arms one process close"
     );
     let mut closing = Some(lease.prepare_closing_resident());
+    let mut detach_retirement = None;
     let owner_exit = lease.with_exact_resident(|resident, mut heap_scope| {
         let mut context = ResidentCallbackContext {
             state,
@@ -1545,6 +1546,7 @@ pub(crate) fn prepare_selected_owner_exit_close_on_lease(
                         term_lease,
                         &roots,
                         &destination_arities,
+                        &mut detach_retirement,
                     )?)
                 };
                 let system_task_ids = if system_task_roots.is_empty() {
@@ -1552,7 +1554,11 @@ pub(crate) fn prepare_selected_owner_exit_close_on_lease(
                 } else {
                     Some(
                         heap_scope
-                            .detach_owned_term_cohort(term_lease, &system_task_roots)
+                            .detach_owned_term_cohort(
+                                term_lease,
+                                &system_task_roots,
+                                &mut detach_retirement,
+                            )
                             .result
                             .map_err(dreamvm_gc::ProcessOwnedTermFanoutDetachFailure::Detach)?,
                     )
@@ -1573,6 +1579,11 @@ pub(crate) fn prepare_selected_owner_exit_close_on_lease(
             },
         )
     });
+    if let Some(cancellation) = detach_retirement
+        && let Err(payload) = cancellation.retire()
+    {
+        crate::host_attachment::retire_panic_contained(payload);
+    }
     match owner_exit {
         Ok(true) => Ok(()),
         Ok(false) => unreachable!("an exact selected terminal remains resident"),

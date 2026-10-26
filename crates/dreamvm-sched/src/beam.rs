@@ -6906,40 +6906,47 @@ impl Scheduler {
         })
         .unwrap();
         let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
-        let (hash, key, row) = heap
-            .with_term_scope(|mut scope| {
-                let commit = scope
-                    .prepare_term_build(
-                        lease,
-                        plan,
-                        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
-                            .unwrap(),
-                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-                        |_| Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0)),
-                    )
-                    .unwrap()
-                    .build()?;
-                let (built, _, _, incident) = commit.into_parts();
-                assert!(!incident);
-                let mut row_word = scope.nil();
-                built.publish_into(&mut row_word);
-                let hash = exact_hash_atom_tuple3([
-                    &erly_symbols::Atom::known("env"),
-                    &erly_symbols::Atom::known("kernel"),
-                    &erly_symbols::Atom::known("dist_auto_connect"),
-                ]);
-                let row = scope.detach_owned_term(lease, row_word).result.unwrap();
-                let path = OwnedTermRolePath::root().tuple_field(0).unwrap();
-                let key = row
-                    .clone()
-                    .select_same_backing_roles(Box::new([path]))
-                    .unwrap_or_else(|_| panic!("key projection"))
-                    .into_roles()
-                    .into_iter()
-                    .next()
-                    .unwrap();
-                Ok::<_, dreamvm_term::RegionSetTermBuildRejection>((hash, key, row))
-            })
+        let mut detach_retirement = None;
+        let detached = heap.with_term_scope(|mut scope| {
+            let commit = scope
+                .prepare_term_build(
+                    lease,
+                    plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    |_| Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()?;
+            let (built, _, _, incident) = commit.into_parts();
+            assert!(!incident);
+            let mut row_word = scope.nil();
+            built.publish_into(&mut row_word);
+            let hash = exact_hash_atom_tuple3([
+                &erly_symbols::Atom::known("env"),
+                &erly_symbols::Atom::known("kernel"),
+                &erly_symbols::Atom::known("dist_auto_connect"),
+            ]);
+            Ok::<_, dreamvm_term::RegionSetTermBuildRejection>((
+                hash,
+                scope.detach_owned_term(lease, row_word, &mut detach_retirement),
+            ))
+        });
+        if let Some(cancellation) = detach_retirement.take() {
+            cancellation
+                .retire()
+                .expect("ac_tab seed cancellation retires after heap scope");
+        }
+        let (hash, detached_row) = detached.expect("ac_tab seed build");
+        let row = detached_row.result.expect("ac_tab seed detaches");
+        let path = OwnedTermRolePath::root().tuple_field(0).unwrap();
+        let key = row
+            .clone()
+            .select_same_backing_roles(Box::new([path]))
+            .unwrap_or_else(|_| panic!("key projection"))
+            .into_roles()
+            .into_iter()
+            .next()
             .unwrap();
         let dreamvm_ets::ResidentEtsTableLookup::Live(table) = self
             .env
@@ -7285,7 +7292,8 @@ impl Scheduler {
         })
         .unwrap();
         let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
-        let (hash, key, row) = heap.with_term_scope(|mut scope| {
+        let mut detach_retirement = None;
+        let detached = heap.with_term_scope(|mut scope| {
             let commit = scope
                 .prepare_term_build(
                     lease,
@@ -7310,23 +7318,29 @@ impl Scheduler {
                 .unwrap()
                 .unwrap()
                 .0;
-            let row = scope
-                .detach_owned_term(lease, row_word)
-                .result
-                .unwrap();
-            let path = dreamvm_term::OwnedTermRolePath::root()
-                .tuple_field(0)
-                .unwrap();
-            let key = row
-                .clone()
-                .select_same_backing_roles(Box::new([path]))
-                .unwrap_or_else(|_| panic!("application-master key projection"))
-                .into_roles()
-                .into_iter()
-                .next()
-                .unwrap();
-            Ok::<_, dreamvm_term::RegionSetTermBuildRejection>((hash, key, row))
-        })?;
+            Ok::<_, dreamvm_term::RegionSetTermBuildRejection>((
+                hash,
+                scope.detach_owned_term(lease, row_word, &mut detach_retirement),
+            ))
+        });
+        if let Some(cancellation) = detach_retirement.take() {
+            cancellation
+                .retire()
+                .expect("application-master seed cancellation retires after heap scope");
+        }
+        let (hash, detached_row) = detached?;
+        let row = detached_row.result.expect("application-master seed detaches");
+        let path = dreamvm_term::OwnedTermRolePath::root()
+            .tuple_field(0)
+            .unwrap();
+        let key = row
+            .clone()
+            .select_same_backing_roles(Box::new([path]))
+            .unwrap_or_else(|_| panic!("application-master key projection"))
+            .into_roles()
+            .into_iter()
+            .next()
+            .unwrap();
         let dreamvm_ets::ResidentEtsTableLookup::Live(table) = self
             .env
             .resident_ets_registry

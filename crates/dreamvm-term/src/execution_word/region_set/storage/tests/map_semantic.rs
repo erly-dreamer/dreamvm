@@ -1957,7 +1957,7 @@ fn detached_head_reuses_resident_literal_after_graft_discovery() {
             .unwrap();
         finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session);
         let detached = sender
-            .finish_fragment_root_batch_detach(&domain.lease, session)
+            .finish_fragment_root_batch_detach(&domain.lease, &mut session)
             .result
             .unwrap();
         let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -5934,12 +5934,12 @@ fn flat_replacement_detaches_with_qualified_literal_keys_tuple() {
                 .unwrap();
             finish_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
             owner
-                .finish_fragment_root_batch_detach(&domain.lease, session)
+                .finish_fragment_root_batch_detach(&domain.lease, &mut session)
                 .result
                 .unwrap()
         } else {
             owner
-                .detach_fragment_root_batch(&domain.lease, &[result])
+                .detach_fragment_root_batch_for_test(&domain.lease, &[result])
                 .result
                 .unwrap()
         };
@@ -6534,7 +6534,7 @@ fn point_validation_workload(operation: &str, family: &str, len: usize, repetiti
                 .unwrap();
             finish_fragment_detach_session_for_test(owner, &domain.lease, &mut session);
             let detached = owner
-                .finish_fragment_root_batch_detach(&domain.lease, session)
+                .finish_fragment_root_batch_detach(&domain.lease, &mut session)
                 .result
                 .unwrap();
             assert_eq!(detached.report.exported_roots, 1);
@@ -6732,12 +6732,12 @@ fn hybrid_detach_selects_each_inventoried_head_when_base_versions_share_overlay(
                 .unwrap();
             finish_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
             owner
-                .finish_fragment_root_batch_detach(&domain.lease, session)
+                .finish_fragment_root_batch_detach(&domain.lease, &mut session)
                 .result
                 .unwrap()
         } else {
             owner
-                .detach_fragment_root_batch(&domain.lease, &roots)
+                .detach_fragment_root_batch_for_test(&domain.lease, &roots)
                 .result
                 .unwrap()
         };
@@ -6852,7 +6852,7 @@ fn run_fragment_head_memo_case(
             .unwrap();
         finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session);
         let detached = sender
-            .finish_fragment_root_batch_detach(&domain.lease, session)
+            .finish_fragment_root_batch_detach(&domain.lease, &mut session)
             .result
             .unwrap();
         let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -6877,7 +6877,7 @@ fn run_fragment_head_memo_case(
                 .unwrap();
             finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut retry);
             sender
-                .finish_fragment_root_batch_detach(&domain.lease, retry)
+                .finish_fragment_root_batch_detach(&domain.lease, &mut retry)
                 .result
                 .unwrap()
         } else {
@@ -7994,7 +7994,7 @@ fn check_flat_map_head_detach(
     }
     finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session);
     let detached = sender
-        .finish_fragment_root_batch_detach(&domain.lease, session)
+        .finish_fragment_root_batch_detach(&domain.lease, &mut session)
         .result
         .unwrap();
     let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -8039,7 +8039,7 @@ fn check_flat_map_head_detach(
             .unwrap();
         finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut receiver_session);
         let receiver_detached = sender
-            .finish_fragment_root_batch_detach(&domain.lease, receiver_session)
+            .finish_fragment_root_batch_detach(&domain.lease, &mut receiver_session)
             .result
             .unwrap();
         receiver

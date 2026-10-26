@@ -523,6 +523,7 @@ impl ReservedBeamProcess<'_> {
             )
             .map_err(|_| DirectSpawnError::SystemLimit)?;
         let mut resident = Some(seat.install());
+        let mut detach_retirement = None;
         let arguments = loop {
             // Existing claims retain permission through PID publication. Only
             // unclaimed sources need the reachable-entry retirement recheck.
@@ -537,15 +538,28 @@ impl ReservedBeamProcess<'_> {
                         if !scope.has_persistent_literal_origins() {
                             return Ok(None);
                         }
-                        task.interp
+                        let arguments = task
+                            .interp
                             .with_selected_spawn_argument_slots(argument_count, |words| {
                                 scope
-                                    .detach_owned_term_cohort(lease, words)
-                                        .result
+                                    .detach_owned_term_cohort(
+                                        lease,
+                                        words,
+                                        &mut detach_retirement,
+                                    )
+                                    .result
                                     .map(Some)
                                     .map_err(|_| DirectSpawnError::SystemLimit)
                             })
-                            .expect("the original entry prefix remains reserved")
+                            .expect("the original entry prefix remains reserved");
+                        if let Some(cancellation) = detach_retirement.take() {
+                            task.interp.retain_resident_code_mutation_retirement(
+                                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                                    cancellation,
+                                ),
+                            );
+                        }
+                        arguments
                     })?
             };
             let mut retired = false;
@@ -1950,7 +1964,7 @@ impl Drop for SelectedNativeCrashReportEncode {
 impl SelectedNativeCrashReportEncode {
     fn snapshot(
         active: &crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
-        task: &Task,
+        task: &mut Task,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
         class: ExceptionClass,
         reason: OwnedTerm,
@@ -1959,6 +1973,7 @@ impl SelectedNativeCrashReportEncode {
     ) -> Result<Self, ()> {
         let mut initial_call = None;
         let mut ancestors = OwnedTerm::portable_nil();
+        let mut detach_retirement = None;
         let dictionary = task.interp.process_dictionary_for_home();
         let mut pairs = Vec::new();
         pairs.try_reserve_exact(dictionary.len()).map_err(|_| ())?;
@@ -2016,10 +2031,19 @@ impl SelectedNativeCrashReportEncode {
                         dreamvm_term::LexicalTermClass::Nil
                             | dreamvm_term::LexicalTermClass::ListCell
                     ) {
-                        ancestors = heap
-                            .detach_owned_term(active.native_term_lease(), value)
-                            .result
-                            .map_err(|_| ())?;
+                        let detached = heap.detach_owned_term(
+                            active.native_term_lease(),
+                            value,
+                            &mut detach_retirement,
+                        );
+                        if let Some(cancellation) = detach_retirement.take() {
+                            task.interp.retain_resident_code_mutation_retirement(
+                                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                                    cancellation,
+                                ),
+                            );
+                        }
+                        ancestors = detached.result.map_err(|_| ())?;
                     }
                 }
                 _ => {}
@@ -16592,7 +16616,8 @@ mod persistent_literal_birth_tests {
                     )
                     .unwrap();
                     let pid = reserved.process.pid().clone();
-                    let mut before = Some(reserved.process.with_initial_term_scope(|mut scope| {
+                    let mut detach_retirement = None;
+                    let before = reserved.process.with_initial_term_scope(|mut scope| {
                         reserved
                             .task
                             .interp
@@ -16601,12 +16626,17 @@ mod persistent_literal_birth_tests {
                                     .detach_owned_term_cohort(
                                         scheduler.kernel.state().term_domain_lease(),
                                         words,
+                                        &mut detach_retirement,
                                     )
-                                    .result
-                                    .unwrap()
                             })
                             .unwrap()
-                    }));
+                    });
+                    if let Some(cancellation) = detach_retirement.take() {
+                        cancellation
+                            .retire()
+                            .expect("spawn fixture cancellation retires after initial scope");
+                    }
+                    let mut before = Some(before.result.expect("initial arguments detach"));
                     assert!(before.as_ref().unwrap().persistent_literals_are_published());
                     let mut reserved = Some(reserved);
                     if publish_before_retirement {
@@ -16693,47 +16723,54 @@ mod persistent_literal_birth_tests {
                         scheduler.kernel.claim_resident_home().unwrap();
                         let mut lease =
                             scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
-                        lease
-                            .with_active_beam(|scope| {
+                        let mut detach_retirement = None;
+                        let detached = lease.with_active_beam(|scope| {
                                 let (task, mut heap, _, _) = scope.into_parts();
                                 task.interp
                                     .with_selected_spawn_argument_slots(2, |words| {
-                                        let copied = heap
-                                            .detach_owned_term_cohort(
-                                                scheduler.kernel.state.term_domain_lease(),
-                                                words,
-                                            )
-                                            .result
+                                        heap.detach_owned_term_cohort(
+                                            scheduler.kernel.state.term_domain_lease(),
+                                            words,
+                                            &mut detach_retirement,
+                                        )
+                                        .result
+                                        .map(|copied| {
+                                            assert!(
+                                                !copied.persistent_literals_are_published(),
+                                                "the erased source stays closed after its target snapshot"
+                                            );
+                                            heap.with_term_ref(words[0], |root| {
+                                                assert_eq!(root.tuple_arity().unwrap(), Some(2));
+                                                for index in 0..2 {
+                                                    root.with_tuple_element(index, |child| {
+                                                        assert_eq!(
+                                                            child.tuple_arity().unwrap(),
+                                                            Some(1)
+                                                        );
+                                                        assert_eq!(
+                                                            child
+                                                                .with_tuple_element(0, |n| n.as_small())
+                                                                .unwrap(),
+                                                            Some(Some(7))
+                                                        );
+                                                    })
+                                                    .unwrap()
+                                                    .unwrap();
+                                                }
+                                            })
                                             .unwrap();
-                                        assert!(
-                                            !copied.persistent_literals_are_published(),
-                                            "the erased source stays closed after its target snapshot"
-                                        );
-                                        heap.with_term_ref(words[0], |root| {
-                                            assert_eq!(root.tuple_arity().unwrap(), Some(2));
-                                            for index in 0..2 {
-                                                root.with_tuple_element(index, |child| {
-                                                    assert_eq!(
-                                                        child.tuple_arity().unwrap(),
-                                                        Some(1)
-                                                    );
-                                                    assert_eq!(
-                                                        child
-                                                            .with_tuple_element(0, |n| n.as_small())
-                                                            .unwrap(),
-                                                        Some(Some(7))
-                                                    );
-                                                })
-                                                .unwrap()
-                                                .unwrap();
-                                            }
                                         })
-                                        .unwrap();
                                     })
-                                    .unwrap();
-                            })
-                            .unwrap();
-                        lease.restore_origin().unwrap();
+                                    .unwrap()
+                            });
+                        let restored = lease.restore_origin();
+                        if let Some(cancellation) = detach_retirement.take() {
+                            cancellation
+                                .retire()
+                                .expect("active spawn fixture cancellation retires after lease");
+                        }
+                        restored.unwrap();
+                        detached.unwrap().unwrap();
                     }
                     // The old pre-retirement carrier is deliberately retained
                     // through publication. Its cell lifetime is not a fence.

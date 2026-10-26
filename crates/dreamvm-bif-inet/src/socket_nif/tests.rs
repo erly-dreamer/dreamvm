@@ -529,8 +529,16 @@ fn selected_socket_test_call_with_terminal(
             })
             .expect("result build");
         built.into_parts().0.publish_into(&mut output);
-        heap.with_term_scope(|mut scope| scope.detach_owned_term(lease, output))
-            .expect("owned result detach")
+        let mut detach_retirement = None;
+        let detached = heap.with_term_scope(|mut scope| {
+            scope.detach_owned_term(lease, output, &mut detach_retirement)
+        });
+        if let Some(cancellation) = detach_retirement {
+            cancellation
+                .retire()
+                .expect("socket result detach cancellation retires after heap scope");
+        }
+        detached.result.expect("owned result detach")
     };
     drop(words);
     heap.with_term_scope(|mut scope| {

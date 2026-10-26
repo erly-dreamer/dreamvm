@@ -4212,6 +4212,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             y_extent,
             task.parked_apply_task(),
         );
+        let mut detach_retirement = None;
         let request_ids = self
             .with_running_root_inventory(
                 task,
@@ -4219,7 +4220,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 y_extent,
                 root_plan,
                 |term_lease, inventory| {
-                    let detached = heap_scope.detach_owned_term_cohort(term_lease, &roots);
+                    let detached = heap_scope.detach_owned_term_cohort(
+                        term_lease,
+                        &roots,
+                        &mut detach_retirement,
+                    );
                     #[allow(
                         clippy::drop_non_drop,
                         reason = "the complete lexical root proof ends before its resident owners resume access"
@@ -4227,8 +4232,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     drop(inventory);
                     detached
                 },
-            )
-            .map_err(|_| ())?;
+            );
+        if let Some(cancellation) = detach_retirement {
+            task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                    cancellation,
+                ),
+            );
+        }
+        let request_ids = request_ids.map_err(|_| ())?;
         let _physical_work_performed = request_ids.work_performed;
         let request_ids = request_ids.result.map_err(|_| ())?;
         let mut request_ids = request_ids.into_terms();

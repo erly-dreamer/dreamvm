@@ -7488,9 +7488,10 @@ impl Process {
         prepared: &PreparedResidentSeqTraceSend,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> Result<dreamvm_term::OwnedTerm, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
         let cohort = scope
-            .detach_owned_term_cohort(lease, &[prepared.token.fanout_parts().0])
+            .detach_owned_term_cohort(lease, &[prepared.token.fanout_parts().0], retirement)
             .result?;
         Ok(cohort
             .into_terms()
@@ -7550,10 +7551,15 @@ impl Process {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
         message: ExecutionWord,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> Result<dreamvm_term::OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>
     {
         scope
-            .detach_owned_term_cohort(lease, &[message, prepared.token.fanout_parts().0])
+            .detach_owned_term_cohort(
+                lease,
+                &[message, prepared.token.fanout_parts().0],
+                retirement,
+            )
             .result
     }
 
@@ -7796,13 +7802,22 @@ impl Process {
 
     /// Cancel one exact current-message detach without touching its candidate.
     #[doc(hidden)]
+    #[must_use = "retire returned detach owners after the process loan ends"]
     pub fn cancel_resident_native_mailbox_detach(
         &mut self,
         request: crate::ResidentNativeMailboxDetachRequest,
     ) -> Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation> {
         self.take_resident_native_mailbox_detach(request)
             .ok()
-            .map(crate::ResidentNativeMailboxDetachSession::into_cancellation)
+            .map(|session| {
+                if matches!(
+                    session.candidate,
+                    crate::resident_ops::mailbox::ResidentNativeMailboxCandidate::Refs(..)
+                ) {
+                    self.clear_selected_native_ref_scan();
+                }
+                session.into_cancellation()
+            })
     }
 
     /// Select one independent native-fiber ref-scan candidate without moving
@@ -9910,6 +9925,7 @@ impl Process {
         &self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &SchedulerTermLease,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> Result<Option<OwnedTerm>, dreamvm_gc::ProcessOwnedTermDetachFailure> {
         let Some(holder) = self
             .rare_opt()
@@ -9919,7 +9935,7 @@ impl Process {
         };
         self.inbox
             .with_selected_bookmarked_message(holder.bookmark, |word| {
-                scope.detach_owned_term(lease, word)
+                scope.detach_owned_term(lease, word, retirement)
             })
             .expect("a pending receive trace retains its exact published mailbox entry")
             .result
@@ -16679,12 +16695,17 @@ mod migration_tests {
                 .0
                 .publish_into(&mut resident_value);
         });
-        let value = admission.heap.with_term_scope(|mut scope| {
+        let mut detach_retirement = None;
+        let detached = admission.heap.with_term_scope(|mut scope| {
             scope
-                .detach_owned_term(lease, resident_value)
-                .result
-                .unwrap()
+                .detach_owned_term(lease, resident_value, &mut detach_retirement)
         });
+        if let Some(cancellation) = detach_retirement.take() {
+            cancellation
+                .retire()
+                .expect("resident fixture cancellation retires after heap scope");
+        }
+        let value = detached.result.unwrap();
         let key = || OwnedTerm::portable_small(1).unwrap();
         let version = ResidentPersistentTermStoreVersion::new(lease.fragment_publication_domain())
             .put(key(), value)

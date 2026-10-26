@@ -87,6 +87,7 @@ impl ProcessKernel {
                     .remove(target)
                     .expect("the original filter batch remains installed")
             });
+            let mut detach_retirement = None;
             let prepared = (|| -> Result<SelectedReceiveTracePreparation, ()> {
                 match self.resident_execution_kind(target) {
                     Some(
@@ -112,6 +113,7 @@ impl ProcessKernel {
                                             port_table.as_deref(),
                                             scheduler_id,
                                             None,
+                                            &mut detach_retirement,
                                         );
                                     };
                                     let (prepared, work, _allocation_retry) =
@@ -126,6 +128,7 @@ impl ProcessKernel {
                                             filters,
                                             port_table.as_deref(),
                                             scheduler_id,
+                                            &mut detach_retirement,
                                             |process, heap, operation| {
                                                 let (x, y) =
                                                     task.interp.suspended_execution_root_extents();
@@ -177,6 +180,7 @@ impl ProcessKernel {
                                             port_table.as_deref(),
                                             scheduler_id,
                                             None,
+                                            &mut detach_retirement,
                                         );
                                     };
                                     service_selected_receive_filters_in_scope(
@@ -189,6 +193,7 @@ impl ProcessKernel {
                                         filters,
                                         port_table.as_deref(),
                                         scheduler_id,
+                                        &mut detach_retirement,
                                         |process, heap, operation| {
                                             let plan = RootCountPlan::taskless(process);
                                             let scope = RootScope::split_taskless(
@@ -251,6 +256,7 @@ impl ProcessKernel {
                                         port_table.as_deref(),
                                         scheduler_id,
                                         None,
+                                        &mut detach_retirement,
                                     );
                                 };
                                 service_selected_receive_filters_in_scope(
@@ -262,6 +268,7 @@ impl ProcessKernel {
                                     filters,
                                     port_table.as_deref(),
                                     scheduler_id,
+                                    &mut detach_retirement,
                                     |process, heap, operation| {
                                         let plan = RootCountPlan::rust_host(process);
                                         let scope = RootScope::split_rust_host(
@@ -296,6 +303,12 @@ impl ProcessKernel {
                     _ => Err(()),
                 }
             })();
+            if let Some(cancellation) = detach_retirement
+                && let Err(payload) = cancellation.retire()
+            {
+                crate::host_attachment::retire_panic_contained(payload);
+                return SelectedReceiveTraceService::Fatal(contain_unstaged_resident_failure());
+            }
             let batch = match prepared {
                 Ok(SelectedReceiveTracePreparation::Ready(batch)) => batch,
                 Ok(SelectedReceiveTracePreparation::Pending) | Err(_) => {

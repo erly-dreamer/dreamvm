@@ -297,22 +297,26 @@ publication preserves the source slab and heap owner.
 The resident map-query collection category carries its ordinary roots,
 semantic roots, and separate result slot. Postcollection refresh receives the
 first two ranges while the result slot remains in the rewritten root inventory.
-The cohort form can remain in a move-only bounded detach session. Its exact
-root count and mutable visitor join the scheduler inventory, and its
-postcollection refresh rebinds lower publication receipts before the next
-step. Only the final step publishes the complete ordered `OwnedTermCohort`.
+The cohort form uses one move-only detach session from shallow root validation
+through source discovery, literal planning, output word and field writes,
+structural validation, backing and manifest preparation, and final cohort
+admission. The session keeps one alias memo across roots and carries the copy
+purpose and source-origin relation. Its work receipt accompanies `Pending`,
+`Ready`, refresh, and refusal results, including work performed before an
+error. Wide fields, raw payload words, manifest entries, and validation visits
+advance individually; allocator latency itself is not a cooperative work
+unit.
 
-Complete Direct detachment is not yet bounded by that session. Start eagerly
-traces the Direct graph, and finish copies and seals it; only Hybrid semantic
-materialization currently advances charged work. A Direct result can therefore
-report zero work despite traversing and copying its graph. The correction must
-bring those phases and final allocation preparation under the same session,
-preserve source refresh and refusal custody, and carry charges through every
-successful and failed consumer. Steps must bound fields or raw words; treating
-a wide tuple, BigInt, NativeRecord or collision container as one work unit
-does not bound its scheduler turn. A positive-work control must use a real Direct
-producer rather than the retired cold-HAMT construction path.
-
+After collection, the session requalifies source nodes parent before child
+from the original roots and typed selectors. It preserves already prepared
+output while refreshing source-relative carriers, then pins the whole admitted
+carrier set only at the final publication boundary. Cancellation retains
+partial output and lower owners until an outer owner can retire them after the
+heap and resident loans end. Synchronous adapters drain this same session.
+Scheduler paths that retain a continuation advance it cooperatively; other
+runtime callers remain synchronous and must not be described as yielding just
+because the shared implementation has a cursor. Physical detach work remains
+separate from BEAM reduction debits.
 A callback-complete selected counters result uses the rootless recovering
 builder. Complete-inventory refusal returns the unchanged portable plan for
 same-IP settlement retry. Exact-domain, plan, root-scratch, and later build

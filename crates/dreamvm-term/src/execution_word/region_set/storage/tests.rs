@@ -87,6 +87,23 @@ use crate::{
     VmIdentityDomain, VmIdentityRuntimeOwner,
 };
 
+impl RegionSetOwner {
+    fn detach_fragment_root_batch_for_test(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+    ) -> RegionSetFragmentDetachStep<RegionSetFragmentDetachCommit> {
+        let mut retirement = None;
+        let step = self.detach_fragment_root_batch(lease, roots, &mut retirement);
+        if let Some(cancellation) = retirement
+            && let Err(payload) = cancellation.retire()
+        {
+            std::panic::resume_unwind(payload);
+        }
+        step
+    }
+}
+
 // Complete the runtime publisher's literal-admission step for accepted test
 // bindings. Consuming an unpublished mutation alone does not enable borrowing.
 fn publish_persistent_term_mutation(
@@ -2975,7 +2992,7 @@ fn inverse_detach_round_trip(
     let source_identity = installed.owner.root_scan_identity(&domain.lease).unwrap();
     let detached = installed
         .owner
-        .detach_fragment_root_batch(&domain.lease, &installed.exported_roots)
+        .detach_fragment_root_batch_for_test(&domain.lease, &installed.exported_roots)
         .result
         .unwrap();
     assert_eq!(owner_projection_state(&installed.owner), source_before);
@@ -7753,7 +7770,7 @@ fn persistent_internal_pid_port_keep_their_literal_area_coordinates() {
         )
         .unwrap();
     let value = seed
-        .detach_fragment_root_batch(&domain.lease, &[built.exported_root])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[built.exported_root])
         .result
         .unwrap()
         .fragment
@@ -8215,7 +8232,7 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
             )
             .unwrap();
         let detached = seed
-            .detach_fragment_root_batch(&domain.lease, &[built.exported_root])
+            .detach_fragment_root_batch_for_test(&domain.lease, &[built.exported_root])
             .result
             .unwrap();
         let fragment = detached.fragment.into_shared().unwrap();
@@ -8663,7 +8680,7 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             // allocation receipt without leaving the promoted source graph in
             // the receiver as garbage.
             let detached = owner
-                .detach_fragment_root_batch(&domain.lease, &[message])
+                .detach_fragment_root_batch_for_test(&domain.lease, &[message])
                 .result
                 .unwrap();
             let owned = detached

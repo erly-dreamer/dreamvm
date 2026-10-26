@@ -44,10 +44,16 @@ fn materialize(domain: VmIdentityDomain, plan: PreparedTermBuildPlan) -> (OwnedT
         .unwrap();
     let mut output = heap.with_term_scope(|scope| scope.nil());
     commit.into_parts().0.publish_into(&mut output);
-    let source = heap
-        .with_term_scope(|mut scope| scope.detach_owned_term(&lease, output))
-        .result
-        .unwrap();
+    let mut detach_retirement = None;
+    let detached = heap.with_term_scope(|mut scope| {
+        scope.detach_owned_term(&lease, output, &mut detach_retirement)
+    });
+    if let Some(cancellation) = detach_retirement.take() {
+        cancellation
+            .retire()
+            .expect("classifier fixture cancellation retires after heap scope");
+    }
+    let source = detached.result.unwrap();
     drop(heap);
     (
         source,

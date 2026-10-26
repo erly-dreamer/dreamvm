@@ -3,12 +3,28 @@
 use core::convert::Infallible;
 
 use dreamvm_gc::{
-    ProcessHeap, ProcessOwnedTermCohortDetachFailure, ProcessOwnedTermDetachFailure, Rootset,
+    ProcessHeap, ProcessOwnedTermCohortDetachCancellation,
+    ProcessOwnedTermCohortDetachFailure, ProcessOwnedTermDetachFailure, ProcessTermScope, Rootset,
 };
 use dreamvm_term::{
     AtomIndex, ExecutionWord, PreparedTermBuildPlan, SchedulerTermLease, TermBuildRootMap,
     VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
 };
+
+fn with_detach_scope<R>(
+    heap: &mut ProcessHeap,
+    run: impl for<'scope> FnOnce(
+        ProcessTermScope<'scope>,
+        &mut Option<ProcessOwnedTermCohortDetachCancellation>,
+    ) -> R,
+) -> R {
+    let mut cancellation = None;
+    let result = heap.with_term_scope(|scope| run(scope, &mut cancellation));
+    if let Some(cancellation) = cancellation {
+        assert!(cancellation.retire().is_ok());
+    }
+    result
+}
 
 fn install_aliased_compound(heap: &mut ProcessHeap, lease: &SchedulerTermLease) -> ExecutionWord {
     let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
@@ -73,8 +89,9 @@ fn process_detach_preserves_exit_sentinel_as_portable_atom() {
     let kill: AtomIndex = atom_registry::intern("kill");
     let word = heap.with_term_scope(|scope| scope.atom(&kill).unwrap());
 
-    let owned = heap
-        .with_term_scope(|mut scope| scope.detach_owned_term(&lease, word))
+    let owned = with_detach_scope(&mut heap, |mut scope, retirement| {
+        scope.detach_owned_term(&lease, word, retirement)
+    })
         .result
         .unwrap();
 
@@ -95,8 +112,9 @@ fn process_detach_copies_one_compound_backing_and_preserves_aliases() {
     let mut source = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let word = install_aliased_compound(&mut source, &lease);
 
-    let owned = source
-        .with_term_scope(|mut scope| scope.detach_owned_term(&lease, word))
+    let owned = with_detach_scope(&mut source, |mut scope, retirement| {
+        scope.detach_owned_term(&lease, word, retirement)
+    })
         .result
         .unwrap();
     assert_aliased_compound(&mut source, word);
@@ -129,8 +147,9 @@ fn compound_detach_domain_rejection_rolls_back_source_and_can_retry() {
     let word = install_aliased_compound(&mut source, &lease);
     let before = source.observation();
 
-    let failure = source
-        .with_term_scope(|mut scope| scope.detach_owned_term(&foreign_lease, word))
+    let failure = with_detach_scope(&mut source, |mut scope, retirement| {
+        scope.detach_owned_term(&foreign_lease, word, retirement)
+    })
         .result
         .unwrap_err();
     assert!(matches!(
@@ -140,8 +159,9 @@ fn compound_detach_domain_rejection_rolls_back_source_and_can_retry() {
     assert_eq!(source.observation(), before);
     assert_aliased_compound(&mut source, word);
 
-    let owned = source
-        .with_term_scope(|mut scope| scope.detach_owned_term(&lease, word))
+    let owned = with_detach_scope(&mut source, |mut scope, retirement| {
+        scope.detach_owned_term(&lease, word, retirement)
+    })
         .result
         .unwrap();
     drop(owned);
@@ -154,12 +174,14 @@ fn process_detach_empty_tuple_preserves_single_and_cohort_shape() {
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
     let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let root = dreamvm_term::execution_word_proof().empty_tuple();
-    let single = heap
-        .with_term_scope(|mut scope| scope.detach_owned_term(&lease, root))
+    let single = with_detach_scope(&mut heap, |mut scope, retirement| {
+        scope.detach_owned_term(&lease, root, retirement)
+    })
         .result
         .unwrap();
-    let cohort = heap
-        .with_term_scope(|mut scope| scope.detach_owned_term_cohort(&lease, &[root, root]))
+    let cohort = with_detach_scope(&mut heap, |mut scope, retirement| {
+        scope.detach_owned_term_cohort(&lease, &[root, root], retirement)
+    })
         .result
         .unwrap();
     for owned in std::iter::once(single).chain(cohort.into_terms()) {

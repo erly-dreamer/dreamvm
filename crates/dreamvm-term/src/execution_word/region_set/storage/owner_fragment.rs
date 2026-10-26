@@ -1166,7 +1166,7 @@ impl RegionSetOwner {
     pub fn finish_fragment_root_batch_detach(
         &mut self,
         lease: &SchedulerTermLease,
-        session: RegionSetFragmentDetachSession,
+        session: &mut RegionSetFragmentDetachSession,
     ) -> RegionSetFragmentDetachStep<RegionSetFragmentDetachCommit> {
         let mut work_performed = 0usize;
         let result = (|| {
@@ -1175,6 +1175,7 @@ impl RegionSetOwner {
             }
             let publication = session
                 .publication
+                .as_ref()
                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
             if publication.root_preparation.is_some()
                 || publication.root_group.is_some()
@@ -1196,6 +1197,10 @@ impl RegionSetOwner {
             let pin = self.try_pin_active_writable_slots(&publication.active_slots);
             work_performed = work_performed.saturating_add(pin.work_performed);
             pin.result?;
+            let publication = session
+                .publication
+                .take()
+                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
             let RegionSetFragmentDetachPublication {
                 unique_fragment,
                 report,
@@ -1220,8 +1225,12 @@ impl RegionSetOwner {
         }
     }
 
-    /// Seal output and admit owned-root publication while retaining a
-    /// refreshable source-to-carrier relation for the caller's cohort phase.
+    /// Move the completed owned-root publication relation to the cohort phase.
+    ///
+    /// This is called only after [`advance_fragment_root_batch_detach`] reports
+    /// `Ready`; that state already contains the prepared publication relation.
+    /// The checks below reject a broken phase transition before any source
+    /// mutation or pin.
     #[doc(hidden)]
     pub fn prepare_fragment_root_batch_detach_publication(
         &self,
@@ -1278,18 +1287,17 @@ impl RegionSetOwner {
         }
     }
 
-    /// Retire a suspended detach without changing the source owner.
-    #[doc(hidden)]
-    pub fn cancel_fragment_root_batch_detach(&self, session: RegionSetFragmentDetachSession) {
-        drop(session);
-    }
-
     #[doc(hidden)]
     pub fn detach_fragment_root_batch(
         &mut self,
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
+        retirement: &mut Option<RegionSetFragmentDetachCancellation>,
     ) -> RegionSetFragmentDetachStep<RegionSetFragmentDetachCommit> {
+        assert!(
+            retirement.is_none(),
+            "one synchronous detach owns one cancellation slot"
+        );
         let mut owned_roots = Vec::new();
         if owned_roots.try_reserve_exact(roots.len()).is_err()
             || owned_roots.capacity() != roots.len()
@@ -1315,6 +1323,7 @@ impl RegionSetOwner {
             work_performed = work_performed.saturating_add(step.work_performed);
             match step.result {
                 Err(error) => {
+                    *retirement = Some(session.into_cancellation());
                     return RegionSetFragmentDetachStep {
                         work_performed,
                         result: Err(error),
@@ -1322,8 +1331,11 @@ impl RegionSetOwner {
                 }
                 Ok(RegionSetFragmentDetachProgress::Pending) => {}
                 Ok(RegionSetFragmentDetachProgress::Ready) => {
-                    let finish = self.finish_fragment_root_batch_detach(lease, session);
+                    let finish = self.finish_fragment_root_batch_detach(lease, &mut session);
                     work_performed = work_performed.saturating_add(finish.work_performed);
+                    if finish.result.is_err() {
+                        *retirement = Some(session.into_cancellation());
+                    }
                     return RegionSetFragmentDetachStep {
                         work_performed,
                         result: finish.result,
@@ -1392,6 +1404,7 @@ impl RegionSetOwner {
         &mut self,
         lease: &SchedulerTermLease,
         root: ExecutionWord,
+        retirement: &mut Option<RegionSetFragmentDetachCancellation>,
     ) -> RegionSetDetachedTermDetachStep {
         let role = self
             .with_owner_term_ref(root, |term| term.detached_message_role())
@@ -1412,7 +1425,7 @@ impl RegionSetOwner {
                 result: Ok(DetachedTerm::from_inline(value)),
             },
             RegionSetDetachedMessageRolePlan::Compound(root) => {
-                let detached = self.detach_fragment_root_batch(lease, &[root]);
+                let detached = self.detach_fragment_root_batch(lease, &[root], retirement);
                 let work_performed = detached.work_performed.saturating_add(1);
                 let result = detached
                     .result
@@ -1446,6 +1459,7 @@ impl RegionSetOwner {
         payload: ExecutionWord,
         live_label: Option<ExecutionWord>,
         io_reply_tag: &AtomIndex,
+        retirement: &mut Option<RegionSetFragmentDetachCancellation>,
     ) -> RegionSetFragmentDetachStep<RegionSetDetachedMessageCommit> {
         let mut work_performed = 0usize;
         let result = (|| {
@@ -1561,7 +1575,11 @@ impl RegionSetOwner {
                 (None, None)
             } else {
                 let detached =
-                    self.detach_fragment_root_batch(lease, &compound_roots[..compound_root_count]);
+                    self.detach_fragment_root_batch(
+                        lease,
+                        &compound_roots[..compound_root_count],
+                        retirement,
+                    );
                 work_performed = detached.work_performed;
                 let detached = detached.result?;
                 (Some(detached.fragment), Some(detached.report))

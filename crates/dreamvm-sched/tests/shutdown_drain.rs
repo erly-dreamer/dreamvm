@@ -148,7 +148,8 @@ fn seed_application_env(sched: &mut Scheduler, app: &str, key: &str, value: Shut
         builder.select_result(row)
     })
     .expect("fixed environment row plan");
-    let (hash, key, row) = sched.test_with_resident_ops(|residents| {
+    let mut detach_retirement = None;
+    let (hash, detached_row) = sched.test_with_resident_ops(|residents| {
         residents.with_term_domain_lease(|lease| {
             let mut heap =
                 dreamvm_gc::ProcessHeap::new_in_term_domain(lease).expect("private row heap");
@@ -177,21 +178,29 @@ fn seed_application_env(sched: &mut Scheduler, app: &str, key: &str, value: Shut
                     .unwrap()
                     .unwrap()
                     .unwrap();
-                let row = scope.detach_owned_term(lease, word).result.unwrap();
-                let key = row
-                    .clone()
-                    .select_same_backing_roles(Box::new([OwnedTermRolePath::root()
-                        .tuple_field(0)
-                        .unwrap()]))
-                    .unwrap_or_else(|_| panic!("environment key projection"))
-                    .into_roles()
-                    .into_iter()
-                    .next()
-                    .unwrap();
-                (hash, key, row)
+                let row = scope.detach_owned_term(lease, word, &mut detach_retirement);
+                (hash, row)
             })
         })
     });
+    if let Some(cancellation) = detach_retirement {
+        cancellation
+            .retire()
+            .expect("environment row detach cancellation retires after resident access");
+    }
+    let row = detached_row
+        .result
+        .expect("environment row detaches into an owned source");
+    let key = row
+        .clone()
+        .select_same_backing_roles(Box::new([OwnedTermRolePath::root()
+            .tuple_field(0)
+            .unwrap()]))
+        .unwrap_or_else(|_| panic!("environment key projection"))
+        .into_roles()
+        .into_iter()
+        .next()
+        .unwrap();
     let registry = &sched.arc_environment().resident_ets_registry;
     let dreamvm_ets::ResidentEtsTableLookup::Live(table) =
         registry.resolve_name(&erly_symbols::Atom::known("ac_tab"))

@@ -2207,6 +2207,7 @@ fn receive_trace_batch_settles_before_bound_owner_migration() {
     // The original resident holder must retain this kernel-local cursor.
     let term_lease = kernel.state.term_domain_lease();
     let mut lease = kernel.residents.lease_pid(&receiver).unwrap().unwrap();
+    let mut detach_retirement = None;
     let batch = lease
         .with_active_beam(|scope| {
             let (_, mut heap_scope, _, mut resident) = scope.into_parts();
@@ -2218,6 +2219,7 @@ fn receive_trace_batch_settles_before_bound_owner_migration() {
                 None,
                 None,
                 None,
+                &mut detach_retirement,
             )
         })
         .unwrap();
@@ -2225,6 +2227,9 @@ fn receive_trace_batch_settles_before_bound_owner_migration() {
         panic!("the actual receive batch is prepared before migration");
     };
     lease.restore_origin().unwrap();
+    if let Some(cancellation) = detach_retirement {
+        assert!(cancellation.retire().is_ok());
+    }
     assert!(
         kernel
             .pending_selected_receive_traces
@@ -8253,7 +8258,8 @@ fn native_literal_release_without_references_finishes_without_collection() {
     // Prepare one real retained table value independently of either target.
     let term_lease = kernel.state.term_domain_lease();
     let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(term_lease).unwrap();
-    let value = source_heap.with_term_scope(|mut scope| {
+    let mut detach_retirement = None;
+    let detached_value = source_heap.with_term_scope(|mut scope| {
         let graph = PreparedTermBuildPlan::build(0, |builder, _| {
             let seven = builder.small(7)?;
             let tuple = builder.tuple(&[seven])?;
@@ -8276,8 +8282,16 @@ fn native_literal_release_without_references_finishes_without_collection() {
             .into_parts();
         assert!(!incident);
         built.publish_into(&mut root);
-        scope.detach_owned_term(term_lease, root).result.unwrap()
+        scope.detach_owned_term(term_lease, root, &mut detach_retirement)
     });
+    if let Some(cancellation) = detach_retirement {
+        cancellation
+            .retire()
+            .expect("literal-release source detach cancellation retires");
+    }
+    let value = detached_value
+        .result
+        .expect("literal-release source value detaches");
     let key = || OwnedTerm::portable_small(1).unwrap();
     let publication = term_lease.fragment_publication_domain();
     let (queue, table) = runtime_persistent_term_table(&mut kernel, publication);
@@ -8342,7 +8356,8 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
         let (queue, table) = runtime_persistent_term_table(&mut kernel, publication);
         let term_lease = kernel.state.term_domain_lease();
         let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(term_lease).unwrap();
-        let value = source_heap.with_term_scope(|mut scope| {
+        let mut detach_retirement = None;
+        let detached_value = source_heap.with_term_scope(|mut scope| {
             let plan = PreparedTermBuildPlan::build(0, |builder, _| {
                 let value = builder.small(7)?;
                 let tuple = builder.tuple(&[value])?;
@@ -8368,8 +8383,16 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 .into_parts();
             assert!(!incident);
             built.publish_into(&mut root);
-            scope.detach_owned_term(term_lease, root).result.unwrap()
+            scope.detach_owned_term(term_lease, root, &mut detach_retirement)
         });
+        if let Some(cancellation) = detach_retirement {
+            cancellation
+                .retire()
+                .expect("literal-dictionary source detach cancellation retires");
+        }
+        let value = detached_value
+            .result
+            .expect("literal-dictionary source value detaches");
         let key = || OwnedTerm::portable_small(1).unwrap();
         table.put(key(), value).unwrap();
         let version = table.snapshot_version();
@@ -12501,7 +12524,8 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
         let (queue, table) = runtime_persistent_term_table(&mut kernel, publication);
         let term_lease = kernel.state.term_domain_lease();
         let mut source_heap = dreamvm_gc::ProcessHeap::new_in_term_domain(term_lease).unwrap();
-        let value = source_heap.with_term_scope(|mut scope| {
+        let mut detach_retirement = None;
+        let detached_value = source_heap.with_term_scope(|mut scope| {
             let plan = PreparedTermBuildPlan::build(0, |builder, _| {
                 let value = builder.small(7)?;
                 let tuple = builder.tuple(&[value])?;
@@ -12527,8 +12551,16 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
                 .into_parts();
             assert!(!incident);
             built.publish_into(&mut root);
-            scope.detach_owned_term(term_lease, root).result.unwrap()
+            scope.detach_owned_term(term_lease, root, &mut detach_retirement)
         });
+        if let Some(cancellation) = detach_retirement {
+            cancellation
+                .retire()
+                .expect("literal-mailbox source detach cancellation retires");
+        }
+        let value = detached_value
+            .result
+            .expect("literal-mailbox source value detaches");
         let key = || OwnedTerm::portable_small(1).unwrap();
         table.put(key(), value).unwrap();
         let version = table.snapshot_version();
@@ -12611,7 +12643,8 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
 
         let term_lease = kernel.state.term_domain_lease();
         let mut literal_area_admissions = dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
-        let shell = source_heap.with_term_scope(|mut heap| {
+        let mut detach_retirement = None;
+        let detached_shell = source_heap.with_term_scope(|mut heap| {
             let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
                 let child = builder.existing(roots.first().unwrap())?;
                 let tuple = builder.tuple(&[child])?;
@@ -12632,8 +12665,16 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
             literal_area_admissions = built.take_literal_area_admission_custody();
             let mut word = heap.nil();
             built.publish_into(&mut word);
-            heap.detach_owned_term(term_lease, word).result.unwrap()
+            heap.detach_owned_term(term_lease, word, &mut detach_retirement)
         });
+        if let Some(cancellation) = detach_retirement {
+            cancellation
+                .retire()
+                .expect("literal-mailbox shell detach cancellation retires");
+        }
+        let shell = detached_shell
+            .result
+            .expect("literal-mailbox shell detaches");
         kernel
             .publish_selected_mailbox_payload(
                 &pid,

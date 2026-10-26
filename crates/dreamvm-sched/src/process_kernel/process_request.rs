@@ -1285,11 +1285,16 @@ impl ProcessKernel {
             // its explicit send terminal advances this phase after publication.
             RequestPhase::Sending | RequestPhase::Publishing => RequestStep::Waiting,
             RequestPhase::Waiting if request.control.is_cancelled() || request.expired() => {
-                self.with_resident_mut(caller, |process| {
-                    if let Some(detach) = process.resident_native_mailbox_detach_request() {
-                        process.cancel_resident_native_mailbox_detach(detach);
-                    }
+                let retirement = self.with_resident_mut(caller, |process| {
+                    process
+                        .resident_native_mailbox_detach_request()
+                        .and_then(|detach| process.cancel_resident_native_mailbox_detach(detach))
                 });
+                if let Some(retirement) = retirement.flatten()
+                    && let Err(payload) = retirement.retire()
+                {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
                 request.outcome = Some(Err(if request.control.is_cancelled() {
                     ProcessCallError::Closed
                 } else {

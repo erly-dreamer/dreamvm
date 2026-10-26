@@ -841,6 +841,7 @@ fn service_selected_message_trace_evaluation(
     bifs: &dreamvm_bif_erlang::BifTable,
     kind: dreamvm_process::selected_message_trace_roots::SelectedMessageTraceKind,
     session: Option<(&dreamvm_bif_erlang::VmRegistries, u64, u64)>,
+    retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     memory: impl FnOnce(
         &mut dreamvm_process::Process,
         &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -856,7 +857,7 @@ fn service_selected_message_trace_evaluation(
     use crate::selected_message_trace::{MessageTraceHeapBuild, MessageTraceServiceStep as Step};
     use dreamvm_interp::selected_trace_expression::Failure;
     let dump = std::mem::take(&mut evaluation.process_dump);
-    let outcome = (|| match evaluation.service(process, heap, lease, atoms, kind, &dump)? {
+    let outcome = (|| match evaluation.service(process, heap, lease, atoms, kind, &dump, retirement)? {
         Step::Pending {
             work,
             allocation_retry,
@@ -1058,6 +1059,7 @@ fn advance_selected_send_trace_filter(
     bifs: &dreamvm_bif_erlang::BifTable,
     vm: &dreamvm_bif_erlang::VmRegistries,
     process_dump: Vec<u8>,
+    retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     memory: impl FnOnce(
         &mut dreamvm_process::Process,
         &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -1122,6 +1124,7 @@ fn advance_selected_send_trace_filter(
         bifs,
         dreamvm_process::selected_message_trace_roots::SelectedMessageTraceKind::Send,
         Some((vm, route.session_id, route.generation)),
+        retirement,
         memory,
     )? {
         Step::Pending {
@@ -1204,6 +1207,7 @@ fn advance_selected_receive_trace_filters(
     atoms: &AtomTable,
     context: &crate::selected_tracer_event::SelectedTracerEventContext,
     filters: &mut PendingSelectedReceiveTraceFilters,
+    retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     memory: impl FnOnce(
         &mut dreamvm_process::Process,
         &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -1273,6 +1277,7 @@ fn advance_selected_receive_trace_filters(
         context.bifs(),
         dreamvm_process::selected_message_trace_roots::SelectedMessageTraceKind::Receive,
         None,
+        retirement,
         memory,
     )? {
         Step::Pending {
@@ -1353,6 +1358,7 @@ fn service_selected_receive_filters_in_scope(
     filters: &mut PendingSelectedReceiveTraceFilters,
     port_table: Option<&dreamvm_port::PortTable>,
     scheduler_id: Option<u32>,
+    retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     memory: impl FnOnce(
         &mut dreamvm_process::Process,
         &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -1375,6 +1381,7 @@ fn service_selected_receive_filters_in_scope(
                 port_table,
                 scheduler_id,
                 Some(filters),
+                retirement,
             ),
             0,
             false,
@@ -1387,6 +1394,7 @@ fn service_selected_receive_filters_in_scope(
         state.atom_table(),
         context,
         filters,
+        retirement,
         memory,
     );
     let work = match &outcome {
@@ -2038,7 +2046,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 preclose_panic: None,
             };
         }
-        match self.service_current_selected_receive_trace(heap_scope) {
+        match self.service_current_selected_receive_trace(task, heap_scope) {
             Ok(true) => {}
             Ok(false) => {
                 return ActiveSelectedStagingDrain::Parked {
@@ -2351,6 +2359,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             host_attachments: self.hosts,
             fibers: self.fibers,
         };
+        let mut detach_retirement = None;
         let outcome = advance_selected_send_trace_filter(
             trace,
             resident.process_mut(),
@@ -2360,6 +2369,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &bifs,
             vm,
             process_dump,
+            &mut detach_retirement,
             |process, heap, operation| {
                 let (x, y) = task.interp.suspended_execution_root_extents();
                 let plan =
@@ -2384,6 +2394,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 )
             },
         );
+        if let Some(cancellation) = detach_retirement {
+            task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                    cancellation,
+                ),
+            );
+        }
         let work = match &outcome {
             Ok((_, work, _)) | Err((_, work)) => *work,
         };
@@ -3567,6 +3584,7 @@ impl ProcessKernel {
         }
         .ok_or(Failure::StaleRequest)?;
         let term_lease = state.term_domain_lease();
+        let mut detach_retirement = None;
         let outcome = lease.with_gc_scope(key, |process, mut heap, store| {
             let outcome = advance_selected_send_trace_filter(
                 &mut ordinary[index],
@@ -3577,6 +3595,7 @@ impl ProcessKernel {
                 runtime.bifs(),
                 runtime.registries(),
                 Vec::new(),
+                &mut detach_retirement,
                 |process, heap, operation| {
                     let plan = RootCountPlan::rust_host(process);
                     let scope = RootScope::split_rust_host(
@@ -3604,6 +3623,12 @@ impl ProcessKernel {
             outcome
         });
         lease.finish();
+        if let Some(cancellation) = detach_retirement
+            && let Err(payload) = cancellation.retire()
+        {
+            crate::host_attachment::retire_panic_contained(payload);
+            return Err(Failure::Publication);
+        }
         if matches!(outcome, Ok(Ok(_)))
             && let Trace::Filter {
                 evaluation: Some(evaluation),

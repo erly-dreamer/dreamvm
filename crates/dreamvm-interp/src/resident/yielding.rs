@@ -2677,7 +2677,13 @@ impl ProcessImpl {
             wrapper.ensure_root_unpinned(*root)?;
             words.push(wrapper.roots.word(*root)?);
         }
-        let detached = scope.detach_owned_term_cohort(lease, &words);
+        let mut retirement = None;
+        let detached = scope.detach_owned_term_cohort(lease, &words, &mut retirement);
+        if let Some(cancellation) = retirement {
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+            );
+        }
         let owned = detached
             .result
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?

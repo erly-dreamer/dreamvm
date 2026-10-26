@@ -19,6 +19,8 @@ pub(crate) struct MessageTracePrimitiveDestination<'a, 'heap> {
     pub(crate) observed_work: &'a mut usize,
     pub(crate) allocation_retry: &'a mut bool,
     pub(crate) trace_action: &'a mut super::selected_message_trace::MessageTraceAction,
+    pub(crate) retirement:
+        &'a mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
 }
 
 impl MessageTracePrimitiveDestination<'_, '_> {
@@ -315,7 +317,7 @@ impl YieldingResumeDestination for MessageTracePrimitiveDestination<'_, '_> {
         // only after the complete immutable cohort exists.
         let owned = self
             .scope
-            .detach_owned_term_cohort(self.lease, &words)
+            .detach_owned_term_cohort(self.lease, &words, self.retirement)
             .result
             .map_err(|_| Failure::Build)?
             .into_exact_terms();

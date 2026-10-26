@@ -2,12 +2,29 @@
 
 use core::convert::Infallible;
 
-use dreamvm_gc::{ProcessHeap, Rootset};
+use dreamvm_gc::{
+    ProcessHeap, ProcessOwnedTermCohortDetachCancellation, ProcessTermScope, Rootset,
+};
 use dreamvm_term::{
     AtomIndex, ExecutionWord, OwnedBinaryBytes, OwnedTerm, Pid, Port, PreparedTermBuildPlan, Ref,
     RegionSetFragmentInstallRejection, RegionSetNumber, RegionSetTermBuildRejection,
     SchedulerTermLease, TermBuildRootMap, VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
 };
+
+fn with_detach_scope<R>(
+    heap: &mut ProcessHeap,
+    run: impl for<'scope> FnOnce(
+        ProcessTermScope<'scope>,
+        &mut Option<ProcessOwnedTermCohortDetachCancellation>,
+    ) -> R,
+) -> R {
+    let mut cancellation = None;
+    let result = heap.with_term_scope(|scope| run(scope, &mut cancellation));
+    if let Some(cancellation) = cancellation {
+        assert!(cancellation.retire().is_ok());
+    }
+    result
+}
 
 fn install_binary_alias(heap: &mut ProcessHeap, lease: &SchedulerTermLease) -> ExecutionWord {
     let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
@@ -180,8 +197,9 @@ fn owned_reason_roles_and_exit_envelope_commit_as_one_recipient_transaction() {
 
     let mut source = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let source_word = install_binary_alias(&mut source, &lease);
-    let owned = source
-        .with_term_scope(|mut scope| scope.detach_owned_term(&lease, source_word))
+    let owned = with_detach_scope(&mut source, |mut scope, retirement| {
+        scope.detach_owned_term(&lease, source_word, retirement)
+    })
         .result
         .unwrap();
 
@@ -284,8 +302,9 @@ fn foreign_owned_reason_rejects_with_roots_and_all_vheap_policy_unchanged() {
     let (_source_domain, source_lease) = source_runtime.claim_term_domain_owner().unwrap();
     let mut source = ProcessHeap::new_in_term_domain(&source_lease).unwrap();
     let source_word = install_binary_alias(&mut source, &source_lease);
-    let owned = source
-        .with_term_scope(|mut scope| scope.detach_owned_term(&source_lease, source_word))
+    let owned = with_detach_scope(&mut source, |mut scope, retirement| {
+        scope.detach_owned_term(&source_lease, source_word, retirement)
+    })
         .result
         .unwrap();
 

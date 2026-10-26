@@ -871,12 +871,19 @@ mod tests {
                 plan,
             )
             .unwrap();
-        let object = heap
-            .detach_term(&lease, root.exported_root)
+        let mut detach_retirement = None;
+        let detached = heap.detach_term(&lease, root.exported_root, &mut detach_retirement);
+        drop(heap);
+        if let Some(cancellation) = detach_retirement.take() {
+            cancellation
+                .retire()
+                .expect("ETS fixture cancellation retires after owner drop");
+        }
+        let object = detached
+            .result
             .unwrap()
             .into_owned()
             .unwrap();
-        drop(heap);
         let insert = table
             .snapshot()
             .query(23)

@@ -164,11 +164,19 @@ fn materialize_in_domain(
         .unwrap();
     let mut output = heap.with_term_scope(|scope| scope.nil());
     commit.into_parts().0.publish_into(&mut output);
-    let owned = heap
-        .with_term_scope(|mut scope| scope.detach_owned_term(&lease, output))
-        .result
-        .unwrap();
+    let mut detach_retirement = None;
+    let detached = heap.with_term_scope(|mut scope| {
+        scope.detach_owned_term(&lease, output, &mut detach_retirement)
+    });
     drop(heap);
+    if let Some(cancellation) = detach_retirement {
+        cancellation
+            .retire()
+            .expect("materialized term detach cancellation retires");
+    }
+    let owned = detached
+        .result
+        .expect("materialized term detaches into immutable ownership");
     (
         owned,
         OwnedFixture {
@@ -1367,10 +1375,17 @@ fn callback_materialization_handles_deep_documents_on_a_small_stack() {
                 .expect("deep callback materialization must complete");
             let mut result = heap.with_term_scope(|scope| scope.nil());
             commit.into_parts().0.publish_into(&mut result);
-            let materialized = heap
-                .with_term_scope(|mut scope| scope.detach_owned_term(&lease, result))
-                .expect("deep callback result must detach");
+            let mut detach_retirement = None;
+            let detached = heap.with_term_scope(|mut scope| {
+                scope.detach_owned_term(&lease, result, &mut detach_retirement)
+            });
             drop(heap);
+            if let Some(cancellation) = detach_retirement {
+                cancellation
+                    .retire()
+                    .expect("deep callback detach cancellation retires");
+            }
+            let materialized = detached.result.expect("deep callback result must detach");
             let (materialized_source, projected) =
                 project_document(OwnedTermDocumentSession::new(materialized));
             let mut node = projected.root();

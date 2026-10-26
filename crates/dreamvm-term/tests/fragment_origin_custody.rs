@@ -161,11 +161,17 @@ fn imported_and_detached_fragments_keep_original_allocation_until_final_drop() {
                 plan,
             )
             .expect("install tuple");
+        let mut retirement = None;
         let detached = region
-            .detach_fragment_root_batch(&lease, &[built.exported_root])
+            .detach_fragment_root_batch(&lease, &[built.exported_root], &mut retirement)
             .result
             .expect("detach tuple Fragment");
         drop(region);
+        if let Some(cancellation) = retirement
+            && let Err(payload) = cancellation.retire()
+        {
+            std::panic::resume_unwind(payload);
+        }
         let shared = detached
             .fragment
             .into_shared()

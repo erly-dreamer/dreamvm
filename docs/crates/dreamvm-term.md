@@ -133,6 +133,13 @@ RegionSet projection or replaces a complete resident inventory.
 Fragments retain their binary, magic-reference, resource and external-identity
 manifests until their final backing owner retires. Manifest acquisition and
 sealing are fallible before publication; rejection preserves source custody.
+Resident-origin detachment keeps source discovery, literal planning, output
+construction, structural validation, and manifest preparation in one resumable
+session. Its work receipt counts physical preparation separately from BEAM
+reductions. Collection requalifies the source relation while preserving
+prepared output; the final carrier pin and publication remain atomic.
+Synchronous term and GC adapters drain this same session, and their callers
+retire cancellation owners after the corresponding source or heap loan ends.
 Concrete carrier ownership does not expose an attachment, partition or
 reacquisition protocol. Store-backed maps retain their immutable semantic
 forests transitively, including nested Fragment maps.

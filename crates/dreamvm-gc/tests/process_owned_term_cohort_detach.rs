@@ -7,13 +7,29 @@ use std::sync::{
 };
 
 use dreamvm_gc::{
-    ProcessHeap, ProcessOwnedTermCohortDetachFailure, ProcessOwnedTermFanoutDetachFailure,
+    ProcessHeap, ProcessOwnedTermCohortDetachCancellation, ProcessOwnedTermCohortDetachFailure,
+    ProcessOwnedTermFanoutDetachFailure, ProcessTermScope,
     ReplacementOwnerExitFanoutRejection, Rootset, fanout_replacement_owner_exit_reason,
 };
 use dreamvm_term::{
     AtomIndex, ErasedResource, ExecutionWord, PreparedTermBuildPlan, ResourceRef,
     SchedulerTermLease, TermBuildRootMap, VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
 };
+
+fn with_detach_scope<R>(
+    heap: &mut ProcessHeap,
+    run: impl for<'scope> FnOnce(
+        ProcessTermScope<'scope>,
+        &mut Option<ProcessOwnedTermCohortDetachCancellation>,
+    ) -> R,
+) -> R {
+    let mut cancellation = None;
+    let result = heap.with_term_scope(|scope| run(scope, &mut cancellation));
+    if let Some(cancellation) = cancellation {
+        assert!(cancellation.retire().is_ok());
+    }
+    result
+}
 
 fn install_compound(
     heap: &mut ProcessHeap,
@@ -162,8 +178,9 @@ fn mixed_detach_preserves_portable_roles_and_compound_aliases() {
     });
     let roots = [kill, compound, compound, small];
 
-    let cohort = source
-        .with_term_scope(|mut scope| scope.detach_owned_term_cohort(&lease, &roots))
+    let cohort = with_detach_scope(&mut source, |mut scope, retirement| {
+        scope.detach_owned_term_cohort(&lease, &roots, retirement)
+    })
         .result
         .unwrap();
     assert_eq!(cohort.len(), roots.len());
@@ -220,8 +237,9 @@ fn empty_detach_rejects_without_touching_the_heap() {
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
     let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let before = heap.observation();
-    let rejection = heap
-        .with_term_scope(|mut scope| scope.detach_owned_term_cohort(&lease, &[]))
+    let rejection = with_detach_scope(&mut heap, |mut scope, retirement| {
+        scope.detach_owned_term_cohort(&lease, &[], retirement)
+    })
         .result
         .unwrap_err();
     assert!(matches!(
@@ -249,8 +267,9 @@ fn fanout_detaches_once_into_exact_destination_prefixes() {
         NonZeroUsize::new(1).unwrap(),
     ];
 
-    let fanout = source
-        .with_term_scope(|mut scope| scope.detach_owned_term_fanout(&lease, &roots, &arities))
+    let fanout = with_detach_scope(&mut source, |mut scope, retirement| {
+        scope.detach_owned_term_fanout(&lease, &roots, &arities, retirement)
+    })
         .unwrap();
     source.with_term_scope(|mut scope| {
         scope
@@ -293,10 +312,9 @@ fn fanout_prefixes_retire_a_shared_resource_after_the_last_destination() {
             .into_iter()
             .map(|n| NonZeroUsize::new(n).unwrap())
             .collect::<Vec<_>>();
-        let fanout = source
-            .with_term_scope(|mut scope| {
-                scope.detach_owned_term_fanout(&lease, &[resource, resource], &arities)
-            })
+        let fanout = with_detach_scope(&mut source, |mut scope, retirement| {
+            scope.detach_owned_term_fanout(&lease, &[resource, resource], &arities, retirement)
+        })
             .unwrap();
         drop(source);
         assert_eq!(drops.load(Ordering::Relaxed), 0);
@@ -362,8 +380,9 @@ fn reason_only_final_fanout_retains_the_shared_manifest_until_final_drop() {
             .into_iter()
             .map(|n| NonZeroUsize::new(n).unwrap())
             .collect::<Vec<_>>();
-        let fanout = source
-            .with_term_scope(|mut scope| scope.detach_owned_term_fanout(&lease, &roots, &arities))
+        let fanout = with_detach_scope(&mut source, |mut scope, retirement| {
+            scope.detach_owned_term_fanout(&lease, &roots, &arities, retirement)
+        })
             .unwrap();
         drop(source);
         for (index, cohort) in fanout.into_cohorts().enumerate() {
@@ -487,8 +506,9 @@ fn fanout_workload(
         .collect::<Vec<_>>();
     *arities.last_mut().unwrap() = NonZeroUsize::new(final_arity).unwrap();
     // Verify role order and source contents outside the measured loop.
-    let check = source
-        .with_term_scope(|mut scope| scope.detach_owned_term_fanout(lease, &roots, &arities))
+    let check = with_detach_scope(source, |mut scope, retirement| {
+        scope.detach_owned_term_fanout(lease, &roots, &arities, retirement)
+    })
         .unwrap();
     for (cohort, arity) in check.into_cohorts().zip(&arities) {
         assert_eq!(cohort.len(), arity.get());
@@ -520,8 +540,9 @@ fn fanout_workload(
     }
     let mut digest = 0;
     for _ in 0..iterations {
-        let fanout = source
-            .with_term_scope(|mut scope| scope.detach_owned_term_fanout(lease, &roots, &arities))
+        let fanout = with_detach_scope(source, |mut scope, retirement| {
+            scope.detach_owned_term_fanout(lease, &roots, &arities, retirement)
+        })
             .unwrap();
         let cohorts = fanout.into_cohorts();
         digest += cohorts.len();
@@ -537,8 +558,13 @@ fn fanout_rejects_shape_before_detaching_the_source() {
     let mut source = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let compound = install_compound(&mut source, &lease);
     let before = source.observation();
-    let rejection = match source.with_term_scope(|mut scope| {
-        scope.detach_owned_term_fanout(&lease, &[compound], &[NonZeroUsize::new(2).unwrap()])
+    let rejection = match with_detach_scope(&mut source, |mut scope, retirement| {
+        scope.detach_owned_term_fanout(
+            &lease,
+            &[compound],
+            &[NonZeroUsize::new(2).unwrap()],
+            retirement,
+        )
     }) {
         Ok(_) => panic!("an oversized destination prefix must reject"),
         Err(rejection) => rejection,
@@ -609,8 +635,9 @@ fn replacement_fanout_preserves_compound_aliases_for_one_and_many_destinations()
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
     let mut source = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let word = install_aliased_compound(&mut source, &lease);
-    let reason = source
-        .with_term_scope(|mut scope| scope.detach_owned_term(&lease, word))
+    let reason = with_detach_scope(&mut source, |mut scope, retirement| {
+        scope.detach_owned_term(&lease, word, retirement)
+    })
         .result
         .unwrap();
     drop(source);
@@ -654,8 +681,9 @@ fn replacement_fanout_shares_one_resource_owner_and_drops_it_once() {
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
     let mut source = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let word = install_resource(&mut source, &lease, resource);
-    let reason = source
-        .with_term_scope(|mut scope| scope.detach_owned_term(&lease, word))
+    let reason = with_detach_scope(&mut source, |mut scope, retirement| {
+        scope.detach_owned_term(&lease, word, retirement)
+    })
         .result
         .unwrap();
     drop(source);

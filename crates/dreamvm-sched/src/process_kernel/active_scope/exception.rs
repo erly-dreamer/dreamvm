@@ -1042,6 +1042,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let (request, exception_root_count, plan) = request.into_term_build_parts();
         let atom_table = self.context.state.arc_atom_table();
+        let mut detach_retirement = None;
         let transaction = (|| {
             task.interp.prepare_resident_exception_unwind(&request)?;
             if task.interp.resident_exception_root_count() != exception_root_count {
@@ -1109,6 +1110,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .detach_owned_term_cohort(
                                     term_lease,
                                     &[outputs[0], outputs[1], outputs[3]],
+                                    &mut detach_retirement,
                                 )
                                 .result
                                 .map_err(|_| ResidentExceptionUnwindFailure::TerminalDetach)?,
@@ -1120,7 +1122,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         if !request.is_uncaught() && request.has_exception_from_marks() {
                             Some(
                                 heap_scope
-                                    .detach_owned_term(term_lease, outputs[0])
+                                    .detach_owned_term(
+                                        term_lease,
+                                        outputs[0],
+                                        &mut detach_retirement,
+                                    )
                                     .result
                                     .map_err(|_| ResidentExceptionUnwindFailure::TerminalDetach)?,
                             )
@@ -1139,6 +1145,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .map_err(|_| ResidentExceptionUnwindFailure::RootInventory)?
         })();
 
+        if let Some(cancellation) = detach_retirement {
+            task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                    cancellation,
+                ),
+            );
+        }
         match transaction {
             Ok((outputs, non_value, terminal_terms, caught_exception_value)) => {
                 let disposition = task.interp.finish_resident_exception_unwind(

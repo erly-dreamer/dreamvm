@@ -309,12 +309,19 @@ fn sparse_rebuild_moves_resource_payload_without_retirement() {
     let installed = owner
         .install_prepared_term_build(&lease, Box::new([]), Default::default(), plan)
         .unwrap();
-    let payload = owner
-        .detach_term(&lease, installed.exported_root)
-        .unwrap()
-        .into_owned()
-        .unwrap();
+    let mut detach_retirement = None;
+    let detached = owner.detach_term(&lease, installed.exported_root, &mut detach_retirement);
     drop(owner);
+    if let Some(cancellation) = detach_retirement {
+        cancellation
+            .retire()
+            .expect("timer payload detach cancellation retires after owner use");
+    }
+    let payload = detached
+        .result
+        .expect("timer payload detaches")
+        .into_owned()
+        .expect("timer payload has selected owned publication");
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     wheel.entries.try_reserve(4096).unwrap();
     wheel.reserve_selected_insertion().unwrap();

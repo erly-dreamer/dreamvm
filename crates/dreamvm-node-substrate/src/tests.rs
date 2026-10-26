@@ -145,11 +145,19 @@ impl SubstrateFixture {
                 plan,
             )
             .unwrap();
-        owner
-            .detach_term(lease, commit.exported_root)
-            .unwrap()
+        let mut detach_retirement = None;
+        let detached = owner.detach_term(lease, commit.exported_root, &mut detach_retirement);
+        drop(owner);
+        if let Some(cancellation) = detach_retirement {
+            cancellation
+                .retire()
+                .expect("host source detach cancellation retires after owner use");
+        }
+        detached
+            .result
+            .expect("exact resident detach")
             .into_owned()
-            .unwrap()
+            .expect("selected owned publication")
     }
     fn observe_send(&self, op: HostOp) -> ObservedHostOp {
         match op {

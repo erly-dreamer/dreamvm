@@ -70,7 +70,7 @@ fn persistent_root(domain: &Domain, shape: &Shape) -> PersistentRoot {
     let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
     let words = install(domain, &mut owner, std::slice::from_ref(shape));
     let detached = owner
-        .detach_fragment_root_batch(&domain.lease, &words)
+        .detach_fragment_root_batch_for_test(&domain.lease, &words)
         .result
         .unwrap();
     let shared = detached.fragment.into_shared().unwrap();

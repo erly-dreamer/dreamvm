@@ -411,11 +411,19 @@ fn ac_tab_master_scan_keeps_compound_application_wildcard() {
             plan,
         )
         .unwrap();
-    let object = heap
-        .detach_term(&lease, row.exported_root)
-        .unwrap()
+    let mut detach_retirement = None;
+    let detached = heap.detach_term(&lease, row.exported_root, &mut detach_retirement);
+    drop(heap);
+    if let Some(cancellation) = detach_retirement {
+        cancellation
+            .retire()
+            .expect("ac_tab row detach cancellation retires after heap use");
+    }
+    let object = detached
+        .result
+        .expect("ac_tab row detaches")
         .into_owned()
-        .unwrap();
+        .expect("ac_tab row has selected owned publication");
     let key = object
         .clone()
         .select_same_backing_roles(Box::new([OwnedTermRolePath::root()
@@ -1413,11 +1421,19 @@ fn endpoint_lookup_retains_key_and_objects_across_table_clear() {
             plan,
         )
         .unwrap();
-    let object = heap
-        .detach_term(&lease, row.exported_root)
-        .unwrap()
+    let mut detach_retirement = None;
+    let detached = heap.detach_term(&lease, row.exported_root, &mut detach_retirement);
+    drop(heap);
+    if let Some(cancellation) = detach_retirement {
+        cancellation
+            .retire()
+            .expect("endpoint row detach cancellation retires after heap use");
+    }
+    let object = detached
+        .result
+        .expect("endpoint row detaches")
         .into_owned()
-        .unwrap();
+        .expect("endpoint row has selected owned publication");
     for table_type in [TableType::Set, TableType::OrderedSet] {
         for reverse in [false, true] {
             let registry = ResidentEtsRegistry::new(vm.clone());

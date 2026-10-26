@@ -1094,10 +1094,17 @@ mod tests {
             .expect("build selected test value");
         let mut output = heap.with_term_scope(|scope| scope.nil());
         commit.into_parts().0.publish_into(&mut output);
-        let owned = heap
-            .with_term_scope(|mut scope| scope.detach_owned_term(&lease, output))
-            .expect("detach selected test value");
+        let mut detach_retirement = None;
+        let detached = heap.with_term_scope(|mut scope| {
+            scope.detach_owned_term(&lease, output, &mut detach_retirement)
+        });
         drop(heap);
+        if let Some(cancellation) = detach_retirement.take() {
+            cancellation
+                .retire()
+                .expect("native-callback fixture cancellation retires after heap drop");
+        }
+        let owned = detached.result.expect("detach selected test value");
         (
             owned,
             SelectedOwnedFixture {

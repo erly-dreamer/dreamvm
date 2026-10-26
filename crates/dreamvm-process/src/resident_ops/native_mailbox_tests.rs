@@ -1064,16 +1064,6 @@ fn take(
     }
 }
 
-fn take_with_lease(
-    process: &mut Process,
-    heap: &mut ProcessHeap,
-    lease: &SchedulerTermLease,
-    _identity_domain: &VmIdentityDomain,
-) -> Result<Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>, ResidentNativeMailboxTakeFailure>
-{
-    take_step(process, heap, lease)
-}
-
 fn take_step(
     process: &mut Process,
     heap: &mut ProcessHeap,
@@ -2687,13 +2677,14 @@ fn selected_native_receive_detach_rejection_preserves_both_message_lanes() {
         let before_roots = process.inbox.resident_root_counts();
         let foreign_table = ProcessTable::new(Arc::new(AtomTable::default()));
 
+        let failure = take_until_terminal_with_work(
+            &mut process,
+            &mut heap,
+            foreign_table.term_domain_lease(),
+        );
+        assert!(failure.work_performed > 0);
         assert!(matches!(
-            take_with_lease(
-                &mut process,
-                &mut heap,
-                foreign_table.term_domain_lease(),
-                table.identity_domain(),
-            ),
+            failure.result,
             Err(ResidentNativeMailboxTakeFailure::Detach(_))
         ));
         assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
@@ -2707,7 +2698,10 @@ fn selected_native_receive_detach_rejection_preserves_both_message_lanes() {
                 .label,
             prior_label
         );
-        assert!(process.rare_opt().is_none());
+        assert!(process
+            .rare_opt()
+            .is_none_or(|rare| rare.selected_native_ref_cursor.is_none()));
+        assert!(process.resident_native_mailbox_detach_request().is_none());
 
         let (_, trace) = take(&mut process, &mut heap, &table)
             .expect("same source retries")

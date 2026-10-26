@@ -146,6 +146,8 @@ pub enum ResidentCodeMutationRetirement {
     Stateless(StatelessRetirement),
     /// Exact displaced port sources, retired after the resident lease.
     PortSources(dreamvm_port::SelectedPortRetirement),
+    /// Partial Fragment owners from a refused synchronous detach.
+    DetachCancellation(dreamvm_gc::ProcessOwnedTermCohortDetachCancellation),
     TraceAdmission(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),
     TraceCleanup(ResidentTraceRetirement),
     MetaCallback(Box<dyn dreamvm_bif_traits::SelectedMetaTraceCallbackOwner>),
@@ -169,6 +171,8 @@ pub enum ResidentCodeMutationRetirement {
 pub struct ResidentTraceRetirement {
     pub(crate) stateless: Option<StatelessRetirement>,
     pub(crate) port_sources: Option<dreamvm_port::SelectedPortRetirement>,
+    /// One partial synchronous detach owner retained across the lease boundary.
+    pub(crate) detach_cancellation: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     pub(crate) deferred_monitor_messages: Option<dreamvm_process::DeferredMonitorFlushRetirement>,
     pub(crate) admissions: [Option<Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>>; 2],
     pub(crate) source: Option<ResidentTraceSource>,
@@ -208,6 +212,7 @@ impl ResidentTraceRetirement {
         Self {
             stateless: None,
             port_sources: None,
+            detach_cancellation: None,
             deferred_monitor_messages: None,
             admissions: [None, None],
             source: None,
@@ -241,6 +246,13 @@ impl ResidentTraceRetirement {
                     "one port close retires before the next lexical operation"
                 );
                 self.port_sources = Some(sources);
+            }
+            ResidentCodeMutationRetirement::DetachCancellation(cancellation) => {
+                assert!(
+                    self.detach_cancellation.is_none(),
+                    "one resident slice retains one synchronous detach cancellation"
+                );
+                self.detach_cancellation = Some(cancellation);
             }
             ResidentCodeMutationRetirement::TraceAdmission(admission) => {
                 let slot = self
@@ -346,6 +358,11 @@ impl ResidentTraceRetirement {
                 if let Some(sources) = other.port_sources {
                     self.absorb(ResidentCodeMutationRetirement::PortSources(sources));
                 }
+                if let Some(cancellation) = other.detach_cancellation {
+                    self.absorb(ResidentCodeMutationRetirement::DetachCancellation(
+                        cancellation,
+                    ));
+                }
                 for admission in other.admissions.into_iter().flatten() {
                     self.absorb(ResidentCodeMutationRetirement::TraceAdmission(admission));
                 }
@@ -423,6 +440,10 @@ impl ResidentTraceRetirement {
             }))
             .chain(std::iter::once_with(|| {
                 self.port_sources.map_or(Ok(()), |sources| sources.retire())
+            }))
+            .chain(std::iter::once_with(|| {
+                self.detach_cancellation
+                    .map_or(Ok(()), |cancellation| cancellation.retire())
             }))
             .chain(std::iter::once_with(|| {
                 self.deferred_monitor_messages
@@ -504,6 +525,7 @@ impl ResidentCodeMutationRetirement {
             Self::CallTraceHolder(holder) => holder.retire(),
             Self::Stateless(owner) => owner.retire(),
             Self::PortSources(sources) => sources.retire(),
+            Self::DetachCancellation(cancellation) => cancellation.retire(),
             Self::OwnedTracePatternState(OwnedTracePatternStateRetirement::Holder(owner)) => {
                 owner.retire()
             }

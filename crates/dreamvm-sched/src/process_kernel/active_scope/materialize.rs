@@ -104,6 +104,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
                 let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
                 let identity_domain = self.identity_domain().clone();
+                let mut detach_retirement = None;
                 let detached = self.with_running_root_inventory(
                     task,
                     x_extent,
@@ -115,9 +116,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             term_lease,
                             &request,
                             &identity_domain,
+                            &mut detach_retirement,
                         )
                     },
                 );
+                if let Some(cancellation) = detach_retirement.take() {
+                    task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                            cancellation,
+                        ),
+                    );
+                }
                 let detached = match detached {
                     Ok(step) => {
                         let _physical_work_performed = step.work_performed;
@@ -270,7 +279,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .terminal_term_build_root_map()
             .map_err(|_| RunningOwnedTermBuildFailure::RootMap)?;
         let atom_table = self.context.state.arc_atom_table();
-        self.with_running_root_inventory(
+        let mut detach_retirement = None;
+        let result = self.with_running_root_inventory(
             task,
             x_extent,
             y_extent,
@@ -302,14 +312,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let mut output = heap_scope.nil();
                 built.publish_into(&mut output);
                 let detached = heap_scope
-                    .detach_owned_term(term_lease, output)
+                    .detach_owned_term(term_lease, output, &mut detach_retirement)
                     .result
                     .map_err(|_| RunningOwnedTermBuildFailure::Detach)?;
                 drop(retained_zero_roots);
                 Ok(detached)
             },
-        )
-        .map_err(|_| RunningOwnedTermBuildFailure::RootInventory)?
+        );
+        if let Some(cancellation) = detach_retirement {
+            task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                    cancellation,
+                ),
+            );
+        }
+        result.map_err(|_| RunningOwnedTermBuildFailure::RootInventory)?
     }
 
     /// Materialize one module operand while retaining the withdrawn run lease.

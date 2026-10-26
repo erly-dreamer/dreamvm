@@ -289,7 +289,7 @@ fn guarded_batch_preserves_originals_until_successful_publication() {
 #[test]
 fn failed_detach_pin_keeps_publication_and_cohort_for_deferred_retirement() {
     let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
-    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let (owner, lease) = runtime.claim_term_domain_owner().unwrap();
     let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
         let child = builder.small(73)?;
@@ -322,24 +322,25 @@ fn failed_detach_pin_keeps_publication_and_cohort_for_deferred_retirement() {
             .start_owned_term_cohort_detach(&lease, vec![source])
             .unwrap()
     });
+    let mut work_performed = 0_usize;
     loop {
         let step = heap.with_term_scope(|mut scope| {
             scope.advance_owned_term_cohort_detach(&lease, &mut session)
         });
+        work_performed = work_performed.saturating_add(step.work_performed);
         match step.result.unwrap() {
-            ProcessOwnedTermCohortDetachProgress::Pending => {
-                assert!(step.work_performed > 0);
-            }
+            ProcessOwnedTermCohortDetachProgress::Pending => {}
             ProcessOwnedTermCohortDetachProgress::Ready => break,
         }
     }
+    assert!(work_performed > 0);
     let retained_roots = session.root_count();
     assert!(retained_roots > 0);
 
-    // Closing the runtime after preparation forces the atomic pin tail to
+    // Closing the term domain after preparation forces the atomic pin tail to
     // refuse. The caller keeps the same prepared owners until its source loan
     // ends, then retires them through the cancellation carrier.
-    drop(runtime);
+    owner.begin_close();
     let cancellation = heap.with_term_scope(|mut scope| {
         let finish = scope.finish_owned_term_cohort_detach(&lease, &mut session);
         assert!(finish.result.is_err());
@@ -380,8 +381,10 @@ fn bare_float_off_heap_incoming_message_reports_fragment_words() {
             .publish_into(&mut float_word);
     });
 
-    let owned_float = source_heap
-        .with_term_scope(|mut scope| scope.detach_owned_term(&lease, float_word))
+    let owned_float = crate::heap::with_term_scope_retiring_detach(
+        &mut source_heap,
+        |mut scope, retirement| scope.detach_owned_term(&lease, float_word, retirement),
+    )
         .result
         .unwrap();
 

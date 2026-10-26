@@ -161,6 +161,22 @@ mod replacement_owner_exit_fanout_tests;
 mod semantic_collection_size_tests;
 
 #[cfg(test)]
+pub(crate) fn with_term_scope_retiring_detach<R>(
+    heap: &mut ProcessHeap,
+    run: impl for<'scope> FnOnce(
+        ProcessTermScope<'scope>,
+        &mut Option<ProcessOwnedTermCohortDetachCancellation>,
+    ) -> R,
+) -> R {
+    let mut cancellation = None;
+    let result = heap.with_term_scope(|scope| run(scope, &mut cancellation));
+    if let Some(cancellation) = cancellation {
+        assert!(cancellation.retire().is_ok());
+    }
+    result
+}
+
+#[cfg(test)]
 std::thread_local! {
     static FAIL_NEXT_GUARDED_ROOT_SCRATCH: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
@@ -958,6 +974,7 @@ impl ProcessHeap {
 
         let mut owned = Some(owned);
         let mut plan = Some(plan);
+        let mut detach_retirement = None;
         let mut heap = match Self::new_in_term_domain(lease) {
             Ok(heap) => heap,
             Err(_) => {
@@ -970,7 +987,7 @@ impl ProcessHeap {
                 });
             }
         };
-        heap.with_term_scope(|mut scope| {
+        let result = heap.with_term_scope(|mut scope| {
             let installer = match scope.prepare_guarded_owned_term_term_build(
                 lease,
                 &mut owned,
@@ -993,7 +1010,7 @@ impl ProcessHeap {
                     });
                 }
             };
-            match installer.build_owned() {
+            match installer.build_owned(&mut detach_retirement) {
                 Ok((built, _objects, _words, retirement_incident)) => {
                     Ok((built, retirement_incident))
                 }
@@ -1057,7 +1074,13 @@ impl ProcessHeap {
                     },
                 }),
             }
-        })
+        });
+        if let Some(cancellation) = detach_retirement
+            && let Err(payload) = cancellation.retire()
+        {
+            std::panic::resume_unwind(payload);
+        }
+        result
     }
 
     /// Build one zero-root semantic plan for an off-VM selected destination.
@@ -1082,14 +1105,14 @@ impl ProcessHeap {
             Self::new_in_term_domain(lease).map_err(OffVmOwnedTermBuildFailure::Owner)?;
         let root_map = TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
             .map_err(OffVmOwnedTermBuildFailure::RootMap)?;
-        let (detached, _objects, _words, retirement_incident) =
-            heap.with_term_scope(|mut scope| {
+        let mut detach_retirement = None;
+        let result = heap.with_term_scope(|mut scope| {
                 scope
                     .prepare_term_build(lease, plan, root_map, resolve_atom, |_admission| {
                         Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0))
                     })
                     .map_err(OffVmOwnedTermBuildFailure::Preparation)?
-                    .build_detached()
+                    .build_detached(&mut detach_retirement)
                     .map_err(|failure| match failure {
                         ProcessDetachedTermBuildFailure::Build(failure) => {
                             OffVmOwnedTermBuildFailure::Build(failure)
@@ -1098,7 +1121,13 @@ impl ProcessHeap {
                             OffVmOwnedTermBuildFailure::Detach(failure)
                         }
                     })
-            })?;
+            });
+        if let Some(cancellation) = detach_retirement
+            && let Err(payload) = cancellation.retire()
+        {
+            std::panic::resume_unwind(payload);
+        }
+        let (detached, _objects, _words, retirement_incident) = result?;
         let owned = detached
             .into_owned()
             .map_err(OffVmOwnedTermBuildFailure::Publication)?;

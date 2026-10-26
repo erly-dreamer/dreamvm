@@ -384,7 +384,7 @@ fn persistent_literal_detach_rejects_flat_dag_overflow_before_expansion() {
         .unwrap()
         .exported_root;
     let value = seed
-        .detach_fragment_root_batch(&domain.lease, &[root])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[root])
         .result
         .unwrap()
         .fragment
@@ -450,7 +450,7 @@ fn persistent_literal_detach_rejects_flat_dag_overflow_before_expansion() {
     ));
     assert_eq!(owner_projection_state(&owner), before);
     let ordinary = owner
-        .detach_fragment_root_batch(&domain.lease, &[root])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[root])
         .result
         .unwrap();
     assert_eq!(ordinary.report.copied_objects, 65);
@@ -482,7 +482,7 @@ fn production_b5_root_batch_detaches_without_source_authority() {
 
     let lifecycle_before_detach = domain.lease.fragment_lifecycle_snapshot_for_test();
     let detached = source_owner
-        .detach_fragment_root_batch(&domain.lease, &source_roots)
+        .detach_fragment_root_batch_for_test(&domain.lease, &source_roots)
         .result
         .unwrap();
     let lifecycle_with_detached = domain.lease.fragment_lifecycle_snapshot_for_test();
@@ -579,7 +579,7 @@ fn production_b5_root_batch_detaches_without_source_authority() {
     }
     assert!(matches!(
         source_owner
-            .detach_fragment_root_batch(&domain.lease, &stale_source_roots)
+            .detach_fragment_root_batch_for_test(&domain.lease, &stale_source_roots)
             .result,
         Err(RegionSetFragmentDetachRejection::Root { .. })
     ));
@@ -984,7 +984,7 @@ fn production_b5_binary_detach_preserves_qualified_slot_aliasing_and_rollback() 
     assert_eq!(
         fixture
             .owner
-            .detach_fragment_root_batch(&domain.lease, &[external_word(3)])
+            .detach_fragment_root_batch_for_test(&domain.lease, &[external_word(3)])
             .result
             .unwrap_err(),
         RegionSetFragmentDetachRejection::UnsupportedFamily(TermFamily::MatchContext,)
@@ -1057,7 +1057,7 @@ fn production_b5_binary_detach_preserves_qualified_slot_aliasing_and_rollback() 
     let lifecycle_before = domain.lease.fragment_lifecycle_snapshot_for_test();
     let detached = fixture
         .owner
-        .detach_fragment_root_batch(
+        .detach_fragment_root_batch_for_test(
             &domain.lease,
             &[young_binary, young_bit_binary, young_binary],
         )
@@ -1236,7 +1236,7 @@ fn production_b5_binary_detach_preserves_qualified_slot_aliasing_and_rollback() 
     let rollback_lifecycle_before = domain.lease.fragment_lifecycle_snapshot_for_test();
     let detached = rollback
         .owner
-        .detach_fragment_root_batch(&domain.lease, &[rollback_binary, rollback_alias])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[rollback_binary, rollback_alias])
         .result
         .unwrap();
     assert_eq!(Arc::strong_count(&rollback.payload), 4);
@@ -1298,7 +1298,7 @@ fn production_b5_binary_detach_preserves_qualified_slot_aliasing_and_rollback() 
         .unwrap();
     let detached = distinct
         .owner
-        .detach_fragment_root_batch(&domain.lease, &[young, old])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[young, old])
         .result
         .unwrap();
     assert_eq!(detached.report.manifest_leases, 2);
@@ -1363,7 +1363,7 @@ fn selected_binary_reply_excludes_unselected_manifest_owners_and_charge() {
     let lifecycle_before = domain.lease.fragment_lifecycle_snapshot_for_test();
     let detached = distinct
         .owner
-        .detach_fragment_root_batch(&domain.lease, &[young, old])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[young, old])
         .result
         .unwrap();
     assert_eq!(detached.report.manifest_leases, 2);
@@ -1449,7 +1449,7 @@ fn selected_binary_reply_excludes_unselected_manifest_owners_and_charge() {
         .unwrap();
     let detached = alias
         .owner
-        .detach_fragment_root_batch(&domain.lease, &[carrier, alias_window])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[carrier, alias_window])
         .result
         .unwrap();
     assert_eq!(detached.report.manifest_leases, 1);
@@ -1521,7 +1521,7 @@ fn selected_binary_reply_excludes_unselected_manifest_owners_and_charge() {
     let lifecycle_before = domain.lease.fragment_lifecycle_snapshot_for_test();
     let detached = rollback
         .owner
-        .detach_fragment_root_batch(&domain.lease, &[selected_binary, unselected_binary])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[selected_binary, unselected_binary])
         .result
         .unwrap();
     let selected = RegionSetDetachedMessageCommit {
@@ -1618,10 +1618,20 @@ fn selected_inline_io_reply_retires_compound_fragment_before_exact_atom_install(
         .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
         .unwrap();
     let lifecycle_before = domain.lease.fragment_lifecycle_snapshot_for_test();
-    let detached = source
-        .detach_process_message_root_batch(&domain.lease, payload, None, &io_reply)
-        .result
-        .unwrap();
+    let mut retirement = None;
+    let detached_step = source.detach_process_message_root_batch(
+        &domain.lease,
+        payload,
+        None,
+        &io_reply,
+        &mut retirement,
+    );
+    if let Some(cancellation) = retirement.take() {
+        cancellation
+            .retire()
+            .expect("message detach cancellation retires after owner use");
+    }
+    let detached = detached_step.result.unwrap();
     detached
         .io_reply_as()
         .expect("the exact same-VM Internal ReplyAs is classified")
@@ -1719,8 +1729,20 @@ fn io_reply_classifier_distinguishes_positive_integer_before_detach() {
         let payload = source
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
             .unwrap();
-        let selected = source
-            .detach_process_message_root_batch(&domain.lease, payload, None, io_reply)
+        let mut retirement = None;
+        let detached = source.detach_process_message_root_batch(
+            &domain.lease,
+            payload,
+            None,
+            io_reply,
+            &mut retirement,
+        );
+        if let Some(cancellation) = retirement.take() {
+            cancellation
+                .retire()
+                .expect("message detach cancellation retires after owner use");
+        }
+        let selected = detached
             .result
             .unwrap()
             .into_selected_reply()
@@ -1772,7 +1794,7 @@ fn production_b5_detach_rejections_and_faults_preserve_source() {
 
     assert_eq!(
         source
-            .detach_fragment_root_batch(&domain.lease, &[])
+            .detach_fragment_root_batch_for_test(&domain.lease, &[])
             .result
             .unwrap_err(),
         RegionSetFragmentDetachRejection::ZeroRoots
@@ -1780,14 +1802,14 @@ fn production_b5_detach_rejections_and_faults_preserve_source() {
     let foreign = Domain::new();
     assert_eq!(
         source
-            .detach_fragment_root_batch(&foreign.lease, &roots)
+            .detach_fragment_root_batch_for_test(&foreign.lease, &roots)
             .result
             .unwrap_err(),
         RegionSetFragmentDetachRejection::TermDomain(TermDomainClockRejection::DomainMismatch)
     );
     assert_eq!(
         source
-            .detach_fragment_root_batch(&domain.lease, &[ExecutionWord::non_value()])
+            .detach_fragment_root_batch_for_test(&domain.lease, &[ExecutionWord::non_value()])
             .result
             .unwrap_err(),
         RegionSetFragmentDetachRejection::Word(FragmentStorageWordError::InternalNonValueForbidden)
@@ -1935,7 +1957,7 @@ fn production_b5_detach_rejections_and_faults_preserve_source() {
 
     let before_lifecycle = domain.lease.fragment_lifecycle_snapshot_for_test();
     let detached = source
-        .detach_fragment_root_batch(&domain.lease, &roots)
+        .detach_fragment_root_batch_for_test(&domain.lease, &roots)
         .result
         .unwrap();
     let live_lifecycle = domain.lease.fragment_lifecycle_snapshot_for_test();
@@ -2078,7 +2100,7 @@ fn production_b5_detach_is_iterative_for_deep_cons_graphs() {
             let before = domain.lease.fragment_lifecycle_snapshot_for_test();
             let detached = installed
                 .owner
-                .detach_fragment_root_batch(&domain.lease, &installed.exported_roots)
+                .detach_fragment_root_batch_for_test(&domain.lease, &installed.exported_roots)
                 .result
                 .unwrap();
             assert_eq!(detached.report.exported_roots, 1);
@@ -2537,7 +2559,7 @@ fn module_literal_copy_detach_unpublished_area_stays_copy_only() {
         .unwrap();
 
     let detached = owner
-        .detach_fragment_root_batch(&domain.lease, &[retained, second])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[retained, second])
         .result
         .unwrap();
     assert_eq!(
@@ -2669,7 +2691,7 @@ fn detached_interior_area_root_reimports_while_live_and_copies_after_close() {
 
     let mut detach_owned_root = || {
         source_owner
-            .detach_fragment_root_batch(&domain.lease, &[interior])
+            .detach_fragment_root_batch_for_test(&domain.lease, &[interior])
             .result
             .unwrap()
             .fragment
@@ -2989,15 +3011,18 @@ fn cancellation_keeps_the_final_unique_backing_until_post_loan_retirement() {
     let mut session = owner
         .start_fragment_root_batch_detach(&domain.lease, vec![root])
         .unwrap();
+    let mut work_performed = 0_usize;
     while session.pending_unique_fragment.is_none() {
         let step = owner.advance_fragment_root_batch_detach(&domain.lease, &mut session);
+        work_performed = work_performed.saturating_add(step.work_performed);
         match step.result.unwrap() {
-            RegionSetFragmentDetachProgress::Pending => assert!(step.work_performed > 0),
+            RegionSetFragmentDetachProgress::Pending => {}
             RegionSetFragmentDetachProgress::Ready => {
                 panic!("the private backing appears before publication becomes ready")
             }
         }
     }
+    assert!(work_performed > 0);
 
     let before_retirement = domain.lease.fragment_lifecycle_snapshot_for_test();
     let cancellation = session.into_cancellation();

@@ -487,7 +487,7 @@ impl ProcessImpl {
     /// Detach print message and prepared label in their exact ordered source cohort.
     #[doc(hidden)]
     pub fn detach_direct_process_bif_seq_trace_print_roles(
-        &self,
+        &mut self,
         call: &ResidentProcessBifCall,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
@@ -502,10 +502,24 @@ impl ProcessImpl {
         ResidentStatelessBifFailure,
     > {
         let message = self.direct_process_bif_argument_word(call, argument)?;
+        let mut retirement = None;
         let cohort =
-            match process.detach_selected_seq_trace_print_roles(prepared, scope, lease, message) {
+            match process.detach_selected_seq_trace_print_roles(
+                prepared,
+                scope,
+                lease,
+                message,
+                &mut retirement,
+            ) {
                 Ok(cohort) => cohort,
-                Err(rejection) => return Ok(Err(rejection)),
+                Err(rejection) => {
+                    if let Some(cancellation) = retirement {
+                        self.retain_resident_code_mutation_retirement(
+                            ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+                        );
+                    }
+                    return Ok(Err(rejection));
+                }
             };
         let mut roles = cohort.into_terms();
         let message = roles
@@ -521,7 +535,7 @@ impl ProcessImpl {
     /// Detach one tuple child from the direct call's existing X prefix.
     #[doc(hidden)]
     pub fn detach_direct_process_bif_tuple_element(
-        &self,
+        &mut self,
         call: &ResidentProcessBifCall,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
@@ -529,10 +543,17 @@ impl ProcessImpl {
         element: usize,
     ) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
         let tuple = self.direct_process_bif_argument_word(call, argument)?;
-        scope
-            .detach_owned_tuple_element(lease, tuple, element)
+        let mut retirement = None;
+        let result = scope
+            .detach_owned_tuple_element(lease, tuple, element, &mut retirement)
             .result
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall);
+        if let Some(cancellation) = retirement {
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+            );
+        }
+        result
     }
 
     /// Detach only the final unrestricted asynchronous suspension tag.
@@ -542,7 +563,7 @@ impl ProcessImpl {
     /// in the direct call's complete X prefix until immutable detachment ends.
     #[doc(hidden)]
     pub fn detach_direct_process_bif_suspend_tag(
-        &self,
+        &mut self,
         call: &ResidentProcessBifCall,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
@@ -559,16 +580,23 @@ impl ProcessImpl {
                 return Err(ResidentStatelessBifFailure::StaleRequest);
             }
         }
-        scope
-            .detach_owned_tuple_element(lease, option, 1)
+        let mut retirement = None;
+        let result = scope
+            .detach_owned_tuple_element(lease, option, 1, &mut retirement)
             .result
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall);
+        if let Some(cancellation) = retirement {
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+            );
+        }
+        result
     }
 
     /// Detach only the final monitor tag under the complete running roots.
     #[doc(hidden)]
     pub fn detach_direct_process_bif_monitor_tag(
-        &self,
+        &mut self,
         call: &ResidentProcessBifCall,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
@@ -585,26 +613,40 @@ impl ProcessImpl {
                 return Err(ResidentStatelessBifFailure::StaleRequest);
             }
         }
-        scope
-            .detach_owned_tuple_element(lease, option, 1)
+        let mut retirement = None;
+        let result = scope
+            .detach_owned_tuple_element(lease, option, 1, &mut retirement)
             .result
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall);
+        if let Some(cancellation) = retirement {
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+            );
+        }
+        result
     }
 
     /// Detach one whole argument from the direct call's existing X prefix.
     #[doc(hidden)]
     pub fn detach_direct_process_bif_argument(
-        &self,
+        &mut self,
         call: &ResidentProcessBifCall,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
         argument: usize,
     ) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
         let word = self.direct_process_bif_argument_word(call, argument)?;
-        scope
-            .detach_owned_term(lease, word)
+        let mut retirement = None;
+        let result = scope
+            .detach_owned_term(lease, word, &mut retirement)
             .result
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall);
+        if let Some(cancellation) = retirement {
+            self.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+            );
+        }
+        result
     }
 
     /// Retain a completed return before its first complete-root detach admission.
