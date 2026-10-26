@@ -10450,6 +10450,95 @@ fn selected_module_literal_hash_ignores_unrelated_cohort_maps() {
 }
 
 #[test]
+fn module_literal_large_flat_route_counts_live_compaction_payload() {
+    let domains = TestDomains::new();
+    let proof = execution_word_proof();
+    let segment = SegmentId::new(1).unwrap();
+    let pair_count = 33_usize;
+    let keys_offset = pair_count + 3;
+    let mut words = vec![
+        proof
+            .fragment_header(ObjectKind::FlatMap, u64::try_from(pair_count + 2).unwrap())
+            .unwrap(),
+        FragmentStorageWord::from_region_set_scalar(u64::try_from(pair_count).unwrap()),
+        proof.fragment_local(
+            FragmentReferenceKind::Boxed,
+            segment,
+            WordOffset::new(u64::try_from(keys_offset).unwrap()).unwrap(),
+        ),
+    ];
+    words.extend((0..pair_count).map(|key| {
+        proof
+            .fragment_small(100 + i64::try_from(key).unwrap())
+            .unwrap()
+    }));
+    words.push(
+        proof
+            .fragment_header(ObjectKind::Tuple, u64::try_from(pair_count).unwrap())
+            .unwrap(),
+    );
+    words.extend(
+        (0..pair_count).map(|key| proof.fragment_small(i64::try_from(key).unwrap()).unwrap()),
+    );
+    let starts = vec![
+        proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::FlatMap),
+        proof.fragment_object_start(
+            WordOffset::new(u64::try_from(keys_offset).unwrap()).unwrap(),
+            FragmentObjectShape::Tuple,
+        ),
+    ];
+    let extent = WordCount::new(u64::try_from(words.len()).unwrap()).unwrap();
+    let structural = proof.structural_fragment_segment(segment, extent, words, starts);
+    let roots = vec![proof.fragment_root_location(
+        FragmentRootShape::Boxed,
+        segment,
+        WordOffset::new(0).unwrap(),
+    )];
+    let candidate = proof.fragment_storage_seal_candidate(vec![structural], roots);
+    let (storage, _) = candidate.seal().unwrap().into_parts();
+    let building = domains
+        .fragment_domain
+        .begin_local(
+            storage,
+            domains.fragment_domain.empty_local_manifest().unwrap(),
+        )
+        .unwrap();
+    let map = building.module_literal_resolve_root(0).unwrap();
+    let schedule = prepare_module_literal_fragment_map_schedule(&building).unwrap();
+    let route = schedule.route_layouts[schedule.map_index(map).unwrap()]
+        .as_ref()
+        .expect("the large raw Flat map retains its output route");
+    let schedule_without_routes = schedule.report.retained_map_locus_bytes
+        + schedule.report.retained_order_range_bytes
+        + schedule.report.retained_pair_index_bytes
+        + schedule.report.retained_postorder_bytes
+        + schedule.report.retained_map_index_entry_payload_bytes;
+    let route_payload_floor = schedule.route_layouts.capacity()
+        * size_of::<Option<Arc<PreparedFragmentMapRoute>>>()
+        + size_of::<PreparedFragmentMapRoute>()
+        + route.pair_hashes.capacity() * size_of::<u64>()
+        + size_of::<HamtRouteLayout>()
+        + route.layout.children.capacity() * size_of::<HamtRouteNode>()
+        + route.layout.starts.capacity() * size_of::<HamtRouteStart>();
+    assert!(
+        schedule.report.retained_known_payload_bytes
+            >= schedule_without_routes + route_payload_floor as u64
+    );
+    let lineage = schedule
+        .compact_module_literal_lineage(&building, 1)
+        .unwrap();
+    let report = lineage[0].report();
+    assert_eq!(
+        report.planner_retained_known_payload_bytes,
+        schedule.report.retained_known_payload_bytes
+    );
+    assert!(
+        report.compaction_peak_known_payload_bytes
+            >= report.planner_retained_known_payload_bytes + report.retained_requested_bytes
+    );
+}
+
+#[test]
 fn module_literal_map_lineage_freezes_one_threshold_and_public_root_partition() {
     let domains = TestDomains::new();
     let before = domains.fragment_domain.lifecycle_snapshot();
@@ -10462,7 +10551,6 @@ fn module_literal_map_lineage_freezes_one_threshold_and_public_root_partition() 
         schedule.report.retained_postorder_bytes,
         2 * size_of::<usize>() as u64
     );
-
     let lineage = schedule
         .compact_module_literal_lineage(&building, 1)
         .unwrap();
