@@ -59,6 +59,7 @@ impl PreparedTermBuildPlanTransfer {
             local_root_count,
             node_placements,
             direct_starts,
+            direct_private_starts,
             direct_words,
             allocation_words,
             cold_descriptors,
@@ -72,6 +73,7 @@ impl PreparedTermBuildPlanTransfer {
             local_root_count,
             node_placements,
             direct_starts,
+            direct_private_starts,
             direct_words,
             allocation_words,
             cold_descriptors,
@@ -2122,6 +2124,22 @@ impl<'build> TermBuilder<'build> {
         if !child_count.is_multiple_of(2) {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
+        let route = if child_count / 2 > PERSISTENT_FLAT_MAP_LIMIT {
+            let mut entries = Vec::new();
+            entries.try_reserve_exact(child_count / 2)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for pair in children.chunks_exact(2) {
+                let source = TermBuildSemanticSource { values: &self.values, nodes: &self.nodes, root: pair[0] };
+                let operation = PreparedSemanticOperation::try_prepare_with_limit(
+                    |_budget| Ok(source),
+                    MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+                ).map_err(map_term_build_semantic_rejection)?;
+                let hash = semantic_hash_prepared_operation(&operation)
+                    .map_err(map_term_build_semantic_rejection)?.0;
+                entries.push(DirectHamtBuildEntry { hash: MapKeyHash64::from_raw(hash), key: ExecutionWord::nil(), value: ExecutionWord::nil() });
+            }
+            Some(prepare_direct_hamt_route(&entries).map_err(map_term_build_relocation_rejection)?)
+        } else { None };
         let children = finish_exact_build_box(children, child_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
 
@@ -2132,9 +2150,9 @@ impl<'build> TermBuilder<'build> {
             .try_reserve(1)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let node = self.nodes.len();
-        self.nodes.push(TermBuildNode::FlatMap {
-            pair_count: child_count / 2,
-            children,
+        self.nodes.push(match route {
+            Some(route) => TermBuildNode::HamtMap { children, route },
+            None => TermBuildNode::FlatMap { pair_count: child_count / 2, children },
         });
         let value = self.values.len();
         self.values.push(TermBuildValue::Node(node));
@@ -2423,7 +2441,7 @@ impl<'build> TermBuilder<'build> {
                         visit(value)?;
                     }
                 }
-                TermBuildNode::FlatMap { children, .. } => {
+                TermBuildNode::FlatMap { children, .. } | TermBuildNode::HamtMap { children, .. } => {
                     for child in children.iter().copied() {
                         visit(child)?;
                     }
@@ -2532,6 +2550,9 @@ impl<'build> TermBuilder<'build> {
                         .checked_add(1)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 }
+                TermBuildNode::HamtMap { .. } => placements.push(node.selected_seal_placement(
+                    &mut direct_words, &mut cold_descriptors, &mut young_binary_words,
+                )?),
                 TermBuildNode::FlatMap { pair_count, .. } => {
                     placements.push(TermBuildNodePlacement::Direct {
                         offset: direct_words,
@@ -2623,6 +2644,12 @@ impl<'build> TermBuilder<'build> {
         if !has_exact_build_capacity(&starts, direct_words) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
+        let private_count = self.nodes.iter().try_fold(0usize, |count, node| {
+            count.checked_add(match node { TermBuildNode::HamtMap { route, .. } => route.starts().len() - 1, _ => 0 })
+                .ok_or(RegionSetTermBuildRejection::Capacity)
+        })?;
+        let mut private_starts = BuildVec::new_in(self.values.allocator().clone());
+        private_starts.try_reserve_exact(private_count).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         for node in &self.nodes {
             let (first, words) = match node {
                 TermBuildNode::Tuple { fields } if fields.is_empty() => continue,
@@ -2650,6 +2677,15 @@ impl<'build> TermBuilder<'build> {
                 | TermBuildNode::Fun { .. } => continue,
                 TermBuildNode::BigInt { .. } => continue,
                 TermBuildNode::Float { .. } => continue,
+                TermBuildNode::HamtMap { route, .. } => {
+                    let base = starts.len();
+                    starts.resize(base + route.physical_words(), DirectStartShape::Interior);
+                    for start in route.starts() {
+                        starts[base + start.offset] = if start.shape == FragmentObjectShape::Cons { DirectStartShape::Cons } else { DirectStartShape::Boxed };
+                        if start.private { private_starts.push(base + start.offset); }
+                    }
+                    continue;
+                }
                 TermBuildNode::FlatMap { pair_count, .. } => {
                     let map_words = pair_count
                         .checked_add(3)
@@ -2703,6 +2739,8 @@ impl<'build> TermBuilder<'build> {
         }
         let direct_starts = finish_exact_build_box(starts, direct_words)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let direct_private_starts = finish_exact_build_box(private_starts, private_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         Ok(PreparedTermBuildPlan {
             cohort_outputs: self.cohort_outputs,
             values: self.values,
@@ -2711,6 +2749,7 @@ impl<'build> TermBuilder<'build> {
             local_root_count: self.local_root_count,
             node_placements,
             direct_starts,
+            direct_private_starts,
             direct_words,
             allocation_words,
             cold_descriptors,
@@ -2856,6 +2895,8 @@ struct SelectedTermBuildSeal {
     work: BuildVec<SelectedTermBuildSealTask>,
     placements: BuildVec<TermBuildNodePlacement>,
     starts: BuildVec<DirectStartShape>,
+    private_starts: BuildVec<usize>,
+    private_start_count: usize,
     direct_words: usize,
     allocation_words: usize,
     cold_descriptors: usize,
@@ -2915,6 +2956,8 @@ impl SelectedTermBuildSeal {
             work,
             placements,
             starts: BuildVec::new_in(builder.values.allocator().clone()),
+            private_starts: BuildVec::new_in(builder.values.allocator().clone()),
+            private_start_count: 0,
             direct_words: 0,
             allocation_words: 0,
             cold_descriptors: 0,
@@ -3013,6 +3056,10 @@ impl SelectedTermBuildSeal {
                 }
                 SelectedTermBuildSealPhase::Place { mut next } => {
                     if let Some(node) = builder.nodes.get(next) {
+                        if let TermBuildNode::HamtMap { route, .. } = node {
+                            self.private_start_count = self.private_start_count.checked_add(route.starts().len() - 1)
+                                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                        }
                         self.allocation_words = self
                             .allocation_words
                             .checked_add(node.allocation_words()?)
@@ -3032,6 +3079,8 @@ impl SelectedTermBuildSeal {
                         if !has_exact_build_capacity(&self.starts, self.direct_words) {
                             return Err(RegionSetTermBuildRejection::Allocation);
                         }
+                        self.private_starts.try_reserve_exact(self.private_start_count)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                         self.phase = SelectedTermBuildSealPhase::Starts {
                             node: 0,
                             shape: 0,
@@ -3050,6 +3099,15 @@ impl SelectedTermBuildSeal {
                             .extend(core::iter::repeat_n(DirectStartShape::Interior, take));
                         interior -= take;
                         charged += take;
+                    } else if let Some(TermBuildNode::HamtMap { route, .. }) = builder.nodes.get(node) {
+                        let start = route.starts().get(shape).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let end = route.starts().get(shape + 1).map_or(route.physical_words(), |start| start.offset);
+                        if start.private { self.private_starts.push(self.starts.len()); }
+                        self.starts.push(if start.shape == FragmentObjectShape::Cons { DirectStartShape::Cons } else { DirectStartShape::Boxed });
+                        interior = end - start.offset - 1;
+                        shape += 1;
+                        if shape == route.starts().len() { node += 1; shape = 0; }
+                        charged += 1;
                     } else if let Some(selected) = builder.nodes.get(node) {
                         let shapes = selected.selected_seal_direct_shapes()?;
                         let (first, words) = shapes
@@ -3099,6 +3157,8 @@ impl SelectedTermBuildSeal {
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let direct_starts = finish_exact_build_box(self.starts, self.direct_words)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let direct_private_starts = finish_exact_build_box(self.private_starts, self.private_start_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         Ok(PreparedTermBuildPlan {
             cohort_outputs: builder.cohort_outputs,
             values: builder.values,
@@ -3107,6 +3167,7 @@ impl SelectedTermBuildSeal {
             local_root_count: builder.local_root_count,
             node_placements,
             direct_starts,
+            direct_private_starts,
             direct_words: self.direct_words,
             allocation_words: self.allocation_words,
             cold_descriptors: self.cold_descriptors,

@@ -153,6 +153,10 @@ fn duplicate_node(source: &TermBuildNode) -> Result<TermBuildNode, ()> {
             pair_count: *pair_count,
             children: exact_copy_control_box(children)?,
         }),
+        TermBuildNode::HamtMap { children, route } => Ok(TermBuildNode::HamtMap {
+            children: exact_copy_control_box(children)?,
+            route: route.try_clone().map_err(|_| ())?,
+        }),
         TermBuildNode::BigInt { sign, limbs } => Ok(TermBuildNode::BigInt {
             sign: *sign,
             limbs: exact_copy_box(limbs)?,
@@ -362,6 +366,7 @@ impl PreparedTermBuild {
             root,
             node_placements,
             direct_starts,
+            direct_private_starts,
             direct_words,
             allocation_words,
             cold_descriptors,
@@ -377,6 +382,7 @@ impl PreparedTermBuild {
             root,
             node_placements,
             direct_starts,
+            direct_private_starts,
             direct_words,
             allocation_words,
             cold_descriptors,
@@ -583,7 +589,8 @@ impl TermBuildSemanticSource<'_> {
                 | TermBuildNode::TupleUpdate { .. }
                 | TermBuildNode::NativeRecord { .. }
                 | TermBuildNode::NativeRecordUpdate { .. }
-                | TermBuildNode::FlatMap { .. },
+                | TermBuildNode::FlatMap { .. }
+                | TermBuildNode::HamtMap { .. },
             ) => Ok(SemanticValue::Object(node)),
             None => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
@@ -663,6 +670,10 @@ impl ExactMapKeySemanticSource for TermBuildSemanticSource<'_> {
                 pair_count: *pair_count,
                 field_count: children.len(),
             }),
+            Some(TermBuildNode::HamtMap { children, .. }) => Ok(SemanticObjectHeader::Map {
+                pair_count: children.len() / 2,
+                field_count: children.len(),
+            }),
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }
@@ -707,11 +718,9 @@ impl ExactMapKeySemanticSource for TermBuildSemanticSource<'_> {
             Some(TermBuildNode::NativeRecord { fields, .. }) => *fields
                 .get(index)
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
-            Some(TermBuildNode::FlatMap {
-                pair_count,
-                children,
-            }) => {
-                if index < *pair_count {
+            Some(TermBuildNode::FlatMap { children, .. } | TermBuildNode::HamtMap { children, .. }) => {
+                let pair_count = children.len() / 2;
+                if index < pair_count {
                     *children
                         .get(
                             index
@@ -721,7 +730,7 @@ impl ExactMapKeySemanticSource for TermBuildSemanticSource<'_> {
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
                 } else {
                     let pair = index
-                        .checked_sub(*pair_count)
+                        .checked_sub(pair_count)
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                     *children
                         .get(
@@ -735,6 +744,26 @@ impl ExactMapKeySemanticSource for TermBuildSemanticSource<'_> {
             _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
         };
         self.value(value)
+    }
+
+    fn resident_map_hash_node(&self, object: usize) -> Result<Option<ResidentMapHashNode<usize>>, PersistentMapRejection> {
+        Ok(match self.nodes.get(object) {
+            Some(TermBuildNode::HamtMap { children, route }) => Some(route.hash_root(object, children.len() / 2)),
+            _ => None,
+        })
+    }
+
+    fn resident_map_hash_child<'borrow>(&'borrow self, node: ResidentMapHashNode<usize>, index: usize) -> Result<ResidentMapHashChild<'borrow, usize>, PersistentMapRejection> {
+        let Some(TermBuildNode::HamtMap { children, route }) = self.nodes.get(node.object()) else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        match route.hash_child(node, index)? {
+            map_allocation::RouteHashChild::Node(child) => Ok(ResidentMapHashChild::Node(child)),
+            map_allocation::RouteHashChild::Pair(pair) => {
+                let fields = children.get(pair * 2..pair * 2 + 2).ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                Ok(ResidentMapHashChild::Entry { key: self.value(fields[0])?, value: self.value(fields[1])? })
+            }
+        }
     }
 }
 
@@ -914,7 +943,7 @@ pub(super) fn canonical_map_semantic_source_work(
                                 push(value, 0)?;
                             }
                         }
-                        TermBuildNode::FlatMap { children, .. } => {
+                        TermBuildNode::FlatMap { children, .. } | TermBuildNode::HamtMap { children, .. } => {
                             for child in children.iter().copied() {
                                 push(child, 0)?;
                             }
@@ -998,6 +1027,8 @@ impl TermBuildNode {
                         .ok_or(RegionSetTermBuildRejection::Capacity)
                 }
             }
+            Self::HamtMap { route, .. } => usize::try_from(route.semantic_words())
+                .map_err(|_| RegionSetTermBuildRejection::Capacity),
             Self::Binary {
                 bit_len,
                 payload,
@@ -1058,7 +1089,7 @@ impl TermBuildNode {
                 .checked_add(fields.len())
                 .and_then(|count| count.checked_add(3)),
             Self::NativeRecordUpdate { updates, .. } => updates.len().checked_add(3),
-            Self::FlatMap { children, .. } => Some(children.len()),
+            Self::FlatMap { children, .. } | Self::HamtMap { children, .. } => Some(children.len()),
             Self::MatchContext { .. } | Self::BinaryView { .. } => Some(1),
             _ => Some(0),
         };
@@ -1116,7 +1147,7 @@ impl TermBuildNode {
                 2 => Some(*name),
                 _ => updates.get(index - 3).map(|(_, value)| *value),
             },
-            Self::FlatMap { children, .. } => children.get(index).copied(),
+            Self::FlatMap { children, .. } | Self::HamtMap { children, .. } => children.get(index).copied(),
             Self::MatchContext { source, .. } | Self::BinaryView { source, .. } if index == 0 => {
                 Some(*source)
             }
@@ -1202,7 +1233,7 @@ impl TermBuildNode {
                     replace(value)?;
                 }
             }
-            Self::FlatMap { children, .. } => {
+            Self::FlatMap { children, .. } | Self::HamtMap { children, .. } => {
                 for value in children.iter_mut() {
                     replace(value)?;
                 }
@@ -1323,6 +1354,13 @@ impl TermBuildNode {
                     .and_then(|words| words.checked_add(key_tuple_words))
                     .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 Ok(placement)
+            }
+            Self::HamtMap { route, .. } => {
+                let offset = direct_words.checked_add(route.head_offset())
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                *direct_words = direct_words.checked_add(route.physical_words())
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                Ok(TermBuildNodePlacement::Direct { offset, kind: DirectKind::Boxed })
             }
             Self::Binary { payload, .. } => {
                 let payload = payload
@@ -1487,6 +1525,7 @@ impl PreparedTermBuildPlan {
             local_root_count,
             node_placements,
             direct_starts,
+            direct_private_starts,
             direct_words,
             allocation_words,
             cold_descriptors,
@@ -1501,6 +1540,7 @@ impl PreparedTermBuildPlan {
             local_root_count,
             node_placements,
             direct_starts,
+            direct_private_starts,
             direct_words,
             allocation_words,
             cold_descriptors,
@@ -2424,6 +2464,7 @@ impl PreparedTermBuildPlan {
             local_root_count: _,
             node_placements,
             direct_starts,
+            direct_private_starts,
             direct_words,
             allocation_words,
             cold_descriptors,
@@ -2520,6 +2561,7 @@ impl PreparedTermBuildPlan {
             root,
             node_placements,
             direct_starts,
+            direct_private_starts,
             direct_words,
             allocation_words,
             cold_descriptors,
