@@ -7698,8 +7698,7 @@ fn literal_area_binary_projection_and_active_append_preserve_exact_window() {
             RegionSetWritableAppendMode::Checked,
             RegionSetFragmentInstallVHeapBase::default(),
         )
-        .err()
-        .expect("a public tuple in a literal area remains a non-bitstring");
+        .expect_err("a public tuple in a literal area remains a non-bitstring");
     assert_eq!(failure.existing_roots.as_ref(), &[tuple_word]);
     assert_eq!(failure.tail.bytes, vec![0x80]);
     assert_eq!(
@@ -7798,8 +7797,7 @@ fn active_binary_append_rejects_match_context_without_mutating_owner() {
             RegionSetWritableAppendMode::Checked,
             RegionSetFragmentInstallVHeapBase::default(),
         )
-        .err()
-        .expect("a match cursor is not an appendable binary root");
+        .expect_err("a match cursor is not an appendable binary root");
     assert_eq!(failure.existing_roots.as_ref(), &[context]);
     assert_eq!(failure.tail.bytes, vec![0x80]);
     assert_eq!(failure.tail.bit_len, 1);

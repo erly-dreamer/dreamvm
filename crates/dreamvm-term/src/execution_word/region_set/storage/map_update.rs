@@ -1960,6 +1960,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         Ok(PreparedResidentRoleCanonicalization::Canonical(role))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "snapshot generation, parent role, pair metadata, order, and projection stay separately qualified"
+    )]
     pub(super) fn step_flat_snapshot(
         &mut self,
         update_generation: u64,
@@ -2341,37 +2345,35 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                             .direct_snapshot(parent_role, order)
                             .and_then(|snapshot| snapshot.entries.last())
                             .copied();
-                        if let Some(entry) = last_entry.filter(|_| discovered != 0) {
-                            if entry.key_role.is_none() {
-                                let pair = discovered - 1;
-                                let need = PreparedMapUpdateResidentSemanticRootNeed {
-                                    update_generation,
-                                    source_role: parent_role,
-                                    locus: PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
-                                        parent_role,
-                                        pair,
-                                        pair_count,
-                                        order,
-                                        checkpoint: entry.checkpoint,
-                                        side: PreparedMapUpdateHybridEntrySide::Key,
-                                    },
-                                };
-                                match self.pending_resident_root.as_ref() {
-                                    None => self.pending_resident_root = Some(need.clone()),
-                                    Some(pending) if pending.matches(&need) => {}
-                                    Some(_) => {
-                                        return Err(
-                                            PreparedMapUpdateSemanticPlanRejection::Candidate,
-                                        );
-                                    }
+                        if let Some(entry) = last_entry.filter(|_| discovered != 0)
+                            && entry.key_role.is_none()
+                        {
+                            let pair = discovered - 1;
+                            let need = PreparedMapUpdateResidentSemanticRootNeed {
+                                update_generation,
+                                source_role: parent_role,
+                                locus: PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+                                    parent_role,
+                                    pair,
+                                    pair_count,
+                                    order,
+                                    checkpoint: entry.checkpoint,
+                                    side: PreparedMapUpdateHybridEntrySide::Key,
+                                },
+                            };
+                            match self.pending_resident_root.as_ref() {
+                                None => self.pending_resident_root = Some(need.clone()),
+                                Some(pending) if pending.matches(&need) => {}
+                                Some(_) => {
+                                    return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
                                 }
-                                return Ok(
-                                    PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
-                                        work_charged,
-                                        need,
-                                    },
-                                );
                             }
+                            return Ok(
+                                PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
+                                    work_charged,
+                                    need,
+                                },
+                            );
                         }
                         let (pair, checkpoint) = self
                             .direct_snapshot_mut(parent_role, order)

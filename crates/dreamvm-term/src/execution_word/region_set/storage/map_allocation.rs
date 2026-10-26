@@ -451,6 +451,8 @@ impl DirectHamtLeafCheckpoint {
     }
 }
 
+type DirectHamtPairSelection = ([ExecutionWord; 2], Option<DirectHamtLeafCheckpoint>);
+
 impl DirectHamtPairCursor {
     pub(super) const fn new(map_size: usize) -> Self {
         Self::with_direction(map_size, PersistentMapSnapshotDirection::Forward)
@@ -510,8 +512,7 @@ impl DirectHamtPairCursor {
         source: &LiveB5Source<'_>,
         root: DirectHamtNodeRef,
         include_checkpoint: bool,
-    ) -> Result<Option<([ExecutionWord; 2], Option<DirectHamtLeafCheckpoint>)>, B5RelocationRejection>
-    {
+    ) -> Result<Option<DirectHamtPairSelection>, B5RelocationRejection> {
         self.entered_internal_bitmaps = 0;
         if self.finished {
             return Ok(None);

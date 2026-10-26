@@ -591,6 +591,10 @@ impl ResidentPortSettlementRequest {
 
 /// One lower portable-hash outcome or an OTP `badarg` source classification.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "progress is returned by value at each bounded step; boxing would allocate per advance"
+)]
 pub enum ResidentYieldingPortableHashAdvance {
     Progress(dreamvm_term::RegionSetPortableHashProgress),
     Badarg,

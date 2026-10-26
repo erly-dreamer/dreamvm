@@ -166,6 +166,10 @@ fn container_words(
 // Persistent object keys compare only their borrowed owner address and sealed
 // fragment coordinates. Allocator accounting inside those owners cannot change
 // their Eq/Hash identity during this lexical graph loan.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "map cursors live in a separate map-only stack; boxing would allocate per visited map"
+)]
 enum MapFields<'source> {
     Resident {
         root: DirectHamtNodeRef,
@@ -524,15 +528,15 @@ pub(super) fn count(source: &SocketMessageSource<'_>) -> Result<u64, PersistentM
                 frame.next += 1;
                 break;
             }
-            if frame.has_map_fields {
-                if !map_fields_are_exhausted(
+            if frame.has_map_fields
+                && !map_fields_are_exhausted(
                     source,
                     map_fields
                         .last_mut()
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
-                )? {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                }
+                )?
+            {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
             }
             let frame = stack.pop().expect("the completed frame is present");
             if frame.has_map_fields {

@@ -1268,8 +1268,6 @@ fn fused_module_literal_area_tuple_update_rewrites_unchanged_local_children() {
         LiteralAreaObjectView::at(&source, binary_reference, RelocationWordLocation::Root(1))
             .unwrap();
     assert_eq!(binary_view.shape(), FragmentObjectShape::Binary);
-    drop(source);
-
     let prepare_update = |source_ordinal| {
         PreparedTermBuildPlan::build(3, |builder, roots| {
             let source = builder.existing(roots.get(source_ordinal).unwrap())?;

@@ -2851,10 +2851,7 @@ fn map_update_semantic_pair_orders_hybrid_entries_before_comparison() {
                         .unwrap()
                         .order_semantic
                         .scalar_cursor;
-                    assert!(matches!(
-                        state,
-                        PreparedMapUpdateHybridScheduleState::Order { .. }
-                    ));
+                    assert!(matches!(state, PreparedMapUpdateHybridScheduleState::Order));
                     owner
                         .compact_stopped_roots(
                             &domain.lease,
@@ -9155,6 +9152,10 @@ fn flat_snapshot_reads_direct_area_and_cold_roots_across_collection() {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the fixture controls map source, projection, ordering, and GC expectations independently"
+)]
 fn assert_direct_hamt_snapshot_orders(
     owner: &mut RegionSetOwner,
     domain: &Domain,

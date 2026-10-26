@@ -6848,7 +6848,7 @@ fn finish_resident_snapshot_entry_for_test(
             .unwrap()
         {
             PreparedResidentMapSnapshotProgress::Pending { work_charged }
-                if !workspace.direct_snapshots_for_test().next().is_none() =>
+                if workspace.direct_snapshots_for_test().next().is_some() =>
             {
                 assert!((1..=64).contains(&work_charged));
                 let sorting_comparison =
@@ -6932,7 +6932,7 @@ fn finish_resident_snapshot_entry_for_test(
             }
             PreparedResidentMapSnapshotProgress::Pending { work_charged: 1 } => {}
             PreparedResidentMapSnapshotProgress::NeedPairCapacity { work_charged, .. }
-                if !workspace.direct_snapshots_for_test().next().is_none() =>
+                if workspace.direct_snapshots_for_test().next().is_some() =>
             {
                 assert!(work_charged <= 64);
                 workspace.try_reserve_pending_pair_capacity().unwrap()
@@ -6941,7 +6941,7 @@ fn finish_resident_snapshot_entry_for_test(
                 work_charged: 0, ..
             } => workspace.try_reserve_pending_pair_capacity().unwrap(),
             PreparedResidentMapSnapshotProgress::NeedBindingCapacity { work_charged, .. }
-                if !workspace.direct_snapshots_for_test().next().is_none() =>
+                if workspace.direct_snapshots_for_test().next().is_some() =>
             {
                 assert!(work_charged <= 64);
                 workspace.try_reserve_pending_binding_capacity().unwrap()
@@ -6950,7 +6950,7 @@ fn finish_resident_snapshot_entry_for_test(
                 work_charged: 0, ..
             } => workspace.try_reserve_pending_binding_capacity().unwrap(),
             PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity { work_charged }
-                if !workspace.direct_snapshots_for_test().next().is_none() =>
+                if workspace.direct_snapshots_for_test().next().is_some() =>
             {
                 assert!(work_charged <= 64);
                 workspace
@@ -6963,7 +6963,7 @@ fn finish_resident_snapshot_entry_for_test(
                 .try_reserve_pending_resident_identity_capacity()
                 .unwrap(),
             PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged }
-                if !workspace.direct_snapshots_for_test().next().is_none() =>
+                if workspace.direct_snapshots_for_test().next().is_some() =>
             {
                 assert!(work_charged <= 64);
                 workspace

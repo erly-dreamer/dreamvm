@@ -5425,6 +5425,10 @@ struct PreparedMapUpdateDirectHamtScheduleIn<C: PinCustody> {
     order_semantic: PreparedLexicalSemanticWorkspaceIn<C>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the enum lives in a fallibly grown schedule Vec; boxing adds an allocation per active map"
+)]
 enum PreparedMapUpdateResidentMapScheduleIn<C: PinCustody> {
     Hybrid(PreparedMapUpdateHybridScheduleIn<C>),
     Direct(PreparedMapUpdateDirectHamtScheduleIn<C>),
