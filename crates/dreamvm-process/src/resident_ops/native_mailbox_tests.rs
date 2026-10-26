@@ -192,7 +192,8 @@ fn selected_mailbox_await_moves_one_exact_root_and_commits_its_placeholder() {
     collect_process_roots(&mut process, &mut heap, table.term_domain_lease());
 
     let foreign = ProcessTable::new(Arc::new(AtomTable::default()));
-    let receive_trace = heap.with_term_scope(|mut scope| {
+    let mut failed_trace_retirement = None;
+    heap.with_term_scope(|mut scope| {
         let context = ProcessTermContext::new(&mut scope);
         let arity = context
             .with_selected_mailbox_await_message(&process, generation, |message| {
@@ -207,6 +208,7 @@ fn selected_mailbox_await_moves_one_exact_root_and_commits_its_placeholder() {
                     &mut process,
                     foreign.term_domain_lease(),
                     generation,
+                    &mut failed_trace_retirement,
                 )
                 .result,
             Err(ResidentMailboxAwaitReceiveTracePreparationFailure::Detach(
@@ -226,16 +228,32 @@ fn selected_mailbox_await_moves_one_exact_root_and_commits_its_placeholder() {
                 .is_none(),
             "terminal selection stays closed until receive-trace preparation succeeds"
         );
+    });
+    if let Some(cancellation) = failed_trace_retirement {
+        cancellation
+            .retire()
+            .expect("failed trace retires after the heap scope");
+    }
+    let mut trace_retirement = None;
+    let receive_trace = heap.with_term_scope(|mut scope| {
+        let context = ProcessTermContext::new(&mut scope);
         context
             .prepare_selected_mailbox_await_receive_trace(
                 &mut process,
                 table.term_domain_lease(),
                 generation,
+                &mut trace_retirement,
             )
             .result
             .expect("the exact receive trace detaches once")
     });
+    if let Some(cancellation) = trace_retirement {
+        cancellation
+            .retire()
+            .expect("receive trace retires after the heap scope");
+    }
     assert!(receive_trace.is_some());
+    let mut terminal_retirement = None;
     heap.with_term_scope(|mut scope| {
         assert!(matches!(
             ProcessTermContext::new(&mut scope)
@@ -243,11 +261,17 @@ fn selected_mailbox_await_moves_one_exact_root_and_commits_its_placeholder() {
                     &mut process,
                     table.term_domain_lease(),
                     generation,
+                    &mut terminal_retirement,
                 )
                 .result,
             Err(ResidentMailboxAwaitReceiveTracePreparationFailure::Candidate(_))
         ));
     });
+    if let Some(cancellation) = terminal_retirement {
+        cancellation
+            .retire()
+            .expect("terminal trace retires after the heap scope");
+    }
     let mut roles = Vec::new();
     process.visit_execution_roots_mut(|kind, _| roles.push(kind));
     assert_eq!(
@@ -339,6 +363,7 @@ fn selected_mailbox_await_down_after_timeout_commits_exact_monitor_and_token() {
         false,
     );
 
+    let mut trace_retirement = None;
     let receive_trace = heap.with_term_scope(|mut scope| {
         let context = ProcessTermContext::new(&mut scope);
         let prepared = {
@@ -363,10 +388,16 @@ fn selected_mailbox_await_down_after_timeout_commits_exact_monitor_and_token() {
                 &mut process,
                 table.term_domain_lease(),
                 generation,
+                &mut trace_retirement,
             )
             .result
             .expect("the exact DOWN trace detaches once")
     });
+    if let Some(cancellation) = trace_retirement {
+        cancellation
+            .retire()
+            .expect("DOWN trace retires after the heap scope");
+    }
     assert!(receive_trace.is_some());
 
     let recipe = process
@@ -1021,14 +1052,21 @@ fn selected_inet_forward_proof_is_public_and_commits_only_at_the_terminal() {
         old_owner: process.pid.clone(),
     };
 
+    let mut retirement = None;
     let prepared = heap.with_term_scope(|mut scope| {
         ProcessTermContext::new(&mut scope).prepare_next_exact_resident_inet_control_message(
             &mut process,
             table.term_domain_lease(),
             &source,
             table.identity_domain(),
+            &mut retirement,
         )
     });
+    if let Some(cancellation) = retirement {
+        cancellation
+            .retire()
+            .expect("inet preparation retires after the heap scope");
+    }
     let ResidentInetControlMailboxPreparation::Forward {
         removal,
         message,
@@ -1243,15 +1281,22 @@ fn prepare_receive(
     ),
     ResidentReceiveRemovalPreparationFailure,
 > {
-    heap.with_term_scope(|mut scope| {
+    let mut retirement = None;
+    let prepared = heap.with_term_scope(|mut scope| {
         ProcessTermContext::new(&mut scope).prepare_exact_resident_receive_removal(
             process,
             lease,
             candidate,
             identity_domain,
+            &mut retirement,
         )
-    })
-    .result
+    });
+    if let Some(cancellation) = retirement {
+        cancellation
+            .retire()
+            .expect("receive preparation retires after the heap scope");
+    }
+    prepared.result
 }
 
 fn prepare_fiber_receive(
@@ -1261,15 +1306,22 @@ fn prepare_fiber_receive(
     refs: &[DreamRef],
     identity_domain: &VmIdentityDomain,
 ) -> Result<ResidentFiberReceivePreparation, ResidentFiberReceivePreparationFailure> {
-    heap.with_term_scope(|mut scope| {
+    let mut retirement = None;
+    let prepared = heap.with_term_scope(|mut scope| {
         ProcessTermContext::new(&mut scope).prepare_next_exact_resident_fiber_receive(
             process,
             lease,
             ResidentFiberReceiveSelection::Refs(refs),
             identity_domain,
+            &mut retirement,
         )
-    })
-    .result
+    });
+    if let Some(cancellation) = retirement {
+        cancellation
+            .retire()
+            .expect("fiber receive retires after the heap scope");
+    }
+    prepared.result
 }
 
 fn prepare_fiber_receive_any(
@@ -1278,15 +1330,22 @@ fn prepare_fiber_receive_any(
     lease: &SchedulerTermLease,
     identity_domain: &VmIdentityDomain,
 ) -> Result<ResidentFiberReceivePreparation, ResidentFiberReceivePreparationFailure> {
-    heap.with_term_scope(|mut scope| {
+    let mut retirement = None;
+    let prepared = heap.with_term_scope(|mut scope| {
         ProcessTermContext::new(&mut scope).prepare_next_exact_resident_fiber_receive(
             process,
             lease,
             ResidentFiberReceiveSelection::Any,
             identity_domain,
+            &mut retirement,
         )
-    })
-    .result
+    });
+    if let Some(cancellation) = retirement {
+        cancellation
+            .retire()
+            .expect("unfiltered receive retires after the heap scope");
+    }
+    prepared.result
 }
 
 #[test]
@@ -2698,11 +2757,7 @@ fn selected_native_receive_detach_rejection_preserves_both_message_lanes() {
                 .label,
             prior_label
         );
-        assert!(
-            process
-                .rare_opt()
-                .is_none_or(|rare| rare.selected_native_ref_cursor.is_none())
-        );
+        assert!(!process.has_selected_native_ref_scan());
         assert!(process.resident_native_mailbox_detach_request().is_none());
 
         let (_, trace) = take(&mut process, &mut heap, &table)

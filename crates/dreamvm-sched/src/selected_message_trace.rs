@@ -1369,7 +1369,7 @@ impl PendingMessageTracePrimitive {
             Err(_) => return Err((Failure::Publication, refresh.work_performed)),
         };
         let step = scope.advance_owned_term_cohort_detach(lease, detach);
-        let work = refresh_work
+        let mut work = refresh_work
             .checked_add(step.work_performed)
             .expect("message detach work fits usize");
         let progress = match step.result {
@@ -1389,7 +1389,7 @@ impl PendingMessageTracePrimitive {
                         .as_mut()
                         .expect("one ready result retains its source"),
                 );
-                let work = work
+                work = work
                     .checked_add(finish.work_performed)
                     .expect("message detach finish work fits usize");
                 let cohort = finish.result.map_err(|_| (Failure::Publication, work))?;

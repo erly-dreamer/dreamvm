@@ -7919,6 +7919,14 @@ impl Process {
             .map_err(|_| crate::ResidentNativeMailboxTakeFailure::StaleCandidate)
     }
 
+    /// Report whether the process retains a rootless native ref scan.
+    #[cfg(test)]
+    pub(crate) fn has_selected_native_ref_scan(&self) -> bool {
+        self.rare
+            .as_deref()
+            .is_some_and(|rare| rare.selected_native_ref_cursor.is_some())
+    }
+
     /// Retire the rootless native-fiber scan position at match or timeout.
     #[doc(hidden)]
     pub fn clear_selected_native_ref_scan(&mut self) {
