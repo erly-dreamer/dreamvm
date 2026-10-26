@@ -61,15 +61,15 @@ fn prim_tty_wcswidth_matches_pinned_native_wchar_iolist() {
     assert_result_lines_match(&actual, &expected, &dream, "prim_tty:wcswidth/1");
 }
 
-// `~w` emits the complete host ncurses inventory on one line without the
-// pretty printer wrapping it. Comparing every row also checks the C NIF's
+// `~kw` emits the complete ncurses inventory with deterministic map-key
+// order and no pretty-printer wrapping. Comparing every row checks the C NIF's
 // forward-scan/prepend list order and each name/code/full_name charlist.
 // The padding probe has no tparm parameters, so it isolates tputs' `$<...>`
 // processing from capability expansion.
 const TERMCAP_DRIVER: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
-    io:format("tinfo|~w~n", [prim_tty:tinfo()]),
+    io:format("tinfo|~kw~n", [prim_tty:tinfo()]),
     io:format("padding|~w~n", [prim_tty:tputs(<<"a$<5>b">>, [])]),
     halt(0).
 "#;

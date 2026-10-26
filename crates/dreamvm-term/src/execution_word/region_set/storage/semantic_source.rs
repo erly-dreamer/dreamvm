@@ -634,10 +634,12 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
     }
 
     fn literal_area_flat_pair_position(
+        &self,
         area: &ResidentLiteralArea,
         root: ResolvedFragmentRoot,
         pair_count: usize,
         semantic_pair: usize,
+        reference: ExternalReference,
     ) -> Result<usize, PersistentMapRejection> {
         if semantic_pair >= pair_count {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
@@ -652,7 +654,23 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                 .filter(|physical| *physical < pair_count)
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection),
             Some(_) => Err(PersistentMapRejection::InvalidFragmentProjection),
-            None => Ok(semantic_pair),
+            None => {
+                let words = area
+                    .object_words(root)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let key_tuple_word = *words
+                    .get(2)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let key_tuple = self.literal_area_execution_value(reference, key_tuple_word)?;
+                let SemanticValue::Object(LiveSemanticObject::Resident(keys)) =
+                    self.word_value(key_tuple)?
+                else {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                };
+                Self::flat_map_pair_position(pair_count, semantic_pair, |pair| {
+                    self.resident_loader_field_word(keys, pair)
+                })
+            }
         }
     }
 
@@ -1654,6 +1672,9 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                         if index >= field_count {
                             return Err(PersistentMapRejection::InvalidFragmentProjection);
                         }
+                        let words = area
+                            .object_words(root)
+                            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                         let (pair, is_value) = if loader_order {
                             if index < pair_count {
                                 (index, false)
@@ -1662,25 +1683,23 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                             }
                         } else if index < pair_count {
                             (
-                                Self::literal_area_flat_pair_position(
-                                    area, root, pair_count, index,
+                                self.literal_area_flat_pair_position(
+                                    area, root, pair_count, index, reference,
                                 )?,
                                 false,
                             )
                         } else {
                             (
-                                Self::literal_area_flat_pair_position(
+                                self.literal_area_flat_pair_position(
                                     area,
                                     root,
                                     pair_count,
                                     index - pair_count,
+                                    reference,
                                 )?,
                                 true,
                             )
                         };
-                        let words = area
-                            .object_words(root)
-                            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                         let word = if is_value {
                             *words
                                 .get(3 + pair)

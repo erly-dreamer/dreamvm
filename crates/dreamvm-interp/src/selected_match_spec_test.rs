@@ -506,10 +506,12 @@ impl ProcessImpl {
         request: &SelectedMatchSpecSourceRequest,
         built: dreamvm_gc::ProcessBuiltTerm,
     ) -> Result<(), SelectedMatchSpecSourceFailure> {
+        let mut built = built;
         self.with_match_spec_primitive(request, |primitive| {
             if primitive.invoked {
                 return Err(SelectedMatchSpecSourceFailure::StaleRequest);
             }
+            let literal_area_admissions = built.take_literal_area_admission_custody();
             built.publish_into(
                 primitive
                     .arguments
@@ -517,6 +519,7 @@ impl ProcessImpl {
                     .ok_or(SelectedMatchSpecSourceFailure::StaleRequest)?,
             );
             primitive.next += 1;
+            drop(literal_area_admissions);
             Ok(())
         })?
     }
@@ -1105,8 +1108,11 @@ impl ProcessImpl {
         ) {
             return Err(SelectedMatchSpecSourceFailure::StaleRequest);
         }
+        let mut built = built;
+        let literal_area_admissions = built.take_literal_area_admission_custody();
         built.publish_into(&mut self.x_regs[0]);
         render.phase = MatchSpecDiagnosticPhase::Installed;
+        drop(literal_area_admissions);
         Ok(())
     }
 
@@ -1154,8 +1160,11 @@ impl ProcessImpl {
             return Err(SelectedMatchSpecSourceFailure::StaleRequest);
         }
         let mut word = nil;
+        let mut built = built;
+        let literal_area_admissions = built.take_literal_area_admission_custody();
         built.publish_into(&mut word);
         render.phase = MatchSpecDiagnosticPhase::SourceWord(word);
+        drop(literal_area_admissions);
         Ok(())
     }
 
@@ -1366,13 +1375,16 @@ impl ProcessImpl {
         built: dreamvm_gc::ProcessBuiltTerm,
         nil: ProcessWord,
     ) -> Result<(), SelectedMatchSpecSourceFailure> {
+        let mut built = built;
         self.with_match_spec_primitive(request, |primitive| {
             if !primitive.invoked || primitive.result.is_some() {
                 return Err(SelectedMatchSpecSourceFailure::StaleRequest);
             }
             let mut root = nil;
+            let literal_area_admissions = built.take_literal_area_admission_custody();
             built.publish_into(&mut root);
             primitive.result = Some(SelectedCallTraceSource::AwaitingDetach(root));
+            drop(literal_area_admissions);
             Ok(())
         })?
     }

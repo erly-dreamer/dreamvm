@@ -406,7 +406,7 @@ fn shared_halt_cell_poll_surfaces_halt_without_local_pending() {
         .expect("spinner fixture activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let _entry = sched.spawn_activated_module(
+    let entry = sched.spawn_activated_module(
         module,
         EntryPoint {
             function: run_fn,
@@ -434,18 +434,44 @@ fn shared_halt_cell_poll_surfaces_halt_without_local_pending() {
     // The slot-entry poll now arms a drain; the spinner never lets the queue
     // empty, so the HALT_DRAIN_SLOT_BUDGET backstop surfaces the halt.
     let mut halt_code = None;
+    let mut completed_yields = 0;
     for _ in 0..200_000 {
         match sched.run_one() {
             RunResult::HaltRequested(code) => {
                 halt_code = Some(code);
                 break;
             }
-            RunResult::Yielded(_) => {}
+            RunResult::Yielded(pid) => {
+                assert_eq!(pid, entry, "only the spinner runs during this drain");
+                completed_yields += 1;
+            }
+            RunResult::Waiting(pid) => {
+                // Closing code/literal publishers can require prefix service
+                // between authored yields. This private park does not spend a
+                // completed-slot backstop unit or block on a guest receive.
+                assert_eq!(pid, entry, "only the spinner may need prefix service");
+                let (status, service_wait, pending_trap) = sched
+                    .test_with_resident(&pid, |process| {
+                        (
+                            process.status.clone(),
+                            process.synchronous_port_call,
+                            process.pending_trap.is_some(),
+                        )
+                    })
+                    .expect("the serviced spinner remains resident");
+                assert_eq!(status, dreamvm_process::ProcessStatus::Waiting);
+                assert!(service_wait, "a guest receive must not replace the spinner");
+                assert!(!pending_trap, "the spinner has no asynchronous trap");
+            }
             RunResult::Drained => panic!("a live spinner must not drain"),
             other => panic!("unexpected slot result: {other:?}"),
         }
     }
 
+    assert!(
+        completed_yields > 1,
+        "draining must keep running the spinner before its backstop halts"
+    );
     assert_eq!(
         halt_code,
         Some(3),
