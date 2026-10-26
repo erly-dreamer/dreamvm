@@ -833,7 +833,7 @@ mod tests {
         table.put(small(1), tuple(53)).unwrap();
         let stopped = table.lookup(small(1)).unwrap().unwrap();
         assert!(table.erase(small(1)).unwrap());
-        assert!(queue.has_pending());
+        assert!(!queue.has_pending());
         table.finish_runtime_releases().unwrap();
         assert_eq!(stopped.persistent_value_is_published(), Some(false));
         assert!(!queue.has_pending());

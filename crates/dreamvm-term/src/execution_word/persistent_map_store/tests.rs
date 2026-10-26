@@ -6155,6 +6155,15 @@ fn literal_area_size_admits_fun_record_and_map_cohorts() {
             (FragmentRootShape::Boxed, record_offset),
         ],
     );
+    for root in [module_roots[1].clone(), module_roots[2].clone()] {
+        let persistent_forest =
+            PersistentSemanticForest::from_persistent_binding_roots(small(7), root).unwrap();
+        assert!(
+            persistent_literal_area_words(&persistent_forest)
+                .unwrap()
+                .is_none()
+        );
+    }
     let module_forest =
         PersistentSemanticForest::from_module_literal_roots(module_roots, &[]).unwrap();
     assert!(module_literal_area_words(&module_forest).unwrap().is_some());

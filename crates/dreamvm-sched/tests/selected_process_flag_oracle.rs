@@ -466,7 +466,7 @@ impl ConstructedScenario {
             (4, 0, 30),
             (5, 0, 40),
             (6, 0, 50),
-            (7, 2, 60),
+            (7, 3, 60),
         ]
         .map(|(name, arity, entry)| FunctionIr {
             name: loci[name],
@@ -766,7 +766,21 @@ fn selected_process_flag_bif2_survives_post_holder_owner_replacement() {
     );
     let mut scenario = ConstructedScenario::new();
     let options = erly_etf::Term::Map(vec![(atom("size"), integer(2_000))]);
-    let pid = scenario.spawn("max_map", &[atom("max_heap_size"), options]);
+    // The fresh direct-entry owner reserves at least 64 words. The one-pair
+    // options map uses six; a retained 55-word tuple leaves three vacant words.
+    // The prior four-pair policy map needs twelve words, forcing replacement
+    // after holder admission.
+    // max_map/3 keeps the padding in X2 across Bif2, whose complete terminal
+    // inventory retains the full X bank. This remains below the initial young
+    // limit, avoiding an earlier GC.
+    let padding = erly_etf::Term::Tuple(vec![integer(0); 54]);
+    let pid = scenario.spawn("max_map", &[atom("max_heap_size"), options, padding]);
+    let before = scenario
+        .scheduler
+        .test_selected_process_heap_observation(&pid)
+        .expect("the admitted Bif2 process owns its argument heap");
+    assert_eq!(before.gc_info.heap_size, 61);
+    assert!(before.live_words < before.heap_size);
     scenario
         .scheduler
         .test_arm_process_region_term_build_retirement_incident();

@@ -255,6 +255,7 @@ fn selected_portable_hash_survives_major_gc_while_holder_is_live() {
         scheduler.run_one(),
         RunResult::Waiting(pid) if pid == requester
     ));
+    scheduler.test_surrender_slot_per_yielded_slice(true);
     let entry = spawn_selected(
         &mut scheduler,
         &owner,
@@ -308,6 +309,7 @@ fn selected_portable_hash_survives_major_gc_while_holder_is_live() {
     );
     assert_eq!(exits, 1, "Ready publishes exactly one terminal result");
     assert!(scheduler.vm_registries().gc_accounting.totals().0 > collections_before);
+    scheduler.test_surrender_slot_per_yielded_slice(false);
     stop_gc_requester(&mut scheduler, &requester);
 }
 
@@ -315,6 +317,7 @@ fn selected_portable_hash_survives_major_gc_while_holder_is_live() {
 #[test]
 fn process_death_cancels_a_live_portable_hash_holder() {
     let (mut scheduler, owner) = scenario();
+    scheduler.test_surrender_slot_per_yielded_slice(true);
     let entry = spawn_selected(
         &mut scheduler,
         &owner,
@@ -352,10 +355,12 @@ fn process_death_cancels_a_live_portable_hash_holder() {
                     !scheduler.test_contains_resident(&entry),
                     "process death retires the holder and every owned root",
                 );
+                scheduler.test_surrender_slot_per_yielded_slice(false);
                 return;
             }
             RunResult::Exception(pid, _) if pid == entry => {
                 assert!(killed, "the process fails only after the kill signal");
+                scheduler.test_surrender_slot_per_yielded_slice(false);
                 return;
             }
             RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
@@ -370,8 +375,10 @@ fn process_death_cancels_a_live_portable_hash_holder() {
                 !scheduler.test_has_resident_yielding_bif(&entry),
                 "process death retires the holder and every owned root",
             );
+            scheduler.test_surrender_slot_per_yielded_slice(false);
             return;
         }
     }
+    scheduler.test_surrender_slot_per_yielded_slice(false);
     panic!("portable hash cancellation exceeded its scheduler budget")
 }

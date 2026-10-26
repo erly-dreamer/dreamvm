@@ -133,13 +133,15 @@ fn snapshot_collection_authority_uses_occupied_root_ordinals_across_holes() {
         .unwrap();
     let capability = literals.lexical_semantic_capability();
     let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).unwrap();
-    // Exact-key ordering of a HAMT descends through its tuple keys. The
-    // resulting need must use the snapshot semantic namespace, not role zero.
+    // Exact-key ordering of the imported Direct HAMT descends through nested
+    // tuple keys. Its child needs use the snapshot semantic namespace, not
+    // the wrapper slab's occupied-root ordinals.
     let nested_literal = erly_etf::Term::Map(
         (0..33)
             .map(|key| {
                 let integer = erly_etf::Term::SmallInteger(key);
-                (erly_etf::Term::Tuple(vec![integer.clone()]), integer)
+                let inner = erly_etf::Term::Tuple(vec![integer.clone()]);
+                (erly_etf::Term::Tuple(vec![inner]), integer)
             })
             .collect(),
     );
@@ -173,126 +175,6 @@ fn snapshot_collection_authority_uses_occupied_root_ordinals_across_holes() {
             .next()
             .unwrap()
             .publish_into(&mut nested_map);
-    });
-    // Publish nested direct keys as actual resident overlays. Frozen
-    // Store keys alone do not require a resident descendant admission.
-    heap.with_term_scope(|mut scope| {
-        for number in 40..42 {
-            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-                let number = builder.small(number)?;
-                let inner = builder.tuple(&[number])?;
-                let key = builder.tuple(&[inner])?;
-                builder.select_result(key)
-            })
-            .unwrap();
-            let built = scope
-                .prepare_term_build(
-                    &lease,
-                    plan,
-                    TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([])).unwrap(),
-                    |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
-                    |admission| {
-                        admission.admit(nested_map).unwrap();
-                        let mut roots = dreamvm_gc::Rootset::with_capacity(1);
-                        roots.push(&mut nested_map);
-                        Ok::<_, Infallible>(roots)
-                    },
-                )
-                .unwrap()
-                .build()
-                .unwrap()
-                .into_parts()
-                .0;
-            let mut key = scope.nil();
-            built.publish_into(&mut key);
-            let mut hash_roots = vec![key];
-            let mut semantics = dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace::new();
-            let mut hash = None;
-            for _ in 0..128 {
-                use dreamvm_term::PreparedMapUpdateCandidateSemanticProgress as Progress;
-                match scope
-                    .start_or_resume_map_update_rooted_hash(
-                        &lease,
-                        3,
-                        0,
-                        dreamvm_term::PreparedMapUpdateResidentRootSet::new(&hash_roots, &[]),
-                        &mut semantics,
-                        &capability,
-                        64,
-                    )
-                    .unwrap()
-                {
-                    Progress::Pending { .. } => {}
-                    Progress::NeedHashCapacity { .. } => {
-                        semantics.try_reserve_pending_hash_capacity().unwrap()
-                    }
-                    Progress::NeedBindingCapacity { .. } => {
-                        semantics.try_reserve_pending_binding_capacity().unwrap()
-                    }
-                    Progress::NeedResidentIdentityCapacity { .. } => semantics
-                        .try_reserve_pending_resident_identity_capacity()
-                        .unwrap(),
-                    Progress::NeedResidentSemanticRoot { need, .. } => {
-                        let mut child = scope.nil();
-                        scope
-                            .fulfill_nonmoving_lexical_map_update_resident_semantic_root(
-                                &lease,
-                                &capability,
-                                hash_roots[need.source_role()],
-                                3,
-                                need.source_role(),
-                                &need,
-                                &mut child,
-                            )
-                            .unwrap();
-                        let role = hash_roots.len();
-                        hash_roots.push(child);
-                        semantics.bind_resident_semantic_root(&need, role).unwrap();
-                    }
-                    Progress::RetireDuplicateResidentRoot { duplicate_role, .. } => {
-                        assert_eq!(duplicate_role + 1, hash_roots.len());
-                        hash_roots.pop();
-                    }
-                    Progress::ReadyHash { hash: ready, .. } => {
-                        hash = Some(ready);
-                        break;
-                    }
-                    other => panic!("nested overlay key hash must remain bounded: {other:?}"),
-                }
-            }
-            let mut value = proof.small(number).unwrap();
-            let attempt = scope
-                .try_install_nonmoving_map_update_point(
-                    &lease,
-                    3,
-                    &mut nested_map,
-                    key,
-                    value,
-                    hash.unwrap(),
-                    dreamvm_term::PreparedMapUpdatePointRoute::Missing { insertion: 0 },
-                    None,
-                )
-                .unwrap();
-            let commit = match attempt {
-                dreamvm_gc::ProcessRegionMapUpdatePointAttempt::Committed(commit) => commit,
-                dreamvm_gc::ProcessRegionMapUpdatePointAttempt::NeedsInventory(pending) => {
-                    scope
-                        .install_prepared_map_update_point(&lease, pending, |admission| {
-                            for word in [nested_map, key, value] {
-                                admission.admit(word).unwrap();
-                            }
-                            let mut roots = dreamvm_gc::Rootset::with_capacity(3);
-                            roots.push(&mut nested_map);
-                            roots.push(&mut key);
-                            roots.push(&mut value);
-                            Ok::<_, Infallible>((roots, (), 0, 1, 2))
-                        })
-                        .unwrap()
-                        .1
-                }
-            };
-            assert!(commit.changed);
-        }
     });
     *wrapper.roots.word_mut(root(2)).unwrap() = nested_map;
     wrapper.map_snapshots.slots[0].semantic_roots.clear();
@@ -365,6 +247,50 @@ fn snapshot_collection_authority_uses_occupied_root_ordinals_across_holes() {
                     let mut admission = nested_process
                         .prepare_resident_yielding_map_snapshot_semantic_root(snapshot, need)
                         .unwrap();
+                    if source_role != 0 {
+                        // Keep the descendant request pending across collection.
+                        // Its local source role differs from the map's occupied
+                        // ordinal in the wrapper's sparse root slab.
+                        let wrapper = nested_process.yielding_bif.as_mut().unwrap();
+                        let root_count = wrapper.root_count();
+                        scope
+                            .collect_with_region_root_inventory(
+                                &lease,
+                                dreamvm_term::RegionSetCollectionKind::Full,
+                                |admission| {
+                                    let mut roots = dreamvm_gc::Rootset::with_capacity(root_count);
+                                    let mut snapshots = Vec::new();
+                                    wrapper.visit_roots_mut(
+                                        |root| {
+                                            admission.admit(*root).unwrap();
+                                            roots.push(root);
+                                        },
+                                        |generation, source, semantic_start, semantic_len, workspace| {
+                                            assert_eq!((generation, source, semantic_start), (3, 1, 2));
+                                            assert!(semantic_len > source_role);
+                                            snapshots.push(
+                                                dreamvm_gc::ProcessRegionYieldingMapSnapshotPostCollection::new(
+                                                    generation,
+                                                    source,
+                                                    semantic_start,
+                                                    semantic_len,
+                                                    workspace,
+                                                ),
+                                            );
+                                        },
+                                        |_, _, _, _, _, _| unreachable!(),
+                                    );
+                                    assert_eq!(roots.len(), root_count);
+                                    assert_eq!(snapshots.len(), 1);
+                                    Ok::<_, Infallible>((
+                                        roots,
+                                        dreamvm_gc::ProcessRegionPostCollection::none()
+                                            .with_yielding_map_snapshots(0, root_count, snapshots),
+                                    ))
+                                },
+                            )
+                            .unwrap();
+                    }
                     nested_process
                         .with_resident_yielding_map_snapshot_semantic_root_slots(
                             &mut admission,

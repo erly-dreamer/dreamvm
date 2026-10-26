@@ -14,8 +14,15 @@ enum Work<'root> {
     Complete(UniqueFragmentIdentity, ResolvedFragmentRoot),
 }
 
-/// The graph families with both complete area and literal-copy support.
-/// Empty tuple imports publish the canonical zero-word intrinsic.
+#[derive(Clone, Copy)]
+enum LiteralAreaPurpose {
+    PersistentBinding,
+    ModuleLiteral,
+}
+
+/// Graph families eligible for persistent-term literal-area publication.
+/// Fun and native-record roots remain copies here, even though module literal
+/// areas can copy their complete shells. Empty tuples stay zero-word leaves.
 pub(in crate::execution_word) fn persistent_literal_copy_shape_supported(
     shape: FragmentObjectShape,
     _fields: usize,
@@ -29,8 +36,6 @@ pub(in crate::execution_word) fn persistent_literal_copy_shape_supported(
             | FragmentObjectShape::Ref
             | FragmentObjectShape::Pid
             | FragmentObjectShape::Port
-            | FragmentObjectShape::Fun
-            | FragmentObjectShape::NativeRecord
             | FragmentObjectShape::Binary
             | FragmentObjectShape::BitBinary
             | FragmentObjectShape::FlatMap
@@ -53,7 +58,13 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
     if forest.roots.len() != 2 {
         return Err(PersistentMapRejection::InvalidFragmentProjection);
     }
-    literal_area_words(forest, 3, 0, forest.roots.len())
+    literal_area_words(
+        forest,
+        3,
+        0,
+        forest.roots.len(),
+        LiteralAreaPurpose::PersistentBinding,
+    )
 }
 
 /// Count the complete public root image of one module literal area.
@@ -65,7 +76,13 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
 pub(in crate::execution_word) fn module_literal_area_words(
     forest: &PersistentSemanticForest,
 ) -> Result<Option<u64>, PersistentMapRejection> {
-    literal_area_words(forest, 0, 0, forest.roots.len())
+    literal_area_words(
+        forest,
+        0,
+        0,
+        forest.roots.len(),
+        LiteralAreaPurpose::ModuleLiteral,
+    )
 }
 
 /// Count one original root independently, preserving source-qualified map
@@ -80,7 +97,13 @@ pub(in crate::execution_word) fn module_literal_root_words(
     if end > forest.roots.len() {
         return Err(PersistentMapRejection::InvalidFragmentProjection);
     }
-    literal_area_words(forest, 0, root_index, end)
+    literal_area_words(
+        forest,
+        0,
+        root_index,
+        end,
+        LiteralAreaPurpose::ModuleLiteral,
+    )
 }
 
 fn literal_area_words(
@@ -88,6 +111,7 @@ fn literal_area_words(
     enclosing_words: u64,
     root_start: usize,
     root_end: usize,
+    purpose: LiteralAreaPurpose,
 ) -> Result<Option<u64>, PersistentMapRejection> {
     if root_start > root_end || root_end > forest.roots.len() {
         return Err(PersistentMapRejection::InvalidFragmentProjection);
@@ -153,7 +177,19 @@ fn literal_area_words(
         } else {
             0
         };
-        if !super::persistent_literal_copy_shape_supported(resolved.shape(), tuple_fields) {
+        let copy_shape_supported = match purpose {
+            LiteralAreaPurpose::PersistentBinding => {
+                super::persistent_literal_copy_shape_supported(resolved.shape(), tuple_fields)
+            }
+            LiteralAreaPurpose::ModuleLiteral => {
+                super::persistent_literal_copy_shape_supported(resolved.shape(), tuple_fields)
+                    || matches!(
+                        resolved.shape(),
+                        FragmentObjectShape::Fun | FragmentObjectShape::NativeRecord
+                    )
+            }
+        };
+        if !copy_shape_supported {
             return Ok(None);
         }
         let mut store_to_schedule = None;
