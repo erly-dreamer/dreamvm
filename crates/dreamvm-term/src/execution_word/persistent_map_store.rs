@@ -58,6 +58,9 @@ use super::fragment_lifecycle::{
     LocalFragmentBuilding, ModuleLiteralInternalRootRejection, OwnedTerm,
     OwnedTermPublicationRejection, OwnedTermStorage, RootResolutionRejection,
 };
+use super::hamt_layout::{
+    HamtLayoutRejection, HamtRouteHashChild, HamtRouteLayout, build_hamt_route_layout,
+};
 use super::otp_internal_hash::{
     OtpHashEntryRole, OtpHashReport, OtpHashTask, OtpHashVisit, OtpMapHashPath, is_immediate_value,
     otp_immediate_value_word, otp_internal_hash_with_workspace,
@@ -2913,7 +2916,15 @@ pub(super) struct CanonicalFragmentMapSchedule {
     /// as do the virtual arrays observed by `beam_load_map_key_sort` fallback.
     loader_pair_indices: ScheduleBox<usize>,
     postorder: ScheduleBox<usize>,
+    /// Actual unpublished HAMT routes for oversized raw Flat maps. The copy
+    /// and module-literal writers consume these same immutable layouts.
+    route_layouts: Vec<Option<Arc<PreparedFragmentMapRoute>>>,
     report: CanonicalFragmentMapScheduleReport,
+}
+
+struct PreparedFragmentMapRoute {
+    pair_hashes: Vec<u64>,
+    layout: Arc<HamtRouteLayout>,
 }
 
 /// Canonical pair routing prepared from one sealed module-literal Flat map.
@@ -2922,6 +2933,7 @@ pub(super) struct ModuleLiteralFragmentMapBuildPlan {
     pub(super) pair_hashes: Vec<u64>,
     pub(super) semantic_order: Vec<usize>,
     pub(super) loader_order: Vec<usize>,
+    pub(super) hamt: Option<Arc<HamtRouteLayout>>,
 }
 
 #[derive(Clone, Copy)]
@@ -3078,6 +3090,85 @@ fn compare_fragment_locus(left: ResolvedFragmentRoot, right: ResolvedFragmentRoo
 }
 
 impl CanonicalFragmentMapSchedule {
+    fn prepare_route_layouts(
+        &mut self,
+        owner: &impl FragmentSemanticOwner,
+        opaque_maps: &[FragmentOpaquePersistentMap],
+    ) -> Result<(), PersistentMapRejection> {
+        if owner.fragment_identity() != self.identity || !self.route_layouts.is_empty() {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        self.route_layouts
+            .try_reserve_exact(self.maps.len())
+            .map_err(|_| PersistentMapRejection::Storage {
+                stage: "prepared Fragment map route slots",
+            })?;
+        self.route_layouts.resize_with(self.maps.len(), || None);
+        for position in 0..self.postorder.len() {
+            let map = self.postorder[position];
+            let object = *self
+                .maps
+                .get(map)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let order = self
+                .order(map)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            if object.shape() != FragmentObjectShape::FlatMap
+                || order.pair_count <= PERSISTENT_FLAT_MAP_LIMIT
+            {
+                continue;
+            }
+            let projection = owner
+                .fragment_backing()?
+                .structural_map_projection(object)?;
+            if projection.pair_count() != order.pair_count {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+            let mut hashes = Vec::new();
+            hashes.try_reserve_exact(order.pair_count).map_err(|_| {
+                PersistentMapRejection::Storage {
+                    stage: "prepared Fragment map route hashes",
+                }
+            })?;
+            for physical in 0..order.pair_count {
+                let key = projection
+                    .pair(physical)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .0;
+                let source = FragmentMapSemanticSource::new(
+                    owner,
+                    self,
+                    opaque_maps,
+                    FragmentPlanRoot::Word(key),
+                )?;
+                hashes.push(exact_semantic_hash(&FixedMapKeyState, &source)?.0);
+            }
+            let end = order
+                .order_start
+                .checked_add(order.pair_count)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            let semantic_order = self
+                .pair_indices
+                .get(order.order_start..end)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let layout =
+                build_hamt_route_layout(&hashes, semantic_order).map_err(|error| match error {
+                    HamtLayoutRejection::Allocation => PersistentMapRejection::Storage {
+                        stage: "prepared Fragment HAMT route",
+                    },
+                    HamtLayoutRejection::Capacity => PersistentMapRejection::CounterOverflow,
+                    HamtLayoutRejection::InvalidInput => {
+                        PersistentMapRejection::InvalidFragmentProjection
+                    }
+                })?;
+            self.route_layouts[map] = Some(Arc::new(PreparedFragmentMapRoute {
+                pair_hashes: hashes,
+                layout: Arc::new(layout),
+            }));
+        }
+        Ok(())
+    }
+
     pub(super) fn belongs_to(&self, identity: UniqueFragmentIdentity) -> bool {
         self.identity == identity
     }
@@ -3106,25 +3197,35 @@ impl CanonicalFragmentMapSchedule {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
 
+        let prepared_route = self.route_layouts.get(map_index).and_then(Option::as_ref);
         let mut pair_hashes = Vec::new();
         pair_hashes
             .try_reserve_exact(order.pair_count)
             .map_err(|_| PersistentMapRejection::Storage {
                 stage: "module literal map route hashes",
             })?;
-        let mut cursor = projection.cursor()?;
-        for _ in 0..order.pair_count {
-            let key = cursor
-                .next_pair(backing)?
-                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
-                .0;
-            let semantic_source =
-                FragmentMapSemanticSource::new(building, self, &[], FragmentPlanRoot::Word(key))?;
-            let hash = exact_semantic_hash(&FixedMapKeyState, &semantic_source)?.0;
-            pair_hashes.push(hash);
-        }
-        if cursor.next_pair(backing)?.is_some() {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        if order.pair_count > PERSISTENT_FLAT_MAP_LIMIT {
+            let route = prepared_route.ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            pair_hashes.extend_from_slice(&route.pair_hashes);
+        } else {
+            let mut cursor = projection.cursor()?;
+            for _ in 0..order.pair_count {
+                let key = cursor
+                    .next_pair(backing)?
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .0;
+                let semantic_source = FragmentMapSemanticSource::new(
+                    building,
+                    self,
+                    &[],
+                    FragmentPlanRoot::Word(key),
+                )?;
+                let hash = exact_semantic_hash(&FixedMapKeyState, &semantic_source)?.0;
+                pair_hashes.push(hash);
+            }
+            if cursor.next_pair(backing)?.is_some() {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
         }
 
         let end = order
@@ -3158,6 +3259,7 @@ impl CanonicalFragmentMapSchedule {
             pair_hashes,
             semantic_order,
             loader_order,
+            hamt: prepared_route.map(|route| Arc::clone(&route.layout)),
         })
     }
 
@@ -3645,6 +3747,7 @@ struct FragmentMapScheduleView<'plan> {
     orders: &'plan [CanonicalFragmentMapOrder],
     pair_indices: &'plan [usize],
     loader_pair_indices: &'plan [usize],
+    route_layouts: Option<&'plan [Option<Arc<PreparedFragmentMapRoute>>]>,
 }
 
 #[derive(Clone, Copy)]
@@ -3662,6 +3765,7 @@ impl<'plan> FragmentMapScheduleView<'plan> {
             orders: &plan.orders,
             pair_indices: &plan.pair_indices,
             loader_pair_indices: &plan.loader_pair_indices,
+            route_layouts: Some(&plan.route_layouts),
         }
     }
 
@@ -3674,6 +3778,10 @@ impl<'plan> FragmentMapScheduleView<'plan> {
 
     fn order(&self, map: usize) -> Option<CanonicalFragmentMapOrder> {
         self.orders.get(map).copied()
+    }
+
+    fn route(&self, map: usize) -> Option<&PreparedFragmentMapRoute> {
+        self.route_layouts?.get(map)?.as_deref()
     }
 
     fn ordered_pair(
@@ -4102,6 +4210,16 @@ where
                     node.map_object(|object| FragmentPlanObject::OpaqueMap { map, object })
                 }));
         }
+        if let FragmentPlanObject::Map(map) = object
+            && let Some(route) = self.plan.route(map)
+        {
+            let count = self
+                .plan
+                .order(map)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                .pair_count;
+            return Ok(Some(route.layout.hash_root(object, count)));
+        }
         let Some(resolved) = self.raw_hash_root(object)? else {
             return Ok(None);
         };
@@ -4135,6 +4253,30 @@ where
                     value: self.opaque_value(map, value),
                 },
             });
+        }
+        if let FragmentPlanObject::Map(map) = node.object()
+            && let Some(route) = self.plan.route(map)
+        {
+            return match route.layout.hash_child(node, index)? {
+                HamtRouteHashChild::Node(child) => Ok(ResidentMapHashChild::Node(child)),
+                HamtRouteHashChild::Pair(physical) => {
+                    let object = *self
+                        .plan
+                        .maps
+                        .get(map)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    let (key, value) = self
+                        .owner
+                        .fragment_backing()?
+                        .structural_map_projection(object)?
+                        .pair(physical)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    Ok(ResidentMapHashChild::Entry {
+                        key: self.word_value(key)?,
+                        value: self.word_value(value)?,
+                    })
+                }
+            };
         }
         let resolved = self
             .raw_hash_root(node.object())?
@@ -4911,7 +5053,11 @@ impl<'source> PreparedSemanticSource<'source> {
     ) -> Result<SemanticObjectHeader<'source>, PersistentMapRejection> {
         match object {
             PreparedSemanticObject::Map(SemanticMapLocation::Store(store)) => {
-                let len = self.nested_order(store)?.len;
+                // Type and arity come from the immutable Store itself. A
+                // child Store can be hashed through its typed HAMT before
+                // its separate semantic field order is prepared.
+                self.require_available_store(store)?;
+                let len = self.nested_store_edge(store)?.store().len();
                 Ok(SemanticObjectHeader::Map {
                     pair_count: len,
                     field_count: len
@@ -7461,7 +7607,7 @@ impl Default for PersistentSemanticWorkspace {
             fragment_schedule_builder_peak: 0,
             retain_fragment_schedules: false,
             complete_literal_roots: false,
-            prepare_literal_routes: false,
+            prepare_literal_routes: true,
             pending_literal_overrides: Vec::new(),
             nested_stores: Vec::new(),
             nested_store_indices: SemanticTable::default(),
@@ -8845,17 +8991,12 @@ impl PersistentSemanticForest {
         root_refs.extend(roots.iter());
         let mut workspace = PersistentSemanticWorkspace {
             complete_literal_roots,
-            prepare_literal_routes: complete_literal_roots,
             ..PersistentSemanticWorkspace::default()
         };
         if let Some(stores) = module_literal_stores {
             workspace.prepare_module_literal_fragment_schedule(&root_refs, stores, Some(budget))?;
         }
         workspace.prepare_nested_maps(&root_refs, Some(budget))?;
-        // Nested ordering sees original Fragment keys until every newly built
-        // Store is prepared. Publishing raw overrides earlier can redirect a
-        // key through a Store whose nested order does not exist yet.
-        workspace.publish_literal_fragment_stores(Some(budget))?;
         let mut census_stack = Vec::new();
         preparation_scratch.reserve_vec(
             &mut census_stack,
@@ -9899,14 +10040,22 @@ impl PersistentSemanticWorkspace {
         let fragment = root
             .fragment_root()
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        // The schedule is postorder. A parent key can therefore contain a
+        // previously constructed child map, including one nested in a tuple.
+        // The temporary overrides serve only this preparation pass; ordinary
+        // nested ordering below still reads the original Fragment fields.
+        let mut compare_workspace = PersistentSemanticWorkspace {
+            prepare_literal_routes: false,
+            ..PersistentSemanticWorkspace::default()
+        };
         for position in 0..self.fragment_schedules[schedule].postorder.len() {
             let map = self.fragment_schedules[schedule].postorder[position];
             let locus = self.fragment_schedules[schedule].maps[map];
             let order = self.fragment_schedules[schedule]
                 .order(map)
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-            if (order.pair_count <= PERSISTENT_FLAT_MAP_LIMIT
-                && locus.shape() == FragmentObjectShape::FlatMap)
+            if order.pair_count <= PERSISTENT_FLAT_MAP_LIMIT
+                || locus.shape() == FragmentObjectShape::HamtMap
                 || self
                     .fragment_map_store_overrides
                     .contains_key(&(SemanticFragmentOwnerLocus(owner), locus))
@@ -9932,14 +10081,29 @@ impl PersistentSemanticWorkspace {
                     literal_fragment_child_root(fragment, value)?,
                 ));
             }
-            let store = build_immutable_literal_hamt_store(
+            let store = self.build_prepared_fragment_hamt_store(
                 fragment.vm().clone(),
                 fragment.fragment_identity(),
-                fragment.literal_area_roots().len(),
                 pairs,
+                &mut compare_workspace,
+                budget,
             )?;
             let edge = PersistentNestedStoreEdge::from_shared(store);
             let store = self.register_nested_edge(edge, budget)?;
+            Self::reserve_table(
+                &mut self.fragment_map_store_overrides,
+                1,
+                true,
+                "prepared Fragment child map routes",
+                budget,
+            )?;
+            if self
+                .fragment_map_store_overrides
+                .insert((SemanticFragmentOwnerLocus(owner), locus), store)
+                .is_some()
+            {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
             Self::reserve_vec(
                 &mut self.pending_literal_overrides,
                 1,
@@ -9950,7 +10114,64 @@ impl PersistentSemanticWorkspace {
             self.pending_literal_overrides
                 .push((SemanticFragmentOwnerLocus(owner), locus, store));
         }
+        for &(prepared_owner, locus, _) in &self.pending_literal_overrides {
+            if prepared_owner == SemanticFragmentOwnerLocus(owner) {
+                self.fragment_map_store_overrides
+                    .remove(&(prepared_owner, locus));
+            }
+        }
         Ok(())
+    }
+
+    fn build_prepared_fragment_hamt_store(
+        &mut self,
+        vm: VmIdentityDomain,
+        identity: UniqueFragmentIdentity,
+        pairs: Vec<(PersistentRoot, PersistentRoot)>,
+        compare_workspace: &mut PersistentSemanticWorkspace,
+        budget: Option<&SemanticWorkspaceBudget>,
+    ) -> Result<Arc<PersistentMapStore>, PersistentMapRejection> {
+        let mut rows = Vec::new();
+        Self::reserve_vec(
+            &mut rows,
+            pairs.len(),
+            true,
+            "prepared Fragment HAMT rows",
+            budget,
+        )?;
+        for (key, value) in pairs {
+            if !key.belongs_to_vm(&vm) || !value.belongs_to_vm(&vm) {
+                return Err(PersistentMapRejection::ForeignRoot);
+            }
+            for root in [&key, &value] {
+                if root
+                    .fragment_storage_identity()
+                    .is_some_and(|found| found != identity)
+                {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+            }
+            let mut tasks = std::mem::take(&mut self.prepared_hash_tasks);
+            let mut visits = std::mem::take(&mut self.prepared_hash_visits);
+            let result = (|| {
+                let source = self.prepared_source(&key)?;
+                Self::run_prepared_hash(&source, &mut tasks, &mut visits, true)
+            })();
+            tasks.clear();
+            visits.clear();
+            self.prepared_hash_tasks = tasks;
+            self.prepared_hash_visits = visits;
+            let (hash, work) = result?;
+            self.record(work)?;
+            rows.push(PreplannedRow::new(MapKeyHash64::from_raw(hash), key, value));
+        }
+        let map = OtpHamtMap::build_preplanned(rows, &PersistentSemantics, compare_workspace)
+            .map_err(|error| map_hamt_error(error.into_parts().0))?;
+        Ok(Arc::new(PersistentMapStore {
+            vm,
+            map,
+            order_lineage: PersistentMapOrderLineage::HamtDynamic,
+        }))
     }
 
     fn publish_literal_fragment_stores(
@@ -10762,6 +10983,7 @@ impl PersistentSemanticWorkspace {
         self.fragment_edge_indices.clear();
         self.fragment_owner_schedule_indices.clear();
         self.fragment_map_store_overrides.clear();
+        self.pending_literal_overrides.clear();
         self.fragment_edge_clone_operations = 0;
         self.fragment_edge_peak = 0;
         self.fragment_schedule_builder_peak = 0;
@@ -11189,7 +11411,7 @@ impl PersistentSemanticWorkspace {
                 len,
             });
         }
-        Ok(())
+        self.publish_literal_fragment_stores(budget)
     }
 
     fn compare_nested_locations(
@@ -12914,6 +13136,7 @@ impl OwnedSemanticMapOrderBuilder {
             orders: &self.orders,
             pair_indices: &self.pair_indices,
             loader_pair_indices: &self.loader_pair_indices,
+            route_layouts: None,
         })
     }
 
@@ -17368,6 +17591,7 @@ fn build_unreported_canonical_fragment_map_schedule(
             "Fragment map postorder box",
             planner_budget,
         )?,
+        route_layouts: Vec::new(),
         report: CanonicalFragmentMapScheduleReport::default(),
     };
     let mut current = ScheduleVec::new_in(allocator.clone());
@@ -17611,20 +17835,29 @@ pub(super) fn validate_fragment_copy_map_keys(
     Ok(())
 }
 
-/// Prepare the exact key routes needed to normalize one copied structural
-/// FlatMap whose pair count is above OTP's FlatMap limit.
-pub(super) fn prepare_fragment_copy_hamt_pairs(
+/// One checked map copy route. A large Flat source lends its actual HAMT
+/// layout to the output writer; a small HAMT source lends loader-ordered
+/// fields for a canonical Flat output.
+pub(super) struct PreparedFragmentCopyMapRoute {
+    pub(super) rows: Vec<(MapKeyHash64, FragmentStorageWord, FragmentStorageWord)>,
+    pub(super) layout: Option<Arc<HamtRouteLayout>>,
+}
+
+pub(super) fn prepare_fragment_copy_map_route(
     source: &FragmentHeapCopySource,
     map: ResolvedFragmentRoot,
-) -> Result<Vec<(MapKeyHash64, FragmentStorageWord, FragmentStorageWord)>, PersistentMapRejection> {
+) -> Result<PreparedFragmentCopyMapRoute, PersistentMapRejection> {
     let roots = [map];
-    let built = prepare_unreported_canonical_fragment_map_schedule(
+    let mut built = prepare_unreported_canonical_fragment_map_schedule(
         source,
         &roots,
         FragmentMapValidationPolicy::CopyMapKeys,
         None,
         true,
     )?;
+    built
+        .plan
+        .prepare_route_layouts(source, &built.opaque_maps)?;
     let schedule = &built.plan;
     let map_index = schedule
         .map_index(map)
@@ -17637,6 +17870,20 @@ pub(super) fn prepare_fragment_copy_hamt_pairs(
     if projection.pair_count() != order.pair_count {
         return Err(PersistentMapRejection::InvalidFragmentProjection);
     }
+    let large_flat =
+        map.shape() == FragmentObjectShape::FlatMap && order.pair_count > PERSISTENT_FLAT_MAP_LIMIT;
+    let small_hamt = map.shape() == FragmentObjectShape::HamtMap
+        && order.pair_count <= PERSISTENT_FLAT_MAP_LIMIT;
+    if !large_flat && !small_hamt {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    }
+    let route = schedule
+        .route_layouts
+        .get(map_index)
+        .and_then(Option::as_ref);
+    if large_flat && route.is_none() {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    }
 
     let mut pairs = Vec::new();
     pairs
@@ -17645,22 +17892,91 @@ pub(super) fn prepare_fragment_copy_hamt_pairs(
             stage: "copied structural HAMT key routes",
         })?;
     for ordinal in 0..order.pair_count {
-        // A large FlatMap is normalized into a HAMT, whose colliding entries
-        // use semantic key order rather than the source FlatMap's loader order.
-        let (key, value) = schedule.ordered_pair(source, map, ordinal)?;
-        let semantic_source = FragmentMapSemanticSource::new(
-            source,
-            schedule,
-            &built.opaque_maps,
-            FragmentPlanRoot::Word(key),
-        )?;
-        let hash = exact_semantic_hash(&FixedMapKeyState, &semantic_source)?.0;
+        let physical = if large_flat {
+            ordinal
+        } else {
+            *schedule
+                .loader_pair_indices
+                .get(order.order_start + ordinal)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+        };
+        let (key, value) = projection
+            .pair(physical)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let hash = if let Some(route) = route {
+            *route
+                .pair_hashes
+                .get(physical)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+        } else {
+            let semantic_source = FragmentMapSemanticSource::new(
+                source,
+                schedule,
+                &built.opaque_maps,
+                FragmentPlanRoot::Word(key),
+            )?;
+            exact_semantic_hash(&FixedMapKeyState, &semantic_source)?.0
+        };
         pairs.push((MapKeyHash64::from_raw(hash), key, value));
     }
     if pairs.len() != order.pair_count {
         return Err(PersistentMapRejection::InvalidFragmentProjection);
     }
-    Ok(pairs)
+    Ok(PreparedFragmentCopyMapRoute {
+        rows: pairs,
+        layout: route.map(|route| Arc::clone(&route.layout)),
+    })
+}
+
+pub(super) fn prepare_fragment_copy_hamt_pairs(
+    source: &FragmentHeapCopySource,
+    map: ResolvedFragmentRoot,
+) -> Result<Vec<(MapKeyHash64, FragmentStorageWord, FragmentStorageWord)>, PersistentMapRejection> {
+    let mut route = prepare_fragment_copy_map_route(source, map)?;
+    if route.layout.is_none() {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    }
+    // The existing writer still builds its own graph until it consumes the
+    // shared route. It expects semantic row order, not physical pair ordinals.
+    let backing = source.fragment_backing()?;
+    let projection = backing.structural_map_projection(map)?;
+    let mut ordered = Vec::new();
+    ordered
+        .try_reserve_exact(route.rows.len())
+        .map_err(|_| PersistentMapRejection::Storage {
+            stage: "copied structural HAMT semantic rows",
+        })?;
+    let built = prepare_unreported_canonical_fragment_map_schedule(
+        source,
+        &[map],
+        FragmentMapValidationPolicy::CopyMapKeys,
+        None,
+        true,
+    )?;
+    let schedule = &built.plan;
+    let map_index = schedule
+        .map_index(map)
+        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+    let order = schedule
+        .order(map_index)
+        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+    for ordinal in 0..order.pair_count {
+        let physical = *schedule
+            .pair_indices
+            .get(order.order_start + ordinal)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let (key, value) = projection
+            .pair(physical)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let (hash, _, _) = route
+            .rows
+            .get(physical)
+            .copied()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        ordered.push((hash, key, value));
+    }
+    route.rows.clear();
+    Ok(ordered)
 }
 
 pub(super) fn prepare_module_literal_fragment_map_schedule(
@@ -17680,11 +17996,13 @@ pub(super) fn prepare_module_literal_fragment_map_schedule(
                 .map_err(|_| PersistentMapRejection::InvalidFragmentRoot)?,
         );
     }
-    prepare_canonical_fragment_map_schedule(
+    let mut schedule = prepare_canonical_fragment_map_schedule(
         source,
         &roots,
         FragmentMapValidationPolicy::CopyMapKeys,
-    )
+    )?;
+    schedule.prepare_route_layouts(source, &[])?;
+    Ok(schedule)
 }
 
 pub(super) fn module_literal_fragment_persistent_root(

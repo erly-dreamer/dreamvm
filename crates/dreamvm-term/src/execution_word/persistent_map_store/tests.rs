@@ -9891,6 +9891,44 @@ fn persistent_map_fragment_maps_match_direct_nested_store() {
     assert!(duplicate_probe.upgrade().is_none());
 }
 
+#[test]
+fn large_raw_flat_map_nested_in_tuple_keeps_canonical_key_route() {
+    let domains = TestDomains::new();
+    let ordered = (0..40_i64).map(|key| (key, key * 10)).collect::<Vec<_>>();
+    let reversed = ordered.iter().copied().rev().collect::<Vec<_>>();
+    let (stored, stored_probe) =
+        domains.compound_with_flat_map(FragmentObjectShape::Tuple, &reversed);
+    let (query, query_probe) = domains.compound_with_flat_map(FragmentObjectShape::Tuple, &ordered);
+    let mut workspace = PersistentSemanticWorkspace::default();
+    assert_eq!(
+        workspace.compare_roots(&stored, &query).unwrap(),
+        Ordering::Equal
+    );
+    assert_eq!(
+        workspace.hash_root(&FixedMapKeyState, &stored).unwrap(),
+        workspace.hash_root(&FixedMapKeyState, &query).unwrap()
+    );
+    let store = PersistentMapStore::from_hamt_pairs_last_wins(
+        domains.vm.clone(),
+        vec![(stored, small(91))],
+    )
+    .unwrap();
+    assert_small(
+        store
+            .scope(&domains.vm)
+            .unwrap()
+            .get(&query)
+            .unwrap()
+            .0
+            .unwrap()
+            .value(),
+        91,
+    );
+    drop((query, store));
+    assert!(stored_probe.upgrade().is_none());
+    assert!(query_probe.upgrade().is_none());
+}
+
 fn assert_fragment_schedule_report_totals(workspace: &PersistentSemanticWorkspace) {
     let reports = workspace
         .fragment_schedules
