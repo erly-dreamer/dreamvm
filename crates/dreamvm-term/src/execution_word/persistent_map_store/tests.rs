@@ -10001,6 +10001,51 @@ fn prepared_raw_flat_hamt_store_shares_the_operation_payload_budget() {
     assert!(probe.upgrade().is_none());
 }
 
+#[test]
+fn prepared_store_bulk_comparisons_release_discarded_fragment_plans() {
+    let domains = TestDomains::new();
+    let (left, left_probe) =
+        domains.compound_with_flat_map(FragmentObjectShape::Tuple, &[(1, 10), (2, 20)]);
+    let (right, right_probe) =
+        domains.compound_with_flat_map(FragmentObjectShape::Tuple, &[(2, 20), (1, 10)]);
+    let (plain, plain_probe) = domains.tuple_of_smalls(&[1, 2, 3]);
+    let budget = SemanticWorkspaceBudget::new(MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES);
+    let semantics = PreparedFragmentStoreSemantics {
+        budget: Some(&budget),
+    };
+    let mut workspace = PersistentSemanticWorkspace {
+        prepare_fragment_routes: false,
+        ..PersistentSemanticWorkspace::default()
+    };
+    assert_eq!(
+        semantics.compare(&left, &right, &mut workspace).unwrap(),
+        Ordering::Equal
+    );
+    assert!(semantics.strict_eq(&left, &right, &mut workspace).unwrap());
+    assert!(semantics.strict_eq(&plain, &plain, &mut workspace).unwrap());
+    let retained = budget.live_known_payload_bytes.get();
+    let admitted_peak = budget.peak_known_payload_bytes.get();
+    assert!(retained > 0);
+    assert!(admitted_peak >= retained);
+    assert_eq!(workspace.fragment_schedule_report_totals.0, 0);
+
+    for _ in 0..32 {
+        assert_eq!(
+            semantics.compare(&left, &right, &mut workspace).unwrap(),
+            Ordering::Equal
+        );
+        assert!(semantics.strict_eq(&left, &right, &mut workspace).unwrap());
+        assert!(semantics.strict_eq(&plain, &plain, &mut workspace).unwrap());
+        assert_eq!(budget.live_known_payload_bytes.get(), retained);
+        assert_eq!(workspace.fragment_schedule_report_totals.0, 0);
+    }
+    assert_eq!(budget.peak_known_payload_bytes.get(), admitted_peak);
+    drop((semantics, workspace, left, right, plain));
+    assert!(left_probe.upgrade().is_none());
+    assert!(right_probe.upgrade().is_none());
+    assert!(plain_probe.upgrade().is_none());
+}
+
 fn assert_fragment_schedule_report_totals(workspace: &PersistentSemanticWorkspace) {
     let reports = workspace
         .fragment_schedules

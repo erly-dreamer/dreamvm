@@ -10124,6 +10124,15 @@ impl PersistentSemanticWorkspace {
                 budget,
             )?;
             let schedule = if plan.report.map_count == 0 {
+                // The planner retained this payload for its returned plan,
+                // but no map schedule is kept for this Fragment owner.
+                drop(plan);
+                if let Some(budget) = budget {
+                    budget.release_known_payload_bytes(
+                        usize::try_from(report.retained_known_payload_bytes)
+                            .map_err(|_| PersistentMapRejection::CounterOverflow)?,
+                    )?;
+                }
                 None
             } else {
                 Self::reserve_vec(
@@ -12155,7 +12164,7 @@ impl KeySemantics<PersistentRoot> for PreparedFragmentStoreSemantics<'_> {
             workspace.record(work)?;
             Ok(equal)
         })();
-        let finish = workspace.finish_nested_operation();
+        let finish = self.finish_comparison(workspace);
         match result {
             Err(error) => Err(error),
             Ok(equal) => finish.map(|()| equal),
@@ -12171,11 +12180,29 @@ impl KeySemantics<PersistentRoot> for PreparedFragmentStoreSemantics<'_> {
         let result = workspace
             .prepare_nested_maps(&[left, right], self.budget)
             .and_then(|()| workspace.compare_prepared_roots(left, right, self.budget));
-        let finish = workspace.finish_nested_operation();
+        let finish = self.finish_comparison(workspace);
         match result {
             Err(error) => Err(error),
             Ok(ordering) => finish.map(|()| ordering),
         }
+    }
+}
+
+impl PreparedFragmentStoreSemantics<'_> {
+    fn finish_comparison(
+        &self,
+        workspace: &mut PersistentSemanticWorkspace,
+    ) -> Result<(), PersistentMapRejection> {
+        // Each comparison keeps its vectors for reuse, but clears the plans
+        // and their boxed payload. Release only those discarded plan bytes.
+        let released = workspace.fragment_schedule_report_totals.0;
+        let finish = workspace.finish_nested_operation();
+        if let Some(budget) = self.budget {
+            budget.release_known_payload_bytes(
+                usize::try_from(released).map_err(|_| PersistentMapRejection::CounterOverflow)?,
+            )?;
+        }
+        finish
     }
 }
 
