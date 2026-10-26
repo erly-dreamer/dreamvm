@@ -2909,97 +2909,95 @@ impl RegionSetOwner {
             ),
             _ => return Err(RegionSetMapUpdatePointRejection::RouteChanged),
         };
-        if let DirectHamtPointChange::Remove { candidate } = change {
-            if new_pair_count <= PERSISTENT_FLAT_MAP_LIMIT {
-                // The boundary is small and fixed. Enumerate from the typed
-                // public head, then use the ordinary Flat writer and its
-                // existing failure/publication path.
-                let removed_key = route
-                    .candidate_key(&source, candidate)
-                    .map_err(map_map_update_point_relocation_rejection)?;
-                let mut cursor = DirectHamtPairCursor::new(pair_count);
-                let mut pairs = Vec::new();
-                pairs
-                    .try_reserve_exact(pair_count)
-                    .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
-                while let Some(pair) = cursor
-                    .next_pair(&source, root)
-                    .map_err(map_map_update_point_relocation_rejection)?
-                {
-                    pairs.push(pair);
-                }
-                for next in 1..pairs.len() {
-                    let mut at = next;
-                    while at > 0 {
-                        let left_word = pairs[at - 1][0];
-                        let right_word = pairs[at][0];
-                        let order = if left_word
+        if let DirectHamtPointChange::Remove { candidate } = change
+            && new_pair_count <= PERSISTENT_FLAT_MAP_LIMIT
+        {
+            // The boundary is small and fixed. Enumerate from the typed
+            // public head, then use the ordinary Flat writer and its
+            // existing failure/publication path.
+            let removed_key = route
+                .candidate_key(&source, candidate)
+                .map_err(map_map_update_point_relocation_rejection)?;
+            let mut cursor = DirectHamtPairCursor::new(pair_count);
+            let mut pairs = Vec::new();
+            pairs
+                .try_reserve_exact(pair_count)
+                .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
+            while let Some(pair) = cursor
+                .next_pair(&source, root)
+                .map_err(map_map_update_point_relocation_rejection)?
+            {
+                pairs.push(pair);
+            }
+            for next in 1..pairs.len() {
+                let mut at = next;
+                while at > 0 {
+                    let left_word = pairs[at - 1][0];
+                    let right_word = pairs[at][0];
+                    let order = if left_word
+                        .decode()
+                        .is_ok_and(|value| matches!(value, DecodedExecutionWord::Atom(_)))
+                        && right_word
                             .decode()
                             .is_ok_and(|value| matches!(value, DecodedExecutionWord::Atom(_)))
-                            && right_word
-                                .decode()
-                                .is_ok_and(|value| matches!(value, DecodedExecutionWord::Atom(_)))
-                        {
-                            left_word.raw().cmp(&right_word.raw())
-                        } else {
-                            let left = LiveRegionSemanticSource::from_open_source(
-                                self, &source, left_word,
-                            )
-                            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
-                            let right = LiveRegionSemanticSource::from_open_source(
-                                self, &source, right_word,
-                            )
-                            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
-                            let operation = PreparedSemanticOperation::try_prepare_with_limit(
-                                |_| Ok((left, right)),
-                                MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
-                            )
-                            .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
-                            semantic_compare_prepared_operation(&operation)
-                                .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?
-                                .0
-                        };
-                        if order != Ordering::Greater {
-                            break;
-                        }
-                        pairs.swap(at - 1, at);
-                        at -= 1;
+                    {
+                        left_word.raw().cmp(&right_word.raw())
+                    } else {
+                        let left =
+                            LiveRegionSemanticSource::from_open_source(self, &source, left_word)
+                                .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
+                        let right =
+                            LiveRegionSemanticSource::from_open_source(self, &source, right_word)
+                                .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
+                        let operation = PreparedSemanticOperation::try_prepare_with_limit(
+                            |_| Ok((left, right)),
+                            MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+                        )
+                        .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
+                        semantic_compare_prepared_operation(&operation)
+                            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?
+                            .0
+                    };
+                    if order != Ordering::Greater {
+                        break;
                     }
+                    pairs.swap(at - 1, at);
+                    at -= 1;
                 }
-                let removed = pairs
-                    .iter()
-                    .position(|pair| pair[0] == removed_key)
-                    .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?;
-                let mut keys = Vec::new();
-                let mut values = Vec::new();
-                keys.try_reserve_exact(pair_count)
-                    .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
-                values
-                    .try_reserve_exact(pair_count)
-                    .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
-                for [key, value] in pairs {
-                    keys.push(key);
-                    values.push(value);
-                }
-                return self.prepare_direct_flat_map_update_point_candidate(
-                    lease,
-                    existing_roots,
-                    receipt,
-                    DirectFlatMapUpdateView {
-                        source_word: current_map,
-                        pair_count,
-                        keys_tuple: None,
-                        descriptor_reference: None,
-                        source_hamt: true,
-                        membership_physical_pair: Some(removed),
-                        keys,
-                        values,
-                    },
-                    baseline,
-                    faults,
-                    root_coverage,
-                );
             }
+            let removed = pairs
+                .iter()
+                .position(|pair| pair[0] == removed_key)
+                .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?;
+            let mut keys = Vec::new();
+            let mut values = Vec::new();
+            keys.try_reserve_exact(pair_count)
+                .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
+            values
+                .try_reserve_exact(pair_count)
+                .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
+            for [key, value] in pairs {
+                keys.push(key);
+                values.push(value);
+            }
+            return self.prepare_direct_flat_map_update_point_candidate(
+                lease,
+                existing_roots,
+                receipt,
+                DirectFlatMapUpdateView {
+                    source_word: current_map,
+                    pair_count,
+                    keys_tuple: None,
+                    descriptor_reference: None,
+                    source_hamt: true,
+                    membership_physical_pair: Some(removed),
+                    keys,
+                    values,
+                },
+                baseline,
+                faults,
+                root_coverage,
+            );
         }
         if !matches!(root_coverage, MapUpdatePointRootCoverage::Complete) && baseline.is_none() {
             return Ok(PreparedRegionSetMapUpdatePoint::NeedsInventory);

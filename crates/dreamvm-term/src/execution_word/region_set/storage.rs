@@ -20545,12 +20545,12 @@ fn initialize_multi_fragment_starts(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
     plans: &[FragmentCopyPlan],
-    additional_starts: &[DirectStartShape],
-    additional_private_starts: &[usize],
+    additional_starts: (&[DirectStartShape], &[usize]),
     young_capacity: usize,
     young_len: usize,
     copy_faults: &FragmentHeapCopyFaultSelector,
 ) -> Result<(), FragmentHeapCopyRejection> {
+    let (additional_starts, additional_private_starts) = additional_starts;
     let first_imported_byte = source.descriptor.young_len / STARTS_PER_BYTE;
     let imported_end_byte = young_len
         .checked_add(STARTS_PER_BYTE - 1)

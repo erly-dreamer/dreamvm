@@ -1509,14 +1509,21 @@ fn projected_map_checks_fixed_keys_before_values_and_preserves_refusal_order() {
         let TermBuildValue::Node(node) = &builder.values[map.value] else {
             panic!("projected map retains the ordinary node recipe");
         };
-        let TermBuildNode::FlatMap {
-            pair_count,
-            children,
-        } = &builder.nodes[*node]
-        else {
-            panic!("flat-map node");
+        let children = match &builder.nodes[*node] {
+            TermBuildNode::FlatMap {
+                pair_count,
+                children,
+            } => {
+                assert!(count <= PERSISTENT_FLAT_MAP_LIMIT);
+                assert_eq!(*pair_count, count);
+                children
+            }
+            TermBuildNode::HamtMap { children, .. } => {
+                assert!(count > PERSISTENT_FLAT_MAP_LIMIT);
+                children
+            }
+            _ => panic!("a projected map retains its canonical map node"),
         };
-        assert_eq!(*pair_count, count);
         assert_eq!(children.len(), count * 2);
         for (pair, stored) in pairs.iter().zip(children.chunks_exact(2)) {
             let TermBuildValue::Atom(key) = &builder.values[stored[0]] else {

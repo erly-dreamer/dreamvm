@@ -5156,14 +5156,19 @@ fn canonical_large_map_build_hashes_nested_keys_through_its_output_routes() {
     )
     .unwrap();
     let copied = receiver
-        .try_copy_resident_graph_from(
+        .with_prepared_resident_message_copy(
             &owner,
             &domain.lease,
             &[commit.exported_root],
             RegionSetFragmentInstallVHeapBase::default(),
+            None,
+            |loan| {
+                loan.expect("the receiver has room for the actual HAMT message graph")
+                    .commit()
+                    .unwrap()
+            },
         )
-        .unwrap()
-        .expect("the receiver has room for the actual HAMT output graph");
+        .unwrap();
     assert_eq!(owner_projection_state(&owner), before_copy);
     assert_eq!(
         receiver

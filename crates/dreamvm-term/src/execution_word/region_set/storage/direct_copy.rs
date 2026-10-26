@@ -260,8 +260,6 @@ pub(super) fn push_message_copy_child(
 
 fn expand_direct_map(
     source: &LiveB5Source<'_>,
-    reader: &RegionSetTermReadLoan<'_>,
-    word: ExecutionWord,
     space: DirectSpace,
     start: usize,
     reuse_literal: bool,
@@ -284,16 +282,6 @@ fn expand_direct_map(
         | DirectMapAllocationKind::Leaf
         | DirectMapAllocationKind::Collision { .. } => return Ok(None),
     };
-    if pair_count > PERSISTENT_FLAT_MAP_LIMIT {
-        return super::message_flat_map::expand_flat_map(
-            reader,
-            word,
-            allocator,
-            values,
-            work,
-            reuse_literal,
-        );
-    }
     let child_count = pair_count
         .checked_mul(2)
         .ok_or(RegionSetTermBuildRejection::Capacity)?;
@@ -966,18 +954,30 @@ fn expand_message_graph(
                     if map.is_private() {
                         return Err(invalid());
                     }
-                    let Some(node) = expand_direct_map(
-                        source,
-                        reader,
-                        word,
-                        space,
-                        index,
-                        reuse_literal,
-                        &allocator,
-                        &mut values,
-                        &mut work,
-                    )?
-                    else {
+                    let large = matches!(map.kind(),
+                        DirectMapAllocationKind::FlatMap { pair_count } if pair_count > PERSISTENT_FLAT_MAP_LIMIT)
+                        || matches!(map.kind(), DirectMapAllocationKind::HamtHead { map_size, .. } if map_size > PERSISTENT_FLAT_MAP_LIMIT);
+                    let node = if large {
+                        super::message_flat_map::expand_flat_map(
+                            reader,
+                            word,
+                            &allocator,
+                            &mut values,
+                            &mut work,
+                            reuse_literal,
+                        )?
+                    } else {
+                        expand_direct_map(
+                            source,
+                            space,
+                            index,
+                            reuse_literal,
+                            &allocator,
+                            &mut values,
+                            &mut work,
+                        )?
+                    };
+                    let Some(node) = node else {
                         return Ok(MessageExpansion::Unsupported);
                     };
                     node

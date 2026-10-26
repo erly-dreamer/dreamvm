@@ -2169,15 +2169,15 @@ impl<'build> TermBuilder<'build> {
         })
     }
 
-    /// Stage one canonical flat map from destination-ordered resident roots.
+    /// Stage one canonical map from destination-ordered resident roots.
     ///
     /// The caller must have compared the key roots under this destination's
     /// exact BEAM term order, removed duplicates with the last source value
     /// winning, and retained the complete root cohort through installation.
-    /// This narrow small-map constructor performs no owner-free key comparison;
-    /// it seals the already verified order into the enclosing atomic build.
-    /// Larger maps use the destination's ordered HAMT installer, which retains
-    /// its owner-qualified key hashes.
+    /// This constructor performs no owner-free key comparison. Large maps
+    /// require closed built keys so their routes can be prepared here. Large
+    /// maps containing resident keys use the destination's ordered HAMT
+    /// installer, which retains their owner-qualified hashes.
     ///
     /// # Errors
     ///
@@ -2187,11 +2187,6 @@ impl<'build> TermBuilder<'build> {
         &mut self,
         pairs: &[(BuiltTerm<'build>, BuiltTerm<'build>)],
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        // Larger owner-qualified root maps use the destination's existing
-        // ordered HAMT installer, which retains key hashes and their owner.
-        if pairs.len() > PERSISTENT_FLAT_MAP_LIMIT {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-        }
         let child_count = pairs
             .len()
             .checked_mul(2)
@@ -2207,20 +2202,15 @@ impl<'build> TermBuilder<'build> {
             children.push(self.validate_value(key)?);
             children.push(self.validate_value(value)?);
         }
-        let children = finish_exact_build_box(children, child_count)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        self.nodes
-            .try_reserve(1)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        self.values
-            .try_reserve(1)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        let node = self.nodes.len();
-        self.nodes.push(TermBuildNode::FlatMap {
-            pair_count: pairs.len(),
+        self.canonical_map_from_prepared_children(
             children,
-        });
-        self.push_value(TermBuildValue::Node(node))
+            CanonicalMapBuildBudget::new(
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+            ),
+        )
     }
 
     /// Stage one canonical map with strictly ordered canonical atom keys.
@@ -2228,8 +2218,8 @@ impl<'build> TermBuilder<'build> {
     /// This bounded constructor admits the atom-keyed map family needed by
     /// resident native results. Keys must be unique and already follow the
     /// BEAM total-term order. Validating their canonical identities before
-    /// destination resolution preserves unique lexical input. Preparation
-    /// reorders the resolved pairs into VM atom-registry order before claiming
+    /// destination resolution preserves unique lexical input. Small-map
+    /// preparation reorders the resolved pairs into VM atom-registry order before claiming
     /// [`FlatMapPhysicalOrder::CanonicalAtBuild`], matching loaded and detached
     /// runtime maps without exposing execution words to the caller.
     ///
@@ -3689,7 +3679,7 @@ pub(super) struct SelectedTermBuildMapSort {
     scratch: BuildVec<usize>,
     comparisons: usize,
     pair_cursor: OwnedSemanticPairCursor<usize>,
-    map_route: Option<TermBuildMapRoutePreparation>,
+    map_route: Option<ControlBox<TermBuildMapRoutePreparation, OriginAllocator>>,
     pub(super) phase: SelectedTermBuildMapPhase,
 }
 
@@ -4062,8 +4052,13 @@ impl SelectedTermBuildMapSort {
                                 builder.canonical_map_from_routed_children(children, None)?;
                             return Ok((Some(value), work.max(1)));
                         }
-                        self.map_route =
-                            Some(TermBuildMapRoutePreparation::new(unique, self.budget)?);
+                        self.map_route = Some(
+                            ControlBox::try_new_in(
+                                TermBuildMapRoutePreparation::new(unique, self.budget)?,
+                                self.pairs.allocator().clone(),
+                            )
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+                        );
                         self.phase = SelectedTermBuildMapPhase::Hash { children };
                     } else {
                         self.phase = SelectedTermBuildMapPhase::Children {
@@ -4785,6 +4780,17 @@ impl Default for SelectedTermBuildSession {
     }
 }
 
+fn map_term_build_hamt_layout_rejection(
+    rejection: super::super::super::hamt_layout::HamtLayoutRejection,
+) -> RegionSetTermBuildRejection {
+    use super::super::super::hamt_layout::HamtLayoutRejection;
+    match rejection {
+        HamtLayoutRejection::Allocation => RegionSetTermBuildRejection::Allocation,
+        HamtLayoutRejection::Capacity => RegionSetTermBuildRejection::Capacity,
+        HamtLayoutRejection::InvalidInput => RegionSetTermBuildRejection::InvalidBuiltTerm,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::map_census_consumer::map_census_consumer;
@@ -5257,16 +5263,5 @@ mod tests {
         .unwrap();
         census.key_work = usize::MAX;
         assert_eq!(census.charge(1), Err(RegionSetTermBuildRejection::Capacity));
-    }
-}
-
-fn map_term_build_hamt_layout_rejection(
-    rejection: super::super::super::hamt_layout::HamtLayoutRejection,
-) -> RegionSetTermBuildRejection {
-    use super::super::super::hamt_layout::HamtLayoutRejection;
-    match rejection {
-        HamtLayoutRejection::Allocation => RegionSetTermBuildRejection::Allocation,
-        HamtLayoutRejection::Capacity => RegionSetTermBuildRejection::Capacity,
-        HamtLayoutRejection::InvalidInput => RegionSetTermBuildRejection::InvalidBuiltTerm,
     }
 }
