@@ -2277,10 +2277,12 @@ impl HostAttachmentStore {
             };
             let DriveOutcome {
                 messages,
+                detach_work_performed,
                 receive_trace,
                 stop,
             } = outcome;
             observe(host.type_name(), messages, started.elapsed());
+            progressed |= detach_work_performed != 0;
             match stop {
                 SelectedRustProcessDriveStop::ReceiveTracePending => {
                     let trace = receive_trace
@@ -2306,7 +2308,7 @@ impl HostAttachmentStore {
                     // rather than the capacity-refusal backoff.
                     progressed |= matches!(
                         rejection,
-                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. }
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending
                     );
                     retry = true;
                 }
@@ -2440,6 +2442,7 @@ mod selected_tests {
     fn drive_outcome() -> DriveOutcome {
         DriveOutcome {
             messages: 1,
+            detach_work_performed: 0,
             receive_trace: None,
             stop: SelectedRustProcessDriveStop::MessageDispatched,
         }

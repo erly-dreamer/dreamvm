@@ -2123,27 +2123,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                 );
                 let retry = match progress {
-                    Ok(Ok(DetachOutcome::Retry { work_charged })) => {
-                        task.interp
-                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                        true
-                    }
-                    Ok(Ok(DetachOutcome::SourcesReady { work_charged })) => {
-                        task.interp
-                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                        false
-                    }
+                    Ok(Ok(DetachOutcome::Retry { work_performed: _ })) => true,
+                    Ok(Ok(DetachOutcome::SourcesReady { work_performed: _ })) => false,
                     Ok(Err(DetachFailure::Request(failure))) => {
+                        task.interp.cancel_direct_port_source();
+                        return Err(failure);
+                    }
+                    Ok(Err(DetachFailure::RequestAfterWork {
+                        failure,
+                        work_performed: _,
+                    })) => {
                         task.interp.cancel_direct_port_source();
                         return Err(failure);
                     }
                     Ok(Err(DetachFailure::Source {
                         failure,
-                        work_charged,
+                        work_performed: _,
                         retry_safe,
                     })) => {
-                        task.interp
-                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                         if !retry_safe {
                             let _ = failure;
                             task.interp.cancel_direct_port_source();

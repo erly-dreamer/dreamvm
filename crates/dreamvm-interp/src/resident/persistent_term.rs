@@ -340,6 +340,7 @@ impl ProcessImpl {
         let Some(roots) = self.x_regs.get(..source_count) else {
             return Err(ResidentPersistentTermFailure::StaleRequest);
         };
+        let roots = roots.to_vec();
         let detach = if matches!(
             request.operation,
             ResidentPersistentTermOperation::Put | ResidentPersistentTermOperation::PutNew

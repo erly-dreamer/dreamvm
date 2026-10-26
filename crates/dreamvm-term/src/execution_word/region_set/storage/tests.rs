@@ -6119,79 +6119,42 @@ fn assert_restored_batch(
     ));
 }
 
-fn hybrid_detach_fixture(domain: &Domain) -> (RegionSetOwner, ExecutionWord) {
-    let base = Arc::new(
-        PersistentMapStore::from_hamt_pairs_last_wins(
-            domain.vm.clone(),
-            vec![(persistent_small(2), persistent_small(20))],
-        )
-        .unwrap(),
-    );
-    let overlay_hash = base.map_update_hash_for_test(&persistent_small(1)).unwrap();
+fn direct_detach_fixture(domain: &Domain) -> (RegionSetOwner, ExecutionWord) {
     let owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
-            young: FreshDirectInput::empty(),
+            young: direct_input(4, DirectStartShape::Boxed),
             old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
-                ResidentMapOriginDescriptor::new([
-                    ExecutionWord::small(1).unwrap(),
-                    ExecutionWord::small(99).unwrap(),
-                ]),
-            ))]
-            .into_boxed_slice(),
-            hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
-                base,
-                1,
-                1,
-                overlay_hash,
-            )]
-            .into_boxed_slice(),
-            descriptor_capacity: 2,
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 0,
         },
     )
     .unwrap();
-    (owner, external_word(2))
+    let root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    (owner, root)
 }
 
 /// Advance a detach session one bounded step; false once it is Ready.
 fn step_fragment_detach_session_for_test(
-    owner: &mut RegionSetOwner,
+    owner: &RegionSetOwner,
     lease: &SchedulerTermLease,
     session: &mut RegionSetFragmentDetachSession,
 ) -> bool {
     match owner
         .advance_fragment_root_batch_detach(lease, session)
-        .unwrap()
+        .result
     {
-        RegionSetFragmentDetachProgress::Pending { .. } => {}
-        RegionSetFragmentDetachProgress::NeedCapacity { need, .. } => owner
-            .try_reserve_fragment_root_batch_detach_capacity(session, need)
-            .unwrap(),
-        RegionSetFragmentDetachProgress::NeedResidentSemanticRoot {
-            need,
-            placeholder_prepared: false,
-            ..
-        } => owner
-            .prepare_fragment_root_batch_detach_semantic_root(session, &need)
-            .unwrap(),
-        RegionSetFragmentDetachProgress::NeedResidentSemanticRoot {
-            need,
-            placeholder_prepared: true,
-            ..
-        } => owner
-            .fulfill_fragment_root_batch_detach_semantic_root(lease, session, &need)
-            .unwrap(),
-        RegionSetFragmentDetachProgress::Ready { .. } => return false,
-        RegionSetFragmentDetachProgress::NeedEntryAllocation { .. } => {
-            panic!("the fixture never exhausts entry allocation")
-        }
+        Ok(RegionSetFragmentDetachProgress::Pending) => true,
+        Ok(RegionSetFragmentDetachProgress::Ready) => false,
+        Err(rejection) => panic!("direct detach failed: {rejection:?}"),
     }
-    true
 }
 
 fn start_midway_detach_session(
-    owner: &mut RegionSetOwner,
+    owner: &RegionSetOwner,
     lease: &SchedulerTermLease,
     root: ExecutionWord,
 ) -> RegionSetFragmentDetachSession {
@@ -6199,14 +6162,11 @@ fn start_midway_detach_session(
         .start_fragment_root_batch_detach(lease, vec![root])
         .unwrap();
     for _ in 0..16_384 {
-        if let Some(current) = session.hybrid.current.as_mut() {
-            // Give the suspended candidate workspace a resident pin to carry.
-            current.workspace.semantic.get_map_elements = Some(custody_selection(
-                owner,
-                lease,
-                root,
-                &ModuleLiteralSourceQualification::new(),
-            ));
+        if session
+            .traversal
+            .as_ref()
+            .is_some_and(|traversal| traversal.root_cursor == 1 && !traversal.work.is_empty())
+        {
             return session;
         }
         assert!(step_fragment_detach_session_for_test(
@@ -6215,15 +6175,15 @@ fn start_midway_detach_session(
             &mut session
         ));
     }
-    panic!("the fixture never reached a Hybrid map in progress");
+    panic!("the direct root has no bounded child work");
 }
 
 fn detach_progress_marker(session: &RegionSetFragmentDetachSession) -> (usize, usize, usize) {
-    let current = session.hybrid.current.as_ref().unwrap();
+    let traversal = session.traversal.as_ref();
     (
-        session.hybrid.cursor,
-        current.hybrid_ordinal,
-        current.position,
+        traversal.map_or(0, |traversal| traversal.root_cursor),
+        traversal.map_or(0, |traversal| traversal.nodes.len()),
+        traversal.map_or(0, |traversal| traversal.work.len()),
     )
 }
 
@@ -7113,97 +7073,21 @@ fn finish_resident_snapshot_entry_for_test(
 }
 
 fn finish_fragment_detach_session_for_test(
-    owner: &mut RegionSetOwner,
+    owner: &RegionSetOwner,
     lease: &SchedulerTermLease,
     session: &mut RegionSetFragmentDetachSession,
 ) {
     for _ in 0..16_384 {
-        let progress = owner
+        match owner
             .advance_fragment_root_batch_detach(lease, session)
-            .unwrap_or_else(|rejection| {
-                panic!(
-                    "detach failed at cursor {}, current {:?}: {rejection:?}",
-                    session.hybrid.cursor,
-                    session.hybrid.current.as_ref().map(|current| (
-                        current.hybrid_ordinal,
-                        current.position,
-                        current.semantic_roots.len(),
-                        current.entry.is_some(),
-                    )),
-                )
-            });
-        match progress {
-            RegionSetFragmentDetachProgress::Pending {
-                work_charged: 0 | 1,
-            } => {}
-            RegionSetFragmentDetachProgress::NeedCapacity {
-                work_charged: 0,
-                need,
-            } => owner
-                .try_reserve_fragment_root_batch_detach_capacity(session, need)
-                .unwrap(),
-            RegionSetFragmentDetachProgress::NeedResidentSemanticRoot {
-                work_charged: 0,
-                need,
-                placeholder_prepared: false,
-            } => owner
-                .prepare_fragment_root_batch_detach_semantic_root(session, &need)
-                .unwrap(),
-            RegionSetFragmentDetachProgress::NeedResidentSemanticRoot {
-                work_charged: 0,
-                need,
-                placeholder_prepared: true,
-            } => owner
-                .fulfill_fragment_root_batch_detach_semantic_root(lease, session, &need)
-                .unwrap(),
-            RegionSetFragmentDetachProgress::Ready { work_charged: 0 } => return,
-            _ => panic!("detach session returned an unexpected progress shape"),
+            .result
+        {
+            Ok(RegionSetFragmentDetachProgress::Pending) => {}
+            Ok(RegionSetFragmentDetachProgress::Ready) => return,
+            Err(rejection) => panic!("direct detach failed: {rejection:?}"),
         }
     }
     panic!("detach session did not remain bounded");
-}
-
-fn detached_store_small_pairs(store: &PersistentMapStore) -> Vec<(i64, i64)> {
-    let mut pairs = store
-        .persistent_term_snapshot()
-        .unwrap()
-        .into_iter()
-        .map(|(key, value)| {
-            let PersistentMapPairRoot::Inline(key) = key else {
-                panic!("test key must remain a portable small")
-            };
-            let PersistentMapPairRoot::Inline(value) = value else {
-                panic!("test value must remain a portable small")
-            };
-            (key.as_small().unwrap(), value.as_small().unwrap())
-        })
-        .collect::<Vec<_>>();
-    pairs.sort_unstable();
-    pairs
-}
-
-fn compact_fragment_detach_session_for_test(
-    owner: &mut RegionSetOwner,
-    lease: &SchedulerTermLease,
-    session: &mut RegionSetFragmentDetachSession,
-) {
-    let mut roots = Vec::new();
-    roots.try_reserve_exact(session.root_count()).unwrap();
-    session.visit_roots_mut(|root| roots.push(*root));
-    assert_eq!(roots.len(), session.root_count());
-    owner
-        .compact_stopped_roots(lease, RegionSetCollectionKind::Full, &mut roots)
-        .unwrap();
-    let mut rewritten = roots.into_iter();
-    session.visit_roots_mut(|root| {
-        *root = rewritten
-            .next()
-            .expect("collection rewrites every session root");
-    });
-    assert!(rewritten.next().is_none());
-    owner
-        .refresh_fragment_root_batch_detach_after_collection(lease, session)
-        .unwrap();
 }
 
 #[test]

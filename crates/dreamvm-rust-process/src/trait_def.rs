@@ -86,9 +86,8 @@ pub trait RustProcess: Send + Sync + 'static {
         &mut self,
         residents: &mut dreamvm_process::ResidentOps<'_, '_>,
         pid: &dreamvm_term::Pid,
-    ) -> Result<
+    ) -> dreamvm_process::ResidentNativeMailboxTakeOutcome<
         Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,
-        dreamvm_process::ResidentNativeMailboxTakeFailure,
     > {
         crate::take_native_message_with_residents(residents, pid)
     }

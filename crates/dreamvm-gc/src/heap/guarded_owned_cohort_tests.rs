@@ -73,16 +73,20 @@ fn persistent_write_detach_keeps_inline_and_literal_roles_in_order() {
         };
         let detached = heap.with_term_scope(|mut scope| {
             let mut session = scope
-                .start_persistent_term_write_cohort_detach(&lease, &roots)
+                .start_persistent_term_write_cohort_detach(&lease, roots.to_vec())
                 .unwrap();
-            assert!(matches!(
-                scope
-                    .advance_owned_term_cohort_detach(&lease, &mut session)
-                    .unwrap(),
-                ProcessOwnedTermCohortDetachProgress::Ready { .. }
-            ));
+            loop {
+                let step = scope.advance_owned_term_cohort_detach(&lease, &mut session);
+                match step.result.unwrap() {
+                    ProcessOwnedTermCohortDetachProgress::Pending => {
+                        assert!(step.work_performed > 0);
+                    }
+                    ProcessOwnedTermCohortDetachProgress::Ready => break,
+                }
+            }
             scope
                 .finish_owned_term_cohort_detach(&lease, session)
+                .result
                 .unwrap()
         });
         let mut target = ProcessHeap::new_in_term_domain(&lease).unwrap();

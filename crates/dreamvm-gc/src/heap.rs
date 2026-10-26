@@ -68,7 +68,6 @@ pub use owner_transfer::{
     ProcessOwnedTermCohortDetachSessionOwnerTransferStorage,
 };
 mod scope_build;
-use scope_build::CohortRootProjection;
 pub use scope_build::{
     OffVmOwnedTermBuildFailure, OffVmQualifiedOwnedTermBuildFailure,
     OffVmRecoverableOwnedTermBuildFailure, PreparedProcessRegionConsBuild,
@@ -103,10 +102,10 @@ pub use scope_detach::{
     ProcessDetachedTermBuildFailure, ProcessDetachedTermDetachFailure,
     ProcessOwnedTermCohortDetachCancellation, ProcessOwnedTermCohortDetachFailure,
     ProcessOwnedTermCohortDetachProgress, ProcessOwnedTermCohortDetachSession,
-    ProcessOwnedTermCohortDetachSessionTransfer, ProcessOwnedTermDetachFailure,
-    ProcessOwnedTermFanoutDetachFailure, ProcessOwnedTupleElementDetachFailure,
-    ReplacementOwnerExitFanoutFailure, ReplacementOwnerExitFanoutRejection,
-    fanout_replacement_owner_exit_reason,
+    ProcessOwnedTermCohortDetachSessionTransfer, ProcessOwnedTermCohortDetachStep,
+    ProcessOwnedTermDetachFailure, ProcessOwnedTermFanoutDetachFailure,
+    ProcessOwnedTupleElementDetachFailure, ReplacementOwnerExitFanoutFailure,
+    ReplacementOwnerExitFanoutRejection, fanout_replacement_owner_exit_reason,
 };
 mod scope_install;
 pub use scope_install::{

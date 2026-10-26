@@ -16662,10 +16662,13 @@ impl Scheduler {
             self.nominate_selected_receive_removal_service(pid, 0);
         }
 
-        let prepared_resume = match self
+        let receive_step = self
             .kernel
-            .drive_selected_fiber_receive_for(pid, dreamvm_timer::now_ms())
-        {
+            .drive_selected_fiber_receive_for(pid, dreamvm_timer::now_ms());
+        // Physical detach work is retained beside the receive status. It is
+        // not added to the BEAM reduction count.
+        let _detach_work_performed = receive_step.work_performed;
+        let prepared_resume = match receive_step.result {
             crate::process_kernel::SelectedFiberReceiveDrive::Absent => None,
             crate::process_kernel::SelectedFiberReceiveDrive::Ready { resume } => {
                 let parked = self
@@ -19232,7 +19235,7 @@ mod selected_apply_route_fail_close_tests {
                 Ok(Some(message)) => messages.push(dreamvm_etf::owned_to_etf(message).unwrap()),
                 Ok(None) => return messages,
                 Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                 )) => {}
                 Err(error) => panic!("selected mailbox take failed: {error:?}"),
             }

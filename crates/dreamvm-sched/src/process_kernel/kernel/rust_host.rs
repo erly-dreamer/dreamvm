@@ -395,17 +395,20 @@ impl ProcessKernel {
                     let scope =
                         RootScope::split_rust_host(process, authorities, native_owner.reborrow());
                     let inventory = RustHostRootInventory::new(scope, root_plan);
-                    return match inventory.advance_owned_send_source_detach(
+                    let step = inventory.advance_owned_send_source_detach(
                         &term_context,
                         term_lease,
                         request,
-                    ) {
-                        Ok(RustHostResidentSendDetachOutcome::Retry { work_charged }) => {
-                            let reductions = u64::try_from(work_charged).unwrap_or(u64::MAX);
-                            process.reductions = process.reductions.saturating_add(reductions);
-                            if let Some(vm) = &vm_registries {
-                                vm.runtime_metrics.add_reductions(reductions);
-                            }
+                    );
+                    // RustHost scheduling accounts actual detach units once,
+                    // independently of the BEAM Task reduction counter.
+                    let reductions = u64::try_from(step.work_performed).unwrap_or(u64::MAX);
+                    process.reductions = process.reductions.saturating_add(reductions);
+                    if let Some(vm) = &vm_registries {
+                        vm.runtime_metrics.add_reductions(reductions);
+                    }
+                    return match step.result {
+                        Ok(RustHostResidentSendDetachOutcome::Retry) => {
                             RustHostSourceBuildPass::Retry(
                                 PendingSelectedRustHostSendState::Detaching {
                                     preflight,
@@ -414,15 +417,7 @@ impl ProcessKernel {
                                 },
                             )
                         }
-                        Ok(RustHostResidentSendDetachOutcome::Ready {
-                            work_charged,
-                            sources,
-                        }) => {
-                            let reductions = u64::try_from(work_charged).unwrap_or(u64::MAX);
-                            process.reductions = process.reductions.saturating_add(reductions);
-                            if let Some(vm) = &vm_registries {
-                                vm.runtime_metrics.add_reductions(reductions);
-                            }
+                        Ok(RustHostResidentSendDetachOutcome::Ready { sources }) => {
                             RustHostSourceBuildPass::Ready(
                                 crate::task::PendingResidentSend::rust_host_prepared(
                                     preflight,
@@ -2973,7 +2968,12 @@ impl ProcessKernel {
                                     Err(failure) => dreamvm_rust_process::SelectedRustProcessDriveStop::Fatal(failure),
                                 }
                             });
-                            return SelectedHostServiceOutcome::Drive(Some(dreamvm_rust_process::DriveOutcome { messages: 0, receive_trace: None, stop }));
+                            return SelectedHostServiceOutcome::Drive(Some(dreamvm_rust_process::DriveOutcome {
+                                messages: 0,
+                                detach_work_performed: 0,
+                                receive_trace: None,
+                                stop,
+                            }));
                         }
                         let Some(mut lease) = residents
                             .lease_pid(pid)

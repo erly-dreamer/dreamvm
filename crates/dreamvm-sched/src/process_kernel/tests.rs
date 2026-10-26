@@ -1914,6 +1914,7 @@ impl dreamvm_rust_process::DriveRustProcess for TraceBlockedSelectedHost {
         drop(message);
         dreamvm_rust_process::DriveOutcome {
             messages: 1,
+            detach_work_performed: 0,
             receive_trace: None,
             stop: dreamvm_rust_process::SelectedRustProcessDriveStop::MessageDispatched,
         }
@@ -4869,6 +4870,7 @@ fn closed_host_remains_exact_until_composite_close_releases_capacity() {
             crate::host_attachment::SelectedHostServiceOutcome::Drive(Some(
                 dreamvm_rust_process::DriveOutcome {
                     messages: 0,
+                    detach_work_performed: 0,
                     receive_trace: None,
                     stop: dreamvm_rust_process::SelectedRustProcessDriveStop::Fatal(
                         dreamvm_rust_process::RustHostFatalExit::Closed,
@@ -9657,6 +9659,7 @@ fn taskless_drain_delivers_priority_exit_and_down_to_the_prefix() {
     let take_message = |kernel: &mut ProcessKernel| {
         // A native take retains its original candidate across bounded
         // detach admission. Each retry restores the same resident lease.
+        let mut work_performed = 0;
         for attempt in 0..64 {
             let key = LocalPidKey::validated(kernel.state.identity_domain(), &host).unwrap();
             let state = &mut kernel.state;
@@ -9678,10 +9681,14 @@ fn taskless_drain_delivers_priority_exit_and_down_to_the_prefix() {
                 )
             });
             lease.finish_parked();
-            match taken {
-                Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. })
-                    if attempt < 63 => {}
+            work_performed += taken.work_performed;
+            match taken.result {
+                Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending) if attempt < 63 => {
+                }
                 result => {
+                    if result.as_ref().is_ok_and(Option::is_some) {
+                        assert!(work_performed > 0, "native detach work reaches its caller");
+                    }
                     return result.unwrap().map(|(message, token)| {
                         drop(token);
                         message
@@ -9794,7 +9801,7 @@ fn taskless_signal_drain_builds_deferred_message_in_bounded_turns() {
             match kernel.test_take_mailbox_message(&pid) {
                 Ok(message) => return message,
                 Err(SelectedFileDeviceMailboxTakeFailure::Source(
-                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                 )) => {}
                 Err(failure) => panic!("mailbox observation refused: {failure:?}"),
             }
@@ -10542,6 +10549,7 @@ fn deferred_dead_monitor_has_no_down_until_commit() {
 #[cfg(any(not(feature = "beam"), feature = "test-observability"))]
 fn take_native_fixture_message(kernel: &mut ProcessKernel, pid: &DreamPid) -> Option<OwnedTerm> {
     let key = LocalPidKey::validated(kernel.state.identity_domain(), pid).unwrap();
+    let mut work_performed = 0;
     for attempt in 0..64 {
         let state = &mut kernel.state;
         let mut lease = kernel.residents.lease_pid(pid).unwrap().unwrap();
@@ -10562,14 +10570,18 @@ fn take_native_fixture_message(kernel: &mut ProcessKernel, pid: &DreamPid) -> Op
             )
         });
         lease.finish_parked();
-        match taken {
-            Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. })
-                if attempt < 63 => {}
+        work_performed += taken.work_performed;
+        match taken.result {
+            Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending) if attempt < 63 => {}
             result => {
-                return result.unwrap().map(|(message, token)| {
+                let message = result.unwrap().map(|(message, token)| {
                     drop(token);
                     message
                 });
+                if message.is_some() {
+                    assert!(work_performed > 0, "native detach work reaches its caller");
+                }
+                return message;
             }
         }
     }

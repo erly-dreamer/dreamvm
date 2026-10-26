@@ -74,19 +74,19 @@ pub use mailbox::{
     PreparedResidentFiberReceiveRemoval, PreparedResidentFiberReceiveRemovalTransfer,
     PreparedResidentInetControlForward, PreparedResidentInetControlForwardTransfer,
     PreparedResidentReceiveRemoval, PreparedResidentReceiveRemovalInverse,
-    PreparedResidentReceiveRemovalTransfer, ResidentFiberReceiveMatchKind,
+    PreparedResidentReceiveRemovalTransfer, ResidentDetachStep, ResidentFiberReceiveMatchKind,
     ResidentFiberReceivePreparation, ResidentFiberReceivePreparationFailure,
     ResidentFiberReceiveSelection, ResidentInetControlMailboxPreparation,
     ResidentInetControlMailboxPreparationFailure, ResidentMailboxAwaitPreparation,
     ResidentMailboxAwaitPreparationFailure, ResidentMailboxAwaitProjectionFailure,
     ResidentMailboxAwaitReceiveTracePreparationFailure, ResidentNativeMailboxDetachRequest,
     ResidentNativeMailboxDetachSession, ResidentNativeMailboxTakeFailure,
-    ResidentNativeMessageKind, ResidentNativeOwnedMatch, ResidentNativeSysMetadata,
-    ResidentOwnedSendSourcePreparationFailure, ResidentReceiveRemovalPreparationFailure,
-    ResidentSendAuthoredTargetSource, ResidentSendSeqTraceEffect, ResidentSendSourceDetachProgress,
-    ResidentSendSourceDetachRequest, ResidentSendSourceDetachSession,
-    ResidentSendSourceDetachSessionTransfer, ResidentSendSourcePreparationFailure,
-    ResidentSendSources,
+    ResidentNativeMailboxTakeOutcome, ResidentNativeMessageKind, ResidentNativeOwnedMatch,
+    ResidentNativeSysMetadata, ResidentOwnedSendSourcePreparationFailure,
+    ResidentReceiveRemovalPreparationFailure, ResidentSendAuthoredTargetSource,
+    ResidentSendSeqTraceEffect, ResidentSendSourceDetachProgress, ResidentSendSourceDetachRequest,
+    ResidentSendSourceDetachSession, ResidentSendSourceDetachSessionTransfer,
+    ResidentSendSourceDetachStep, ResidentSendSourcePreparationFailure, ResidentSendSources,
 };
 mod backend;
 use backend::ResidentSemanticBackend;
@@ -131,14 +131,14 @@ pub type ExportLookupCallback<C> =
 pub type TraceCodeBarrierCallback<C> = fn(&C) -> Option<TraceCodeBarrier>;
 #[doc(hidden)]
 #[doc(hidden)]
-pub type TakeNativeMailboxMessageOwned<C> = for<'output, 'scope> fn(
-    &mut C,
-    &Pid,
-    ResidentNativeMailboxTermScope<'output, 'scope>,
-) -> Result<
-    Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
-    ResidentNativeMailboxTakeFailure,
->;
+pub type TakeNativeMailboxMessageOwned<C> =
+    for<'output, 'scope> fn(
+        &mut C,
+        &Pid,
+        ResidentNativeMailboxTermScope<'output, 'scope>,
+    ) -> ResidentNativeMailboxTakeOutcome<
+        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
+    >;
 
 /// Result of preparing and committing the next selected introspection or
 /// purge-CPC signal.
@@ -379,11 +379,12 @@ trait ResidentBackend: ResidentSemanticBackend {
         &mut self,
         _pid: &Pid,
         _heap: ResidentNativeMailboxTermScope<'_, '_>,
-    ) -> Result<
-        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
-        ResidentNativeMailboxTakeFailure,
-    > {
-        Ok(None)
+    ) -> ResidentNativeMailboxTakeOutcome<Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>>
+    {
+        ResidentNativeMailboxTakeOutcome {
+            work_performed: 0,
+            result: Ok(None),
+        }
     }
 
     #[cfg(feature = "test-observability")]

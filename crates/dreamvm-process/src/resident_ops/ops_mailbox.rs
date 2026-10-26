@@ -495,10 +495,8 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     pub fn take_native_mailbox_message_owned(
         &mut self,
         pid: &Pid,
-    ) -> Result<
-        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
-        ResidentNativeMailboxTakeFailure,
-    > {
+    ) -> ResidentNativeMailboxTakeOutcome<Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>>
+    {
         self.take_native_mailbox_message_with_selection(
             pid,
             NativeMailboxTakeMode::Any,
@@ -514,10 +512,8 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         &mut self,
         pid: &Pid,
         request_ref: DreamRef,
-    ) -> Result<
-        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
-        ResidentNativeMailboxTakeFailure,
-    > {
+    ) -> ResidentNativeMailboxTakeOutcome<Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>>
+    {
         self.take_native_mailbox_message_with_selection(
             pid,
             NativeMailboxTakeMode::Any,
@@ -565,13 +561,12 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         &mut self,
         pid: &Pid,
         suspended: bool,
-    ) -> Result<
+    ) -> ResidentNativeMailboxTakeOutcome<
         Option<(
             OwnedTerm,
             Option<crate::OwnedSeqTraceToken>,
             ResidentNativeMessageKind,
         )>,
-        ResidentNativeMailboxTakeFailure,
     > {
         let mut kind = ResidentNativeMessageKind::Message;
         let mode = if suspended {
@@ -579,14 +574,19 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         } else {
             NativeMailboxTakeMode::Service
         };
-        self.take_native_mailbox_message_with_selection(
+        let step = self.take_native_mailbox_message_with_selection(
             pid,
             mode,
             NativeMailboxOutput::Message(Some(&mut kind)),
             None,
             false,
-        )
-        .map(|message| message.map(|(message, token)| (message, token, kind)))
+        );
+        ResidentNativeMailboxTakeOutcome {
+            work_performed: step.work_performed,
+            result: step
+                .result
+                .map(|message| message.map(|(message, token)| (message, token, kind))),
+        }
     }
 
     /// Detach the original native dictionary without withdrawing inbox mail.
@@ -594,16 +594,19 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     pub fn take_native_sys_metadata_owned(
         &mut self,
         pid: &Pid,
-    ) -> Result<Option<ResidentNativeSysMetadata>, ResidentNativeMailboxTakeFailure> {
+    ) -> ResidentNativeMailboxTakeOutcome<Option<ResidentNativeSysMetadata>> {
         let mut metadata = None;
-        self.take_native_mailbox_message_with_selection(
+        let step = self.take_native_mailbox_message_with_selection(
             pid,
             NativeMailboxTakeMode::Metadata,
             NativeMailboxOutput::Metadata(&mut metadata),
             None,
             false,
-        )?;
-        Ok(metadata)
+        );
+        ResidentNativeMailboxTakeOutcome {
+            work_performed: step.work_performed,
+            result: step.result.map(|_| metadata),
+        }
     }
 
     fn take_native_mailbox_message_with_selection<'call>(
@@ -613,15 +616,19 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         output: NativeMailboxOutput<'call>,
         request_ref: Option<DreamRef>,
         request_cleanup: bool,
-    ) -> Result<
-        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
-        ResidentNativeMailboxTakeFailure,
-    > {
+    ) -> ResidentNativeMailboxTakeOutcome<Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>>
+    {
         let Some(_current) = self.current.filter(|_| self.addresses_current(pid)) else {
-            return Ok(None);
+            return ResidentNativeMailboxTakeOutcome {
+                work_performed: 0,
+                result: Ok(None),
+            };
         };
         let Some(heap) = self.current_heap else {
-            return Ok(None);
+            return ResidentNativeMailboxTakeOutcome {
+                work_performed: 0,
+                result: Ok(None),
+            };
         };
         self.backend.take_native_mailbox_message_owned(
             pid,

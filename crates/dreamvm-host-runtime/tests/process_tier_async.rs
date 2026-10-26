@@ -1298,9 +1298,8 @@ fn panicking_receive_hook_exits_its_owner_without_unwinding_scheduler() {
             &mut self,
             _residents: &mut dreamvm_process::ResidentOps<'_, '_>,
             _pid: &DreamPid,
-        ) -> Result<
+        ) -> dreamvm_process::ResidentNativeMailboxTakeOutcome<
             Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,
-            dreamvm_process::ResidentNativeMailboxTakeFailure,
         > {
             panic!("receive hook fixture");
         }

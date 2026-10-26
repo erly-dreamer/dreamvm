@@ -217,6 +217,12 @@ pub(crate) enum SelectedSocketDataAdmission {
 
 /// Result of one bounded selected BEAM-fiber receive service pass.
 #[cfg(feature = "beam")]
+pub(crate) struct SelectedFiberReceiveStep {
+    pub(crate) work_performed: usize,
+    pub(crate) result: SelectedFiberReceiveDrive,
+}
+
+#[cfg(feature = "beam")]
 pub(crate) enum SelectedFiberReceiveDrive {
     /// No selected receive holder belongs to this task.
     Absent,

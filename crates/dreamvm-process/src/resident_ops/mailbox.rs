@@ -7,7 +7,7 @@ use super::*;
 #[doc(hidden)]
 pub enum ResidentNativeMailboxTakeFailure {
     /// One bounded unit completed while the exact inbox candidate remains.
-    Pending { work_charged: usize },
+    Pending,
     /// Another purpose owns the process's distinct native-mailbox slot.
     SlotOccupied,
     /// The payload and optional live trace label could not become one owned
@@ -55,6 +55,26 @@ pub(super) enum NativeMailboxTaken {
     ),
     Metadata(ResidentNativeSysMetadata),
 }
+
+/// Physical detach work kept beside an operation result, including errors.
+#[doc(hidden)]
+pub struct ResidentDetachStep<T, E> {
+    pub work_performed: usize,
+    pub result: Result<T, E>,
+}
+
+impl<T, E> ResidentDetachStep<T, E> {
+    pub(super) fn map<U>(self, map: impl FnOnce(T) -> U) -> ResidentDetachStep<U, E> {
+        ResidentDetachStep {
+            work_performed: self.work_performed,
+            result: self.result.map(map),
+        }
+    }
+}
+
+/// Physical detach work kept beside the native take result, including errors.
+pub type ResidentNativeMailboxTakeOutcome<T> =
+    ResidentDetachStep<T, ResidentNativeMailboxTakeFailure>;
 
 pub(super) enum ResidentNativeMailboxCandidate {
     Metadata {
@@ -129,17 +149,14 @@ pub(super) fn retain_or_cancel_native_mailbox_detach_failure(
 pub(super) fn settle_native_mailbox_detach_operation<T>(
     process: &mut Process,
     request: ResidentNativeMailboxDetachRequest,
-    operation: Result<
-        Result<T, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>,
-        ResidentNativeMailboxTakeFailure,
-    >,
-) -> Result<T, ResidentNativeMailboxTakeFailure> {
-    match operation {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(failure)) => Err(retain_or_cancel_native_mailbox_detach_failure(
-            process, request, failure,
-        )),
-        Err(failure) => Err(failure),
+    operation: dreamvm_gc::ProcessOwnedTermCohortDetachStep<T>,
+) -> ResidentNativeMailboxTakeOutcome<T> {
+    let result = operation.result.map_err(|failure| {
+        retain_or_cancel_native_mailbox_detach_failure(process, request, failure)
+    });
+    ResidentNativeMailboxTakeOutcome {
+        work_performed: operation.work_performed,
+        result,
     }
 }
 
@@ -420,23 +437,20 @@ impl ResidentSendSourcePreparationFailure {
 /// One bounded step of selected send source detachment.
 #[doc(hidden)]
 pub enum ResidentSendSourceDetachProgress {
-    /// One charged semantic unit completed without publication.
-    Pending { work_charged: usize },
-    /// The lower transaction needs one exact capacity family.
-    NeedCapacity {
-        work_charged: usize,
-        need: dreamvm_term::RegionSetFragmentDetachCapacityNeed,
-    },
-    /// One Hybrid descendant needs a rooted placeholder or fill.
-    NeedResidentSemanticRoot {
-        work_charged: usize,
-        need: dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-        placeholder_prepared: bool,
-    },
-    /// A completed logical entry needs allocation-only retry.
-    NeedEntryAllocation { work_charged: usize },
-    /// Every source role is ready for final immutable publication.
-    Ready { work_charged: usize },
+    /// The source requires another bounded detach step.
+    Pending,
+    /// Every ordered source role is ready for final publication.
+    Ready,
+}
+
+/// One send-source status with its physical work receipt on every outcome.
+#[doc(hidden)]
+pub struct ResidentSendSourceDetachStep<
+    T = ResidentSendSourceDetachProgress,
+    E = ResidentSendSourcePreparationFailure,
+> {
+    pub work_performed: usize,
+    pub result: Result<T, E>,
 }
 
 /// Exact process-owned slot generation for one bounded send detach.
@@ -1328,98 +1342,109 @@ impl ProcessTermContext<'_> {
         lease: &SchedulerTermLease,
         source: &dyn dreamvm_resources::inet_control::SelectedPausedInetControlSource,
         identity_domain: &VmIdentityDomain,
-    ) -> Result<ResidentInetControlMailboxPreparation, ResidentInetControlMailboxPreparationFailure>
-    {
+    ) -> ResidentDetachStep<
+        ResidentInetControlMailboxPreparation,
+        ResidentInetControlMailboxPreparationFailure,
+    > {
         use dreamvm_resources::inet_control::SelectedInetMailboxDisposition;
 
-        let Some(candidate) = process
-            .inbox
-            .next_resident_receive_candidate()
-            .map_err(ResidentInetControlMailboxPreparationFailure::Candidate)?
-        else {
-            return Ok(ResidentInetControlMailboxPreparation::Empty);
-        };
-        let generation = candidate.generation();
-        let rare_is_none = process.rare.is_none();
-        let prepared = process
-            .inbox
-            .with_resident_fiber_receive_candidate_words(&candidate, |payload, live_trace| {
-                let mut disposition = None;
-                self.with_term_ref(payload, &mut |message| {
-                    disposition = Some(source.classify_message(&message));
-                })
-                .map_err(ResidentInetControlMailboxPreparationFailure::Term)?;
-                let disposition = disposition
-                    .expect("one successful inet candidate lend invokes its classifier")
-                    .map_err(ResidentInetControlMailboxPreparationFailure::Projection)?;
-                if disposition == SelectedInetMailboxDisposition::Keep {
-                    return Ok(None);
-                }
-
-                let prepared_rare = if live_trace.is_some() && rare_is_none {
-                    Some(
-                        PreparedReceiveRareState::try_new(identity_domain.clone())
-                            .map_err(ResidentInetControlMailboxPreparationFailure::ColdState)?,
-                    )
-                } else {
-                    None
-                };
-                let roots = [
-                    payload,
-                    payload,
-                    live_trace.as_ref().map_or(payload, |(label, _)| *label),
-                ];
-                let root_count = if live_trace.is_some() { 3 } else { 1 };
-                let cohort = self
-                    .detach_owned_term_cohort(lease, &roots[..root_count])
-                    .map_err(ResidentInetControlMailboxPreparationFailure::Detach)?;
-                let mut roles = cohort.into_terms();
-                let message = roles
-                    .next()
-                    .expect("one inet forward retains its application message");
-                let trace = live_trace.map(|(_, metadata)| {
-                    let event_message = roles
-                        .next()
-                        .expect("one traced inet forward retains its event message");
-                    let label = roles
-                        .next()
-                        .expect("one traced inet forward retains its live label");
-                    (
-                        event_message,
-                        crate::OwnedSeqTraceToken::new(label, metadata),
-                    )
-                });
-                assert!(
-                    roles.next().is_none(),
-                    "an inet forward consumes every declared cohort role"
-                );
-                Ok(Some((
-                    PreparedResidentInetControlForward {
-                        removal: PreparedResidentReceiveRemoval {
-                            generation,
-                            prepared_rare,
-                            live_token: trace.is_some(),
-                        },
-                    },
-                    message,
-                    trace,
-                    disposition == SelectedInetMailboxDisposition::ForwardAndLatchClosed,
-                )))
-            })
-            .map_err(ResidentInetControlMailboxPreparationFailure::Candidate)??;
-        let Some((removal, message, trace, saw_tcp_closed)) = prepared else {
-            process
+        let mut work_performed = 0;
+        let result = (|| {
+            let Some(candidate) = process
                 .inbox
-                .advance_resident_receive_candidate(&candidate)
-                .map_err(ResidentInetControlMailboxPreparationFailure::Candidate)?;
-            return Ok(ResidentInetControlMailboxPreparation::Advanced);
-        };
-        Ok(ResidentInetControlMailboxPreparation::Forward {
-            removal,
-            message,
-            trace,
-            saw_tcp_closed,
-        })
+                .next_resident_receive_candidate()
+                .map_err(ResidentInetControlMailboxPreparationFailure::Candidate)?
+            else {
+                return Ok(ResidentInetControlMailboxPreparation::Empty);
+            };
+            let generation = candidate.generation();
+            let rare_is_none = process.rare.is_none();
+            let prepared = process
+                .inbox
+                .with_resident_fiber_receive_candidate_words(&candidate, |payload, live_trace| {
+                    let mut disposition = None;
+                    self.with_term_ref(payload, &mut |message| {
+                        disposition = Some(source.classify_message(&message));
+                    })
+                    .map_err(ResidentInetControlMailboxPreparationFailure::Term)?;
+                    let disposition = disposition
+                        .expect("one successful inet candidate lend invokes its classifier")
+                        .map_err(ResidentInetControlMailboxPreparationFailure::Projection)?;
+                    if disposition == SelectedInetMailboxDisposition::Keep {
+                        return Ok(None);
+                    }
+
+                    let prepared_rare = if live_trace.is_some() && rare_is_none {
+                        Some(
+                            PreparedReceiveRareState::try_new(identity_domain.clone())
+                                .map_err(ResidentInetControlMailboxPreparationFailure::ColdState)?,
+                        )
+                    } else {
+                        None
+                    };
+                    let roots = [
+                        payload,
+                        payload,
+                        live_trace.as_ref().map_or(payload, |(label, _)| *label),
+                    ];
+                    let root_count = if live_trace.is_some() { 3 } else { 1 };
+                    let cohort = self.detach_owned_term_cohort(lease, &roots[..root_count]);
+                    work_performed = cohort.work_performed;
+                    let cohort = cohort
+                        .result
+                        .map_err(ResidentInetControlMailboxPreparationFailure::Detach)?;
+                    let mut roles = cohort.into_terms();
+                    let message = roles
+                        .next()
+                        .expect("one inet forward retains its application message");
+                    let trace = live_trace.map(|(_, metadata)| {
+                        let event_message = roles
+                            .next()
+                            .expect("one traced inet forward retains its event message");
+                        let label = roles
+                            .next()
+                            .expect("one traced inet forward retains its live label");
+                        (
+                            event_message,
+                            crate::OwnedSeqTraceToken::new(label, metadata),
+                        )
+                    });
+                    assert!(
+                        roles.next().is_none(),
+                        "an inet forward consumes every declared cohort role"
+                    );
+                    Ok(Some((
+                        PreparedResidentInetControlForward {
+                            removal: PreparedResidentReceiveRemoval {
+                                generation,
+                                prepared_rare,
+                                live_token: trace.is_some(),
+                            },
+                        },
+                        message,
+                        trace,
+                        disposition == SelectedInetMailboxDisposition::ForwardAndLatchClosed,
+                    )))
+                })
+                .map_err(ResidentInetControlMailboxPreparationFailure::Candidate)??;
+            let Some((removal, message, trace, saw_tcp_closed)) = prepared else {
+                process
+                    .inbox
+                    .advance_resident_receive_candidate(&candidate)
+                    .map_err(ResidentInetControlMailboxPreparationFailure::Candidate)?;
+                return Ok(ResidentInetControlMailboxPreparation::Advanced);
+            };
+            Ok(ResidentInetControlMailboxPreparation::Forward {
+                removal,
+                message,
+                trace,
+                saw_tcp_closed,
+            })
+        })();
+        ResidentDetachStep {
+            work_performed,
+            result,
+        }
     }
 
     /// Inspect and prepare one bounded selected BEAM-fiber receive step.
@@ -1437,113 +1462,123 @@ impl ProcessTermContext<'_> {
         lease: &SchedulerTermLease,
         selection: ResidentFiberReceiveSelection<'_>,
         identity_domain: &VmIdentityDomain,
-    ) -> Result<ResidentFiberReceivePreparation, ResidentFiberReceivePreparationFailure> {
-        let Some(candidate) = process
-            .inbox
-            .next_resident_receive_candidate()
-            .map_err(ResidentFiberReceivePreparationFailure::Candidate)?
-        else {
-            return Ok(ResidentFiberReceivePreparation::Empty);
-        };
-        let generation = candidate.generation();
-        let rare_is_none = process.rare.is_none();
-        let fiber_wake_timer = process.fiber_wake_timer().cloned();
-        let prepared = process
-            .inbox
-            .with_resident_fiber_receive_candidate_words(&candidate, |payload, live_trace| {
-                let matched = match selection {
-                    ResidentFiberReceiveSelection::Any => {
-                        Some((0, ResidentFiberReceiveMatchKind::Other))
-                    }
-                    ResidentFiberReceiveSelection::Refs(_)
-                    | ResidentFiberReceiveSelection::AliasRequests(_) => {
-                        let mut matched = None;
-                        self.with_term_ref(payload, &mut |message| {
-                            matched = Some(resident_fiber_receive_match(message, selection));
-                        })
-                        .map_err(ResidentFiberReceivePreparationFailure::Term)?;
-                        matched
-                            .expect("one successful fiber candidate lend invokes its reader")
-                            .map_err(ResidentFiberReceivePreparationFailure::Projection)?
-                            .filter(|(_, kind)| {
-                                !matches!(
-                                    selection,
-                                    ResidentFiberReceiveSelection::AliasRequests(_)
-                                ) || *kind != ResidentFiberReceiveMatchKind::Other
-                            })
-                    }
-                };
-                let Some((watched_index, kind)) = matched else {
-                    return Ok(None);
-                };
-
-                let prepared_rare = if live_trace.is_some() && rare_is_none {
-                    Some(
-                        PreparedReceiveRareState::try_new(identity_domain.clone())
-                            .map_err(ResidentFiberReceivePreparationFailure::ColdState)?,
-                    )
-                } else {
-                    None
-                };
-                let roots = [
-                    payload,
-                    payload,
-                    live_trace.as_ref().map_or(payload, |(label, _)| *label),
-                ];
-                let root_count = if live_trace.is_some() { 3 } else { 1 };
-                let cohort = self
-                    .detach_owned_term_cohort(lease, &roots[..root_count])
-                    .map_err(ResidentFiberReceivePreparationFailure::Detach)?;
-                let mut roles = cohort.into_terms();
-                let message = roles
-                    .next()
-                    .expect("a fiber receive retains its application message");
-                let trace = live_trace.map(|(_, metadata)| {
-                    let trace_message = roles
-                        .next()
-                        .expect("a traced fiber receive retains its event message");
-                    let label = roles
-                        .next()
-                        .expect("a traced fiber receive retains its live label");
-                    (
-                        trace_message,
-                        crate::OwnedSeqTraceToken::new(label, metadata),
-                    )
-                });
-                assert!(
-                    roles.next().is_none(),
-                    "a fiber receive consumes every declared cohort role"
-                );
-                Ok(Some((
-                    PreparedResidentFiberReceiveRemoval {
-                        removal: PreparedResidentReceiveRemoval {
-                            generation,
-                            prepared_rare,
-                            live_token: trace.is_some(),
-                        },
-                        fiber_wake_timer,
-                    },
-                    message,
-                    trace,
-                    watched_index,
-                    kind,
-                )))
-            })
-            .map_err(ResidentFiberReceivePreparationFailure::Candidate)??;
-        let Some((removal, message, trace, watched_index, kind)) = prepared else {
-            process
+    ) -> ResidentDetachStep<ResidentFiberReceivePreparation, ResidentFiberReceivePreparationFailure>
+    {
+        let mut work_performed = 0;
+        let result = (|| {
+            let Some(candidate) = process
                 .inbox
-                .advance_resident_receive_candidate(&candidate)
-                .map_err(ResidentFiberReceivePreparationFailure::Candidate)?;
-            return Ok(ResidentFiberReceivePreparation::Advanced);
-        };
-        Ok(ResidentFiberReceivePreparation::Matched {
-            removal,
-            message,
-            trace,
-            watched_index,
-            kind,
-        })
+                .next_resident_receive_candidate()
+                .map_err(ResidentFiberReceivePreparationFailure::Candidate)?
+            else {
+                return Ok(ResidentFiberReceivePreparation::Empty);
+            };
+            let generation = candidate.generation();
+            let rare_is_none = process.rare.is_none();
+            let fiber_wake_timer = process.fiber_wake_timer().cloned();
+            let prepared = process
+                .inbox
+                .with_resident_fiber_receive_candidate_words(&candidate, |payload, live_trace| {
+                    let matched = match selection {
+                        ResidentFiberReceiveSelection::Any => {
+                            Some((0, ResidentFiberReceiveMatchKind::Other))
+                        }
+                        ResidentFiberReceiveSelection::Refs(_)
+                        | ResidentFiberReceiveSelection::AliasRequests(_) => {
+                            let mut matched = None;
+                            self.with_term_ref(payload, &mut |message| {
+                                matched = Some(resident_fiber_receive_match(message, selection));
+                            })
+                            .map_err(ResidentFiberReceivePreparationFailure::Term)?;
+                            matched
+                                .expect("one successful fiber candidate lend invokes its reader")
+                                .map_err(ResidentFiberReceivePreparationFailure::Projection)?
+                                .filter(|(_, kind)| {
+                                    !matches!(
+                                        selection,
+                                        ResidentFiberReceiveSelection::AliasRequests(_)
+                                    ) || *kind != ResidentFiberReceiveMatchKind::Other
+                                })
+                        }
+                    };
+                    let Some((watched_index, kind)) = matched else {
+                        return Ok(None);
+                    };
+
+                    let prepared_rare = if live_trace.is_some() && rare_is_none {
+                        Some(
+                            PreparedReceiveRareState::try_new(identity_domain.clone())
+                                .map_err(ResidentFiberReceivePreparationFailure::ColdState)?,
+                        )
+                    } else {
+                        None
+                    };
+                    let roots = [
+                        payload,
+                        payload,
+                        live_trace.as_ref().map_or(payload, |(label, _)| *label),
+                    ];
+                    let root_count = if live_trace.is_some() { 3 } else { 1 };
+                    let cohort = self.detach_owned_term_cohort(lease, &roots[..root_count]);
+                    work_performed = cohort.work_performed;
+                    let cohort = cohort
+                        .result
+                        .map_err(ResidentFiberReceivePreparationFailure::Detach)?;
+                    let mut roles = cohort.into_terms();
+                    let message = roles
+                        .next()
+                        .expect("a fiber receive retains its application message");
+                    let trace = live_trace.map(|(_, metadata)| {
+                        let trace_message = roles
+                            .next()
+                            .expect("a traced fiber receive retains its event message");
+                        let label = roles
+                            .next()
+                            .expect("a traced fiber receive retains its live label");
+                        (
+                            trace_message,
+                            crate::OwnedSeqTraceToken::new(label, metadata),
+                        )
+                    });
+                    assert!(
+                        roles.next().is_none(),
+                        "a fiber receive consumes every declared cohort role"
+                    );
+                    Ok(Some((
+                        PreparedResidentFiberReceiveRemoval {
+                            removal: PreparedResidentReceiveRemoval {
+                                generation,
+                                prepared_rare,
+                                live_token: trace.is_some(),
+                            },
+                            fiber_wake_timer,
+                        },
+                        message,
+                        trace,
+                        watched_index,
+                        kind,
+                    )))
+                })
+                .map_err(ResidentFiberReceivePreparationFailure::Candidate)??;
+            let Some((removal, message, trace, watched_index, kind)) = prepared else {
+                process
+                    .inbox
+                    .advance_resident_receive_candidate(&candidate)
+                    .map_err(ResidentFiberReceivePreparationFailure::Candidate)?;
+                return Ok(ResidentFiberReceivePreparation::Advanced);
+            };
+            Ok(ResidentFiberReceivePreparation::Matched {
+                removal,
+                message,
+                trace,
+                watched_index,
+                kind,
+            })
+        })();
+        ResidentDetachStep {
+            work_performed,
+            result,
+        }
     }
 
     /// Classify a candidate against its exact process-owned watch references.
@@ -1646,39 +1681,51 @@ impl ProcessTermContext<'_> {
         process: &mut Process,
         lease: &SchedulerTermLease,
         generation: core::num::NonZeroU64,
-    ) -> Result<
+    ) -> ResidentDetachStep<
         Option<(OwnedTerm, crate::OwnedSeqTraceToken)>,
         ResidentMailboxAwaitReceiveTracePreparationFailure,
     > {
-        let trace = process
-            .with_selected_mailbox_await_receive_trace_words(generation, |message, live_trace| {
-                let Some((label, metadata)) = live_trace else {
-                    return Ok(None);
-                };
-                let cohort = self
-                    .detach_owned_term_cohort(lease, &[message, label])
-                    .map_err(ResidentMailboxAwaitReceiveTracePreparationFailure::Detach)?;
-                let mut roles = cohort.into_terms();
-                let message = roles
-                    .next()
-                    .expect("a mailbox-await trace cohort retains its message");
-                let label = roles
-                    .next()
-                    .expect("a mailbox-await trace cohort retains its live label");
-                assert!(
-                    roles.next().is_none(),
-                    "a mailbox-await trace cohort consumes every declared role"
-                );
-                Ok(Some((
-                    message,
-                    crate::OwnedSeqTraceToken::new(label, metadata),
-                )))
-            })
-            .map_err(ResidentMailboxAwaitReceiveTracePreparationFailure::Candidate)??;
-        process
-            .mark_selected_mailbox_await_receive_trace_prepared(generation)
-            .map_err(ResidentMailboxAwaitReceiveTracePreparationFailure::Candidate)?;
-        Ok(trace)
+        let mut work_performed = 0;
+        let result = (|| {
+            let trace = process
+                .with_selected_mailbox_await_receive_trace_words(
+                    generation,
+                    |message, live_trace| {
+                        let Some((label, metadata)) = live_trace else {
+                            return Ok(None);
+                        };
+                        let cohort = self.detach_owned_term_cohort(lease, &[message, label]);
+                        work_performed = cohort.work_performed;
+                        let cohort = cohort
+                            .result
+                            .map_err(ResidentMailboxAwaitReceiveTracePreparationFailure::Detach)?;
+                        let mut roles = cohort.into_terms();
+                        let message = roles
+                            .next()
+                            .expect("a mailbox-await trace cohort retains its message");
+                        let label = roles
+                            .next()
+                            .expect("a mailbox-await trace cohort retains its live label");
+                        assert!(
+                            roles.next().is_none(),
+                            "a mailbox-await trace cohort consumes every declared role"
+                        );
+                        Ok(Some((
+                            message,
+                            crate::OwnedSeqTraceToken::new(label, metadata),
+                        )))
+                    },
+                )
+                .map_err(ResidentMailboxAwaitReceiveTracePreparationFailure::Candidate)??;
+            process
+                .mark_selected_mailbox_await_receive_trace_prepared(generation)
+                .map_err(ResidentMailboxAwaitReceiveTracePreparationFailure::Candidate)?;
+            Ok(trace)
+        })();
+        ResidentDetachStep {
+            work_performed,
+            result,
+        }
     }
 
     /// Detach every role required by one selected ordinary send exactly once.
@@ -1743,7 +1790,7 @@ impl ProcessTermContext<'_> {
             ));
         }
         let detach = self
-            .start_owned_term_cohort_detach(lease, &roots)
+            .start_owned_term_cohort_detach(lease, roots)
             .map_err(ResidentSendSourcePreparationFailure::Detach)?;
         Ok(ResidentSendSourceDetachSession {
             detach: Some(detach),
@@ -1829,7 +1876,7 @@ impl ProcessTermContext<'_> {
         }
         debug_assert_eq!(roots.len(), role_count);
         let detach = self
-            .start_owned_term_cohort_detach(lease, &roots)
+            .start_owned_term_cohort_detach(lease, roots)
             .map_err(ResidentSendSourcePreparationFailure::Detach)?;
         Ok(ResidentSendSourceDetachSession {
             detach: Some(detach),
@@ -1875,8 +1922,8 @@ impl ProcessTermContext<'_> {
             .flatten();
         let detach = if let Some(prepared) = &prepared_token {
             let label = prepared.fanout_parts().0;
-            let roots = [label, label];
-            match self.start_owned_term_cohort_detach(lease, &roots) {
+            let roots = vec![label, label];
+            match self.start_owned_term_cohort_detach(lease, roots) {
                 Ok(detach) => Some(detach),
                 Err(failure) => {
                     return Err(fail(
@@ -1905,97 +1952,28 @@ impl ProcessTermContext<'_> {
         &self,
         lease: &SchedulerTermLease,
         session: &mut ResidentSendSourceDetachSession,
-    ) -> Result<ResidentSendSourceDetachProgress, ResidentSendSourcePreparationFailure> {
+    ) -> ResidentSendSourceDetachStep {
         let Some(detach) = &mut session.detach else {
-            return Ok(ResidentSendSourceDetachProgress::Ready { work_charged: 0 });
+            return ResidentSendSourceDetachStep {
+                work_performed: 0,
+                result: Ok(ResidentSendSourceDetachProgress::Ready),
+            };
         };
-        self.advance_owned_term_cohort_detach(lease, detach)
-            .map(|progress| match progress {
-                dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending { work_charged } => {
-                    ResidentSendSourceDetachProgress::Pending { work_charged }
-                }
-                dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedCapacity {
-                    work_charged,
-                    need,
-                } => ResidentSendSourceDetachProgress::NeedCapacity { work_charged, need },
-                dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedResidentSemanticRoot {
-                    work_charged,
-                    need,
-                    placeholder_prepared,
-                } => ResidentSendSourceDetachProgress::NeedResidentSemanticRoot {
-                    work_charged,
-                    need,
-                    placeholder_prepared,
-                },
-                dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation {
-                    work_charged,
-                } => ResidentSendSourceDetachProgress::NeedEntryAllocation { work_charged },
-                dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged } => {
-                    ResidentSendSourceDetachProgress::Ready { work_charged }
-                }
-            })
-            .map_err(ResidentSendSourcePreparationFailure::Detach)
-    }
-
-    /// Reserve one unchanged capacity Need without advancing its cursor.
-    #[doc(hidden)]
-    pub fn reserve_exact_resident_send_source_detach_capacity(
-        &self,
-        session: &mut ResidentSendSourceDetachSession,
-        need: dreamvm_term::RegionSetFragmentDetachCapacityNeed,
-    ) -> Result<(), ResidentSendSourcePreparationFailure> {
-        let detach =
-            session
-                .detach
-                .as_mut()
-                .ok_or(ResidentSendSourcePreparationFailure::Detach(
-                    dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
-                        dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
-                    ),
-                ))?;
-        self.reserve_owned_term_cohort_detach_capacity(detach, need)
-            .map_err(ResidentSendSourcePreparationFailure::Detach)
-    }
-
-    /// Add one inventoried placeholder for a rooted Hybrid semantic Need.
-    #[doc(hidden)]
-    pub fn prepare_exact_resident_send_source_detach_semantic_root(
-        &self,
-        session: &mut ResidentSendSourceDetachSession,
-        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-    ) -> Result<(), ResidentSendSourcePreparationFailure> {
-        let detach =
-            session
-                .detach
-                .as_mut()
-                .ok_or(ResidentSendSourcePreparationFailure::Detach(
-                    dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
-                        dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
-                    ),
-                ))?;
-        self.prepare_owned_term_cohort_detach_semantic_root(detach, need)
-            .map_err(ResidentSendSourcePreparationFailure::Detach)
-    }
-
-    /// Fill one already inventoried Hybrid semantic placeholder.
-    #[doc(hidden)]
-    pub fn fulfill_exact_resident_send_source_detach_semantic_root(
-        &self,
-        lease: &SchedulerTermLease,
-        session: &mut ResidentSendSourceDetachSession,
-        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-    ) -> Result<(), ResidentSendSourcePreparationFailure> {
-        let detach =
-            session
-                .detach
-                .as_mut()
-                .ok_or(ResidentSendSourcePreparationFailure::Detach(
-                    dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
-                        dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
-                    ),
-                ))?;
-        self.fulfill_owned_term_cohort_detach_semantic_root(lease, detach, need)
-            .map_err(ResidentSendSourcePreparationFailure::Detach)
+        let step = self.advance_owned_term_cohort_detach(lease, detach);
+        ResidentSendSourceDetachStep {
+            work_performed: step.work_performed,
+            result: step
+                .result
+                .map(|progress| match progress {
+                    dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending => {
+                        ResidentSendSourceDetachProgress::Pending
+                    }
+                    dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready => {
+                        ResidentSendSourceDetachProgress::Ready
+                    }
+                })
+                .map_err(ResidentSendSourcePreparationFailure::Detach),
+        }
     }
 
     /// Rebind every source-relative receipt after one complete collection.
@@ -2004,12 +1982,20 @@ impl ProcessTermContext<'_> {
         &self,
         lease: &SchedulerTermLease,
         session: &mut ResidentSendSourceDetachSession,
-    ) -> Result<usize, ResidentSendSourcePreparationFailure> {
+    ) -> ResidentSendSourceDetachStep<usize> {
         let Some(detach) = &mut session.detach else {
-            return Ok(0);
+            return ResidentSendSourceDetachStep {
+                work_performed: 0,
+                result: Ok(0),
+            };
         };
-        self.refresh_owned_term_cohort_detach_after_collection(lease, detach)
-            .map_err(ResidentSendSourcePreparationFailure::Detach)
+        let refresh = self.refresh_owned_term_cohort_detach_after_collection(lease, detach);
+        ResidentSendSourceDetachStep {
+            work_performed: refresh.work_performed,
+            result: refresh
+                .result
+                .map_err(ResidentSendSourcePreparationFailure::Detach),
+        }
     }
 
     /// Publish a ready bounded source cohort and then commit its send token.
@@ -2019,7 +2005,7 @@ impl ProcessTermContext<'_> {
         process: &mut Process,
         lease: &SchedulerTermLease,
         session: ResidentSendSourceDetachSession,
-    ) -> Result<ResidentSendSources, ResidentSendSourcePreparationFailure> {
+    ) -> ResidentSendSourceDetachStep<ResidentSendSources> {
         let ResidentSendSourceDetachSession {
             detach,
             payload,
@@ -2032,144 +2018,156 @@ impl ProcessTermContext<'_> {
         let token_parts = prepared_token
             .as_ref()
             .map(crate::process::PreparedResidentSeqTraceSend::fanout_parts);
-        let cohort = match detach {
-            Some(detach) => Some(
-                self.finish_owned_term_cohort_detach(lease, detach)
-                    .map_err(ResidentSendSourcePreparationFailure::Detach)?,
-            ),
-            None => None,
-        };
-        let mut roles = cohort.map(OwnedTermCohort::into_terms);
-        if let ResidentSendDetachPayload::Port {
-            project_command_data,
-            include_message_return,
-        } = &payload
-        {
-            let command_data = project_command_data.then(|| {
-                roles
-                    .as_mut()
-                    .and_then(Iterator::next)
-                    .expect("one port command retains its command-data role")
-            });
-            let port_return_message = (*include_message_return).then(|| {
-                roles
-                    .as_mut()
-                    .and_then(Iterator::next)
-                    .expect("one returning port send retains its lexical message")
-            });
-            for _ in 0..ordinary_trace_count {
-                ordinary_trace_messages.push(
+        let mut work_performed = 0;
+        let result = (|| {
+            let cohort = match detach {
+                Some(detach) => {
+                    let finish = self.finish_owned_term_cohort_detach(lease, detach);
+                    work_performed = finish.work_performed;
+                    Some(
+                        finish
+                            .result
+                            .map_err(ResidentSendSourcePreparationFailure::Detach)?,
+                    )
+                }
+                None => None,
+            };
+            let mut roles = cohort.map(OwnedTermCohort::into_terms);
+            if let ResidentSendDetachPayload::Port {
+                project_command_data,
+                include_message_return,
+            } = &payload
+            {
+                let command_data = project_command_data.then(|| {
                     roles
                         .as_mut()
                         .and_then(Iterator::next)
-                        .expect("one port send retains every ordinary trace role"),
+                        .expect("one port command retains its command-data role")
+                });
+                let port_return_message = (*include_message_return).then(|| {
+                    roles
+                        .as_mut()
+                        .and_then(Iterator::next)
+                        .expect("one returning port send retains its lexical message")
+                });
+                for _ in 0..ordinary_trace_count {
+                    ordinary_trace_messages.push(
+                        roles
+                            .as_mut()
+                            .and_then(Iterator::next)
+                            .expect("one port send retains every ordinary trace role"),
+                    );
+                }
+                let seq_trace_event = token_parts.map(|(_, metadata)| {
+                    let message = roles
+                        .as_mut()
+                        .and_then(Iterator::next)
+                        .expect("one port send retains its sequential event message");
+                    let label = roles
+                        .as_mut()
+                        .and_then(Iterator::next)
+                        .expect("one port send retains its sequential event label");
+                    (message, crate::OwnedSeqTraceToken::new(label, metadata))
+                });
+                assert_eq!(
+                    authored_trace_target_count, 0,
+                    "a port send has no resident authored target source"
                 );
+                assert!(
+                    authored_trace_targets.is_empty(),
+                    "a port send has no detached authored target"
+                );
+                assert!(
+                    roles.as_mut().is_none_or(|roles| roles.next().is_none()),
+                    "one port send consumes every declared source role"
+                );
+                if let Some(prepared_token) = prepared_token {
+                    process.commit_resident_seq_trace_for_bounded_send(prepared_token);
+                }
+                return Ok(ResidentSendSources {
+                    payload: ResidentSendFinishedPayload::Port(command_data),
+                    port_return_message,
+                    ordinary_trace_messages,
+                    seq_trace_event,
+                    authored_trace_targets,
+                });
             }
-            let seq_trace_event = token_parts.map(|(_, metadata)| {
-                let message = roles
+            let resident_payload = matches!(&payload, ResidentSendDetachPayload::Resident);
+            let payload_message = match payload {
+                ResidentSendDetachPayload::Resident => roles
                     .as_mut()
                     .and_then(Iterator::next)
-                    .expect("one port send retains its sequential event message");
+                    .expect("one resident send retains its payload role"),
+                ResidentSendDetachPayload::Owned(source) => source,
+                ResidentSendDetachPayload::Port { .. } => {
+                    unreachable!("the port-send source returned through its purpose terminal")
+                }
+            };
+            let delivery_token = token_parts.as_ref().map(|(_, metadata)| {
                 let label = roles
                     .as_mut()
                     .and_then(Iterator::next)
-                    .expect("one port send retains its sequential event label");
+                    .expect("one bounded send retains its delivery label role");
+                crate::OwnedSeqTraceToken::new(label, metadata.clone())
+            });
+            if resident_payload {
+                for _ in 0..ordinary_trace_count {
+                    ordinary_trace_messages.push(
+                        roles
+                            .as_mut()
+                            .and_then(Iterator::next)
+                            .expect("one resident send retains every ordinary trace role"),
+                    );
+                }
+            } else {
+                ordinary_trace_messages
+                    .extend(std::iter::repeat_n(&payload_message, ordinary_trace_count).cloned());
+            }
+            let seq_trace_event = token_parts.map(|(_, metadata)| {
+                let message = if resident_payload {
+                    roles
+                        .as_mut()
+                        .and_then(Iterator::next)
+                        .expect("one resident send retains its sequential event message")
+                } else {
+                    payload_message.clone()
+                };
+                let label = roles
+                    .as_mut()
+                    .and_then(Iterator::next)
+                    .expect("one bounded send retains its sequential event label");
                 (message, crate::OwnedSeqTraceToken::new(label, metadata))
             });
-            assert_eq!(
-                authored_trace_target_count, 0,
-                "a port send has no resident authored target source"
-            );
-            assert!(
-                authored_trace_targets.is_empty(),
-                "a port send has no detached authored target"
-            );
+            for _ in 0..authored_trace_target_count {
+                authored_trace_targets.push(
+                    roles
+                        .as_mut()
+                        .and_then(Iterator::next)
+                        .expect("each authored send trace retains its exact target role"),
+                );
+            }
             assert!(
                 roles.as_mut().is_none_or(|roles| roles.next().is_none()),
-                "one port send consumes every declared source role"
+                "one bounded send consumes every declared source role"
             );
             if let Some(prepared_token) = prepared_token {
                 process.commit_resident_seq_trace_for_bounded_send(prepared_token);
             }
-            return Ok(ResidentSendSources {
-                payload: ResidentSendFinishedPayload::Port(command_data),
-                port_return_message,
+            Ok(ResidentSendSources {
+                payload: ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(
+                    payload_message,
+                    delivery_token,
+                )),
+                port_return_message: None,
                 ordinary_trace_messages,
                 seq_trace_event,
                 authored_trace_targets,
-            });
+            })
+        })();
+        ResidentSendSourceDetachStep {
+            work_performed,
+            result,
         }
-        let resident_payload = matches!(&payload, ResidentSendDetachPayload::Resident);
-        let payload_message = match payload {
-            ResidentSendDetachPayload::Resident => roles
-                .as_mut()
-                .and_then(Iterator::next)
-                .expect("one resident send retains its payload role"),
-            ResidentSendDetachPayload::Owned(source) => source,
-            ResidentSendDetachPayload::Port { .. } => {
-                unreachable!("the port-send source returned through its purpose terminal")
-            }
-        };
-        let delivery_token = token_parts.as_ref().map(|(_, metadata)| {
-            let label = roles
-                .as_mut()
-                .and_then(Iterator::next)
-                .expect("one bounded send retains its delivery label role");
-            crate::OwnedSeqTraceToken::new(label, metadata.clone())
-        });
-        if resident_payload {
-            for _ in 0..ordinary_trace_count {
-                ordinary_trace_messages.push(
-                    roles
-                        .as_mut()
-                        .and_then(Iterator::next)
-                        .expect("one resident send retains every ordinary trace role"),
-                );
-            }
-        } else {
-            ordinary_trace_messages
-                .extend(std::iter::repeat_n(&payload_message, ordinary_trace_count).cloned());
-        }
-        let seq_trace_event = token_parts.map(|(_, metadata)| {
-            let message = if resident_payload {
-                roles
-                    .as_mut()
-                    .and_then(Iterator::next)
-                    .expect("one resident send retains its sequential event message")
-            } else {
-                payload_message.clone()
-            };
-            let label = roles
-                .as_mut()
-                .and_then(Iterator::next)
-                .expect("one bounded send retains its sequential event label");
-            (message, crate::OwnedSeqTraceToken::new(label, metadata))
-        });
-        for _ in 0..authored_trace_target_count {
-            authored_trace_targets.push(
-                roles
-                    .as_mut()
-                    .and_then(Iterator::next)
-                    .expect("each authored send trace retains its exact target role"),
-            );
-        }
-        assert!(
-            roles.as_mut().is_none_or(|roles| roles.next().is_none()),
-            "one bounded send consumes every declared source role"
-        );
-        if let Some(prepared_token) = prepared_token {
-            process.commit_resident_seq_trace_for_bounded_send(prepared_token);
-        }
-        Ok(ResidentSendSources {
-            payload: ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(
-                payload_message,
-                delivery_token,
-            )),
-            port_return_message: None,
-            ordinary_trace_messages,
-            seq_trace_event,
-            authored_trace_targets,
-        })
     }
 
     /// Detach a runtime-NIF payload and its ordinary trace roles.
@@ -2184,48 +2182,57 @@ impl ProcessTermContext<'_> {
         lease: &SchedulerTermLease,
         message: ExecutionWord,
         ordinary_trace_count: usize,
-    ) -> Result<ResidentSendSources, ResidentSendSourcePreparationFailure> {
-        let root_count = ordinary_trace_count
-            .checked_add(1)
-            .ok_or(ResidentSendSourcePreparationFailure::Storage)?;
-        let mut roots = Vec::new();
-        roots
-            .try_reserve_exact(root_count)
-            .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
-        if roots.capacity() != root_count {
-            return Err(ResidentSendSourcePreparationFailure::Storage);
+    ) -> ResidentSendSourceDetachStep<ResidentSendSources> {
+        let mut work_performed = 0;
+        let result = (|| {
+            let root_count = ordinary_trace_count
+                .checked_add(1)
+                .ok_or(ResidentSendSourcePreparationFailure::Storage)?;
+            let mut roots = Vec::new();
+            roots
+                .try_reserve_exact(root_count)
+                .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
+            if roots.capacity() != root_count {
+                return Err(ResidentSendSourcePreparationFailure::Storage);
+            }
+            let mut ordinary_trace_messages = Vec::new();
+            ordinary_trace_messages
+                .try_reserve_exact(ordinary_trace_count)
+                .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
+            if ordinary_trace_messages.capacity() != ordinary_trace_count {
+                return Err(ResidentSendSourcePreparationFailure::Storage);
+            }
+            roots.push(message);
+            roots.extend(std::iter::repeat_n(message, ordinary_trace_count));
+            let cohort = self.detach_owned_term_cohort(lease, &roots);
+            work_performed = cohort.work_performed;
+            let cohort = cohort
+                .result
+                .map_err(ResidentSendSourcePreparationFailure::Detach)?;
+            let mut roles = cohort.into_terms();
+            let payload = roles
+                .next()
+                .expect("one runtime NIF send retains its payload role");
+            ordinary_trace_messages.extend(roles.by_ref());
+            assert_eq!(
+                ordinary_trace_messages.len(),
+                ordinary_trace_count,
+                "one runtime NIF send consumes every declared ordinary trace role"
+            );
+            Ok(ResidentSendSources {
+                payload: ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(
+                    payload, None,
+                )),
+                port_return_message: None,
+                ordinary_trace_messages,
+                seq_trace_event: None,
+                authored_trace_targets: Vec::new(),
+            })
+        })();
+        ResidentSendSourceDetachStep {
+            work_performed,
+            result,
         }
-        let mut ordinary_trace_messages = Vec::new();
-        ordinary_trace_messages
-            .try_reserve_exact(ordinary_trace_count)
-            .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
-        if ordinary_trace_messages.capacity() != ordinary_trace_count {
-            return Err(ResidentSendSourcePreparationFailure::Storage);
-        }
-        roots.push(message);
-        roots.extend(std::iter::repeat_n(message, ordinary_trace_count));
-        let cohort = self
-            .detach_owned_term_cohort(lease, &roots)
-            .map_err(ResidentSendSourcePreparationFailure::Detach)?;
-        let mut roles = cohort.into_terms();
-        let payload = roles
-            .next()
-            .expect("one runtime NIF send retains its payload role");
-        ordinary_trace_messages.extend(roles.by_ref());
-        assert_eq!(
-            ordinary_trace_messages.len(),
-            ordinary_trace_count,
-            "one runtime NIF send consumes every declared ordinary trace role"
-        );
-        Ok(ResidentSendSources {
-            payload: ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(
-                payload, None,
-            )),
-            port_return_message: None,
-            ordinary_trace_messages,
-            seq_trace_event: None,
-            authored_trace_targets: Vec::new(),
-        })
     }
 
     /// Prepare one already-owned native payload for the shared send terminal.
@@ -2242,18 +2249,25 @@ impl ProcessTermContext<'_> {
         lease: &SchedulerTermLease,
         source: OwnedTerm,
         ordinary_trace_count: usize,
-    ) -> Result<ResidentSendSources, ResidentOwnedSendSourcePreparationFailure> {
+    ) -> ResidentSendSourceDetachStep<ResidentSendSources, ResidentOwnedSendSourcePreparationFailure>
+    {
         let fail = |source, failure| ResidentOwnedSendSourcePreparationFailure { source, failure };
+        let mut work_performed = 0;
         let mut ordinary_trace_messages = Vec::new();
         if ordinary_trace_messages
             .try_reserve_exact(ordinary_trace_count)
             .is_err()
         {
-            return Err(fail(source, ResidentSendSourcePreparationFailure::Storage));
+            return ResidentSendSourceDetachStep {
+                work_performed,
+                result: Err(fail(source, ResidentSendSourcePreparationFailure::Storage)),
+            };
         }
-        process.with_prepared_resident_seq_trace_for_send(|token| {
+        let result = process.with_prepared_resident_seq_trace_for_send(|token| {
             let labels = if let Some(token) = token {
-                match self.detach_owned_term_cohort(lease, &[token.label, token.label]) {
+                let labels = self.detach_owned_term_cohort(lease, &[token.label, token.label]);
+                work_performed = labels.work_performed;
+                match labels.result {
                     Ok(labels) => Some(labels),
                     Err(failure) => {
                         return Err(fail(
@@ -2302,7 +2316,11 @@ impl ProcessTermContext<'_> {
                 seq_trace_event,
                 authored_trace_targets: Vec::new(),
             })
-        })
+        });
+        ResidentSendSourceDetachStep {
+            work_performed,
+            result,
+        }
     }
 
     /// Prepare an already-owned Rustler NIF payload without sequential trace.
@@ -2353,7 +2371,7 @@ impl ProcessTermContext<'_> {
         lease: &SchedulerTermLease,
         candidate: &crate::ResidentReceiveCandidate,
         identity_domain: &VmIdentityDomain,
-    ) -> Result<
+    ) -> ResidentDetachStep<
         (
             PreparedResidentReceiveRemoval,
             Option<(OwnedTerm, crate::OwnedSeqTraceToken)>,
@@ -2362,7 +2380,8 @@ impl ProcessTermContext<'_> {
     > {
         let generation = candidate.generation();
         let rare_is_none = process.rare.is_none();
-        process
+        let mut work_performed = 0;
+        let result = process
             .inbox
             .with_resident_receive_candidate_words(candidate, |payload, live_trace| {
                 let prepared_rare = if live_trace.is_some() && rare_is_none {
@@ -2376,8 +2395,10 @@ impl ProcessTermContext<'_> {
                 let trace = match live_trace {
                     None => None,
                     Some((label, metadata)) => {
-                        let cohort = self
-                            .detach_owned_term_cohort(lease, &[payload, label])
+                        let cohort = self.detach_owned_term_cohort(lease, &[payload, label]);
+                        work_performed = cohort.work_performed;
+                        let cohort = cohort
+                            .result
                             .map_err(ResidentReceiveRemovalPreparationFailure::Detach)?;
                         let mut roles = cohort.into_terms();
                         let message = roles
@@ -2406,7 +2427,11 @@ impl ProcessTermContext<'_> {
                     trace,
                 ))
             })
-            .map_err(|_| ResidentReceiveRemovalPreparationFailure::StaleCandidate)?
+            .map_err(|_| ResidentReceiveRemovalPreparationFailure::StaleCandidate)?;
+        ResidentDetachStep {
+            work_performed,
+            result,
+        }
     }
 }
 
@@ -2418,10 +2443,8 @@ impl ResidentNativeMailboxTermScope<'_, '_> {
         process: &mut Process,
         lease: &SchedulerTermLease,
         _identity_domain: &VmIdentityDomain,
-    ) -> Result<
-        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
-        ResidentNativeMailboxTakeFailure,
-    > {
+    ) -> ResidentNativeMailboxTakeOutcome<Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>>
+    {
         if self.request_cleanup {
             let reference = self
                 .request_ref
@@ -2488,187 +2511,212 @@ pub(super) fn take_native_mailbox_message_owned_from(
     heap: &ProcessTermContext<'_>,
     lease: &SchedulerTermLease,
     mode: NativeMailboxTakeMode<'_>,
-) -> Result<Option<NativeMailboxTaken>, ResidentNativeMailboxTakeFailure> {
-    let request = match process.resident_native_mailbox_detach_request() {
-        Some(request) => {
-            let matching_mode =
-                process.with_resident_native_mailbox_detach_mut(request, |session| {
-                    matches!(
-                        (&session.candidate, mode),
-                        (
-                            ResidentNativeMailboxCandidate::Metadata { .. },
-                            NativeMailboxTakeMode::Metadata
-                        ) | (
-                            ResidentNativeMailboxCandidate::Any(..),
-                            NativeMailboxTakeMode::Any | NativeMailboxTakeMode::Service
-                        ) | (
-                            ResidentNativeMailboxCandidate::Refs(..),
-                            NativeMailboxTakeMode::AliasRequest(..)
-                                | NativeMailboxTakeMode::AliasRequestCleanup(..)
-                                | NativeMailboxTakeMode::Refs { .. }
-                                | NativeMailboxTakeMode::System
+) -> ResidentNativeMailboxTakeOutcome<Option<NativeMailboxTaken>> {
+    let mut work_performed = 0;
+    let result = (|| -> Result<Option<NativeMailboxTaken>, ResidentNativeMailboxTakeFailure> {
+        let request = match process.resident_native_mailbox_detach_request() {
+            Some(request) => {
+                let matching_mode =
+                    process.with_resident_native_mailbox_detach_mut(request, |session| {
+                        matches!(
+                            (&session.candidate, mode),
+                            (
+                                ResidentNativeMailboxCandidate::Metadata { .. },
+                                NativeMailboxTakeMode::Metadata
+                            ) | (
+                                ResidentNativeMailboxCandidate::Any(..),
+                                NativeMailboxTakeMode::Any | NativeMailboxTakeMode::Service
+                            ) | (
+                                ResidentNativeMailboxCandidate::Refs(..),
+                                NativeMailboxTakeMode::AliasRequest(..)
+                                    | NativeMailboxTakeMode::AliasRequestCleanup(..)
+                                    | NativeMailboxTakeMode::Refs { .. }
+                                    | NativeMailboxTakeMode::System
+                            )
                         )
-                    )
-                })?;
-            if !matching_mode {
-                return Err(ResidentNativeMailboxTakeFailure::SlotOccupied);
-            }
-            request
-        }
-        None => {
-            let (candidate, detach, live_token) = match mode {
-                NativeMailboxTakeMode::Metadata => {
-                    let Some(dictionary) = process
-                        .native_process_dictionary()
-                        .filter(|dictionary| !dictionary.is_empty())
-                    else {
-                        return Ok(Some(NativeMailboxTaken::Metadata(
-                            ResidentNativeSysMetadata {
-                                parent: process.parent.clone(),
-                                dictionary_roles: Vec::new(),
-                            },
-                        )));
-                    };
-                    let mut roots = Vec::new();
-                    roots
-                        .try_reserve_exact(
-                            dictionary
-                                .len()
-                                .checked_mul(2)
-                                .expect("a resident dictionary extent fits its root inventory"),
-                        )
-                        .map_err(ResidentNativeMailboxTakeFailure::ColdState)?;
-                    heap.with_current_scope(|scope| {
-                        scope.visit_process_dictionary_pairs(dictionary, |_, key, value| {
-                            roots.extend([key, value]);
-                            Ok::<_, core::convert::Infallible>(())
-                        })
-                    })
-                    .map_err(|_| ResidentNativeMailboxTakeFailure::Dictionary)?;
-                    let detach = heap
-                        .start_owned_term_cohort_detach(lease, &roots)
-                        .map_err(ResidentNativeMailboxTakeFailure::Detach)?;
-                    (
-                        ResidentNativeMailboxCandidate::Metadata {
-                            parent: process.parent.clone(),
-                        },
-                        detach,
-                        false,
-                    )
+                    })?;
+                if !matching_mode {
+                    return Err(ResidentNativeMailboxTakeFailure::SlotOccupied);
                 }
-                NativeMailboxTakeMode::Any | NativeMailboxTakeMode::Service => {
-                    let parent = process.parent.as_ref();
-                    let candidate = process
-                        .inbox
-                        .next_resident_receive_candidate()
-                        .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)?;
-                    let Some(candidate) = candidate else {
-                        return Ok(None);
-                    };
-                    let (detach, live_token, message_kind) = process
-                        .inbox
-                        .with_resident_fiber_receive_candidate_words(
-                            &candidate,
-                            |payload, live_trace| {
-                                let mut message_kind = Ok(ResidentNativeMessageKind::Message);
-                                if matches!(mode, NativeMailboxTakeMode::Service) {
-                                    heap.with_term_ref(payload, &mut |message| {
-                                        message_kind = resident_parent_exit_kind(&message, parent);
-                                    })
-                                    .map_err(ResidentNativeMailboxTakeFailure::Term)?;
-                                }
-                                let message_kind = message_kind
-                                    .map_err(ResidentNativeMailboxTakeFailure::Projection)?;
-                                let live_token = live_trace.is_some();
-                                let roots =
-                                    [payload, live_trace.map_or(payload, |(label, _)| label)];
-                                let root_count = 1 + usize::from(live_token);
-                                heap.start_owned_term_cohort_detach(lease, &roots[..root_count])
+                request
+            }
+            None => {
+                let (candidate, detach, live_token) = match mode {
+                    NativeMailboxTakeMode::Metadata => {
+                        let Some(dictionary) = process
+                            .native_process_dictionary()
+                            .filter(|dictionary| !dictionary.is_empty())
+                        else {
+                            return Ok(Some(NativeMailboxTaken::Metadata(
+                                ResidentNativeSysMetadata {
+                                    parent: process.parent.clone(),
+                                    dictionary_roles: Vec::new(),
+                                },
+                            )));
+                        };
+                        let mut roots = Vec::new();
+                        roots
+                            .try_reserve_exact(
+                                dictionary
+                                    .len()
+                                    .checked_mul(2)
+                                    .expect("a resident dictionary extent fits its root inventory"),
+                            )
+                            .map_err(ResidentNativeMailboxTakeFailure::ColdState)?;
+                        heap.with_current_scope(|scope| {
+                            scope.visit_process_dictionary_pairs(dictionary, |_, key, value| {
+                                roots.extend([key, value]);
+                                work_performed = work_performed
+                                    .checked_add(2)
+                                    .expect("dictionary root selection work fits usize");
+                                Ok::<_, core::convert::Infallible>(())
+                            })
+                        })
+                        .map_err(|_| ResidentNativeMailboxTakeFailure::Dictionary)?;
+                        let detach = heap
+                            .start_owned_term_cohort_detach(lease, roots)
+                            .map_err(ResidentNativeMailboxTakeFailure::Detach)?;
+                        (
+                            ResidentNativeMailboxCandidate::Metadata {
+                                parent: process.parent.clone(),
+                            },
+                            detach,
+                            false,
+                        )
+                    }
+                    NativeMailboxTakeMode::Any | NativeMailboxTakeMode::Service => {
+                        let parent = process.parent.as_ref();
+                        let candidate = process
+                            .inbox
+                            .next_resident_receive_candidate()
+                            .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)?;
+                        let Some(candidate) = candidate else {
+                            return Ok(None);
+                        };
+                        let (detach, live_token, message_kind) = process
+                            .inbox
+                            .with_resident_fiber_receive_candidate_words(
+                                &candidate,
+                                |payload, live_trace| {
+                                    let mut message_kind = Ok(ResidentNativeMessageKind::Message);
+                                    if matches!(mode, NativeMailboxTakeMode::Service) {
+                                        heap.with_term_ref(payload, &mut |message| {
+                                            message_kind =
+                                                resident_parent_exit_kind(&message, parent);
+                                        })
+                                        .map_err(ResidentNativeMailboxTakeFailure::Term)?;
+                                    }
+                                    let message_kind = message_kind
+                                        .map_err(ResidentNativeMailboxTakeFailure::Projection)?;
+                                    let live_token = live_trace.is_some();
+                                    let roots =
+                                        [payload, live_trace.map_or(payload, |(label, _)| label)];
+                                    let root_count = 1 + usize::from(live_token);
+                                    work_performed = work_performed
+                                        .checked_add(root_count)
+                                        .expect("mailbox root selection work fits usize");
+                                    heap.start_owned_term_cohort_detach(
+                                        lease,
+                                        roots[..root_count].to_vec(),
+                                    )
                                     .map(|detach| (detach, live_token, message_kind))
                                     .map_err(ResidentNativeMailboxTakeFailure::Detach)
-                            },
+                                },
+                            )
+                            .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)??;
+                        (
+                            ResidentNativeMailboxCandidate::Any(candidate, message_kind),
+                            detach,
+                            live_token,
                         )
-                        .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)??;
-                    (
-                        ResidentNativeMailboxCandidate::Any(candidate, message_kind),
-                        detach,
-                        live_token,
-                    )
-                }
-                selection @ (NativeMailboxTakeMode::AliasRequest(..)
-                | NativeMailboxTakeMode::AliasRequestCleanup(..)
-                | NativeMailboxTakeMode::Refs { .. }
-                | NativeMailboxTakeMode::System) => {
-                    let candidate =
-                        if matches!(selection, NativeMailboxTakeMode::AliasRequestCleanup(..)) {
+                    }
+                    selection @ (NativeMailboxTakeMode::AliasRequest(..)
+                    | NativeMailboxTakeMode::AliasRequestCleanup(..)
+                    | NativeMailboxTakeMode::Refs { .. }
+                    | NativeMailboxTakeMode::System) => {
+                        let candidate = if matches!(
+                            selection,
+                            NativeMailboxTakeMode::AliasRequestCleanup(..)
+                        ) {
                             process.next_native_request_cleanup_candidate()?
                         } else {
                             process.next_selected_native_ref_candidate()?
                         };
-                    let Some(candidate) = candidate else {
-                        return Ok(None);
-                    };
-                    let parent = process.parent.as_ref();
-                    let prepared = process
-                        .inbox
-                        .with_resident_mailbox_await_candidate_words(
-                            &candidate,
-                            |payload, live_trace| {
-                                let mut matched = None;
-                                let mut message_kind = Ok(ResidentNativeMessageKind::Message);
-                                heap.with_term_ref(payload, &mut |message| {
-                                    if matches!(selection, NativeMailboxTakeMode::System) {
-                                        message_kind = resident_parent_exit_kind(&message, parent);
+                        let Some(candidate) = candidate else {
+                            return Ok(None);
+                        };
+                        let parent = process.parent.as_ref();
+                        let prepared = process
+                            .inbox
+                            .with_resident_mailbox_await_candidate_words(
+                                &candidate,
+                                |payload, live_trace| {
+                                    let mut matched = None;
+                                    let mut message_kind = Ok(ResidentNativeMessageKind::Message);
+                                    heap.with_term_ref(payload, &mut |message| {
+                                        if matches!(selection, NativeMailboxTakeMode::System) {
+                                            message_kind =
+                                                resident_parent_exit_kind(&message, parent);
+                                        }
+                                        matched = Some(match selection {
+                                            NativeMailboxTakeMode::System => {
+                                                resident_system_message_match(message, parent)
+                                            }
+                                            NativeMailboxTakeMode::Refs { refs, .. } => {
+                                                resident_fiber_receive_match(
+                                                    message,
+                                                    ResidentFiberReceiveSelection::Refs(refs),
+                                                )
+                                            }
+                                            NativeMailboxTakeMode::AliasRequest(refs) => {
+                                                resident_fiber_receive_match(
+                                                    message,
+                                                    ResidentFiberReceiveSelection::AliasRequests(
+                                                        refs,
+                                                    ),
+                                                )
+                                            }
+                                            NativeMailboxTakeMode::AliasRequestCleanup(refs) => {
+                                                resident_fiber_receive_match(
+                                                    message,
+                                                    ResidentFiberReceiveSelection::AliasRequests(
+                                                        refs,
+                                                    ),
+                                                )
+                                            }
+                                            NativeMailboxTakeMode::Any
+                                            | NativeMailboxTakeMode::Service
+                                            | NativeMailboxTakeMode::Metadata => unreachable!(),
+                                        });
+                                    })
+                                    .map_err(ResidentNativeMailboxTakeFailure::Term)?;
+                                    let message_kind = message_kind
+                                        .map_err(ResidentNativeMailboxTakeFailure::Projection)?;
+                                    let Some((watched_index, kind)) = matched
+                                        .expect("one successful native ref lend invokes its reader")
+                                        .map_err(ResidentNativeMailboxTakeFailure::Projection)?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    if matches!(
+                                        selection,
+                                        NativeMailboxTakeMode::AliasRequest(..)
+                                            | NativeMailboxTakeMode::AliasRequestCleanup(..)
+                                    ) && kind == ResidentFiberReceiveMatchKind::Other
+                                    {
+                                        return Ok(None);
                                     }
-                                    matched = Some(match selection {
-                                        NativeMailboxTakeMode::System => {
-                                            resident_system_message_match(message, parent)
-                                        }
-                                        NativeMailboxTakeMode::Refs { refs, .. } => {
-                                            resident_fiber_receive_match(
-                                                message,
-                                                ResidentFiberReceiveSelection::Refs(refs),
-                                            )
-                                        }
-                                        NativeMailboxTakeMode::AliasRequest(refs) => {
-                                            resident_fiber_receive_match(
-                                                message,
-                                                ResidentFiberReceiveSelection::AliasRequests(refs),
-                                            )
-                                        }
-                                        NativeMailboxTakeMode::AliasRequestCleanup(refs) => {
-                                            resident_fiber_receive_match(
-                                                message,
-                                                ResidentFiberReceiveSelection::AliasRequests(refs),
-                                            )
-                                        }
-                                        NativeMailboxTakeMode::Any
-                                        | NativeMailboxTakeMode::Service
-                                        | NativeMailboxTakeMode::Metadata => unreachable!(),
-                                    });
-                                })
-                                .map_err(ResidentNativeMailboxTakeFailure::Term)?;
-                                let message_kind = message_kind
-                                    .map_err(ResidentNativeMailboxTakeFailure::Projection)?;
-                                let Some((watched_index, kind)) = matched
-                                    .expect("one successful native ref lend invokes its reader")
-                                    .map_err(ResidentNativeMailboxTakeFailure::Projection)?
-                                else {
-                                    return Ok(None);
-                                };
-                                if matches!(
-                                    selection,
-                                    NativeMailboxTakeMode::AliasRequest(..)
-                                        | NativeMailboxTakeMode::AliasRequestCleanup(..)
-                                ) && kind == ResidentFiberReceiveMatchKind::Other
-                                {
-                                    return Ok(None);
-                                }
-                                let live_token = live_trace.is_some();
-                                let roots =
-                                    [payload, live_trace.map_or(payload, |(label, _)| label)];
-                                let root_count = 1 + usize::from(live_token);
-                                heap.start_owned_term_cohort_detach(lease, &roots[..root_count])
+                                    let live_token = live_trace.is_some();
+                                    let roots =
+                                        [payload, live_trace.map_or(payload, |(label, _)| label)];
+                                    let root_count = 1 + usize::from(live_token);
+                                    work_performed = work_performed
+                                        .checked_add(root_count)
+                                        .expect("mailbox root selection work fits usize");
+                                    heap.start_owned_term_cohort_detach(
+                                        lease,
+                                        roots[..root_count].to_vec(),
+                                    )
                                     .map(|detach| {
                                         Some((
                                             detach,
@@ -2679,213 +2727,192 @@ pub(super) fn take_native_mailbox_message_owned_from(
                                         ))
                                     })
                                     .map_err(ResidentNativeMailboxTakeFailure::Detach)
-                            },
+                                },
+                            )
+                            .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)??;
+                        let Some((detach, live_token, watched_index, kind, message_kind)) =
+                            prepared
+                        else {
+                            process.advance_selected_native_ref_candidate(&candidate)?;
+                            work_performed = 1;
+                            return Err(ResidentNativeMailboxTakeFailure::Pending);
+                        };
+                        (
+                            ResidentNativeMailboxCandidate::Refs(
+                                candidate,
+                                watched_index,
+                                kind,
+                                message_kind,
+                            ),
+                            detach,
+                            live_token,
                         )
-                        .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)??;
-                    let Some((detach, live_token, watched_index, kind, message_kind)) = prepared
-                    else {
-                        process.advance_selected_native_ref_candidate(&candidate)?;
-                        return Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 1 });
-                    };
-                    (
-                        ResidentNativeMailboxCandidate::Refs(
-                            candidate,
-                            watched_index,
-                            kind,
-                            message_kind,
-                        ),
-                        detach,
-                        live_token,
-                    )
+                    }
+                };
+                let request = process.prepare_resident_native_mailbox_detach_slot()?;
+                let session = ResidentNativeMailboxDetachSession {
+                    detach,
+                    candidate,
+                    live_token,
+                };
+                process.install_resident_native_mailbox_detach(request, session);
+                return Err(ResidentNativeMailboxTakeFailure::Pending);
+            }
+        };
+
+        // Signal folding runs between bounded detach turns. Its removals or a
+        // newly preferred receive lane can invalidate the original coordinate.
+        // Revalidate before doing more work, and retire only the duplicated detach
+        // roots on retry. The inbox payload and trace token remain unconsumed.
+        let session = process.take_resident_native_mailbox_detach(request)?;
+        let current = match &session.candidate {
+            ResidentNativeMailboxCandidate::Metadata { .. } => true,
+            ResidentNativeMailboxCandidate::Any(candidate, _) => process
+                .inbox
+                .with_resident_fiber_receive_candidate_words(candidate, |_, _| ())
+                .is_ok(),
+            ResidentNativeMailboxCandidate::Refs(candidate, ..) => process
+                .inbox
+                .with_resident_mailbox_await_candidate_words(candidate, |_, _| ())
+                .is_ok(),
+        };
+        if !current {
+            if matches!(session.candidate, ResidentNativeMailboxCandidate::Refs(..)) {
+                process.clear_selected_native_ref_scan();
+            }
+            drop(session);
+            // Cancellation is a bounded transition. Keep the owner runnable so
+            // the current mailbox front is reconsidered without another arrival.
+            return Err(ResidentNativeMailboxTakeFailure::Pending);
+        }
+        process.install_resident_native_mailbox_detach(request, session);
+
+        let refresh = process.with_resident_native_mailbox_detach_mut(request, |session| {
+            heap.refresh_owned_term_cohort_detach_after_collection(lease, &mut session.detach)
+        })?;
+        let refresh = settle_native_mailbox_detach_operation(process, request, refresh);
+        work_performed = refresh.work_performed;
+        let refresh_work = refresh.result?;
+        let advance = process.with_resident_native_mailbox_detach_mut(request, |session| {
+            heap.advance_owned_term_cohort_detach(lease, &mut session.detach)
+        })?;
+        let step = settle_native_mailbox_detach_operation(process, request, advance);
+        work_performed = refresh_work
+            .checked_add(step.work_performed)
+            .expect("one native-mailbox detach receipt fits usize");
+        let progress = step.result?;
+        match progress {
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending => {
+                Err(ResidentNativeMailboxTakeFailure::Pending)
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready => {
+                let session = process.take_resident_native_mailbox_detach(request)?;
+                let ResidentNativeMailboxDetachSession {
+                    detach,
+                    candidate,
+                    live_token,
+                } = session;
+                let finish = heap.finish_owned_term_cohort_detach(lease, detach);
+                work_performed = work_performed
+                    .checked_add(finish.work_performed)
+                    .expect("native-mailbox finish receipt fits usize");
+                let cohort = finish
+                    .result
+                    .map_err(ResidentNativeMailboxTakeFailure::Detach)?;
+                if let ResidentNativeMailboxCandidate::Metadata { parent } = candidate {
+                    return Ok(Some(NativeMailboxTaken::Metadata(
+                        ResidentNativeSysMetadata {
+                            parent,
+                            dictionary_roles: cohort.into_exact_terms(),
+                        },
+                    )));
                 }
-            };
-            let request = process.prepare_resident_native_mailbox_detach_slot()?;
-            let session = ResidentNativeMailboxDetachSession {
-                detach,
-                candidate,
-                live_token,
-            };
-            process.install_resident_native_mailbox_detach(request, session);
-            return Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 0 });
-        }
-    };
-
-    // Signal folding runs between bounded detach turns. Its removals or a
-    // newly preferred receive lane can invalidate the original coordinate.
-    // Revalidate before doing more work, and retire only the duplicated detach
-    // roots on retry. The inbox payload and trace token remain unconsumed.
-    let session = process.take_resident_native_mailbox_detach(request)?;
-    let current = match &session.candidate {
-        ResidentNativeMailboxCandidate::Metadata { .. } => true,
-        ResidentNativeMailboxCandidate::Any(candidate, _) => process
-            .inbox
-            .with_resident_fiber_receive_candidate_words(candidate, |_, _| ())
-            .is_ok(),
-        ResidentNativeMailboxCandidate::Refs(candidate, ..) => process
-            .inbox
-            .with_resident_mailbox_await_candidate_words(candidate, |_, _| ())
-            .is_ok(),
-    };
-    if !current {
-        if matches!(session.candidate, ResidentNativeMailboxCandidate::Refs(..)) {
-            process.clear_selected_native_ref_scan();
-        }
-        drop(session);
-        // Cancellation is a bounded transition. Keep the owner runnable so
-        // the current mailbox front is reconsidered without another arrival.
-        return Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 0 });
-    }
-    process.install_resident_native_mailbox_detach(request, session);
-
-    let refresh = process.with_resident_native_mailbox_detach_mut(request, |session| {
-        heap.refresh_owned_term_cohort_detach_after_collection(lease, &mut session.detach)
-    });
-    let refresh_work = settle_native_mailbox_detach_operation(process, request, refresh)?;
-    let advance = process.with_resident_native_mailbox_detach_mut(request, |session| {
-        heap.advance_owned_term_cohort_detach(lease, &mut session.detach)
-    });
-    let progress = settle_native_mailbox_detach_operation(process, request, advance)?;
-    let charged = |work: usize| {
-        refresh_work
-            .checked_add(work)
-            .expect("one native-mailbox detach charge fits usize")
-    };
-    match progress {
-        dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending { work_charged }
-        | dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation { work_charged } => {
-            Err(ResidentNativeMailboxTakeFailure::Pending {
-                work_charged: charged(work_charged),
-            })
-        }
-        dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedCapacity { work_charged, need } => {
-            let reserve = process.with_resident_native_mailbox_detach_mut(request, |session| {
-                heap.reserve_owned_term_cohort_detach_capacity(&mut session.detach, need)
-            });
-            settle_native_mailbox_detach_operation(process, request, reserve)?;
-            Err(ResidentNativeMailboxTakeFailure::Pending {
-                work_charged: charged(work_charged),
-            })
-        }
-        dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedResidentSemanticRoot {
-            work_charged,
-            need,
-            placeholder_prepared,
-        } => {
-            let semantic = process.with_resident_native_mailbox_detach_mut(request, |session| {
-                if placeholder_prepared {
-                    heap.fulfill_owned_term_cohort_detach_semantic_root(
-                        lease,
-                        &mut session.detach,
-                        &need,
+                let mut roles = cohort.into_terms();
+                let payload = roles
+                    .next()
+                    .expect("one native-mailbox detach retains its payload role");
+                let live_label = if live_token {
+                    Some(
+                        roles
+                            .next()
+                            .expect("one live native token retains its label role"),
                     )
                 } else {
-                    heap.prepare_owned_term_cohort_detach_semantic_root(&mut session.detach, &need)
-                }
-            });
-            settle_native_mailbox_detach_operation(process, request, semantic)?;
-            Err(ResidentNativeMailboxTakeFailure::Pending {
-                work_charged: charged(work_charged),
-            })
-        }
-        dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged: _ } => {
-            let session = process.take_resident_native_mailbox_detach(request)?;
-            let ResidentNativeMailboxDetachSession {
-                detach,
-                candidate,
-                live_token,
-            } = session;
-            let cohort = heap
-                .finish_owned_term_cohort_detach(lease, detach)
-                .map_err(ResidentNativeMailboxTakeFailure::Detach)?;
-            if let ResidentNativeMailboxCandidate::Metadata { parent } = candidate {
-                return Ok(Some(NativeMailboxTaken::Metadata(
-                    ResidentNativeSysMetadata {
-                        parent,
-                        dictionary_roles: cohort.into_exact_terms(),
-                    },
-                )));
-            }
-            let mut roles = cohort.into_terms();
-            let payload = roles
-                .next()
-                .expect("one native-mailbox detach retains its payload role");
-            let live_label = if live_token {
-                Some(
-                    roles
-                        .next()
-                        .expect("one live native token retains its label role"),
-                )
-            } else {
-                None
-            };
-            assert!(
-                roles.next().is_none(),
-                "one native-mailbox detach consumes every declared role"
-            );
-            let (token, kind, message_kind) = match candidate {
-                ResidentNativeMailboxCandidate::Metadata { .. } => {
-                    unreachable!("metadata returns its original cohort before message removal")
-                }
-                ResidentNativeMailboxCandidate::Any(candidate, message_kind) => (
-                    process.inbox.commit_resident_receive_candidate(candidate),
-                    None,
-                    message_kind,
-                ),
-                ResidentNativeMailboxCandidate::Refs(
-                    candidate,
-                    watched_index,
+                    None
+                };
+                assert!(
+                    roles.next().is_none(),
+                    "one native-mailbox detach consumes every declared role"
+                );
+                let (token, kind, message_kind) = match candidate {
+                    ResidentNativeMailboxCandidate::Metadata { .. } => {
+                        unreachable!("metadata returns its original cohort before message removal")
+                    }
+                    ResidentNativeMailboxCandidate::Any(candidate, message_kind) => (
+                        process.inbox.commit_resident_receive_candidate(candidate),
+                        None,
+                        message_kind,
+                    ),
+                    ResidentNativeMailboxCandidate::Refs(
+                        candidate,
+                        watched_index,
+                        kind,
+                        message_kind,
+                    ) => {
+                        let token = process
+                            .inbox
+                            .commit_resident_native_ref_candidate(candidate)
+                            .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)?;
+                        process.clear_selected_native_ref_scan();
+                        (token, Some((watched_index, kind)), message_kind)
+                    }
+                };
+                let token = token.into_seq_trace_token();
+                let trace = match token {
+                    ResidentInboxMsgToken::Undefined => {
+                        assert!(!live_token);
+                        None
+                    }
+                    ResidentInboxMsgToken::Nil => {
+                        assert!(!live_token);
+                        process.flags.seq_trace_token = None;
+                        None
+                    }
+                    ResidentInboxMsgToken::Token(token) if !token.is_current() => {
+                        process.retire_stale_seq_trace_state();
+                        None
+                    }
+                    ResidentInboxMsgToken::Token(token) => {
+                        assert!(live_token);
+                        let rare = process
+                            .rare
+                            .as_deref_mut()
+                            .expect("one native-mailbox slot preallocates receiver cold state");
+                        let metadata = install_arrived_seq_trace_token(
+                            &mut process.flags.seq_trace_token,
+                            rare,
+                            token,
+                        );
+                        Some(crate::OwnedSeqTraceToken::new(
+                            live_label.expect("one live token detaches its exact label"),
+                            metadata,
+                        ))
+                    }
+                    ResidentInboxMsgToken::MonitorDown(_) => {
+                        unreachable!("the inbox terminal unwraps monitor-DOWN metadata")
+                    }
+                };
+                Ok(Some(NativeMailboxTaken::Message(
+                    payload,
+                    trace,
                     kind,
                     message_kind,
-                ) => {
-                    let token = process
-                        .inbox
-                        .commit_resident_native_ref_candidate(candidate)
-                        .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)?;
-                    process.clear_selected_native_ref_scan();
-                    (token, Some((watched_index, kind)), message_kind)
-                }
-            };
-            let token = token.into_seq_trace_token();
-            let trace = match token {
-                ResidentInboxMsgToken::Undefined => {
-                    assert!(!live_token);
-                    None
-                }
-                ResidentInboxMsgToken::Nil => {
-                    assert!(!live_token);
-                    process.flags.seq_trace_token = None;
-                    None
-                }
-                ResidentInboxMsgToken::Token(token) if !token.is_current() => {
-                    process.retire_stale_seq_trace_state();
-                    None
-                }
-                ResidentInboxMsgToken::Token(token) => {
-                    assert!(live_token);
-                    let rare = process
-                        .rare
-                        .as_deref_mut()
-                        .expect("one native-mailbox slot preallocates receiver cold state");
-                    let metadata = install_arrived_seq_trace_token(
-                        &mut process.flags.seq_trace_token,
-                        rare,
-                        token,
-                    );
-                    Some(crate::OwnedSeqTraceToken::new(
-                        live_label.expect("one live token detaches its exact label"),
-                        metadata,
-                    ))
-                }
-                ResidentInboxMsgToken::MonitorDown(_) => {
-                    unreachable!("the inbox terminal unwraps monitor-DOWN metadata")
-                }
-            };
-            Ok(Some(NativeMailboxTaken::Message(
-                payload,
-                trace,
-                kind,
-                message_kind,
-            )))
+                )))
+            }
         }
+    })();
+    ResidentNativeMailboxTakeOutcome {
+        work_performed,
+        result,
     }
 }

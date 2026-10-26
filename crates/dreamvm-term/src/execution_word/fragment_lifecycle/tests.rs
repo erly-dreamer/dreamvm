@@ -5009,3 +5009,452 @@ fn persistent_empty_tuple_binding_keeps_global_value_without_literal_release() {
         assert_eq!(old.persistent_value_is_published(), None);
     }
 }
+
+#[test]
+fn bounded_detach_manifest_and_local_join_keep_work_charges_and_close() {
+    fn assert_send<T: Send>() {}
+    assert_send::<FragmentDetachManifestPreparation>();
+    assert_send::<FragmentLocalPreparationSession>();
+    const COUNT: usize = 31;
+    let vm = VmIdentityDomain::new();
+    let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+    let resource = test_resource();
+    let segment = SegmentId::new(1).unwrap();
+    let make_proof = || {
+        let proof = execution_word_proof();
+        let mut words = Vec::new();
+        let mut starts = Vec::new();
+        let mut roots = Vec::new();
+        for index in 0..COUNT {
+            let offset = WordOffset::new((index * 2) as u64).unwrap();
+            starts.push(proof.fragment_object_start(offset, FragmentObjectShape::Resource));
+            roots.push(proof.fragment_root_location(FragmentRootShape::Boxed, segment, offset));
+            words.push(proof.fragment_header(ObjectKind::Resource, 1).unwrap());
+            words.push(
+                proof
+                    .fragment_lease_id(NonZeroU32::new(index as u32 + 1).unwrap())
+                    .unwrap(),
+            );
+        }
+        proof
+            .fragment_storage_seal_candidate(
+                vec![proof.structural_fragment_segment(
+                    segment,
+                    WordCount::new(words.len() as u64).unwrap(),
+                    words,
+                    starts,
+                )],
+                roots,
+            )
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+    };
+    let make_entries = || {
+        (0..COUNT)
+            .map(|index| {
+                RegionSetDetachBinaryManifestEntry::resource(
+                    resource.clone(),
+                    segment,
+                    WordOffset::new((index * 2 + 1) as u64).unwrap(),
+                )
+                .unwrap_or_else(|_| panic!("the fixture retains one Resource owner"))
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    };
+    let mut work_totals = Vec::new();
+    for budget in [1, 7] {
+        let mut manifest = domain.start_region_set_detach_manifest(make_entries());
+        let zero = manifest.advance(0);
+        assert_eq!(zero.work_performed, 0);
+        assert!(matches!(
+            zero.result,
+            Ok(FragmentDetachManifestProgress::Pending)
+        ));
+        let mut work = 0;
+        let manifest = loop {
+            let before = manifest.builder.as_ref().map_or(0, |builder| builder.len());
+            let step = manifest.advance(budget);
+            assert!(step.work_performed > 0 && step.work_performed <= budget);
+            work += step.work_performed;
+            match step.result.unwrap() {
+                FragmentDetachManifestProgress::Pending => {
+                    let after = manifest.builder.as_ref().map_or(0, |builder| builder.len());
+                    assert!(after.saturating_sub(before) <= budget);
+                }
+                FragmentDetachManifestProgress::Ready(manifest) => break manifest,
+            }
+        };
+        let expected = manifest.retained_storage_report().unwrap();
+        let mut local = domain.start_local(make_proof(), manifest);
+        let zero = local.advance(0);
+        assert_eq!(zero.work_performed, 0);
+        assert!(matches!(zero.result, Ok(None)));
+        let building = loop {
+            let before = local
+                .validation
+                .as_ref()
+                .map_or(0, |validation| validation.seen.len());
+            let step = local.advance(budget);
+            assert!(step.work_performed > 0 && step.work_performed <= budget);
+            work += step.work_performed;
+            match step.result.unwrap() {
+                None => {
+                    let after = local
+                        .validation
+                        .as_ref()
+                        .map_or(0, |validation| validation.seen.len());
+                    assert!(after.saturating_sub(before) <= budget);
+                    assert_eq!(domain.lifecycle_snapshot().live_registrations, 0);
+                }
+                Some(building) => break building,
+            }
+        };
+        let fragment = building.seal().unwrap();
+        assert_eq!(
+            fragment.region_set_detach_retained_manifest_accounting(),
+            (expected.0, expected.1, 0)
+        );
+        assert_eq!(domain.lifecycle_snapshot().live_registrations, 1);
+        let mut roots = fragment.prepare_owned_roots().unwrap();
+        while !roots.advance_one().unwrap() {}
+        let roots = roots.finish().unwrap();
+        assert_eq!(roots.len(), COUNT);
+        drop(roots);
+        assert_eq!(domain.lifecycle_snapshot().live_registrations, 0);
+        assert_eq!(domain.lifecycle_snapshot().live_manifest_requested_bytes, 0);
+        assert_eq!(resource.strong_count(), 1);
+        work_totals.push(work);
+    }
+    assert_eq!(work_totals[0], work_totals[1]);
+
+    let vm = VmIdentityDomain::new();
+    let (_manifest_owner, _manifest_domain, fragment_owner, domain) = protocol(vm);
+    let mut pending = domain.start_region_set_detach_manifest(make_entries());
+    assert!(matches!(
+        pending.advance(1).result,
+        Ok(FragmentDetachManifestProgress::Pending)
+    ));
+    assert!(matches!(
+        pending.advance(1).result,
+        Ok(FragmentDetachManifestProgress::Pending)
+    ));
+    fragment_owner.close();
+    let failed = pending.advance(1);
+    assert_eq!(failed.work_performed, 1);
+    assert!(matches!(
+        failed.result,
+        Err(FragmentBuildRejection::DomainClosed)
+    ));
+    assert!(
+        resource.strong_count() > 1,
+        "failed preparation retains partial owners for cancellation"
+    );
+    drop(pending);
+    assert_eq!(resource.strong_count(), 1);
+
+    let vm = VmIdentityDomain::new();
+    let (_manifest_owner, _manifest_domain, fragment_owner, domain) = protocol(vm);
+    let manifest = domain.region_set_detach_manifest(make_entries()).unwrap();
+    let mut pending = domain.start_local(make_proof(), manifest);
+    while !matches!(pending.phase, FragmentLocalPreparationPhase::Admit) {
+        let step = pending.advance(1);
+        assert_eq!(step.work_performed, 1);
+        assert!(matches!(step.result, Ok(None)));
+    }
+    fragment_owner.close();
+    let failed = pending.advance(1);
+    assert_eq!(failed.work_performed, 1);
+    assert!(matches!(
+        failed.result,
+        Err(FragmentBuildRejection::DomainClosed)
+    ));
+    assert_eq!(domain.lifecycle_snapshot().live_registrations, 0);
+    assert!(resource.strong_count() > 1);
+    drop(pending);
+    assert_eq!(resource.strong_count(), 1);
+}
+
+#[test]
+fn bounded_origin_install_retains_unique_custody_and_rejects_unordered_origins() {
+    fn assert_send<T: Send>() {}
+    assert_send::<FragmentDetachedOriginsPreparationStorage>();
+    const COUNT: usize = 17;
+    let vm = VmIdentityDomain::new();
+    let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm.clone());
+    let make = |count: usize| {
+        let proof = execution_word_proof();
+        let segment = SegmentId::new(1).unwrap();
+        let mut words = Vec::new();
+        let mut starts = Vec::new();
+        let mut roots = Vec::new();
+        for index in 0..count {
+            let offset = WordOffset::new((index * 2) as u64).unwrap();
+            starts.push(proof.fragment_object_start(offset, FragmentObjectShape::Tuple));
+            roots.push(proof.fragment_root_location(FragmentRootShape::Boxed, segment, offset));
+            words.extend([
+                proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                proof.fragment_nil(),
+            ]);
+        }
+        let proof = proof
+            .fragment_storage_seal_candidate(
+                vec![proof.structural_fragment_segment(
+                    segment,
+                    WordCount::new(words.len() as u64).unwrap(),
+                    words,
+                    starts,
+                )],
+                roots,
+            )
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0;
+        domain
+            .begin_local(proof, domain.empty_local_manifest().unwrap())
+            .unwrap()
+            .seal()
+            .unwrap()
+    };
+    let donor = make(1)
+        .stamp_activated_module_literal_origin(ModuleLiteralSourceQualification::new(), vm)
+        .unwrap();
+    let origin = donor
+        .backing
+        .activated_module_literal_origin
+        .as_ref()
+        .unwrap()
+        .clone();
+    let source_root = donor
+        .backing
+        .resolve_root(&donor.backing.root_id(0).unwrap())
+        .unwrap();
+    let target = make(COUNT);
+    let locations = (0..COUNT)
+        .map(|index| {
+            target
+                .backing
+                .root_group
+                .roots
+                .location(NonZeroU32::new(index as u32 + 1).unwrap())
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let entries = locations
+        .iter()
+        .copied()
+        .map(|detached_root| DetachedModuleLiteralOrigin {
+            detached_root,
+            origin: origin.clone(),
+            source_root,
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let before = domain.lifecycle_snapshot();
+    let mut install = target.start_detached_module_literal_origins(entries);
+    let zero = install.advance(0);
+    assert_eq!(zero.work_performed, 0);
+    assert!(matches!(
+        zero.result,
+        Ok(FragmentDetachedOriginsPreparationProgress::Pending)
+    ));
+    loop {
+        let previous = install.storage.validation.next;
+        let step = install.advance(1);
+        assert_eq!(step.work_performed, 1);
+        match step.result.unwrap() {
+            FragmentDetachedOriginsPreparationProgress::Pending => {
+                assert!(install.storage.validation.next - previous <= 1);
+                install =
+                    FragmentDetachedOriginsPreparationSession::from_storage(install.into_storage());
+            }
+            FragmentDetachedOriginsPreparationProgress::Ready => break,
+        }
+    }
+    let target = install.take_ready();
+    assert_eq!(target.backing.detached_module_literal_origins.len(), COUNT);
+    assert_eq!(
+        domain
+            .lifecycle_snapshot()
+            .live_backing_requested_allocations,
+        before.live_backing_requested_allocations + 1
+    );
+    assert_eq!(
+        domain.lifecycle_snapshot().live_backing_requested_bytes,
+        before.live_backing_requested_bytes
+            + (COUNT * core::mem::size_of::<DetachedModuleLiteralOrigin>()) as u64
+    );
+    drop(target);
+
+    for order in [[0, 0], [1, 0]] {
+        let target = make(COUNT);
+        let entries = order.map(|index| DetachedModuleLiteralOrigin {
+            detached_root: locations[index],
+            origin: origin.clone(),
+            source_root,
+        });
+        let before = domain.lifecycle_snapshot();
+        let mut install = target.start_detached_module_literal_origins(Box::new(entries));
+        loop {
+            let step = install.advance(1);
+            assert_eq!(step.work_performed, 1);
+            match step.result {
+                Ok(FragmentDetachedOriginsPreparationProgress::Pending) => {}
+                Ok(FragmentDetachedOriginsPreparationProgress::Ready) => {
+                    panic!("non-strict origin order must reject")
+                }
+                Err(error) => {
+                    assert_eq!(error, FragmentBuildRejection::ManifestMetadata);
+                    assert_eq!(
+                        domain.lifecycle_snapshot().live_backing_requested_bytes,
+                        before.live_backing_requested_bytes
+                    );
+                    break;
+                }
+            }
+        }
+        drop(install);
+    }
+    drop(donor);
+    assert_eq!(domain.lifecycle_snapshot().live_registrations, 0);
+    assert_eq!(
+        domain
+            .lifecycle_snapshot()
+            .live_backing_requested_allocations,
+        0
+    );
+}
+
+#[test]
+fn cancelled_unacquired_detach_entries_use_contained_retirement() {
+    let vm = VmIdentityDomain::new();
+    let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+    let drops = Arc::new(AtomicU64::new(0));
+    let close_calls = Arc::new(AtomicU64::new(0));
+    let payload_drops = Arc::new(AtomicU64::new(0));
+    let entries = (0..2)
+        .map(|index| {
+            RegionSetDetachBinaryManifestEntry::resource(
+                hostile_resource(
+                    Arc::clone(&drops),
+                    Arc::clone(&close_calls),
+                    Arc::clone(&payload_drops),
+                ),
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(index * 2 + 1).unwrap(),
+            )
+            .unwrap_or_else(|_| panic!("the fixture retains one hostile Resource owner"))
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let pending = domain.start_region_set_detach_manifest(entries);
+    assert!(catch_unwind(AssertUnwindSafe(|| drop(pending))).is_ok());
+    assert_eq!(drops.load(Ordering::Relaxed), 2);
+    assert_eq!(payload_drops.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn owned_root_reservation_refusal_returns_the_original_unique_owner() {
+    let vm = VmIdentityDomain::new();
+    let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+    let resource = test_resource();
+    let entries = vec![
+        RegionSetDetachBinaryManifestEntry::resource(
+            resource.clone(),
+            SegmentId::new(1).unwrap(),
+            WordOffset::new(1).unwrap(),
+        )
+        .unwrap_or_else(|_| panic!("the fixture retains one Resource owner")),
+    ]
+    .into_boxed_slice();
+    let manifest = domain.region_set_detach_manifest(entries).unwrap();
+    let unique = domain
+        .begin_local(resource_structural_proof(1), manifest)
+        .unwrap()
+        .seal()
+        .unwrap();
+    let identity = unique.identity();
+    let before = domain.lifecycle_snapshot();
+    OWNED_ROOT_PREPARATION_ALLOCATION_FAULT.with(|armed| assert!(!armed.replace(true)));
+    let (unique, rejection) = match unique.prepare_owned_roots_recoverable() {
+        Ok(_) => panic!("the root-vector admission must refuse"),
+        Err(failure) => failure,
+    };
+    assert!(matches!(
+        rejection,
+        OwnedTermPublicationRejection::Roots(SharedRootPublicationRejection::Storage)
+    ));
+    assert_eq!(unique.identity(), identity);
+    assert_eq!(domain.lifecycle_snapshot().shares, before.shares);
+    assert_eq!(
+        domain.lifecycle_snapshot().live_registrations,
+        before.live_registrations
+    );
+    assert_eq!(resource.strong_count(), 2);
+    let mut preparation = unique
+        .prepare_owned_roots_recoverable()
+        .unwrap_or_else(|_| panic!("the unchanged owner can retry"));
+    assert!(preparation.advance_one().unwrap());
+    drop(preparation.finish().unwrap());
+    assert_eq!(resource.strong_count(), 1);
+    assert_eq!(domain.lifecycle_snapshot().live_registrations, 0);
+}
+
+#[test]
+fn recoverable_root_publication_preserves_owner_across_vm_share_refusal() {
+    for after_reservation in [false, true] {
+        let vm = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(vm.clone());
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+        let (unique, weak) = sealed(&domain);
+        let identity = unique.identity();
+        if after_reservation {
+            OWNED_ROOT_PREPARATION_TERMINALIZE_AFTER_RESERVE.with(|owner| {
+                assert!(owner.borrow_mut().replace(runtime).is_none());
+            });
+        } else {
+            drop(runtime);
+        }
+        let (unique, rejection) = match unique.prepare_owned_roots_recoverable() {
+            Ok(_) => panic!("terminal VM sharing must refuse"),
+            Err(failure) => failure,
+        };
+        assert!(matches!(
+            rejection,
+            OwnedTermPublicationRejection::Share(FragmentShareRejection::VmTerminal)
+        ));
+        assert_eq!(unique.identity(), identity);
+        assert!(weak.upgrade().is_some());
+        let snapshot = domain.lifecycle_snapshot();
+        assert_eq!(snapshot.shares, 0);
+        assert_eq!(snapshot.share_vm_terminal_rejections, 1);
+        assert_eq!(snapshot.live_registrations, 1);
+        drop(unique);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(domain.lifecycle_snapshot().live_registrations, 0);
+    }
+
+    let vm = VmIdentityDomain::new();
+    let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+    let (unique, weak) = sealed(&domain);
+    let owned = unique.into_owned_roots().unwrap();
+    assert_eq!(owned.len(), 1);
+    drop(owned);
+    assert!(weak.upgrade().is_none());
+    let (unique, weak) = sealed(&domain);
+    OWNED_ROOT_PREPARATION_ALLOCATION_FAULT.with(|armed| assert!(!armed.replace(true)));
+    match unique.prepare_owned_roots() {
+        Ok(_) => panic!("the synchronous reservation must refuse"),
+        Err(error) => assert!(matches!(
+            error,
+            OwnedTermPublicationRejection::Roots(SharedRootPublicationRejection::Storage)
+        )),
+    }
+    assert!(
+        weak.upgrade().is_none(),
+        "the public consuming wrapper retires refused output"
+    );
+}

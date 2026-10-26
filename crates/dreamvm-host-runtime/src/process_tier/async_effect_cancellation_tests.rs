@@ -154,9 +154,8 @@ fn resident_service_polls_initial_and_arrival_work_but_not_idle_hosts() {
             &mut self,
             residents: &mut dreamvm_process::ResidentOps<'_, '_>,
             pid: &DreamPid,
-        ) -> Result<
+        ) -> dreamvm_process::ResidentNativeMailboxTakeOutcome<
             Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,
-            dreamvm_process::ResidentNativeMailboxTakeFailure,
         > {
             self.polls.fetch_add(1, Ordering::SeqCst);
             dreamvm_rust_process::take_native_message_with_residents(residents, pid)

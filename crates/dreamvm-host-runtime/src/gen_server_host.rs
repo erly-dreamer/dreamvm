@@ -245,12 +245,11 @@ impl RustProcess for SupervisedGenServer {
         &mut self,
         residents: &mut dreamvm_process::ResidentOps<'_, '_>,
         pid: &DreamPid,
-    ) -> Result<
+    ) -> dreamvm_process::ResidentNativeMailboxTakeOutcome<
         Option<(
             dreamvm_term::OwnedTerm,
             Option<dreamvm_process::OwnedSeqTraceToken>,
         )>,
-        dreamvm_process::ResidentNativeMailboxTakeFailure,
     > {
         self.bridge.take_message_owned(residents, pid)
     }

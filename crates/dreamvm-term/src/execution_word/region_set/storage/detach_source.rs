@@ -1047,15 +1047,17 @@ impl RegionSetDetachSource<'_, '_> {
     }
 }
 
-pub(super) fn write_binary_projection(
+pub(super) fn binary_projection_word(
     projection: crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection<'_>,
     actual_key: Option<RegionSetDetachBinaryLeaseKey>,
     mode: Option<RegionSetDetachBinaryMode>,
     nodes: &[RegionSetDetachNode],
     segment: SegmentId,
-    words: &mut BuildVec<FragmentStorageWord>,
-) -> Result<(), RegionSetFragmentDetachRejection> {
+    word: usize,
+) -> Result<FragmentStorageWord, RegionSetFragmentDetachRejection> {
     use crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection;
+    let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+    let scalar = FragmentStorageWord::from_region_set_scalar;
     match (projection, mode) {
         (
             JoinedFragmentBinaryProjection::Inline {
@@ -1066,21 +1068,19 @@ pub(super) fn write_binary_projection(
             Some(RegionSetDetachBinaryMode::Inline),
         ) => {
             if actual_key.is_some() {
-                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                return Err(invalid());
             }
-            words.push(
-                FragmentStorageWord::from_region_set_header(
+            match word {
+                0 => FragmentStorageWord::from_region_set_header(
                     kind,
                     u64::try_from(data.len() + 2)
                         .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
                 )
-                .map_err(RegionSetFragmentDetachRejection::Word)?,
-            );
-            words.push(FragmentStorageWord::from_region_set_scalar(
-                BINARY_WINDOW_INLINE,
-            ));
-            words.push(FragmentStorageWord::from_region_set_scalar(bit_len));
-            words.extend_from_slice(data);
+                .map_err(RegionSetFragmentDetachRejection::Word),
+                1 => Ok(scalar(BINARY_WINDOW_INLINE)),
+                2 => Ok(scalar(bit_len)),
+                _ => data.get(word - 3).copied().ok_or_else(invalid),
+            }
         }
         (
             JoinedFragmentBinaryProjection::Leased {
@@ -1092,20 +1092,17 @@ pub(super) fn write_binary_projection(
             Some(mode),
         ) => {
             let (key, carrier_word) = match mode {
-                RegionSetDetachBinaryMode::Carrier { key, manifest_id } => (
-                    key,
-                    FragmentStorageWord::from_region_set_scalar(u64::from(manifest_id.get())),
-                ),
+                RegionSetDetachBinaryMode::Carrier { key, manifest_id } => {
+                    (key, scalar(u64::from(manifest_id.get())))
+                }
                 RegionSetDetachBinaryMode::Alias {
                     key,
                     carrier_ordinal,
                 } => {
-                    let carrier = nodes
-                        .get(carrier_ordinal)
-                        .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                    let carrier = nodes.get(carrier_ordinal).ok_or_else(invalid)?;
                     if !matches!(carrier.binary, Some(RegionSetDetachBinaryMode::Carrier { key: other, .. }) if other == key)
                     {
-                        return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                        return Err(invalid());
                     }
                     (
                         key,
@@ -1116,204 +1113,150 @@ pub(super) fn write_binary_projection(
                         ),
                     )
                 }
-                RegionSetDetachBinaryMode::Inline => {
-                    return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
-                }
+                RegionSetDetachBinaryMode::Inline => return Err(invalid()),
             };
             if actual_key != Some(key) {
-                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                return Err(invalid());
             }
-            words.push(
-                FragmentStorageWord::from_region_set_header(kind, 4)
-                    .map_err(RegionSetFragmentDetachRejection::Word)?,
-            );
-            words.push(FragmentStorageWord::from_region_set_scalar(
-                if matches!(mode, RegionSetDetachBinaryMode::Carrier { .. }) {
-                    BINARY_WINDOW_LEASED
-                } else {
-                    BINARY_WINDOW_ALIAS
-                },
-            ));
-            words.push(FragmentStorageWord::from_region_set_scalar(bit_len));
-            words.push(FragmentStorageWord::from_region_set_scalar(bit_start));
-            words.push(carrier_word);
+            match word {
+                0 => FragmentStorageWord::from_region_set_header(kind, 4)
+                    .map_err(RegionSetFragmentDetachRejection::Word),
+                1 => Ok(scalar(
+                    if matches!(mode, RegionSetDetachBinaryMode::Carrier { .. }) {
+                        BINARY_WINDOW_LEASED
+                    } else {
+                        BINARY_WINDOW_ALIAS
+                    },
+                )),
+                2 => Ok(scalar(bit_len)),
+                3 => Ok(scalar(bit_start)),
+                4 => Ok(carrier_word),
+                _ => Err(invalid()),
+            }
         }
-        _ => return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
+        _ => Err(invalid()),
     }
-    Ok(())
 }
 
 impl RegionSetDetachSource<'_, '_> {
-    /// Author original storage in the same destination and occurrence ledger
-    /// as resident storage. Metadata remains original; only owning fields and
-    /// manifest ordinals are rewritten.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one writer borrows the existing traversal, occurrence ledger and destination"
-    )]
-    pub(super) fn write_original(
+    pub(super) fn original_literal_step(
         self,
-        node_ordinal: usize,
+        node: &RegionSetDetachNode,
+        index: usize,
+    ) -> Result<Option<bool>, RegionSetFragmentDetachRejection> {
+        let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
+        let Self::Original(forest) = self else {
+            return Err(invalid());
+        };
+        match node.selection {
+            RegionSetDetachSelection::OriginalMap {
+                inherited_literal, ..
+            } => Ok(Some(inherited_literal)),
+            RegionSetDetachSelection::Fragment {
+                identity,
+                object,
+                inherited_literal,
+            } => {
+                if inherited_literal {
+                    return Ok(Some(true));
+                }
+                let edge = forest
+                    .original_copy_fragment(identity)
+                    .map_err(|_| invalid())?;
+                let backing = edge.semantic_backing().map_err(|_| invalid())?;
+                if object.shape() == FragmentObjectShape::Fun
+                    && backing
+                        .fun_projection(object)
+                        .map_err(|_| invalid())?
+                        .carrier
+                        == FunCarrier::GlobalExport
+                {
+                    return Ok(Some(true));
+                }
+                Ok(edge.literal_copy_root_step(object, index))
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    /// Read one output prefix or scalar word from the original immutable
+    /// carrier. Owning fields use the common checked field encoder.
+    pub(super) fn original_prefix_word(
+        self,
         nodes: &[RegionSetDetachNode],
-        index: &DetachMap<RegionSetDetachCoordinate, usize>,
-        bindings: Option<&persistent_literal_copy::PersistentLiteralBindings>,
         copy_literals: bool,
         segment: SegmentId,
-        words: &mut BuildVec<FragmentStorageWord>,
-    ) -> Result<(), RegionSetFragmentDetachRejection> {
+        ordinal: usize,
+        word: usize,
+    ) -> Result<FragmentStorageWord, RegionSetFragmentDetachRejection> {
         let invalid = || RegionSetFragmentDetachRejection::OwnerStorageInvariant;
-        let node = nodes.get(node_ordinal).ok_or_else(invalid)?;
+        let node = nodes.get(ordinal).ok_or_else(invalid)?;
         let Self::Original(forest) = self else {
             return Err(invalid());
         };
         if let RegionSetDetachSelection::OriginalMap { identity, .. } = node.selection {
-            let map = forest.maps.get(&identity).ok_or_else(invalid)?;
-            words.extend_from_slice(&map.prefix);
-            for field in 0..node.field_count {
-                let (selection, location) = self.field(node, field)?;
-                let occurrence = bindings.and_then(|bindings| bindings.child(node_ordinal, field));
-                words.push(detach::encode_detached_selection_with_occurrence(
-                    self, nodes, index, segment, selection, location, occurrence,
-                )?);
-            }
-            return Ok(());
+            return forest
+                .maps
+                .get(&identity)
+                .ok_or_else(invalid)?
+                .prefix
+                .get(word)
+                .copied()
+                .ok_or_else(invalid);
         }
-        let raw = match node.selection {
-            RegionSetDetachSelection::Fragment {
-                identity, object, ..
-            } => {
-                let edge = forest
-                    .original_copy_fragment(identity)
-                    .map_err(|_| invalid())?;
-                if matches!(
-                    node.shape,
-                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
-                ) {
-                    return write_binary_projection(
-                        edge.joined_binary_projection(object)
-                            .map_err(|_| invalid())?,
-                        self.original_binary_key(node.selection)?,
-                        node.binary,
-                        nodes,
-                        segment,
-                        words,
-                    );
-                }
-                Some(
-                    edge.semantic_backing()
-                        .map_err(|_| invalid())?
-                        .detach_object_words(object)
-                        .map_err(|_| invalid())?,
-                )
-            }
-            _ => return Err(invalid()),
+        let RegionSetDetachSelection::Fragment {
+            identity, object, ..
+        } = node.selection
+        else {
+            return Err(invalid());
         };
-        let field_start = match node.shape {
-            FragmentObjectShape::Cons => 0,
-            FragmentObjectShape::Tuple => {
-                words.push(
-                    FragmentStorageWord::from_region_set_header(
-                        ObjectKind::Tuple,
-                        node.field_count as u64,
-                    )
-                    .map_err(RegionSetFragmentDetachRejection::Word)?,
-                );
-                0
-            }
-            FragmentObjectShape::FlatMap => {
-                let RegionSetDetachSelection::Fragment { object, .. } = node.selection else {
-                    return Err(invalid());
-                };
-                if object.shape() != FragmentObjectShape::FlatMap {
-                    // A semantic row view cannot be turned into the
-                    // canonical FlatMap node graph without constructing a new
-                    // keys tuple. Keep that conversion out of the copier.
-                    return Err(invalid());
-                }
-                let pair_count = node.field_count.checked_sub(1).ok_or_else(invalid)?;
-                let payload_words = node.field_count.checked_add(1).ok_or_else(invalid)?;
-                words.push(
-                    FragmentStorageWord::from_region_set_header(
-                        ObjectKind::FlatMap,
-                        u64::try_from(payload_words)
-                            .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
-                    )
-                    .map_err(RegionSetFragmentDetachRejection::Word)?,
-                );
-                words.push(FragmentStorageWord::from_region_set_scalar(
-                    u64::try_from(pair_count)
-                        .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
-                ));
-                0
-            }
-            FragmentObjectShape::HamtMap => {
-                let raw = raw.ok_or_else(invalid)?;
-                let prefix = raw
-                    .len()
-                    .checked_sub(node.field_count)
-                    .ok_or_else(invalid)?;
-                words.extend_from_slice(&raw[..prefix]);
-                0
-            }
-            FragmentObjectShape::Fun => {
-                let raw = raw.ok_or_else(invalid)?;
-                words.push(*raw.first().ok_or_else(invalid)?);
-                let RegionSetDetachSelection::Fragment {
-                    identity, object, ..
-                } = node.selection
-                else {
-                    return Err(invalid());
-                };
-                let edge = forest
-                    .original_copy_fragment(identity)
-                    .map_err(|_| invalid())?;
-                let fun = edge
-                    .semantic_backing()
-                    .map_err(|_| invalid())?
-                    .fun_projection(object)
-                    .map_err(|_| invalid())?;
-                words.push(FragmentStorageWord::from_region_set_scalar(
-                    if copy_literals {
-                        fun.carrier.literal_copy()
-                    } else {
-                        fun.carrier
-                    }
-                    .fragment_tag(),
-                ));
-                words.extend_from_slice(&fun.metadata[1..]);
-                0
-            }
-            FragmentObjectShape::NativeRecord => {
-                let raw = raw.ok_or_else(invalid)?;
-                let first = raw
-                    .len()
-                    .checked_sub(node.field_count)
-                    .ok_or_else(invalid)?;
-                words.extend_from_slice(&raw[..first]);
-                0
-            }
-            _ => {
-                let raw = raw.ok_or_else(invalid)?;
-                if let Some(mode) = node.manifest {
-                    let last = raw.len().checked_sub(1).ok_or_else(invalid)?;
-                    words.extend_from_slice(&raw[..last]);
-                    words.push(FragmentStorageWord::from_region_set_scalar(u64::from(
-                        mode.id().get(),
-                    )));
+        let edge = forest
+            .original_copy_fragment(identity)
+            .map_err(|_| invalid())?;
+        if matches!(
+            node.shape,
+            FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+        ) {
+            return binary_projection_word(
+                edge.joined_binary_projection(object)
+                    .map_err(|_| invalid())?,
+                self.original_binary_key(node.selection)?,
+                node.binary,
+                nodes,
+                segment,
+                word,
+            );
+        }
+        let backing = edge.semantic_backing().map_err(|_| invalid())?;
+        let raw = backing.detach_object_words(object).map_err(|_| invalid())?;
+        if word
+            >= raw
+                .len()
+                .checked_sub(node.field_count)
+                .ok_or_else(invalid)?
+        {
+            return Err(invalid());
+        }
+        if node.shape == FragmentObjectShape::Fun && word == 1 {
+            let fun = backing.fun_projection(object).map_err(|_| invalid())?;
+            return Ok(FragmentStorageWord::from_region_set_scalar(
+                if copy_literals {
+                    fun.carrier.literal_copy()
                 } else {
-                    words.extend_from_slice(raw);
+                    fun.carrier
                 }
-                return Ok(());
-            }
-        };
-        for field in field_start..node.field_count {
-            let (selection, location) = self.field(node, field)?;
-            let occurrence = bindings.and_then(|bindings| bindings.child(node_ordinal, field));
-            words.push(detach::encode_detached_selection_with_occurrence(
-                self, nodes, index, segment, selection, location, occurrence,
-            )?);
+                .fragment_tag(),
+            ));
         }
-        Ok(())
+        if node.field_count == 0
+            && word + 1 == raw.len()
+            && let Some(mode) = node.manifest
+        {
+            return Ok(FragmentStorageWord::from_region_set_scalar(u64::from(
+                mode.id().get(),
+            )));
+        }
+        raw.get(word).copied().ok_or_else(invalid)
     }
 }
 

@@ -2920,13 +2920,6 @@ pub struct ProcessRegionOwnedTermImportBatchInstaller<'heap, 'roots, 'outputs> {
     pub(super) output_slots: &'outputs mut [ExecutionWord],
 }
 
-/// Per-root classification of one detaching cohort and its exact output scratch.
-pub(super) struct CohortRootProjection {
-    pub(super) roles: Vec<ProcessOwnedTermCohortProjection>,
-    pub(super) compound_roots: Vec<ExecutionWord>,
-    pub(super) outputs: Vec<OwnedTerm>,
-}
-
 impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
     /// Apply the receiver's original fit to this exact prepared incoming build.
     #[doc(hidden)]

@@ -159,7 +159,7 @@ fn selection_batch_custody_storage_must_hold_the_converted_source() {
 #[test]
 fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
     let domain = Domain::new();
-    let (mut owner, root) = hybrid_detach_fixture(&domain);
+    let (mut owner, root) = direct_detach_fixture(&domain);
     let sibling = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let session = start_midway_detach_session(&mut owner, &domain.lease, root);
     let marker = detach_progress_marker(&session);
@@ -224,12 +224,12 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
 #[test]
 fn detach_session_custody_storage_must_match_the_converted_source() {
     let domain = Domain::new();
-    let (mut owner, root) = hybrid_detach_fixture(&domain);
+    let (mut owner, root) = direct_detach_fixture(&domain);
     let midway = start_midway_detach_session(&mut owner, &domain.lease, root);
     let fresh = owner
         .start_fragment_root_batch_detach(&domain.lease, vec![root])
         .unwrap();
-    assert!(fresh.hybrid.current.is_none());
+    assert!(fresh.traversal.as_ref().unwrap().nodes.is_empty());
     let storage_for_midway = midway
         .prepare_owner_transfer_storage(&owner, &domain.lease)
         .unwrap();

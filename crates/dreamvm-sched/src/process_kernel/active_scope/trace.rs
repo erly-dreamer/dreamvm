@@ -316,24 +316,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             RunningResidentMaterialization::Fatal(failure)
         };
         match progress {
-            Ok(Ok(DetachOutcome::Retry { work_charged })) => {
-                task.interp
-                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+            Ok(Ok(DetachOutcome::Retry { work_performed: _ })) => {
                 RunningResidentMaterialization::Retry(request)
             }
-            Ok(Ok(DetachOutcome::SourceReady { work_charged })) => {
-                task.interp
-                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+            Ok(Ok(DetachOutcome::SourceReady { work_performed: _ })) => {
                 RunningResidentMaterialization::Installed
             }
             Ok(Err(DetachFailure::Request(failure))) => abort(task, failure),
+            Ok(Err(DetachFailure::RequestAfterWork {
+                failure,
+                work_performed: _,
+            })) => abort(task, failure),
             Ok(Err(DetachFailure::Source {
                 failure,
-                work_charged,
+                work_performed: _,
                 retry_safe,
             })) => {
-                task.interp
-                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                 if retry_safe {
                     RunningResidentMaterialization::Retry(request)
                 } else {
@@ -1925,24 +1923,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 inventory.advance_selected_match_spec_detach(heap_scope, lease, request)
             });
         match result {
-            Ok(Ok(Outcome::SourceReady { work_charged })) => {
-                task.interp
-                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                Ok(None)
-            }
-            Ok(Ok(Outcome::Retry { work_charged })) => {
-                task.interp
-                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                Ok(Some(false))
-            }
+            Ok(Ok(Outcome::SourceReady { work_performed: _ })) => Ok(None),
+            Ok(Ok(Outcome::Retry { work_performed: _ })) => Ok(Some(false)),
             Ok(Err(Failure::Request(failure))) => Err(failure),
+            Ok(Err(Failure::RequestAfterWork {
+                failure,
+                work_performed: _,
+            })) => Err(failure),
             Ok(Err(Failure::Source {
                 failure,
-                work_charged,
+                work_performed: _,
                 retry_safe,
             })) => {
-                task.interp
-                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                 let _ = failure;
                 if retry_safe {
                     Ok(Some(true))
@@ -2064,24 +2056,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 inventory.advance_selected_call_trace_source_detach(heap_scope, lease, request)
             });
         match result {
-            Ok(Ok(Outcome::SourceReady { work_charged })) => {
-                task.interp
-                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                Ok(None)
-            }
-            Ok(Ok(Outcome::Retry { work_charged })) => {
-                task.interp
-                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                Ok(Some(false))
-            }
+            Ok(Ok(Outcome::SourceReady { work_performed: _ })) => Ok(None),
+            Ok(Ok(Outcome::Retry { work_performed: _ })) => Ok(Some(false)),
             Ok(Err(Failure::Request(failure))) => Err(failure),
+            Ok(Err(Failure::RequestAfterWork {
+                failure,
+                work_performed: _,
+            })) => Err(failure),
             Ok(Err(Failure::Source {
                 failure,
-                work_charged,
+                work_performed: _,
                 retry_safe,
             })) => {
-                task.interp
-                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                 let _ = failure;
                 if retry_safe {
                     Ok(Some(true))

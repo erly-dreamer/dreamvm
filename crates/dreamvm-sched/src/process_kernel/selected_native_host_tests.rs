@@ -155,12 +155,19 @@ fn native_host_heap_observation(
 fn take_native_fiber_message_bounded(
     kernel: &mut ProcessKernel,
     pid: &DreamPid,
-) -> Result<Option<OwnedTerm>, dreamvm_process::ResidentNativeMailboxTakeFailure> {
+) -> dreamvm_process::ResidentNativeMailboxTakeOutcome<Option<OwnedTerm>> {
+    let mut work_performed = 0;
     for attempt in 0..64 {
-        match kernel.take_selected_native_fiber_message(pid) {
-            Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. })
-                if attempt < 63 => {}
-            result => return result,
+        let step = kernel.take_selected_native_fiber_message(pid);
+        work_performed += step.work_performed;
+        match step.result {
+            Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending) if attempt < 63 => {}
+            result => {
+                return dreamvm_process::ResidentNativeMailboxTakeOutcome {
+                    work_performed,
+                    result,
+                };
+            }
         }
     }
     unreachable!("the final bounded take returns its original outcome")
@@ -251,7 +258,10 @@ fn selected_native_host_send_retries_then_reply_delivers_to_real_resident() {
         ),
         crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
     ));
-    let sent = take_native_fiber_message_bounded(&mut kernel, &target)
+    let sent_step = take_native_fiber_message_bounded(&mut kernel, &target);
+    assert!(sent_step.work_performed > 0);
+    let sent = sent_step
+        .result
         .expect("the selected mailbox detaches")
         .expect("the host send reaches the target");
     assert_eq!(sent.as_portable_small(), Some(57));
@@ -281,7 +291,10 @@ fn selected_native_host_send_retries_then_reply_delivers_to_real_resident() {
         ),
         crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
     ));
-    let reply = take_native_fiber_message_bounded(&mut kernel, &target)
+    let reply_step = take_native_fiber_message_bounded(&mut kernel, &target);
+    assert!(reply_step.work_performed > 0);
+    let reply = reply_step
+        .result
         .expect("the reply mailbox detaches")
         .expect("the host reply reaches the target");
     let mut shape = ReplyShape::default();

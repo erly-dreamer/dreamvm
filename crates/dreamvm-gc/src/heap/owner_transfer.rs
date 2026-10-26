@@ -355,9 +355,19 @@ impl ProcessOwnedTermCohortDetachSession {
     ) -> ProcessOwnedTermCohortDetachSessionTransfer {
         let Self {
             detach,
+            roots,
+            root_cursor,
             roles,
+            compound_roots,
             outputs,
             compound_count,
+            copy_literals,
+            detach_started,
+            publication,
+            root_iter,
+            role_cursor,
+            cohort_preparation,
+            prepared_cohort,
         } = self;
         let detach = match (detach, storage.0) {
             (None, None) => None,
@@ -366,9 +376,19 @@ impl ProcessOwnedTermCohortDetachSession {
         };
         ProcessOwnedTermCohortDetachSessionTransfer {
             detach,
+            roots,
+            root_cursor,
             roles,
+            compound_roots,
             outputs,
             compound_count,
+            copy_literals,
+            detach_started,
+            publication,
+            root_iter,
+            role_cursor,
+            cohort_preparation,
+            prepared_cohort,
         }
     }
 }
@@ -407,9 +427,19 @@ impl ProcessOwnedTermCohortDetachSessionTransfer {
     ) -> ProcessOwnedTermCohortDetachSession {
         let Self {
             detach,
+            roots,
+            root_cursor,
             roles,
+            compound_roots,
             outputs,
             compound_count,
+            copy_literals,
+            detach_started,
+            publication,
+            root_iter,
+            role_cursor,
+            cohort_preparation,
+            prepared_cohort,
         } = self;
         let detach = match (detach, storage.0) {
             (None, None) => None,
@@ -418,9 +448,19 @@ impl ProcessOwnedTermCohortDetachSessionTransfer {
         };
         ProcessOwnedTermCohortDetachSession {
             detach,
+            roots,
+            root_cursor,
             roles,
+            compound_roots,
             outputs,
             compound_count,
+            copy_literals,
+            detach_started,
+            publication,
+            root_iter,
+            role_cursor,
+            cohort_preparation,
+            prepared_cohort,
         }
     }
 }

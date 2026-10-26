@@ -999,10 +999,14 @@ impl RustProcess for TaskBridge {
         &mut self,
         residents: &mut dreamvm_process::ResidentOps<'_, '_>,
         pid: &DreamPid,
-    ) -> Result<
+    ) -> dreamvm_process::ResidentNativeMailboxTakeOutcome<
         Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,
-        dreamvm_process::ResidentNativeMailboxTakeFailure,
     > {
+        let mut work_performed = 0;
+        let result = (|| -> Result<
+            Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,
+            dreamvm_process::ResidentNativeMailboxTakeFailure,
+        > {
         let Self {
             mailbox,
             selected,
@@ -1100,25 +1104,31 @@ impl RustProcess for TaskBridge {
         }
         let mut message_kind = dreamvm_process::ResidentNativeMessageKind::Message;
         let taken = match request.purpose {
-            NativeReceivePurpose::Service | NativeReceivePurpose::System => residents
-                .take_native_service_message_owned(
+            NativeReceivePurpose::Service | NativeReceivePurpose::System => {
+                let step = residents.take_native_service_message_owned(
                     pid,
                     matches!(request.purpose, NativeReceivePurpose::System),
-                )
-                .map(|message| {
+                );
+                work_performed = step.work_performed;
+                step.result.map(|message| {
                     message.map(|(source, token, kind)| {
                         message_kind = kind;
                         (source, token)
                     })
-                }),
+                })
+            }
             NativeReceivePurpose::Message => {
-                dreamvm_rust_process::take_native_message_with_residents(residents, pid)
+                let step = dreamvm_rust_process::take_native_message_with_residents(residents, pid);
+                work_performed = step.work_performed;
+                step.result
             }
             NativeReceivePurpose::ProcessRequest => {
                 unreachable!("the kernel owns an admitted process request")
             }
             NativeReceivePurpose::SysMetadata => {
-                match residents.take_native_sys_metadata_owned(pid) {
+                let step = residents.take_native_sys_metadata_owned(pid);
+                work_performed = step.work_performed;
+                match step.result {
                     Ok(Some(metadata)) => {
                         *preparing = None;
                         request.result = Some(Ok(NativeReceiveReply::SysMetadata(metadata)));
@@ -1139,7 +1149,7 @@ impl RustProcess for TaskBridge {
                 *selected = Some((request.generation, message_kind));
                 *preparing = None;
             }
-            Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. }) => {
+            Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending) => {
                 request.claimed = true;
                 *preparing = Some(request.generation);
             }
@@ -1161,6 +1171,11 @@ impl RustProcess for TaskBridge {
             _ => {}
         }
         taken
+        })();
+        dreamvm_process::ResidentNativeMailboxTakeOutcome {
+            work_performed,
+            result,
+        }
     }
 
     fn handle_message_owned(&mut self, source: OwnedTerm) {

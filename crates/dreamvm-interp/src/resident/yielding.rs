@@ -2677,10 +2677,11 @@ impl ProcessImpl {
             wrapper.ensure_root_unpinned(*root)?;
             words.push(wrapper.roots.word(*root)?);
         }
-        let cohort = scope
-            .detach_owned_term_cohort(lease, &words)
-            .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
-        let owned = cohort.into_exact_terms();
+        let detached = scope.detach_owned_term_cohort(lease, &words);
+        let owned = detached
+            .result
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?
+            .into_exact_terms();
         if owned.len() != roots.len() {
             return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
         }
@@ -5918,12 +5919,6 @@ impl ProcessImpl {
     /// Charge selected system-task work against this running slot.
     #[doc(hidden)]
     pub fn charge_resident_system_task_reductions(&mut self, reductions: u32) {
-        self.charge_raw_reductions(reductions);
-    }
-
-    /// Charge one bounded selected-send detach slice exactly once.
-    #[doc(hidden)]
-    pub fn charge_selected_send_detach_reductions(&mut self, reductions: u32) {
         self.charge_raw_reductions(reductions);
     }
 

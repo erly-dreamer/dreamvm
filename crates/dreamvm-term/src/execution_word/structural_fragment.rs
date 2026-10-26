@@ -919,7 +919,15 @@ impl FragmentStorageSealCandidate {
         self,
         fault: RegionSetDetachStructuralFault,
     ) -> Result<StructuralFragmentSealSuccess, StructuralFragmentSealError> {
-        self.seal_with_fault(match fault {
+        self.start_seal_region_set_detach_with_fault(fault).finish()
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_seal_region_set_detach_with_fault(
+        self,
+        fault: RegionSetDetachStructuralFault,
+    ) -> FragmentStorageSealSession {
+        self.start_seal_with_fault(match fault {
             RegionSetDetachStructuralFault::ObjectIndexAllocation => {
                 SealFault::ObjectIndexAllocation
             }
@@ -1021,7 +1029,7 @@ pub struct StructuralFragmentSealReport {
     pub segments_checked: u64,
     /// Packed roots checked.
     pub roots_checked: u64,
-    /// Published words structurally scanned.
+    /// Header, scalar-payload, and term-field word positions visited.
     pub published_words_scanned: u64,
     /// Objects admitted to the exact-start index.
     pub objects_indexed: u64,
@@ -1308,6 +1316,7 @@ impl Drop for PackedFragmentStartIndex {
 }
 
 impl PackedFragmentStartIndex {
+    #[cfg(test)]
     fn new(
         word_len: usize,
         allocator: dreamvm_alloc::OriginAllocator,
@@ -1326,32 +1335,14 @@ impl PackedFragmentStartIndex {
         })
     }
 
+    #[cfg(test)]
     fn record(
         &mut self,
         word_len: usize,
         offset: usize,
         object: &FragmentObjectStart,
     ) -> Result<(), StructuralFragmentSealRejection> {
-        if offset >= word_len {
-            return Err(StructuralFragmentSealRejection::ObjectCoverage);
-        }
-        let byte_index = offset / START_KINDS_PER_BYTE;
-        let shift = (offset % START_KINDS_PER_BYTE) * START_KIND_BITS as usize;
-        let byte = self
-            .bytes
-            .get_mut(byte_index)
-            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-        let mask = START_KIND_MASK << shift;
-        if *byte & mask != 0 {
-            return Err(StructuralFragmentSealRejection::ObjectCoverage);
-        }
-        let kind = if object.private_map_allocation {
-            PackedFragmentStartKind::PrivateMapAllocation
-        } else {
-            PackedFragmentStartKind::from_shape(object.shape)
-        };
-        *byte |= (kind as u8) << shift;
-        Ok(())
+        record_start_kind(&mut self.bytes, word_len, offset, object)
     }
 
     fn kind(&self, word_len: usize, offset: usize) -> PackedFragmentStartKind {
@@ -1374,6 +1365,33 @@ impl PackedFragmentStartIndex {
     fn requested_bytes(&self) -> usize {
         self.bytes.len()
     }
+}
+
+fn record_start_kind(
+    bytes: &mut [u8],
+    word_len: usize,
+    offset: usize,
+    object: &FragmentObjectStart,
+) -> Result<(), StructuralFragmentSealRejection> {
+    if offset >= word_len {
+        return Err(StructuralFragmentSealRejection::ObjectCoverage);
+    }
+    let byte_index = offset / START_KINDS_PER_BYTE;
+    let shift = (offset % START_KINDS_PER_BYTE) * START_KIND_BITS as usize;
+    let byte = bytes
+        .get_mut(byte_index)
+        .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+    let mask = START_KIND_MASK << shift;
+    if *byte & mask != 0 {
+        return Err(StructuralFragmentSealRejection::ObjectCoverage);
+    }
+    let kind = if object.private_map_allocation {
+        PackedFragmentStartKind::PrivateMapAllocation
+    } else {
+        PackedFragmentStartKind::from_shape(object.shape)
+    };
+    *byte |= (kind as u8) << shift;
+    Ok(())
 }
 
 /// One immutable Fragment segment with dense identity and exact starts.
@@ -1795,49 +1813,6 @@ fn native_record_shape_layout(
     })
 }
 
-fn validate_native_record_definition<'words>(
-    payload: &[FragmentStorageWord],
-    seen: &mut [u8],
-    tuple: impl Fn(FragmentStorageWord) -> Option<&'words [FragmentStorageWord]>,
-) -> Option<()> {
-    let fields = tuple(*payload.first()?)?;
-    let count = payload.len().checked_sub(1)?;
-    if fields.len() != count.checked_add(5)? {
-        return None;
-    }
-    let order = tuple(fields[0])?;
-    if order.len() != count {
-        return None;
-    }
-    match fields[1].decode().ok()? {
-        DecodedFragmentStorageWord::Small(hash) if u32::try_from(hash).is_ok() => {}
-        _ => return None,
-    }
-    canonical_atom_word(fields[2])?;
-    canonical_atom_word(fields[3])?;
-    match canonical_atom_word(fields[4])?.name() {
-        "true" | "false" => {}
-        _ => return None,
-    }
-    let mut previous = None;
-    for (index, word) in fields[5..].iter().copied().enumerate() {
-        let key = canonical_atom_word(word)?.atom_index().index();
-        if previous.is_some_and(|previous| previous > key) {
-            return None;
-        }
-        previous = Some(key);
-        let DecodedFragmentStorageWord::Small(ordinal) = order[index].decode().ok()? else {
-            return None;
-        };
-        let ordinal = usize::try_from(ordinal).ok()?;
-        if ordinal >= count || seen[ordinal] != 0 {
-            return None;
-        }
-        seen[ordinal] = 1;
-    }
-    Some(())
-}
-
 struct FragmentFunShape<'payload> {
     carrier: FunCarrier,
     module_index: u32,
@@ -2096,6 +2071,13 @@ impl FragmentBackingV1 {
         segment_backing_allocation_count(&self.segments)
     }
 
+    pub(super) const fn manifest_cursor(&self) -> FragmentManifestCursor {
+        FragmentManifestCursor {
+            segment: 0,
+            offset: 0,
+        }
+    }
+
     pub(super) fn visit_manifest_projections(
         &self,
         mut visit: impl FnMut(
@@ -2103,76 +2085,130 @@ impl FragmentBackingV1 {
             FragmentManifestProjection<'_>,
         ) -> Result<(), FragmentProjectionRejection>,
     ) -> Result<(), FragmentProjectionRejection> {
-        for segment in &self.segments {
-            let extent = usize::try_from(segment._extent.get())
-                .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
-            let mut offset = 0;
-            while offset < extent {
-                let offset_word = WordOffset::new(
-                    u64::try_from(offset)
-                        .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?,
-                )
-                .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
-                let (shape, span) = segment
-                    .exact_start_shape_and_span(offset_word)
-                    .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?;
-                // Sealing proves complete object coverage. Advance before family
-                // skips so interiors are never mistaken for independent starts.
-                offset = offset
-                    .checked_add(span)
-                    .filter(|end| *end <= extent)
-                    .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?;
-                if !matches!(
-                    shape,
-                    FragmentObjectShape::Binary
-                        | FragmentObjectShape::BitBinary
-                        | FragmentObjectShape::Resource
-                        | FragmentObjectShape::MagicRef
-                        | FragmentObjectShape::Ref
-                        | FragmentObjectShape::Port
-                        | FragmentObjectShape::Pid
-                        | FragmentObjectShape::HamtMap
-                ) {
-                    continue;
-                }
-                let resolved = ResolvedFragmentRoot {
-                    location: FragmentRootLocation::new(
-                        FragmentRootShape::Boxed,
-                        segment._id,
-                        offset_word,
-                    ),
-                    shape,
-                };
-                let projection = match shape {
-                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
-                        FragmentManifestProjection::Binary(self.binary_projection(resolved)?)
-                    }
-                    FragmentObjectShape::Resource => {
-                        FragmentManifestProjection::Resource(self.resource_projection(resolved)?)
-                    }
-                    FragmentObjectShape::MagicRef => {
-                        FragmentManifestProjection::Magic(self.magic_projection(resolved)?)
-                    }
-                    FragmentObjectShape::Ref
-                    | FragmentObjectShape::Port
-                    | FragmentObjectShape::Pid => {
-                        let Some(projection) = self.external_identity_projection(resolved)? else {
-                            continue;
-                        };
-                        FragmentManifestProjection::ExternalIdentity(projection)
-                    }
-                    FragmentObjectShape::HamtMap => {
-                        let Some(projection) = self.persistent_map_projection(resolved)? else {
-                            continue;
-                        };
-                        FragmentManifestProjection::PersistentMap(projection)
-                    }
-                    _ => unreachable!("manifest visitor is closed"),
-                };
-                visit(resolved, projection)?;
+        let mut cursor = self.manifest_cursor();
+        loop {
+            match cursor.advance(self, usize::MAX).result? {
+                FragmentManifestProgress::Pending => {}
+                FragmentManifestProgress::Projection(root, projection) => visit(root, projection)?,
+                FragmentManifestProgress::Done => return Ok(()),
             }
         }
-        Ok(())
+    }
+}
+
+/// Coordinates into an immutable sealed backing, without a retained borrow.
+pub(super) struct FragmentManifestCursor {
+    segment: usize,
+    offset: usize,
+}
+
+pub(super) struct FragmentManifestStep<'backing> {
+    pub(super) work_performed: usize,
+    pub(super) result: Result<FragmentManifestProgress<'backing>, FragmentProjectionRejection>,
+}
+
+pub(super) enum FragmentManifestProgress<'backing> {
+    Pending,
+    Projection(ResolvedFragmentRoot, FragmentManifestProjection<'backing>),
+    Done,
+}
+
+impl FragmentManifestCursor {
+    pub(super) fn advance<'backing>(
+        &mut self,
+        backing: &'backing FragmentBackingV1,
+        budget: usize,
+    ) -> FragmentManifestStep<'backing> {
+        let mut work_performed = 0;
+        while work_performed < budget {
+            work_performed += 1;
+            match self.advance_one(backing) {
+                Ok(FragmentManifestProgress::Pending) => {}
+                result => {
+                    return FragmentManifestStep {
+                        work_performed,
+                        result,
+                    };
+                }
+            }
+        }
+        FragmentManifestStep {
+            work_performed,
+            result: Ok(FragmentManifestProgress::Pending),
+        }
+    }
+
+    fn advance_one<'backing>(
+        &mut self,
+        backing: &'backing FragmentBackingV1,
+    ) -> Result<FragmentManifestProgress<'backing>, FragmentProjectionRejection> {
+        let Some(segment) = backing.segments.get(self.segment) else {
+            return Ok(FragmentManifestProgress::Done);
+        };
+        let extent = usize::try_from(segment._extent.get())
+            .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        if self.offset == extent {
+            self.segment += 1;
+            self.offset = 0;
+            return Ok(FragmentManifestProgress::Pending);
+        }
+        let offset_word = WordOffset::new(
+            u64::try_from(self.offset)
+                .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?,
+        )
+        .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        let (shape, span) = segment
+            .exact_start_shape_and_span(offset_word)
+            .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        // Sealing proves complete coverage. Advance before family skips so
+        // interiors are never mistaken for independent object starts.
+        self.offset = self
+            .offset
+            .checked_add(span)
+            .filter(|end| *end <= extent)
+            .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?;
+        if !matches!(
+            shape,
+            FragmentObjectShape::Binary
+                | FragmentObjectShape::BitBinary
+                | FragmentObjectShape::Resource
+                | FragmentObjectShape::MagicRef
+                | FragmentObjectShape::Ref
+                | FragmentObjectShape::Port
+                | FragmentObjectShape::Pid
+                | FragmentObjectShape::HamtMap
+        ) {
+            return Ok(FragmentManifestProgress::Pending);
+        }
+        let resolved = ResolvedFragmentRoot {
+            location: FragmentRootLocation::new(FragmentRootShape::Boxed, segment._id, offset_word),
+            shape,
+        };
+        let projection = match shape {
+            FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
+                FragmentManifestProjection::Binary(backing.binary_projection(resolved)?)
+            }
+            FragmentObjectShape::Resource => {
+                FragmentManifestProjection::Resource(backing.resource_projection(resolved)?)
+            }
+            FragmentObjectShape::MagicRef => {
+                FragmentManifestProjection::Magic(backing.magic_projection(resolved)?)
+            }
+            FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid => {
+                let Some(projection) = backing.external_identity_projection(resolved)? else {
+                    return Ok(FragmentManifestProgress::Pending);
+                };
+                FragmentManifestProjection::ExternalIdentity(projection)
+            }
+            FragmentObjectShape::HamtMap => {
+                let Some(projection) = backing.persistent_map_projection(resolved)? else {
+                    return Ok(FragmentManifestProgress::Pending);
+                };
+                FragmentManifestProjection::PersistentMap(projection)
+            }
+            _ => unreachable!("manifest visitor is closed"),
+        };
+        Ok(FragmentManifestProgress::Projection(resolved, projection))
     }
 }
 
@@ -3136,6 +3172,7 @@ impl ValidatedFragmentRootTable {
 pub(super) struct FragmentProofParts {
     backing: FragmentBackingV1,
     roots: ValidatedFragmentRootTable,
+    retained_report: Option<RetainedFragmentBackingReport>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3156,7 +3193,7 @@ impl RetainedFragmentBackingReport {
 
 impl FragmentProofParts {
     pub(super) fn retained_backing_report(&self) -> Option<RetainedFragmentBackingReport> {
-        retained_backing_report(&self.backing.segments, &self.roots.roots).ok()
+        self.retained_report
     }
 
     #[cfg(test)]
@@ -3201,63 +3238,26 @@ impl ValidatedFragmentStorageProof {
             .ok()
     }
 
+    pub(super) fn start_fragment_backing(self) -> FragmentBackingPreparationSession {
+        FragmentBackingPreparationSession {
+            cursor: Some(FragmentBackingPreparationCursor {
+                backing: Some(FragmentBackingV1 {
+                    segments: self._segments,
+                    #[cfg(test)]
+                    _drop_probe: self._drop_probe,
+                }),
+                roots: Some(self._roots),
+                count: None,
+                phase: FragmentBackingPreparationPhase::SegmentCount,
+                retained_report: None,
+            }),
+        }
+    }
+
     pub(super) fn into_fragment_backing(
         self,
     ) -> Result<FragmentProofParts, FragmentBackingRejection> {
-        let Self {
-            _segments: segments,
-            _roots: roots,
-            #[cfg(test)]
-                _drop_probe: drop_probe,
-        } = self;
-
-        if segments.is_empty()
-            || u32::try_from(segments.len())
-                .ok()
-                .is_none_or(|count| count > MAX_FRAGMENT_SEGMENT_ID)
-        {
-            return Err(FragmentBackingRejection::SegmentCount);
-        }
-        for (index, segment) in segments.iter().enumerate() {
-            let expected = u32::try_from(
-                index
-                    .checked_add(1)
-                    .ok_or(FragmentBackingRejection::SegmentDirectory)?,
-            )
-            .map_err(|_| FragmentBackingRejection::SegmentDirectory)?;
-            let extent = segment._extent.get();
-            let extent_matches_words = usize::try_from(extent)
-                .ok()
-                .is_some_and(|extent| extent == segment.words.len());
-            if segment._id.get() != expected || extent == 0 || !extent_matches_words {
-                return Err(FragmentBackingRejection::SegmentDirectory);
-            }
-        }
-
-        let count = u32::try_from(roots.len())
-            .ok()
-            .and_then(NonZeroU32::new)
-            .ok_or(FragmentBackingRejection::RootCount)?;
-        let backing = FragmentBackingV1 {
-            segments,
-            #[cfg(test)]
-            _drop_probe: drop_probe,
-        };
-        for root in &roots {
-            let resolved = backing
-                .resolve_location(*root)
-                .ok_or(FragmentBackingRejection::RootTarget)?;
-            if backing
-                .is_private_map_allocation(resolved)
-                .map_err(|_| FragmentBackingRejection::RootTarget)?
-            {
-                return Err(FragmentBackingRejection::RootTarget);
-            }
-        }
-        Ok(FragmentProofParts {
-            backing,
-            roots: ValidatedFragmentRootTable { roots, count },
-        })
+        self.start_fragment_backing().finish()
     }
 
     #[cfg(test)]
@@ -3271,6 +3271,186 @@ impl ValidatedFragmentStorageProof {
         (sealed._id == segment)
             .then(|| sealed.exact_start_shape(offset))
             .flatten()
+    }
+}
+
+pub(super) struct FragmentBackingPreparationSession {
+    cursor: Option<FragmentBackingPreparationCursor>,
+}
+
+pub(super) struct FragmentBackingPreparationStep {
+    pub(super) work_performed: usize,
+    pub(super) result: Result<FragmentBackingPreparationProgress, FragmentBackingRejection>,
+}
+
+pub(super) enum FragmentBackingPreparationProgress {
+    Pending,
+    Ready(FragmentProofParts),
+}
+
+enum FragmentBackingPreparationPhase {
+    SegmentCount,
+    Segments(usize),
+    RootCount,
+    Roots(usize),
+}
+
+struct FragmentBackingPreparationCursor {
+    backing: Option<FragmentBackingV1>,
+    roots: Option<FragmentBox<FragmentRootLocation>>,
+    count: Option<NonZeroU32>,
+    phase: FragmentBackingPreparationPhase,
+    retained_report: Option<RetainedFragmentBackingReport>,
+}
+
+impl FragmentBackingPreparationSession {
+    pub(super) fn advance(&mut self, budget: usize) -> FragmentBackingPreparationStep {
+        let mut work_performed = 0;
+        while work_performed < budget {
+            work_performed += 1;
+            match self
+                .cursor
+                .as_mut()
+                .expect("backing preparation is pending")
+                .advance_one()
+            {
+                Ok(false) => {}
+                Ok(true) => {
+                    let cursor = self
+                        .cursor
+                        .take()
+                        .expect("completed preparation owns backing");
+                    return FragmentBackingPreparationStep {
+                        work_performed,
+                        result: Ok(FragmentBackingPreparationProgress::Ready(cursor.finish())),
+                    };
+                }
+                Err(error) => {
+                    self.cursor = None;
+                    return FragmentBackingPreparationStep {
+                        work_performed,
+                        result: Err(error),
+                    };
+                }
+            }
+        }
+        FragmentBackingPreparationStep {
+            work_performed,
+            result: Ok(FragmentBackingPreparationProgress::Pending),
+        }
+    }
+
+    fn finish(mut self) -> Result<FragmentProofParts, FragmentBackingRejection> {
+        loop {
+            match self.advance(usize::MAX).result? {
+                FragmentBackingPreparationProgress::Pending => {}
+                FragmentBackingPreparationProgress::Ready(parts) => return Ok(parts),
+            }
+        }
+    }
+}
+
+impl FragmentBackingPreparationCursor {
+    fn advance_one(&mut self) -> Result<bool, FragmentBackingRejection> {
+        let backing = self.backing.as_ref().expect("preparation retains backing");
+        let roots = self.roots.as_ref().expect("preparation retains roots");
+        match self.phase {
+            FragmentBackingPreparationPhase::SegmentCount => {
+                if backing.segments.is_empty()
+                    || u32::try_from(backing.segments.len())
+                        .ok()
+                        .is_none_or(|count| count > MAX_FRAGMENT_SEGMENT_ID)
+                {
+                    return Err(FragmentBackingRejection::SegmentCount);
+                }
+                // Parts are immutable until consumed. Accumulate the existing
+                // checked report beside directory qualification, so later
+                // lifecycle admission does not replay the directory walk.
+                self.retained_report = initial_retained_bytes(backing.segments.len(), roots.len())
+                    .ok()
+                    .map(|requested_bytes| RetainedFragmentBackingReport {
+                        requested_bytes,
+                        requested_allocations: u64::from(!backing.segments.is_empty()),
+                    });
+                self.phase = FragmentBackingPreparationPhase::Segments(0);
+            }
+            FragmentBackingPreparationPhase::Segments(index) => {
+                if let Some(segment) = backing.segments.get(index) {
+                    let expected = u32::try_from(
+                        index
+                            .checked_add(1)
+                            .ok_or(FragmentBackingRejection::SegmentDirectory)?,
+                    )
+                    .map_err(|_| FragmentBackingRejection::SegmentDirectory)?;
+                    let extent = segment._extent.get();
+                    let extent_matches_words = usize::try_from(extent)
+                        .ok()
+                        .is_some_and(|extent| extent == segment.words.len());
+                    if segment._id.get() != expected || extent == 0 || !extent_matches_words {
+                        return Err(FragmentBackingRejection::SegmentDirectory);
+                    }
+                    if let Some(report) = &mut self.retained_report
+                        && accumulate_retained_segment(
+                            segment,
+                            &mut report.requested_bytes,
+                            &mut report.requested_allocations,
+                        )
+                        .is_err()
+                    {
+                        self.retained_report = None;
+                    }
+                    self.phase = FragmentBackingPreparationPhase::Segments(index + 1);
+                } else {
+                    self.phase = FragmentBackingPreparationPhase::RootCount;
+                }
+            }
+            FragmentBackingPreparationPhase::RootCount => {
+                self.count = Some(
+                    u32::try_from(roots.len())
+                        .ok()
+                        .and_then(NonZeroU32::new)
+                        .ok_or(FragmentBackingRejection::RootCount)?,
+                );
+                if let Some(report) = &mut self.retained_report {
+                    if let Some(allocations) = report
+                        .requested_allocations
+                        .checked_add(root_table_allocation_count(roots))
+                    {
+                        report.requested_allocations = allocations;
+                    } else {
+                        self.retained_report = None;
+                    }
+                }
+                self.phase = FragmentBackingPreparationPhase::Roots(0);
+            }
+            FragmentBackingPreparationPhase::Roots(index) => {
+                let Some(root) = roots.get(index).copied() else {
+                    return Ok(true);
+                };
+                let resolved = backing
+                    .resolve_location(root)
+                    .ok_or(FragmentBackingRejection::RootTarget)?;
+                if backing
+                    .is_private_map_allocation(resolved)
+                    .map_err(|_| FragmentBackingRejection::RootTarget)?
+                {
+                    return Err(FragmentBackingRejection::RootTarget);
+                }
+                self.phase = FragmentBackingPreparationPhase::Roots(index + 1);
+            }
+        }
+        Ok(false)
+    }
+
+    fn finish(mut self) -> FragmentProofParts {
+        FragmentProofParts {
+            backing: self.backing.take().expect("qualified backing is owned"),
+            roots: ValidatedFragmentRootTable {
+                roots: self.roots.take().expect("qualified roots are owned"),
+                count: self.count.expect("root count is qualified"),
+            },
+            retained_report: self.retained_report,
+        }
     }
 }
 
@@ -3582,42 +3762,174 @@ fn reserve_one<T>(values: &mut Vec<T>) -> Result<(), StructuralFragmentSealRejec
     Ok(())
 }
 
-fn normalize_dense_segments(
-    segments: &mut [StructuralFragmentSegment],
-) -> Result<(), StructuralFragmentSealRejection> {
-    for index in 0..segments.len() {
-        let expected = u32::try_from(
-            index
-                .checked_add(1)
-                .ok_or(StructuralFragmentSealRejection::CounterOverflow)?,
-        )
-        .map_err(|_| StructuralFragmentSealRejection::SegmentOrExtent)?;
-        loop {
-            let id = segments[index].id.get();
-            if id == expected {
-                break;
-            }
-            let destination = usize::try_from(
-                id.checked_sub(1)
-                    .ok_or(StructuralFragmentSealRejection::SegmentOrExtent)?,
-            )
-            .map_err(|_| StructuralFragmentSealRejection::SegmentOrExtent)?;
-            let destination_segment = segments
-                .get(destination)
-                .ok_or(StructuralFragmentSealRejection::SegmentOrExtent)?;
-            if destination_segment.id.get() == id {
-                return Err(StructuralFragmentSealRejection::SegmentOrExtent);
-            }
-            segments.swap(index, destination);
-        }
-    }
-    Ok(())
+/// Retained proof of one unpublished candidate. No candidate scan occurs at
+/// construction; each advance visits one word, object, edge, root or directory
+/// entry, or performs one fixed-size stage admission. Allocation reservation
+/// latency is separate from the cooperative initialization and traversal bound.
+pub(super) struct FragmentStorageSealSession {
+    cursor: Option<SealCursor>,
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+/// Inert custody of unpublished proof state between seated detach advances.
+/// This type grants neither validation progress nor projection authority.
+pub(super) struct FragmentStorageSealSessionStorage(Option<SealCursor>);
+
+pub(super) struct FragmentStorageSealStep {
+    pub(super) work_performed: usize,
+    pub(super) result: Result<FragmentStorageSealProgress, StructuralFragmentSealError>,
+}
+
+pub(super) enum FragmentStorageSealProgress {
+    Pending,
+    Ready,
+}
+
+#[derive(Clone, Copy)]
+enum SealPhase {
+    StorageReport(usize),
+    Normalize(usize),
+    ReserveValidation,
+    InitializeStarts,
+    IndexSegment(usize),
+    IndexObject {
+        segment: usize,
+        object: usize,
+        expected_start: usize,
+    },
+    Fields {
+        object: usize,
+        field: usize,
+    },
+    NativeRecords(usize),
+    HamtCardinalities(usize),
+    ReserveRoots,
+    Roots(usize),
+    ReserveColors,
+    InitializeColors,
+    Traverse(usize),
+    Unreachable(usize),
+    ReserveSealed,
+    SealSegments,
+    RetainedReport(usize),
+    Complete,
+}
+
+struct ObjectLayoutCursor {
+    metadata: ObjectMetadata,
+    raw_next: usize,
+    raw_end: usize,
+    end: usize,
+}
+
+struct NativeRecordValidation {
+    definition: usize,
+    order: Option<usize>,
+    count: usize,
+    next: usize,
+    previous: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct HamtCountFrame {
+    object_index: usize,
+    next_child: usize,
+    count: usize,
+}
+
+struct SealingSegment {
+    segment: StructuralFragmentSegment,
+    bytes: allocator_api2::vec::Vec<u8, dreamvm_alloc::OriginAllocator>,
+    byte_len: usize,
+    next_object: usize,
+}
+
+struct SealCursor {
+    segments: Option<FragmentVec<StructuralFragmentSegment>>,
+    roots: Option<FragmentBox<FragmentRootLocation>>,
+    segment_iter: Option<FragmentIntoIter<StructuralFragmentSegment>>,
+    sealing: Option<SealingSegment>,
+    sealed: allocator_api2::vec::Vec<SealedFragmentSegment, dreamvm_alloc::OriginAllocator>,
+    allocator: dreamvm_alloc::OriginAllocator,
+    phase: SealPhase,
+    fault: SealFault,
+    report: StructuralFragmentSealReport,
+    temporary: TemporaryUsage,
+    segment_allocations: usize,
+    root_allocations: usize,
+    indexed_segments: Vec<IndexedSegment>,
+    start_lookup: Vec<usize>,
+    objects: Vec<ObjectMetadata>,
+    adjacency: Vec<usize>,
+    root_targets: Vec<usize>,
+    colors: Vec<ObjectColor>,
+    worklist: Vec<WalkFrame>,
+    layout: Option<ObjectLayoutCursor>,
+    native: Option<NativeRecordValidation>,
+    native_seen: Vec<u8>,
+    hamt_frames: [Option<HamtCountFrame>; 18],
+    hamt_depth: usize,
+    hamt_expected: usize,
+    retained_bytes: u64,
+    retained_allocations: u64,
+    #[cfg(test)]
+    drop_probe: Option<Arc<()>>,
 }
 
 impl FragmentStorageSealCandidate {
     #[cfg(test)]
     pub(super) fn install_drop_probe(&mut self, probe: Arc<()>) {
         self.drop_probe = Some(probe);
+    }
+
+    pub(super) fn start_seal(self) -> FragmentStorageSealSession {
+        self.start_seal_with_fault(SealFault::None)
+    }
+
+    fn start_seal_with_fault(self, fault: SealFault) -> FragmentStorageSealSession {
+        let Self {
+            segments,
+            roots,
+            _thread_bound: _,
+            #[cfg(test)]
+            drop_probe,
+        } = self;
+        let allocator = segments.allocator();
+        let root_allocations = usize::from(!roots.is_empty());
+        FragmentStorageSealSession {
+            _thread_bound: PhantomData,
+            cursor: Some(SealCursor {
+                segments: Some(segments),
+                roots: Some(roots),
+                segment_iter: None,
+                sealing: None,
+                sealed: allocator_api2::vec::Vec::new_in(allocator.clone()),
+                allocator,
+                phase: SealPhase::StorageReport(0),
+                fault,
+                report: StructuralFragmentSealReport::new(),
+                temporary: TemporaryUsage::default(),
+                segment_allocations: 0,
+                root_allocations,
+                indexed_segments: Vec::new(),
+                start_lookup: Vec::new(),
+                objects: Vec::new(),
+                adjacency: Vec::new(),
+                root_targets: Vec::new(),
+                colors: Vec::new(),
+                worklist: Vec::new(),
+                layout: None,
+                native: None,
+                native_seen: Vec::new(),
+                hamt_frames: [None; 18],
+                hamt_depth: 0,
+                hamt_expected: 0,
+                retained_bytes: 0,
+                retained_allocations: 0,
+                #[cfg(test)]
+                drop_probe,
+            }),
+        }
     }
 
     /// Consume and validate the unpublished structural storage.
@@ -3631,9 +3943,10 @@ impl FragmentStorageSealCandidate {
         reason = "the proof-only rejection returns its complete exact counter packet"
     )]
     pub fn seal(self) -> Result<StructuralFragmentSealSuccess, StructuralFragmentSealError> {
-        self.seal_with_fault(SealFault::None)
+        self.start_seal().finish()
     }
 
+    #[cfg(test)]
     #[allow(
         clippy::result_large_err,
         reason = "test faults preserve the same complete rejection observation"
@@ -3642,164 +3955,880 @@ impl FragmentStorageSealCandidate {
         self,
         fault: SealFault,
     ) -> Result<StructuralFragmentSealSuccess, StructuralFragmentSealError> {
-        let Self {
-            mut segments,
-            roots,
-            _thread_bound: _,
-            #[cfg(test)]
-            drop_probe,
-        } = self;
-
-        let mut report = StructuralFragmentSealReport::new();
-        let segment_allocations = segments
-            .iter()
-            .filter(|segment| segment.words.capacity() != 0)
-            .count();
-        let root_allocations = usize::from(!roots.is_empty());
-
-        let validation = validate_candidate(&mut segments, &roots, &mut report, fault);
-        if let Err(reason) = validation {
-            return Err(reject(
-                reason,
-                report,
-                segment_allocations,
-                root_allocations,
-            ));
-        }
-
-        let sealed_segments = match seal_validated_segments(segments, &mut report, fault) {
-            Ok(segments) => segments,
-            Err(reason) => {
-                return Err(reject(
-                    reason,
-                    report,
-                    segment_allocations,
-                    root_allocations,
-                ));
-            }
-        };
-        match retained_backing_report(&sealed_segments, &roots) {
-            Ok(_) => {}
-            Err(reason) => {
-                return Err(reject(
-                    reason,
-                    report,
-                    segment_allocations,
-                    root_allocations,
-                ));
-            }
-        };
-
-        report.seal_successes = 1;
-        report.candidates_consumed_into_success = 1;
-        report.retained_root_requested_bytes = report.root_requested_bytes;
-        report.retained_temporary_requested_bytes = 0;
-        debug_assert_eq!(report.payload_words_copied, 0);
-        debug_assert_eq!(report.references_swizzled, 0);
-
-        Ok(StructuralFragmentSealSuccess {
-            proof: ValidatedFragmentStorageProof {
-                _segments: sealed_segments,
-                _roots: roots,
-                #[cfg(test)]
-                _drop_probe: drop_probe,
-            },
-            report,
-        })
+        self.start_seal_with_fault(fault).finish()
     }
 }
 
-fn seal_validated_segments(
-    segments: FragmentVec<StructuralFragmentSegment>,
-    report: &mut StructuralFragmentSealReport,
-    fault: SealFault,
-) -> Result<FragmentBox<SealedFragmentSegment>, StructuralFragmentSealRejection> {
-    let allocator = segments.allocator();
-    let mut sealed = allocator_api2::vec::Vec::new_in(allocator.clone());
-    #[cfg(test)]
-    if fault == SealFault::SealedSegmentAllocation {
-        return Err(StructuralFragmentSealRejection::TemporaryAllocation);
+impl FragmentStorageSealSession {
+    pub(super) fn into_storage(self) -> FragmentStorageSealSessionStorage {
+        FragmentStorageSealSessionStorage(self.cursor)
     }
-    sealed
-        .try_reserve_exact(segments.len())
-        .map_err(|_| StructuralFragmentSealRejection::TemporaryAllocation)?;
-    for segment in segments {
-        #[cfg(not(test))]
-        let _ = fault;
 
-        let published_words = usize::try_from(segment.published_words.get())
-            .map_err(|_| StructuralFragmentSealRejection::CounterOverflow)?;
-        #[cfg(test)]
-        if fault == SealFault::StartIndexAllocation {
-            return Err(StructuralFragmentSealRejection::TemporaryAllocation);
+    pub(super) fn from_storage(storage: FragmentStorageSealSessionStorage) -> Self {
+        Self {
+            cursor: storage.0,
+            _thread_bound: PhantomData,
         }
-        let mut start_index = PackedFragmentStartIndex::new(published_words, allocator.clone())?;
-        for object in &segment.object_starts {
-            let offset = usize::try_from(object.offset.get())
-                .map_err(|_| StructuralFragmentSealRejection::CounterOverflow)?;
-            start_index.record(published_words, offset, object)?;
-        }
-        #[cfg(test)]
-        if fault == SealFault::SealedStartIndexAllocation && !sealed.is_empty() {
-            return Err(StructuralFragmentSealRejection::TemporaryAllocation);
-        }
+    }
 
-        add(
-            &mut report.start_index_word_len,
-            usize_u64(published_words)?,
-        )?;
-        add(
-            &mut report.start_index_logical_bits,
-            usize_u64(published_words)?
-                .checked_mul(START_KIND_BITS)
-                .ok_or(StructuralFragmentSealRejection::CounterOverflow)?,
-        )?;
-        let requested_bytes = usize_u64(start_index.requested_bytes())?;
-        add(&mut report.start_index_requested_bytes, requested_bytes)?;
-        add(
-            &mut report.start_index_capacity_words,
-            requested_bytes
-                .checked_mul(START_KINDS_PER_BYTE as u64)
-                .ok_or(StructuralFragmentSealRejection::CounterOverflow)?,
-        )?;
-        sealed.push(SealedFragmentSegment {
-            _id: segment.id,
-            _extent: segment.published_words,
-            words: segment.words,
-            start_index,
+    pub(super) fn advance(&mut self, budget: usize) -> FragmentStorageSealStep {
+        let mut work_performed = 0;
+        while work_performed < budget {
+            let cursor = self.cursor.as_mut().expect("seal session is pending");
+            work_performed += 1;
+            match cursor.advance_one() {
+                Ok(false) => {}
+                Ok(true) => {
+                    return FragmentStorageSealStep {
+                        work_performed,
+                        result: Ok(FragmentStorageSealProgress::Ready),
+                    };
+                }
+                Err(reason) => {
+                    let cursor = self.cursor.take().expect("rejected seal owns its cursor");
+                    return FragmentStorageSealStep {
+                        work_performed,
+                        result: Err(reject(
+                            reason,
+                            cursor.report,
+                            cursor.segment_allocations,
+                            cursor.root_allocations,
+                        )),
+                    };
+                }
+            }
+        }
+        FragmentStorageSealStep {
+            work_performed,
+            result: Ok(FragmentStorageSealProgress::Pending),
+        }
+    }
+
+    pub(super) fn take_ready(&mut self) -> StructuralFragmentSealSuccess {
+        let cursor = self.cursor.take().expect("completed seal owns its cursor");
+        assert!(
+            matches!(cursor.phase, SealPhase::Complete),
+            "seal output is ready"
+        );
+        cursor.finish()
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "synchronous sealing preserves the exact rejection packet"
+    )]
+    fn finish(mut self) -> Result<StructuralFragmentSealSuccess, StructuralFragmentSealError> {
+        loop {
+            match self.advance(usize::MAX).result? {
+                FragmentStorageSealProgress::Pending => {}
+                FragmentStorageSealProgress::Ready => return Ok(self.take_ready()),
+            }
+        }
+    }
+}
+
+impl SealCursor {
+    fn segments(&self) -> &[StructuralFragmentSegment] {
+        self.segments
+            .as_deref()
+            .expect("validation retains candidate segments")
+    }
+
+    fn roots(&self) -> &[FragmentRootLocation] {
+        self.roots
+            .as_deref()
+            .expect("pending seal retains its roots")
+    }
+
+    fn advance_one(&mut self) -> Result<bool, StructuralFragmentSealRejection> {
+        match self.phase {
+            SealPhase::StorageReport(index) => {
+                if let Some(segment) = self.segments().get(index) {
+                    let live = usize_u64(segment.words.len())?;
+                    let capacity = usize_u64(segment.words.capacity())?;
+                    let ledger_len = usize_u64(segment.object_starts.len())?;
+                    let ledger_capacity = usize_u64(segment.object_starts.capacity())?;
+                    let ledger_bytes =
+                        requested_bytes::<FragmentObjectStart>(segment.object_starts.capacity())?;
+                    self.segment_allocations += usize::from(capacity != 0);
+                    add(&mut self.report.segment_live_words, live)?;
+                    add(&mut self.report.segment_capacity_words, capacity)?;
+                    add(&mut self.report.object_ledger_len, ledger_len)?;
+                    add(&mut self.report.object_ledger_capacity, ledger_capacity)?;
+                    add(&mut self.report.object_ledger_requested_bytes, ledger_bytes)?;
+                    self.phase = SealPhase::StorageReport(index + 1);
+                } else {
+                    finish_storage_report(
+                        self.roots().len(),
+                        &mut self.report,
+                        &mut self.temporary,
+                    )?;
+                    #[cfg(test)]
+                    if self.fault == SealFault::CounterOverflow {
+                        return Err(StructuralFragmentSealRejection::CounterOverflow);
+                    }
+                    if self.roots().is_empty() {
+                        return Err(StructuralFragmentSealRejection::ZeroRoots);
+                    }
+                    if self.segments().is_empty() {
+                        return Err(StructuralFragmentSealRejection::SegmentOrExtent);
+                    }
+                    self.phase = SealPhase::Normalize(0);
+                }
+            }
+            SealPhase::Normalize(index) => {
+                if index == self.segments().len() {
+                    self.phase = SealPhase::ReserveValidation;
+                } else {
+                    let expected = u32::try_from(
+                        index
+                            .checked_add(1)
+                            .ok_or(StructuralFragmentSealRejection::CounterOverflow)?,
+                    )
+                    .map_err(|_| StructuralFragmentSealRejection::SegmentOrExtent)?;
+                    let id = self.segments()[index].id.get();
+                    if id == expected {
+                        self.phase = SealPhase::Normalize(index + 1);
+                    } else {
+                        let destination = usize::try_from(
+                            id.checked_sub(1)
+                                .ok_or(StructuralFragmentSealRejection::SegmentOrExtent)?,
+                        )
+                        .map_err(|_| StructuralFragmentSealRejection::SegmentOrExtent)?;
+                        let target = self
+                            .segments()
+                            .get(destination)
+                            .ok_or(StructuralFragmentSealRejection::SegmentOrExtent)?;
+                        if target.id.get() == id {
+                            return Err(StructuralFragmentSealRejection::SegmentOrExtent);
+                        }
+                        self.segments
+                            .as_mut()
+                            .expect("normalization owns segments")
+                            .swap(index, destination);
+                    }
+                }
+            }
+            SealPhase::ReserveValidation => {
+                #[cfg(test)]
+                if self.fault == SealFault::ObjectIndexAllocation {
+                    return Err(StructuralFragmentSealRejection::TemporaryAllocation);
+                }
+                let words = usize::try_from(self.report.segment_live_words)
+                    .map_err(|_| StructuralFragmentSealRejection::CounterOverflow)?;
+                let objects = usize::try_from(self.report.object_ledger_len)
+                    .map_err(|_| StructuralFragmentSealRejection::CounterOverflow)?;
+                let segments = self.segments().len();
+                reserve_exact(&mut self.start_lookup, words)?;
+                reserve_exact(&mut self.objects, objects)?;
+                reserve_exact(&mut self.indexed_segments, segments)?;
+                self.temporary.start_lookup =
+                    requested_bytes::<usize>(self.start_lookup.capacity())?;
+                self.temporary.object_metadata =
+                    requested_bytes::<ObjectMetadata>(self.objects.capacity())?;
+                self.temporary.segment_extents =
+                    requested_bytes::<IndexedSegment>(self.indexed_segments.capacity())?;
+                self.temporary.observe(&mut self.report)?;
+                self.phase = SealPhase::InitializeStarts;
+            }
+            SealPhase::InitializeStarts => {
+                let words = usize::try_from(self.report.segment_live_words)
+                    .map_err(|_| StructuralFragmentSealRejection::CounterOverflow)?;
+                if self.start_lookup.len() < words {
+                    self.start_lookup.push(EMPTY_INDEX);
+                } else {
+                    self.phase = SealPhase::IndexSegment(0);
+                }
+            }
+            SealPhase::IndexSegment(index) => {
+                if index == self.segments().len() {
+                    self.phase = SealPhase::Fields {
+                        object: 0,
+                        field: 0,
+                    };
+                } else {
+                    add(&mut self.report.segments_checked, 1)?;
+                    let segment = &self.segments()[index];
+                    let published = usize::try_from(segment.published_words.get())
+                        .map_err(|_| StructuralFragmentSealRejection::SegmentOrExtent)?;
+                    if published == 0
+                        || segment.words.len() != published
+                        || segment.object_starts.is_empty()
+                    {
+                        return Err(StructuralFragmentSealRejection::SegmentOrExtent);
+                    }
+                    let start_lookup_base =
+                        self.indexed_segments.last().map_or(Ok(0), |previous| {
+                            previous
+                                .start_lookup_base
+                                .checked_add(previous.published_words)
+                                .ok_or(StructuralFragmentSealRejection::CounterOverflow)
+                        })?;
+                    self.indexed_segments.push(IndexedSegment {
+                        start_lookup_base,
+                        published_words: published,
+                    });
+                    self.phase = SealPhase::IndexObject {
+                        segment: index,
+                        object: 0,
+                        expected_start: 0,
+                    };
+                }
+            }
+            SealPhase::IndexObject {
+                segment,
+                object,
+                expected_start,
+            } => {
+                self.advance_object_layout(segment, object, expected_start)?;
+            }
+            SealPhase::Fields { object, field } => self.advance_fields(object, field)?,
+            SealPhase::NativeRecords(object) => self.advance_native_record(object)?,
+            SealPhase::HamtCardinalities(object) => self.advance_hamt(object)?,
+            SealPhase::ReserveRoots => {
+                self.report.adjacency_len = usize_u64(self.adjacency.len())?;
+                self.report.adjacency_capacity = usize_u64(self.adjacency.capacity())?;
+                self.report.adjacency_requested_bytes =
+                    requested_bytes::<usize>(self.adjacency.capacity())?;
+                let roots = self.roots().len();
+                reserve_exact(&mut self.root_targets, roots)?;
+                self.temporary.root_targets =
+                    requested_bytes::<usize>(self.root_targets.capacity())?;
+                self.temporary.observe(&mut self.report)?;
+                self.phase = SealPhase::Roots(0);
+            }
+            SealPhase::Roots(index) => {
+                if let Some(root) = self.roots().get(index).copied() {
+                    let target = resolve_target(
+                        &self.indexed_segments,
+                        &self.start_lookup,
+                        &self.objects,
+                        root.segment(),
+                        root.offset(),
+                        root.shape(),
+                    )
+                    .ok_or(StructuralFragmentSealRejection::RootTarget)?;
+                    if self
+                        .objects
+                        .get(target)
+                        .is_none_or(|object| object.private_map_allocation)
+                    {
+                        return Err(StructuralFragmentSealRejection::RootTarget);
+                    }
+                    self.root_targets.push(target);
+                    add(&mut self.report.roots_checked, 1)?;
+                    self.phase = SealPhase::Roots(index + 1);
+                } else {
+                    self.phase = SealPhase::ReserveColors;
+                }
+            }
+            SealPhase::ReserveColors => {
+                #[cfg(test)]
+                if self.fault == SealFault::ColorAllocation {
+                    return Err(StructuralFragmentSealRejection::TemporaryAllocation);
+                }
+                reserve_exact(&mut self.colors, self.objects.len())?;
+                self.report.color_state_logical_bits = usize_u64(self.objects.len())?
+                    .checked_mul(TWO_COLOR_BITS)
+                    .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
+                self.report.color_state_capacity = usize_u64(self.colors.capacity())?;
+                self.report.color_state_requested_bytes =
+                    requested_bytes::<ObjectColor>(self.colors.capacity())?;
+                self.temporary.colors = self.report.color_state_requested_bytes;
+                self.temporary.observe(&mut self.report)?;
+                self.phase = SealPhase::InitializeColors;
+            }
+            SealPhase::InitializeColors => {
+                if self.colors.len() < self.objects.len() {
+                    self.colors.push(ObjectColor::White);
+                    self.report.color_state_len = usize_u64(self.colors.len())?;
+                } else {
+                    self.phase = SealPhase::Traverse(0);
+                }
+            }
+            SealPhase::Traverse(root) => self.advance_traversal(root)?,
+            SealPhase::Unreachable(index) => {
+                if let Some(object) = self.objects.get(index) {
+                    if self.colors[index] == ObjectColor::White {
+                        add(&mut self.report.unreachable_objects, 1)?;
+                        add(&mut self.report.unreachable_words, object.span_words)?;
+                    }
+                    self.phase = SealPhase::Unreachable(index + 1);
+                } else {
+                    self.report.worklist_len = usize_u64(self.worklist.len())?;
+                    self.report.worklist_capacity = usize_u64(self.worklist.capacity())?;
+                    self.report.worklist_requested_bytes =
+                        requested_bytes::<WalkFrame>(self.worklist.capacity())?;
+                    if self.report.unreachable_objects != 0 {
+                        return Err(StructuralFragmentSealRejection::UnreachableObject);
+                    }
+                    // The synchronous validator formerly released this scratch
+                    // before sealing. Retain the same lifetime boundary.
+                    self.indexed_segments = Vec::new();
+                    self.start_lookup = Vec::new();
+                    self.objects = Vec::new();
+                    self.adjacency = Vec::new();
+                    self.root_targets = Vec::new();
+                    self.colors = Vec::new();
+                    self.worklist = Vec::new();
+                    self.phase = SealPhase::ReserveSealed;
+                }
+            }
+            SealPhase::ReserveSealed => {
+                #[cfg(test)]
+                if self.fault == SealFault::SealedSegmentAllocation {
+                    return Err(StructuralFragmentSealRejection::TemporaryAllocation);
+                }
+                self.sealed
+                    .try_reserve_exact(self.segments().len())
+                    .map_err(|_| StructuralFragmentSealRejection::TemporaryAllocation)?;
+                self.segment_iter = Some(
+                    self.segments
+                        .take()
+                        .expect("validated segments are owned")
+                        .into_iter(),
+                );
+                self.phase = SealPhase::SealSegments;
+            }
+            SealPhase::SealSegments => self.advance_sealing()?,
+            SealPhase::RetainedReport(index) => {
+                if let Some(segment) = self.sealed.get(index) {
+                    accumulate_retained_segment(
+                        segment,
+                        &mut self.retained_bytes,
+                        &mut self.retained_allocations,
+                    )?;
+                    self.phase = SealPhase::RetainedReport(index + 1);
+                } else {
+                    self.retained_allocations
+                        .checked_add(root_table_allocation_count(self.roots()))
+                        .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
+                    self.phase = SealPhase::Complete;
+                    return Ok(true);
+                }
+            }
+            SealPhase::Complete => unreachable!("completed seal is moved out"),
+        }
+        Ok(false)
+    }
+
+    fn advance_object_layout(
+        &mut self,
+        segment_index: usize,
+        object_index: usize,
+        expected_start: usize,
+    ) -> Result<(), StructuralFragmentSealRejection> {
+        if let Some(layout) = &mut self.layout {
+            if layout.raw_next < layout.raw_end {
+                // Scalar words have no term decoder, but their physical extent
+                // is still cooperative work, including arbitrarily wide limbs.
+                let segment = &self.segments.as_ref().expect("layout owns segments")[segment_index];
+                segment
+                    .words
+                    .get(layout.raw_next)
+                    .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+                layout.raw_next += 1;
+                add(&mut self.report.published_words_scanned, 1)?;
+                return Ok(());
+            }
+            let layout = self.layout.take().expect("layout is pending");
+            let lookup_index = self.indexed_segments[segment_index]
+                .start_lookup_base
+                .checked_add(layout.metadata.start)
+                .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
+            let lookup = self
+                .start_lookup
+                .get_mut(lookup_index)
+                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+            debug_assert_eq!(*lookup, EMPTY_INDEX);
+            *lookup = self.objects.len();
+            self.objects.push(layout.metadata);
+            add(&mut self.report.objects_indexed, 1)?;
+            self.phase = SealPhase::IndexObject {
+                segment: segment_index,
+                object: object_index + 1,
+                expected_start: layout.end,
+            };
+            return Ok(());
+        }
+        let segment = &self.segments.as_ref().expect("layout owns segments")[segment_index];
+        let published = self.indexed_segments[segment_index].published_words;
+        let Some(object) = segment.object_starts.get(object_index) else {
+            if expected_start != published {
+                return Err(StructuralFragmentSealRejection::ObjectCoverage);
+            }
+            self.phase = SealPhase::IndexSegment(segment_index + 1);
+            return Ok(());
+        };
+        let start = usize::try_from(object.offset.get())
+            .map_err(|_| StructuralFragmentSealRejection::ObjectCoverage)?;
+        if start != expected_start || start >= published {
+            return Err(StructuralFragmentSealRejection::ObjectCoverage);
+        }
+        let (field_start, field_count, span) =
+            scan_object_layout(segment, object, start, published, &mut self.report)?;
+        let end = start
+            .checked_add(span)
+            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+        if end > published {
+            return Err(StructuralFragmentSealRejection::ObjectCoverage);
+        }
+        self.layout = Some(ObjectLayoutCursor {
+            metadata: ObjectMetadata {
+                shape: object.shape,
+                private_map_allocation: object.private_map_allocation,
+                span_words: usize_u64(span)?,
+                segment_index,
+                start,
+                field_start,
+                field_count,
+                adjacency_start: 0,
+                adjacency_len: 0,
+            },
+            raw_next: if object.shape == FragmentObjectShape::Cons {
+                start
+            } else {
+                start + 1
+            },
+            raw_end: if field_count == 0 { end } else { field_start },
+            end,
         });
+        Ok(())
     }
-    let sealed_len = sealed.len();
-    if sealed.len() != sealed_len || sealed.capacity() != sealed_len {
-        return Err(StructuralFragmentSealRejection::TemporaryAllocation);
+
+    fn advance_fields(
+        &mut self,
+        object_index: usize,
+        field: usize,
+    ) -> Result<(), StructuralFragmentSealRejection> {
+        let Some(object) = self.objects.get(object_index).copied() else {
+            self.phase = SealPhase::NativeRecords(0);
+            return Ok(());
+        };
+        if field == 0 {
+            self.objects[object_index].adjacency_start = self.adjacency.len();
+            validate_flat_map_keys(
+                self.segments(),
+                object,
+                &self.indexed_segments,
+                &self.start_lookup,
+                &self.objects,
+            )?;
+        }
+        if field == object.field_count {
+            self.objects[object_index].adjacency_len =
+                self.adjacency.len() - self.objects[object_index].adjacency_start;
+            self.phase = SealPhase::Fields {
+                object: object_index + 1,
+                field: 0,
+            };
+            return Ok(());
+        }
+        let word = self.segments()[object.segment_index].words[object.field_start + field];
+        add(&mut self.report.published_words_scanned, 1)?;
+        if object.shape != FragmentObjectShape::FlatMap || field != 0 {
+            scan_field(
+                self.segments.as_deref().expect("field scan owns segments"),
+                object,
+                word,
+                &self.objects,
+                &self.indexed_segments,
+                &self.start_lookup,
+                &mut self.adjacency,
+                &mut self.report,
+                &mut self.temporary,
+            )?;
+        }
+        self.phase = SealPhase::Fields {
+            object: object_index,
+            field: field + 1,
+        };
+        Ok(())
     }
-    Ok(sealed.into_boxed_slice().into())
+
+    fn advance_native_record(
+        &mut self,
+        object_index: usize,
+    ) -> Result<(), StructuralFragmentSealRejection> {
+        if let Some(validation) = &mut self.native {
+            if self.native_seen.len() < validation.count {
+                self.native_seen.push(0);
+                return Ok(());
+            }
+            if validation.next < validation.count {
+                let definition = self.objects[validation.definition];
+                let order = self.objects[validation.order.expect("nonempty order has a tuple")];
+                let segments = self
+                    .segments
+                    .as_deref()
+                    .expect("native validation owns segments");
+                let word = segments[definition.segment_index].words
+                    [definition.field_start + 5 + validation.next];
+                let key = canonical_atom_word(word)
+                    .ok_or(StructuralFragmentSealRejection::MalformedWord)?
+                    .atom_index()
+                    .index();
+                if validation.previous.is_some_and(|previous| previous > key) {
+                    return Err(StructuralFragmentSealRejection::MalformedWord);
+                }
+                validation.previous = Some(key);
+                let word = segments[order.segment_index].words[order.field_start + validation.next];
+                let DecodedFragmentStorageWord::Small(ordinal) = word
+                    .decode()
+                    .map_err(|_| StructuralFragmentSealRejection::MalformedWord)?
+                else {
+                    return Err(StructuralFragmentSealRejection::MalformedWord);
+                };
+                let ordinal = usize::try_from(ordinal)
+                    .map_err(|_| StructuralFragmentSealRejection::MalformedWord)?;
+                if ordinal >= validation.count || self.native_seen[ordinal] != 0 {
+                    return Err(StructuralFragmentSealRejection::MalformedWord);
+                }
+                self.native_seen[ordinal] = 1;
+                validation.next += 1;
+                return Ok(());
+            }
+            self.native = None;
+            self.phase = SealPhase::NativeRecords(object_index + 1);
+            return Ok(());
+        }
+        let Some(object) = self.objects.get(object_index).copied() else {
+            self.native_seen = Vec::new();
+            self.temporary.native_order = 0;
+            self.phase = SealPhase::HamtCardinalities(0);
+            return Ok(());
+        };
+        if object.shape != FragmentObjectShape::NativeRecord {
+            self.phase = SealPhase::NativeRecords(object_index + 1);
+            return Ok(());
+        }
+        let validation = begin_native_record_validation(
+            self.segments(),
+            object,
+            &self.objects,
+            &self.indexed_segments,
+            &self.start_lookup,
+        )?;
+        self.native_seen.clear();
+        reserve_exact(&mut self.native_seen, validation.count)?;
+        self.temporary.native_order = requested_bytes::<u8>(self.native_seen.capacity())?;
+        self.temporary.observe(&mut self.report)?;
+        self.native = Some(validation);
+        Ok(())
+    }
+
+    fn advance_hamt(&mut self, object_index: usize) -> Result<(), StructuralFragmentSealRejection> {
+        if self.hamt_depth == 0 {
+            let Some(object) = self.objects.get(object_index).copied() else {
+                self.phase = SealPhase::ReserveRoots;
+                return Ok(());
+            };
+            let expected = hamt_expected_count(self.segments(), object)?;
+            let Some(expected) = expected else {
+                self.phase = SealPhase::HamtCardinalities(object_index + 1);
+                return Ok(());
+            };
+            self.hamt_expected = expected;
+            self.hamt_frames[0] = Some(HamtCountFrame {
+                object_index,
+                next_child: 0,
+                count: 0,
+            });
+            self.hamt_depth = 1;
+            return Ok(());
+        }
+        let frame_index = self.hamt_depth - 1;
+        let frame = self.hamt_frames[frame_index].expect("active HAMT frame exists");
+        let object = self
+            .objects
+            .get(frame.object_index)
+            .copied()
+            .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
+        let end = object
+            .adjacency_start
+            .checked_add(object.adjacency_len)
+            .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
+        let children = self
+            .adjacency
+            .get(object.adjacency_start..end)
+            .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
+        let count = match object.map_allocation_role() {
+            Some(FragmentMapAllocationRole::Leaf) => 1,
+            Some(FragmentMapAllocationRole::Collision) => {
+                if children.len() < 2 || children.len() != object.field_count {
+                    return Err(StructuralFragmentSealRejection::MalformedWord);
+                }
+                children.len()
+            }
+            Some(FragmentMapAllocationRole::Bitmap | FragmentMapAllocationRole::Head) => {
+                if let Some(child) = children.get(frame.next_child).copied() {
+                    if self.hamt_depth == self.hamt_frames.len() {
+                        return Err(StructuralFragmentSealRejection::MalformedWord);
+                    }
+                    self.hamt_frames[frame_index]
+                        .as_mut()
+                        .expect("active HAMT frame exists")
+                        .next_child += 1;
+                    self.hamt_frames[self.hamt_depth] = Some(HamtCountFrame {
+                        object_index: child,
+                        next_child: 0,
+                        count: 0,
+                    });
+                    self.hamt_depth += 1;
+                    return Ok(());
+                }
+                if frame.count == 0 {
+                    return Err(StructuralFragmentSealRejection::MalformedWord);
+                }
+                frame.count
+            }
+            None => return Err(StructuralFragmentSealRejection::EdgeTarget),
+        };
+        self.hamt_frames[frame_index] = None;
+        self.hamt_depth -= 1;
+        if let Some(parent_index) = self.hamt_depth.checked_sub(1) {
+            let parent = self.hamt_frames[parent_index]
+                .as_mut()
+                .expect("parent HAMT frame exists");
+            parent.count = parent
+                .count
+                .checked_add(count)
+                .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
+        } else {
+            if count != self.hamt_expected {
+                return Err(StructuralFragmentSealRejection::MalformedWord);
+            }
+            self.phase = SealPhase::HamtCardinalities(object_index + 1);
+        }
+        Ok(())
+    }
+
+    fn advance_traversal(
+        &mut self,
+        root_index: usize,
+    ) -> Result<(), StructuralFragmentSealRejection> {
+        if let Some(frame_index) = self.worklist.len().checked_sub(1) {
+            let frame = self.worklist[frame_index];
+            let object = self.objects[frame.object_index];
+            if frame.next_edge < object.adjacency_len {
+                let target = self.adjacency[object.adjacency_start + frame.next_edge];
+                self.worklist[frame_index].next_edge += 1;
+                add(&mut self.report.traversal_edges_examined, 1)?;
+                match self.colors[target] {
+                    ObjectColor::White => push_frame(
+                        target,
+                        &mut self.colors,
+                        &mut self.worklist,
+                        &mut self.report,
+                        &mut self.temporary,
+                        self.fault,
+                    )?,
+                    ObjectColor::Gray => {
+                        add(&mut self.report.gray_cycle_edges, 1)?;
+                        self.report.worklist_len = usize_u64(self.worklist.len())?;
+                        return Err(StructuralFragmentSealRejection::Cycle);
+                    }
+                    ObjectColor::Black => add(&mut self.report.shared_black_edges, 1)?,
+                }
+            } else {
+                self.colors[frame.object_index] = ObjectColor::Black;
+                self.worklist.pop();
+                add(&mut self.report.worklist_pops, 1)?;
+            }
+        } else if let Some(root) = self.root_targets.get(root_index).copied() {
+            if self.colors[root] != ObjectColor::Black {
+                debug_assert_eq!(self.colors[root], ObjectColor::White);
+                push_frame(
+                    root,
+                    &mut self.colors,
+                    &mut self.worklist,
+                    &mut self.report,
+                    &mut self.temporary,
+                    self.fault,
+                )?;
+            }
+            self.phase = SealPhase::Traverse(root_index + 1);
+        } else {
+            self.phase = SealPhase::Unreachable(0);
+        }
+        Ok(())
+    }
+
+    fn advance_sealing(&mut self) -> Result<(), StructuralFragmentSealRejection> {
+        if let Some(sealing) = &mut self.sealing {
+            if sealing.bytes.len() < sealing.byte_len {
+                sealing.bytes.push(0);
+                return Ok(());
+            }
+            if let Some(object) = sealing.segment.object_starts.get(sealing.next_object) {
+                let offset = usize::try_from(object.offset.get())
+                    .map_err(|_| StructuralFragmentSealRejection::CounterOverflow)?;
+                record_start_kind(
+                    &mut sealing.bytes,
+                    sealing.segment.words.len(),
+                    offset,
+                    object,
+                )?;
+                sealing.next_object += 1;
+                return Ok(());
+            }
+            let sealing = self.sealing.take().expect("sealed segment is retained");
+            let published_words = usize_u64(sealing.segment.words.len())?;
+            let requested_bytes = usize_u64(sealing.bytes.len())?;
+            if sealing.bytes.capacity() != sealing.bytes.len() {
+                return Err(StructuralFragmentSealRejection::TemporaryAllocation);
+            }
+            let start_index = PackedFragmentStartIndex {
+                bytes: sealing.bytes.into_boxed_slice().into(),
+            };
+            #[cfg(test)]
+            if self.fault == SealFault::SealedStartIndexAllocation && !self.sealed.is_empty() {
+                return Err(StructuralFragmentSealRejection::TemporaryAllocation);
+            }
+            add(&mut self.report.start_index_word_len, published_words)?;
+            add(
+                &mut self.report.start_index_logical_bits,
+                published_words
+                    .checked_mul(START_KIND_BITS)
+                    .ok_or(StructuralFragmentSealRejection::CounterOverflow)?,
+            )?;
+            add(
+                &mut self.report.start_index_requested_bytes,
+                requested_bytes,
+            )?;
+            add(
+                &mut self.report.start_index_capacity_words,
+                requested_bytes
+                    .checked_mul(START_KINDS_PER_BYTE as u64)
+                    .ok_or(StructuralFragmentSealRejection::CounterOverflow)?,
+            )?;
+            self.sealed.push(SealedFragmentSegment {
+                _id: sealing.segment.id,
+                _extent: sealing.segment.published_words,
+                words: sealing.segment.words,
+                start_index,
+            });
+        } else if let Some(segment) = self
+            .segment_iter
+            .as_mut()
+            .expect("sealing owns segment iterator")
+            .next()
+        {
+            #[cfg(test)]
+            if self.fault == SealFault::StartIndexAllocation {
+                return Err(StructuralFragmentSealRejection::TemporaryAllocation);
+            }
+            let byte_len = segment
+                .words
+                .len()
+                .checked_add(START_KINDS_PER_BYTE - 1)
+                .ok_or(StructuralFragmentSealRejection::CounterOverflow)?
+                / START_KINDS_PER_BYTE;
+            let mut bytes = allocator_api2::vec::Vec::new_in(self.allocator.clone());
+            bytes
+                .try_reserve_exact(byte_len)
+                .map_err(|_| StructuralFragmentSealRejection::TemporaryAllocation)?;
+            self.sealing = Some(SealingSegment {
+                segment,
+                bytes,
+                byte_len,
+                next_object: 0,
+            });
+        } else {
+            if self.sealed.capacity() != self.sealed.len() {
+                return Err(StructuralFragmentSealRejection::TemporaryAllocation);
+            }
+            self.segment_iter = None;
+            self.retained_bytes = initial_retained_bytes(self.sealed.len(), self.roots().len())?;
+            self.retained_allocations = u64::from(!self.sealed.is_empty());
+            self.phase = SealPhase::RetainedReport(0);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> StructuralFragmentSealSuccess {
+        self.report.seal_successes = 1;
+        self.report.candidates_consumed_into_success = 1;
+        self.report.retained_root_requested_bytes = self.report.root_requested_bytes;
+        self.report.retained_temporary_requested_bytes = 0;
+        debug_assert_eq!(self.report.payload_words_copied, 0);
+        debug_assert_eq!(self.report.references_swizzled, 0);
+        StructuralFragmentSealSuccess {
+            proof: ValidatedFragmentStorageProof {
+                _segments: self.sealed.into_boxed_slice().into(),
+                _roots: self.roots.take().expect("completed proof retains roots"),
+                #[cfg(test)]
+                _drop_probe: self.drop_probe,
+            },
+            report: self.report,
+        }
+    }
+}
+
+fn finish_storage_report(
+    roots: usize,
+    report: &mut StructuralFragmentSealReport,
+    temporary: &mut TemporaryUsage,
+) -> Result<(), StructuralFragmentSealRejection> {
+    report.root_count = usize_u64(roots)?;
+    report.root_requested_bytes = requested_bytes::<FragmentRootLocation>(roots)?;
+    report.segment_slack_words = report
+        .segment_capacity_words
+        .checked_sub(report.segment_live_words)
+        .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
+    report.segment_live_requested_bytes = report
+        .segment_live_words
+        .checked_mul(size_of::<FragmentStorageWord>() as u64)
+        .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
+    report.segment_capacity_requested_bytes = report
+        .segment_capacity_words
+        .checked_mul(size_of::<FragmentStorageWord>() as u64)
+        .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
+    report.segment_slack_requested_bytes = report
+        .segment_capacity_requested_bytes
+        .checked_sub(report.segment_live_requested_bytes)
+        .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
+    temporary.ledger = report.object_ledger_requested_bytes;
+    temporary.observe(report)
+}
+
+fn initial_retained_bytes(
+    segments: usize,
+    roots: usize,
+) -> Result<u64, StructuralFragmentSealRejection> {
+    let mut bytes = requested_bytes::<SealedFragmentSegment>(segments)?;
+    add(&mut bytes, requested_bytes::<FragmentRootLocation>(roots)?)?;
+    Ok(bytes)
+}
+
+fn accumulate_retained_segment(
+    segment: &SealedFragmentSegment,
+    bytes: &mut u64,
+    allocations: &mut u64,
+) -> Result<(), StructuralFragmentSealRejection> {
+    add(
+        bytes,
+        requested_bytes::<FragmentStorageWord>(segment.words.capacity())?,
+    )?;
+    add(bytes, usize_u64(segment.start_index.requested_bytes())?)?;
+    *allocations = allocations
+        .saturating_add(u64::from(segment.words.capacity() != 0))
+        .saturating_add(u64::from(segment.start_index.requested_bytes() != 0));
+    Ok(())
 }
 
 fn retained_backing_report(
     segments: &[SealedFragmentSegment],
     roots: &[FragmentRootLocation],
 ) -> Result<RetainedFragmentBackingReport, StructuralFragmentSealRejection> {
-    let mut bytes = requested_bytes::<SealedFragmentSegment>(segments.len())?;
-    let allocations = segment_backing_allocation_count(segments)
+    let mut bytes = initial_retained_bytes(segments.len(), roots.len())?;
+    let mut allocations = u64::from(!segments.is_empty());
+    for segment in segments {
+        accumulate_retained_segment(segment, &mut bytes, &mut allocations)?;
+    }
+    let allocations = allocations
         .checked_add(root_table_allocation_count(roots))
         .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
-    add(
-        &mut bytes,
-        usize_u64(roots.len())?
-            .checked_mul(size_of::<FragmentRootLocation>() as u64)
-            .ok_or(StructuralFragmentSealRejection::CounterOverflow)?,
-    )?;
-    for segment in segments {
-        add(
-            &mut bytes,
-            requested_bytes::<FragmentStorageWord>(segment.words.capacity())?,
-        )?;
-        add(
-            &mut bytes,
-            usize_u64(segment.start_index.requested_bytes())?,
-        )?;
-    }
     Ok(RetainedFragmentBackingReport {
         requested_bytes: bytes,
         requested_allocations: allocations,
@@ -3843,361 +4872,6 @@ fn reject(
     report.start_index_logical_bits = 0;
     report.start_index_requested_bytes = 0;
     StructuralFragmentSealError { reason, report }
-}
-
-fn validate_candidate(
-    segments: &mut [StructuralFragmentSegment],
-    roots: &[FragmentRootLocation],
-    report: &mut StructuralFragmentSealReport,
-    fault: SealFault,
-) -> Result<(), StructuralFragmentSealRejection> {
-    let mut temporary = TemporaryUsage::default();
-    initialize_storage_report(segments, roots, report, &mut temporary)?;
-
-    #[cfg(test)]
-    if fault == SealFault::CounterOverflow {
-        return Err(StructuralFragmentSealRejection::CounterOverflow);
-    }
-
-    if roots.is_empty() {
-        return Err(StructuralFragmentSealRejection::ZeroRoots);
-    }
-    if segments.is_empty() {
-        return Err(StructuralFragmentSealRejection::SegmentOrExtent);
-    }
-    normalize_dense_segments(segments)?;
-
-    let object_count = segments.iter().try_fold(0_usize, |count, segment| {
-        count
-            .checked_add(segment.object_starts.len())
-            .ok_or(StructuralFragmentSealRejection::CounterOverflow)
-    })?;
-    let published_word_count = usize::try_from(report.segment_live_words)
-        .map_err(|_| StructuralFragmentSealRejection::CounterOverflow)?;
-
-    #[cfg(test)]
-    if fault == SealFault::ObjectIndexAllocation {
-        return Err(StructuralFragmentSealRejection::TemporaryAllocation);
-    }
-
-    let mut start_lookup = Vec::new();
-    reserve_exact(&mut start_lookup, published_word_count)?;
-    start_lookup.resize(published_word_count, EMPTY_INDEX);
-    temporary.start_lookup = requested_bytes::<usize>(start_lookup.capacity())?;
-
-    let mut objects = Vec::new();
-    reserve_exact(&mut objects, object_count)?;
-    temporary.object_metadata = requested_bytes::<ObjectMetadata>(objects.capacity())?;
-
-    let mut indexed_segments = Vec::new();
-    reserve_exact(&mut indexed_segments, segments.len())?;
-    temporary.segment_extents = requested_bytes::<IndexedSegment>(indexed_segments.capacity())?;
-    temporary.observe(report)?;
-
-    index_segments(
-        segments,
-        &mut indexed_segments,
-        &mut start_lookup,
-        &mut objects,
-        report,
-    )?;
-
-    let mut adjacency = Vec::new();
-    scan_all_fields(
-        segments,
-        &mut objects,
-        &indexed_segments,
-        &start_lookup,
-        &mut adjacency,
-        report,
-        &mut temporary,
-    )?;
-    validate_hamt_cardinalities(segments, &objects, &adjacency)?;
-    report.adjacency_len = usize_u64(adjacency.len())?;
-    report.adjacency_capacity = usize_u64(adjacency.capacity())?;
-    report.adjacency_requested_bytes = requested_bytes::<usize>(adjacency.capacity())?;
-
-    let mut root_targets = Vec::new();
-    reserve_exact(&mut root_targets, roots.len())?;
-    temporary.root_targets = requested_bytes::<usize>(root_targets.capacity())?;
-    temporary.observe(report)?;
-    for root in roots.iter().copied() {
-        let target = resolve_target(
-            &indexed_segments,
-            &start_lookup,
-            &objects,
-            root.segment(),
-            root.offset(),
-            root.shape(),
-        )
-        .ok_or(StructuralFragmentSealRejection::RootTarget)?;
-        if objects
-            .get(target)
-            .is_none_or(|object| object.private_map_allocation)
-        {
-            return Err(StructuralFragmentSealRejection::RootTarget);
-        }
-        root_targets.push(target);
-        add(&mut report.roots_checked, 1)?;
-    }
-
-    #[cfg(test)]
-    if fault == SealFault::ColorAllocation {
-        return Err(StructuralFragmentSealRejection::TemporaryAllocation);
-    }
-
-    let mut colors = Vec::new();
-    reserve_exact(&mut colors, objects.len())?;
-    colors.resize(objects.len(), ObjectColor::White);
-    report.color_state_logical_bits = usize_u64(objects.len())?
-        .checked_mul(TWO_COLOR_BITS)
-        .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
-    report.color_state_len = usize_u64(colors.len())?;
-    report.color_state_capacity = usize_u64(colors.capacity())?;
-    report.color_state_requested_bytes = requested_bytes::<ObjectColor>(colors.capacity())?;
-    temporary.colors = report.color_state_requested_bytes;
-    temporary.observe(report)?;
-
-    let mut worklist = Vec::new();
-    traverse_roots(
-        &objects,
-        &adjacency,
-        &root_targets,
-        &mut colors,
-        &mut worklist,
-        report,
-        &mut temporary,
-        fault,
-    )?;
-
-    report.worklist_len = usize_u64(worklist.len())?;
-    report.worklist_capacity = usize_u64(worklist.capacity())?;
-    report.worklist_requested_bytes = requested_bytes::<WalkFrame>(worklist.capacity())?;
-    report.retained_temporary_requested_bytes = 0;
-    Ok(())
-}
-
-fn validate_hamt_cardinalities(
-    segments: &[StructuralFragmentSegment],
-    objects: &[ObjectMetadata],
-    adjacency: &[usize],
-) -> Result<(), StructuralFragmentSealRejection> {
-    for (index, object) in objects.iter().copied().enumerate() {
-        if object.map_allocation_role() != Some(FragmentMapAllocationRole::Head) {
-            continue;
-        }
-        let segment = segments
-            .get(object.segment_index)
-            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-        let header = match segment.words.get(object.start).copied().and_then(|word| {
-            match word.decode().ok()? {
-                DecodedFragmentStorageWord::Header(header)
-                    if header.kind() == ObjectKind::HamtMap =>
-                {
-                    Some(header)
-                }
-                _ => None,
-            }
-        }) {
-            Some(header) => header,
-            None => return Err(StructuralFragmentSealRejection::MalformedWord),
-        };
-        let payload_end = object
-            .start
-            .checked_add(1)
-            .and_then(|start| start.checked_add(usize::try_from(header.payload_words()).ok()?))
-            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-        let payload = segment
-            .words
-            .get(object.start + 1..payload_end)
-            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-        if fragment_persistent_map_payload(payload, object.start).is_ok() {
-            continue;
-        }
-        let expected = usize::try_from(
-            payload
-                .get(1)
-                .ok_or(StructuralFragmentSealRejection::MalformedWord)?
-                .scalar_payload_bits(),
-        )
-        .map_err(|_| StructuralFragmentSealRejection::CounterOverflow)?;
-        if expected != sealed_hamt_pair_count(index, 0, objects, adjacency)? {
-            return Err(StructuralFragmentSealRejection::MalformedWord);
-        }
-    }
-    Ok(())
-}
-
-fn sealed_hamt_pair_count(
-    index: usize,
-    depth: usize,
-    objects: &[ObjectMetadata],
-    adjacency: &[usize],
-) -> Result<usize, StructuralFragmentSealRejection> {
-    if depth > 17 {
-        return Err(StructuralFragmentSealRejection::MalformedWord);
-    }
-    let object = *objects
-        .get(index)
-        .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
-    let children = adjacency
-        .get(
-            object.adjacency_start
-                ..object
-                    .adjacency_start
-                    .checked_add(object.adjacency_len)
-                    .ok_or(StructuralFragmentSealRejection::CounterOverflow)?,
-        )
-        .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
-    match object.map_allocation_role() {
-        Some(FragmentMapAllocationRole::Leaf) => Ok(1),
-        Some(FragmentMapAllocationRole::Collision) => {
-            if children.len() < 2 || children.len() != object.field_count {
-                return Err(StructuralFragmentSealRejection::MalformedWord);
-            }
-            Ok(children.len())
-        }
-        Some(FragmentMapAllocationRole::Bitmap | FragmentMapAllocationRole::Head) => {
-            let mut count = 0_usize;
-            for child in children {
-                count = count
-                    .checked_add(sealed_hamt_pair_count(
-                        *child,
-                        depth + 1,
-                        objects,
-                        adjacency,
-                    )?)
-                    .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
-            }
-            if count == 0 {
-                return Err(StructuralFragmentSealRejection::MalformedWord);
-            }
-            Ok(count)
-        }
-        None => Err(StructuralFragmentSealRejection::EdgeTarget),
-    }
-}
-
-fn initialize_storage_report(
-    segments: &[StructuralFragmentSegment],
-    roots: &[FragmentRootLocation],
-    report: &mut StructuralFragmentSealReport,
-    temporary: &mut TemporaryUsage,
-) -> Result<(), StructuralFragmentSealRejection> {
-    report.root_count = usize_u64(roots.len())?;
-    report.root_requested_bytes = usize_u64(roots.len())?
-        .checked_mul(size_of::<FragmentRootLocation>() as u64)
-        .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
-
-    for segment in segments {
-        add(
-            &mut report.segment_live_words,
-            usize_u64(segment.words.len())?,
-        )?;
-        add(
-            &mut report.segment_capacity_words,
-            usize_u64(segment.words.capacity())?,
-        )?;
-        add(
-            &mut report.object_ledger_len,
-            usize_u64(segment.object_starts.len())?,
-        )?;
-        add(
-            &mut report.object_ledger_capacity,
-            usize_u64(segment.object_starts.capacity())?,
-        )?;
-        add(
-            &mut report.object_ledger_requested_bytes,
-            requested_bytes::<FragmentObjectStart>(segment.object_starts.capacity())?,
-        )?;
-    }
-    report.segment_slack_words = report
-        .segment_capacity_words
-        .checked_sub(report.segment_live_words)
-        .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
-    report.segment_live_requested_bytes = report
-        .segment_live_words
-        .checked_mul(size_of::<FragmentStorageWord>() as u64)
-        .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
-    report.segment_capacity_requested_bytes = report
-        .segment_capacity_words
-        .checked_mul(size_of::<FragmentStorageWord>() as u64)
-        .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
-    report.segment_slack_requested_bytes = report
-        .segment_capacity_requested_bytes
-        .checked_sub(report.segment_live_requested_bytes)
-        .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
-    temporary.ledger = report.object_ledger_requested_bytes;
-    temporary.observe(report)
-}
-
-fn index_segments(
-    segments: &[StructuralFragmentSegment],
-    indexed_segments: &mut Vec<IndexedSegment>,
-    start_lookup: &mut [usize],
-    objects: &mut Vec<ObjectMetadata>,
-    report: &mut StructuralFragmentSealReport,
-) -> Result<(), StructuralFragmentSealRejection> {
-    let mut start_lookup_base = 0_usize;
-    for (segment_index, segment) in segments.iter().enumerate() {
-        add(&mut report.segments_checked, 1)?;
-        let published = usize::try_from(segment.published_words.get())
-            .map_err(|_| StructuralFragmentSealRejection::SegmentOrExtent)?;
-        if published == 0 || segment.words.len() != published || segment.object_starts.is_empty() {
-            return Err(StructuralFragmentSealRejection::SegmentOrExtent);
-        }
-        indexed_segments.push(IndexedSegment {
-            start_lookup_base,
-            published_words: published,
-        });
-
-        let mut expected_start = 0_usize;
-        for object in &segment.object_starts {
-            let start = usize::try_from(object.offset.get())
-                .map_err(|_| StructuralFragmentSealRejection::ObjectCoverage)?;
-            if start != expected_start || start >= published {
-                return Err(StructuralFragmentSealRejection::ObjectCoverage);
-            }
-            let (field_start, field_count, span) =
-                scan_object_layout(segment, object, start, published, report)?;
-            let end = start
-                .checked_add(span)
-                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-            if end > published {
-                return Err(StructuralFragmentSealRejection::ObjectCoverage);
-            }
-            let object_index = objects.len();
-            let lookup_index = start_lookup_base
-                .checked_add(start)
-                .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
-            let lookup = start_lookup
-                .get_mut(lookup_index)
-                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-            debug_assert_eq!(*lookup, EMPTY_INDEX);
-            *lookup = object_index;
-            objects.push(ObjectMetadata {
-                shape: object.shape,
-                private_map_allocation: object.private_map_allocation,
-                span_words: usize_u64(span)?,
-                segment_index,
-                start,
-                field_start,
-                field_count,
-                adjacency_start: 0,
-                adjacency_len: 0,
-            });
-            add(&mut report.objects_indexed, 1)?;
-            expected_start = end;
-        }
-        if expected_start != published {
-            return Err(StructuralFragmentSealRejection::ObjectCoverage);
-        }
-        start_lookup_base = start_lookup_base
-            .checked_add(published)
-            .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
-    }
-    debug_assert_eq!(start_lookup_base, start_lookup.len());
-    Ok(())
 }
 
 fn scan_object_layout(
@@ -4287,19 +4961,11 @@ fn scan_object_layout(
             if !object.private_map_allocation
                 && fragment_persistent_map_payload(payload, start).is_ok()
             {
-                add(
-                    &mut report.published_words_scanned,
-                    usize_u64(payload_words)?,
-                )?;
                 return Ok((start + 1, 0, span));
             }
             let (control_words, child_count) =
                 fragment_hamt_payload_layout(payload, object.private_map_allocation)
                     .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
-            add(
-                &mut report.published_words_scanned,
-                usize_u64(control_words)?,
-            )?;
             let field_start = start
                 .checked_add(1 + control_words)
                 .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
@@ -4344,13 +5010,6 @@ fn scan_object_layout(
             let (_, span) = exact_boxed_shape_and_span(&segment.words, start, published)
                 .filter(|(shape, _)| *shape == object.shape)
                 .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
-            add(
-                &mut report.published_words_scanned,
-                usize_u64(
-                    span.checked_sub(1)
-                        .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?,
-                )?,
-            )?;
             (start + 1, 0, span)
         }
         FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
@@ -4393,24 +5052,9 @@ fn scan_object_layout(
                 .checked_add(1)
                 .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
             match projection {
-                FragmentBinaryProjection::Alias { .. } => {
-                    let metadata_words = payload_words
-                        .checked_sub(1)
-                        .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
-                    add(
-                        &mut report.published_words_scanned,
-                        usize_u64(metadata_words)?,
-                    )?;
-                    Ok((end - 1, 1, span))
-                }
+                FragmentBinaryProjection::Alias { .. } => Ok((end - 1, 1, span)),
                 FragmentBinaryProjection::Inline { .. }
-                | FragmentBinaryProjection::Leased { .. } => {
-                    add(
-                        &mut report.published_words_scanned,
-                        usize_u64(payload_words)?,
-                    )?;
-                    Ok((first, 0, span))
-                }
+                | FragmentBinaryProjection::Leased { .. } => Ok((first, 0, span)),
             }?
         }
         FragmentObjectShape::NativeRecord => {
@@ -4479,10 +5123,6 @@ fn scan_object_layout(
                 .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
             require_canonical_atom_word(payload[1])?;
             require_canonical_atom_word(payload[2])?;
-            add(
-                &mut report.published_words_scanned,
-                usize_u64(FRAGMENT_FUN_METADATA_WORDS)?,
-            )?;
             let span = payload_words
                 .checked_add(1)
                 .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
@@ -4505,258 +5145,309 @@ fn scan_object_layout(
     Ok((field_start, field_count, span))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_all_fields(
+fn validate_flat_map_keys(
     segments: &[StructuralFragmentSegment],
-    objects: &mut [ObjectMetadata],
+    object: ObjectMetadata,
+    indexed_segments: &[IndexedSegment],
+    start_lookup: &[usize],
+    objects: &[ObjectMetadata],
+) -> Result<(), StructuralFragmentSealRejection> {
+    let segment = &segments[object.segment_index];
+    let field_end = object
+        .field_start
+        .checked_add(object.field_count)
+        .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+    if object.shape == FragmentObjectShape::FlatMap {
+        let fields = segment
+            .words
+            .get(object.field_start..field_end)
+            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+        if !fragment_flat_map_shape(fields) {
+            return Err(StructuralFragmentSealRejection::MalformedWord);
+        }
+        let count = usize::try_from(fields[0].scalar_payload_bits())
+            .map_err(|_| StructuralFragmentSealRejection::MalformedWord)?;
+        if count == 0 {
+            if fields[1] != FragmentStorageWord::empty_tuple() {
+                return Err(StructuralFragmentSealRejection::MalformedWord);
+            }
+        } else {
+            let reference = match fields[1].decode() {
+                Ok(DecodedFragmentStorageWord::Local(reference))
+                    if reference.kind() == FragmentReferenceKind::Boxed =>
+                {
+                    reference
+                }
+                _ => return Err(StructuralFragmentSealRejection::MalformedWord),
+            };
+            let tuple = resolve_target(
+                indexed_segments,
+                start_lookup,
+                objects,
+                reference.segment().get(),
+                reference.word_offset().get(),
+                FragmentRootShape::Boxed,
+            )
+            .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
+            let tuple = objects
+                .get(tuple)
+                .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
+            if tuple.shape != FragmentObjectShape::Tuple
+                || tuple.private_map_allocation
+                || tuple.field_count != count
+            {
+                return Err(StructuralFragmentSealRejection::EdgeTarget);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_field(
+    segments: &[StructuralFragmentSegment],
+    object: ObjectMetadata,
+    word: FragmentStorageWord,
+    objects: &[ObjectMetadata],
     indexed_segments: &[IndexedSegment],
     start_lookup: &[usize],
     adjacency: &mut Vec<usize>,
     report: &mut StructuralFragmentSealReport,
     temporary: &mut TemporaryUsage,
 ) -> Result<(), StructuralFragmentSealRejection> {
-    for object_index in 0..objects.len() {
-        let object = objects[object_index];
-        let segment = &segments[object.segment_index];
-        let field_end = object
-            .field_start
-            .checked_add(object.field_count)
-            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-        let adjacency_start = adjacency.len();
-        if object.shape == FragmentObjectShape::FlatMap {
-            let fields = segment
-                .words
-                .get(object.field_start..field_end)
-                .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-            if !fragment_flat_map_shape(fields) {
-                return Err(StructuralFragmentSealRejection::MalformedWord);
+    add(&mut report.fields_decoded, 1)?;
+    match word.decode() {
+        Ok(
+            DecodedFragmentStorageWord::Small(_)
+            | DecodedFragmentStorageWord::EmptyTuple
+            | DecodedFragmentStorageWord::Nil,
+        ) => {}
+        Ok(DecodedFragmentStorageWord::Atom(index)) => {
+            if atom_registry::resolve(index).is_none() {
+                return Err(StructuralFragmentSealRejection::UnknownCanonicalAtom { index });
             }
-            let count = usize::try_from(fields[0].scalar_payload_bits())
-                .map_err(|_| StructuralFragmentSealRejection::MalformedWord)?;
-            if count == 0 {
-                if fields[1] != FragmentStorageWord::empty_tuple() {
-                    return Err(StructuralFragmentSealRejection::MalformedWord);
-                }
-            } else {
-                let reference = match fields[1].decode() {
-                    Ok(DecodedFragmentStorageWord::Local(reference))
-                        if reference.kind() == FragmentReferenceKind::Boxed =>
-                    {
-                        reference
+        }
+        Ok(DecodedFragmentStorageWord::Local(reference)) => {
+            add(&mut report.layout_edges_examined, 1)?;
+            let expected_shape = match reference.kind() {
+                FragmentReferenceKind::Boxed => FragmentRootShape::Boxed,
+                FragmentReferenceKind::Cons => FragmentRootShape::Cons,
+            };
+            let target = resolve_target(
+                indexed_segments,
+                start_lookup,
+                objects,
+                reference.segment().get(),
+                reference.word_offset().get(),
+                expected_shape,
+            )
+            .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
+            let target_object = objects
+                .get(target)
+                .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
+            match object.map_allocation_role() {
+                Some(FragmentMapAllocationRole::Head | FragmentMapAllocationRole::Bitmap) => {
+                    if !matches!(
+                        target_object.map_allocation_role(),
+                        Some(
+                            FragmentMapAllocationRole::Bitmap
+                                | FragmentMapAllocationRole::Leaf
+                                | FragmentMapAllocationRole::Collision
+                        )
+                    ) {
+                        return Err(StructuralFragmentSealRejection::EdgeTarget);
                     }
+                }
+                Some(FragmentMapAllocationRole::Collision) => {
+                    if target_object.map_allocation_role() != Some(FragmentMapAllocationRole::Leaf)
+                    {
+                        return Err(StructuralFragmentSealRejection::EdgeTarget);
+                    }
+                }
+                Some(FragmentMapAllocationRole::Leaf) | None => {
+                    if target_object.private_map_allocation {
+                        return Err(StructuralFragmentSealRejection::EdgeTarget);
+                    }
+                }
+            }
+            if matches!(
+                object.shape,
+                FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+            ) {
+                let target_object = objects
+                    .get(target)
+                    .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
+                let target_kind = match target_object.shape {
+                    FragmentObjectShape::Binary => ObjectKind::Binary,
+                    FragmentObjectShape::BitBinary => ObjectKind::BitBinary,
                     _ => return Err(StructuralFragmentSealRejection::MalformedWord),
                 };
-                let tuple = resolve_target(
-                    indexed_segments,
-                    start_lookup,
-                    objects,
-                    reference.segment().get(),
-                    reference.word_offset().get(),
-                    FragmentRootShape::Boxed,
-                )
-                .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
-                let tuple = objects
-                    .get(tuple)
+                let target_segment = segments
+                    .get(target_object.segment_index)
                     .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
-                if tuple.shape != FragmentObjectShape::Tuple
-                    || tuple.private_map_allocation
-                    || tuple.field_count != count
-                {
-                    return Err(StructuralFragmentSealRejection::EdgeTarget);
-                }
-            }
-        }
-        let object_fields = &segment.words[object.field_start..field_end];
-        for _ in object_fields {
-            add(&mut report.published_words_scanned, 1)?;
-        }
-        let term_fields = if object.shape == FragmentObjectShape::FlatMap {
-            object_fields
-                .get(1..)
-                .ok_or(StructuralFragmentSealRejection::MalformedWord)?
-        } else {
-            object_fields
-        };
-        for word in term_fields {
-            add(&mut report.fields_decoded, 1)?;
-            match word.decode() {
-                Ok(
-                    DecodedFragmentStorageWord::Small(_)
-                    | DecodedFragmentStorageWord::EmptyTuple
-                    | DecodedFragmentStorageWord::Nil,
-                ) => {}
-                Ok(DecodedFragmentStorageWord::Atom(index)) => {
-                    if atom_registry::resolve(index).is_none() {
-                        return Err(StructuralFragmentSealRejection::UnknownCanonicalAtom {
-                            index,
-                        });
-                    }
-                }
-                Ok(DecodedFragmentStorageWord::Local(reference)) => {
-                    add(&mut report.layout_edges_examined, 1)?;
-                    let expected_shape = match reference.kind() {
-                        FragmentReferenceKind::Boxed => FragmentRootShape::Boxed,
-                        FragmentReferenceKind::Cons => FragmentRootShape::Cons,
-                    };
-                    let target = resolve_target(
-                        indexed_segments,
-                        start_lookup,
-                        objects,
-                        reference.segment().get(),
-                        reference.word_offset().get(),
-                        expected_shape,
+                let target_header = match target_segment
+                    .words
+                    .get(target_object.start)
+                    .copied()
+                    .and_then(|word| match word.decode().ok()? {
+                        DecodedFragmentStorageWord::Header(header)
+                            if header.kind() == target_kind =>
+                        {
+                            Some(header)
+                        }
+                        _ => None,
+                    }) {
+                    Some(header) => header,
+                    None => return Err(StructuralFragmentSealRejection::MalformedWord),
+                };
+                let target_first = target_object
+                    .start
+                    .checked_add(1)
+                    .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+                let target_end = target_first
+                    .checked_add(
+                        usize::try_from(target_header.payload_words())
+                            .map_err(|_| StructuralFragmentSealRejection::ObjectCoverage)?,
                     )
-                    .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
-                    let target_object = objects
-                        .get(target)
-                        .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
-                    match object.map_allocation_role() {
-                        Some(
-                            FragmentMapAllocationRole::Head | FragmentMapAllocationRole::Bitmap,
-                        ) => {
-                            if !matches!(
-                                target_object.map_allocation_role(),
-                                Some(
-                                    FragmentMapAllocationRole::Bitmap
-                                        | FragmentMapAllocationRole::Leaf
-                                        | FragmentMapAllocationRole::Collision
-                                )
-                            ) {
-                                return Err(StructuralFragmentSealRejection::EdgeTarget);
-                            }
-                        }
-                        Some(FragmentMapAllocationRole::Collision) => {
-                            if target_object.map_allocation_role()
-                                != Some(FragmentMapAllocationRole::Leaf)
-                            {
-                                return Err(StructuralFragmentSealRejection::EdgeTarget);
-                            }
-                        }
-                        Some(FragmentMapAllocationRole::Leaf) | None => {
-                            if target_object.private_map_allocation {
-                                return Err(StructuralFragmentSealRejection::EdgeTarget);
-                            }
-                        }
-                    }
-                    if matches!(
-                        object.shape,
-                        FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
-                    ) {
-                        let target_object = objects
-                            .get(target)
-                            .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
-                        let target_kind = match target_object.shape {
-                            FragmentObjectShape::Binary => ObjectKind::Binary,
-                            FragmentObjectShape::BitBinary => ObjectKind::BitBinary,
-                            _ => return Err(StructuralFragmentSealRejection::MalformedWord),
-                        };
-                        let target_segment = segments
-                            .get(target_object.segment_index)
-                            .ok_or(StructuralFragmentSealRejection::EdgeTarget)?;
-                        let target_header = match target_segment
-                            .words
-                            .get(target_object.start)
-                            .copied()
-                            .and_then(|word| match word.decode().ok()? {
-                                DecodedFragmentStorageWord::Header(header)
-                                    if header.kind() == target_kind =>
-                                {
-                                    Some(header)
-                                }
-                                _ => None,
-                            }) {
-                            Some(header) => header,
-                            None => return Err(StructuralFragmentSealRejection::MalformedWord),
-                        };
-                        let target_first = target_object
-                            .start
-                            .checked_add(1)
-                            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-                        let target_end = target_first
-                            .checked_add(
-                                usize::try_from(target_header.payload_words())
-                                    .map_err(|_| StructuralFragmentSealRejection::ObjectCoverage)?,
-                            )
-                            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-                        let payload = target_segment
-                            .words
-                            .get(target_first..target_end)
-                            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-                        if !matches!(
-                            fragment_binary_payload(target_kind, payload, target_object.start),
-                            Ok(FragmentBinaryProjection::Leased { .. })
-                        ) {
-                            return Err(StructuralFragmentSealRejection::MalformedWord);
-                        }
-                    }
-                    reserve_one(adjacency)?;
-                    temporary.adjacency = requested_bytes::<usize>(adjacency.capacity())?;
-                    adjacency.push(target);
-                    add(&mut report.local_edges_validated, 1)?;
-                    temporary.observe(report)?;
-                }
-                Ok(DecodedFragmentStorageWord::Header(_)) | Err(_) => {
+                    .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+                let payload = target_segment
+                    .words
+                    .get(target_first..target_end)
+                    .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+                if !matches!(
+                    fragment_binary_payload(target_kind, payload, target_object.start),
+                    Ok(FragmentBinaryProjection::Leased { .. })
+                ) {
                     return Err(StructuralFragmentSealRejection::MalformedWord);
                 }
             }
+            reserve_one(adjacency)?;
+            temporary.adjacency = requested_bytes::<usize>(adjacency.capacity())?;
+            adjacency.push(target);
+            add(&mut report.local_edges_validated, 1)?;
+            temporary.observe(report)?;
         }
-        objects[object_index].adjacency_start = adjacency_start;
-        objects[object_index].adjacency_len = adjacency.len() - adjacency_start;
+        Ok(DecodedFragmentStorageWord::Header(_)) | Err(_) => {
+            return Err(StructuralFragmentSealRejection::MalformedWord);
+        }
     }
-    // General term scanning diagnoses unknown atoms and invalid edges first.
-    // Only then qualify the private definition graph of each native instance.
-    let mut seen = Vec::<u8>::new();
-    for object in objects
-        .iter()
-        .copied()
-        .filter(|object| object.shape == FragmentObjectShape::NativeRecord)
-    {
-        let segment = &segments[object.segment_index];
-        let field_end = object
-            .field_start
-            .checked_add(object.field_count)
-            .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-        let count = object
-            .field_count
-            .checked_sub(1)
-            .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
-        seen.clear();
-        reserve_exact(&mut seen, count)?;
-        seen.resize(count, 0);
-        temporary.native_order = requested_bytes::<u8>(seen.capacity())?;
-        temporary.observe(report)?;
-        validate_native_record_definition(
-            &segment.words[object.field_start..field_end],
-            &mut seen,
-            |word| {
-                if word == FragmentStorageWord::empty_tuple() {
-                    return Some(&[]);
-                }
-                let DecodedFragmentStorageWord::Local(reference) = word.decode().ok()? else {
-                    return None;
-                };
-                let target = resolve_target(
-                    indexed_segments,
-                    start_lookup,
-                    objects,
-                    reference.segment().get(),
-                    reference.word_offset().get(),
-                    FragmentRootShape::Boxed,
-                )?;
-                let target = objects.get(target)?;
-                if target.shape != FragmentObjectShape::Tuple {
-                    return None;
-                }
-                segments
-                    .get(target.segment_index)?
-                    .words
-                    .get(target.field_start..target.field_start.checked_add(target.field_count)?)
-            },
-        )
-        .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
-    }
-    temporary.native_order = 0;
     Ok(())
+}
+
+fn begin_native_record_validation(
+    segments: &[StructuralFragmentSegment],
+    object: ObjectMetadata,
+    objects: &[ObjectMetadata],
+    indexed_segments: &[IndexedSegment],
+    start_lookup: &[usize],
+) -> Result<NativeRecordValidation, StructuralFragmentSealRejection> {
+    let count = object
+        .field_count
+        .checked_sub(1)
+        .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
+    let definition_word = segments[object.segment_index].words[object.field_start];
+    let definition =
+        candidate_tuple_target(definition_word, objects, indexed_segments, start_lookup)
+            .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
+    let definition_object = objects[definition];
+    if count.checked_add(5) != Some(definition_object.field_count) {
+        return Err(StructuralFragmentSealRejection::MalformedWord);
+    }
+    let fields = &segments[definition_object.segment_index].words[definition_object.field_start
+        ..definition_object.field_start + definition_object.field_count];
+    let order = if fields[0] == FragmentStorageWord::empty_tuple() {
+        if count != 0 {
+            return Err(StructuralFragmentSealRejection::MalformedWord);
+        }
+        None
+    } else {
+        let order = candidate_tuple_target(fields[0], objects, indexed_segments, start_lookup)
+            .ok_or(StructuralFragmentSealRejection::MalformedWord)?;
+        if objects[order].field_count != count {
+            return Err(StructuralFragmentSealRejection::MalformedWord);
+        }
+        Some(order)
+    };
+    match fields[1].decode().ok() {
+        Some(DecodedFragmentStorageWord::Small(hash)) if u32::try_from(hash).is_ok() => {}
+        _ => return Err(StructuralFragmentSealRejection::MalformedWord),
+    }
+    canonical_atom_word(fields[2]).ok_or(StructuralFragmentSealRejection::MalformedWord)?;
+    canonical_atom_word(fields[3]).ok_or(StructuralFragmentSealRejection::MalformedWord)?;
+    match canonical_atom_word(fields[4]).map(|entry| entry.name()) {
+        Some("true" | "false") => {}
+        _ => return Err(StructuralFragmentSealRejection::MalformedWord),
+    }
+    Ok(NativeRecordValidation {
+        definition,
+        order,
+        count,
+        next: 0,
+        previous: None,
+    })
+}
+
+fn candidate_tuple_target(
+    word: FragmentStorageWord,
+    objects: &[ObjectMetadata],
+    indexed_segments: &[IndexedSegment],
+    start_lookup: &[usize],
+) -> Option<usize> {
+    let DecodedFragmentStorageWord::Local(reference) = word.decode().ok()? else {
+        return None;
+    };
+    let target = resolve_target(
+        indexed_segments,
+        start_lookup,
+        objects,
+        reference.segment().get(),
+        reference.word_offset().get(),
+        FragmentRootShape::Boxed,
+    )?;
+    (objects[target].shape == FragmentObjectShape::Tuple).then_some(target)
+}
+
+fn hamt_expected_count(
+    segments: &[StructuralFragmentSegment],
+    object: ObjectMetadata,
+) -> Result<Option<usize>, StructuralFragmentSealRejection> {
+    if object.map_allocation_role() != Some(FragmentMapAllocationRole::Head) {
+        return Ok(None);
+    }
+    let segment = segments
+        .get(object.segment_index)
+        .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+    let header = match segment.words.get(object.start).copied().and_then(|word| {
+        match word.decode().ok()? {
+            DecodedFragmentStorageWord::Header(header) if header.kind() == ObjectKind::HamtMap => {
+                Some(header)
+            }
+            _ => None,
+        }
+    }) {
+        Some(header) => header,
+        None => return Err(StructuralFragmentSealRejection::MalformedWord),
+    };
+    let payload_end = object
+        .start
+        .checked_add(1)
+        .and_then(|start| start.checked_add(usize::try_from(header.payload_words()).ok()?))
+        .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+    let payload = segment
+        .words
+        .get(object.start + 1..payload_end)
+        .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+    if fragment_persistent_map_payload(payload, object.start).is_ok() {
+        return Ok(None);
+    }
+    let expected = usize::try_from(
+        payload
+            .get(1)
+            .ok_or(StructuralFragmentSealRejection::MalformedWord)?
+            .scalar_payload_bits(),
+    )
+    .map_err(|_| StructuralFragmentSealRejection::CounterOverflow)?;
+    Ok(Some(expected))
 }
 
 fn resolve_target(
@@ -4781,71 +5472,6 @@ fn resolve_target(
         return None;
     }
     Some(object_index)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn traverse_roots(
-    objects: &[ObjectMetadata],
-    adjacency: &[usize],
-    roots: &[usize],
-    colors: &mut [ObjectColor],
-    worklist: &mut Vec<WalkFrame>,
-    report: &mut StructuralFragmentSealReport,
-    temporary: &mut TemporaryUsage,
-    fault: SealFault,
-) -> Result<(), StructuralFragmentSealRejection> {
-    for &root in roots {
-        if colors[root] == ObjectColor::Black {
-            continue;
-        }
-        debug_assert_eq!(colors[root], ObjectColor::White);
-        push_frame(root, colors, worklist, report, temporary, fault)?;
-        while let Some(frame_index) = worklist.len().checked_sub(1) {
-            let frame = worklist[frame_index];
-            let object = objects[frame.object_index];
-            if frame.next_edge < object.adjacency_len {
-                let edge_position = object.adjacency_start + frame.next_edge;
-                worklist[frame_index].next_edge += 1;
-                let target = adjacency[edge_position];
-                add(&mut report.traversal_edges_examined, 1)?;
-                match colors[target] {
-                    ObjectColor::White => {
-                        push_frame(target, colors, worklist, report, temporary, fault)?
-                    }
-                    ObjectColor::Gray => {
-                        add(&mut report.gray_cycle_edges, 1)?;
-                        report.worklist_len = usize_u64(worklist.len())?;
-                        return Err(StructuralFragmentSealRejection::Cycle);
-                    }
-                    ObjectColor::Black => add(&mut report.shared_black_edges, 1)?,
-                }
-            } else {
-                colors[frame.object_index] = ObjectColor::Black;
-                worklist.pop();
-                add(&mut report.worklist_pops, 1)?;
-            }
-        }
-    }
-
-    let mut unreachable_objects = 0_u64;
-    let mut unreachable_words = 0_u64;
-    for (object, color) in objects.iter().zip(colors.iter()) {
-        if *color == ObjectColor::White {
-            unreachable_objects = unreachable_objects
-                .checked_add(1)
-                .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
-            unreachable_words = unreachable_words
-                .checked_add(object.span_words)
-                .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
-        }
-    }
-    report.unreachable_objects = unreachable_objects;
-    report.unreachable_words = unreachable_words;
-    report.worklist_len = usize_u64(worklist.len())?;
-    if unreachable_objects != 0 {
-        return Err(StructuralFragmentSealRejection::UnreachableObject);
-    }
-    Ok(())
 }
 
 fn push_frame(
@@ -5945,7 +6571,34 @@ mod tests {
             }
             candidate
         };
-        make().seal().unwrap();
+        let mut session = make().start_seal();
+        let mut permutation_steps = 0;
+        loop {
+            let cursor = session.cursor.as_ref().unwrap();
+            let initialized = cursor.native_seen.len();
+            let qualified = cursor.native.as_ref().map_or(0, |record| record.next);
+            let had_native = cursor.native.is_some();
+            let step = session.advance(17);
+            assert!(step.work_performed > 0 && step.work_performed <= 17);
+            match step.result.unwrap() {
+                FragmentStorageSealProgress::Pending => {
+                    let cursor = session.cursor.as_ref().unwrap();
+                    assert!(cursor.native_seen.len().saturating_sub(initialized) <= 17);
+                    if let Some(record) = &cursor.native {
+                        assert!(record.next.saturating_sub(qualified) <= 17);
+                        permutation_steps = permutation_steps.max(record.next);
+                    } else if had_native {
+                        assert!(COUNT - qualified <= 17);
+                        permutation_steps = COUNT;
+                    }
+                }
+                FragmentStorageSealProgress::Ready => {
+                    session.take_ready();
+                    break;
+                }
+            }
+        }
+        assert_eq!(permutation_steps, COUNT);
         // The final slot normally contains zero; duplicate one, upper bound,
         // and negative ordinals must all reject without publishing a fragment.
         for ordinal in [1, COUNT as i64, -1] {
@@ -6800,6 +7453,110 @@ mod tests {
     }
 
     #[test]
+    fn backing_preparation_and_manifest_walk_resume_without_directory_replay() {
+        const SEGMENTS: usize = 64;
+        let proof = super::super::execution_word_proof();
+        let make = || {
+            candidate(
+                &proof,
+                (1..=SEGMENTS)
+                    .map(|index| {
+                        let (words, shape) = if index % 2 == 0 {
+                            (
+                                vec![
+                                    proof.fragment_header(ObjectKind::Binary, 2).unwrap(),
+                                    FragmentStorageWord::scalar_payload(BINARY_WINDOW_INLINE),
+                                    FragmentStorageWord::scalar_payload(0),
+                                ],
+                                FragmentObjectShape::Binary,
+                            )
+                        } else {
+                            (
+                                vec![proof.fragment_header(ObjectKind::Tuple, 0).unwrap()],
+                                FragmentObjectShape::Tuple,
+                            )
+                        };
+                        segment(
+                            &proof,
+                            index as u32,
+                            words,
+                            vec![object(&proof, 0, shape)],
+                            0,
+                        )
+                    })
+                    .collect(),
+                (1..=SEGMENTS)
+                    .map(|index| root(&proof, index as u32, 0, FragmentRootShape::Boxed))
+                    .collect(),
+            )
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+        };
+        let expected_bytes = make().retained_requested_bytes().unwrap();
+        let expected_allocations = make().retained_requested_allocations().unwrap();
+        let mut totals = Vec::new();
+        for budget in [1, 13] {
+            let mut session = make().start_fragment_backing();
+            let zero = session.advance(0);
+            assert_eq!(zero.work_performed, 0);
+            assert!(matches!(
+                zero.result,
+                Ok(FragmentBackingPreparationProgress::Pending)
+            ));
+            let mut total = 0;
+            let parts = loop {
+                let step = session.advance(budget);
+                assert!(step.work_performed > 0 && step.work_performed <= budget);
+                total += step.work_performed;
+                match step.result.unwrap() {
+                    FragmentBackingPreparationProgress::Pending => {}
+                    FragmentBackingPreparationProgress::Ready(parts) => break parts,
+                }
+            };
+            assert_eq!(parts.retained_requested_bytes(), Some(expected_bytes));
+            assert_eq!(
+                parts.retained_requested_allocations(),
+                Some(expected_allocations)
+            );
+            totals.push(total);
+            let (backing, _) = parts.into_parts();
+            let mut expected = Vec::new();
+            backing
+                .visit_manifest_projections(|root, projection| {
+                    assert!(matches!(projection, FragmentManifestProjection::Binary(_)));
+                    expected.push(root.segment());
+                    Ok(())
+                })
+                .unwrap();
+            let mut cursor = backing.manifest_cursor();
+            let zero = cursor.advance(&backing, 0);
+            assert_eq!(zero.work_performed, 0);
+            assert!(matches!(zero.result, Ok(FragmentManifestProgress::Pending)));
+            let mut actual = Vec::new();
+            let mut manifest_work = 0;
+            loop {
+                let step = cursor.advance(&backing, 1);
+                assert_eq!(step.work_performed, 1);
+                manifest_work += step.work_performed;
+                match step.result.unwrap() {
+                    FragmentManifestProgress::Pending => {}
+                    FragmentManifestProgress::Projection(root, projection) => {
+                        assert!(matches!(projection, FragmentManifestProjection::Binary(_)));
+                        actual.push(root.segment());
+                    }
+                    FragmentManifestProgress::Done => break,
+                }
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(actual, (2..=SEGMENTS as u32).step_by(2).collect::<Vec<_>>());
+            assert_eq!(manifest_work, SEGMENTS * 2 + 1);
+        }
+        assert!(totals.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[test]
     fn fragment_storage_preserves_full_locus_and_rejects_forged_proof_parts() {
         fn sealed_segment(
             proof: &ExecutionWordProof,
@@ -7596,6 +8353,173 @@ mod tests {
         assert_eq!(report.root_count, ROOTS as u64);
         assert_eq!(report.retained_root_requested_bytes, (ROOTS * 8) as u64);
         assert_eq!(report.traversal_objects_entered, 1);
+    }
+
+    #[test]
+    fn seal_cursor_bounds_wide_words_fields_roots_and_start_initialization() {
+        fn assert_send<T: Send>() {}
+        assert_send::<FragmentStorageSealSessionStorage>();
+        const WIDTH: usize = 257;
+        const ROOTS: usize = 73;
+        let proof = super::super::execution_word_proof();
+        let make = || {
+            let mut words = vec![
+                proof
+                    .fragment_header(ObjectKind::Tuple, WIDTH as u64)
+                    .unwrap(),
+            ];
+            words.resize(WIDTH + 1, proof.fragment_nil());
+            let bigint_start = words.len();
+            words.push(
+                proof
+                    .fragment_header(ObjectKind::BigInt, (WIDTH + 1) as u64)
+                    .unwrap(),
+            );
+            words.push(proof.fragment_bigint_limb(FragmentBigIntSign::Positive as u64));
+            words.resize(words.len() + WIDTH, proof.fragment_bigint_limb(u64::MAX));
+            candidate(
+                &proof,
+                vec![segment(
+                    &proof,
+                    1,
+                    words,
+                    vec![
+                        object(&proof, 0, FragmentObjectShape::Tuple),
+                        object(&proof, bigint_start, FragmentObjectShape::BigInt),
+                    ],
+                    0,
+                )],
+                (0..ROOTS)
+                    .map(|index| {
+                        root(
+                            &proof,
+                            1,
+                            if index % 2 == 0 { 0 } else { bigint_start },
+                            FragmentRootShape::Boxed,
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let expected = make().seal().unwrap().report().clone();
+        let mut totals = Vec::new();
+        for budget in [1, 7, 31] {
+            let mut session = make().start_seal();
+            let cursor = session.cursor.as_ref().unwrap();
+            assert!(cursor.start_lookup.is_empty());
+            assert_eq!(cursor.report.segment_live_words, 0);
+            let zero = session.advance(0);
+            assert_eq!(zero.work_performed, 0);
+            assert!(matches!(
+                zero.result,
+                Ok(FragmentStorageSealProgress::Pending)
+            ));
+            let mut total = 0;
+            loop {
+                let before = session.cursor.as_ref().unwrap();
+                let scanned = before.report.published_words_scanned;
+                let fields = before.report.fields_decoded;
+                let roots = before.report.roots_checked;
+                let starts = before.start_lookup.len();
+                let fill = before
+                    .sealing
+                    .as_ref()
+                    .map_or(0, |segment| segment.bytes.len());
+                let step = session.advance(budget);
+                assert!(step.work_performed > 0 && step.work_performed <= budget);
+                total += step.work_performed;
+                match step.result.unwrap() {
+                    FragmentStorageSealProgress::Pending => {
+                        let after = session.cursor.as_ref().unwrap();
+                        assert!(after.report.published_words_scanned - scanned <= budget as u64);
+                        assert!(after.report.fields_decoded - fields <= budget as u64);
+                        assert!(after.report.roots_checked - roots <= budget as u64);
+                        assert!(after.start_lookup.len().saturating_sub(starts) <= budget);
+                        let next_fill = after
+                            .sealing
+                            .as_ref()
+                            .map_or(0, |segment| segment.bytes.len());
+                        assert!(next_fill.saturating_sub(fill) <= budget);
+                        session = FragmentStorageSealSession::from_storage(session.into_storage());
+                    }
+                    FragmentStorageSealProgress::Ready => {
+                        let success = session.take_ready();
+                        assert_eq!(success.report(), &expected);
+                        break;
+                    }
+                }
+            }
+            totals.push(total);
+        }
+        assert!(totals.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[test]
+    fn seal_cursor_retains_failure_work_and_matches_synchronous_faults() {
+        let proof = super::super::execution_word_proof();
+        for fault in [
+            SealFault::ObjectIndexAllocation,
+            SealFault::ColorAllocation,
+            SealFault::WorklistAllocation,
+            SealFault::SealedSegmentAllocation,
+            SealFault::StartIndexAllocation,
+            SealFault::CounterOverflow,
+        ] {
+            let expected = empty_tuple_candidate(&proof, 3)
+                .seal_with_fault(fault)
+                .unwrap_err();
+            for budget in [1, 11] {
+                let (candidate, weak) = with_drop_probe(empty_tuple_candidate(&proof, 3));
+                let mut session = candidate.start_seal_with_fault(fault);
+                assert_eq!(session.advance(0).work_performed, 0);
+                loop {
+                    let step = session.advance(budget);
+                    assert!(step.work_performed > 0 && step.work_performed <= budget);
+                    match step.result {
+                        Ok(FragmentStorageSealProgress::Pending) => {
+                            assert!(weak.upgrade().is_some())
+                        }
+                        Ok(FragmentStorageSealProgress::Ready) => panic!("fault must reject"),
+                        Err(error) => {
+                            assert_eq!(error, expected);
+                            assert!(weak.upgrade().is_none());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let make_cycle = || {
+            candidate(
+                &proof,
+                vec![segment(
+                    &proof,
+                    1,
+                    vec![
+                        proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+                        local(&proof, 1, 0, FragmentRootShape::Boxed),
+                    ],
+                    vec![object(&proof, 0, FragmentObjectShape::Tuple)],
+                    0,
+                )],
+                vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+            )
+        };
+        let expected = make_cycle().seal().unwrap_err();
+        let mut session = make_cycle().start_seal();
+        loop {
+            let step = session.advance(1);
+            assert_eq!(step.work_performed, 1);
+            match step.result {
+                Ok(FragmentStorageSealProgress::Pending) => {}
+                Ok(FragmentStorageSealProgress::Ready) => panic!("cycle must reject"),
+                Err(error) => {
+                    assert_eq!(error, expected);
+                    break;
+                }
+            }
+        }
     }
 
     #[test]

@@ -769,65 +769,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
     }
 }
 
-impl<C: PinCustody> RegionSetDetachHybridCurrentIn<C> {
-    fn into_custody(
-        self,
-        storage: PreparedMapUpdateCandidateSemanticWorkspaceStorage<C::Other>,
-    ) -> RegionSetDetachHybridCurrentIn<C::Other> {
-        let Self {
-            hybrid_ordinal,
-            node_ordinal,
-            position,
-            store,
-            workspace,
-            semantic_roots,
-            pending_need,
-            entry,
-        } = self;
-        RegionSetDetachHybridCurrentIn {
-            hybrid_ordinal,
-            node_ordinal,
-            position,
-            store,
-            workspace: workspace.into_custody(storage),
-            semantic_roots,
-            pending_need,
-            entry,
-        }
-    }
-}
-
-impl<C: PinCustody> RegionSetDetachHybridMaterializerIn<C> {
-    fn into_custody(
-        self,
-        storage: Option<PreparedMapUpdateCandidateSemanticWorkspaceStorage<C::Other>>,
-    ) -> RegionSetDetachHybridMaterializerIn<C::Other> {
-        let Self {
-            order,
-            cursor,
-            current,
-            replacements,
-            detached_roots,
-            active_writable_slots,
-            replacements_applied,
-        } = self;
-        let current = match (current, storage) {
-            (None, None) => None,
-            (Some(current), Some(storage)) => Some(current.into_custody(storage)),
-            _ => panic!("detach custody storage must match its unchanged source"),
-        };
-        RegionSetDetachHybridMaterializerIn {
-            order,
-            cursor,
-            current,
-            replacements,
-            detached_roots,
-            active_writable_slots,
-            replacements_applied,
-        }
-    }
-}
-
 impl<C: PinCustody> RegionSetFragmentDetachSessionIn<C> {
     pub(super) fn validate_custody(
         &self,
@@ -835,9 +776,6 @@ impl<C: PinCustody> RegionSetFragmentDetachSessionIn<C> {
         lease: &SchedulerTermLease,
     ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
         validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
-        if let Some(current) = &self.hybrid.current {
-            current.workspace.validate_custody(owner, lease)?;
-        }
         Ok(())
     }
 
@@ -849,31 +787,57 @@ impl<C: PinCustody> RegionSetFragmentDetachSessionIn<C> {
     ) -> Result<RegionSetFragmentDetachSessionStorage<D>, RegionSetSemanticWorkspaceTransferRejection>
     {
         validate_semantic_transfer_identity(owner, lease, Some(&self.identity))?;
-        self.hybrid
-            .current
-            .as_ref()
-            .map(|current| current.workspace.custody_storage::<D>(owner, lease))
-            .transpose()
-            .map(RegionSetFragmentDetachSessionStorage)
+        Ok(RegionSetFragmentDetachSessionStorage(PhantomData))
     }
 
     pub(super) fn into_custody(
         self,
         storage: RegionSetFragmentDetachSessionStorage<C::Other>,
     ) -> RegionSetFragmentDetachSessionIn<C::Other> {
+        let RegionSetFragmentDetachSessionStorage(_) = storage;
         let Self {
             identity,
             roots,
+            completion,
             traversal,
-            hybrid,
-            cancellation_maps,
+            output,
+            prepared_output,
+            seal_storage,
+            backing_preparation,
+            proof_parts,
+            manifest_preparation,
+            manifest,
+            local_preparation,
+            origin_install_storage,
+            pending_unique_fragment,
+            structural_report,
+            retained_structural,
+            publication_report,
+            publication,
+            output_refresh,
+            _custody: _,
         } = self;
         RegionSetFragmentDetachSessionIn {
             identity,
             roots,
+            completion,
             traversal,
-            hybrid: hybrid.into_custody(storage.0),
-            cancellation_maps,
+            output,
+            prepared_output,
+            seal_storage,
+            backing_preparation,
+            proof_parts,
+            manifest_preparation,
+            manifest,
+            local_preparation,
+            origin_install_storage,
+            pending_unique_fragment,
+            structural_report,
+            retained_structural,
+            publication_report,
+            publication,
+            output_refresh,
+            _custody: PhantomData,
         }
     }
 }

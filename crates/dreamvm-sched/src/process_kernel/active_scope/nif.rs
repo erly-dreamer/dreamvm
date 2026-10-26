@@ -87,11 +87,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                 );
                 match progress {
-                    Ok(Ok(DetachOutcome::Retry { work_charged }))
-                    | Ok(Ok(DetachOutcome::DocumentReady { work_charged })) => {
-                        task.interp.charge_resident_nif_init_reductions(
-                            u32::try_from(work_charged).unwrap_or(u32::MAX),
-                        );
+                    Ok(Ok(DetachOutcome::Retry { work_performed: _ }))
+                    | Ok(Ok(DetachOutcome::DocumentReady { work_performed: _ })) => {
                         RunningResidentNifInitSettlement::Retry {
                             request,
                             allocation_retry: false,
@@ -105,7 +102,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             failure,
                         )
                     }
-                    Ok(Err(PreparationFailure::Source)) => {
+                    Ok(Err(PreparationFailure::RequestAfterWork {
+                        failure,
+                        work_performed: _,
+                    })) => Self::rollback_running_resident_nif_init(
+                        task,
+                        code_server,
+                        &request,
+                        failure,
+                    ),
+                    Ok(Err(PreparationFailure::Source { work_performed: _ })) => {
                         Self::rollback_running_resident_nif_init(
                             task,
                             code_server,
@@ -777,17 +783,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             self.with_running_root_inventory(task, x_extent, y_extent, plan, |lease, inventory| {
                 inventory.advance_resident_rustler_call_detach(heap_scope, lease, &call)
             });
-        let work = match progress {
-            Ok(Ok(Outcome::Retry { work_charged } | Outcome::SourcesReady { work_charged })) => {
-                work_charged
-            }
+        match progress {
+            Ok(Ok(
+                Outcome::Retry { work_performed: _ } | Outcome::SourcesReady { work_performed: _ },
+            )) => {}
             Ok(Err(Failure::Request(failure))) => return Err(failure),
+            Ok(Err(Failure::RequestAfterWork {
+                failure,
+                work_performed: _,
+            })) => return Err(failure),
             Ok(Err(Failure::Source {
                 failure,
-                work_charged,
+                work_performed: _,
                 retry_safe,
             })) => {
-                task.interp.charge_selected_rustler_call_work(work_charged);
                 let _ = failure;
                 return if retry_safe {
                     Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
@@ -798,8 +807,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
             }
             Err(_) => return Err(ResidentStatelessBifFailure::RootInventory),
-        };
-        task.interp.charge_selected_rustler_call_work(work);
+        }
         Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
             resume_ip: task.interp.resident_rustler_call_resume_ip(&call)?,
         })

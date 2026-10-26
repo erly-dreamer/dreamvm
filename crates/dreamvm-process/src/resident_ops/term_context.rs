@@ -566,7 +566,7 @@ impl<'scope> ProcessTermContext<'scope> {
         process: &mut Process,
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
-    ) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
+    ) -> ResidentNativeMailboxTakeOutcome<Option<ResidentNativeOwnedMatch>> {
         take_native_mailbox_message_owned_from(
             process,
             self,
@@ -593,7 +593,7 @@ impl<'scope> ProcessTermContext<'scope> {
         process: &mut Process,
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
-    ) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
+    ) -> ResidentNativeMailboxTakeOutcome<Option<ResidentNativeOwnedMatch>> {
         take_native_mailbox_message_owned_from(
             process,
             self,
@@ -620,7 +620,7 @@ impl<'scope> ProcessTermContext<'scope> {
         process: &mut Process,
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
-    ) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
+    ) -> ResidentNativeMailboxTakeOutcome<Option<ResidentNativeOwnedMatch>> {
         take_native_mailbox_message_owned_from(
             process,
             self,
@@ -1276,7 +1276,7 @@ impl<'scope> ProcessTermContext<'scope> {
         dreamvm_gc::ProcessOwnedTermCohortDetachSession,
         dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
     > {
-        self.start_owned_term_cohort_detach(lease, &[source])
+        self.start_owned_term_cohort_detach(lease, vec![source])
     }
 
     /// Advance at most one charged unit of a selected load-info detach.
@@ -1285,42 +1285,8 @@ impl<'scope> ProcessTermContext<'scope> {
         &self,
         lease: &SchedulerTermLease,
         session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    ) -> Result<
-        dreamvm_gc::ProcessOwnedTermCohortDetachProgress,
-        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
-    > {
+    ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep {
         self.advance_owned_term_cohort_detach(lease, session)
-    }
-
-    /// Reserve an unchanged load-info detach capacity request.
-    #[doc(hidden)]
-    pub fn reserve_resident_nif_init_detach_capacity(
-        &self,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-        need: dreamvm_term::RegionSetFragmentDetachCapacityNeed,
-    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
-        self.reserve_owned_term_cohort_detach_capacity(session, need)
-    }
-
-    /// Add one inventoried semantic placeholder to the load-info detach.
-    #[doc(hidden)]
-    pub fn prepare_resident_nif_init_detach_semantic_root(
-        &self,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
-        self.prepare_owned_term_cohort_detach_semantic_root(session, need)
-    }
-
-    /// Fill one already inventoried semantic load-info root.
-    #[doc(hidden)]
-    pub fn fulfill_resident_nif_init_detach_semantic_root(
-        &self,
-        lease: &SchedulerTermLease,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
-        self.fulfill_owned_term_cohort_detach_semantic_root(lease, session, need)
     }
 
     /// Rebind retained load-info detach identities after collection.
@@ -1339,38 +1305,44 @@ impl<'scope> ProcessTermContext<'scope> {
         &self,
         lease: &SchedulerTermLease,
         session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    ) -> Result<OwnedTerm, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
-        let cohort = self.finish_owned_term_cohort_detach(lease, session)?;
-        let mut terms = cohort.into_terms();
-        let source = terms.next().ok_or(
-            dreamvm_gc::ProcessOwnedTermCohortDetachFailure::RootCardinality {
-                expected: 1,
-                observed: 0,
-            },
-        )?;
-        if terms.next().is_some() {
-            return Err(
+    ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep<OwnedTerm> {
+        let finish = self.finish_owned_term_cohort_detach(lease, session);
+        let result = finish.result.and_then(|cohort| {
+            let mut terms = cohort.into_terms();
+            let source = terms.next().ok_or(
                 dreamvm_gc::ProcessOwnedTermCohortDetachFailure::RootCardinality {
                     expected: 1,
-                    observed: 2,
+                    observed: 0,
                 },
-            );
+            )?;
+            if terms.next().is_some() {
+                return Err(
+                    dreamvm_gc::ProcessOwnedTermCohortDetachFailure::RootCardinality {
+                        expected: 1,
+                        observed: 2,
+                    },
+                );
+            }
+            Ok(source)
+        });
+        dreamvm_gc::ProcessOwnedTermCohortDetachStep {
+            work_performed: finish.work_performed,
+            result,
         }
-        Ok(source)
     }
 
     pub(super) fn detach_owned_term_cohort(
         &self,
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
-    ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+    ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep<OwnedTermCohort> {
         self.borrow_mut().detach_owned_term_cohort(lease, roots)
     }
 
     pub(super) fn start_owned_term_cohort_detach(
         &self,
         lease: &SchedulerTermLease,
-        roots: &[ExecutionWord],
+        roots: Vec<ExecutionWord>,
     ) -> Result<
         dreamvm_gc::ProcessOwnedTermCohortDetachSession,
         dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
@@ -1383,47 +1355,16 @@ impl<'scope> ProcessTermContext<'scope> {
         &self,
         lease: &SchedulerTermLease,
         session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    ) -> Result<
-        dreamvm_gc::ProcessOwnedTermCohortDetachProgress,
-        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
-    > {
+    ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep {
         self.borrow_mut()
             .advance_owned_term_cohort_detach(lease, session)
-    }
-
-    pub(super) fn reserve_owned_term_cohort_detach_capacity(
-        &self,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-        need: dreamvm_term::RegionSetFragmentDetachCapacityNeed,
-    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
-        self.borrow_mut()
-            .reserve_owned_term_cohort_detach_capacity(session, need)
-    }
-
-    pub(super) fn prepare_owned_term_cohort_detach_semantic_root(
-        &self,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
-        self.borrow_mut()
-            .prepare_owned_term_cohort_detach_semantic_root(session, need)
-    }
-
-    pub(super) fn fulfill_owned_term_cohort_detach_semantic_root(
-        &self,
-        lease: &SchedulerTermLease,
-        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
-        self.borrow_mut()
-            .fulfill_owned_term_cohort_detach_semantic_root(lease, session, need)
     }
 
     pub(super) fn refresh_owned_term_cohort_detach_after_collection(
         &self,
         lease: &SchedulerTermLease,
         session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    ) -> Result<usize, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+    ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep<usize> {
         self.borrow_mut()
             .refresh_owned_term_cohort_detach_after_collection(lease, session)
     }
@@ -1432,7 +1373,7 @@ impl<'scope> ProcessTermContext<'scope> {
         &self,
         lease: &SchedulerTermLease,
         session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+    ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep<OwnedTermCohort> {
         self.borrow_mut()
             .finish_owned_term_cohort_detach(lease, session)
     }

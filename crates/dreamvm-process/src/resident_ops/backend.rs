@@ -490,12 +490,13 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
         &mut self,
         pid: &Pid,
         heap: ResidentNativeMailboxTermScope<'_, '_>,
-    ) -> Result<
-        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
-        ResidentNativeMailboxTakeFailure,
-    > {
+    ) -> ResidentNativeMailboxTakeOutcome<Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>>
+    {
         let Some(take) = self.callbacks.take_native_mailbox_message_owned else {
-            return Ok(None);
+            return ResidentNativeMailboxTakeOutcome {
+                work_performed: 0,
+                result: Ok(None),
+            };
         };
         take(self.context, pid, heap)
     }

@@ -385,6 +385,14 @@ impl PersistentFragmentSemanticEdge {
         self.owner.is_literal_copy_root(resolved)
     }
 
+    pub(super) fn literal_copy_root_step(
+        &self,
+        resolved: ResolvedFragmentRoot,
+        index: usize,
+    ) -> Option<bool> {
+        self.owner.literal_copy_root_step(resolved, index)
+    }
+
     pub(super) fn semantic_backing(&self) -> Result<&FragmentBackingV1, RootResolutionRejection> {
         self.owner.projection().map(|(backing, _)| backing)
     }

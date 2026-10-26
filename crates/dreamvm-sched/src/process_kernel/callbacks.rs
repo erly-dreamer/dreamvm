@@ -670,12 +670,11 @@ impl ResidentCallbackContext<'_, '_> {
         context: &mut Self,
         pid: &DreamPid,
         heap: dreamvm_process::ResidentNativeMailboxTermScope<'_, '_>,
-    ) -> Result<
+    ) -> dreamvm_process::ResidentNativeMailboxTakeOutcome<
         Option<(
             dreamvm_term::OwnedTerm,
             Option<dreamvm_process::OwnedSeqTraceToken>,
         )>,
-        dreamvm_process::ResidentNativeMailboxTakeFailure,
     > {
         let Self {
             state,
@@ -686,10 +685,16 @@ impl ResidentCallbackContext<'_, '_> {
         let identity_domain = state.identity_domain();
         let term_lease = state.term_domain_lease();
         let ResidentAccess::Current(resident) = residents else {
-            return Ok(None);
+            return dreamvm_process::ResidentNativeMailboxTakeOutcome {
+                work_performed: 0,
+                result: Ok(None),
+            };
         };
         if resident.process().pid != *pid {
-            return Ok(None);
+            return dreamvm_process::ResidentNativeMailboxTakeOutcome {
+                work_performed: 0,
+                result: Ok(None),
+            };
         }
         heap.take(resident.process_mut(), term_lease, identity_domain)
     }

@@ -53,6 +53,13 @@ use core::marker::PhantomData;
 use dreamvm_alloc::capture_allocator;
 #[cfg(any(test, feature = "test-observability"))]
 use std::cell::Cell;
+#[cfg(test)]
+std::thread_local! {
+    static OWNED_ROOT_PREPARATION_ALLOCATION_FAULT: Cell<bool> = const { Cell::new(false) };
+    static OWNED_ROOT_PREPARATION_TERMINALIZE_AFTER_RESERVE:
+        std::cell::RefCell<Option<crate::VmIdentityRuntimeOwner>> = const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(any(test, feature = "test-observability"))]
 std::thread_local! {
     static SHARED_ROOT_PUBLICATION_FAULT_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
@@ -123,7 +130,7 @@ use super::persistent_map::{
 };
 use super::persistent_map_store::{
     ModuleLiteralMapLineage, ModuleLiteralMapLineageOwner, ModuleLiteralMapRepresentation,
-    PersistentMapStore, PersistentNestedStoreEdge,
+    PersistentMapStore, PersistentNestedStoreEdge, PersistentNestedStoreIdentity,
 };
 use super::structural_fragment::{
     FragmentBinaryProjection, FragmentManifestProjection, FragmentObjectShape,
@@ -380,7 +387,7 @@ impl ContainedFragmentLeaseOwner {
 /// Move-only owner plan for one manifest carrier emitted by the RegionSet
 /// detach transaction.
 pub(super) struct RegionSetDetachBinaryManifestEntry {
-    owner: FragmentLeaseOwner,
+    owner: ContainedFragmentLeaseOwner,
     segment: SegmentId,
     lease_word_offset: WordOffset,
 }
@@ -472,7 +479,7 @@ impl RegionSetDetachBinaryManifestEntry {
         lease_word_offset: WordOffset,
     ) -> Self {
         Self {
-            owner: FragmentLeaseOwner::Binary(owner),
+            owner: ContainedFragmentLeaseOwner(Some(FragmentLeaseOwner::Binary(owner))),
             segment,
             lease_word_offset,
         }
@@ -485,7 +492,7 @@ impl RegionSetDetachBinaryManifestEntry {
     ) -> Result<Self, ResourceRef> {
         exact_resource_owner_box(ContainedResourceRef::new(owner))
             .map(|owner| Self {
-                owner: FragmentLeaseOwner::Resource(owner),
+                owner: ContainedFragmentLeaseOwner(Some(FragmentLeaseOwner::Resource(owner))),
                 segment,
                 lease_word_offset,
             })
@@ -500,7 +507,7 @@ impl RegionSetDetachBinaryManifestEntry {
     ) -> Result<Self, (Ref, MagicPayload)> {
         exact_magic_owner_box(ContainedFragmentMagicOwner::new(identity, payload))
             .map(|owner| Self {
-                owner: FragmentLeaseOwner::Magic(owner),
+                owner: ContainedFragmentLeaseOwner(Some(FragmentLeaseOwner::Magic(owner))),
                 segment,
                 lease_word_offset,
             })
@@ -561,7 +568,7 @@ impl RegionSetDetachBinaryManifestEntry {
         lease_word_offset: WordOffset,
     ) -> Result<Self, FragmentExternalIdentityOwner> {
         exact_external_identity_owner_box(owner).map(|owner| Self {
-            owner: FragmentLeaseOwner::ExternalIdentity(owner),
+            owner: ContainedFragmentLeaseOwner(Some(FragmentLeaseOwner::ExternalIdentity(owner))),
             segment,
             lease_word_offset,
         })
@@ -573,7 +580,7 @@ impl RegionSetDetachBinaryManifestEntry {
         lease_word_offset: WordOffset,
     ) -> Self {
         Self {
-            owner: FragmentLeaseOwner::PersistentMap(owner),
+            owner: ContainedFragmentLeaseOwner(Some(FragmentLeaseOwner::PersistentMap(owner))),
             segment,
             lease_word_offset,
         }
@@ -586,7 +593,7 @@ impl RegionSetDetachBinaryManifestEntry {
         lease_word_offset: WordOffset,
     ) -> Self {
         Self {
-            owner: FragmentLeaseOwner::DetachedMapHead(owner),
+            owner: ContainedFragmentLeaseOwner(Some(FragmentLeaseOwner::DetachedMapHead(owner))),
             segment,
             lease_word_offset,
         }
@@ -699,6 +706,7 @@ impl LocalFragmentManifest {
         self.inner.domain()
     }
 
+    #[cfg(test)]
     fn retained_storage_report(&self) -> Option<(u64, u64)> {
         let report = self.inner.retained_storage_report()?;
         self.inner.leases().try_fold(
@@ -714,6 +722,7 @@ impl LocalFragmentManifest {
         )
     }
 
+    #[cfg(test)]
     fn retained_binary_charge(&self) -> Option<u64> {
         self.inner.leases().try_fold(0_u64, |total, lease| {
             let Some(owner) = lease.carrier().owner.binary_owner() else {
@@ -1063,226 +1072,839 @@ pub(super) enum JoinedFragmentLocalMagicIdentityRejection {
     ForeignVm,
 }
 
-fn validate_fragment_manifest(
+pub(super) struct FragmentDetachManifestPreparation {
+    domain: FragmentVmDomain,
+    entries: super::structural_fragment::FragmentIntoIter<RegionSetDetachBinaryManifestEntry>,
+    allocator: dreamvm_alloc::OriginAllocator,
+    builder: Option<crate::external_manifest::ManifestBuilder<FragmentLeaseCarrier>>,
+    pending_entry: Option<RegionSetDetachBinaryManifestEntry>,
+    failed_carrier: Option<FragmentLeaseCarrier>,
+    ordinal: usize,
+    phase: FragmentDetachManifestPhase,
+}
+
+enum FragmentDetachManifestPhase {
+    Begin,
+    Entries,
+    Seal,
+    Complete,
+}
+
+pub(super) struct FragmentDetachManifestStep {
+    pub(super) work_performed: usize,
+    pub(super) result: Result<FragmentDetachManifestProgress, FragmentBuildRejection>,
+}
+
+pub(super) enum FragmentDetachManifestProgress {
+    Pending,
+    Ready(LocalFragmentManifest),
+}
+
+impl FragmentDetachManifestPreparation {
+    pub(super) fn advance(&mut self, budget: usize) -> FragmentDetachManifestStep {
+        let mut work_performed = 0;
+        while work_performed < budget {
+            work_performed += 1;
+            match self.advance_one() {
+                Ok(None) => {}
+                Ok(Some(manifest)) => {
+                    return FragmentDetachManifestStep {
+                        work_performed,
+                        result: Ok(FragmentDetachManifestProgress::Ready(manifest)),
+                    };
+                }
+                Err(error) => {
+                    return FragmentDetachManifestStep {
+                        work_performed,
+                        result: Err(error),
+                    };
+                }
+            }
+        }
+        FragmentDetachManifestStep {
+            work_performed,
+            result: Ok(FragmentDetachManifestProgress::Pending),
+        }
+    }
+
+    fn advance_one(&mut self) -> Result<Option<LocalFragmentManifest>, FragmentBuildRejection> {
+        // The original owner admission lock covers each mutation, and is
+        // released before yielding. Close can refuse a later entry or seal;
+        // no second permit or publication registry is introduced.
+        let admission = self
+            .domain
+            .0
+            .admission_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*admission {
+            return Err(FragmentBuildRejection::DomainClosed);
+        }
+        if !self.domain.0.vm.accepts_fragment_publication() {
+            return Err(FragmentBuildRejection::VmTerminal);
+        }
+        match self.phase {
+            FragmentDetachManifestPhase::Begin => {
+                self.builder = Some(
+                    self.domain
+                        .0
+                        .manifest
+                        .begin_manifest_in::<FragmentLeaseCarrier>(self.allocator.clone())
+                        .map_err(FragmentBuildRejection::ManifestDomain)?,
+                );
+                self.phase = FragmentDetachManifestPhase::Entries;
+            }
+            FragmentDetachManifestPhase::Entries => {
+                let Some(entry) = self.entries.next() else {
+                    self.phase = FragmentDetachManifestPhase::Seal;
+                    return Ok(None);
+                };
+                self.pending_entry = Some(entry);
+                let owner_generation = self
+                    .domain
+                    .0
+                    .vm
+                    .mint_fragment_generation()
+                    .map(ExternalOwnerGeneration::new)
+                    .map_err(fragment_generation_rejection)?;
+                let entry = self
+                    .pending_entry
+                    .as_mut()
+                    .expect("current manifest entry is retained");
+                let kind = match entry
+                    .owner
+                    .0
+                    .as_mut()
+                    .expect("prepared entry retains its contained owner")
+                {
+                    FragmentLeaseOwner::Binary(_) => ExternalLeaseKind::Binary,
+                    FragmentLeaseOwner::Resource(carriers) => {
+                        assert_eq!(
+                            carriers.len(),
+                            1,
+                            "one Resource locus owns one manifest entry"
+                        );
+                        ExternalLeaseKind::Resource
+                    }
+                    FragmentLeaseOwner::Magic(carriers) => {
+                        let [carrier] = &mut **carriers else {
+                            panic!("one MagicRef locus owns one manifest entry");
+                        };
+                        carrier.identity = carrier
+                            .identity
+                            .retained_in(&self.domain.0.vm)
+                            .map_err(|_| FragmentBuildRejection::ManifestStorage)?;
+                        ExternalLeaseKind::Magic
+                    }
+                    FragmentLeaseOwner::ExternalIdentity(carriers) => {
+                        let [carrier] = &mut **carriers else {
+                            panic!("one external identity locus owns one manifest entry");
+                        };
+                        *carrier = carrier.clone_exact().retained_in(&self.domain.0.vm)?;
+                        ExternalLeaseKind::ExternalIdentity
+                    }
+                    FragmentLeaseOwner::PersistentMap(_)
+                    | FragmentLeaseOwner::DetachedMapHead(_) => ExternalLeaseKind::PersistentMap,
+                };
+                let entry = self
+                    .pending_entry
+                    .take()
+                    .expect("retained entry is qualified");
+                let carrier = FragmentLeaseCarrier {
+                    owner: entry.owner,
+                    owner_generation,
+                    segment: entry.segment,
+                    lease_word_offset: entry.lease_word_offset,
+                };
+                let metadata = ManifestLeaseMetadata::new(
+                    kind,
+                    owner_generation,
+                    ManifestSegment::new(entry.segment.get() - 1),
+                );
+                let id = match self
+                    .builder
+                    .as_mut()
+                    .expect("manifest builder is admitted")
+                    .acquire(metadata, carrier)
+                {
+                    Ok(id) => id,
+                    Err(failure) => {
+                        let error = match failure.reason() {
+                            ManifestAcquireFailure::EntryLimit
+                            | ManifestAcquireFailure::Storage => {
+                                FragmentBuildRejection::ManifestStorage
+                            }
+                        };
+                        self.failed_carrier = Some(failure.into_carrier());
+                        return Err(error);
+                    }
+                };
+                let expected = u32::try_from(self.ordinal)
+                    .ok()
+                    .and_then(|index| index.checked_add(1))
+                    .and_then(NonZeroU32::new)
+                    .ok_or(FragmentBuildRejection::ManifestStorage)?;
+                if id.get() != expected {
+                    return Err(FragmentBuildRejection::ManifestStorage);
+                }
+                self.ordinal += 1;
+            }
+            FragmentDetachManifestPhase::Seal => {
+                let manifest = LocalFragmentManifest {
+                    inner: self
+                        .builder
+                        .take()
+                        .expect("manifest builder is retained")
+                        .seal(),
+                };
+                self.phase = FragmentDetachManifestPhase::Complete;
+                return Ok(Some(manifest));
+            }
+            FragmentDetachManifestPhase::Complete => unreachable!("manifest preparation completed"),
+        }
+        Ok(None)
+    }
+}
+
+fn fragment_generation_rejection(error: FragmentGenerationMintError) -> FragmentBuildRejection {
+    match error {
+        FragmentGenerationMintError::Terminal => FragmentBuildRejection::VmTerminal,
+        FragmentGenerationMintError::Exhausted => FragmentBuildRejection::GenerationExhausted,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FragmentManifestValidationPhase {
+    Reserve,
+    Initialize,
+    Projections,
+    Unused(usize),
+}
+
+struct FragmentManifestValidation {
+    cursor: super::structural_fragment::FragmentManifestCursor,
+    seen: Vec<bool>,
+    rejection: Option<FragmentBuildRejection>,
+    phase: FragmentManifestValidationPhase,
+}
+
+impl FragmentManifestValidation {
+    fn new(backing: &FragmentBackingV1) -> Self {
+        Self {
+            cursor: backing.manifest_cursor(),
+            seen: Vec::new(),
+            rejection: None,
+            phase: FragmentManifestValidationPhase::Reserve,
+        }
+    }
+
+    fn advance_one(
+        &mut self,
+        backing: &FragmentBackingV1,
+        manifest: &LocalFragmentManifest,
+        vm: &VmIdentityDomain,
+    ) -> Result<bool, FragmentBuildRejection> {
+        match self.phase {
+            FragmentManifestValidationPhase::Reserve => {
+                #[cfg(test)]
+                if MANIFEST_JOIN_STORAGE_FAULT.with(|armed| armed.replace(false)) {
+                    return Err(FragmentBuildRejection::ManifestStorage);
+                }
+                self.seen
+                    .try_reserve_exact(manifest.inner.len())
+                    .map_err(|_| FragmentBuildRejection::ManifestStorage)?;
+                self.phase = FragmentManifestValidationPhase::Initialize;
+            }
+            FragmentManifestValidationPhase::Initialize => {
+                if self.seen.len() < manifest.inner.len() {
+                    self.seen.push(false);
+                } else {
+                    self.phase = FragmentManifestValidationPhase::Projections;
+                }
+            }
+            FragmentManifestValidationPhase::Projections => {
+                use super::structural_fragment::FragmentManifestProgress;
+                let step = self.cursor.advance(backing, 1);
+                debug_assert_eq!(step.work_performed, 1);
+                match step
+                    .result
+                    .map_err(|_| FragmentBuildRejection::ManifestLocus)?
+                {
+                    FragmentManifestProgress::Pending => {}
+                    FragmentManifestProgress::Projection(root, projection) => {
+                        validate_fragment_manifest_projection(
+                            backing,
+                            manifest,
+                            vm,
+                            root,
+                            projection,
+                            &mut self.seen,
+                            &mut self.rejection,
+                        );
+                    }
+                    FragmentManifestProgress::Done => {
+                        if let Some(error) = self.rejection {
+                            return Err(error);
+                        }
+                        self.phase = FragmentManifestValidationPhase::Unused(0);
+                    }
+                }
+            }
+            FragmentManifestValidationPhase::Unused(index) => {
+                if let Some(seen) = self.seen.get(index) {
+                    if !*seen {
+                        return Err(FragmentBuildRejection::ManifestUnusedLease);
+                    }
+                    self.phase = FragmentManifestValidationPhase::Unused(index + 1);
+                } else {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct FragmentLocalAccounting {
+    backing_requested_bytes: u64,
+    backing_requested_allocations: u64,
+    manifest_requested_bytes: u64,
+    manifest_requested_allocations: u64,
+    manifest_retained_binary_bytes: u64,
+}
+
+enum FragmentLocalPreparationPhase {
+    Domain,
+    Backing,
+    Accounting,
+    Entries(usize),
+    Validate,
+    Admit,
+    Complete,
+}
+
+pub(super) struct FragmentLocalPreparationSession {
+    domain: FragmentVmDomain,
+    backing: Option<super::structural_fragment::FragmentBackingPreparationSession>,
+    parts: Option<super::structural_fragment::FragmentProofParts>,
+    storage: Option<FragmentBackingV1>,
+    roots: Option<ValidatedFragmentRootTable>,
+    manifest: Option<LocalFragmentManifest>,
+    validation: Option<FragmentManifestValidation>,
+    accounting: FragmentLocalAccounting,
+    phase: FragmentLocalPreparationPhase,
+}
+
+pub(super) struct FragmentLocalPreparationStep {
+    pub(super) work_performed: usize,
+    pub(super) result: Result<Option<LocalFragmentBuilding>, FragmentBuildRejection>,
+}
+
+impl FragmentLocalPreparationSession {
+    pub(super) fn advance(&mut self, budget: usize) -> FragmentLocalPreparationStep {
+        let mut work_performed = 0;
+        while work_performed < budget {
+            work_performed += 1;
+            match self.advance_one() {
+                Ok(None) => {}
+                result => {
+                    return FragmentLocalPreparationStep {
+                        work_performed,
+                        result,
+                    };
+                }
+            }
+        }
+        FragmentLocalPreparationStep {
+            work_performed,
+            result: Ok(None),
+        }
+    }
+
+    fn advance_one(&mut self) -> Result<Option<LocalFragmentBuilding>, FragmentBuildRejection> {
+        let manifest = self
+            .manifest
+            .as_ref()
+            .expect("local preparation retains manifest");
+        match self.phase {
+            FragmentLocalPreparationPhase::Domain => {
+                if !manifest.domain().same_domain(&self.domain.0.manifest) {
+                    return Err(FragmentBuildRejection::ManifestDomainMismatch);
+                }
+                self.phase = if self.parts.is_some() {
+                    FragmentLocalPreparationPhase::Accounting
+                } else {
+                    FragmentLocalPreparationPhase::Backing
+                };
+            }
+            FragmentLocalPreparationPhase::Backing => {
+                use super::structural_fragment::FragmentBackingPreparationProgress;
+                let step = self
+                    .backing
+                    .as_mut()
+                    .expect("local proof preparation is pending")
+                    .advance(1);
+                debug_assert_eq!(step.work_performed, 1);
+                match step.result.map_err(FragmentBuildRejection::Backing)? {
+                    FragmentBackingPreparationProgress::Pending => {}
+                    FragmentBackingPreparationProgress::Ready(parts) => {
+                        self.parts = Some(parts);
+                        self.backing = None;
+                        self.phase = FragmentLocalPreparationPhase::Accounting;
+                    }
+                }
+            }
+            FragmentLocalPreparationPhase::Accounting => {
+                let report = self
+                    .parts
+                    .as_ref()
+                    .expect("local backing is prepared")
+                    .retained_backing_report()
+                    .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+                self.accounting.backing_requested_bytes = report.requested_bytes();
+                self.accounting.backing_requested_allocations = report.requested_allocations();
+                let report = manifest
+                    .inner
+                    .retained_storage_report()
+                    .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+                self.accounting.manifest_requested_bytes = report.requested_bytes;
+                self.accounting.manifest_requested_allocations = report.requested_allocations;
+                self.phase = FragmentLocalPreparationPhase::Entries(0);
+            }
+            FragmentLocalPreparationPhase::Entries(index) => {
+                if index < manifest.inner.len() {
+                    let id = u32::try_from(index)
+                        .ok()
+                        .and_then(|index| index.checked_add(1))
+                        .and_then(NonZeroU32::new)
+                        .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+                    let lease = manifest
+                        .inner
+                        .lease(ManifestLeaseId::from_raw_for_fragment_join(id))
+                        .ok_or(FragmentBuildRejection::ManifestLeaseId)?;
+                    let owner = &lease.carrier().owner;
+                    let (bytes, allocations) = owner
+                        .retained_nested_storage_report()
+                        .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+                    self.accounting.manifest_requested_bytes = self
+                        .accounting
+                        .manifest_requested_bytes
+                        .checked_add(bytes)
+                        .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+                    self.accounting.manifest_requested_allocations = self
+                        .accounting
+                        .manifest_requested_allocations
+                        .checked_add(allocations)
+                        .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+                    if let Some(owner) = owner.binary_owner() {
+                        self.accounting.manifest_retained_binary_bytes = self
+                            .accounting
+                            .manifest_retained_binary_bytes
+                            .checked_add(
+                                u64::try_from(owner.retained_byte_charge())
+                                    .map_err(|_| FragmentBuildRejection::AccountingOverflow)?,
+                            )
+                            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+                    }
+                    self.phase = FragmentLocalPreparationPhase::Entries(index + 1);
+                } else {
+                    self.accounting
+                        .backing_requested_bytes
+                        .checked_add(self.accounting.manifest_requested_bytes)
+                        .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+                    self.accounting
+                        .backing_requested_allocations
+                        .checked_add(self.accounting.manifest_requested_allocations)
+                        .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+                    let (storage, roots) = self
+                        .parts
+                        .take()
+                        .expect("qualified parts are retained")
+                        .into_parts();
+                    self.validation = Some(FragmentManifestValidation::new(&storage));
+                    self.storage = Some(storage);
+                    self.roots = Some(roots);
+                    self.phase = FragmentLocalPreparationPhase::Validate;
+                }
+            }
+            FragmentLocalPreparationPhase::Validate => {
+                if self
+                    .validation
+                    .as_mut()
+                    .expect("manifest validation is pending")
+                    .advance_one(
+                        self.storage.as_ref().expect("local storage is retained"),
+                        manifest,
+                        &self.domain.0.vm,
+                    )?
+                {
+                    self.validation = None;
+                    self.phase = FragmentLocalPreparationPhase::Admit;
+                }
+            }
+            FragmentLocalPreparationPhase::Admit => return self.admit().map(Some),
+            FragmentLocalPreparationPhase::Complete => unreachable!("local preparation completed"),
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for FragmentLocalPreparationSession {
+    fn drop(&mut self) {
+        if let Some(manifest) = self.manifest.take() {
+            manifest.retire();
+        }
+    }
+}
+
+fn validate_fragment_manifest_projection(
     backing: &FragmentBackingV1,
     manifest: &LocalFragmentManifest,
     vm: &VmIdentityDomain,
-) -> Result<(), FragmentBuildRejection> {
-    let entry_count = manifest.inner.len();
-    let mut seen = Vec::new();
-    #[cfg(test)]
-    if MANIFEST_JOIN_STORAGE_FAULT.with(|armed| armed.replace(false)) {
-        return Err(FragmentBuildRejection::ManifestStorage);
+    resolved: ResolvedFragmentRoot,
+    projection: FragmentManifestProjection<'_>,
+    seen: &mut [bool],
+    rejection: &mut Option<FragmentBuildRejection>,
+) {
+    if rejection.is_some() {
+        return;
     }
-    seen.try_reserve_exact(entry_count)
-        .map_err(|_| FragmentBuildRejection::ManifestStorage)?;
-    seen.resize(entry_count, false);
-    let mut rejection = None;
-    backing
-        .visit_manifest_projections(|resolved, projection| {
-            if rejection.is_some() {
-                return Ok(());
+    if let FragmentManifestProjection::Binary(FragmentBinaryProjection::Alias {
+        kind,
+        bit_len,
+        bit_start,
+        carrier,
+    }) = projection
+    {
+        let alias_result = (|| {
+            let carrier_root = backing
+                .resolve_reference(carrier)
+                .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
+            let FragmentBinaryProjection::Leased {
+                lease_id,
+                lease_word_offset,
+                ..
+            } = backing
+                .binary_projection(carrier_root)
+                .map_err(|_| FragmentBuildRejection::ManifestLocus)?
+            else {
+                return Err(FragmentBuildRejection::ManifestLocus);
+            };
+            let id = ManifestLeaseId::from_raw_for_fragment_join(lease_id);
+            let entry = manifest
+                .inner
+                .lease(id)
+                .ok_or(FragmentBuildRejection::ManifestLeaseId)?;
+            let carrier_owner = entry.carrier();
+            let metadata = entry.metadata();
+            if entry.id().get() != lease_id
+                || metadata.kind() != ExternalLeaseKind::Binary
+                || metadata.owner_generation() != carrier_owner.owner_generation
+                || metadata.segment().get() != carrier_root.segment() - 1
+            {
+                return Err(FragmentBuildRejection::ManifestMetadata);
             }
-            if let FragmentManifestProjection::Binary(FragmentBinaryProjection::Alias {
+            if carrier_owner.segment.get() != carrier_root.segment()
+                || carrier_owner.lease_word_offset.get() != lease_word_offset
+            {
+                return Err(FragmentBuildRejection::ManifestLocus);
+            }
+            let owner = carrier_owner
+                .owner
+                .binary_owner()
+                .ok_or(FragmentBuildRejection::ManifestMetadata)?;
+            validate_fragment_binary_window(owner, kind, bit_len, bit_start)
+        })();
+        if let Err(error) = alias_result {
+            *rejection = Some(error);
+        }
+        return;
+    }
+    let (lease_id, lease_word_offset, expected_kind, binary_window, external_identity_kind) =
+        match projection {
+            FragmentManifestProjection::Binary(FragmentBinaryProjection::Inline { .. }) => {
+                return;
+            }
+            FragmentManifestProjection::Binary(FragmentBinaryProjection::Leased {
                 kind,
                 bit_len,
                 bit_start,
-                carrier,
-            }) = projection
-            {
-                let alias_result = (|| {
-                    let carrier_root = backing
-                        .resolve_reference(carrier)
-                        .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
-                    let FragmentBinaryProjection::Leased {
-                        lease_id,
-                        lease_word_offset,
-                        ..
-                    } = backing
-                        .binary_projection(carrier_root)
-                        .map_err(|_| FragmentBuildRejection::ManifestLocus)?
-                    else {
-                        return Err(FragmentBuildRejection::ManifestLocus);
-                    };
-                    let id = ManifestLeaseId::from_raw_for_fragment_join(lease_id);
-                    let entry = manifest
-                        .inner
-                        .lease(id)
-                        .ok_or(FragmentBuildRejection::ManifestLeaseId)?;
-                    let carrier_owner = entry.carrier();
-                    let metadata = entry.metadata();
-                    if entry.id().get() != lease_id
-                        || metadata.kind() != ExternalLeaseKind::Binary
-                        || metadata.owner_generation() != carrier_owner.owner_generation
-                        || metadata.segment().get() != carrier_root.segment() - 1
-                    {
-                        return Err(FragmentBuildRejection::ManifestMetadata);
-                    }
-                    if carrier_owner.segment.get() != carrier_root.segment()
-                        || carrier_owner.lease_word_offset.get() != lease_word_offset
-                    {
-                        return Err(FragmentBuildRejection::ManifestLocus);
-                    }
-                    let owner = carrier_owner
-                        .owner
-                        .binary_owner()
-                        .ok_or(FragmentBuildRejection::ManifestMetadata)?;
-                    validate_fragment_binary_window(owner, kind, bit_len, bit_start)
-                })();
-                if let Err(error) = alias_result {
-                    rejection = Some(error);
-                }
-                return Ok(());
-            }
-            let (
                 lease_id,
                 lease_word_offset,
-                expected_kind,
-                binary_window,
-                external_identity_kind,
-            ) = match projection {
-                FragmentManifestProjection::Binary(FragmentBinaryProjection::Inline { .. }) => {
-                    return Ok(());
-                }
-                FragmentManifestProjection::Binary(FragmentBinaryProjection::Leased {
-                    kind,
-                    bit_len,
-                    bit_start,
-                    lease_id,
-                    lease_word_offset,
-                }) => (
-                    lease_id,
-                    lease_word_offset,
-                    ExternalLeaseKind::Binary,
-                    Some((kind, bit_len, bit_start)),
-                    None,
-                ),
-                FragmentManifestProjection::Binary(FragmentBinaryProjection::Alias { .. }) => {
-                    unreachable!("binary aliases were validated without marking a manifest entry")
-                }
-                FragmentManifestProjection::Resource(projection) => (
-                    projection.lease_id,
-                    projection.lease_word_offset.get(),
-                    ExternalLeaseKind::Resource,
-                    None,
-                    None,
-                ),
-                FragmentManifestProjection::Magic(projection) => (
-                    projection.lease_id,
-                    projection.lease_word_offset.get(),
-                    ExternalLeaseKind::Magic,
-                    None,
-                    None,
-                ),
-                FragmentManifestProjection::ExternalIdentity(projection) => (
-                    projection.lease_id,
-                    projection.lease_word_offset.get(),
-                    ExternalLeaseKind::ExternalIdentity,
-                    None,
-                    Some(projection.kind),
-                ),
-                FragmentManifestProjection::PersistentMap(projection) => (
-                    projection.lease_id,
-                    projection.lease_word_offset.get(),
-                    ExternalLeaseKind::PersistentMap,
-                    None,
-                    None,
-                ),
-            };
-            let Some(index) = usize::try_from(lease_id.get() - 1).ok() else {
-                rejection = Some(FragmentBuildRejection::ManifestLeaseId);
-                return Ok(());
-            };
-            let Some(mark) = seen.get_mut(index) else {
-                rejection = Some(FragmentBuildRejection::ManifestLeaseId);
-                return Ok(());
-            };
-            if core::mem::replace(mark, true) {
-                rejection = Some(FragmentBuildRejection::ManifestDuplicateLease);
-                return Ok(());
+            }) => (
+                lease_id,
+                lease_word_offset,
+                ExternalLeaseKind::Binary,
+                Some((kind, bit_len, bit_start)),
+                None,
+            ),
+            FragmentManifestProjection::Binary(FragmentBinaryProjection::Alias { .. }) => {
+                unreachable!("binary aliases were validated without marking a manifest entry")
             }
-            let manifest_id = ManifestLeaseId::from_raw_for_fragment_join(lease_id);
-            let Some(entry) = manifest.inner.lease(manifest_id) else {
-                rejection = Some(FragmentBuildRejection::ManifestLeaseId);
-                return Ok(());
-            };
-            let carrier = entry.carrier();
-            let metadata = entry.metadata();
-            if entry.id().get() != lease_id
-                || metadata.kind() != expected_kind
-                || metadata.owner_generation() != carrier.owner_generation
-                || metadata.segment().get() != resolved.segment() - 1
-            {
-                rejection = Some(FragmentBuildRejection::ManifestMetadata);
-                return Ok(());
-            }
-            if carrier.segment.get() != resolved.segment()
-                || carrier.lease_word_offset.get() != lease_word_offset
-            {
-                rejection = Some(FragmentBuildRejection::ManifestLocus);
-                return Ok(());
-            }
-            match binary_window {
-                Some((kind, bit_len, bit_start)) => {
-                    let Some(owner) = carrier.owner.binary_owner() else {
-                        rejection = Some(FragmentBuildRejection::ManifestMetadata);
-                        return Ok(());
-                    };
-                    if let Err(error) =
-                        validate_fragment_binary_window(owner, kind, bit_len, bit_start)
-                    {
-                        rejection = Some(error);
-                    }
-                }
-                None => {
-                    let correct_owner = match expected_kind {
-                        ExternalLeaseKind::Resource => carrier.owner.resource_owner().is_some(),
-                        ExternalLeaseKind::Magic => {
-                            carrier.owner.magic_owner().is_some_and(|owner| {
-                                owner
-                                    .identity
-                                    .internal_domain()
-                                    .is_none_or(|source| source.same_vm(vm))
-                            })
-                        }
-                        ExternalLeaseKind::ExternalIdentity => carrier
-                            .owner
-                            .external_identity_owner()
-                            .is_some_and(|owner| {
-                                external_identity_kind == Some(owner.kind())
-                                    && match owner {
-                                        FragmentExternalIdentityOwner::Ref(identity) => identity
-                                            .internal_domain()
-                                            .is_none(),
-                                        FragmentExternalIdentityOwner::Port(identity) => identity
-                                            .internal_domain()
-                                            .is_none(),
-                                        FragmentExternalIdentityOwner::Pid(identity) => identity
-                                            .internal_domain()
-                                            .is_none(),
-                                    }
-                            }),
-                        ExternalLeaseKind::PersistentMap => carrier
-                            .owner
-                            .persistent_map_owner()
-                            .is_some_and(|owner| owner.belongs_to_vm(vm)),
-                        _ => false,
-                    };
-                    if !correct_owner {
-                        rejection = Some(FragmentBuildRejection::ManifestMetadata);
-                    }
-                }
-            }
-            Ok(())
-        })
-        .map_err(|_| FragmentBuildRejection::ManifestLocus)?;
-    if let Some(rejection) = rejection {
-        return Err(rejection);
+            FragmentManifestProjection::Resource(projection) => (
+                projection.lease_id,
+                projection.lease_word_offset.get(),
+                ExternalLeaseKind::Resource,
+                None,
+                None,
+            ),
+            FragmentManifestProjection::Magic(projection) => (
+                projection.lease_id,
+                projection.lease_word_offset.get(),
+                ExternalLeaseKind::Magic,
+                None,
+                None,
+            ),
+            FragmentManifestProjection::ExternalIdentity(projection) => (
+                projection.lease_id,
+                projection.lease_word_offset.get(),
+                ExternalLeaseKind::ExternalIdentity,
+                None,
+                Some(projection.kind),
+            ),
+            FragmentManifestProjection::PersistentMap(projection) => (
+                projection.lease_id,
+                projection.lease_word_offset.get(),
+                ExternalLeaseKind::PersistentMap,
+                None,
+                None,
+            ),
+        };
+    let Some(index) = usize::try_from(lease_id.get() - 1).ok() else {
+        *rejection = Some(FragmentBuildRejection::ManifestLeaseId);
+        return;
+    };
+    let Some(mark) = seen.get_mut(index) else {
+        *rejection = Some(FragmentBuildRejection::ManifestLeaseId);
+        return;
+    };
+    if core::mem::replace(mark, true) {
+        *rejection = Some(FragmentBuildRejection::ManifestDuplicateLease);
+        return;
     }
-    if seen.iter().any(|seen| !seen) {
-        return Err(FragmentBuildRejection::ManifestUnusedLease);
+    let manifest_id = ManifestLeaseId::from_raw_for_fragment_join(lease_id);
+    let Some(entry) = manifest.inner.lease(manifest_id) else {
+        *rejection = Some(FragmentBuildRejection::ManifestLeaseId);
+        return;
+    };
+    let carrier = entry.carrier();
+    let metadata = entry.metadata();
+    if entry.id().get() != lease_id
+        || metadata.kind() != expected_kind
+        || metadata.owner_generation() != carrier.owner_generation
+        || metadata.segment().get() != resolved.segment() - 1
+    {
+        *rejection = Some(FragmentBuildRejection::ManifestMetadata);
+        return;
     }
-    Ok(())
+    if carrier.segment.get() != resolved.segment()
+        || carrier.lease_word_offset.get() != lease_word_offset
+    {
+        *rejection = Some(FragmentBuildRejection::ManifestLocus);
+        return;
+    }
+    match binary_window {
+        Some((kind, bit_len, bit_start)) => {
+            let Some(owner) = carrier.owner.binary_owner() else {
+                *rejection = Some(FragmentBuildRejection::ManifestMetadata);
+                return;
+            };
+            if let Err(error) = validate_fragment_binary_window(owner, kind, bit_len, bit_start) {
+                *rejection = Some(error);
+            }
+        }
+        None => {
+            let correct_owner = match expected_kind {
+                ExternalLeaseKind::Resource => carrier.owner.resource_owner().is_some(),
+                ExternalLeaseKind::Magic => carrier.owner.magic_owner().is_some_and(|owner| {
+                    owner
+                        .identity
+                        .internal_domain()
+                        .is_none_or(|source| source.same_vm(vm))
+                }),
+                ExternalLeaseKind::ExternalIdentity => carrier
+                    .owner
+                    .external_identity_owner()
+                    .is_some_and(|owner| {
+                        external_identity_kind == Some(owner.kind())
+                            && match owner {
+                                FragmentExternalIdentityOwner::Ref(identity) => {
+                                    identity.internal_domain().is_none()
+                                }
+                                FragmentExternalIdentityOwner::Port(identity) => {
+                                    identity.internal_domain().is_none()
+                                }
+                                FragmentExternalIdentityOwner::Pid(identity) => {
+                                    identity.internal_domain().is_none()
+                                }
+                            }
+                    }),
+                ExternalLeaseKind::PersistentMap => carrier
+                    .owner
+                    .persistent_map_owner()
+                    .is_some_and(|owner| owner.belongs_to_vm(vm)),
+                _ => false,
+            };
+            if !correct_owner {
+                *rejection = Some(FragmentBuildRejection::ManifestMetadata);
+            }
+        }
+    }
+}
+
+impl FragmentLocalPreparationSession {
+    fn admit(&mut self) -> Result<LocalFragmentBuilding, FragmentBuildRejection> {
+        let FragmentLocalAccounting {
+            backing_requested_bytes,
+            backing_requested_allocations,
+            manifest_requested_bytes,
+            manifest_requested_allocations,
+            manifest_retained_binary_bytes,
+        } = self.accounting;
+        let admission_open = self
+            .0
+            .admission_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*admission_open {
+            return Err(FragmentBuildRejection::DomainClosed);
+        }
+        let generation = match self.domain.0.vm.mint_fragment_generation() {
+            Ok(generation) => FragmentOwnerGeneration(generation),
+            Err(FragmentGenerationMintError::Terminal) => {
+                return Err(FragmentBuildRejection::VmTerminal);
+            }
+            Err(FragmentGenerationMintError::Exhausted) => {
+                return Err(FragmentBuildRejection::GenerationExhausted);
+            }
+        };
+        if !try_add(
+            &self.domain.0.counters.live_backing_requested_allocations,
+            backing_requested_allocations,
+        ) {
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        if !try_add(
+            &self.domain.0.counters.live_backing_requested_bytes,
+            backing_requested_bytes,
+        ) {
+            subtract(
+                &self.domain.0.counters.live_backing_requested_allocations,
+                backing_requested_allocations,
+                "Fragment backing allocation rollback",
+            );
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        if !try_add(
+            &self.domain.0.counters.live_manifest_requested_allocations,
+            manifest_requested_allocations,
+        ) {
+            subtract(
+                &self.domain.0.counters.live_backing_requested_bytes,
+                backing_requested_bytes,
+                "Fragment backing byte rollback",
+            );
+            subtract(
+                &self.domain.0.counters.live_backing_requested_allocations,
+                backing_requested_allocations,
+                "Fragment backing allocation rollback",
+            );
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        if !try_add(
+            &self.domain.0.counters.live_manifest_requested_bytes,
+            manifest_requested_bytes,
+        ) {
+            subtract(
+                &self.domain.0.counters.live_manifest_requested_allocations,
+                manifest_requested_allocations,
+                "Fragment manifest allocation rollback",
+            );
+            subtract(
+                &self.domain.0.counters.live_backing_requested_bytes,
+                backing_requested_bytes,
+                "Fragment backing byte rollback",
+            );
+            subtract(
+                &self.domain.0.counters.live_backing_requested_allocations,
+                backing_requested_allocations,
+                "Fragment backing allocation rollback",
+            );
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        if !try_add(
+            &self.domain.0.counters.live_manifest_retained_binary_bytes,
+            manifest_retained_binary_bytes,
+        ) {
+            subtract(
+                &self.domain.0.counters.live_manifest_requested_bytes,
+                manifest_requested_bytes,
+                "Fragment manifest byte rollback",
+            );
+            subtract(
+                &self.domain.0.counters.live_manifest_requested_allocations,
+                manifest_requested_allocations,
+                "Fragment manifest allocation rollback",
+            );
+            subtract(
+                &self.domain.0.counters.live_backing_requested_bytes,
+                backing_requested_bytes,
+                "Fragment backing byte rollback",
+            );
+            subtract(
+                &self.domain.0.counters.live_backing_requested_allocations,
+                backing_requested_allocations,
+                "Fragment backing allocation rollback",
+            );
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        increment(
+            &self.domain.0.counters.live_registrations,
+            "Fragment registration",
+        );
+        #[cfg(any(test, feature = "test-observability"))]
+        increment(&self.domain.0.counters.builds, "Fragment build");
+        drop(admission_open);
+
+        let root_group = RootGroup::mint(
+            &self.domain,
+            generation,
+            self.roots.take().expect("qualified roots are retained"),
+        );
+        let fragment_storage = self.storage.take().expect("qualified storage is retained");
+        let manifest = self
+            .manifest
+            .take()
+            .expect("qualified manifest is retained");
+        let registration = FragmentRegistration {
+            domain: self.domain.clone(),
+            backing_requested_bytes,
+            backing_requested_allocations,
+            manifest_requested_bytes,
+            manifest_requested_allocations,
+            manifest_retained_binary_bytes,
+        };
+        let building = LocalFragmentBuilding {
+            backing: SealedFragmentBacking {
+                fragment_storage,
+                root_group,
+                manifest: Some(manifest),
+                module_literal_map_lineage: None,
+                detached_module_literal_origins: Box::<[DetachedModuleLiteralOrigin]>::default()
+                    .into(),
+                activated_module_literal_origin: None,
+                registration,
+            },
+            _thread_bound: PhantomData,
+        };
+        self.phase = FragmentLocalPreparationPhase::Complete;
+        #[cfg(test)]
+        // The unpublished owner now holds the manifest, structural storage,
+        // and live registration. Unwind here exercises their real Drop chain.
+        inject_post_join_lifecycle_fault();
+        Ok(building)
+    }
 }
 
 fn validate_fragment_binary_window(
@@ -1405,10 +2027,6 @@ impl RootGroup {
 
     fn generation(&self) -> FragmentOwnerGeneration {
         self.generation
-    }
-
-    fn retained_requested_allocations(&self) -> u64 {
-        self.roots.retained_requested_allocations()
     }
 
     fn root_id(&self, index: usize) -> Option<RootId> {
@@ -1953,112 +2571,35 @@ impl FragmentVmDomain {
             .map_err(FragmentBuildRejection::ManifestDomain)
     }
 
+    pub(super) fn start_region_set_detach_manifest(
+        &self,
+        entries: impl Into<FragmentBox<RegionSetDetachBinaryManifestEntry>>,
+    ) -> FragmentDetachManifestPreparation {
+        let entries = entries.into();
+        let allocator = entries.allocator();
+        FragmentDetachManifestPreparation {
+            domain: self.clone(),
+            entries: entries.into_vec().into_iter(),
+            allocator,
+            builder: None,
+            pending_entry: None,
+            failed_carrier: None,
+            ordinal: 0,
+            phase: FragmentDetachManifestPhase::Begin,
+        }
+    }
+
     pub(super) fn region_set_detach_manifest(
         &self,
         entries: impl Into<FragmentBox<RegionSetDetachBinaryManifestEntry>>,
     ) -> Result<LocalFragmentManifest, FragmentBuildRejection> {
-        let entries = entries.into();
-        let admission_open = self
-            .0
-            .admission_open
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*admission_open {
-            return Err(FragmentBuildRejection::DomainClosed);
-        }
-        if !self.0.vm.accepts_fragment_publication() {
-            return Err(FragmentBuildRejection::VmTerminal);
-        }
-        let mut builder = self
-            .0
-            .manifest
-            .begin_manifest_in::<FragmentLeaseCarrier>(entries.allocator())
-            .map_err(FragmentBuildRejection::ManifestDomain)?;
-        for (ordinal, entry) in entries.into_vec().into_iter().enumerate() {
-            let owner_generation = self
-                .0
-                .vm
-                .mint_fragment_generation()
-                .map(ExternalOwnerGeneration::new)
-                .map_err(|error| match error {
-                    FragmentGenerationMintError::Terminal => FragmentBuildRejection::VmTerminal,
-                    FragmentGenerationMintError::Exhausted => {
-                        FragmentBuildRejection::GenerationExhausted
-                    }
-                })?;
-            let mut owner = entry.owner;
-            let kind = match &mut owner {
-                FragmentLeaseOwner::Binary(_) => ExternalLeaseKind::Binary,
-                FragmentLeaseOwner::Resource(carriers) => {
-                    assert_eq!(
-                        carriers.len(),
-                        1,
-                        "one Resource locus owns one manifest entry"
-                    );
-                    ExternalLeaseKind::Resource
-                }
-                FragmentLeaseOwner::Magic(carriers) => {
-                    assert_eq!(
-                        carriers.len(),
-                        1,
-                        "one MagicRef locus owns one manifest entry"
-                    );
-                    for carrier in carriers.iter_mut() {
-                        carrier.identity = carrier
-                            .identity
-                            .retained_in(&self.0.vm)
-                            .map_err(|_| FragmentBuildRejection::ManifestStorage)?;
-                    }
-                    ExternalLeaseKind::Magic
-                }
-                FragmentLeaseOwner::ExternalIdentity(carriers) => {
-                    assert_eq!(
-                        carriers.len(),
-                        1,
-                        "one external identity locus owns one manifest entry"
-                    );
-                    for carrier in carriers.iter_mut() {
-                        *carrier = carrier.clone_exact().retained_in(&self.0.vm)?;
-                    }
-                    ExternalLeaseKind::ExternalIdentity
-                }
-                FragmentLeaseOwner::PersistentMap(_) | FragmentLeaseOwner::DetachedMapHead(_) => {
-                    ExternalLeaseKind::PersistentMap
-                }
-            };
-            let owner = ContainedFragmentLeaseOwner(Some(owner));
-            let carrier = FragmentLeaseCarrier {
-                owner,
-                owner_generation,
-                segment: entry.segment,
-                lease_word_offset: entry.lease_word_offset,
-            };
-            let metadata = ManifestLeaseMetadata::new(
-                kind,
-                owner_generation,
-                ManifestSegment::new(entry.segment.get() - 1),
-            );
-            let id = builder.acquire(metadata, carrier).map_err(|failure| {
-                let reason = match failure.reason() {
-                    ManifestAcquireFailure::EntryLimit | ManifestAcquireFailure::Storage => {
-                        FragmentBuildRejection::ManifestStorage
-                    }
-                };
-                drop(failure.into_carrier());
-                reason
-            })?;
-            let expected = u32::try_from(ordinal)
-                .ok()
-                .and_then(|ordinal| ordinal.checked_add(1))
-                .and_then(NonZeroU32::new)
-                .ok_or(FragmentBuildRejection::ManifestStorage)?;
-            if id.get() != expected {
-                return Err(FragmentBuildRejection::ManifestStorage);
+        let mut preparation = self.start_region_set_detach_manifest(entries);
+        loop {
+            match preparation.advance(usize::MAX).result? {
+                FragmentDetachManifestProgress::Pending => {}
+                FragmentDetachManifestProgress::Ready(manifest) => return Ok(manifest),
             }
         }
-        Ok(LocalFragmentManifest {
-            inner: builder.seal(),
-        })
     }
 
     pub(super) fn module_literal_manifest(
@@ -2393,187 +2934,47 @@ impl FragmentVmDomain {
         proof: ValidatedFragmentStorageProof,
         manifest: LocalFragmentManifest,
     ) -> Result<LocalFragmentBuilding, FragmentBuildRejection> {
-        if !manifest.domain().same_domain(&self.0.manifest) {
-            manifest.retire();
-            return Err(FragmentBuildRejection::ManifestDomainMismatch);
-        }
-        let backing_parts = match proof.into_fragment_backing() {
-            Ok(parts) => parts,
-            Err(error) => {
-                manifest.retire();
-                return Err(FragmentBuildRejection::Backing(error));
+        let mut preparation = self.start_local(proof, manifest);
+        loop {
+            if let Some(building) = preparation.advance(usize::MAX).result? {
+                return Ok(building);
             }
-        };
-        let Some(backing_report) = backing_parts.retained_backing_report() else {
-            manifest.retire();
-            return Err(FragmentBuildRejection::AccountingOverflow);
-        };
-        let backing_requested_bytes = backing_report.requested_bytes();
-        let backing_requested_allocations = backing_report.requested_allocations();
-        let Some((manifest_requested_bytes, manifest_requested_allocations)) =
-            manifest.retained_storage_report()
-        else {
-            manifest.retire();
-            return Err(FragmentBuildRejection::AccountingOverflow);
-        };
-        let Some(manifest_retained_binary_bytes) = manifest.retained_binary_charge() else {
-            manifest.retire();
-            return Err(FragmentBuildRejection::AccountingOverflow);
-        };
-        if backing_requested_bytes
-            .checked_add(manifest_requested_bytes)
-            .is_none()
-        {
-            manifest.retire();
-            return Err(FragmentBuildRejection::AccountingOverflow);
         }
-        if backing_requested_allocations
-            .checked_add(manifest_requested_allocations)
-            .is_none()
-        {
-            manifest.retire();
-            return Err(FragmentBuildRejection::AccountingOverflow);
-        }
-        let (fragment_storage, roots) = backing_parts.into_parts();
-        if let Err(rejection) = validate_fragment_manifest(&fragment_storage, &manifest, &self.0.vm)
-        {
-            manifest.retire();
-            return Err(rejection);
-        }
+    }
 
-        let admission_open = self
-            .0
-            .admission_open
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*admission_open {
-            manifest.retire();
-            return Err(FragmentBuildRejection::DomainClosed);
-        }
-        let generation = match self.0.vm.mint_fragment_generation() {
-            Ok(generation) => FragmentOwnerGeneration(generation),
-            Err(FragmentGenerationMintError::Terminal) => {
-                manifest.retire();
-                return Err(FragmentBuildRejection::VmTerminal);
-            }
-            Err(FragmentGenerationMintError::Exhausted) => {
-                manifest.retire();
-                return Err(FragmentBuildRejection::GenerationExhausted);
-            }
-        };
-        let root_group = RootGroup::mint(self, generation, roots);
-        if !try_add(
-            &self.0.counters.live_backing_requested_allocations,
-            backing_requested_allocations,
-        ) {
-            manifest.retire();
-            return Err(FragmentBuildRejection::AccountingOverflow);
-        }
-        if !try_add(
-            &self.0.counters.live_backing_requested_bytes,
-            backing_requested_bytes,
-        ) {
-            subtract(
-                &self.0.counters.live_backing_requested_allocations,
-                backing_requested_allocations,
-                "Fragment backing allocation rollback",
-            );
-            manifest.retire();
-            return Err(FragmentBuildRejection::AccountingOverflow);
-        }
-        if !try_add(
-            &self.0.counters.live_manifest_requested_allocations,
-            manifest_requested_allocations,
-        ) {
-            subtract(
-                &self.0.counters.live_backing_requested_bytes,
-                backing_requested_bytes,
-                "Fragment backing byte rollback",
-            );
-            subtract(
-                &self.0.counters.live_backing_requested_allocations,
-                backing_requested_allocations,
-                "Fragment backing allocation rollback",
-            );
-            manifest.retire();
-            return Err(FragmentBuildRejection::AccountingOverflow);
-        }
-        if !try_add(
-            &self.0.counters.live_manifest_requested_bytes,
-            manifest_requested_bytes,
-        ) {
-            subtract(
-                &self.0.counters.live_manifest_requested_allocations,
-                manifest_requested_allocations,
-                "Fragment manifest allocation rollback",
-            );
-            subtract(
-                &self.0.counters.live_backing_requested_bytes,
-                backing_requested_bytes,
-                "Fragment backing byte rollback",
-            );
-            subtract(
-                &self.0.counters.live_backing_requested_allocations,
-                backing_requested_allocations,
-                "Fragment backing allocation rollback",
-            );
-            manifest.retire();
-            return Err(FragmentBuildRejection::AccountingOverflow);
-        }
-        if !try_add(
-            &self.0.counters.live_manifest_retained_binary_bytes,
-            manifest_retained_binary_bytes,
-        ) {
-            subtract(
-                &self.0.counters.live_manifest_requested_bytes,
-                manifest_requested_bytes,
-                "Fragment manifest byte rollback",
-            );
-            subtract(
-                &self.0.counters.live_manifest_requested_allocations,
-                manifest_requested_allocations,
-                "Fragment manifest allocation rollback",
-            );
-            subtract(
-                &self.0.counters.live_backing_requested_bytes,
-                backing_requested_bytes,
-                "Fragment backing byte rollback",
-            );
-            subtract(
-                &self.0.counters.live_backing_requested_allocations,
-                backing_requested_allocations,
-                "Fragment backing allocation rollback",
-            );
-            manifest.retire();
-            return Err(FragmentBuildRejection::AccountingOverflow);
-        }
-        increment(&self.0.counters.live_registrations, "Fragment registration");
-        #[cfg(any(test, feature = "test-observability"))]
-        increment(&self.0.counters.builds, "Fragment build");
-        drop(admission_open);
+    pub(super) fn start_local(
+        &self,
+        proof: ValidatedFragmentStorageProof,
+        manifest: LocalFragmentManifest,
+    ) -> FragmentLocalPreparationSession {
+        self.local_preparation(Some(proof.start_fragment_backing()), None, manifest)
+    }
 
-        let registration = FragmentRegistration {
+    pub(super) fn start_local_from_parts(
+        &self,
+        parts: super::structural_fragment::FragmentProofParts,
+        manifest: LocalFragmentManifest,
+    ) -> FragmentLocalPreparationSession {
+        self.local_preparation(None, Some(parts), manifest)
+    }
+
+    fn local_preparation(
+        &self,
+        backing: Option<super::structural_fragment::FragmentBackingPreparationSession>,
+        parts: Option<super::structural_fragment::FragmentProofParts>,
+        manifest: LocalFragmentManifest,
+    ) -> FragmentLocalPreparationSession {
+        FragmentLocalPreparationSession {
             domain: self.clone(),
-            backing_requested_bytes,
-        };
-        let building = LocalFragmentBuilding {
-            backing: SealedFragmentBacking {
-                fragment_storage,
-                root_group,
-                manifest: Some(manifest),
-                module_literal_map_lineage: None,
-                detached_module_literal_origins: Box::<[DetachedModuleLiteralOrigin]>::default()
-                    .into(),
-                activated_module_literal_origin: None,
-                registration,
-            },
-            _thread_bound: PhantomData,
-        };
-        #[cfg(test)]
-        // The unpublished owner now holds the manifest, structural storage,
-        // and live registration. Unwind here exercises their real Drop chain.
-        inject_post_join_lifecycle_fault();
-        Ok(building)
+            backing,
+            parts,
+            manifest: Some(manifest),
+            storage: None,
+            roots: None,
+            validation: None,
+            accounting: FragmentLocalAccounting::default(),
+            phase: FragmentLocalPreparationPhase::Domain,
+        }
     }
 
     #[cfg(any(test, feature = "test-observability"))]
@@ -2792,16 +3193,14 @@ impl fmt::Debug for FragmentVmOwner {
 struct FragmentRegistration {
     domain: FragmentVmDomain,
     backing_requested_bytes: u64,
+    backing_requested_allocations: u64,
+    manifest_requested_bytes: u64,
+    manifest_requested_allocations: u64,
+    manifest_retained_binary_bytes: u64,
 }
 
 impl FragmentRegistration {
-    fn retire(
-        &mut self,
-        backing_requested_allocations: u64,
-        manifest_requested_bytes: u64,
-        manifest_requested_allocations: u64,
-        manifest_retained_binary_bytes: u64,
-    ) {
+    fn retire(&mut self) {
         let counters = &self.domain.0.counters;
         subtract(
             &counters.live_backing_requested_bytes,
@@ -2810,22 +3209,22 @@ impl FragmentRegistration {
         );
         subtract(
             &counters.live_backing_requested_allocations,
-            backing_requested_allocations,
+            self.backing_requested_allocations,
             "Fragment backing allocation accounting",
         );
         subtract(
             &counters.live_manifest_requested_bytes,
-            manifest_requested_bytes,
+            self.manifest_requested_bytes,
             "Fragment manifest byte accounting",
         );
         subtract(
             &counters.live_manifest_requested_allocations,
-            manifest_requested_allocations,
+            self.manifest_requested_allocations,
             "Fragment manifest allocation accounting",
         );
         subtract(
             &counters.live_manifest_retained_binary_bytes,
-            manifest_retained_binary_bytes,
+            self.manifest_retained_binary_bytes,
             "Fragment manifest binary charge accounting",
         );
         subtract(&counters.live_registrations, 1, "Fragment registration");
@@ -2889,40 +3288,16 @@ impl SealedFragmentBacking {
     }
 
     pub(super) fn retained_requested_bytes(&self) -> u64 {
-        let manifest_requested_bytes = self
-            .manifest
-            .as_ref()
-            .and_then(LocalFragmentManifest::retained_storage_report)
-            .map(|report| report.0)
-            .expect("registered Fragment manifest accounting remains representable");
         self.registration
             .backing_requested_bytes
-            .checked_add(manifest_requested_bytes)
+            .checked_add(self.registration.manifest_requested_bytes)
             .expect("registered Fragment total byte accounting was preflighted")
     }
 
     pub(super) fn retained_requested_allocations(&self) -> u64 {
-        let manifest_requested_allocations = self
-            .manifest
-            .as_ref()
-            .and_then(LocalFragmentManifest::retained_storage_report)
-            .map(|report| report.1)
-            .expect("registered Fragment manifest accounting remains representable");
-        self.fragment_storage
-            .retained_requested_allocations()
-            .checked_add(self.root_group.retained_requested_allocations())
-            .and_then(|total| {
-                total.checked_add(
-                    self.module_literal_map_lineage
-                        .as_ref()
-                        .map(|lineage| lineage[0].retained_requested_allocations())
-                        .unwrap_or(0),
-                )
-            })
-            .and_then(|total| {
-                total.checked_add(u64::from(!self.detached_module_literal_origins.is_empty()))
-            })
-            .and_then(|total| total.checked_add(manifest_requested_allocations))
+        self.registration
+            .backing_requested_allocations
+            .checked_add(self.registration.manifest_requested_allocations)
             .expect("registered Fragment total allocation accounting was preflighted")
     }
 
@@ -3255,38 +3630,7 @@ impl SealedFragmentBacking {
 
 impl Drop for SealedFragmentBacking {
     fn drop(&mut self) {
-        let backing_requested_allocations = self
-            .fragment_storage
-            .retained_requested_allocations()
-            .checked_add(self.root_group.retained_requested_allocations())
-            .and_then(|total| {
-                total.checked_add(
-                    self.module_literal_map_lineage
-                        .as_ref()
-                        .map(|lineage| lineage[0].retained_requested_allocations())
-                        .unwrap_or(0),
-                )
-            })
-            .and_then(|total| {
-                total.checked_add(u64::from(!self.detached_module_literal_origins.is_empty()))
-            })
-            .expect("registered Fragment backing allocation accounting remains exact");
-        let manifest = self
-            .manifest
-            .as_ref()
-            .expect("live Fragment backing owns its manifest");
-        let (manifest_requested_bytes, manifest_requested_allocations) = manifest
-            .retained_storage_report()
-            .expect("registered Fragment manifest accounting remains representable");
-        let manifest_retained_binary_bytes = manifest
-            .retained_binary_charge()
-            .expect("registered Fragment retained binary charge remains representable");
-        self.registration.retire(
-            backing_requested_allocations,
-            manifest_requested_bytes,
-            manifest_requested_allocations,
-            manifest_retained_binary_bytes,
-        );
+        self.registration.retire();
         self.manifest
             .take()
             .expect("live Fragment backing owns its manifest")
@@ -3369,6 +3713,12 @@ impl LocalFragmentBuilding {
         else {
             return Err(FragmentBuildRejection::AccountingOverflow);
         };
+        let total_requested_allocations = self
+            .backing
+            .registration
+            .backing_requested_allocations
+            .checked_add(requested_allocations)
+            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
         let counters = &self.backing.registration.domain.0.counters;
         if !try_add(
             &counters.live_backing_requested_allocations,
@@ -3385,6 +3735,7 @@ impl LocalFragmentBuilding {
             return Err(FragmentBuildRejection::AccountingOverflow);
         }
         self.backing.registration.backing_requested_bytes = total_requested_bytes;
+        self.backing.registration.backing_requested_allocations = total_requested_allocations;
         self.backing.module_literal_map_lineage = Some(lineage);
         Ok(self)
     }
@@ -3563,6 +3914,16 @@ pub enum OwnedTermResourceProjectionRejection {
 #[must_use = "an owned-term cohort must install or retire"]
 pub struct OwnedTermCohort {
     terms: Box<[OwnedTerm]>,
+}
+
+/// Incremental one-backing admission for a preallocated ordered cohort.
+#[doc(hidden)]
+#[must_use = "finish or retire the owned-term cohort preparation"]
+pub struct OwnedTermCohortPreparation {
+    terms: Vec<OwnedTerm>,
+    cursor: usize,
+    backing: Option<SharedImmutableFragment>,
+    persistent_map: Option<PersistentNestedStoreIdentity>,
 }
 
 /// Allocation-free consuming iteration over one validated owned-term cohort.
@@ -3882,6 +4243,17 @@ pub struct OwnedTermRootGroup {
     roots: SharedFragmentRootGroup,
 }
 
+/// Cooperative publication of every owned root in one shared Fragment.
+#[doc(hidden)]
+#[must_use = "finish or retire the owned-root publication preparation"]
+pub struct OwnedTermRootGroupPreparation {
+    fragment: SharedImmutableFragment,
+    roots: Vec<SharedFragmentRoot>,
+    root_count: usize,
+    cursor: usize,
+    published: bool,
+}
+
 /// Allocation-free consuming iterator over a complete owned-term root group.
 #[doc(hidden)]
 pub struct OwnedTermIter {
@@ -3936,6 +4308,73 @@ impl fmt::Debug for OwnedTermCohort {
             .debug_struct("OwnedTermCohort")
             .field("len", &self.terms.len())
             .finish_non_exhaustive()
+    }
+}
+
+impl OwnedTermCohortPreparation {
+    /// Admit one role against the cohort's single-backing law.
+    pub fn advance_one(&mut self) -> Result<bool, OwnedTermCohortRejection> {
+        if self.cursor == self.terms.len() {
+            return Ok(true);
+        }
+        let source = match &self.terms[self.cursor].storage {
+            OwnedTermStorage::Inline(_) => None,
+            OwnedTermStorage::FragmentRoot(root) => Some((Some(root.fragment.clone()), None)),
+            OwnedTermStorage::PersistentTermValue(source) => {
+                Some((Some(source.root.fragment.clone()), None))
+            }
+            OwnedTermStorage::PersistentMap(edge) => Some((None, Some(edge.identity()))),
+        };
+        match source {
+            Some((Some(fragment), None)) => {
+                if self.persistent_map.is_some() {
+                    return Err(OwnedTermCohortRejection::MultipleFragmentBackings);
+                }
+                if let Some(expected) = &self.backing {
+                    if !Arc::ptr_eq(&expected.backing, &fragment.backing) {
+                        return Err(OwnedTermCohortRejection::MultipleFragmentBackings);
+                    }
+                } else {
+                    self.backing = Some(fragment);
+                }
+            }
+            Some((None, Some(identity))) => {
+                if self.backing.is_some()
+                    || self
+                        .persistent_map
+                        .is_some_and(|expected| expected != identity)
+                {
+                    return Err(OwnedTermCohortRejection::MultipleFragmentBackings);
+                }
+                self.persistent_map = Some(identity);
+            }
+            None => {}
+            _ => return Err(OwnedTermCohortRejection::MultipleFragmentBackings),
+        }
+        self.cursor += 1;
+        Ok(self.cursor == self.terms.len())
+    }
+
+    /// Adopt the completed vector without allocating.
+    #[must_use]
+    pub fn finish(self) -> Option<OwnedTermCohort> {
+        (self.cursor == self.terms.len() && self.terms.capacity() == self.terms.len()).then(|| {
+            OwnedTermCohort {
+                terms: self.terms.into_boxed_slice(),
+            }
+        })
+    }
+
+    /// Number of ordered roles in the admitted cohort.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.terms.len()
+    }
+
+    /// Number of roles already checked against the single-backing law.
+    #[must_use]
+    pub const fn validated_len(&self) -> usize {
+        self.cursor
     }
 }
 
@@ -3998,15 +4437,29 @@ impl OwnedTermCohort {
     /// preflight every destination cohort before detaching a source graph.
     #[doc(hidden)]
     pub fn from_preallocated(terms: Vec<OwnedTerm>) -> Result<Self, OwnedTermCohortRejection> {
+        let mut preparation = Self::prepare_preallocated(terms)?;
+        while !preparation.advance_one()? {}
+        Ok(preparation
+            .finish()
+            .expect("the synchronous drain admits every preallocated cohort role"))
+    }
+
+    /// Begin one-backing validation over exact, already reserved storage.
+    #[doc(hidden)]
+    pub fn prepare_preallocated(
+        terms: Vec<OwnedTerm>,
+    ) -> Result<OwnedTermCohortPreparation, OwnedTermCohortRejection> {
         if terms.is_empty() {
             return Err(OwnedTermCohortRejection::Empty);
         }
         if terms.capacity() != terms.len() {
             return Err(OwnedTermCohortRejection::Storage);
         }
-        Self::validate_one_backing(&terms)?;
-        Ok(Self {
-            terms: terms.into_boxed_slice(),
+        Ok(OwnedTermCohortPreparation {
+            terms,
+            cursor: 0,
+            backing: None,
+            persistent_map: None,
         })
     }
 
@@ -5371,6 +5824,85 @@ impl OwnedTermRootGroup {
     }
 }
 
+impl OwnedTermRootGroupPreparation {
+    /// Publish one root capability, returning whether the batch is complete.
+    ///
+    /// The exact vector capacity and shared Fragment authority were admitted
+    /// when the preparation was created. This step performs no allocation.
+    pub fn advance_one(&mut self) -> Result<bool, SharedRootPublicationRejection> {
+        if self.cursor < self.root_count {
+            let index = self.cursor;
+            let root = self
+                .fragment
+                .backing
+                .root_id(index)
+                .ok_or(SharedRootPublicationRejection::InvalidRoot)?;
+            self.fragment
+                .backing
+                .resolve_root(&root)
+                .map_err(|_| SharedRootPublicationRejection::InvalidRoot)?;
+            self.roots.push(SharedFragmentRoot {
+                fragment: self.fragment.clone(),
+                root,
+            });
+            self.cursor += 1;
+            #[cfg(any(test, feature = "test-observability"))]
+            if inject_shared_root_publication_fault(self.roots.len()) {
+                return Err(SharedRootPublicationRejection::FaultInjected);
+            }
+        }
+        if self.cursor != self.root_count {
+            return Ok(false);
+        }
+        if self.published {
+            return Ok(true);
+        }
+        #[cfg(any(test, feature = "test-observability"))]
+        {
+            let root_count = u64::try_from(self.root_count)
+                .map_err(|_| SharedRootPublicationRejection::AccountingOverflow)?;
+            let counters = &self.fragment.backing.domain().0.counters;
+            if !try_add(&counters.shared_root_capabilities, root_count) {
+                return Err(SharedRootPublicationRejection::AccountingOverflow);
+            }
+            if !try_add(&counters.shared_root_publications, 1) {
+                subtract(
+                    &counters.shared_root_capabilities,
+                    root_count,
+                    "shared Fragment root-capability accounting rollback",
+                );
+                return Err(SharedRootPublicationRejection::AccountingOverflow);
+            }
+        }
+        self.published = true;
+        Ok(true)
+    }
+
+    /// Adopt the completed capability vector as an owned root group.
+    #[must_use]
+    pub fn finish(self) -> Option<OwnedTermRootGroup> {
+        if !self.published || self.cursor != self.root_count || self.roots.len() != self.root_count
+        {
+            return None;
+        }
+        Some(OwnedTermRootGroup {
+            roots: SharedFragmentRootGroup { roots: self.roots },
+        })
+    }
+
+    /// Number of exported root capabilities admitted by this preparation.
+    #[must_use]
+    pub const fn root_count(&self) -> usize {
+        self.root_count
+    }
+
+    /// Number of root capabilities already resolved and seated.
+    #[must_use]
+    pub const fn prepared_root_count(&self) -> usize {
+        self.cursor
+    }
+}
+
 impl Iterator for OwnedTermIter {
     type Item = OwnedTerm;
 
@@ -5506,6 +6038,196 @@ impl SelectedUniqueFragmentRootBatch {
     }
 }
 
+struct DetachedOriginsValidation {
+    entries: Option<FragmentBox<DetachedModuleLiteralOrigin>>,
+    next: usize,
+    previous: Option<u64>,
+    checked_owner: bool,
+    complete: bool,
+}
+
+pub(super) struct FragmentDetachedOriginsPreparationSession {
+    storage: FragmentDetachedOriginsPreparationStorage,
+    _thread_bound: PhantomData<Rc<()>>,
+}
+
+/// Inert unique custody of the original registered backing and unpublished
+/// origin evidence. Only a seated session can validate or install it.
+pub(super) struct FragmentDetachedOriginsPreparationStorage {
+    backing: Option<SealedFragmentBacking>,
+    validation: DetachedOriginsValidation,
+}
+
+pub(super) struct FragmentDetachedOriginsPreparationStep {
+    pub(super) work_performed: usize,
+    pub(super) result: Result<FragmentDetachedOriginsPreparationProgress, FragmentBuildRejection>,
+}
+
+pub(super) enum FragmentDetachedOriginsPreparationProgress {
+    Pending,
+    Ready,
+}
+
+impl FragmentDetachedOriginsPreparationSession {
+    pub(super) fn into_storage(self) -> FragmentDetachedOriginsPreparationStorage {
+        self.storage
+    }
+
+    pub(super) fn from_storage(storage: FragmentDetachedOriginsPreparationStorage) -> Self {
+        Self {
+            storage,
+            _thread_bound: PhantomData,
+        }
+    }
+
+    pub(super) fn advance(&mut self, budget: usize) -> FragmentDetachedOriginsPreparationStep {
+        let mut work_performed = 0;
+        while work_performed < budget {
+            work_performed += 1;
+            match self.storage.validation.advance_one(
+                self.storage
+                    .backing
+                    .as_mut()
+                    .expect("origin installation retains unique backing"),
+            ) {
+                Ok(false) => {}
+                Ok(true) => {
+                    return FragmentDetachedOriginsPreparationStep {
+                        work_performed,
+                        result: Ok(FragmentDetachedOriginsPreparationProgress::Ready),
+                    };
+                }
+                Err(error) => {
+                    return FragmentDetachedOriginsPreparationStep {
+                        work_performed,
+                        result: Err(error),
+                    };
+                }
+            }
+        }
+        FragmentDetachedOriginsPreparationStep {
+            work_performed,
+            result: Ok(FragmentDetachedOriginsPreparationProgress::Pending),
+        }
+    }
+
+    pub(super) fn take_ready(&mut self) -> SealedUniqueFragment {
+        assert!(
+            self.storage.validation.complete,
+            "origin evidence is installed"
+        );
+        SealedUniqueFragment {
+            backing: self
+                .storage
+                .backing
+                .take()
+                .expect("completed origin installation retains unique backing"),
+        }
+    }
+}
+
+impl DetachedOriginsValidation {
+    fn new(entries: FragmentBox<DetachedModuleLiteralOrigin>) -> Self {
+        Self {
+            entries: Some(entries),
+            next: 0,
+            previous: None,
+            checked_owner: false,
+            complete: false,
+        }
+    }
+
+    fn advance_one(
+        &mut self,
+        backing: &mut SealedFragmentBacking,
+    ) -> Result<bool, FragmentBuildRejection> {
+        if self.complete {
+            return Ok(true);
+        }
+        let entries = self
+            .entries
+            .as_ref()
+            .expect("unpublished origins are retained");
+        if !self.checked_owner {
+            if !backing.detached_module_literal_origins.is_empty()
+                || backing.activated_module_literal_origin.is_some()
+            {
+                return Err(FragmentBuildRejection::ManifestMetadata);
+            }
+            self.checked_owner = true;
+            return Ok(false);
+        }
+        if let Some(entry) = entries.get(self.next) {
+            if !entry.origin.belongs_to_vm(backing.vm()) {
+                return Err(FragmentBuildRejection::ManifestMetadata);
+            }
+            backing
+                .fragment_storage
+                .resolve_location(entry.detached_root)
+                .ok_or(FragmentBuildRejection::ManifestLocus)?;
+            // The detach writer emits one origin per destination object in
+            // increasing destination order. Verify that contract directly;
+            // sorting would conceal an unbounded normalization tail.
+            let selector = entry.detached_root.same_backing_selector();
+            if self.previous.is_some_and(|previous| previous >= selector) {
+                return Err(FragmentBuildRejection::ManifestMetadata);
+            }
+            self.previous = Some(selector);
+            self.next += 1;
+            return Ok(false);
+        }
+        let requested_bytes = entries
+            .len()
+            .checked_mul(core::mem::size_of::<DetachedModuleLiteralOrigin>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+        let requested_allocations = u64::from(!entries.is_empty());
+        backing
+            .manifest
+            .as_ref()
+            .ok_or(FragmentBuildRejection::ManifestMetadata)?;
+        let total_bytes = backing
+            .registration
+            .backing_requested_bytes
+            .checked_add(requested_bytes)
+            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+        total_bytes
+            .checked_add(backing.registration.manifest_requested_bytes)
+            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+        let total_allocations = backing
+            .registration
+            .backing_requested_allocations
+            .checked_add(requested_allocations)
+            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+        total_allocations
+            .checked_add(backing.registration.manifest_requested_allocations)
+            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
+        let counters = &backing.registration.domain.0.counters;
+        if !try_add(
+            &counters.live_backing_requested_allocations,
+            requested_allocations,
+        ) {
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        if !try_add(&counters.live_backing_requested_bytes, requested_bytes) {
+            subtract(
+                &counters.live_backing_requested_allocations,
+                requested_allocations,
+                "detached literal origin allocation rollback",
+            );
+            return Err(FragmentBuildRejection::AccountingOverflow);
+        }
+        backing.registration.backing_requested_bytes = total_bytes;
+        backing.registration.backing_requested_allocations = total_allocations;
+        backing.detached_module_literal_origins = self
+            .entries
+            .take()
+            .expect("qualified origin storage is retained");
+        self.complete = true;
+        Ok(true)
+    }
+}
+
 impl SealedUniqueFragment {
     /// Qualify the original immutable literal backing before any Store retains it.
     pub(in crate::execution_word) fn stamp_activated_module_literal_origin(
@@ -5527,82 +6249,28 @@ impl SealedUniqueFragment {
         Ok(self)
     }
 
-    /// Attach preallocated origin evidence before exposing this private owner.
+    /// Attach preallocated, destination-ordered origin evidence before exposure.
+    /// The synchronous entry drains the same per-origin validator as detach.
     pub(super) fn install_detached_module_literal_origins(
         &mut self,
         entries: impl Into<FragmentBox<DetachedModuleLiteralOrigin>>,
     ) -> Result<(), FragmentBuildRejection> {
-        let mut entries = entries.into();
-        if !self.backing.detached_module_literal_origins.is_empty()
-            || self.backing.activated_module_literal_origin.is_some()
-        {
-            return Err(FragmentBuildRejection::ManifestMetadata);
-        }
-        for entry in entries.iter() {
-            if !entry.origin.belongs_to_vm(self.backing.vm()) {
-                return Err(FragmentBuildRejection::ManifestMetadata);
-            }
-            // The sealed backing already validates each complete object. Origin
-            // evidence requires an exact typed start, including non-containers.
-            self.backing
-                .fragment_storage
-                .resolve_location(entry.detached_root)
-                .ok_or(FragmentBuildRejection::ManifestLocus)?;
-        }
-        // Keep this exact origin vector searchable by detached root. Sorting
-        // is in place and allocation-free, before accounting or publication.
-        entries.sort_unstable_by_key(|entry| entry.detached_root.same_backing_selector());
-        if entries
-            .windows(2)
-            .any(|pair| pair[0].detached_root == pair[1].detached_root)
-        {
-            return Err(FragmentBuildRejection::ManifestMetadata);
-        }
-        let requested_bytes = entries
-            .len()
-            .checked_mul(core::mem::size_of::<DetachedModuleLiteralOrigin>())
-            .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
-        let requested_allocations = u64::from(!entries.is_empty());
-        let total_bytes = self
-            .backing
-            .registration
-            .backing_requested_bytes
-            .checked_add(requested_bytes)
-            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
-        let manifest = self
-            .backing
-            .manifest
-            .as_ref()
-            .ok_or(FragmentBuildRejection::ManifestMetadata)?;
-        let (manifest_bytes, _) = manifest
-            .retained_storage_report()
-            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
-        total_bytes
-            .checked_add(manifest_bytes)
-            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
-        self.backing
-            .retained_requested_allocations()
-            .checked_add(requested_allocations)
-            .ok_or(FragmentBuildRejection::AccountingOverflow)?;
-        let counters = &self.backing.registration.domain.0.counters;
-        if !try_add(
-            &counters.live_backing_requested_allocations,
-            requested_allocations,
-        ) {
-            return Err(FragmentBuildRejection::AccountingOverflow);
-        }
-        if !try_add(&counters.live_backing_requested_bytes, requested_bytes) {
-            subtract(
-                &counters.live_backing_requested_allocations,
-                requested_allocations,
-                "detached literal origin allocation rollback",
-            );
-            return Err(FragmentBuildRejection::AccountingOverflow);
-        }
-        self.backing.registration.backing_requested_bytes = total_bytes;
-        self.backing.detached_module_literal_origins = entries;
+        let mut validation = DetachedOriginsValidation::new(entries.into());
+        while !validation.advance_one(&mut self.backing)? {}
         Ok(())
+    }
+
+    pub(super) fn start_detached_module_literal_origins(
+        self,
+        entries: impl Into<FragmentBox<DetachedModuleLiteralOrigin>>,
+    ) -> FragmentDetachedOriginsPreparationSession {
+        FragmentDetachedOriginsPreparationSession {
+            storage: FragmentDetachedOriginsPreparationStorage {
+                backing: Some(self.backing),
+                validation: DetachedOriginsValidation::new(entries.into()),
+            },
+            _thread_bound: PhantomData,
+        }
     }
 
     pub(super) fn into_detached_root(
@@ -5624,23 +6292,105 @@ impl SealedUniqueFragment {
 
     /// Consume unique authority into one complete owned-root publication.
     ///
-    /// Sharing and complete root publication are the only two fallible phases.
-    /// Either rejection retires the consumed unique backing. Success reuses the
-    /// published root batch directly, with no second root container allocation.
+    /// Sharing and root-vector admission complete before root resolution starts.
+    /// The same preparation used by bounded callers is drained here.
     ///
     /// # Errors
     ///
     /// Returns a publication rejection when the unique backing cannot be
     /// shared or its complete exported-root cohort cannot be retained.
     pub fn into_owned_roots(self) -> Result<OwnedTermRootGroup, OwnedTermPublicationRejection> {
-        let shared = self
-            .into_shared()
-            .map_err(OwnedTermPublicationRejection::Share)?;
-        let roots = shared
-            .publish_roots()
-            .map_err(OwnedTermPublicationRejection::Roots)?;
-        drop(shared);
-        Ok(OwnedTermRootGroup { roots })
+        let mut preparation = self.prepare_owned_roots()?;
+        while !preparation
+            .advance_one()
+            .map_err(OwnedTermPublicationRejection::Roots)?
+        {}
+        Ok(preparation
+            .finish()
+            .expect("the synchronous drain publishes every exported root"))
+    }
+
+    /// Admit the exact root-vector capacity, then share the sealed backing.
+    ///
+    /// Root resolution and capability creation then advance one exported root
+    /// at a time. Allocation latency is confined to this admission call; each
+    /// advance uses the pre-admitted vector and performs no allocation.
+    #[doc(hidden)]
+    pub fn prepare_owned_roots(
+        self,
+    ) -> Result<OwnedTermRootGroupPreparation, OwnedTermPublicationRejection> {
+        self.prepare_owned_roots_recoverable()
+            .map_err(|(fragment, error)| {
+                drop(fragment);
+                error
+            })
+    }
+
+    /// Admit root storage before irreversible sharing, preserving the original
+    /// unique owner on any refusal for retirement outside the resident loan.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the actual unique owner without a new allocation"
+    )]
+    pub(super) fn prepare_owned_roots_recoverable(
+        self,
+    ) -> Result<OwnedTermRootGroupPreparation, (Self, OwnedTermPublicationRejection)> {
+        if let Err(error) = self.validate_share() {
+            return Err((self, OwnedTermPublicationRejection::Share(error)));
+        }
+        if self.backing.module_literal_map_lineage.is_some() {
+            return Err((
+                self,
+                OwnedTermPublicationRejection::Roots(SharedRootPublicationRejection::InvalidRoot),
+            ));
+        }
+        let root_count = match usize::try_from(self.backing.root_group.roots.count().get()) {
+            Ok(count) => count,
+            _ => {
+                return Err((
+                    self,
+                    OwnedTermPublicationRejection::Roots(
+                        SharedRootPublicationRejection::AccountingOverflow,
+                    ),
+                ));
+            }
+        };
+        if root_count == 0 {
+            return Err((
+                self,
+                OwnedTermPublicationRejection::Roots(SharedRootPublicationRejection::InvalidRoot),
+            ));
+        }
+        let mut roots = Vec::new();
+        #[cfg(test)]
+        let refused = OWNED_ROOT_PREPARATION_ALLOCATION_FAULT.with(|armed| armed.replace(false));
+        #[cfg(not(test))]
+        let refused = false;
+        if refused || roots.try_reserve_exact(root_count).is_err() {
+            return Err((
+                self,
+                OwnedTermPublicationRejection::Roots(SharedRootPublicationRejection::Storage),
+            ));
+        }
+        #[cfg(test)]
+        {
+            let runtime = OWNED_ROOT_PREPARATION_TERMINALIZE_AFTER_RESERVE
+                .with(|owner| owner.borrow_mut().take());
+            drop(runtime);
+        }
+        let fragment = match self.into_shared_recoverable() {
+            Ok(fragment) => fragment,
+            Err((fragment, error)) => {
+                return Err((fragment, OwnedTermPublicationRejection::Share(error)));
+            }
+        };
+        Ok(OwnedTermRootGroupPreparation {
+            fragment,
+            roots,
+            root_count,
+            cursor: 0,
+            published: false,
+        })
     }
 
     pub(super) fn into_message_root_batch(
@@ -5669,21 +6419,11 @@ impl SealedUniqueFragment {
     }
 
     pub(super) fn region_set_detach_retained_manifest_accounting(&self) -> (u64, u64, u64) {
-        let manifest = self
-            .backing
-            .manifest
-            .as_ref()
-            .expect("a sealed RegionSet detach owns its joined manifest");
-        let (requested_bytes, requested_allocations) = manifest
-            .retained_storage_report()
-            .expect("a sealed RegionSet detach manifest remains representable");
-        let retained_binary_bytes = manifest
-            .retained_binary_charge()
-            .expect("a sealed RegionSet detach binary charge remains representable");
+        let registration = &self.backing.registration;
         (
-            requested_bytes,
-            requested_allocations,
-            retained_binary_bytes,
+            registration.manifest_requested_bytes,
+            registration.manifest_requested_allocations,
+            registration.manifest_retained_binary_bytes,
         )
     }
 
@@ -5772,20 +6512,45 @@ impl SealedUniqueFragment {
     /// Consumes and retires the unique owner if its VM became terminal before
     /// the shared publication boundary.
     pub fn into_shared(self) -> Result<SharedImmutableFragment, FragmentShareRejection> {
-        let Self { backing } = self;
-        if !backing.vm().accepts_fragment_publication() {
+        self.into_shared_recoverable().map_err(|(fragment, error)| {
+            drop(fragment);
+            error
+        })
+    }
+
+    fn validate_share(&self) -> Result<(), FragmentShareRejection> {
+        if !self.backing.vm().accepts_fragment_publication() {
             #[cfg(any(test, feature = "test-observability"))]
             increment(
-                &backing.domain().0.counters.share_vm_terminal_rejections,
+                &self
+                    .backing
+                    .domain()
+                    .0
+                    .counters
+                    .share_vm_terminal_rejections,
                 "terminal Fragment share rejection",
             );
             return Err(FragmentShareRejection::VmTerminal);
         }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the unchanged owner for contained retirement without allocation"
+    )]
+    fn into_shared_recoverable(
+        self,
+    ) -> Result<SharedImmutableFragment, (Self, FragmentShareRejection)> {
+        if let Err(error) = self.validate_share() {
+            return Err((self, error));
+        }
         #[cfg(any(test, feature = "test-observability"))]
         increment(
-            &backing.domain().0.counters.shares,
+            &self.backing.domain().0.counters.shares,
             "Fragment shared publication",
         );
+        let Self { backing } = self;
         Ok(SharedImmutableFragment {
             backing: Arc::new(backing),
         })
@@ -6014,16 +6779,43 @@ impl SharedFragmentRoot {
     /// Test actual inherited literal provenance for a copy occurrence.
     /// Retirement changes borrowing eligibility, not the retained shell's origin.
     pub(super) fn is_literal_copy_root(&self, resolved: ResolvedFragmentRoot) -> bool {
-        self.fragment
+        let mut index = 0;
+        loop {
+            if let Some(is_literal) = self.literal_copy_root_step(resolved, index) {
+                return is_literal;
+            }
+            index += 1;
+        }
+    }
+
+    /// Check one retained literal origin while preparing a bounded copy.
+    ///
+    /// `None` means the caller must advance to the next origin entry. An
+    /// activated origin qualifies every root without scanning detached origins.
+    pub(super) fn literal_copy_root_step(
+        &self,
+        resolved: ResolvedFragmentRoot,
+        index: usize,
+    ) -> Option<bool> {
+        if self
+            .fragment
             .backing
             .activated_module_literal_origin
             .is_some()
-            || self
-                .fragment
-                .backing
-                .detached_module_literal_origins
-                .iter()
-                .any(|origin| origin.detached_root == resolved.root_location())
+        {
+            return Some(true);
+        }
+
+        let origin = self
+            .fragment
+            .backing
+            .detached_module_literal_origins
+            .get(index)?;
+        if origin.detached_root == resolved.root_location() {
+            Some(true)
+        } else {
+            None
+        }
     }
 
     /// Exact Fragment and manifest generations retained by this root.

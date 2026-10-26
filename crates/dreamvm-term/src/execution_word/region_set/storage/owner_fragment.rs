@@ -5,6 +5,337 @@
 use super::fragment_copy::PreparedCopiedMapGraph;
 use super::*;
 
+fn take_output_carrier_entries(
+    output: &mut RegionSetDetachOutputPreparation,
+    batch: usize,
+) -> Option<DetachCarrierIntoIter> {
+    let map = output.source_carrier_index_mut(batch)?;
+    let empty = DetachMap::with_hasher_in(Default::default(), map.allocator().clone());
+    Some(core::mem::replace(map, empty).into_iter())
+}
+
+fn start_output_refresh(
+    output: &mut RegionSetDetachOutputPreparation,
+    observed: RegionRootScanIdentity,
+) -> Result<RegionSetDetachOutputRefresh, RegionSetFragmentDetachRejection> {
+    let mut preferences = [Vec::new(), Vec::new()];
+    for batch in 0..2 {
+        let count = output
+            .source_node_batch(batch)
+            .map_or(0, |nodes| nodes.len());
+        preferences[batch]
+            .try_reserve_exact(count)
+            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+    }
+    let carriers = [
+        take_output_carrier_entries(output, 0),
+        take_output_carrier_entries(output, 1),
+    ];
+    output.source_changed();
+    Ok(RegionSetDetachOutputRefresh {
+        observed,
+        phase: RegionSetDetachOutputRefreshPhase::CaptureCarriers,
+        batch: 0,
+        cursor: 0,
+        alias_batch: 0,
+        alias_cursor: 0,
+        carrier_batch: 0,
+        carrier_cursor: 0,
+        carrier_preferences: preferences,
+        carrier_entries: carriers,
+    })
+}
+
+fn restart_output_refresh_after_collection(
+    output: &mut RegionSetDetachOutputPreparation,
+    refresh: &mut RegionSetDetachOutputRefresh,
+    observed: RegionRootScanIdentity,
+) {
+    if refresh.observed.same_publication(&observed) {
+        return;
+    }
+    refresh.observed = observed;
+    output.source_changed();
+    if refresh.phase != RegionSetDetachOutputRefreshPhase::CaptureCarriers {
+        refresh.phase = RegionSetDetachOutputRefreshPhase::Nodes;
+        refresh.batch = 0;
+        refresh.cursor = 0;
+        refresh.alias_batch = 0;
+        refresh.alias_cursor = 0;
+        refresh.carrier_batch = 0;
+        refresh.carrier_cursor = 0;
+        for batch in 0..2 {
+            if let Some(index) = output.source_index_mut(batch) {
+                index.clear();
+            }
+            if let Some(carriers) = output.source_carrier_index_mut(batch) {
+                carriers.clear();
+            }
+        }
+    }
+}
+
+fn advance_output_refresh_one(
+    owner: &RegionSetOwner,
+    roots: &[ExecutionWord],
+    output: &mut RegionSetDetachOutputPreparation,
+    refresh: &mut RegionSetDetachOutputRefresh,
+) -> Result<bool, RegionSetFragmentDetachRejection> {
+    loop {
+        match refresh.phase {
+            RegionSetDetachOutputRefreshPhase::CaptureCarriers => {
+                if refresh.batch == 2 {
+                    refresh.phase = RegionSetDetachOutputRefreshPhase::Nodes;
+                    refresh.batch = 0;
+                    for batch in 0..2 {
+                        if let Some(index) = output.source_index_mut(batch) {
+                            index.clear();
+                        }
+                    }
+                    continue;
+                }
+                let entries = &mut refresh.carrier_entries[refresh.batch];
+                if let Some((_, ordinal)) = entries.as_mut().and_then(Iterator::next) {
+                    refresh.carrier_preferences[refresh.batch].push(ordinal);
+                    return Ok(false);
+                }
+                refresh.carrier_entries[refresh.batch] = None;
+                refresh.batch += 1;
+            }
+            RegionSetDetachOutputRefreshPhase::Nodes => {
+                if refresh.batch == 2 {
+                    refresh.phase = RegionSetDetachOutputRefreshPhase::Carriers;
+                    refresh.batch = 0;
+                    refresh.carrier_batch = 0;
+                    refresh.carrier_cursor = 0;
+                    continue;
+                }
+                let Some(nodes) = output.source_node_batch(refresh.batch) else {
+                    refresh.batch += 1;
+                    refresh.cursor = 0;
+                    continue;
+                };
+                if refresh.cursor == nodes.len() {
+                    refresh.batch += 1;
+                    refresh.cursor = 0;
+                    continue;
+                }
+                let source = LiveB5Source::open_region_set_detach(owner)
+                    .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                let batch = refresh.batch;
+                let ordinal = refresh.cursor;
+                let nodes = output
+                    .source_node_batch_mut(batch)
+                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                let coordinate =
+                    refresh_detach_node_after_collection(&source, roots, nodes, ordinal)?;
+                let index = output
+                    .source_index_mut(batch)
+                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                if index.insert(coordinate, ordinal).is_some() {
+                    return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                }
+                refresh.cursor += 1;
+                return Ok(false);
+            }
+            RegionSetDetachOutputRefreshPhase::Carriers => {
+                if refresh.carrier_batch == 2 {
+                    refresh.phase = RegionSetDetachOutputRefreshPhase::Aliases;
+                    refresh.alias_batch = 0;
+                    refresh.alias_cursor = 0;
+                    continue;
+                }
+                let batch = refresh.carrier_batch;
+                if refresh.carrier_cursor == refresh.carrier_preferences[batch].len() {
+                    refresh.carrier_batch += 1;
+                    refresh.carrier_cursor = 0;
+                    continue;
+                }
+                let ordinal = refresh.carrier_preferences[batch][refresh.carrier_cursor];
+                let node = output
+                    .source_node_batch(batch)
+                    .and_then(|nodes| nodes.get(ordinal))
+                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                let Some(RegionSetDetachBinaryMode::Carrier { key, .. }) = node.binary else {
+                    return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                };
+                let carriers = output
+                    .source_carrier_index_mut(batch)
+                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                if carriers.insert(key, ordinal).is_some() {
+                    return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                }
+                refresh.carrier_cursor += 1;
+                return Ok(false);
+            }
+            RegionSetDetachOutputRefreshPhase::Aliases => {
+                if refresh.alias_batch == 2 {
+                    return Ok(true);
+                }
+                let batch = refresh.alias_batch;
+                let Some(nodes) = output.source_node_batch(batch) else {
+                    refresh.alias_batch += 1;
+                    refresh.alias_cursor = 0;
+                    continue;
+                };
+                if refresh.alias_cursor == nodes.len() {
+                    refresh.alias_batch += 1;
+                    refresh.alias_cursor = 0;
+                    continue;
+                }
+                if let Some(RegionSetDetachBinaryMode::Alias {
+                    key,
+                    carrier_ordinal,
+                }) = nodes[refresh.alias_cursor].binary
+                    && output
+                        .source_carrier_index_mut(batch)
+                        .and_then(|carriers| carriers.get(&key).copied())
+                        != Some(carrier_ordinal)
+                {
+                    return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                }
+                refresh.alias_cursor += 1;
+                return Ok(false);
+            }
+        }
+    }
+}
+
+fn region_set_detach_report(
+    accounting: RegionSetDetachOutputAccounting,
+    structural: StructuralFragmentSealReport,
+    retained_structural: (u64, u64),
+    retained_manifest: (u64, u64, u64),
+) -> RegionSetFragmentDetachReport {
+    let RegionSetDetachOutputAccounting {
+        literal_origin_metadata_requested_bytes,
+        literal_origin_metadata_requested_allocations,
+        exported_roots,
+        copied_objects,
+        segment_live_words,
+        manifest_leases,
+        traversal_work_peak_len,
+        traversal_work_capacity,
+        reachable_node_capacity,
+        reachable_index_capacity,
+        binary_carrier_index_capacity,
+        binary_manifest_plan_capacity,
+        planner_vec_payload_requested_bytes_peak,
+    } = accounting;
+    RegionSetFragmentDetachReport {
+        literal_origin_metadata_requested_bytes,
+        literal_origin_metadata_requested_allocations,
+        source_projection_plan_capacity: 0,
+        source_projection_requested_bytes: 0,
+        exported_roots,
+        copied_objects,
+        segment_live_words,
+        manifest_leases,
+        traversal_work_peak_len,
+        traversal_work_capacity,
+        reachable_node_capacity,
+        reachable_index_capacity,
+        binary_carrier_index_capacity,
+        binary_manifest_plan_capacity,
+        planner_vec_payload_requested_bytes_peak,
+        structural,
+        retained_structural_requested_bytes: retained_structural.0,
+        retained_structural_requested_allocations: retained_structural.1,
+        retained_manifest_requested_bytes: retained_manifest.0,
+        retained_manifest_requested_allocations: retained_manifest.1,
+        retained_manifest_binary_bytes: retained_manifest.2,
+    }
+}
+
+fn refresh_detach_session_one(
+    owner: &RegionSetOwner,
+    lease: &SchedulerTermLease,
+    session: &mut RegionSetFragmentDetachSession,
+    observed: RegionRootScanIdentity,
+    work_performed: &mut usize,
+) -> Result<bool, RegionSetFragmentDetachRejection> {
+    if let Some(traversal) = &mut session.traversal {
+        if session.identity.same_publication(&observed) && traversal.refresh.is_none() {
+            return Ok(true);
+        }
+        *work_performed = work_performed.saturating_add(1);
+        let refreshed = refresh_detach_traversal_after_collection(
+            owner,
+            observed.clone(),
+            &session.roots,
+            traversal,
+            true,
+        )?;
+        if refreshed {
+            session.identity = observed;
+        }
+        return Ok(refreshed);
+    }
+
+    if session.output.is_some() {
+        if session.identity.same_publication(&observed) && session.output_refresh.is_none() {
+            return Ok(true);
+        }
+        if session.output_refresh.is_none() {
+            let refresh = start_output_refresh(
+                session
+                    .output
+                    .as_mut()
+                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
+                observed.clone(),
+            )?;
+            session.output_refresh = Some(refresh);
+        }
+        let refresh = session
+            .output_refresh
+            .as_mut()
+            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+        let output = session
+            .output
+            .as_mut()
+            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+        restart_output_refresh_after_collection(output, refresh, observed.clone());
+        *work_performed = work_performed.saturating_add(1);
+        let refreshed = advance_output_refresh_one(owner, &session.roots, output, refresh)?;
+        if refreshed {
+            session.output_refresh = None;
+            session.identity = observed;
+        }
+        return Ok(refreshed);
+    }
+
+    if let Some(prepared) = &mut session.prepared_output {
+        if session.identity.same_publication(&observed) && prepared.traversal.refresh.is_none() {
+            return Ok(true);
+        }
+        *work_performed = work_performed.saturating_add(1);
+        let refreshed = refresh_detach_traversal_after_collection(
+            owner,
+            observed.clone(),
+            &session.roots,
+            &mut prepared.traversal,
+            true,
+        )?;
+        if refreshed {
+            session.identity = observed;
+        }
+        return Ok(refreshed);
+    }
+
+    if let Some(publication) = &mut session.publication {
+        let step = publication.refresh_one_after_collection(owner, lease);
+        *work_performed = work_performed.saturating_add(step.work_performed);
+        let refreshed = matches!(step.result?, RegionSetFragmentDetachProgress::Ready);
+        if refreshed {
+            session.identity = observed;
+        }
+        return Ok(refreshed);
+    }
+
+    session.identity = observed;
+    Ok(true)
+}
+
 // A selected Store association already has two qualified input roles and one
 // complete-inventory accumulator. Reuse the ordinary imported term builder's
 // sealed tuple/cons graph only for a fitting nonmoving append. The snapshot
@@ -303,7 +634,27 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         roots: Vec<ExecutionWord>,
     ) -> Result<RegionSetFragmentDetachSession, RegionSetFragmentDetachRejection> {
-        self.start_fragment_root_batch_detach_for_purpose(lease, roots, false)
+        self.start_fragment_root_batch_detach_for_purpose(
+            lease,
+            roots,
+            false,
+            RegionSetFragmentDetachCompletion::UniqueFragment,
+        )
+    }
+
+    /// Start a cohort detach that prepares every shared root before pinning.
+    #[doc(hidden)]
+    pub fn start_owned_root_group_fragment_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        roots: Vec<ExecutionWord>,
+    ) -> Result<RegionSetFragmentDetachSession, RegionSetFragmentDetachRejection> {
+        self.start_fragment_root_batch_detach_for_purpose(
+            lease,
+            roots,
+            false,
+            RegionSetFragmentDetachCompletion::OwnedRootGroup,
+        )
     }
 
     fn start_fragment_root_batch_detach_for_purpose(
@@ -311,6 +662,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         roots: Vec<ExecutionWord>,
         copy_literals: bool,
+        completion: RegionSetFragmentDetachCompletion,
     ) -> Result<RegionSetFragmentDetachSession, RegionSetFragmentDetachRejection> {
         if roots.is_empty() {
             return Err(RegionSetFragmentDetachRejection::ZeroRoots);
@@ -321,37 +673,29 @@ impl RegionSetOwner {
         let identity = self
             .root_scan_identity(lease)
             .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
-        for (index, root) in roots.iter().copied().enumerate() {
-            self.shallow_validate_root_word(&identity, root)
-                .map_err(|rejection| RegionSetFragmentDetachRejection::Root { index, rejection })?;
-        }
-        let source = LiveB5Source::open_region_set_detach(self)
-            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        let traversal = trace_region_set_detach_cohort(
-            &source,
-            &roots,
-            RegionSetFragmentDetachFaultSelector::default(),
-            copy_literals,
-        )?;
-        let hybrid = prepare_detach_hybrid_materializer(&traversal)?;
-        // Discovery already owns this exact node cohort. Reserve only its
-        // immutable map owners, without revisiting the source graph.
-        let mut cancellation_maps = BuildVec::new_in(traversal.nodes.allocator().clone());
-        cancellation_maps
-            .try_reserve_exact(
-                traversal
-                    .nodes
-                    .iter()
-                    .filter(|node| node.persistent_map.is_some())
-                    .count(),
-            )
-            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+        let traversal =
+            new_region_set_detach_traversal(capture_allocator(), roots.len(), copy_literals);
         Ok(RegionSetFragmentDetachSession {
             identity,
             roots,
-            traversal,
-            hybrid,
-            cancellation_maps,
+            completion,
+            traversal: Some(traversal),
+            output: None,
+            prepared_output: None,
+            seal_storage: None,
+            backing_preparation: None,
+            proof_parts: None,
+            manifest_preparation: None,
+            manifest: None,
+            local_preparation: None,
+            origin_install_storage: None,
+            pending_unique_fragment: None,
+            structural_report: None,
+            retained_structural: None,
+            publication_report: None,
+            publication: None,
+            output_refresh: None,
+            _custody: PhantomData,
         })
     }
 
@@ -368,223 +712,553 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         roots: Vec<ExecutionWord>,
     ) -> Result<RegionSetFragmentDetachSession, RegionSetFragmentDetachRejection> {
-        self.start_fragment_root_batch_detach_for_purpose(lease, roots, true)
+        self.start_fragment_root_batch_detach_for_purpose(
+            lease,
+            roots,
+            true,
+            RegionSetFragmentDetachCompletion::UniqueFragment,
+        )
     }
 
-    /// Advance at most one charged unit of a suspended Fragment detach.
+    /// Start a persistent-term cohort detach with pre-pin owned-root admission.
+    #[doc(hidden)]
+    pub fn start_owned_persistent_term_root_batch_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        roots: Vec<ExecutionWord>,
+    ) -> Result<RegionSetFragmentDetachSession, RegionSetFragmentDetachRejection> {
+        self.start_fragment_root_batch_detach_for_purpose(
+            lease,
+            roots,
+            true,
+            RegionSetFragmentDetachCompletion::OwnedRootGroup,
+        )
+    }
+
+    /// Advance one bounded source, output, validation, or publication step.
     #[doc(hidden)]
     pub fn advance_fragment_root_batch_detach(
         &self,
         lease: &SchedulerTermLease,
         session: &mut RegionSetFragmentDetachSession,
-    ) -> Result<RegionSetFragmentDetachProgress, RegionSetFragmentDetachRejection> {
-        lease
-            .validate_region_set_detach_open()
-            .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
-        advance_detach_hybrid_materializer(
-            self,
-            lease,
-            &session.roots,
-            &mut session.traversal,
-            &mut session.hybrid,
-            &mut session.cancellation_maps,
-        )
-    }
+    ) -> RegionSetFragmentDetachStep {
+        let mut work_performed = 0;
+        let result = (|| {
+            lease
+                .validate_region_set_detach_open()
+                .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
+            let observed = self
+                .root_scan_identity(lease)
+                .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
+            let refreshed =
+                refresh_detach_session_one(self, lease, session, observed, &mut work_performed)?;
+            if !refreshed || work_performed != 0 {
+                return Ok(RegionSetFragmentDetachProgress::Pending);
+            }
 
-    /// Reserve the exact unchanged semantic capacity requested by progress.
-    #[doc(hidden)]
-    pub fn try_reserve_fragment_root_batch_detach_capacity(
-        &self,
-        session: &mut RegionSetFragmentDetachSession,
-        need: RegionSetFragmentDetachCapacityNeed,
-    ) -> Result<(), RegionSetFragmentDetachRejection> {
-        let workspace = &mut session
-            .hybrid
-            .current
-            .as_mut()
-            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-            .workspace;
-        let result = match need {
-            RegionSetFragmentDetachCapacityNeed::Pair => {
-                workspace.try_reserve_pending_pair_capacity()
+            if let Some(publication) = &mut session.publication {
+                if publication.active_slots.capacity() != publication.active_carriers.len() {
+                    publication
+                        .active_slots
+                        .try_reserve_exact(publication.active_carriers.len())
+                        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+                    if publication.active_slots.capacity() != publication.active_carriers.len() {
+                        return Err(RegionSetFragmentDetachRejection::AllocationFailure);
+                    }
+                    return Ok(RegionSetFragmentDetachProgress::Pending);
+                }
+                if publication.active_carrier_cursor < publication.active_carriers.len() {
+                    work_performed = work_performed.saturating_add(1);
+                    publication.advance_writable_carrier_preparation(self)?;
+                    return Ok(RegionSetFragmentDetachProgress::Pending);
+                }
+                if session.completion == RegionSetFragmentDetachCompletion::OwnedRootGroup
+                    && !publication.root_group_prepared
+                {
+                    work_performed = work_performed.saturating_add(1);
+                    publication
+                        .advance_owned_root_publication()
+                        .map_err(RegionSetFragmentDetachRejection::Publication)?;
+                    return Ok(RegionSetFragmentDetachProgress::Pending);
+                }
+                if publication.unique_fragment.is_none() && !publication.root_group_prepared {
+                    return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                }
+                return Ok(RegionSetFragmentDetachProgress::Ready);
             }
-            RegionSetFragmentDetachCapacityNeed::Binding => {
-                workspace.try_reserve_pending_binding_capacity()
-            }
-            RegionSetFragmentDetachCapacityNeed::ResidentIdentity => {
-                workspace.try_reserve_pending_resident_identity_capacity()
-            }
-            RegionSetFragmentDetachCapacityNeed::HybridSchedule => {
-                workspace.try_reserve_pending_hybrid_schedule_capacity()
-            }
-        };
-        result.map_err(|rejection| match rejection {
-            PreparedMapUpdateSemanticPlanRejection::Allocation => {
-                RegionSetFragmentDetachRejection::AllocationFailure
-            }
-            _ => RegionSetFragmentDetachRejection::OwnerStorageInvariant,
-        })
-    }
 
-    /// Add one nil root placeholder for the exact unchanged snapshot Need.
-    #[doc(hidden)]
-    pub fn prepare_fragment_root_batch_detach_semantic_root(
-        &self,
-        session: &mut RegionSetFragmentDetachSession,
-        need: &PreparedMapUpdateResidentSemanticRootNeed,
-    ) -> Result<(), RegionSetFragmentDetachRejection> {
-        let current = session
-            .hybrid
-            .current
-            .as_mut()
-            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        let (pending, role) = current
-            .pending_need
-            .as_mut()
-            .filter(|(pending, _)| pending.matches(need))
-            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        if role.is_some() || !current.workspace.expects_resident_semantic_root(pending) {
-            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+            if let Some(storage) = session.origin_install_storage.take() {
+                let mut origins = FragmentDetachedOriginsPreparationSession::from_storage(storage);
+                let step = origins.advance(1);
+                work_performed = work_performed.saturating_add(step.work_performed);
+                let progress = match step.result {
+                    Ok(progress) => progress,
+                    Err(error) => {
+                        session.origin_install_storage = Some(origins.into_storage());
+                        return Err(RegionSetFragmentDetachRejection::Fragment(error));
+                    }
+                };
+                match progress {
+                    FragmentDetachedOriginsPreparationProgress::Pending => {
+                        session.origin_install_storage = Some(origins.into_storage());
+                    }
+                    FragmentDetachedOriginsPreparationProgress::Ready => {
+                        session.pending_unique_fragment = Some(origins.take_ready());
+                        let retained_manifest = session
+                            .pending_unique_fragment
+                            .as_ref()
+                            .expect("completed origin installation retains unique backing")
+                            .region_set_detach_retained_manifest_accounting();
+                        let accounting = session
+                            .prepared_output
+                            .as_ref()
+                            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+                            .accounting;
+                        let structural = session
+                            .structural_report
+                            .take()
+                            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        let retained_structural = session
+                            .retained_structural
+                            .take()
+                            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        let report = region_set_detach_report(
+                            accounting,
+                            structural,
+                            retained_structural,
+                            retained_manifest,
+                        );
+                        session.publication_report = Some(report);
+                    }
+                }
+                return Ok(RegionSetFragmentDetachProgress::Pending);
+            }
+
+            if session.pending_unique_fragment.is_some() {
+                let prepared = session
+                    .prepared_output
+                    .take()
+                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                let mut active_slots = Vec::new();
+                if active_slots
+                    .try_reserve_exact(prepared.active_writable_carriers.len())
+                    .is_err()
+                    || active_slots.capacity() != prepared.active_writable_carriers.len()
+                {
+                    session.prepared_output = Some(prepared);
+                    return Err(RegionSetFragmentDetachRejection::AllocationFailure);
+                }
+                let report = session
+                    .publication_report
+                    .take()
+                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                let unique_fragment = session
+                    .pending_unique_fragment
+                    .take()
+                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                let root_group_prepared =
+                    session.completion == RegionSetFragmentDetachCompletion::UniqueFragment;
+                session.publication = Some(RegionSetFragmentDetachPublication {
+                    identity: session.identity.clone(),
+                    refresh_identity: None,
+                    refresh_cursor: prepared.traversal.nodes.len(),
+                    roots: core::mem::take(&mut session.roots),
+                    traversal: prepared.traversal,
+                    active_carriers: prepared.active_writable_carriers,
+                    active_slots,
+                    active_carrier_cursor: 0,
+                    root_preparation: None,
+                    root_group: None,
+                    root_group_prepared,
+                    unique_fragment: Some(unique_fragment),
+                    report,
+                });
+                return Ok(RegionSetFragmentDetachProgress::Pending);
+            }
+
+            if let Some(local) = &mut session.local_preparation {
+                let step = local.advance(1);
+                work_performed = work_performed.saturating_add(step.work_performed);
+                match step
+                    .result
+                    .map_err(RegionSetFragmentDetachRejection::Fragment)?
+                {
+                    None => {}
+                    Some(building) => {
+                        session.local_preparation = None;
+                        let unique = building
+                            .seal()
+                            .map_err(RegionSetFragmentDetachRejection::Fragment)?;
+                        let origins = session
+                            .prepared_output
+                            .as_mut()
+                            .and_then(|prepared| prepared.literal_origins.take())
+                            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        session.origin_install_storage = Some(
+                            unique
+                                .start_detached_module_literal_origins(origins)
+                                .into_storage(),
+                        );
+                    }
+                }
+                return Ok(RegionSetFragmentDetachProgress::Pending);
+            }
+
+            if session.local_preparation.is_none()
+                && session.proof_parts.is_some()
+                && session.manifest.is_some()
+            {
+                let parts = session
+                    .proof_parts
+                    .take()
+                    .expect("proof parts were checked before the move");
+                let manifest = session
+                    .manifest
+                    .take()
+                    .expect("manifest was checked before the move");
+                session.local_preparation = Some(
+                    lease
+                        .fragment_publication_domain()
+                        .start_local_from_parts(parts, manifest),
+                );
+                return Ok(RegionSetFragmentDetachProgress::Pending);
+            }
+
+            if let Some(backing) = &mut session.backing_preparation {
+                let step = backing.advance(1);
+                work_performed = work_performed.saturating_add(step.work_performed);
+                match step
+                    .result
+                    .map_err(RegionSetFragmentDetachRejection::StructuralBacking)?
+                {
+                    FragmentBackingPreparationProgress::Pending => {}
+                    FragmentBackingPreparationProgress::Ready(parts) => {
+                        let retained = parts
+                            .retained_backing_report()
+                            .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+                        session.retained_structural =
+                            Some((retained.requested_bytes(), retained.requested_allocations()));
+                        session.backing_preparation = None;
+                        session.proof_parts = Some(parts);
+                        if session.proof_parts.is_some() && session.manifest.is_some() {
+                            let parts = session
+                                .proof_parts
+                                .take()
+                                .expect("proof parts were checked before the move");
+                            let manifest = session
+                                .manifest
+                                .take()
+                                .expect("manifest was checked before the move");
+                            session.local_preparation = Some(
+                                lease
+                                    .fragment_publication_domain()
+                                    .start_local_from_parts(parts, manifest),
+                            );
+                        }
+                    }
+                }
+                return Ok(RegionSetFragmentDetachProgress::Pending);
+            }
+
+            if let Some(manifest) = &mut session.manifest_preparation {
+                let step = manifest.advance(1);
+                work_performed = work_performed.saturating_add(step.work_performed);
+                match step
+                    .result
+                    .map_err(RegionSetFragmentDetachRejection::Fragment)?
+                {
+                    FragmentDetachManifestProgress::Pending => {}
+                    FragmentDetachManifestProgress::Ready(manifest) => {
+                        session.manifest_preparation = None;
+                        session.manifest = Some(manifest);
+                        if session.proof_parts.is_some() && session.manifest.is_some() {
+                            let parts = session
+                                .proof_parts
+                                .take()
+                                .expect("proof parts were checked before the move");
+                            let manifest = session
+                                .manifest
+                                .take()
+                                .expect("manifest was checked before the move");
+                            session.local_preparation = Some(
+                                lease
+                                    .fragment_publication_domain()
+                                    .start_local_from_parts(parts, manifest),
+                            );
+                        }
+                    }
+                }
+                return Ok(RegionSetFragmentDetachProgress::Pending);
+            }
+
+            if let Some(storage) = session.seal_storage.take() {
+                let mut seal = FragmentStorageSealSession::from_storage(storage);
+                let step = seal.advance(1);
+                work_performed = work_performed.saturating_add(step.work_performed);
+                let progress = match step.result {
+                    Ok(progress) => progress,
+                    Err(error) => {
+                        session.seal_storage = Some(seal.into_storage());
+                        return Err(RegionSetFragmentDetachRejection::Structural(error.reason()));
+                    }
+                };
+                match progress {
+                    FragmentStorageSealProgress::Pending => {
+                        session.seal_storage = Some(seal.into_storage());
+                    }
+                    FragmentStorageSealProgress::Ready => {
+                        let (proof, report) = seal.take_ready().into_parts();
+                        session.structural_report = Some(report);
+                        session.backing_preparation = Some(proof.start_fragment_backing());
+                        let entries = session
+                            .prepared_output
+                            .as_mut()
+                            .and_then(|prepared| prepared.manifest_entries.take())
+                            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                        session.manifest_preparation = Some(
+                            lease
+                                .fragment_publication_domain()
+                                .start_region_set_detach_manifest(entries),
+                        );
+                    }
+                }
+                return Ok(RegionSetFragmentDetachProgress::Pending);
+            }
+
+            if let Some(output) = &mut session.output {
+                let source = LiveB5Source::open_region_set_detach(self)
+                    .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                let output_step = output.advance(
+                    RegionSetDetachSource::Resident(&source),
+                    |index| RegionSetDetachSelection::Resident(session.roots[index]),
+                    &lease.vm_identity_domain(),
+                    1,
+                );
+                work_performed = work_performed.saturating_add(output_step.work_performed);
+                match output_step.result? {
+                    RegionSetDetachOutputProgress::Pending => {}
+                    RegionSetDetachOutputProgress::Ready => {
+                        let RegionSetDetachPreparedPayload {
+                            traversal,
+                            segments,
+                            fragment_roots,
+                            manifest_entries,
+                            literal_origins,
+                            active_writable_carriers,
+                            accounting,
+                        } = output.take_ready();
+                        let candidate = FragmentStorageSealCandidate::from_region_set_detach(
+                            segments,
+                            fragment_roots,
+                        );
+                        let seal = start_region_set_detach_seal(
+                            candidate,
+                            RegionSetFragmentDetachFaultSelector::default(),
+                        );
+                        session.prepared_output = Some(RegionSetDetachPreparedSource {
+                            traversal,
+                            manifest_entries: Some(manifest_entries),
+                            literal_origins: Some(literal_origins),
+                            active_writable_carriers,
+                            accounting,
+                        });
+                        session.seal_storage = Some(seal.into_storage());
+                        session.output = None;
+                    }
+                }
+                return Ok(RegionSetFragmentDetachProgress::Pending);
+            }
+
+            let Some(traversal) = session.traversal.as_ref() else {
+                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+            };
+            if region_set_detach_traversal_complete(traversal) {
+                let traversal = session
+                    .traversal
+                    .take()
+                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                session.output = Some(RegionSetDetachOutputPreparation::new(
+                    traversal,
+                    session.roots.len(),
+                    RegionSetFragmentDetachFaultSelector::default(),
+                ));
+                return Ok(RegionSetFragmentDetachProgress::Pending);
+            }
+
+            let source = LiveB5Source::open_region_set_detach(self)
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            let traversal = session
+                .traversal
+                .as_mut()
+                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            if traversal.work.is_empty()
+                && let Some(root) = session.roots.get(traversal.root_cursor).copied()
+            {
+                work_performed = work_performed.saturating_add(1);
+                self.shallow_validate_root_word(&session.identity, root)
+                    .map_err(|rejection| RegionSetFragmentDetachRejection::Root {
+                        index: traversal.root_cursor,
+                        rejection,
+                    })?;
+            } else {
+                work_performed = work_performed.saturating_add(1);
+            }
+            advance_region_set_detach_traversal(
+                RegionSetDetachSource::Resident(&source),
+                RegionSetDetachRootSet::Resident(&session.roots),
+                traversal,
+                RegionSetFragmentDetachFaultSelector::default(),
+            )?;
+            Ok(RegionSetFragmentDetachProgress::Pending)
+        })();
+        RegionSetFragmentDetachStep {
+            work_performed,
+            result,
         }
-        current
-            .semantic_roots
-            .try_reserve(1)
-            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-        let semantic = current.semantic_roots.len();
-        current.semantic_roots.push(ExecutionWord::nil());
-        *role = Some(
-            semantic
-                .checked_add(1)
-                .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
-        );
-        Ok(())
     }
 
-    /// Fill and bind one already inventoried semantic-root placeholder.
-    #[doc(hidden)]
-    pub fn fulfill_fragment_root_batch_detach_semantic_root(
-        &self,
-        lease: &SchedulerTermLease,
-        session: &mut RegionSetFragmentDetachSession,
-        need: &PreparedMapUpdateResidentSemanticRootNeed,
-    ) -> Result<(), RegionSetFragmentDetachRejection> {
-        let current = session
-            .hybrid
-            .current
-            .as_mut()
-            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        let (pending, role) = current
-            .pending_need
-            .as_ref()
-            .filter(|(pending, _)| pending.matches(need))
-            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        let role = role.ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        let source = session
-            .traversal
-            .nodes
-            .get(current.node_ordinal)
-            .and_then(|node| node.selection.resident_word().ok())
-            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        let placeholder = current
-            .semantic_roots
-            .get_mut(
-                role.checked_sub(1)
-                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
-            )
-            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        self.fulfill_map_update_resident_semantic_root(
-            lease,
-            source,
-            detach_hybrid_generation(current.hybrid_ordinal)?,
-            0,
-            pending,
-            placeholder,
-        )
-        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        current
-            .workspace
-            .bind_resident_semantic_root(pending, role)
-            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        current.pending_need = None;
-        Ok(())
-    }
-
-    /// Rebind source-relative checkpoints after the caller rewrites all roots.
+    /// Rebind source-relative checkpoints after collection, one node at a time.
     #[doc(hidden)]
     pub fn refresh_fragment_root_batch_detach_after_collection(
         &self,
         lease: &SchedulerTermLease,
         session: &mut RegionSetFragmentDetachSession,
-    ) -> Result<usize, RegionSetFragmentDetachRejection> {
-        let observed = self
-            .root_scan_identity(lease)
-            .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
-        if session.identity.same_publication(&observed) {
-            return Ok(0);
+    ) -> RegionSetFragmentDetachStep {
+        let mut work_performed = 0;
+        let result = (|| {
+            let observed = self
+                .root_scan_identity(lease)
+                .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
+            refresh_detach_session_one(self, lease, session, observed, &mut work_performed)
+        })();
+        match result {
+            Ok(refreshed) => RegionSetFragmentDetachStep {
+                work_performed,
+                result: Ok(if refreshed {
+                    RegionSetFragmentDetachProgress::Ready
+                } else {
+                    RegionSetFragmentDetachProgress::Pending
+                }),
+            },
+            Err(error) => RegionSetFragmentDetachStep {
+                work_performed,
+                result: Err(error),
+            },
         }
-        let work_charged = session.root_count();
-        refresh_detach_traversal_after_collection(
-            self,
-            &session.roots,
-            &session.hybrid.replacements,
-            &mut session.traversal,
-        )?;
-        if let Some(current) = &mut session.hybrid.current {
-            let source = [session
-                .traversal
-                .nodes
-                .get(current.node_ordinal)
-                .and_then(|node| node.selection.resident_word().ok())
-                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?];
-            self.refresh_map_update_candidate_semantics_after_collection(
-                lease,
-                detach_hybrid_generation(current.hybrid_ordinal)?,
-                &mut current.workspace,
-                &source,
-                &current.semantic_roots,
-            )
-            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        }
-        session.identity = observed;
-        Ok(work_charged)
     }
 
-    /// Consume a completed session and publish its one final Fragment owner.
+    /// Consume a ready unique-fragment session and pin its source carriers.
     #[doc(hidden)]
     pub fn finish_fragment_root_batch_detach(
         &mut self,
         lease: &SchedulerTermLease,
         session: RegionSetFragmentDetachSession,
-    ) -> Result<RegionSetFragmentDetachCommit, RegionSetFragmentDetachRejection> {
-        if !session.hybrid.replacements_applied || session.hybrid.current.is_some() {
-            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+    ) -> RegionSetFragmentDetachStep<RegionSetFragmentDetachCommit> {
+        let mut work_performed = 0;
+        let result = (|| {
+            if session.completion != RegionSetFragmentDetachCompletion::UniqueFragment {
+                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+            }
+            let publication = session
+                .publication
+                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            if publication.root_preparation.is_some()
+                || publication.root_group.is_some()
+                || !publication.root_group_prepared
+                || publication.unique_fragment.is_none()
+                || publication.refresh_identity.is_some()
+                || publication.refresh_cursor != publication.traversal.nodes.len()
+                || publication.active_carrier_cursor != publication.active_carriers.len()
+            {
+                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+            }
+            let observed = self
+                .root_scan_identity(lease)
+                .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
+            work_performed = work_performed.saturating_add(1);
+            if !publication.identity.same_publication(&observed) {
+                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+            }
+            let pin = self.try_pin_active_writable_slots(&publication.active_slots);
+            work_performed = work_performed.saturating_add(pin.work_performed);
+            pin.result?;
+            let RegionSetFragmentDetachPublication {
+                unique_fragment,
+                report,
+                active_slots,
+                ..
+            } = publication;
+            let fragment =
+                unique_fragment.ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            let active_writable_slots = active_slots.into_boxed_slice();
+            Ok(RegionSetFragmentDetachCommit {
+                fragment,
+                report,
+                active_writable_slots,
+            })
+        })();
+        RegionSetFragmentDetachStep {
+            work_performed,
+            result,
         }
-        let RegionSetFragmentDetachSession {
-            identity: _,
-            roots,
-            traversal,
-            hybrid,
-            cancellation_maps: _,
-        } = session;
-        let mut commit = seal_region_set_detach_traversal(
-            self,
-            lease,
-            &roots,
-            traversal,
-            RegionSetFragmentDetachFaultSelector::default(),
-        )?;
-        if !hybrid.active_writable_slots.is_empty() {
-            let mut active = commit.active_writable_slots.into_vec();
-            active
-                .try_reserve(hybrid.active_writable_slots.len())
-                .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-            active.extend(hybrid.active_writable_slots);
-            active.sort_unstable();
-            active.dedup();
-            commit.active_writable_slots = active.into_boxed_slice();
+    }
+
+    /// Seal output and admit owned-root publication while retaining a
+    /// refreshable source-to-carrier relation for the caller's cohort phase.
+    #[doc(hidden)]
+    pub fn prepare_fragment_root_batch_detach_publication(
+        &self,
+        lease: &SchedulerTermLease,
+        mut session: RegionSetFragmentDetachSession,
+    ) -> Result<RegionSetFragmentDetachPublication, RegionSetFragmentDetachPreparationFailure> {
+        if session.completion != RegionSetFragmentDetachCompletion::OwnedRootGroup {
+            return Err(RegionSetFragmentDetachPreparationFailure::Detach(
+                RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+            ));
         }
-        self.pin_active_writable_slots(&commit.active_writable_slots);
-        Ok(commit)
+        session
+            .publication
+            .take()
+            .ok_or(RegionSetFragmentDetachPreparationFailure::Detach(
+                RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+            ))
+    }
+
+    /// Pin the already prepared carrier relation after downstream admission.
+    #[doc(hidden)]
+    pub fn pin_fragment_root_batch_detach_publication(
+        &mut self,
+        lease: &SchedulerTermLease,
+        publication: RegionSetFragmentDetachPublication,
+    ) -> RegionSetFragmentDetachStep<()> {
+        let mut work_performed = 0;
+        let result = (|| {
+            if publication.root_preparation.is_some()
+                || publication.root_group.is_some()
+                || !publication.root_group_prepared
+                || publication.unique_fragment.is_some()
+                || publication.active_carrier_cursor != publication.active_carriers.len()
+                || publication.refresh_identity.is_some()
+                || publication.refresh_cursor != publication.traversal.nodes.len()
+            {
+                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+            }
+            let observed = self
+                .root_scan_identity(lease)
+                .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
+            work_performed = work_performed.saturating_add(1);
+            if !publication.identity.same_publication(&observed) {
+                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+            }
+            let pin = self.try_pin_active_writable_slots(&publication.active_slots);
+            work_performed = work_performed.saturating_add(pin.work_performed);
+            pin.result?;
+            Ok(())
+        })();
+        RegionSetFragmentDetachStep {
+            work_performed,
+            result,
+        }
     }
 
     /// Retire a suspended detach without changing the source owner.
@@ -598,28 +1272,48 @@ impl RegionSetOwner {
         &mut self,
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
-    ) -> Result<RegionSetFragmentDetachCommit, RegionSetFragmentDetachRejection> {
-        if roots.is_empty() {
-            return Err(RegionSetFragmentDetachRejection::ZeroRoots);
+    ) -> RegionSetFragmentDetachStep<RegionSetFragmentDetachCommit> {
+        let mut owned_roots = Vec::new();
+        if owned_roots.try_reserve_exact(roots.len()).is_err()
+            || owned_roots.capacity() != roots.len()
+        {
+            return RegionSetFragmentDetachStep {
+                work_performed: 0,
+                result: Err(RegionSetFragmentDetachRejection::AllocationFailure),
+            };
         }
-        lease
-            .validate_region_set_detach_open()
-            .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
-        let identity = self
-            .root_scan_identity(lease)
-            .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
-        for (index, root) in roots.iter().copied().enumerate() {
-            self.shallow_validate_root_word(&identity, root)
-                .map_err(|rejection| RegionSetFragmentDetachRejection::Root { index, rejection })?;
+        owned_roots.extend_from_slice(roots);
+        let mut work_performed = roots.len();
+        let mut session = match self.start_fragment_root_batch_detach(lease, owned_roots) {
+            Ok(session) => session,
+            Err(error) => {
+                return RegionSetFragmentDetachStep {
+                    work_performed,
+                    result: Err(error),
+                };
+            }
+        };
+        loop {
+            let step = self.advance_fragment_root_batch_detach(lease, &mut session);
+            work_performed = work_performed.saturating_add(step.work_performed);
+            match step.result {
+                Err(error) => {
+                    return RegionSetFragmentDetachStep {
+                        work_performed,
+                        result: Err(error),
+                    };
+                }
+                Ok(RegionSetFragmentDetachProgress::Pending) => {}
+                Ok(RegionSetFragmentDetachProgress::Ready) => {
+                    let finish = self.finish_fragment_root_batch_detach(lease, session);
+                    work_performed = work_performed.saturating_add(finish.work_performed);
+                    return RegionSetFragmentDetachStep {
+                        work_performed,
+                        result: finish.result,
+                    };
+                }
+            }
         }
-        let commit = detach_region_set_root_batch(
-            self,
-            lease,
-            roots,
-            RegionSetFragmentDetachFaultSelector::default(),
-        )?;
-        self.pin_active_writable_slots(&commit.active_writable_slots);
-        Ok(commit)
     }
 
     /// Pin an active writable backing when bit-syntax matching starts.
@@ -681,21 +1375,41 @@ impl RegionSetOwner {
         &mut self,
         lease: &SchedulerTermLease,
         root: ExecutionWord,
-    ) -> Result<DetachedTerm, RegionSetDetachedTermDetachRejection> {
+    ) -> RegionSetDetachedTermDetachStep {
         let role = self
             .with_owner_term_ref(root, |term| term.detached_message_role())
-            .map_err(RegionSetDetachedTermDetachRejection::Source)?
-            .map_err(RegionSetDetachedTermDetachRejection::Projection)?;
+            .map_err(RegionSetDetachedTermDetachRejection::Source)
+            .and_then(|role| role.map_err(RegionSetDetachedTermDetachRejection::Projection));
+        let role = match role {
+            Ok(role) => role,
+            Err(error) => {
+                return RegionSetDetachedTermDetachStep {
+                    work_performed: 0,
+                    result: Err(error),
+                };
+            }
+        };
         match role {
-            RegionSetDetachedMessageRolePlan::Inline(value) => Ok(DetachedTerm::from_inline(value)),
+            RegionSetDetachedMessageRolePlan::Inline(value) => RegionSetDetachedTermDetachStep {
+                work_performed: 0,
+                result: Ok(DetachedTerm::from_inline(value)),
+            },
             RegionSetDetachedMessageRolePlan::Compound(root) => {
-                let detached = self
-                    .detach_fragment_root_batch(lease, &[root])
-                    .map_err(RegionSetDetachedTermDetachRejection::Fragment)?;
-                detached
-                    .fragment
-                    .into_detached_root(0)
-                    .map_err(|_| RegionSetDetachedTermDetachRejection::RootCardinality)
+                let detached = self.detach_fragment_root_batch(lease, &[root]);
+                let work_performed = detached.work_performed.saturating_add(1);
+                let result = detached
+                    .result
+                    .map_err(RegionSetDetachedTermDetachRejection::Fragment)
+                    .and_then(|detached| {
+                        detached
+                            .fragment
+                            .into_detached_root(0)
+                            .map_err(|_| RegionSetDetachedTermDetachRejection::RootCardinality)
+                    });
+                RegionSetDetachedTermDetachStep {
+                    work_performed,
+                    result,
+                }
             }
         }
     }
@@ -715,123 +1429,138 @@ impl RegionSetOwner {
         payload: ExecutionWord,
         live_label: Option<ExecutionWord>,
         io_reply_tag: &AtomIndex,
-    ) -> Result<RegionSetDetachedMessageCommit, RegionSetFragmentDetachRejection> {
-        lease
-            .validate_region_set_detach_open()
-            .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
-        let identity = self
-            .root_scan_identity(lease)
-            .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
-        self.shallow_validate_root_word(&identity, payload)
-            .map_err(|rejection| RegionSetFragmentDetachRejection::Root {
-                index: 0,
-                rejection,
-            })?;
-        if let Some(label) = live_label {
-            self.shallow_validate_root_word(&identity, label)
+    ) -> RegionSetFragmentDetachStep<RegionSetDetachedMessageCommit> {
+        let mut work_performed = 0;
+        let result = (|| {
+            lease
+                .validate_region_set_detach_open()
+                .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
+            let identity = self
+                .root_scan_identity(lease)
+                .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
+            self.shallow_validate_root_word(&identity, payload)
                 .map_err(|rejection| RegionSetFragmentDetachRejection::Root {
-                    index: 1,
+                    index: 0,
                     rejection,
                 })?;
-        }
-        let marker = self
-            .publication_marker()
-            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        let (payload, io_reply) = self
-            .with_owner_term_ref(
-                payload,
-                |message| -> Result<
-                    RegionSetDetachedMessagePlan,
-                    RegionSetTermProjectionRejection,
-                > {
-                    let payload = message.detached_message_role()?;
-                    let Some(3) = message.tuple_arity()? else {
-                        return Ok((payload, None));
-                    };
-                    let tag_matches = message
-                        .with_tuple_element(0, |tag| {
-                            tag.atom_registry_index().is_some_and(|index| {
-                                crate::atom_registry::resolve(index)
-                                    .is_some_and(|entry| entry.atom_index() == io_reply_tag)
-                            })
-                        })?
-                        .unwrap_or(false);
-                    if !tag_matches {
-                        return Ok((payload, None));
-                    }
-                    let reply_as = match message.with_tuple_element(1, |candidate| {
-                        candidate.with_ordinary_ref(|reference| {
-                            reference
-                                .internal_domain()
-                                .filter(|vm| marker.belongs_to_vm(vm))
-                                .map(|_| reference.clone())
-                        })
-                    })? {
-                        Some(projected) => projected?.flatten(),
-                        None => None,
-                    };
-                    let Some(reply_as) = reply_as else {
-                        return Ok((payload, None));
-                    };
-                    let (reply, positive_integer) = match message
-                        .with_tuple_element(2, |reply| {
-                            Ok((reply.detached_message_role()?, reply.is_positive_integer()?))
-                        })? {
-                        Some(projected) => projected?,
-                        None => {
-                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
-                        }
-                    };
-                    Ok((payload, Some((reply_as, reply, positive_integer))))
-                },
-            )
-            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-
-        let live_label = live_label
-            .map(|label| {
-                self.with_owner_term_ref(label, |label| label.detached_message_role())
+            if let Some(label) = live_label {
+                self.shallow_validate_root_word(&identity, label)
+                    .map_err(|rejection| RegionSetFragmentDetachRejection::Root {
+                        index: 1,
+                        rejection,
+                    })?;
+            }
+            let marker = self
+                .publication_marker()
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            let (payload, io_reply) =
+                self
+                    .with_owner_term_ref(
+                        payload,
+                        |message| -> Result<
+                            RegionSetDetachedMessagePlan,
+                            RegionSetTermProjectionRejection,
+                        > {
+                            let payload = message.detached_message_role()?;
+                            let Some(3) = message.tuple_arity()? else {
+                                return Ok((payload, None));
+                            };
+                            let tag_matches = message
+                                .with_tuple_element(0, |tag| {
+                                    tag.atom_registry_index().is_some_and(|index| {
+                                        crate::atom_registry::resolve(index)
+                                            .is_some_and(|entry| entry.atom_index() == io_reply_tag)
+                                    })
+                                })?
+                                .unwrap_or(false);
+                            if !tag_matches {
+                                return Ok((payload, None));
+                            }
+                            let reply_as = match message.with_tuple_element(1, |candidate| {
+                                candidate.with_ordinary_ref(|reference| {
+                                    reference
+                                        .internal_domain()
+                                        .filter(|vm| marker.belongs_to_vm(vm))
+                                        .map(|_| reference.clone())
+                                })
+                            })? {
+                                Some(projected) => projected?.flatten(),
+                                None => None,
+                            };
+                            let Some(reply_as) = reply_as else {
+                                return Ok((payload, None));
+                            };
+                            let (reply, positive_integer) =
+                                match message.with_tuple_element(2, |reply| {
+                                    Ok((
+                                        reply.detached_message_role()?,
+                                        reply.is_positive_integer()?,
+                                    ))
+                                })? {
+                                    Some(projected) => projected?,
+                                    None => {
+                                        return Err(
+                                            RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                        );
+                                    }
+                                };
+                            Ok((payload, Some((reply_as, reply, positive_integer))))
+                        },
+                    )
                     .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-                    .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)
+                    .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+
+            let live_label = live_label
+                .map(|label| {
+                    self.with_owner_term_ref(label, |label| label.detached_message_role())
+                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)
+                })
+                .transpose()?;
+            let mut compound_roots = [ExecutionWord::nil(); 3];
+            let mut compound_root_count = 0_usize;
+            let mut bind_role = |role| match role {
+                RegionSetDetachedMessageRolePlan::Inline(inline) => {
+                    RegionSetDetachedMessageRole::Inline(inline)
+                }
+                RegionSetDetachedMessageRolePlan::Compound(word) => {
+                    let ordinal = compound_root_count;
+                    compound_roots[ordinal] = word;
+                    compound_root_count += 1;
+                    RegionSetDetachedMessageRole::FragmentRoot(ordinal)
+                }
+            };
+            let payload = bind_role(payload);
+            let live_label = live_label.map(&mut bind_role);
+            let io_reply =
+                io_reply.map(
+                    |(reply_as, reply, positive_integer)| RegionSetDetachedIoReply {
+                        reply_as,
+                        body: bind_role(reply),
+                        positive_integer,
+                    },
+                );
+            let (fragment, report) = if compound_root_count == 0 {
+                (None, None)
+            } else {
+                let detached =
+                    self.detach_fragment_root_batch(lease, &compound_roots[..compound_root_count]);
+                work_performed = detached.work_performed;
+                let detached = detached.result?;
+                (Some(detached.fragment), Some(detached.report))
+            };
+            Ok(RegionSetDetachedMessageCommit {
+                fragment,
+                report,
+                payload,
+                live_label,
+                io_reply,
             })
-            .transpose()?;
-        let mut compound_roots = [ExecutionWord::nil(); 3];
-        let mut compound_root_count = 0_usize;
-        let mut bind_role = |role| match role {
-            RegionSetDetachedMessageRolePlan::Inline(inline) => {
-                RegionSetDetachedMessageRole::Inline(inline)
-            }
-            RegionSetDetachedMessageRolePlan::Compound(word) => {
-                let ordinal = compound_root_count;
-                compound_roots[ordinal] = word;
-                compound_root_count += 1;
-                RegionSetDetachedMessageRole::FragmentRoot(ordinal)
-            }
-        };
-        let payload = bind_role(payload);
-        let live_label = live_label.map(&mut bind_role);
-        let io_reply =
-            io_reply.map(
-                |(reply_as, reply, positive_integer)| RegionSetDetachedIoReply {
-                    reply_as,
-                    body: bind_role(reply),
-                    positive_integer,
-                },
-            );
-        let (fragment, report) = if compound_root_count == 0 {
-            (None, None)
-        } else {
-            let detached =
-                self.detach_fragment_root_batch(lease, &compound_roots[..compound_root_count])?;
-            (Some(detached.fragment), Some(detached.report))
-        };
-        Ok(RegionSetDetachedMessageCommit {
-            fragment,
-            report,
-            payload,
-            live_label,
-            io_reply,
-        })
+        })();
+        RegionSetFragmentDetachStep {
+            work_performed,
+            result,
+        }
     }
 
     #[cfg(test)]

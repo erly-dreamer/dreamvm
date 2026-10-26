@@ -1326,7 +1326,7 @@ impl PendingMessageTracePrimitive {
             return Err((Failure::StaleRequest, 0));
         }
         if bank.detach.is_none() {
-            return match scope.start_owned_term_cohort_detach(lease, &[bank.result]) {
+            return match scope.start_owned_term_cohort_detach(lease, vec![bank.result]) {
                 Ok(detach) => {
                     bank.detach = Some(detach);
                     bank.result = scope.nil();
@@ -1345,56 +1345,39 @@ impl PendingMessageTracePrimitive {
             .detach
             .as_mut()
             .expect("the original result detach is installed");
-        let refresh = match scope.refresh_owned_term_cohort_detach_after_collection(lease, detach) {
+        let refresh = scope.refresh_owned_term_cohort_detach_after_collection(lease, detach);
+        let refresh_work = match refresh.result {
             Ok(work) => work,
             Err(failure) if crate::root_inventory::cohort_detach_allocation_failure(&failure) => {
                 self.allocation_retry = true;
-                return Ok(0);
+                return Ok(refresh.work_performed);
             }
-            Err(_) => return Err((Failure::Publication, 0)),
+            Err(_) => return Err((Failure::Publication, refresh.work_performed)),
         };
-        let progress = match scope.advance_owned_term_cohort_detach(lease, detach) {
+        let step = scope.advance_owned_term_cohort_detach(lease, detach);
+        let work = refresh_work
+            .checked_add(step.work_performed)
+            .expect("message detach work fits usize");
+        let progress = match step.result {
             Ok(progress) => progress,
             Err(failure) if crate::root_inventory::cohort_detach_allocation_failure(&failure) => {
                 self.allocation_retry = true;
-                return Ok(refresh);
+                return Ok(work);
             }
-            Err(_) => return Err((Failure::Publication, refresh)),
+            Err(_) => return Err((Failure::Publication, work)),
         };
-        let charged = |work| {
-            refresh
-                .checked_add(work)
-                .expect("message detach work fits usize")
-        };
-        let (work, result) = match progress {
-            Progress::Pending { work_charged } | Progress::NeedEntryAllocation { work_charged } => {
-                return Ok(charged(work_charged));
-            }
-            Progress::NeedCapacity { work_charged, need } => (
-                charged(work_charged),
-                scope.reserve_owned_term_cohort_detach_capacity(detach, need),
-            ),
-            Progress::NeedResidentSemanticRoot {
-                work_charged,
-                need,
-                placeholder_prepared,
-            } => (
-                charged(work_charged),
-                if placeholder_prepared {
-                    scope.fulfill_owned_term_cohort_detach_semantic_root(lease, detach, &need)
-                } else {
-                    scope.prepare_owned_term_cohort_detach_semantic_root(detach, &need)
-                },
-            ),
-            Progress::Ready { work_charged } => {
-                let work = charged(work_charged);
+        match progress {
+            Progress::Pending => Ok(work),
+            Progress::Ready => {
                 let detach = bank
                     .detach
                     .take()
                     .expect("one ready result retains its source");
-                let cohort = scope
-                    .finish_owned_term_cohort_detach(lease, detach)
-                    .map_err(|_| (Failure::Publication, work))?;
+                let finish = scope.finish_owned_term_cohort_detach(lease, detach);
+                let work = work
+                    .checked_add(finish.work_performed)
+                    .expect("message detach finish work fits usize");
+                let cohort = finish.result.map_err(|_| (Failure::Publication, work))?;
                 let mut terms = cohort.into_terms();
                 let result = terms.next().ok_or((Failure::Publication, work))?;
                 if terms.next().is_some() {
@@ -1402,17 +1385,9 @@ impl PendingMessageTracePrimitive {
                 }
                 self.ready = Some(Ok(result));
                 self.awaiting_detach = false;
-                return Ok(work);
             }
-        };
-        match result {
-            Ok(()) => Ok(work),
-            Err(failure) if crate::root_inventory::cohort_detach_allocation_failure(&failure) => {
-                self.allocation_retry = true;
-                Ok(work)
-            }
-            Err(_) => Err((Failure::Publication, work)),
         }
+        Ok(work)
     }
 
     pub(crate) fn advance_build(

@@ -52,24 +52,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 inventory.advance_resident_completed_return_source_detach(heap_scope, lease)
             });
         match progress {
-            Ok(Ok(Outcome::Retry { work_charged })) => {
-                task.interp
-                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
-                Ok(None)
-            }
-            Ok(Ok(Outcome::SourcesReady { work_charged })) => {
-                task.interp
-                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+            Ok(Ok(Outcome::Retry { work_performed: _ })) => Ok(None),
+            Ok(Ok(Outcome::SourcesReady { work_performed: _ })) => {
                 task.interp.take_completed_return_source().map(Some)
             }
             Ok(Err(Failure::Request(failure))) => Err(failure),
+            Ok(Err(Failure::RequestAfterWork {
+                failure,
+                work_performed: _,
+            })) => Err(failure),
             Ok(Err(Failure::Source {
                 failure,
-                work_charged,
+                work_performed: _,
                 retry_safe,
             })) => {
-                task.interp
-                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                 let _ = failure;
                 if retry_safe {
                     Ok(None)

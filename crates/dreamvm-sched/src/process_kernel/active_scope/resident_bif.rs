@@ -410,21 +410,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                 );
                 match progress {
-                    Ok(Ok(DetachOutcome::Retry { work_charged })) => {
-                        task.interp.charge_persistent_term_work(work_charged);
+                    Ok(Ok(DetachOutcome::Retry { work_performed: _ })) => {
                         RunningResidentMaterialization::Retry(request)
                     }
-                    Ok(Ok(DetachOutcome::SourcesReady { work_charged })) => {
-                        task.interp.charge_persistent_term_work(work_charged);
+                    Ok(Ok(DetachOutcome::SourcesReady { work_performed: _ })) => {
                         RunningResidentMaterialization::Retry(request)
                     }
                     Ok(Err(DetachFailure::Request(failure))) => abort(task, request, failure),
+                    Ok(Err(DetachFailure::RequestAfterWork {
+                        failure,
+                        work_performed: _,
+                    })) => abort(task, request, failure),
                     Ok(Err(DetachFailure::Source {
                         failure,
-                        work_charged,
+                        work_performed: _,
                         retry_safe,
                     })) => {
-                        task.interp.charge_persistent_term_work(work_charged);
                         if retry_safe {
                             RunningResidentMaterialization::Retry(request)
                         } else {
@@ -1443,24 +1444,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                 );
                 match progress {
-                    Ok(Ok(DetachOutcome::Retry { work_charged })) => {
-                        task.interp
-                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                    Ok(Ok(DetachOutcome::Retry { work_performed: _ })) => {
                         RunningResidentMaterialization::Retry(request)
                     }
-                    Ok(Ok(DetachOutcome::SourcesReady { work_charged })) => {
-                        task.interp
-                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                    Ok(Ok(DetachOutcome::SourcesReady { work_performed: _ })) => {
                         RunningResidentMaterialization::Installed
                     }
                     Ok(Err(DetachFailure::Request(failure))) => abort(task, request, failure),
+                    Ok(Err(DetachFailure::RequestAfterWork {
+                        failure,
+                        work_performed: _,
+                    })) => abort(task, request, failure),
                     Ok(Err(DetachFailure::Source {
                         failure,
-                        work_charged,
+                        work_performed: _,
                         retry_safe,
                     })) => {
-                        task.interp
-                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                         if retry_safe {
                             RunningResidentMaterialization::Retry(request)
                         } else {
@@ -2788,30 +2787,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         )
                     });
                 match progress {
-                    Ok(Ok(Outcome::SourcesReady { work_charged })) => {
-                        task.interp.charge_resident_yielding_reductions(
-                            u32::try_from(work_charged.div_ceil(32)).unwrap_or(u32::MAX),
-                        );
+                    Ok(Ok(Outcome::SourcesReady { work_performed: _ })) => {
                         break;
                     }
-                    Ok(Ok(Outcome::Retry { work_charged: 0 })) if !installed => continue,
-                    Ok(Ok(Outcome::Retry { work_charged })) => {
-                        task.interp.charge_resident_yielding_reductions(
-                            u32::try_from(work_charged.div_ceil(32)).unwrap_or(u32::MAX),
-                        );
+                    Ok(Ok(Outcome::Retry { work_performed: 0 })) if !installed => continue,
+                    Ok(Ok(Outcome::Retry { work_performed: _ })) => {
                         return RunningResidentMaterialization::Retry(request);
                     }
                     Ok(Err(Failure::Request(failure))) => {
                         return RunningResidentMaterialization::Fatal(failure);
                     }
+                    Ok(Err(Failure::RequestAfterWork {
+                        failure,
+                        work_performed: _,
+                    })) => return RunningResidentMaterialization::Fatal(failure),
                     Ok(Err(Failure::Source {
-                        work_charged,
+                        work_performed: _,
                         retry_safe,
                         ..
                     })) => {
-                        task.interp.charge_resident_yielding_reductions(
-                            u32::try_from(work_charged.div_ceil(32)).unwrap_or(u32::MAX),
-                        );
                         if retry_safe {
                             return RunningResidentMaterialization::Retry(request);
                         } else {
@@ -2870,24 +2864,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     });
                 return match progress {
                     Ok(Ok(
-                        Outcome::Retry { work_charged } | Outcome::SourcesReady { work_charged },
-                    )) => {
-                        task.interp.charge_resident_yielding_reductions(
-                            u32::try_from(work_charged.div_ceil(32)).unwrap_or(u32::MAX),
-                        );
-                        RunningResidentMaterialization::Retry(request)
-                    }
+                        Outcome::Retry { work_performed: _ }
+                        | Outcome::SourcesReady { work_performed: _ },
+                    )) => RunningResidentMaterialization::Retry(request),
                     Ok(Err(Failure::Request(failure))) => {
                         RunningResidentMaterialization::Fatal(failure)
                     }
+                    Ok(Err(Failure::RequestAfterWork {
+                        failure,
+                        work_performed: _,
+                    })) => RunningResidentMaterialization::Fatal(failure),
                     Ok(Err(Failure::Source {
-                        work_charged,
+                        work_performed: _,
                         retry_safe,
                         ..
                     })) => {
-                        task.interp.charge_resident_yielding_reductions(
-                            u32::try_from(work_charged.div_ceil(32)).unwrap_or(u32::MAX),
-                        );
                         if retry_safe {
                             RunningResidentMaterialization::Retry(request)
                         } else {
@@ -3301,20 +3292,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
                 return match progress {
                     Ok(Ok(
-                        Outcome::Retry { work_charged } | Outcome::SourcesReady { work_charged },
-                    )) => {
-                        task.interp.charge_init_config_fd_work(work_charged);
-                        RunningResidentMaterialization::Retry(request)
-                    }
+                        Outcome::Retry { work_performed: _ }
+                        | Outcome::SourcesReady { work_performed: _ },
+                    )) => RunningResidentMaterialization::Retry(request),
                     Ok(Err(Failure::Request(failure))) => {
                         RunningResidentMaterialization::Fatal(failure)
                     }
+                    Ok(Err(Failure::RequestAfterWork {
+                        failure,
+                        work_performed: _,
+                    })) => RunningResidentMaterialization::Fatal(failure),
                     Ok(Err(Failure::Source {
                         failure,
-                        work_charged,
+                        work_performed: _,
                         retry_safe,
                     })) => {
-                        task.interp.charge_init_config_fd_work(work_charged);
                         let _ = failure;
                         if retry_safe {
                             match task.interp.init_config_fd_system_limit(target) {
@@ -3410,20 +3402,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
                 match progress {
                     Ok(Ok(
-                        Outcome::Retry { work_charged } | Outcome::SourcesReady { work_charged },
+                        Outcome::Retry { work_performed: _ }
+                        | Outcome::SourcesReady { work_performed: _ },
                     )) => {
-                        task.interp
-                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                         return Err(ResidentStatelessBifFailure::RootInventory);
                     }
                     Ok(Err(Failure::Request(failure))) => return Err(failure),
+                    Ok(Err(Failure::RequestAfterWork {
+                        failure,
+                        work_performed: _,
+                    })) => return Err(failure),
                     Ok(Err(Failure::Source {
                         failure,
-                        work_charged,
+                        work_performed: _,
                         retry_safe,
                     })) => {
-                        task.interp
-                            .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
                         let _ = failure;
                         return Err(if retry_safe {
                             ResidentStatelessBifFailure::RootInventory

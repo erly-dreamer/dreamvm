@@ -310,8 +310,9 @@ pub(crate) use settlement::{
     RunningWritableInitialization, RustHostExitSourceBuildPass,
     RustHostResidentSendPreflightOutcome, RustHostResidentSendSettlement,
     RustHostSelectedSendDrive, RustHostSendSourceSettlement, RustHostSourceBuildPass,
-    SelectedFiberReceiveDrive, SelectedFiberRelationshipPreparationFailure,
-    SelectedInetControlReply, SelectedMailboxAwaitDrive, SelectedMailboxAwaitReturnPreparation,
+    SelectedFiberReceiveDrive, SelectedFiberReceiveStep,
+    SelectedFiberRelationshipPreparationFailure, SelectedInetControlReply,
+    SelectedMailboxAwaitDrive, SelectedMailboxAwaitReturnPreparation,
     SelectedNativeFiberPrepublication, SelectedPendingBeamActivation, SelectedPendingBeamBuild,
     SelectedPendingBeamExit, SelectedSocketDataAdmission,
 };

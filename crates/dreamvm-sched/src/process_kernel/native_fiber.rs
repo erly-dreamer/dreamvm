@@ -2421,21 +2421,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         now_ms: u64,
-    ) -> SelectedFiberReceiveDrive {
+    ) -> SelectedFiberReceiveStep {
         use crate::task::{
             PendingFiberReceiveMessage, PendingFiberReceiveResume, PendingResidentFiberReceive,
             PendingResidentReceiveTrace,
         };
         use dreamvm_process::ResidentFiberReceivePreparation as Preparation;
 
+        let mut work_performed = 0;
+        macro_rules! step {
+            ($result:expr) => {
+                SelectedFiberReceiveStep {
+                    work_performed,
+                    result: $result,
+                }
+            };
+        }
+
         let Some(pending) = task.pending_fiber_receive.take() else {
-            return SelectedFiberReceiveDrive::Absent;
+            return step!(SelectedFiberReceiveDrive::Absent);
         };
         let (refs, select_any, deadline_abs, removal, message, trace, watched_index, kind) =
             match pending {
                 PendingResidentFiberReceive::Ready { resume } => {
                     self.complete_receive_removal_service();
-                    return SelectedFiberReceiveDrive::Ready { resume };
+                    return step!(SelectedFiberReceiveDrive::Ready { resume });
                 }
                 PendingResidentFiberReceive::Waiting {
                     refs,
@@ -2472,27 +2482,35 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         },
                     );
                     let prepared = match prepared {
-                        Ok(Ok(prepared)) => prepared,
-                        Ok(Err(
-                            dreamvm_process::ResidentFiberReceivePreparationFailure::ColdState(_),
-                        )) => {
-                            task.pending_fiber_receive =
-                                Some(PendingResidentFiberReceive::Waiting {
-                                    refs,
-                                    select_any,
-                                    deadline_abs,
-                                });
-                            return SelectedFiberReceiveDrive::Retry { attempt: 1 };
+                        Ok(prepared) => {
+                            work_performed = prepared.work_performed;
+                            match prepared.result {
+                                Ok(prepared) => prepared,
+                                Err(
+                                    dreamvm_process::ResidentFiberReceivePreparationFailure::ColdState(_),
+                                ) => {
+                                    task.pending_fiber_receive =
+                                        Some(PendingResidentFiberReceive::Waiting {
+                                            refs,
+                                            select_any,
+                                            deadline_abs,
+                                        });
+                                    return step!(SelectedFiberReceiveDrive::Retry { attempt: 1 });
+                                }
+                                Err(
+                                    dreamvm_process::ResidentFiberReceivePreparationFailure::Candidate(_)
+                                    | dreamvm_process::ResidentFiberReceivePreparationFailure::Term(_)
+                                    | dreamvm_process::ResidentFiberReceivePreparationFailure::Projection(_)
+                                    | dreamvm_process::ResidentFiberReceivePreparationFailure::Detach(_),
+                                ) => {
+                                    self.complete_receive_removal_service();
+                                    return step!(SelectedFiberReceiveDrive::Fatal { incident: None });
+                                }
+                            }
                         }
-                        Ok(Err(
-                            dreamvm_process::ResidentFiberReceivePreparationFailure::Candidate(_)
-                            | dreamvm_process::ResidentFiberReceivePreparationFailure::Term(_)
-                            | dreamvm_process::ResidentFiberReceivePreparationFailure::Projection(_)
-                            | dreamvm_process::ResidentFiberReceivePreparationFailure::Detach(_),
-                        ))
-                        | Err(_) => {
+                        Err(_) => {
                             self.complete_receive_removal_service();
-                            return SelectedFiberReceiveDrive::Fatal { incident: None };
+                            return step!(SelectedFiberReceiveDrive::Fatal { incident: None });
                         }
                     };
                     match prepared {
@@ -2511,7 +2529,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         resume: PendingFiberReceiveResume::new(Resume::TimedOut),
                                     });
                                 self.complete_receive_removal_service();
-                                return SelectedFiberReceiveDrive::Installed;
+                                return step!(SelectedFiberReceiveDrive::Installed);
                             }
                             task.pending_fiber_receive =
                                 Some(PendingResidentFiberReceive::Waiting {
@@ -2520,7 +2538,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     deadline_abs,
                                 });
                             self.complete_receive_removal_service();
-                            return SelectedFiberReceiveDrive::Parked;
+                            return step!(SelectedFiberReceiveDrive::Parked);
                         }
                         Preparation::Advanced => {
                             task.pending_fiber_receive =
@@ -2529,7 +2547,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     select_any,
                                     deadline_abs,
                                 });
-                            return SelectedFiberReceiveDrive::Retry { attempt: 0 };
+                            return step!(SelectedFiberReceiveDrive::Retry { attempt: 0 });
                         }
                         Preparation::Matched {
                             removal,
@@ -2609,7 +2627,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     watched_index,
                                     kind,
                                 });
-                            return SelectedFiberReceiveDrive::Retry { attempt: 1 };
+                            return step!(SelectedFiberReceiveDrive::Retry { attempt: 1 });
                         }
                     };
                     publication_incident =
@@ -2634,7 +2652,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         watched_index,
                         kind,
                     });
-                    return SelectedFiberReceiveDrive::Retry { attempt: 1 };
+                    return step!(SelectedFiberReceiveDrive::Retry { attempt: 1 });
                 }
             }
         }
@@ -2652,10 +2670,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         });
         self.complete_receive_removal_service();
         match publication_incident {
-            Some(incident) => SelectedFiberReceiveDrive::Fatal {
+            Some(incident) => step!(SelectedFiberReceiveDrive::Fatal {
                 incident: Some(incident),
-            },
-            None => SelectedFiberReceiveDrive::Installed,
+            }),
+            None => step!(SelectedFiberReceiveDrive::Installed),
         }
     }
 }
@@ -3053,17 +3071,28 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         now_ms: u64,
-    ) -> SelectedFiberReceiveDrive {
+    ) -> SelectedFiberReceiveStep {
         if self.residents.claim_current_thread().is_err() {
-            return SelectedFiberReceiveDrive::Fatal { incident: None };
+            return SelectedFiberReceiveStep {
+                work_performed: 0,
+                result: SelectedFiberReceiveDrive::Fatal { incident: None },
+            };
         }
         // This outer owner outlives the RunLease on every return and unwind.
         let mut retirement = None;
         let Some(mut lease) = (match self.residents.lease_pid(pid) {
             Ok(lease) => lease,
-            Err(_) => return SelectedFiberReceiveDrive::Fatal { incident: None },
+            Err(_) => {
+                return SelectedFiberReceiveStep {
+                    work_performed: 0,
+                    result: SelectedFiberReceiveDrive::Fatal { incident: None },
+                };
+            }
         }) else {
-            return SelectedFiberReceiveDrive::Absent;
+            return SelectedFiberReceiveStep {
+                work_performed: 0,
+                result: SelectedFiberReceiveDrive::Absent,
+            };
         };
         let state = &mut self.state;
         let services = &self.services;
@@ -3122,21 +3151,31 @@ impl ProcessKernel {
         });
         let outcome = match driven {
             Ok(outcome) => outcome,
-            Err(_) => SelectedFiberReceiveDrive::Fatal { incident: None },
+            Err(_) => SelectedFiberReceiveStep {
+                work_performed: 0,
+                result: SelectedFiberReceiveDrive::Fatal { incident: None },
+            },
         };
+        let work_performed = outcome.work_performed;
         let restored = lease.restore_origin().is_ok();
         if let Some(retirement) = retirement
             && let Err(incident) = retirement.retire()
         {
-            if let Some(later) = retire_selected_send_values(outcome) {
+            if let Some(later) = retire_selected_send_values(outcome.result) {
                 crate::host_attachment::retire_panic_contained(later);
             }
-            return SelectedFiberReceiveDrive::Fatal {
-                incident: Some(incident),
+            return SelectedFiberReceiveStep {
+                work_performed,
+                result: SelectedFiberReceiveDrive::Fatal {
+                    incident: Some(incident),
+                },
             };
         }
         if !restored {
-            return SelectedFiberReceiveDrive::Fatal { incident: None };
+            return SelectedFiberReceiveStep {
+                work_performed,
+                result: SelectedFiberReceiveDrive::Fatal { incident: None },
+            };
         }
         outcome
     }
@@ -3585,7 +3624,7 @@ impl ProcessKernel {
     pub(super) fn take_selected_native_fiber_message(
         &mut self,
         pid: &DreamPid,
-    ) -> Result<Option<OwnedTerm>, dreamvm_process::ResidentNativeMailboxTakeFailure> {
+    ) -> dreamvm_process::ResidentNativeMailboxTakeOutcome<Option<OwnedTerm>> {
         let Self {
             state, residents, ..
         } = self;
@@ -3596,7 +3635,10 @@ impl ProcessKernel {
             .lease_pid(pid)
             .expect("an installed native fiber retains Store identity")
         else {
-            return Ok(None);
+            return dreamvm_process::ResidentNativeMailboxTakeOutcome {
+                work_performed: 0,
+                result: Ok(None),
+            };
         };
         assert_eq!(lease.execution_kind(), ResidentExecutionKind::Fiber);
         let key = LocalPidKey::validated(state.identity_domain(), pid)
@@ -3620,16 +3662,21 @@ impl ProcessKernel {
             )
         });
         lease.finish_parked();
-        taken.map(|message| {
-            message.map(|(message, token)| {
-                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    drop(token);
-                })) {
-                    crate::host_attachment::retire_panic_contained(payload);
-                }
-                message
-            })
-        })
+        dreamvm_process::ResidentNativeMailboxTakeOutcome {
+            work_performed: taken.work_performed,
+            result: taken.result.map(|message| {
+                message.map(|(message, token)| {
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            drop(token);
+                        }))
+                    {
+                        crate::host_attachment::retire_panic_contained(payload);
+                    }
+                    message
+                })
+            }),
+        }
     }
 
     /// Advance one process-owned independent ref scan. A matching payload and
@@ -3640,13 +3687,12 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         refs: &[DreamRef],
-    ) -> Result<
+    ) -> dreamvm_process::ResidentNativeMailboxTakeOutcome<
         Option<(
             OwnedTerm,
             usize,
             dreamvm_process::ResidentFiberReceiveMatchKind,
         )>,
-        dreamvm_process::ResidentNativeMailboxTakeFailure,
     > {
         self.residents
             .claim_current_thread()
@@ -3657,7 +3703,10 @@ impl ProcessKernel {
             .lease_pid(pid)
             .expect("an installed native fiber retains Store identity")
         else {
-            return Ok(None);
+            return dreamvm_process::ResidentNativeMailboxTakeOutcome {
+                work_performed: 0,
+                result: Ok(None),
+            };
         };
         assert_eq!(lease.execution_kind(), ResidentExecutionKind::Fiber);
         let taken = lease.with_exact_resident(|mut resident, mut heap_scope| {
@@ -3669,16 +3718,21 @@ impl ProcessKernel {
             )
         });
         lease.finish_parked();
-        taken.map(|message| {
-            message.map(|(message, watched_index, kind, token)| {
-                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    drop(token);
-                })) {
-                    crate::host_attachment::retire_panic_contained(payload);
-                }
-                (message, watched_index, kind)
-            })
-        })
+        dreamvm_process::ResidentNativeMailboxTakeOutcome {
+            work_performed: taken.work_performed,
+            result: taken.result.map(|message| {
+                message.map(|(message, watched_index, kind, token)| {
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            drop(token);
+                        }))
+                    {
+                        crate::host_attachment::retire_panic_contained(payload);
+                    }
+                    (message, watched_index, kind)
+                })
+            }),
+        }
     }
 
     #[cfg(not(feature = "beam"))]
@@ -4046,9 +4100,11 @@ impl ProcessKernel {
                 None
             }
             NativeFiberPark::RecvAny(deadline) => {
-                let message = match self.take_selected_native_fiber_message(pid) {
+                let take = self.take_selected_native_fiber_message(pid);
+                *progressed |= take.work_performed != 0;
+                let message = match take.result {
                     Ok(message) => message,
-                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. }) => {
+                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending) => {
                         *progressed = true;
                         self.restore_fiber_park(pid, NativeFiberPark::RecvAny(deadline));
                         return None;
@@ -4084,7 +4140,8 @@ impl ProcessKernel {
 
             NativeFiberPark::RecvRefs { refs, deadline } => {
                 let taken = self.take_selected_native_fiber_ref_message(pid, &refs);
-                match taken {
+                *progressed |= taken.work_performed != 0;
+                match taken.result {
                     Ok(Some((message, _watched_index, _kind))) => {
                         Some(Some(Resume::Message(message)))
                     }
@@ -4096,7 +4153,7 @@ impl ProcessKernel {
                         self.restore_fiber_park(pid, NativeFiberPark::RecvRefs { refs, deadline });
                         None
                     }
-                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. }) => {
+                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending) => {
                         *progressed = true;
                         self.restore_fiber_park(pid, NativeFiberPark::RecvRefs { refs, deadline });
                         None
