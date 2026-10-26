@@ -4228,8 +4228,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     detached
                 },
             )
-            .map_err(|_| ())?
             .map_err(|_| ())?;
+        let _physical_work_performed = request_ids.work_performed;
+        let request_ids = request_ids.result.map_err(|_| ())?;
         let mut request_ids = request_ids.into_terms();
         let mut deliveries = Vec::new();
         deliveries

@@ -277,15 +277,19 @@ pub(crate) fn prepare_selected_receive_trace_batch(
         let source = match process.detach_selected_receive_trace_message(heap_scope, term_lease) {
             Ok(Some(source)) => source,
             Ok(None) => unreachable!("one observed receive holder remains installed"),
-            Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Fragment(
-                dreamvm_term::RegionSetFragmentDetachRejection::AllocationFailure
-                | dreamvm_term::RegionSetFragmentDetachRejection::Fragment(
-                    dreamvm_term::FragmentBuildRejection::ManifestStorage,
+            Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Cohort(
+                dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                    dreamvm_term::RegionSetFragmentDetachRejection::AllocationFailure
+                    | dreamvm_term::RegionSetFragmentDetachRejection::Fragment(
+                        dreamvm_term::FragmentBuildRejection::ManifestStorage,
+                    ),
                 ),
             ))
-            | Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Publication(
-                dreamvm_term::OwnedTermPublicationRejection::Roots(
-                    dreamvm_term::SharedRootPublicationRejection::Storage,
+            | Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Cohort(
+                dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Publication(
+                    dreamvm_term::OwnedTermPublicationRejection::Roots(
+                        dreamvm_term::SharedRootPublicationRejection::Storage,
+                    ),
                 ),
             )) => return SelectedReceiveTracePreparation::Pending,
             Err(failure) => {

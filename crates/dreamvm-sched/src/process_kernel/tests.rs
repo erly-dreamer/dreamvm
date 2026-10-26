@@ -11490,7 +11490,7 @@ fn local_name_on_node_call_resolves_in_the_native_process_kernel() {
         .unwrap();
     assert!(!matches!(
         kernel.drive_fiber_requests(&caller),
-        FiberRequestDrive::Ready(_)
+        FiberRequestDrive::Ready { .. }
     ));
     assert!(kernel.drain_host_ops());
     assert!(
@@ -11530,14 +11530,17 @@ fn remote_name_on_node_is_unroutable_in_the_native_process_kernel() {
         .unwrap();
     assert!(!matches!(
         kernel.drive_fiber_requests(&caller),
-        FiberRequestDrive::Ready(_)
+        FiberRequestDrive::Ready { .. }
     ));
     assert!(kernel.drain_host_ops());
     assert!(matches!(
         kernel.drive_fiber_requests(&caller),
-        FiberRequestDrive::Ready(Resume::ProcessRequest(Err(
-            dreamvm_messaging::ProcessCallError::Unroutable(_)
-        )))
+        FiberRequestDrive::Ready {
+            resume: Resume::ProcessRequest(
+                Err(dreamvm_messaging::ProcessCallError::Unroutable(_),)
+            ),
+            ..
+        }
     ));
     assert!(kernel.resident_is_alive(&caller));
 }

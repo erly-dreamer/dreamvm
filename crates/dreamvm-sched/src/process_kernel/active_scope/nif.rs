@@ -87,8 +87,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                 );
                 match progress {
-                    Ok(Ok(DetachOutcome::Retry { work_performed: _ }))
-                    | Ok(Ok(DetachOutcome::DocumentReady { work_performed: _ })) => {
+                    Ok(Ok(DetachOutcome::Retry)) | Ok(Ok(DetachOutcome::DocumentReady)) => {
                         RunningResidentNifInitSettlement::Retry {
                             request,
                             allocation_retry: false,
@@ -102,16 +101,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             failure,
                         )
                     }
-                    Ok(Err(PreparationFailure::RequestAfterWork {
-                        failure,
-                        work_performed: _,
-                    })) => Self::rollback_running_resident_nif_init(
-                        task,
-                        code_server,
-                        &request,
-                        failure,
-                    ),
-                    Ok(Err(PreparationFailure::Source { work_performed: _ })) => {
+                    Ok(Err(PreparationFailure::Source)) => {
                         Self::rollback_running_resident_nif_init(
                             task,
                             code_server,
@@ -784,17 +774,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 inventory.advance_resident_rustler_call_detach(heap_scope, lease, &call)
             });
         match progress {
-            Ok(Ok(
-                Outcome::Retry { work_performed: _ } | Outcome::SourcesReady { work_performed: _ },
-            )) => {}
+            Ok(Ok(Outcome::Retry | Outcome::SourcesReady)) => {}
             Ok(Err(Failure::Request(failure))) => return Err(failure),
-            Ok(Err(Failure::RequestAfterWork {
-                failure,
-                work_performed: _,
-            })) => return Err(failure),
             Ok(Err(Failure::Source {
                 failure,
-                work_performed: _,
                 retry_safe,
             })) => {
                 let _ = failure;

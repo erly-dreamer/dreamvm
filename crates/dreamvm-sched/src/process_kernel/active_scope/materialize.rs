@@ -52,18 +52,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 inventory.advance_resident_completed_return_source_detach(heap_scope, lease)
             });
         match progress {
-            Ok(Ok(Outcome::Retry { work_performed: _ })) => Ok(None),
-            Ok(Ok(Outcome::SourcesReady { work_performed: _ })) => {
-                task.interp.take_completed_return_source().map(Some)
-            }
+            Ok(Ok(Outcome::Retry)) => Ok(None),
+            Ok(Ok(Outcome::SourcesReady)) => task.interp.take_completed_return_source().map(Some),
             Ok(Err(Failure::Request(failure))) => Err(failure),
-            Ok(Err(Failure::RequestAfterWork {
-                failure,
-                work_performed: _,
-            })) => Err(failure),
             Ok(Err(Failure::Source {
                 failure,
-                work_performed: _,
                 retry_safe,
             })) => {
                 let _ = failure;
@@ -125,35 +118,44 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         )
                     },
                 );
+                let detached = match detached {
+                    Ok(step) => {
+                        let _physical_work_performed = step.work_performed;
+                        step.result
+                    }
+                    Err(_) => {
+                        task.interp.abort_resident_receive_candidate();
+                        return RunningResidentMaterialization::Fatal(Failure::TraceDetach);
+                    }
+                };
                 let (removal, detached_trace) = match detached {
-                    Ok(Ok(detached)) => detached,
-                    Ok(Err(
+                    Ok(detached) => detached,
+                    Err(
                         crate::root_inventory::RunningResidentReceivePreparationFailure::Candidate(
                             failure,
                         ),
-                    )) => return RunningResidentMaterialization::Fatal(failure),
-                    Ok(Err(
+                    ) => return RunningResidentMaterialization::Fatal(failure),
+                    Err(
                         crate::root_inventory::RunningResidentReceivePreparationFailure::Source(
                             dreamvm_process::ResidentReceiveRemovalPreparationFailure::StaleCandidate,
                         ),
-                    )) => {
+                    ) => {
                         return RunningResidentMaterialization::Fatal(Failure::MailboxChanged);
                     }
-                    Ok(Err(
+                    Err(
                         crate::root_inventory::RunningResidentReceivePreparationFailure::Source(
                             dreamvm_process::ResidentReceiveRemovalPreparationFailure::ColdState(_),
                         ),
-                    )) => {
+                    ) => {
                         return RunningResidentMaterialization::Retry(
                             PendingResidentReceiveRemoval::Unprepared { request },
                         );
                     }
-                    Ok(Err(
+                    Err(
                         crate::root_inventory::RunningResidentReceivePreparationFailure::Source(
                             dreamvm_process::ResidentReceiveRemovalPreparationFailure::Detach(_),
                         ),
-                    ))
-                    | Err(_) => {
+                    ) => {
                         task.interp.abort_resident_receive_candidate();
                         return RunningResidentMaterialization::Fatal(Failure::TraceDetach);
                     }

@@ -68,8 +68,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     )
                 },
             );
+            let prepared = match prepared {
+                Ok(step) => {
+                    let _physical_work_performed = step.work_performed;
+                    step.result
+                }
+                Err(_) => return RunningResidentInetControlSettlement::Fatal(Failure::Detach),
+            };
             match prepared {
-                Ok(Ok(Preparation::Empty)) => {
+                Ok(Preparation::Empty) => {
                     if pending.saw_tcp_closed {
                         self.install_running_inet_control_final_wait(pending.final_trap);
                         let result = pending.source.finish_passive(
@@ -146,15 +153,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                     return RunningResidentInetControlSettlement::Wait;
                 }
-                Ok(Ok(Preparation::Advanced)) => {
+                Ok(Preparation::Advanced) => {
                     return RunningResidentInetControlSettlement::Retry(pending);
                 }
-                Ok(Ok(Preparation::Forward {
+                Ok(Preparation::Forward {
                     removal,
                     message,
                     trace,
                     saw_tcp_closed,
-                })) => {
+                }) => {
                     let trace = trace.and_then(|(event_message, token)| {
                         let vm = self
                             .vm_registries
@@ -174,16 +181,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     });
                     pending.saw_tcp_closed |= saw_tcp_closed;
                 }
-                Ok(Err(
+                Err(
                     dreamvm_process::ResidentInetControlMailboxPreparationFailure::ColdState(_)
                     | dreamvm_process::ResidentInetControlMailboxPreparationFailure::Detach(_),
-                )) => return RunningResidentInetControlSettlement::Retry(pending),
-                Ok(Err(
+                ) => return RunningResidentInetControlSettlement::Retry(pending),
+                Err(
                     dreamvm_process::ResidentInetControlMailboxPreparationFailure::Candidate(_)
                     | dreamvm_process::ResidentInetControlMailboxPreparationFailure::Term(_)
                     | dreamvm_process::ResidentInetControlMailboxPreparationFailure::Projection(_),
-                ))
-                | Err(_) => {
+                ) => {
                     return RunningResidentInetControlSettlement::Fatal(Failure::Detach);
                 }
             }
@@ -2123,22 +2129,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                 );
                 let retry = match progress {
-                    Ok(Ok(DetachOutcome::Retry { work_performed: _ })) => true,
-                    Ok(Ok(DetachOutcome::SourcesReady { work_performed: _ })) => false,
+                    Ok(Ok(DetachOutcome::Retry)) => true,
+                    Ok(Ok(DetachOutcome::SourcesReady)) => false,
                     Ok(Err(DetachFailure::Request(failure))) => {
-                        task.interp.cancel_direct_port_source();
-                        return Err(failure);
-                    }
-                    Ok(Err(DetachFailure::RequestAfterWork {
-                        failure,
-                        work_performed: _,
-                    })) => {
                         task.interp.cancel_direct_port_source();
                         return Err(failure);
                     }
                     Ok(Err(DetachFailure::Source {
                         failure,
-                        work_performed: _,
                         retry_safe,
                     })) => {
                         if !retry_safe {

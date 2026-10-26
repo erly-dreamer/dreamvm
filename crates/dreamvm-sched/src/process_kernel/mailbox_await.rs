@@ -1016,6 +1016,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     generation,
                 )
             };
+            let trace = {
+                let _physical_work_performed = trace.work_performed;
+                trace.result
+            };
             match trace {
                 Ok(Some((message, token))) => {
                     let vm = self

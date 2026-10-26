@@ -176,7 +176,9 @@ impl FileDeviceServiceContext<'_, '_> {
         } else {
             lease.finish_parked();
         }
-        result.map_err(SelectedFileDeviceMailboxTakeFailure::Source)
+        result
+            .result
+            .map_err(SelectedFileDeviceMailboxTakeFailure::Source)
     }
 }
 

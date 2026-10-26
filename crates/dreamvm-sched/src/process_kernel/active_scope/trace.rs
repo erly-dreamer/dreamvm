@@ -79,17 +79,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ) {
                 Ok(Some(source)) => source,
                 Ok(None) => unreachable!("one observed holder remains installed"),
-                Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Fragment(
-                    dreamvm_term::RegionSetFragmentDetachRejection::AllocationFailure,
-                )) => return Ok(false),
-                Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Fragment(
-                    dreamvm_term::RegionSetFragmentDetachRejection::Fragment(
-                        dreamvm_term::FragmentBuildRejection::ManifestStorage,
+                Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Cohort(
+                    dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                        dreamvm_term::RegionSetFragmentDetachRejection::AllocationFailure,
                     ),
                 )) => return Ok(false),
-                Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Publication(
-                    dreamvm_term::OwnedTermPublicationRejection::Roots(
-                        dreamvm_term::SharedRootPublicationRejection::Storage,
+                Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Cohort(
+                    dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                        dreamvm_term::RegionSetFragmentDetachRejection::Fragment(
+                            dreamvm_term::FragmentBuildRejection::ManifestStorage,
+                        ),
+                    ),
+                )) => return Ok(false),
+                Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Cohort(
+                    dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Publication(
+                        dreamvm_term::OwnedTermPublicationRejection::Roots(
+                            dreamvm_term::SharedRootPublicationRejection::Storage,
+                        ),
                     ),
                 )) => return Ok(false),
                 Err(failure) => return Err(Box::new(failure)),
@@ -316,20 +322,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             RunningResidentMaterialization::Fatal(failure)
         };
         match progress {
-            Ok(Ok(DetachOutcome::Retry { work_performed: _ })) => {
-                RunningResidentMaterialization::Retry(request)
-            }
-            Ok(Ok(DetachOutcome::SourceReady { work_performed: _ })) => {
-                RunningResidentMaterialization::Installed
-            }
+            Ok(Ok(DetachOutcome::Retry)) => RunningResidentMaterialization::Retry(request),
+            Ok(Ok(DetachOutcome::SourceReady)) => RunningResidentMaterialization::Installed,
             Ok(Err(DetachFailure::Request(failure))) => abort(task, failure),
-            Ok(Err(DetachFailure::RequestAfterWork {
-                failure,
-                work_performed: _,
-            })) => abort(task, failure),
             Ok(Err(DetachFailure::Source {
                 failure,
-                work_performed: _,
                 retry_safe,
             })) => {
                 if retry_safe {
@@ -1923,16 +1920,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 inventory.advance_selected_match_spec_detach(heap_scope, lease, request)
             });
         match result {
-            Ok(Ok(Outcome::SourceReady { work_performed: _ })) => Ok(None),
-            Ok(Ok(Outcome::Retry { work_performed: _ })) => Ok(Some(false)),
+            Ok(Ok(Outcome::SourceReady)) => Ok(None),
+            Ok(Ok(Outcome::Retry)) => Ok(Some(false)),
             Ok(Err(Failure::Request(failure))) => Err(failure),
-            Ok(Err(Failure::RequestAfterWork {
-                failure,
-                work_performed: _,
-            })) => Err(failure),
             Ok(Err(Failure::Source {
                 failure,
-                work_performed: _,
                 retry_safe,
             })) => {
                 let _ = failure;
@@ -2056,16 +2048,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 inventory.advance_selected_call_trace_source_detach(heap_scope, lease, request)
             });
         match result {
-            Ok(Ok(Outcome::SourceReady { work_performed: _ })) => Ok(None),
-            Ok(Ok(Outcome::Retry { work_performed: _ })) => Ok(Some(false)),
+            Ok(Ok(Outcome::SourceReady)) => Ok(None),
+            Ok(Ok(Outcome::Retry)) => Ok(Some(false)),
             Ok(Err(Failure::Request(failure))) => Err(failure),
-            Ok(Err(Failure::RequestAfterWork {
-                failure,
-                work_performed: _,
-            })) => Err(failure),
             Ok(Err(Failure::Source {
                 failure,
-                work_performed: _,
                 retry_safe,
             })) => {
                 let _ = failure;

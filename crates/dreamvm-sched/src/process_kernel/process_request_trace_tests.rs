@@ -107,7 +107,7 @@ fn early_fiber_request_wake_rearms_the_retained_deadline() {
     scheduler.kernel.clear_fiber_wake(&caller);
     assert!(matches!(
         scheduler.kernel.drive_fiber_requests(&caller),
-        FiberRequestDrive::Waiting
+        FiberRequestDrive::Waiting { work_performed: _ }
     ));
     let rearmed = scheduler
         .kernel

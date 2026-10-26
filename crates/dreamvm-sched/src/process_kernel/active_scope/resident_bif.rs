@@ -410,20 +410,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                 );
                 match progress {
-                    Ok(Ok(DetachOutcome::Retry { work_performed: _ })) => {
-                        RunningResidentMaterialization::Retry(request)
-                    }
-                    Ok(Ok(DetachOutcome::SourcesReady { work_performed: _ })) => {
+                    Ok(Ok(DetachOutcome::Retry)) => RunningResidentMaterialization::Retry(request),
+                    Ok(Ok(DetachOutcome::SourcesReady)) => {
                         RunningResidentMaterialization::Retry(request)
                     }
                     Ok(Err(DetachFailure::Request(failure))) => abort(task, request, failure),
-                    Ok(Err(DetachFailure::RequestAfterWork {
-                        failure,
-                        work_performed: _,
-                    })) => abort(task, request, failure),
                     Ok(Err(DetachFailure::Source {
                         failure,
-                        work_performed: _,
                         retry_safe,
                     })) => {
                         if retry_safe {
@@ -1444,20 +1437,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                 );
                 match progress {
-                    Ok(Ok(DetachOutcome::Retry { work_performed: _ })) => {
-                        RunningResidentMaterialization::Retry(request)
-                    }
-                    Ok(Ok(DetachOutcome::SourcesReady { work_performed: _ })) => {
+                    Ok(Ok(DetachOutcome::Retry)) => RunningResidentMaterialization::Retry(request),
+                    Ok(Ok(DetachOutcome::SourcesReady)) => {
                         RunningResidentMaterialization::Installed
                     }
                     Ok(Err(DetachFailure::Request(failure))) => abort(task, request, failure),
-                    Ok(Err(DetachFailure::RequestAfterWork {
-                        failure,
-                        work_performed: _,
-                    })) => abort(task, request, failure),
                     Ok(Err(DetachFailure::Source {
                         failure,
-                        work_performed: _,
                         retry_safe,
                     })) => {
                         if retry_safe {
@@ -2787,25 +2773,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         )
                     });
                 match progress {
-                    Ok(Ok(Outcome::SourcesReady { work_performed: _ })) => {
+                    Ok(Ok(Outcome::SourcesReady)) => {
                         break;
                     }
-                    Ok(Ok(Outcome::Retry { work_performed: 0 })) if !installed => continue,
-                    Ok(Ok(Outcome::Retry { work_performed: _ })) => {
+                    Ok(Ok(Outcome::Retry)) if !installed => continue,
+                    Ok(Ok(Outcome::Retry)) => {
                         return RunningResidentMaterialization::Retry(request);
                     }
                     Ok(Err(Failure::Request(failure))) => {
                         return RunningResidentMaterialization::Fatal(failure);
                     }
-                    Ok(Err(Failure::RequestAfterWork {
-                        failure,
-                        work_performed: _,
-                    })) => return RunningResidentMaterialization::Fatal(failure),
-                    Ok(Err(Failure::Source {
-                        work_performed: _,
-                        retry_safe,
-                        ..
-                    })) => {
+                    Ok(Err(Failure::Source { retry_safe, .. })) => {
                         if retry_safe {
                             return RunningResidentMaterialization::Retry(request);
                         } else {
@@ -2863,22 +2841,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         )
                     });
                 return match progress {
-                    Ok(Ok(
-                        Outcome::Retry { work_performed: _ }
-                        | Outcome::SourcesReady { work_performed: _ },
-                    )) => RunningResidentMaterialization::Retry(request),
+                    Ok(Ok(Outcome::Retry | Outcome::SourcesReady)) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
                     Ok(Err(Failure::Request(failure))) => {
                         RunningResidentMaterialization::Fatal(failure)
                     }
-                    Ok(Err(Failure::RequestAfterWork {
-                        failure,
-                        work_performed: _,
-                    })) => RunningResidentMaterialization::Fatal(failure),
-                    Ok(Err(Failure::Source {
-                        work_performed: _,
-                        retry_safe,
-                        ..
-                    })) => {
+                    Ok(Err(Failure::Source { retry_safe, .. })) => {
                         if retry_safe {
                             RunningResidentMaterialization::Retry(request)
                         } else {
@@ -3291,20 +3260,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                 );
                 return match progress {
-                    Ok(Ok(
-                        Outcome::Retry { work_performed: _ }
-                        | Outcome::SourcesReady { work_performed: _ },
-                    )) => RunningResidentMaterialization::Retry(request),
+                    Ok(Ok(Outcome::Retry | Outcome::SourcesReady)) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
                     Ok(Err(Failure::Request(failure))) => {
                         RunningResidentMaterialization::Fatal(failure)
                     }
-                    Ok(Err(Failure::RequestAfterWork {
-                        failure,
-                        work_performed: _,
-                    })) => RunningResidentMaterialization::Fatal(failure),
                     Ok(Err(Failure::Source {
                         failure,
-                        work_performed: _,
                         retry_safe,
                     })) => {
                         let _ = failure;
@@ -3401,20 +3364,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                 );
                 match progress {
-                    Ok(Ok(
-                        Outcome::Retry { work_performed: _ }
-                        | Outcome::SourcesReady { work_performed: _ },
-                    )) => {
+                    Ok(Ok(Outcome::Retry | Outcome::SourcesReady)) => {
                         return Err(ResidentStatelessBifFailure::RootInventory);
                     }
                     Ok(Err(Failure::Request(failure))) => return Err(failure),
-                    Ok(Err(Failure::RequestAfterWork {
-                        failure,
-                        work_performed: _,
-                    })) => return Err(failure),
                     Ok(Err(Failure::Source {
                         failure,
-                        work_performed: _,
                         retry_safe,
                     })) => {
                         let _ = failure;

@@ -1931,21 +1931,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                 );
                 match sources {
-                    Ok(Ok(sources)) => PendingResidentFiberExit::SourcesPrepared {
-                        destination,
-                        trace_target,
-                        sources,
-                    },
-                    Ok(Err(failure)) => {
-                        let source = PendingNativeResidentSendSource::Owned(failure.source);
-                        let target = match destination {
-                            Destination::Local { target, .. } => target,
-                            Destination::Remote { .. } => match trace_target {
-                                dreamvm_process::ResidentSendTraceTarget::Pid(target) => target,
-                                _ => unreachable!("a fiber exit targets one pid"),
-                            },
-                        };
-                        return match failure.failure {
+                    Ok(step) => match step.result {
+                        Ok(sources) => PendingResidentFiberExit::SourcesPrepared {
+                            destination,
+                            trace_target,
+                            sources,
+                        },
+                        Err(failure) => {
+                            let source = PendingNativeResidentSendSource::Owned(failure.source);
+                            let target = match destination {
+                                Destination::Local { target, .. } => target,
+                                Destination::Remote { .. } => match trace_target {
+                                    dreamvm_process::ResidentSendTraceTarget::Pid(target) => target,
+                                    _ => unreachable!("a fiber exit targets one pid"),
+                                },
+                            };
+                            return match failure.failure {
                             dreamvm_process::ResidentSendSourcePreparationFailure::Storage
                             | dreamvm_process::ResidentSendSourcePreparationFailure::Detach(_) => {
                                 RunningResidentFiberExitSettlement::Retry(
@@ -1964,7 +1965,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 RunningResidentFiberExitSettlement::Fatal
                             }
                         };
-                    }
+                        }
+                    },
                     Err(_) => {
                         if let Some(incident) = retire_selected_send_values(destination) {
                             crate::host_attachment::retire_panic_contained(incident);
@@ -3108,7 +3110,10 @@ impl ProcessKernel {
             let (task, mut heap_scope, store_roots, resident) = scope.into_parts();
             let slot_requests = resident.slot_requests();
             if !resident.process().flags.is_fiber {
-                return SelectedFiberReceiveDrive::Fatal { incident: None };
+                return SelectedFiberReceiveStep {
+                    work_performed: 0,
+                    result: SelectedFiberReceiveDrive::Fatal { incident: None },
+                };
             }
             let context = ResidentCallbackContext {
                 state,
@@ -4079,9 +4084,20 @@ impl ProcessKernel {
         match park {
             NativeFiberPark::Requests => {
                 match self.drive_fiber_requests(pid) {
-                    FiberRequestDrive::Ready(resume) => return Some(Some(resume)),
-                    FiberRequestDrive::Retry => *progressed = true,
-                    FiberRequestDrive::Waiting => {}
+                    FiberRequestDrive::Ready {
+                        resume,
+                        work_performed,
+                    } => {
+                        *progressed |= work_performed != 0;
+                        return Some(Some(resume));
+                    }
+                    FiberRequestDrive::Retry { work_performed } => {
+                        *progressed |= work_performed != 0;
+                        *progressed = true;
+                    }
+                    FiberRequestDrive::Waiting { work_performed } => {
+                        *progressed |= work_performed != 0;
+                    }
                 }
                 self.restore_fiber_park(pid, NativeFiberPark::Requests);
                 None

@@ -60,7 +60,7 @@ fn finish(kernel: &mut ProcessKernel, caller: &DreamPid) -> dreamvm_fiber::chann
     for _ in 0..256 {
         kernel.drain_host_ops();
         drain(kernel, caller);
-        if let FiberRequestDrive::Ready(resume) = kernel.drive_fiber_requests(caller) {
+        if let FiberRequestDrive::Ready { resume, .. } = kernel.drive_fiber_requests(caller) {
             return resume;
         }
     }
@@ -154,8 +154,10 @@ fn unpublished_fanout_failure_keeps_decided_encoding_error() {
             );
         }
         kernel.restore_fiber_requests(&caller, group);
-        let FiberRequestDrive::Ready(dreamvm_fiber::channel::Resume::ProcessRequests(outcomes)) =
-            kernel.drive_fiber_requests(&caller)
+        let FiberRequestDrive::Ready {
+            resume: dreamvm_fiber::channel::Resume::ProcessRequests(outcomes),
+            ..
+        } = kernel.drive_fiber_requests(&caller)
         else {
             panic!(
                 "the original prepublication outcomes complete without closed-channel substitution"
@@ -191,7 +193,7 @@ fn cancellation_withdraws_retained_send_before_source_build_and_caller_reuse() {
     start(&mut kernel, &caller, vec![server.clone()], false);
     assert!(matches!(
         kernel.drive_fiber_requests(&caller),
-        FiberRequestDrive::Retry
+        FiberRequestDrive::Retry { .. }
     ));
     let op = kernel
         .take_one_trusted_host_op()
@@ -205,9 +207,10 @@ fn cancellation_withdraws_retained_send_before_source_build_and_caller_reuse() {
     ));
     group[0].controls[0].cancel();
     kernel.restore_fiber_requests(&caller, group);
-    let FiberRequestDrive::Ready(dreamvm_fiber::channel::Resume::ProcessRequest(Err(
-        ProcessCallError::Closed,
-    ))) = kernel.drive_fiber_requests(&caller)
+    let FiberRequestDrive::Ready {
+        resume: dreamvm_fiber::channel::Resume::ProcessRequest(Err(ProcessCallError::Closed)),
+        ..
+    } = kernel.drive_fiber_requests(&caller)
     else {
         panic!("the owner withdraws the original unstarted send and acknowledges cleanup");
     };
@@ -236,7 +239,7 @@ fn malformed_alias_payload_keeps_monitor_until_real_server_down() {
     let reference = references(&mut kernel, &caller).remove(0);
     assert!(matches!(
         kernel.drive_fiber_requests(&caller),
-        FiberRequestDrive::Retry
+        FiberRequestDrive::Retry { .. }
     ));
     kernel.drain_host_ops();
     finish_send(&mut kernel);
@@ -252,7 +255,7 @@ fn malformed_alias_payload_keeps_monitor_until_real_server_down() {
     for _ in 0..16 {
         assert!(!matches!(
             kernel.drive_fiber_requests(&caller),
-            FiberRequestDrive::Ready(_)
+            FiberRequestDrive::Ready { .. }
         ));
     }
     assert!(
@@ -315,7 +318,7 @@ fn partial_fanout_keeps_admitted_duplicate_siblings_and_input_order() {
     }
     assert!(matches!(
         kernel.drive_fiber_requests(&caller),
-        FiberRequestDrive::Retry
+        FiberRequestDrive::Retry { .. }
     ));
     let first = kernel.take_one_trusted_host_op().unwrap();
     kernel.apply_host_op(first);
@@ -327,7 +330,7 @@ fn partial_fanout_keeps_admitted_duplicate_siblings_and_input_order() {
         kernel.drain_host_ops();
         assert!(!matches!(
             kernel.drive_fiber_requests(&caller),
-            FiberRequestDrive::Ready(_)
+            FiberRequestDrive::Ready { .. }
         ));
         if kernel.pending_selected_off_vm_send.is_none() && !kernel.selected_host_op_cutoff_active()
         {
@@ -395,7 +398,7 @@ fn finite_cleanup_receives_published_duplicate_but_preserves_later_direct_and_pr
     let reference = references(&mut kernel, &caller).remove(0);
     assert!(matches!(
         kernel.drive_fiber_requests(&caller),
-        FiberRequestDrive::Retry
+        FiberRequestDrive::Retry { .. }
     ));
     kernel.drain_host_ops();
     finish_send(&mut kernel);
@@ -421,8 +424,9 @@ fn finite_cleanup_receives_published_duplicate_but_preserves_later_direct_and_pr
     let mut group = kernel.take_fiber_requests(&caller).unwrap();
     let control = Arc::clone(&group[0].controls[0]);
     let member = group[0].members[0].as_mut().unwrap();
+    let mut work_performed = 0;
     for _ in 0..128 {
-        match kernel.step_process_request(&caller, member, true) {
+        match kernel.step_process_request(&caller, member, true, &mut work_performed) {
             RequestStep::Advanced if member.phase == RequestPhase::Cleanup => break,
             RequestStep::Advanced | RequestStep::Retry => {}
             _ => {
@@ -474,7 +478,7 @@ fn finite_cleanup_receives_published_duplicate_but_preserves_later_direct_and_pr
 
     let mut completed = false;
     for _ in 0..128 {
-        match kernel.step_process_request(&caller, member, false) {
+        match kernel.step_process_request(&caller, member, false, &mut work_performed) {
             RequestStep::Complete => {
                 completed = true;
                 break;
@@ -486,8 +490,10 @@ fn finite_cleanup_receives_published_duplicate_but_preserves_later_direct_and_pr
     assert!(completed);
     group[0].members[0].take().unwrap().complete();
     kernel.restore_fiber_requests(&caller, group);
-    let FiberRequestDrive::Ready(dreamvm_fiber::channel::Resume::ProcessRequest(Ok(reply))) =
-        kernel.drive_fiber_requests(&caller)
+    let FiberRequestDrive::Ready {
+        resume: dreamvm_fiber::channel::Resume::ProcessRequest(Ok(reply)),
+        ..
+    } = kernel.drive_fiber_requests(&caller)
     else {
         panic!("only the first consumed reply completes the original wait");
     };

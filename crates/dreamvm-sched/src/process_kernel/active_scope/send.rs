@@ -708,10 +708,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         authored_trace_target,
                     )
                 }
-                .map_err(|failure| Failure::Source {
-                    failure,
-                    work_performed: 0,
-                })?;
+                .map_err(Failure::Source)?;
                 interp
                     .install_selected_send_detach(request, detach)
                     .map_err(Failure::Request)?;
@@ -724,49 +721,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     )
                 })
                 .map_err(Failure::Request)?;
-            let refresh_work = refresh_step.result.map_err(|failure| Failure::Source {
-                failure,
-                work_performed: refresh_step.work_performed,
-            })?;
+            refresh_step.result.map_err(Failure::Source)?;
             let step = interp
                 .with_selected_send_detach_mut(request, |detach| {
                     term_context.advance_exact_resident_send_source_detach(term_lease, detach)
                 })
-                .map_err(|failure| Failure::RequestAfterWork {
-                    failure,
-                    work_performed: refresh_work,
-                })?;
-            let step_work = refresh_work
-                .checked_add(step.work_performed)
-                .expect("bounded send detach receipt fits usize");
-            let progress = step.result.map_err(|failure| Failure::Source {
-                failure,
-                work_performed: step_work,
-            })?;
+                .map_err(Failure::Request)?;
+            let progress = step.result.map_err(Failure::Source)?;
             let outcome = match progress {
-                Progress::Pending => RunningResidentSendDetachOutcome::Retry {
-                    work_performed: step_work,
-                },
+                Progress::Pending => RunningResidentSendDetachOutcome::Retry,
                 Progress::Ready => {
                     let detach = interp
                         .take_selected_send_detach(request)
-                        .map_err(|failure| Failure::RequestAfterWork {
-                            failure,
-                            work_performed: step_work,
-                        })?;
+                        .map_err(Failure::Request)?;
                     let finish = term_context
                         .finish_exact_resident_send_source_detach(process, term_lease, detach);
-                    let finish_work = step_work
-                        .checked_add(finish.work_performed)
-                        .expect("bounded send detach receipt fits usize");
-                    let sources = finish.result.map_err(|failure| Failure::Source {
-                        failure,
-                        work_performed: finish_work,
-                    })?;
-                    RunningResidentSendDetachOutcome::Ready {
-                        work_performed: finish_work,
-                        sources,
-                    }
+                    let sources = finish.result.map_err(Failure::Source)?;
+                    RunningResidentSendDetachOutcome::Ready { sources }
                 }
             };
             Ok(outcome)
@@ -1073,14 +1044,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
             let sources = match detach {
                 Ok(Ok(crate::root_inventory::RunningResidentSendDetachOutcome::Ready {
-                    work_performed: _,
                     sources,
-                })) => {
-                    sources
-                }
-                Ok(Ok(crate::root_inventory::RunningResidentSendDetachOutcome::Retry {
-                    work_performed: _,
-                })) => {
+                })) => sources,
+                Ok(Ok(crate::root_inventory::RunningResidentSendDetachOutcome::Retry)) => {
                     return Err(RunningResidentSendSettlement::Retry(
                         PendingResidentSend::BeamPreparing {
                             request,
@@ -1097,14 +1063,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(Err(crate::root_inventory::RunningResidentSendPreparationFailure::Request(
                     failure,
                 ))) => return Err(RunningResidentSendSettlement::Fatal(failure)),
-                Ok(Err(crate::root_inventory::RunningResidentSendPreparationFailure::RequestAfterWork {
-                    failure,
-                    work_performed: _,
-                })) => return Err(RunningResidentSendSettlement::Fatal(failure)),
-                Ok(Err(crate::root_inventory::RunningResidentSendPreparationFailure::Source {
-                    failure: dreamvm_process::ResidentSendSourcePreparationFailure::Storage,
-                    work_performed: _,
-                }))
+                Ok(Err(crate::root_inventory::RunningResidentSendPreparationFailure::Source(
+                    dreamvm_process::ResidentSendSourcePreparationFailure::Storage,
+                )))
                 | Err(_) => {
                     return Err(RunningResidentSendSettlement::Retry(
                         PendingResidentSend::BeamPreparing {
@@ -1119,10 +1080,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         },
                     ));
                 }
-                Ok(Err(crate::root_inventory::RunningResidentSendPreparationFailure::Source {
-                    failure: _,
-                    work_performed: _,
-                })) => {
+                Ok(Err(crate::root_inventory::RunningResidentSendPreparationFailure::Source(
+                    _,
+                ))) => {
                     let failure = task
                         .interp
                         .abort_selected_send(&request)
@@ -1723,38 +1683,63 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
             );
             let sources = match sources {
-                Ok(Ok(step)) => match step.result {
-                    Ok(sources) => sources,
-                    Err(dreamvm_process::ResidentSendSourcePreparationFailure::Storage)
-                    | Err(dreamvm_process::ResidentSendSourcePreparationFailure::Detach(_)) => {
-                        return Err(RunningResidentSendSettlement::Retry(
-                            PendingResidentSend::RuntimeDebuggerPreparing {
-                                request,
-                                destination,
-                                trace_target,
-                                seq_trace_receiver,
-                                operation,
-                                routes,
-                                ordinary,
-                            },
-                        ));
+                Ok(Ok(step)) => {
+                    let _physical_work_performed = step.work_performed;
+                    match step.result {
+                        Ok(sources) => sources,
+                        Err(dreamvm_process::ResidentSendSourcePreparationFailure::Storage)
+                        | Err(dreamvm_process::ResidentSendSourcePreparationFailure::Detach(_)) => {
+                            return Err(RunningResidentSendSettlement::Retry(
+                                PendingResidentSend::RuntimeDebuggerPreparing {
+                                    request,
+                                    destination,
+                                    trace_target,
+                                    seq_trace_receiver,
+                                    operation,
+                                    routes,
+                                    ordinary,
+                                },
+                            ));
+                        }
+                        Err(_) => {
+                            let failure = task
+                                .interp
+                                .abort_runtime_debugger_send(&request)
+                                .err()
+                                .unwrap_or(Failure::Detach);
+                            return Err(RunningResidentSendSettlement::Fatal(failure));
+                        }
                     }
-                    Err(_) => {
-                        let failure = task
-                            .interp
-                            .abort_runtime_debugger_send(&request)
-                            .err()
-                            .unwrap_or(Failure::Detach);
-                        return Err(RunningResidentSendSettlement::Fatal(failure));
-                    }
-                },
+                }
                 Ok(Err(crate::root_inventory::RunningResidentSendPreparationFailure::Request(
                     failure,
                 ))) => return Err(RunningResidentSendSettlement::Fatal(failure)),
-                Ok(Err(crate::root_inventory::RunningResidentSendPreparationFailure::RequestAfterWork {
-                    failure,
-                    work_performed: _,
-                })) => return Err(RunningResidentSendSettlement::Fatal(failure)),
+                Ok(Err(crate::root_inventory::RunningResidentSendPreparationFailure::Source(
+                    dreamvm_process::ResidentSendSourcePreparationFailure::Storage
+                    | dreamvm_process::ResidentSendSourcePreparationFailure::Detach(_),
+                ))) => {
+                    return Err(RunningResidentSendSettlement::Retry(
+                        PendingResidentSend::RuntimeDebuggerPreparing {
+                            request,
+                            destination,
+                            trace_target,
+                            seq_trace_receiver,
+                            operation,
+                            routes,
+                            ordinary,
+                        },
+                    ));
+                }
+                Ok(Err(crate::root_inventory::RunningResidentSendPreparationFailure::Source(
+                    _,
+                ))) => {
+                    let failure = task
+                        .interp
+                        .abort_runtime_debugger_send(&request)
+                        .err()
+                        .unwrap_or(Failure::Detach);
+                    return Err(RunningResidentSendSettlement::Fatal(failure));
+                }
                 Err(_) => {
                     return Err(RunningResidentSendSettlement::Retry(
                         PendingResidentSend::RuntimeDebuggerPreparing {

@@ -1769,6 +1769,7 @@ impl ProcessKernel {
                 let inventory = RunningRootInventory::new(scope, plan);
                 let ids = heap_scope
                     .detach_owned_term_cohort(term_lease, &roots)
+                    .result
                     .ok()?;
                 #[allow(
                     clippy::drop_non_drop,
@@ -2605,6 +2606,7 @@ impl ProcessKernel {
                 let inventory = RunningRootInventory::new(scope, root_plan);
                 let ids = heap_scope
                     .detach_owned_term_cohort(term_lease, &roots)
+                    .result
                     .ok()?;
                 #[allow(
                     clippy::drop_non_drop,
@@ -3914,6 +3916,7 @@ impl ProcessKernel {
                 let inventory = RunningRootInventory::new(scope, root_plan);
                 let ids = heap_scope
                     .detach_owned_term_cohort(term_lease, &roots)
+                    .result
                     .ok()?;
                 #[allow(
                     clippy::drop_non_drop,

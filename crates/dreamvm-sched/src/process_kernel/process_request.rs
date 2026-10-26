@@ -80,9 +80,16 @@ enum RequestStep {
 }
 
 pub(crate) enum FiberRequestDrive {
-    Ready(dreamvm_fiber::channel::Resume),
-    Waiting,
-    Retry,
+    Ready {
+        resume: dreamvm_fiber::channel::Resume,
+        work_performed: usize,
+    },
+    Waiting {
+        work_performed: usize,
+    },
+    Retry {
+        work_performed: usize,
+    },
 }
 
 enum FiberRequestSource {
@@ -554,10 +561,11 @@ impl ProcessKernel {
     /// seq_trace, monitor retirement and the finite final prefix for all homes.
     pub(crate) fn drive_fiber_requests(&mut self, caller: &DreamPid) -> FiberRequestDrive {
         let Some(mut storage) = self.take_fiber_requests(caller) else {
-            return FiberRequestDrive::Waiting;
+            return FiberRequestDrive::Waiting { work_performed: 0 };
         };
         let group = &mut storage[0];
         let mut retry = false;
+        let mut work_performed = 0usize;
         for _ in 0..REQUEST_SERVICE_WORK {
             for index in 0..group.responses.len() {
                 let Some(response) = &mut group.responses[index] else {
@@ -581,7 +589,10 @@ impl ProcessKernel {
                 #[cfg(feature = "beam")]
                 self.clear_fiber_wake(caller);
                 let [group] = *storage;
-                return FiberRequestDrive::Ready(group.into_resume());
+                return FiberRequestDrive::Ready {
+                    resume: group.into_resume(),
+                    work_performed,
+                };
             }
             if !group.submitted {
                 if !self.prepare_fiber_request_submissions(caller, group) {
@@ -623,7 +634,7 @@ impl ProcessKernel {
                 let member = group.members[index]
                     .as_mut()
                     .expect("focused admitted request");
-                match self.step_process_request(caller, member, false) {
+                match self.step_process_request(caller, member, false, &mut work_performed) {
                     RequestStep::Complete => {
                         group.members[index]
                             .take()
@@ -667,7 +678,9 @@ impl ProcessKernel {
             if group.scan_refs.is_empty() {
                 break;
             }
-            match self.take_process_request_messages(caller, &group.scan_refs, false) {
+            let taken = self.take_process_request_messages(caller, &group.scan_refs, false);
+            work_performed = work_performed.saturating_add(taken.work_performed);
+            match taken.result {
                 Ok(Some((message, watched, kind, token))) => {
                     let index = group.scan_members[watched];
                     let member = group.members[index]
@@ -714,9 +727,9 @@ impl ProcessKernel {
             self.arm_fiber_request_wake(caller, deadline);
         }
         if retry {
-            FiberRequestDrive::Retry
+            FiberRequestDrive::Retry { work_performed }
         } else {
-            FiberRequestDrive::Waiting
+            FiberRequestDrive::Waiting { work_performed }
         }
     }
 
@@ -1163,13 +1176,15 @@ impl ProcessKernel {
     /// Bounded request-only progress, also usable at a retained send head.
     /// The second result preserves an explicit capacity/detach retry even if
     /// the Process has not yet installed a detach holder.
-    pub(crate) fn service_process_request(&mut self, caller: &DreamPid) -> (bool, bool) {
+    pub(crate) fn service_process_request(&mut self, caller: &DreamPid) -> (bool, bool, usize) {
         let mut progressed = false;
+        let mut work_performed = 0usize;
         for _ in 0..REQUEST_SERVICE_WORK {
             let Some(mut storage) = self.host_attachments.take_request(caller) else {
-                return (progressed, false);
+                return (progressed, false, work_performed);
             };
-            let step = self.step_process_request(caller, &mut storage[0], true);
+            let step =
+                self.step_process_request(caller, &mut storage[0], true, &mut work_performed);
             if matches!(step, RequestStep::Complete) {
                 let [request] = *storage;
                 request.complete();
@@ -1185,11 +1200,19 @@ impl ProcessKernel {
             }
             match step {
                 RequestStep::Advanced | RequestStep::Complete => progressed = true,
-                RequestStep::Waiting => return (progressed, false),
-                RequestStep::Retry => return (progressed, true),
+                RequestStep::Waiting => {
+                    return (progressed || work_performed != 0, false, work_performed);
+                }
+                RequestStep::Retry => {
+                    return (progressed || work_performed != 0, true, work_performed);
+                }
             }
         }
-        (progressed, self.host_attachments.request_pending(caller))
+        (
+            progressed || work_performed != 0,
+            self.host_attachments.request_pending(caller),
+            work_performed,
+        )
     }
 
     /// A fan-out supplies matches from its one grouped ref scan. All homes
@@ -1199,6 +1222,7 @@ impl ProcessKernel {
         caller: &DreamPid,
         request: &mut ResidentRequest,
         scan_waiting: bool,
+        work_performed: &mut usize,
     ) -> RequestStep {
         assert_eq!(
             request.generation,
@@ -1263,7 +1287,9 @@ impl ProcessKernel {
             }
             RequestPhase::Waiting if !scan_waiting => RequestStep::Waiting,
             RequestPhase::Waiting | RequestPhase::Cleanup => {
-                match self.take_process_request_message(caller, request) {
+                let taken = self.take_process_request_message(caller, request);
+                *work_performed = work_performed.saturating_add(taken.work_performed);
+                match taken.result {
                     Ok(Some((message, _, kind, token))) => {
                         if let Some(token) = token {
                             request.receive_trace = Some(crate::host_attachment::PendingSelectedNativeReceiveSettlement::Native(
@@ -1306,9 +1332,8 @@ impl ProcessKernel {
         &mut self,
         caller: &DreamPid,
         request: &ResidentRequest,
-    ) -> Result<
+    ) -> dreamvm_process::ResidentNativeMailboxTakeOutcome<
         Option<dreamvm_process::ResidentNativeOwnedMatch>,
-        dreamvm_process::ResidentNativeMailboxTakeFailure,
     > {
         self.take_process_request_messages(
             caller,
@@ -1322,16 +1347,18 @@ impl ProcessKernel {
         caller: &DreamPid,
         refs: &[DreamRef],
         cleanup: bool,
-    ) -> Result<
+    ) -> dreamvm_process::ResidentNativeMailboxTakeOutcome<
         Option<dreamvm_process::ResidentNativeOwnedMatch>,
-        dreamvm_process::ResidentNativeMailboxTakeFailure,
     > {
         let Some(mut lease) = self
             .residents
             .lease_pid(caller)
             .expect("request uses its exact resident home")
         else {
-            return Ok(None);
+            return dreamvm_process::ResidentNativeMailboxTakeOutcome {
+                work_performed: 0,
+                result: Ok(None),
+            };
         };
         let result = lease.with_exact_resident(|mut resident, mut heap_scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
@@ -1350,7 +1377,10 @@ impl ProcessKernel {
             }
         });
         lease.finish_parked();
-        result
+        dreamvm_process::ResidentNativeMailboxTakeOutcome {
+            work_performed: result.work_performed,
+            result: result.result,
+        }
     }
 
     fn settle_request_receive_trace(

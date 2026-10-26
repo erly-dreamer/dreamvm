@@ -2814,7 +2814,8 @@ impl ProcessKernel {
         let mut progressed = false;
         #[cfg(feature = "beam")]
         if let Some((pid, _, _)) = self.selected_rust_host_send_identity() {
-            progressed |= self.service_process_request(&pid).0;
+            let (request_progressed, _, request_work) = self.service_process_request(&pid);
+            progressed |= request_progressed || request_work != 0;
         }
         if let Some((pid, directory, key)) = self.selected_rust_host_exit_identity() {
             match self.drive_rust_host_selected_exit(&pid, directory, key) {
@@ -2920,7 +2921,8 @@ impl ProcessKernel {
         if let Some(generation) = self.state.pid_directory_handle().directory_generation(pid) {
             self.release_runtime_host_gate_for_effect(pid, generation);
         }
-        let (mut progressed, request_retry) = self.service_process_request(pid);
+        let (mut progressed, request_retry, request_work) = self.service_process_request(pid);
+        progressed |= request_work != 0;
         let mut cancelled_progress = false;
         let (host_progressed, selected_exits, mut retry) = {
             let Self {
