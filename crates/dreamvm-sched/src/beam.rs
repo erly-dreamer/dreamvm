@@ -1335,8 +1335,12 @@ impl SlotContextCache {
     #[cfg(feature = "beam")]
     pub(crate) fn refill_cleanup_spare(&mut self) {
         if self.cleanup_spare.is_none() {
-            self.cleanup_spare = crate::process_kernel::PreparedResidentTerminalCleanupOwner::try_new()
-                .ok();
+            // Keep the VM account, but charge scheduler workspace to Other
+            // while slot entry has the process category installed.
+            self.cleanup_spare = dreamvm_alloc::with_current_category(
+                dreamvm_alloc::AllocationCategory::Other,
+                || crate::process_kernel::PreparedResidentTerminalCleanupOwner::try_new().ok(),
+            );
         }
     }
 
