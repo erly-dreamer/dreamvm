@@ -19,6 +19,26 @@ mod fragment_storage;
 mod hamt_layout;
 mod otp_internal_hash;
 pub(in crate::execution_word) use otp_internal_hash::otp_internal_hash_source;
+
+/// Hash a canonical atom with the selected OTP map-key stream.
+#[doc(hidden)]
+#[must_use]
+pub fn exact_hash_atom(atom: &erly_symbols::Atom) -> u64 {
+    otp_internal_hash::otp_internal_hash_scalar(&persistent_map_store::SemanticScalar::Atom(
+        atom.as_str(),
+    ))
+    .expect("a canonical atom is an admitted OTP scalar")
+}
+
+/// Hash the fixed atom triple used by the scheduler's `ac_tab` keys.
+///
+/// The triple uses the same stream as resident ETS keys and stays in fixed
+/// inline scratch. General keys continue through the yielding owner path.
+#[doc(hidden)]
+#[must_use]
+pub fn exact_hash_atom_tuple3(atoms: [&erly_symbols::Atom; 3]) -> u64 {
+    otp_internal_hash::otp_internal_hash_fixed_atom_tuple(&atoms.map(|atom| atom.as_str()))
+}
 mod owned_term_visit;
 mod persistent_map;
 mod persistent_map_store;

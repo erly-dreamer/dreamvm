@@ -1016,6 +1016,37 @@ pub(in crate::execution_word) enum SocketPersistentObject<'root> {
     Map(&'root PersistentMapStore),
 }
 
+/// Borrow the backing of this exact persistent Fragment root for typed reads.
+pub(in crate::execution_word) fn socket_persistent_fragment_backing(
+    root: &PersistentRoot,
+) -> Result<&FragmentBackingV1, PersistentMapRejection> {
+    PersistentRootSemanticSource::new(root)?.backing()
+}
+
+/// Resolve one checked Fragment word under its original persistent root.
+pub(in crate::execution_word) fn socket_persistent_fragment_word(
+    root: &PersistentRoot,
+    word: FragmentStorageWord,
+) -> Result<SemanticValue<'_, SocketPersistentObject<'_>>, PersistentMapRejection> {
+    match word.decode()? {
+        DecodedFragmentStorageWord::Small(value) => Ok(SemanticValue::Scalar(
+            SemanticScalar::Small(CanonicalSmall::new(value)?),
+        )),
+        DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
+            .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
+            .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
+        DecodedFragmentStorageWord::EmptyTuple => {
+            Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))
+        }
+        DecodedFragmentStorageWord::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
+        DecodedFragmentStorageWord::Local(reference) => socket_persistent_fragment_value(
+            root,
+            socket_persistent_fragment_backing(root)?.resolve_reference(reference)?,
+        ),
+        DecodedFragmentStorageWord::Header(_) => Err(PersistentMapRejection::InvalidFragmentWord),
+    }
+}
+
 impl PartialEq for SocketPersistentObject<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (*self, *other) {
@@ -1226,24 +1257,7 @@ pub(in crate::execution_word) fn socket_persistent_field_with_plan<'root>(
                     .get(index)
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
             };
-            match field.decode()? {
-                DecodedFragmentStorageWord::Small(value) => Ok(SemanticValue::Scalar(
-                    SemanticScalar::Small(CanonicalSmall::new(value)?),
-                )),
-                DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
-                    .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
-                    .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
-                DecodedFragmentStorageWord::EmptyTuple => {
-                    Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))
-                }
-                DecodedFragmentStorageWord::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
-                DecodedFragmentStorageWord::Local(reference) => {
-                    socket_persistent_fragment_value(root, backing.resolve_reference(reference)?)
-                }
-                DecodedFragmentStorageWord::Header(_) => {
-                    Err(PersistentMapRejection::InvalidFragmentWord)
-                }
-            }
+            socket_persistent_fragment_word(root, field)
         }
     }
 }

@@ -239,6 +239,8 @@ pub use execution_word::{
     ResidentPersistentTermSnapshotStep, ResidentPersistentTermStoreVersion,
 };
 
+#[doc(hidden)]
+pub use execution_word::{exact_hash_atom, exact_hash_atom_tuple3};
 pub use float_fmt::{format_float, format_float_scientific};
 pub use fun_kind::FunKind;
 pub use identity::{
@@ -255,8 +257,6 @@ pub use native_resource::{
 pub use otp_hamt::{
     SelectedMapIterationPath, SelectedMapIterationPathStep, selected_map_iteration_route_order,
 };
-#[doc(hidden)]
-pub use otp_hamt::{exact_hash_atom, exact_hash_atom_tuple3};
 pub use resource::{ErasedResource, ResourceRef};
 pub(crate) use term_family::TermFamily;
 #[cfg(test)]

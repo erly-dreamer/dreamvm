@@ -6,10 +6,9 @@
 //! collision runs. Children and collision entries retain ascending physical
 //! order. Persistent mutation path-copies only the changed route.
 //!
-//! ERTS' internal hash is deliberately not a portable bit contract. DREAM
-//! uses the fixed mixer below over its own audited semantic hash stream. The
-//! trie shape is therefore deterministic inside DREAM, but its hash bits are
-//! not claimed to equal a particular ERTS build.
+//! Semantic key routes use the pinned ERTS internal hash stream supplied by
+//! the term layer. The private mixer below only hashes in-memory control
+//! tables; it is not the semantic route provider.
 
 use core::cmp::Ordering;
 use core::fmt;
@@ -18,7 +17,6 @@ use core::mem::{align_of, size_of, size_of_val};
 use std::collections::{HashMap, TryReserveError};
 use std::sync::Arc;
 
-use erly_symbols::Atom;
 use smallvec::SmallVec;
 
 mod map_iteration_path;
@@ -59,7 +57,7 @@ const _: () = {
     }
 };
 
-/// Fixed DREAM-local map-routing hash.
+/// One already computed internal map-key route hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct MapKeyHash64(u64);
 
@@ -80,18 +78,8 @@ impl MapKeyHash64 {
     }
 }
 
-/// Fixed streaming mixer for map routing.
-///
-/// This is version-local, not a wire contract. It gives independently built
-/// DREAM maps the same route for the same local semantic stream while making
-/// no promise about OTP's private `erts_map_hash` bits, and no promise that
-/// two DREAM versions agree.
-///
-/// The in-tree persistent HAMT uses this mixer for semantic key routing,
-/// including `PersistentMapStore` backing and resident map overlays. Its fixed
-/// seed makes routing deterministic for the same local semantic stream.
-/// Enumeration follows DREAM's topology and key ordering; it does not promise
-/// OTP's enumeration order or stability across DREAM versions.
+/// Fixed mixer for private in-memory hash tables and test-only route probes.
+/// Semantic map keys receive their route bits from the OTP stream instead.
 #[derive(Clone)]
 pub struct MapKeyHasher64 {
     state: u64,
@@ -132,47 +120,6 @@ impl MapKeyHasher64 {
         value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
         value ^ (value >> 31)
     }
-}
-
-/// Begin the exact lexical atom digest used by map and selected ETS keys.
-pub(crate) fn lexical_atom_hasher() -> MapKeyHasher64 {
-    let mut hasher = MapKeyHasher64::new();
-    3_u8.hash(&mut hasher);
-    hasher
-}
-
-/// Begin the exact lexical tuple digest before folding its child digests.
-pub(crate) fn lexical_tuple_hasher(arity: usize) -> MapKeyHasher64 {
-    let mut hasher = MapKeyHasher64::new();
-    5_u8.hash(&mut hasher);
-    arity.hash(&mut hasher);
-    hasher
-}
-
-/// Hash a canonical atom with the selected ETS exact-key semantic stream.
-#[doc(hidden)]
-#[must_use]
-pub fn exact_hash_atom(atom: &Atom) -> u64 {
-    let mut scalar = lexical_atom_hasher();
-    atom.as_str().hash(&mut scalar);
-    scalar.finish()
-}
-
-/// Hash a fixed atom triple with the selected ETS exact-key semantic stream.
-///
-/// This uses the same atom and tuple framing as the bounded resident lexical
-/// hash. It is limited to the scheduler's fixed `ac_tab` environment keys;
-/// general resident keys continue through the term owner's lexical workspace.
-#[doc(hidden)]
-#[must_use]
-pub fn exact_hash_atom_tuple3(atoms: [&Atom; 3]) -> u64 {
-    let mut tuple = lexical_tuple_hasher(3);
-    for atom in atoms {
-        let mut scalar = lexical_atom_hasher();
-        atom.as_str().hash(&mut scalar);
-        scalar.finish().hash(&mut tuple);
-    }
-    tuple.finish()
 }
 
 impl Default for MapKeyHasher64 {

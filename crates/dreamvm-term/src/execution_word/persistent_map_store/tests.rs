@@ -10937,3 +10937,43 @@ fn canonical_empty_tuple_and_legacy_fragment_share_exact_map_key_and_hashes() {
         assert_small(found.unwrap().value(), 41);
     }
 }
+
+#[test]
+fn high_local_port_hash_keeps_full_id_across_semantic_sources() {
+    use super::super::otp_internal_hash::{
+        otp_internal_hash_scalar, otp_internal_hash_source, otp_local_port_word,
+    };
+
+    let domains = TestDomains::new();
+    // These fixed mixer vectors independently pin the 60-bit local projection.
+    // They intentionally do not pin OTP's process-table-dependent port word.
+    for (id, word, digest) in [
+        (1, 0x17, 0xc77e_7623_6bac_4799),
+        ((1_u64 << 32) + 1, 0x100_0000_017, 0xd3c6_dda8_1a9b_f09f),
+        ((1_u64 << 40) + 1, 0x1000_0000_0017, 0x8c5d_36dc_2ef2_dc17),
+        (
+            (1_u64 << 60) - 1,
+            0xffff_ffff_ffff_fff7,
+            0xeae0_70a0_1b34_ac5c,
+        ),
+    ] {
+        assert_eq!(otp_local_port_word(id), word);
+        let local = SemanticScalar::LocalIdentity(SemanticLocalIdentity::Port { id });
+        assert_eq!(otp_internal_hash_scalar(&local).unwrap(), digest);
+
+        let port = domains.vm.mint_port(id).unwrap();
+        let canonical = SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity::port(
+            &port,
+            port.node_atom().clone(),
+            port.creation(),
+        ));
+        assert_eq!(otp_internal_hash_scalar(&canonical).unwrap(), digest);
+
+        let (root, _) = domains.local_port(id);
+        let source = PersistentRootSemanticSource::new(&root).unwrap();
+        assert_eq!(
+            otp_internal_hash_source(&source, source.root_value().unwrap()).unwrap(),
+            digest
+        );
+    }
+}

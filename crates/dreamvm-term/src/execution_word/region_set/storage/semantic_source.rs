@@ -7,7 +7,9 @@ use super::*;
 use crate::execution_word::fragment_lifecycle::JoinedFragmentLocalMagicIdentityRejection;
 use crate::execution_word::otp_internal_hash::{OtpHashEntryRole, OtpMapHashPath};
 use crate::execution_word::persistent_map_store::{ResidentMapHashChild, ResidentMapHashNode};
-use crate::execution_word::structural_fragment::FragmentNumericProjection;
+use crate::execution_word::structural_fragment::{
+    FragmentBackingV1, FragmentNumericProjection, FragmentStructuralHamtNodeKind,
+};
 use crate::otp_hamt::OtpHamtHashNodeTag;
 
 impl RootedSemanticParentProjectionCache {
@@ -496,6 +498,35 @@ fn hash_node_tag_matches(left: OtpHamtHashNodeTag, right: OtpHamtHashNodeTag) ->
         ) => left == right,
         _ => false,
     }
+}
+
+fn fragment_hamt_hash_node<'source>(
+    object: SocketMessageObject<'source>,
+    backing: &FragmentBackingV1,
+    current: ResolvedFragmentRoot,
+    path: [u8; 16],
+    depth: u8,
+) -> Result<ResidentMapHashNode<SocketMessageObject<'source>>, PersistentMapRejection> {
+    let projection = backing
+        .structural_hamt_node(current)
+        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+    let tag = match projection.kind {
+        FragmentStructuralHamtNodeKind::Head { map_size, .. } if depth == 0 => {
+            OtpHamtHashNodeTag::HeadBitmap { size: map_size }
+        }
+        FragmentStructuralHamtNodeKind::Bitmap { .. } if depth > 0 => OtpHamtHashNodeTag::Bitmap,
+        FragmentStructuralHamtNodeKind::Collision { pair_count } if depth > 0 => {
+            OtpHamtHashNodeTag::Collision { len: pair_count }
+        }
+        _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
+    };
+    Ok(ResidentMapHashNode::new(
+        object,
+        path,
+        depth,
+        tag,
+        projection.children.len(),
+    ))
 }
 
 pub(super) fn map_direct_hamt_semantic_rejection(
@@ -2439,13 +2470,25 @@ impl<'source> ExactMapKeySemanticSource for SocketMessageSource<'source> {
         &self,
         object: Self::Object,
     ) -> Result<Option<ResidentMapHashNode<Self::Object>>, PersistentMapRejection> {
-        let SocketMessageObject::Live(object) = object else {
-            return Ok(None);
-        };
-        Ok(self
-            .live
-            .resident_map_hash_node(object)?
-            .map(|node| node.map_object(SocketMessageObject::Live)))
+        match object {
+            SocketMessageObject::Live(object) => Ok(self
+                .live
+                .resident_map_hash_node(object)?
+                .map(|node| node.map_object(SocketMessageObject::Live))),
+            SocketMessageObject::Persistent(SocketPersistentObject::Fragment {
+                root,
+                resolved,
+            }) if resolved.shape() == FragmentObjectShape::HamtMap => {
+                Ok(Some(fragment_hamt_hash_node(
+                    object,
+                    socket_persistent_fragment_backing(root)?,
+                    resolved,
+                    [0; 16],
+                    0,
+                )?))
+            }
+            SocketMessageObject::Persistent(_) => Ok(None),
+        }
     }
 
     fn resident_map_hash_child<'borrow>(
@@ -2453,28 +2496,96 @@ impl<'source> ExactMapKeySemanticSource for SocketMessageSource<'source> {
         node: ResidentMapHashNode<Self::Object>,
         index: usize,
     ) -> Result<ResidentMapHashChild<'borrow, Self::Object>, PersistentMapRejection> {
-        let SocketMessageObject::Live(object) = node.object() else {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        };
-        match self
-            .live
-            .resident_map_hash_child(node.map_object(|_| object), index)?
-        {
-            ResidentMapHashChild::Node(child) => Ok(ResidentMapHashChild::Node(
-                child.map_object(SocketMessageObject::Live),
-            )),
-            ResidentMapHashChild::Entry { key, value } => {
-                let wrap = |value| match value {
-                    SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
-                    SemanticValue::Object(object) => {
-                        SemanticValue::Object(SocketMessageObject::Live(object))
-                    }
-                };
-                Ok(ResidentMapHashChild::Entry {
-                    key: wrap(key),
-                    value: wrap(value),
-                })
+        match node.object() {
+            SocketMessageObject::Live(object) => match self
+                .live
+                .resident_map_hash_child(node.map_object(|_| object), index)?
+            {
+                ResidentMapHashChild::Node(child) => Ok(ResidentMapHashChild::Node(
+                    child.map_object(SocketMessageObject::Live),
+                )),
+                ResidentMapHashChild::Entry { key, value } => {
+                    let wrap = |value| match value {
+                        SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                        SemanticValue::Object(object) => {
+                            SemanticValue::Object(SocketMessageObject::Live(object))
+                        }
+                    };
+                    Ok(ResidentMapHashChild::Entry {
+                        key: wrap(key),
+                        value: wrap(value),
+                    })
+                }
+            },
+            SocketMessageObject::Persistent(SocketPersistentObject::Fragment {
+                root,
+                resolved,
+            }) => {
+                let backing = socket_persistent_fragment_backing(root)?;
+                let depth = usize::from(node.depth());
+                if depth > 16 || index >= node.child_count() {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                let mut current = resolved;
+                for &ordinal in &node.path()[..depth] {
+                    current = backing
+                        .structural_hamt_child(current, usize::from(ordinal))
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                }
+                let checked = fragment_hamt_hash_node(
+                    node.object(),
+                    backing,
+                    current,
+                    node.path(),
+                    node.depth(),
+                )?;
+                if !hash_node_tag_matches(checked.tag(), node.tag())
+                    || checked.child_count() != node.child_count()
+                {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                let child = backing
+                    .structural_hamt_child(current, index)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let projection = backing
+                    .structural_hamt_node(child)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                if projection.kind == FragmentStructuralHamtNodeKind::Leaf {
+                    let [key, value] = projection.children else {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    };
+                    let wrap = |value| match value {
+                        SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                        SemanticValue::Object(object) => {
+                            SemanticValue::Object(SocketMessageObject::Persistent(object))
+                        }
+                    };
+                    return Ok(ResidentMapHashChild::Entry {
+                        key: wrap(socket_persistent_fragment_word(root, *key)?),
+                        value: wrap(socket_persistent_fragment_word(root, *value)?),
+                    });
+                }
+                let child_depth = depth
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                if child_depth > 16 {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                let mut path = node.path();
+                path[depth] =
+                    u8::try_from(index).map_err(|_| PersistentMapRejection::CounterOverflow)?;
+                Ok(ResidentMapHashChild::Node(fragment_hamt_hash_node(
+                    node.object(),
+                    backing,
+                    child,
+                    path,
+                    u8::try_from(child_depth)
+                        .map_err(|_| PersistentMapRejection::CounterOverflow)?,
+                )?))
             }
+            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }
 

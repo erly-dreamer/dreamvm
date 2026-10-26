@@ -3354,9 +3354,9 @@ fn fixed_ac_tab_atom_key_hash_matches_activated_lexical_hash() {
     );
     owner.close();
 
-    for (right, charge) in [
-        (Atom::known("kernel"), 11),
-        (Atom::from_utf8(&[b'z'; 193]).unwrap(), 14),
+    for right in [
+        Atom::known("kernel"),
+        Atom::from_utf8(&[b'z'; 193]).unwrap(),
     ] {
         let left = Atom::known("sticky");
         let pair_owner = RegionSetOwner::build(
@@ -3396,8 +3396,9 @@ fn fixed_ac_tab_atom_key_hash_matches_activated_lexical_hash() {
         let before = owner_projection_state(&pair_owner);
         let fast = pair_owner
             .with_owner_term_ref(word, |term| {
-                assert_eq!(term.try_exact_hash_atom_pair(charge - 1).unwrap(), None);
-                term.try_exact_hash_atom_pair(charge).unwrap().unwrap()
+                let ready = term.try_exact_hash_atom_pair(64).unwrap().unwrap();
+                assert_eq!(term.try_exact_hash_atom_pair(ready.1 - 1).unwrap(), None);
+                ready
             })
             .unwrap();
         let mut workspace = PreparedLexicalSemanticWorkspace::new();
@@ -3430,7 +3431,6 @@ fn fixed_ac_tab_atom_key_hash_matches_activated_lexical_hash() {
             }
         };
         assert_eq!(fast, (normal, charged));
-        assert_eq!(charged, charge);
         assert_eq!(owner_projection_state(&pair_owner), before);
         pair_owner.close();
     }

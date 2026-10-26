@@ -1727,10 +1727,14 @@ pub(crate) fn otp_local_pid_word(id: u32, serial: u32) -> u64 {
     (((serial as u64) << 28 | (id as u64)) << 4) | 0x03
 }
 
-/// OTP 64-bit immediate term encoding for local port.
+/// Full-width local port projection for DREAM's canonical route.
+///
+/// OTP 29.0.5 `make_internal_port` permutes the low number bits through its
+/// process table layout before internal hashing. That physical table layout
+/// depends on `+Q`; DREAM's local port route uses the canonical numeric ID.
 #[inline]
-pub(crate) fn otp_local_port_word(id: u32) -> u64 {
-    ((id as u64) << 4) | 0x07
+pub(crate) fn otp_local_port_word(id: u64) -> u64 {
+    (id << 4) | 0x07
 }
 
 /// State of OTP's `make_internal_hash`.
@@ -1962,11 +1966,11 @@ pub(crate) fn otp_immediate_word(
             Ok(otp_local_pid_word(*id, *serial))
         }
         SemanticScalar::LocalIdentity(SemanticLocalIdentity::Port { id, .. }) => {
-            Ok(otp_local_port_word(*id as u32))
+            Ok(otp_local_port_word(*id))
         }
         SemanticScalar::CanonicalIdentity(SemanticCanonicalIdentity { value, .. }) => match value {
             SemanticLocalIdentity::Pid { id, serial, .. } => Ok(otp_local_pid_word(*id, *serial)),
-            SemanticLocalIdentity::Port { id, .. } => Ok(otp_local_port_word(*id as u32)),
+            SemanticLocalIdentity::Port { id, .. } => Ok(otp_local_port_word(*id)),
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         },
         _ => Err(PersistentMapRejection::InvalidFragmentProjection),
@@ -2076,6 +2080,93 @@ pub(crate) fn otp_internal_hash_scalar(
     let mut hasher = OtpInternalHasher::new(0);
     otp_mix_non_immediate_scalar(&mut hasher, scalar)?;
     Ok(hasher.finish())
+}
+
+struct FixedAtomTupleSource<'source> {
+    names: &'source [&'source str],
+}
+
+impl ExactMapKeySemanticSource for FixedAtomTupleSource<'_> {
+    type Object = ();
+
+    fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        Ok(SemanticValue::Object(()))
+    }
+
+    fn object_header(
+        &self,
+        _object: Self::Object,
+    ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
+        Ok(SemanticObjectHeader::Tuple {
+            arity: self.names.len(),
+        })
+    }
+
+    fn native_record_field_name(
+        &self,
+        _object: Self::Object,
+        _index: usize,
+    ) -> Result<&str, PersistentMapRejection> {
+        Err(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    fn object_field_value(
+        &self,
+        _object: Self::Object,
+        index: usize,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        self.names
+            .get(index)
+            .copied()
+            .map(SemanticScalar::Atom)
+            .map(SemanticValue::Scalar)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+}
+
+/// Feed the selected ETS atom tuples through the same OTP event pump as
+/// general resident keys. The fixed source and scratch stay on this call's
+/// stack, so the table bootstrap and lexical fast path need no allocation.
+pub(crate) fn otp_internal_hash_fixed_atom_tuple(names: &[&str]) -> u64 {
+    otp_internal_hash_fixed_atom_tuple_with_budget(names, usize::MAX)
+        .expect("a fixed atom tuple has finite OTP hash work")
+        .0
+}
+
+pub(crate) fn otp_internal_hash_fixed_atom_tuple_with_budget(
+    names: &[&str],
+    work_budget: usize,
+) -> Option<(u64, usize)> {
+    let source = FixedAtomTupleSource { names };
+    let root = SemanticValue::Object(());
+    let mut tasks = SmallVec::<[OtpHashTask<()>; 64]>::new();
+    let mut visited = SmallVec::<[((), OtpHashVisit); 64]>::new();
+    tasks.push(OtpHashTask::RootValue(OtpHashValueLocation::BorrowedRoot));
+    let mut stream = OtpHashStream::default();
+    let mut work_charged = 0;
+    loop {
+        if work_charged == work_budget {
+            return None;
+        }
+        match otp_hash_step(
+            &source,
+            Some(&root),
+            &OtpDirectPositions,
+            &mut stream,
+            &mut tasks,
+            &mut visited,
+            false,
+            None,
+        )
+        .expect("a fixed atom tuple is an admitted OTP semantic source")
+        {
+            OtpHashStep::Pending => work_charged += 1,
+            OtpHashStep::Done { hash, .. } => return Some((hash, work_charged + 1)),
+            OtpHashStep::NeedCapacity { .. } => {
+                panic!("a fixed atom tuple fits the inline OTP scratch")
+            }
+        }
+    }
 }
 
 #[cfg(test)]

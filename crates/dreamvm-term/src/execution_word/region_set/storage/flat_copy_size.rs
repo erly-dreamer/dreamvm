@@ -6,6 +6,9 @@ use super::*;
 use crate::execution_word::persistent_map_store::{
     FixedMapKeyState, SemanticWorkspaceBudget, exact_semantic_value_hash_using_budget,
 };
+use crate::execution_word::structural_fragment::{
+    FragmentBackingV1, FragmentStructuralHamtNodeKind, FragmentStructuralMapCursor,
+};
 
 fn actual_direct_hamt_words(
     source: &LiveB5Source<'_>,
@@ -90,6 +93,64 @@ fn actual_store_hamt_words(
     Ok(words)
 }
 
+fn actual_fragment_hamt_words(
+    backing: &FragmentBackingV1,
+    root: ResolvedFragmentRoot,
+    pair_count: usize,
+) -> Result<u64, PersistentMapRejection> {
+    let mut pending = Vec::new();
+    pending
+        .try_reserve(1)
+        .map_err(|_| PersistentMapRejection::Storage {
+            stage: "copied Fragment HAMT node stack",
+        })?;
+    pending.push(root);
+    let mut words = 0_u64;
+    let mut entries = 0_usize;
+    while let Some(node) = pending.pop() {
+        let projection = backing
+            .structural_hamt_node(node)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+        let header = match projection.kind {
+            FragmentStructuralHamtNodeKind::Head { map_size, .. } if map_size == pair_count => 2,
+            FragmentStructuralHamtNodeKind::Bitmap { .. }
+            | FragmentStructuralHamtNodeKind::Collision { .. } => 1,
+            _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
+        };
+        words = words
+            .checked_add(header + projection.children.len() as u64)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        for ordinal in 0..projection.children.len() {
+            let child = backing
+                .structural_hamt_child(node, ordinal)
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let child_projection = backing
+                .structural_hamt_node(child)
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+            if child_projection.kind == FragmentStructuralHamtNodeKind::Leaf {
+                words = words
+                    .checked_add(2)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                entries = entries
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+            } else {
+                pending
+                    .try_reserve(1)
+                    .map_err(|_| PersistentMapRejection::Storage {
+                        stage: "copied Fragment HAMT node stack",
+                    })?;
+                pending.push(child);
+            }
+        }
+    }
+    if entries != pair_count {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    }
+    Ok(words)
+}
+
 impl RegionSetTermRef<'_> {
     /// Count logical BEAM words needed by a flat copy of this value.
     ///
@@ -167,6 +228,15 @@ fn container_words(
                 .store
                 .flat_copy_hamt_words(origin_routes.into_iter())
         }
+        SocketMessageObject::Persistent(SocketPersistentObject::Fragment { root, resolved })
+            if resolved.shape() == FragmentObjectShape::HamtMap =>
+        {
+            actual_fragment_hamt_words(
+                socket_persistent_fragment_backing(root)?,
+                resolved,
+                pair_count,
+            )
+        }
         _ => {
             // Large Flat descriptors and raw Fragment pair payloads
             // have no cached routes. Reuse canonical key hashing over
@@ -229,6 +299,13 @@ enum MapFields<'source> {
         checkpoint: PersistentMapSnapshotCheckpoint,
         values_started: bool,
     },
+    Fragment {
+        root: &'source PersistentRoot,
+        resolved: ResolvedFragmentRoot,
+        pair_count: usize,
+        cursor: FragmentStructuralMapCursor,
+        values_started: bool,
+    },
 }
 
 fn next_map_field<'source>(
@@ -239,7 +316,8 @@ fn next_map_field<'source>(
     let (pair, is_value) = match fields {
         MapFields::Resident { pair_count, .. }
         | MapFields::Hybrid { pair_count, .. }
-        | MapFields::Persistent { pair_count, .. } => {
+        | MapFields::Persistent { pair_count, .. }
+        | MapFields::Fragment { pair_count, .. } => {
             let field_count = (*pair_count)
                 .checked_mul(2)
                 .ok_or(PersistentMapRejection::CounterOverflow)?;
@@ -353,6 +431,30 @@ fn next_map_field<'source>(
             *checkpoint = next_checkpoint;
             source.persistent_value(if is_value { value } else { key })
         }
+        MapFields::Fragment {
+            root,
+            resolved,
+            cursor,
+            values_started,
+            ..
+        } => {
+            let backing = socket_persistent_fragment_backing(root)?;
+            if is_value && !*values_started {
+                *cursor = backing.structural_map_projection(*resolved)?.cursor()?;
+                *values_started = true;
+            }
+            let (key, value) = cursor
+                .next_pair(backing)?
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            Ok(
+                match socket_persistent_fragment_word(root, if is_value { value } else { key })? {
+                    SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                    SemanticValue::Object(object) => {
+                        SemanticValue::Object(SocketMessageObject::Persistent(object))
+                    }
+                },
+            )
+        }
     }
 }
 
@@ -399,6 +501,15 @@ fn map_fields_are_exhausted(
                 )?,
                 PersistentMapSnapshotBorrowedSelection::End { .. }
             )),
+        MapFields::Fragment {
+            root,
+            cursor,
+            values_started,
+            ..
+        } => Ok(*values_started
+            && cursor
+                .next_pair(socket_persistent_fragment_backing(root)?)?
+                .is_none()),
     }
 }
 
@@ -494,6 +605,31 @@ pub(super) fn count(source: &SocketMessageSource<'_>) -> Result<u64, PersistentM
                                 store,
                                 pair_count: observed,
                                 checkpoint: PersistentMapSnapshotCheckpoint::Initial,
+                                values_started: false,
+                            })
+                        }
+                        SocketMessageObject::Persistent(SocketPersistentObject::Fragment {
+                            root,
+                            resolved,
+                        }) if matches!(
+                            resolved.shape(),
+                            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+                        ) =>
+                        {
+                            let SemanticObjectHeader::Map { pair_count, .. } = header else {
+                                return Err(PersistentMapRejection::InvalidFragmentProjection);
+                            };
+                            let cursor = socket_persistent_fragment_backing(root)?
+                                .structural_map_projection(resolved)?
+                                .cursor()?;
+                            if cursor.pair_count() != pair_count {
+                                return Err(PersistentMapRejection::InvalidFragmentProjection);
+                            }
+                            Some(MapFields::Fragment {
+                                root,
+                                resolved,
+                                pair_count,
+                                cursor,
                                 values_started: false,
                             })
                         }

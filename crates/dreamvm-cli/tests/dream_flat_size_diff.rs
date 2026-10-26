@@ -239,3 +239,45 @@ fn flat_size_hamt_non_small_integer_keys_matches_pinned_otp() {
         actual.combined()
     );
 }
+
+#[test]
+fn flat_size_hamt_high_local_port_keys_ignore_port_table_limit() {
+    let Some(otp) = support::canonical_otp() else {
+        return;
+    };
+    // V4_PORT_EXT carries the full 64-bit local ID. These ports need not be
+    // open: binary_to_term accepts their local node and creation identity.
+    let eval = concat!(
+        "Port = fun(I) -> binary_to_term(<<131,120,119,13,\"nonode@nohost\",I:64,0:32>>) end,",
+        "M = maps:from_list([{Port((1 bsl 40)+I),I} || I <- lists:seq(250,289)]),",
+        "io:format(\"size=~p first=~p~n\",[erts_debug:flat_size(M),Port((1 bsl 40)+250)]),",
+        "halt()."
+    );
+    let run = |port_limit: &str| {
+        let mut command = Command::new(support::dream_bin());
+        command
+            .args([
+                "erl", "+S", "1", "+Q", port_limit, "-noshell", "-eval", eval,
+            ])
+            .env("DREAM_OTP_ROOT", otp.root())
+            .env("DREAM_LOG", "off")
+            .env("RUST_LOG", "off");
+        support::run_bounded(command, Duration::from_secs(30))
+    };
+    let narrow = run("2048");
+    assert!(!narrow.timed_out, "DREAM +Q 2048: {}", narrow.combined());
+    assert_eq!(narrow.code(), 0, "DREAM +Q 2048: {}", narrow.combined());
+    let wide = run("524288");
+    assert!(!wide.timed_out, "DREAM +Q 524288: {}", wide.combined());
+    assert_eq!(wide.code(), 0, "DREAM +Q 524288: {}", wide.combined());
+    assert_eq!(
+        narrow.stdout.trim(),
+        wide.stdout.trim(),
+        "local port routes must not depend on port-table capacity"
+    );
+    assert!(
+        narrow.stdout.contains("first=#Port<0.1099511628026>"),
+        "the high port number must survive decoding: {}",
+        narrow.combined()
+    );
+}

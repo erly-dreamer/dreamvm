@@ -5721,8 +5721,8 @@ impl<'owner> RegionSetTermRef<'owner> {
 
     /// Hash a pair of atoms when its complete lexical work fits this slice.
     ///
-    /// Returns the digest and the ordinary lexical hash work charge. Other
-    /// shapes and insufficient budgets return `None` without hashing names.
+    /// Returns the digest and the shared OTP stream's actual work charge.
+    /// Other shapes and insufficient budgets return `None`.
     ///
     /// # Errors
     ///
@@ -5732,26 +5732,22 @@ impl<'owner> RegionSetTermRef<'owner> {
         work_budget: usize,
     ) -> Result<Option<(u64, usize)>, RegionSetTermProjectionRejection> {
         let work_budget = work_budget.min(64);
-        // Root value, tuple header, two child dispatch/value/feed transitions,
-        // and tuple finalization precede the two bounded atom byte streams.
-        if work_budget < 11 || self.tuple_arity()? != Some(2) {
+        if work_budget == 0 || self.tuple_arity()? != Some(2) {
             return Ok(None);
         }
-        let left = self.with_tuple_element(0, |child| child.as_atom())?;
-        let right = self.with_tuple_element(1, |child| child.as_atom())?;
-        let (Some(left), Some(right)) = (left.transpose()?.flatten(), right.transpose()?.flatten())
-        else {
+        let left = self.with_tuple_element(0, |child| child.atom_registry_index())?;
+        let right = self.with_tuple_element(1, |child| child.atom_registry_index())?;
+        let (Some(left), Some(right)) = (left.flatten(), right.flatten()) else {
             return Ok(None);
         };
-        let chunks = |atom: &Atom| atom.as_str().len().div_ceil(64).max(1);
-        let work_charged = 9 + chunks(&left) + chunks(&right);
-        if work_charged > work_budget {
-            return Ok(None);
-        }
-        let mut tuple = lexical_tuple_hasher(2);
-        crate::exact_hash_atom(&left).hash(&mut tuple);
-        crate::exact_hash_atom(&right).hash(&mut tuple);
-        Ok(Some((tuple.finish(), work_charged)))
+        let left = crate::atom_registry::resolve(left)
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let right = crate::atom_registry::resolve(right)
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        Ok(crate::execution_word::otp_internal_hash::otp_internal_hash_fixed_atom_tuple_with_budget(
+            &[left.name(), right.name()],
+            work_budget,
+        ))
     }
 
     /// Lend the head and tail of one direct cons cell.

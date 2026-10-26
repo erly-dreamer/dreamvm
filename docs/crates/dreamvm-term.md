@@ -207,8 +207,16 @@ optimization cannot certify a miss from an incomplete scan.
 Map iteration preserves canonical route and collision topology across Store
 and overlay populations. Physical Flat order is distinct from canonical term
 order and packed HAMT paths. Exact full-hash collisions retain all remaining
-routing levels before the collision tuple. Routing uses the current
-DREAM-local semantic mixer; it does not establish OTP internal route identity.
+routing levels before the collision tuple. Routing hashes qualified keys with
+the pinned OTP internal stream, including the continuous state through nested
+maps and the actual typed HAMT nodes of each source.
+Portable keys retain pinned OTP route geometry. VM-local ports use the full
+60-bit canonical number in DREAM's local route. OTP 29.0.5 first permutes a
+local port number through its physical port-table layout in `make_internal_port`
+(`external.c`, `erl_ptab.h`, `erl_ptab.c`); that permutation depends on `+Q`.
+DREAM's PortTable has a different physical layout, so local route checks require
+one projection across semantic sources and port-table settings rather than a
+cross-VM container word count.
 Structural Fragment HAMT heads and bitmap nodes store their bitmaps as raw
 scalar words; heads store the pair count the same way. Their child links
 retain private map allocation roles.
@@ -533,11 +541,11 @@ and excluded with the rest of that area. External copied fun shells retain their
 physical identity and two-word cost. Resource and magic shells count separately
 from their payload allocation.
 
-The internal OTP hash stream has a qualified source subset; external funs still
-use `DefaultHasher`, and some semantic large-map sources project Flat geometry.
-Current route and persistent-literal census gaps therefore preclude claiming
-complete OTP internal-hash or original HAMT allocation identity parity. Portable
-hashing has its own canonical algorithm and full compound-source contract.
+External funs retain instance-local route identity because OTP hashes an
+instance-local export pointer. Flat maps and HAMTs use their qualified
+physical representation for copied-word observation; nested HAMTs retain their
+typed head, bitmap, collision and leaf costs. Portable hashing has its own
+canonical algorithm and full compound-source contract.
 
 Physical observation reports requested extents of the safe core, word/start
 buffers, cold vector and separately retained payload allocations. It is not

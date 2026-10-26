@@ -2621,6 +2621,14 @@ where
         Source::object_field_value(self, object, index)
     }
 
+    fn object_field_small_byte(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<Option<u8>, PersistentMapRejection> {
+        Source::object_field_small_byte(self, object, index)
+    }
+
     fn visit_map_pairs<'source, Visit>(
         &'source self,
         object: Self::Object,
@@ -2643,6 +2651,16 @@ where
     ) -> Result<Option<OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>>, PersistentMapRejection>
     {
         Source::map_hash_node(self, object)
+    }
+
+    fn map_hash_entry_at(
+        &self,
+        map: Self::Object,
+        path: OtpMapHashPath,
+        index: usize,
+        role: OtpHashEntryRole,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        Source::map_hash_entry_at(self, map, path, index, role)
     }
 
     fn resident_map_hash_node(

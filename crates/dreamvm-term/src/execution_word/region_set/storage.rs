@@ -266,7 +266,8 @@ use super::super::persistent_map_store::{
     lexical_visit_projected_list, scalar_equal_with, scalar_rank,
     semantic_compare_prepared_operation, semantic_container_copy_words,
     semantic_hash_prepared_operation, semantic_scalar_flat_copy_words, socket_persistent_field,
-    socket_persistent_header, socket_persistent_native_field, socket_persistent_root_value,
+    socket_persistent_fragment_backing, socket_persistent_fragment_word, socket_persistent_header,
+    socket_persistent_native_field, socket_persistent_root_value,
 };
 #[cfg(test)]
 use super::super::persistent_map_store::{
@@ -313,7 +314,7 @@ use super::super::{
 use crate::otp_hamt::{
     Entry as OtpHamtEntry, MapKeyHash64, MapKeyHasher64, OtpHamtAllocationIdentity,
     OtpHamtConsumingVisitor, OtpHamtCursorCheckpoint, OtpHamtError, OtpHamtMap,
-    OtpHamtPhysicalEvent, OtpHamtQueryRoute, OtpHamtTopologyRewriteMemo, lexical_tuple_hasher,
+    OtpHamtPhysicalEvent, OtpHamtQueryRoute, OtpHamtTopologyRewriteMemo,
 };
 
 const START_BITS: usize = 4;

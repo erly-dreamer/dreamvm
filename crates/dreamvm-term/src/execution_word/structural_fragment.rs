@@ -476,6 +476,26 @@ pub(super) struct FragmentStructuralMapProjection<'backing> {
     fields: FragmentStructuralMapFields<'backing>,
 }
 
+/// Exact physical role of one node in a structurally sealed raw HAMT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FragmentStructuralHamtNodeKind {
+    /// The public map head and its admitted size metadata.
+    Head { bitmap: u16, map_size: usize },
+    /// One private bitmap node and its child bitmap.
+    Bitmap { bitmap: u16 },
+    /// One private collision tuple and its pair count.
+    Collision { pair_count: usize },
+    /// One private leaf cons containing exactly a key and value.
+    Leaf,
+}
+
+/// Checked physical child words for one raw HAMT node.
+#[derive(Clone, Copy)]
+pub(super) struct FragmentStructuralHamtNodeProjection<'backing> {
+    pub(super) kind: FragmentStructuralHamtNodeKind,
+    pub(super) children: &'backing [FragmentStorageWord],
+}
+
 #[derive(Clone, Copy)]
 enum FragmentStructuralMapFields<'backing> {
     Flat {
@@ -2744,6 +2764,130 @@ impl FragmentBackingV1 {
             FragmentStructuralHamtFrameKind::Head
         };
         self.structural_hamt_children(node, kind)
+    }
+
+    /// Project one checked physical node from a raw Fragment HAMT.
+    pub(super) fn structural_hamt_node(
+        &self,
+        node: ResolvedFragmentRoot,
+    ) -> Result<FragmentStructuralHamtNodeProjection<'_>, FragmentProjectionRejection> {
+        if node.shape() == FragmentObjectShape::HamtMap && !self.is_private_map_allocation(node)? {
+            let segment = self.segment_for(node)?;
+            let offset = usize::try_from(node.word_offset())
+                .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+            let payload = boxed_payload(segment, offset, ObjectKind::HamtMap)?;
+            if fragment_persistent_map_payload(payload, offset).is_ok() {
+                return Err(FragmentProjectionRejection::NotTermContainer);
+            }
+            let (control_words, child_count) = fragment_hamt_payload_layout(payload, false)
+                .ok_or(FragmentProjectionRejection::MalformedObject)?;
+            let bitmap = u16::try_from(
+                payload
+                    .first()
+                    .ok_or(FragmentProjectionRejection::MalformedObject)?
+                    .scalar_payload_bits(),
+            )
+            .map_err(|_| FragmentProjectionRejection::MalformedObject)?;
+            let map_size = usize::try_from(
+                payload
+                    .get(1)
+                    .ok_or(FragmentProjectionRejection::MalformedObject)?
+                    .scalar_payload_bits(),
+            )
+            .map_err(|_| FragmentProjectionRejection::MalformedObject)?;
+            let children = payload
+                .get(control_words..)
+                .filter(|children| children.len() == child_count)
+                .ok_or(FragmentProjectionRejection::MalformedObject)?;
+            return Ok(FragmentStructuralHamtNodeProjection {
+                kind: FragmentStructuralHamtNodeKind::Head { bitmap, map_size },
+                children,
+            });
+        }
+
+        match self.fragment_map_allocation_role(node)? {
+            FragmentMapAllocationRole::Bitmap => {
+                let segment = self.segment_for(node)?;
+                let offset = usize::try_from(node.word_offset())
+                    .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
+                let payload = boxed_payload(segment, offset, ObjectKind::HamtMap)?;
+                let (control_words, child_count) = fragment_hamt_payload_layout(payload, true)
+                    .ok_or(FragmentProjectionRejection::MalformedObject)?;
+                let bitmap = u16::try_from(
+                    payload
+                        .first()
+                        .ok_or(FragmentProjectionRejection::MalformedObject)?
+                        .scalar_payload_bits(),
+                )
+                .map_err(|_| FragmentProjectionRejection::MalformedObject)?;
+                let children = payload
+                    .get(control_words..)
+                    .filter(|children| children.len() == child_count)
+                    .ok_or(FragmentProjectionRejection::MalformedObject)?;
+                Ok(FragmentStructuralHamtNodeProjection {
+                    kind: FragmentStructuralHamtNodeKind::Bitmap { bitmap },
+                    children,
+                })
+            }
+            FragmentMapAllocationRole::Collision => {
+                let children = self.object_fields(node)?;
+                if children.len() < 2 {
+                    return Err(FragmentProjectionRejection::MalformedObject);
+                }
+                Ok(FragmentStructuralHamtNodeProjection {
+                    kind: FragmentStructuralHamtNodeKind::Collision {
+                        pair_count: children.len(),
+                    },
+                    children,
+                })
+            }
+            FragmentMapAllocationRole::Leaf => {
+                let children = self.object_fields(node)?;
+                if children.len() != 2 {
+                    return Err(FragmentProjectionRejection::MalformedObject);
+                }
+                Ok(FragmentStructuralHamtNodeProjection {
+                    kind: FragmentStructuralHamtNodeKind::Leaf,
+                    children,
+                })
+            }
+            FragmentMapAllocationRole::Head => Err(FragmentProjectionRejection::MalformedObject),
+        }
+    }
+
+    /// Resolve one checked child link from a raw HAMT node.
+    pub(super) fn structural_hamt_child(
+        &self,
+        node: ResolvedFragmentRoot,
+        index: usize,
+    ) -> Result<Option<ResolvedFragmentRoot>, FragmentProjectionRejection> {
+        let projection = self.structural_hamt_node(node)?;
+        let Some(word) = projection.children.get(index).copied() else {
+            return Ok(None);
+        };
+        if matches!(projection.kind, FragmentStructuralHamtNodeKind::Leaf) {
+            return match word.decode() {
+                Ok(DecodedFragmentStorageWord::Local(reference)) => {
+                    self.resolve_reference(reference).map(Some)
+                }
+                Ok(
+                    DecodedFragmentStorageWord::Small(_)
+                    | DecodedFragmentStorageWord::Atom(_)
+                    | DecodedFragmentStorageWord::Nil
+                    | DecodedFragmentStorageWord::EmptyTuple,
+                ) => Ok(None),
+                _ => Err(FragmentProjectionRejection::MalformedObject),
+            };
+        }
+        let expected_kind = match projection.kind {
+            FragmentStructuralHamtNodeKind::Head { .. }
+            | FragmentStructuralHamtNodeKind::Bitmap { .. } => None,
+            FragmentStructuralHamtNodeKind::Collision { .. } => Some(FragmentReferenceKind::Cons),
+            FragmentStructuralHamtNodeKind::Leaf => {
+                return Err(FragmentProjectionRejection::MalformedObject);
+            }
+        };
+        self.fragment_map_child(word, expected_kind).map(Some)
     }
 
     fn fragment_map_child(
@@ -6856,6 +7000,87 @@ mod tests {
         assert_eq!(cursor.next_pair(&backing).unwrap(), projection.pair(0));
         assert_eq!(cursor.next_pair(&backing).unwrap(), projection.pair(1));
         assert_eq!(cursor.next_pair(&backing).unwrap(), None);
+    }
+
+    #[test]
+    fn typed_hamt_node_projection_preserves_odd_collision_count() {
+        let proof = super::super::execution_word_proof();
+        let words = vec![
+            proof.fragment_header(ObjectKind::HamtMap, 3).unwrap(),
+            FragmentStorageWord::from_region_set_scalar(1),
+            FragmentStorageWord::from_region_set_scalar(3),
+            local(&proof, 1, 4, FragmentRootShape::Boxed),
+            proof.fragment_header(ObjectKind::Tuple, 3).unwrap(),
+            local(&proof, 1, 8, FragmentRootShape::Cons),
+            local(&proof, 1, 10, FragmentRootShape::Cons),
+            local(&proof, 1, 12, FragmentRootShape::Cons),
+            proof.fragment_small(1).unwrap(),
+            proof.fragment_small(11).unwrap(),
+            proof.fragment_small(2).unwrap(),
+            proof.fragment_small(22).unwrap(),
+            proof.fragment_small(3).unwrap(),
+            proof.fragment_small(33).unwrap(),
+        ];
+        let starts = vec![
+            object(&proof, 0, FragmentObjectShape::HamtMap),
+            FragmentObjectStart::private_map_allocation(offset(4), FragmentObjectShape::Tuple),
+            FragmentObjectStart::private_map_allocation(offset(8), FragmentObjectShape::Cons),
+            FragmentObjectStart::private_map_allocation(offset(10), FragmentObjectShape::Cons),
+            FragmentObjectStart::private_map_allocation(offset(12), FragmentObjectShape::Cons),
+        ];
+        let sealed = candidate(
+            &proof,
+            vec![segment(&proof, 1, words, starts, 0)],
+            vec![root(&proof, 1, 0, FragmentRootShape::Boxed)],
+        )
+        .seal()
+        .expect("three collision leaves have a valid typed count");
+        let (backing, roots) = sealed
+            .into_parts()
+            .0
+            .into_fragment_backing()
+            .unwrap()
+            .into_parts();
+        let root = backing
+            .resolve_location(roots.location(NonZeroU32::MIN).unwrap())
+            .unwrap();
+        let head = backing.structural_hamt_node(root).unwrap();
+        assert_eq!(
+            head.kind,
+            FragmentStructuralHamtNodeKind::Head {
+                bitmap: 1,
+                map_size: 3,
+            }
+        );
+        assert_eq!(head.children.len(), 1);
+        let collision_root = backing.structural_hamt_child(root, 0).unwrap().unwrap();
+        let collision = backing.structural_hamt_node(collision_root).unwrap();
+        assert_eq!(
+            collision.kind,
+            FragmentStructuralHamtNodeKind::Collision { pair_count: 3 }
+        );
+        assert_eq!(collision.children.len(), 3);
+        for index in 0..3 {
+            assert!(
+                backing
+                    .structural_hamt_child(collision_root, index)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let leaf_root = backing
+            .structural_hamt_child(collision_root, 0)
+            .unwrap()
+            .unwrap();
+        let leaf = backing.structural_hamt_node(leaf_root).unwrap();
+        assert_eq!(leaf.kind, FragmentStructuralHamtNodeKind::Leaf);
+        assert_eq!(leaf.children.len(), 2);
+        assert!(
+            backing
+                .structural_hamt_child(leaf_root, 0)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
