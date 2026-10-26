@@ -5401,12 +5401,51 @@ pub(crate) fn nibble_reversed_route(hash: MapKeyHash64) -> u64 {
     reversed
 }
 
-/// Count BEAM copied-container words for one logical HAMT route union.
-///
-/// The inputs carry canonical routes supplied by the owner, including
-/// disjoint resident overlay routes. Only scalar route order is staged; no key or value is
-/// copied or rehashed. Child graphs are counted separately by the caller.
-/// These are logical BEAM words, not this kernel's Rust allocation bytes.
+/// Count one already published HAMT's typed containers and entry conses.
+/// The caller separately counts key and value term occurrences. These are
+/// logical BEAM words, not this kernel's Rust allocation bytes.
+pub(crate) fn flat_copy_actual_container_words<K, V>(
+    root: OtpHamtHashNode<'_, K, V>,
+) -> Result<(u64, usize), OtpHamtError<core::convert::Infallible>> {
+    let overflow = || OtpHamtError::Storage("copied HAMT word count");
+    let mut words = 0_u64;
+    let mut entries = 0_usize;
+    let mut pending = Vec::new();
+    pending
+        .try_reserve(1)
+        .map_err(storage("copied HAMT node stack"))?;
+    pending.push(root);
+    while let Some(node) = pending.pop() {
+        let child_count = node.child_count();
+        let header_words = match node.tag() {
+            OtpHamtHashNodeTag::HeadBitmap { .. } | OtpHamtHashNodeTag::HeadArray16 { .. } => 2_u64,
+            OtpHamtHashNodeTag::Bitmap | OtpHamtHashNodeTag::Collision { .. } => 1_u64,
+        };
+        words = words
+            .checked_add(header_words)
+            .and_then(|sum| sum.checked_add(u64::try_from(child_count).ok()?))
+            .ok_or_else(overflow)?;
+        for index in 0..child_count {
+            match node
+                .child(index)
+                .ok_or(OtpHamtError::Invariant("published HAMT child is absent"))?
+            {
+                OtpHamtHashChild::Entry(_) => {
+                    words = words.checked_add(2).ok_or_else(overflow)?;
+                    entries = entries.checked_add(1).ok_or_else(overflow)?;
+                }
+                OtpHamtHashChild::Node(child) => {
+                    pending
+                        .try_reserve(1)
+                        .map_err(storage("copied HAMT node stack"))?;
+                    pending.push(child);
+                }
+            }
+        }
+    }
+    Ok((words, entries))
+}
+
 pub(crate) fn flat_copy_container_words(
     routes: impl Iterator<Item = MapKeyHash64>,
 ) -> Result<u64, OtpHamtError<core::convert::Infallible>> {

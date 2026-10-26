@@ -1360,12 +1360,8 @@ impl RegionSetMapValueRef<'_> {
         // Both immutable base and resident overlay follow the same exact-key
         // hash route. Admit their combined collision bucket before key reads.
         if let SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) = map {
-            let hash = hash_scalar(
-                &FixedMapKeyState,
-                &key.scalar(),
-                &mut SemanticWork::default(),
-            )
-            .map_err(map_live_semantic_rejection)?;
+            let hash =
+                otp_internal_hash_scalar(&key.scalar()).map_err(map_live_semantic_rejection)?;
             let route = store
                 .prepare_map_update_query_route(MapKeyHash64::from_raw(hash))
                 .map_err(map_live_semantic_rejection)?;
@@ -1383,12 +1379,7 @@ impl RegionSetMapValueRef<'_> {
                 .project_hamt_descriptor(*reference)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             let hash = MapKeyHash64::from_raw(
-                hash_scalar(
-                    &FixedMapKeyState,
-                    &key.scalar(),
-                    &mut SemanticWork::default(),
-                )
-                .map_err(map_live_semantic_rejection)?,
+                otp_internal_hash_scalar(&key.scalar()).map_err(map_live_semantic_rejection)?,
             );
             let base = descriptor
                 .store
@@ -1453,12 +1444,7 @@ impl RegionSetMapValueRef<'_> {
                     ));
                 }
                 let hash = MapKeyHash64::from_raw(
-                    hash_scalar(
-                        &FixedMapKeyState,
-                        &key.scalar(),
-                        &mut SemanticWork::default(),
-                    )
-                    .map_err(map_live_semantic_rejection)?,
+                    otp_internal_hash_scalar(&key.scalar()).map_err(map_live_semantic_rejection)?,
                 );
                 let route = direct_hamt_point_route(&self.source.live.source, *space, *start, hash)
                     .map_err(|_| {
@@ -1526,12 +1512,7 @@ impl RegionSetMapValueRef<'_> {
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             if let Some(kind @ DirectMapAllocationKind::HamtHead { .. }) = kind {
                 let hash = MapKeyHash64::from_raw(
-                    hash_scalar(
-                        &FixedMapKeyState,
-                        &key.scalar(),
-                        &mut SemanticWork::default(),
-                    )
-                    .map_err(map_live_semantic_rejection)?,
+                    otp_internal_hash_scalar(&key.scalar()).map_err(map_live_semantic_rejection)?,
                 );
                 let root = DirectHamtNodeRef::LiteralArea {
                     reference: *reference,
@@ -6599,12 +6580,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                     .project_hamt_descriptor(reference)
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 let hash = MapKeyHash64::from_raw(
-                    hash_scalar(
-                        &FixedMapKeyState,
-                        &key.scalar(),
-                        &mut SemanticWork::default(),
-                    )
-                    .map_err(map_live_semantic_rejection)?,
+                    otp_internal_hash_scalar(&key.scalar()).map_err(map_live_semantic_rejection)?,
                 );
                 let base = descriptor
                     .store
@@ -6676,10 +6652,8 @@ impl<'owner> RegionSetTermRef<'owner> {
         let left = SemanticScalar::Binary(left);
         let right = SemanticScalar::Binary(right);
         let hashes = [
-            hash_scalar(&FixedMapKeyState, &left, &mut SemanticWork::default())
-                .map_err(map_live_semantic_rejection)?,
-            hash_scalar(&FixedMapKeyState, &right, &mut SemanticWork::default())
-                .map_err(map_live_semantic_rejection)?,
+            otp_internal_hash_scalar(&left).map_err(map_live_semantic_rejection)?,
+            otp_internal_hash_scalar(&right).map_err(map_live_semantic_rejection)?,
         ];
         Ok(Some((
             [left_stored, right_stored],

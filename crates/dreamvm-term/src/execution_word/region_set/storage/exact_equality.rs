@@ -3,9 +3,9 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::execution_word::otp_internal_hash::{OtpMapHashPath, otp_internal_hash_with_workspace};
 use crate::execution_word::persistent_map_store::{
-    SemanticHashHeader, compare_object_headers, finish_semantic_object_hash, hash_object_header,
-    socket_persistent_field_with_plan,
+    compare_object_headers, socket_persistent_field_with_plan,
 };
 use crate::otp_hamt::{OtpHamtBorrowedCandidates, OtpHamtIter};
 
@@ -372,6 +372,148 @@ impl<'a> ExactMapKeySemanticSource for ExactSource<'a> {
                 }
             }
         })
+    }
+
+    fn map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<
+        Option<crate::otp_hamt::OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>>,
+        PersistentMapRejection,
+    > {
+        match object {
+            ExactObject::Persistent(SocketPersistentObject::Map(store), _) => {
+                Ok(store.semantic_hash_root_node())
+            }
+            ExactObject::Persistent(_, _) => Ok(None),
+            ExactObject::Live(object) => {
+                let Self::Resident(source) = self else {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                };
+                source.map_hash_node(object)
+            }
+            ExactObject::Activated(object) => {
+                let Self::Activated(source) = self else {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                };
+                source.map_hash_node(object)
+            }
+        }
+    }
+
+    fn map_hash_entry_at(
+        &self,
+        map: Self::Object,
+        path: OtpMapHashPath,
+        index: usize,
+        role: OtpHashEntryRole,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        Ok(match map {
+            ExactObject::Persistent(SocketPersistentObject::Map(store), plan) => {
+                let root = store
+                    .semantic_hash_root_node()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let node = path.resolve(root)?;
+                let Some(crate::otp_hamt::OtpHamtHashChild::Entry(entry)) = node.child(index)
+                else {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                };
+                let root = match role {
+                    OtpHashEntryRole::Key => entry.key(),
+                    OtpHashEntryRole::Value => entry.value(),
+                };
+                match socket_persistent_root_value(root)? {
+                    SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                    SemanticValue::Object(object) => {
+                        SemanticValue::Object(ExactObject::Persistent(object, plan))
+                    }
+                }
+            }
+            ExactObject::Persistent(_, _) => {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+            ExactObject::Live(object) => {
+                let Self::Resident(source) = self else {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                };
+                match source.map_hash_entry_at(object, path, index, role)? {
+                    SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                    SemanticValue::Object(object) => {
+                        SemanticValue::Object(ExactObject::Live(object))
+                    }
+                }
+            }
+            ExactObject::Activated(object) => {
+                let Self::Activated(source) = self else {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                };
+                match source.map_hash_entry_at(object, path, index, role)? {
+                    SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                    SemanticValue::Object(object) => {
+                        SemanticValue::Object(ExactObject::Activated(object))
+                    }
+                }
+            }
+        })
+    }
+
+    fn resident_map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<Option<ResidentMapHashNode<Self::Object>>, PersistentMapRejection> {
+        let ExactObject::Live(object) = object else {
+            return Ok(None);
+        };
+        let Self::Resident(source) = self else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        Ok(source
+            .resident_map_hash_node(object)?
+            .map(|node| node.map_object(ExactObject::Live)))
+    }
+
+    fn resident_map_hash_child<'borrow>(
+        &'borrow self,
+        node: ResidentMapHashNode<Self::Object>,
+        index: usize,
+    ) -> Result<ResidentMapHashChild<'borrow, Self::Object>, PersistentMapRejection> {
+        let ExactObject::Live(object) = node.object() else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let Self::Resident(source) = self else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        match source.resident_map_hash_child(node.map_object(|_| object), index)? {
+            ResidentMapHashChild::Node(child) => Ok(ResidentMapHashChild::Node(
+                child.map_object(ExactObject::Live),
+            )),
+            ResidentMapHashChild::Entry { key, value } => {
+                let wrap = |value| match value {
+                    SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                    SemanticValue::Object(object) => {
+                        SemanticValue::Object(ExactObject::Live(object))
+                    }
+                };
+                Ok(ResidentMapHashChild::Entry {
+                    key: wrap(key),
+                    value: wrap(value),
+                })
+            }
+        }
+    }
+
+    fn object_field_magic_resource(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<Option<SemanticResourceIdentity<'_>>, PersistentMapRejection> {
+        let ExactObject::Live(object) = object else {
+            return Ok(None);
+        };
+        let Self::Resident(source) = self else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        source.object_field_magic_resource(object, index)
     }
 }
 
@@ -749,133 +891,18 @@ fn push<T>(stack: &mut Vec<T>, frame: T) -> Result<(), PersistentMapRejection> {
     Ok(())
 }
 
-enum HashChildren<'a> {
-    Fields {
-        object: ExactObject<'a>,
-        next: usize,
-        count: usize,
-    },
-    Map,
-}
-
-struct HashMapChildren<'a> {
-    entries: ExactEntries<'a>,
-    value: Option<ExactNode<'a>>,
-}
-
-impl<'a> HashChildren<'a> {
-    fn next(
-        &mut self,
-        maps: &mut Vec<HashMapChildren<'a>>,
-    ) -> Result<Option<ExactNode<'a>>, PersistentMapRejection> {
-        match self {
-            Self::Fields {
-                object,
-                next,
-                count,
-            } => {
-                if *next == *count {
-                    return Ok(None);
-                }
-                let index = *next;
-                *next += 1;
-                Ok(Some(ExactNode::Field(*object, index)))
-            }
-            Self::Map => {
-                let map = maps
-                    .last_mut()
-                    .expect("the map marker retains its iterator");
-                if let Some(value) = map.value.take() {
-                    return Ok(Some(value));
-                }
-                let Some((key, value, _)) = map.entries.next()? else {
-                    maps.pop();
-                    return Ok(None);
-                };
-                map.value = Some(value);
-                Ok(Some(key))
-            }
-        }
-    }
-}
-
-struct HashFrame<'a> {
-    header: SemanticHashHeader,
-    children: HashChildren<'a>,
-    start: usize,
-}
-
-/// The equality dependency uses the same hash law as stored routing hashes.
-/// It owns only traversal frames and child digests, with no graph memoization.
+/// The equality dependency hashes the source-qualified candidate with the
+/// same OTP event stream that supplied its stored route.
 fn key_hash<'a>(
     source: &'a ExactSource<'a>,
     root: ExactNode<'a>,
 ) -> Result<u64, PersistentMapRejection> {
-    let routing = FixedMapKeyState;
-    let mut work = SemanticWork::default();
-    let mut frames: Vec<HashFrame<'a>> = Vec::new();
-    let mut maps = Vec::new();
-    let mut digests = Vec::new();
-    let mut next = Some(root);
-    loop {
-        if let Some(node) = next.take() {
-            match source.value(node)? {
-                SemanticValue::Scalar(value) => {
-                    push(&mut digests, hash_scalar(&routing, &value, &mut work)?)?
-                }
-                SemanticValue::Object(object) => {
-                    let header = source.object_header(object)?;
-                    let children = match header {
-                        SemanticObjectHeader::Map { pair_count, .. } => {
-                            push(
-                                &mut maps,
-                                HashMapChildren {
-                                    entries: source.map(object, pair_count)?.entries()?,
-                                    value: None,
-                                },
-                            )?;
-                            HashChildren::Map
-                        }
-                        _ => HashChildren::Fields {
-                            object,
-                            next: 0,
-                            count: header.value_count(),
-                        },
-                    };
-                    push(
-                        &mut frames,
-                        HashFrame {
-                            header: hash_object_header(
-                                &routing, source, object, header, &mut work,
-                            )?,
-                            children,
-                            start: digests.len(),
-                        },
-                    )?;
-                }
-            }
-        }
-        loop {
-            let Some(frame) = frames.last_mut() else {
-                return digests
-                    .pop()
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection);
-            };
-            if let Some(child) = frame.children.next(&mut maps)? {
-                next = Some(child);
-                break;
-            }
-            let frame = frames.pop().expect("the current hash frame exists");
-            let digest = finish_semantic_object_hash(
-                &routing,
-                frame.header,
-                &digests[frame.start..],
-                &mut work,
-            )?;
-            digests.truncate(frame.start);
-            push(&mut digests, digest)?;
-        }
-    }
+    let root = source.value(root)?;
+    let mut tasks = Vec::new();
+    let mut visited = HashMap::new();
+    let (hash, _) =
+        otp_internal_hash_with_workspace(source, root, &mut tasks, &mut visited, true, None)?;
+    Ok(hash)
 }
 
 enum EqualityFrame<'a> {
@@ -1240,9 +1267,6 @@ mod frame_tests {
         assert!(
             core::mem::size_of::<EqualityFrame<'_>>()
                 <= 4 * core::mem::size_of::<ExactObject<'_>>()
-        );
-        assert!(
-            core::mem::size_of::<HashFrame<'_>>() <= 2 * core::mem::size_of::<ExactObject<'_>>()
         );
         assert!(
             core::mem::size_of::<ExactEntries<'_>>()

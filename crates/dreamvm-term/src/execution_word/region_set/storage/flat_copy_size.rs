@@ -1,10 +1,94 @@
 //! Borrowed copied-word observation over the original qualified graph.
 
+use super::map_allocation::{direct_hamt_child, node_kind};
 use super::semantic_source::map_direct_hamt_semantic_rejection;
 use super::*;
 use crate::execution_word::persistent_map_store::{
     FixedMapKeyState, SemanticWorkspaceBudget, exact_semantic_value_hash_using_budget,
 };
+
+fn actual_direct_hamt_words(
+    source: &LiveB5Source<'_>,
+    root: DirectHamtNodeRef,
+    pair_count: usize,
+) -> Result<u64, PersistentMapRejection> {
+    let mut pending = Vec::new();
+    pending
+        .try_reserve(1)
+        .map_err(|_| PersistentMapRejection::Storage {
+            stage: "copied HAMT node stack",
+        })?;
+    pending.push(root);
+    let mut words = 0_u64;
+    let mut entries = 0_usize;
+    while let Some(node) = pending.pop() {
+        let (header, children) = match node_kind(node) {
+            DirectMapAllocationKind::HamtHead { bitmap, map_size } if map_size == pair_count => {
+                (2_u64, bitmap.count_ones() as usize)
+            }
+            DirectMapAllocationKind::Bitmap { bitmap } => (1_u64, bitmap.count_ones() as usize),
+            DirectMapAllocationKind::Collision { entry_count } => (1_u64, entry_count),
+            DirectMapAllocationKind::Leaf
+            | DirectMapAllocationKind::FlatMap { .. }
+            | DirectMapAllocationKind::HamtHead { .. } => {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+        };
+        words = words
+            .checked_add(header)
+            .and_then(|sum| sum.checked_add(children as u64))
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        for ordinal in 0..children {
+            let child = direct_hamt_child(source, node, ordinal)
+                .map_err(map_direct_hamt_semantic_rejection)?;
+            match node_kind(child) {
+                DirectMapAllocationKind::Leaf => {
+                    words = words
+                        .checked_add(2)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    entries = entries
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                }
+                DirectMapAllocationKind::Bitmap { .. }
+                | DirectMapAllocationKind::Collision { .. } => {
+                    pending
+                        .try_reserve(1)
+                        .map_err(|_| PersistentMapRejection::Storage {
+                            stage: "copied HAMT node stack",
+                        })?;
+                    pending.push(child);
+                }
+                DirectMapAllocationKind::FlatMap { .. }
+                | DirectMapAllocationKind::HamtHead { .. } => {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+            }
+        }
+    }
+    if entries != pair_count {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    }
+    Ok(words)
+}
+
+fn actual_store_hamt_words(
+    root: crate::otp_hamt::OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>,
+    pair_count: usize,
+) -> Result<u64, PersistentMapRejection> {
+    let (words, entries) =
+        crate::otp_hamt::flat_copy_actual_container_words(root).map_err(|error| match error {
+            crate::otp_hamt::OtpHamtError::Semantic(never) => match never {},
+            crate::otp_hamt::OtpHamtError::Storage(stage) => {
+                PersistentMapRejection::Storage { stage }
+            }
+            _ => PersistentMapRejection::InvalidFragmentProjection,
+        })?;
+    if entries != pair_count {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    }
+    Ok(words)
+}
 
 impl RegionSetTermRef<'_> {
     /// Count logical BEAM words needed by a flat copy of this value.
@@ -37,11 +121,11 @@ fn container_words(
     let SemanticObjectHeader::Map { pair_count, .. } = header else {
         return Err(PersistentMapRejection::InvalidFragmentProjection);
     };
+    if let Some(root) = source.map_hash_node(object)? {
+        return actual_store_hamt_words(root, pair_count);
+    }
     let budget = SemanticWorkspaceBudget::new(MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES);
     match object {
-        SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) => {
-            store.flat_copy_hamt_words(std::iter::empty())
-        }
         SocketMessageObject::Live(object @ LiveSemanticObject::Resident(_))
             if source.live.direct_hamt_root(object)?.is_some() =>
         {
@@ -52,54 +136,7 @@ fn container_words(
             if map_size != pair_count {
                 return Err(PersistentMapRejection::InvalidFragmentProjection);
             }
-            let mut cursor = DirectHamtPairCursor::new(pair_count);
-            let mut visited = 0usize;
-            let mut cursor_failure = None;
-            let routes = std::iter::from_fn(|| {
-                let route = (|| {
-                    let Some([key, _]) = cursor
-                        .next_pair(&source.live.source, root)
-                        .map_err(map_direct_hamt_semantic_rejection)?
-                    else {
-                        return Ok(None);
-                    };
-                    let value = source.word_value(key)?;
-                    let (digest, _) = exact_semantic_value_hash_using_budget(
-                        &FixedMapKeyState,
-                        source,
-                        value,
-                        &budget,
-                    )?;
-                    visited = visited
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    Ok(Some(MapKeyHash64::from_raw(digest)))
-                })();
-                match route {
-                    Ok(route) => route,
-                    Err(rejection) => {
-                        cursor_failure = Some(rejection);
-                        None
-                    }
-                }
-            });
-            let words =
-                crate::otp_hamt::flat_copy_container_words(routes).map_err(
-                    |error| match error {
-                        crate::otp_hamt::OtpHamtError::Semantic(never) => match never {},
-                        crate::otp_hamt::OtpHamtError::Storage(stage) => {
-                            PersistentMapRejection::Storage { stage }
-                        }
-                        _ => PersistentMapRejection::InvalidFragmentProjection,
-                    },
-                )?;
-            if let Some(rejection) = cursor_failure {
-                return Err(rejection);
-            }
-            if visited != pair_count {
-                return Err(PersistentMapRejection::InvalidFragmentProjection);
-            }
-            Ok(words)
+            actual_direct_hamt_words(&source.live.source, root, pair_count)
         }
         SocketMessageObject::Live(LiveSemanticObject::Resident(
             LiveResidentSemanticObject::Descriptor(reference),
