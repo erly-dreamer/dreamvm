@@ -7502,6 +7502,24 @@ fn literal_area_binary_projection_and_active_append_preserve_exact_window() {
     let inline_word = ExecutionWord::external(ExternalKind::Boxed, 1, 10).unwrap();
     let empty_word = ExecutionWord::external(ExternalKind::Boxed, 1, 21).unwrap();
     let tuple_word = ExecutionWord::external(ExternalKind::Boxed, 1, 24).unwrap();
+    let alias_binary_layout = owner
+        .with_owner_term_ref(alias_word, |term| {
+            (
+                term.bitstring_is_inline(),
+                term.bitstring_referenced_byte_size(),
+            )
+        })
+        .unwrap();
+    assert_eq!(alias_binary_layout, (Ok(Some(false)), Ok(Some(300))));
+    let inline_binary_layout = owner
+        .with_owner_term_ref(inline_word, |term| {
+            (
+                term.bitstring_is_inline(),
+                term.bitstring_referenced_byte_size(),
+            )
+        })
+        .unwrap();
+    assert_eq!(inline_binary_layout, (Ok(Some(true)), Ok(Some(64))));
     let (alias_is_context, alias_position, alias_updated, context_source, mut alias_source) = owner
         .with_owner_term_ref(alias_word, |term| {
             (

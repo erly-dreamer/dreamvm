@@ -10618,6 +10618,46 @@ fn remap_prepared_term_build_tail_slots(
                 }
             }
             (
+                TermBuildNode::FlatMap {
+                    pair_count,
+                    children,
+                },
+                TermBuildNodePlacement::Direct { offset, .. },
+            ) => {
+                if children.len()
+                    != pair_count
+                        .checked_mul(2)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                let value_base = offset
+                    .checked_add(3)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let key_base = value_base
+                    .checked_add(*pair_count)
+                    .and_then(|index| index.checked_add(1))
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                for pair in 0..*pair_count {
+                    for (value, base) in [
+                        (children[pair * 2 + 1], value_base),
+                        (children[pair * 2], key_base),
+                    ] {
+                        let position = base
+                            .checked_add(pair)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let word_slot = words
+                            .get_mut(position)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let mut word = word_slot
+                            .decode_execution()
+                            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        remap_value(value, &mut word)?;
+                        *word_slot = ObjectStorageWord::execution(word);
+                    }
+                }
+            }
+            (
                 TermBuildNode::Binary {
                     payload: Some(TermBuildBinaryPayload::Leased(binary)),
                     ..

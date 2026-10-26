@@ -2520,6 +2520,130 @@ fn fitting_ets_row_build_reuses_vacant_imported_and_generated_cold_slots() {
 }
 
 #[test]
+fn fused_flat_map_remaps_generated_key_and_value_into_reused_cold_slots() {
+    use core::convert::Infallible;
+
+    let domain = Domain::new();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let imported = builder.float(-1.25)?;
+        builder.select_result(imported)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let imported = sender
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            imported_plan,
+        )
+        .unwrap()
+        .exported_root;
+    let imported = sender
+        .detach_fragment_root_batch(&domain.lease, &[imported])
+        .unwrap()
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(2, 128, DirectStartShape::Cons),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(float(1.0)), Some(float(2.0)), Some(float(3.0))]
+                .into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 4,
+        },
+    )
+    .unwrap();
+    let retained = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+        .unwrap();
+    let collected = owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([retained]),
+            B5CollectionMode::Minor,
+            None,
+        )
+        .ok()
+        .unwrap();
+    let mut owner = collected.owner;
+    let retained = collected.roots[0];
+    assert_eq!(owner.live_header().unwrap().free_cold_slots.len(), 3);
+    let before_identity = owner.owner_identity().unwrap();
+
+    let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let imported = builder.existing(roots.get(0).unwrap())?;
+        let key = builder.float(7.5)?;
+        let value = builder.float(8.5)?;
+        let map = builder.singleton_map(key, value)?;
+        let result = builder.tuple(&[imported, map])?;
+        builder.select_result(result)
+    })
+    .unwrap()
+    .prepare_same_vm_owned_term_term_build(vec![imported], |atom| {
+        Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+    })
+    .unwrap();
+    let commit = owner
+        .install_prepared_same_vm_owned_term_term_build(
+            &domain.lease,
+            Box::new([retained]),
+            plan,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(owner.owner_identity().unwrap(), before_identity);
+    assert_eq!(owner.live_header().unwrap().descriptor.cold_len, 3);
+    assert!(owner.live_header().unwrap().free_cold_slots.is_empty());
+    let mut map = ExecutionWord::nil();
+    owner
+        .project_owner_tuple_element_into(commit.exported_root, 1, &mut map)
+        .unwrap();
+    assert_eq!(
+        checked_map_root_kind(&owner, map),
+        DirectMapAllocationKind::FlatMap { pair_count: 1 }
+    );
+    owner
+        .with_owner_term_ref(map, |term| {
+            assert_eq!(
+                term.visit_map_entries(|key, value| {
+                    assert_eq!(key.exact_f64().unwrap(), Some(7.5));
+                    assert_eq!(value.exact_f64().unwrap(), Some(8.5));
+                    true
+                })
+                .unwrap(),
+                Some(1)
+            );
+        })
+        .unwrap();
+    let collected = owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([commit.exported_root]),
+            B5CollectionMode::Minor,
+            None,
+        )
+        .ok()
+        .unwrap();
+    let owner = collected.owner;
+    assert_heap_stock_matches_census(&owner);
+    owner.close();
+    sender.close();
+}
+
+#[test]
 fn fitting_imported_term_build_preserves_owner_and_compound_aliases() {
     use core::convert::Infallible;
     let domain = Domain::new();

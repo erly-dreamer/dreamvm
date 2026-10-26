@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::execution_word::fragment_lifecycle::B5ExternalIdentityHandoff;
+use crate::execution_word::fragment_lifecycle::{
+    B5ExternalIdentityHandoff, JoinedFragmentBinaryProjection,
+};
 use crate::execution_word::structural_fragment::{FragmentBigIntSign, FragmentNumericProjection};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -80,9 +82,16 @@ fn literal_area_binary_match_kind(view: &LiteralAreaObjectView<'_>) -> Option<Ob
     }
 }
 
-pub(super) fn literal_area_binary_match_bit_len(
+#[derive(Clone, Copy)]
+struct LiteralAreaBinaryInfo {
+    bit_len: u64,
+    inline: bool,
+    retained_byte_charge: Option<usize>,
+}
+
+fn literal_area_binary_info(
     view: &LiteralAreaObjectView<'_>,
-) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+) -> Result<Option<LiteralAreaBinaryInfo>, RegionSetTermProjectionRejection> {
     let Some(expected_kind) = literal_area_binary_match_kind(view) else {
         return Ok(None);
     };
@@ -101,7 +110,23 @@ pub(super) fn literal_area_binary_match_bit_len(
     if kind != expected_kind {
         return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
     }
-    Ok(Some(bit_len))
+    let (inline, retained_byte_charge) = match projection {
+        JoinedFragmentBinaryProjection::Inline { .. } => (true, None),
+        JoinedFragmentBinaryProjection::Leased { owner, .. } => {
+            (false, Some(owner.retained_byte_charge()))
+        }
+    };
+    Ok(Some(LiteralAreaBinaryInfo {
+        bit_len,
+        inline,
+        retained_byte_charge,
+    }))
+}
+
+pub(super) fn literal_area_binary_match_bit_len(
+    view: &LiteralAreaObjectView<'_>,
+) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+    Ok(literal_area_binary_info(view)?.map(|binary| binary.bit_len))
 }
 
 fn with_literal_area_binary_window<R>(
@@ -5098,6 +5123,16 @@ impl<'owner> RegionSetTermRef<'owner> {
                         .owner
                         .descriptor_reference_in_source(slot, Some(source))
                         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    if qualified.kind == DescriptorRecordKind::ResidentLiteralArea {
+                        let view = literal_area_object_view(
+                            self.owner,
+                            source,
+                            reference,
+                            reference.kind(),
+                        )?
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        return Ok(literal_area_binary_info(&view)?.map(|binary| binary.inline));
+                    }
                     let ResidentDescriptorView::MatchContext(context) = self
                         .owner
                         .project_descriptor_in_source(qualified, Some(source))
@@ -5182,6 +5217,22 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .owner
                 .descriptor_reference_in_source(slot, projection_source)
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if qualified.kind == DescriptorRecordKind::ResidentLiteralArea {
+                let view =
+                    literal_area_object_view(self.owner, source, reference, reference.kind())?
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                return match literal_area_binary_info(&view)? {
+                    Some(binary) if binary.inline => Ok(Some(binary.bit_len / 8)),
+                    Some(binary) => u64::try_from(
+                        binary
+                            .retained_byte_charge
+                            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?,
+                    )
+                    .map(Some)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+                    None => Ok(None),
+                };
+            }
             let ResidentDescriptorView::MatchContext(context) = self
                 .owner
                 .project_descriptor_in_source(qualified, projection_source)

@@ -2740,14 +2740,22 @@ impl RegionSetOwner {
             PreparedMapUpdatePointRoute::DirectHamtReplace {
                 candidate,
                 pair_count: expected,
-            } if expected == pair_count && candidate < route.candidate_count() => (
-                pair_count,
-                DirectHamtPointChange::Replace {
-                    candidate,
-                    key,
-                    value,
-                },
-            ),
+            } if expected == pair_count && candidate < route.candidate_count() => {
+                let current_value = route
+                    .candidate_value(&source, candidate)
+                    .map_err(map_map_update_point_relocation_rejection)?;
+                if current_value.raw() == value.raw() {
+                    return Ok(PreparedRegionSetMapUpdatePoint::NoOp);
+                }
+                (
+                    pair_count,
+                    DirectHamtPointChange::Replace {
+                        candidate,
+                        key,
+                        value,
+                    },
+                )
+            }
             PreparedMapUpdatePointRoute::DirectHamtInsert {
                 pair_count: expected,
                 route: insertion,

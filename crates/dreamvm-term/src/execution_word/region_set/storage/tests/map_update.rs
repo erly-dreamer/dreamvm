@@ -3732,6 +3732,73 @@ fn stopped_direct_hamt_growth_retries_and_preserves_process_and_literal_subtrees
                 matches!(root, DirectHamtNodeRef::LiteralArea { .. }),
                 literal
             );
+            if operation == 0 {
+                let key = ExecutionWord::small(8).unwrap();
+                let value = ExecutionWord::small(16).unwrap();
+                let hash = store
+                    .map_update_hash_for_test(&persistent_small(8))
+                    .unwrap();
+                let route_source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+                let route = direct_hamt_point_route_from_node(
+                    &route_source,
+                    root,
+                    MapKeyHash64::from_raw(hash),
+                )
+                .unwrap();
+                let candidate = (0..route.candidate_count())
+                    .find(|candidate| {
+                        route.candidate_key(&route_source, *candidate).unwrap() == key
+                    })
+                    .unwrap();
+                let receipt = owner
+                    .prepare_map_update_point_receipt(
+                        &domain.lease,
+                        399,
+                        1,
+                        source,
+                        2,
+                        key,
+                        3,
+                        value,
+                        hash,
+                        PreparedMapUpdatePointRoute::DirectHamtReplace {
+                            candidate,
+                            pair_count,
+                        },
+                    )
+                    .unwrap();
+                let before = owner_projection_state(&owner);
+                let before_words = owner.heap_word_observation();
+                let publication = owner.root_scan_identity(&domain.lease).unwrap();
+                let commit = owner
+                    .install_prepared_map_update_point(
+                        &domain.lease,
+                        399,
+                        vec![source, source, key, value].into_boxed_slice(),
+                        receipt,
+                    )
+                    .unwrap();
+                let RegionSetMapUpdatePointCommit::NoOp {
+                    rewritten_existing_roots,
+                    result_root_ordinal,
+                } = commit
+                else {
+                    panic!("a raw-identical Direct HAMT replacement is a no-op")
+                };
+                assert_eq!(result_root_ordinal, 1);
+                assert_eq!(
+                    rewritten_existing_roots
+                        .iter()
+                        .map(|word| word.raw())
+                        .collect::<Vec<_>>(),
+                    [source.raw(), source.raw(), key.raw(), value.raw()]
+                );
+                assert_eq!(owner_projection_state(&owner), before);
+                assert_eq!(owner.heap_word_observation(), before_words);
+                assert!(
+                    publication.same_publication(&owner.root_scan_identity(&domain.lease).unwrap())
+                );
+            }
             let descriptor = owner_projection_state(&owner).descriptor;
             assert_eq!(descriptor.young_len, descriptor.young_capacity);
             let original_rows = rows(&owner, source);

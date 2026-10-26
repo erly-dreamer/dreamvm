@@ -82,10 +82,12 @@ unpublished staging coordinate becomes a current resident root.
 Fused owned-result builds admit imported and generated cold records as one
 cohort before preparing their shared tail. Vacant directory seats retain their
 current generations, and generated logical ordinals map to the remaining
-admitted seats. Fitting ETS row/list results, including imported floats and
-boxed integers, preserve the owner and existing roots after collection has
-created vacancies. Shape and capacity misses retain the complete-root
-replacement path and its original binary accounting and source retirement.
+admitted seats. Every generated cold edge, including FlatMap keys and values,
+uses that mapping before publication. Fitting ETS row/list results preserve
+the owner and existing roots after collection creates vacancies, including
+when they contain imported floats and boxed integers. Shape and capacity
+misses retain the complete-root replacement path and its original binary
+accounting and source retirement.
 
 Prepared plans and resumable workspaces retain exact sources, local root
 ordinals, charged progress, immutable backing and allocation origins through
