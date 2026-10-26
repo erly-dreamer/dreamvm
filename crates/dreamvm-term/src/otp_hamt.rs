@@ -1581,6 +1581,45 @@ impl<K, V> Default for OtpHamtMap<K, V> {
 }
 
 impl<K, V> OtpHamtMap<K, V> {
+    /// Conservative payload admitted before a private preplanned bulk build.
+    /// A row can occupy every hash-nibble level, and a collision row can
+    /// occupy every fixed rope level. The bound covers the builder's sorting,
+    /// plan and assembly vectors plus its new node, entry and slice payload;
+    /// the caller owns and accounts for the input row vector separately.
+    pub(crate) fn preplanned_build_payload_bound(len: usize) -> Option<usize> {
+        let plans = len.checked_mul(LEVELS)?.checked_add(1)?;
+        let collision_slots = len.checked_mul(COLLISION_SEQUENCE_STACK_CAPACITY)?;
+        let plan_children = plans.checked_mul(FANOUT)?;
+        let node_bytes = size_of::<HeadNode<K, V>>()
+            .max(size_of::<BitmapNode<K, V>>())
+            .max(size_of::<CollisionNode<K, V>>())
+            .max(size_of::<CollisionSequenceNode<K, V>>())
+            .checked_add(2 * size_of::<usize>())?;
+        let per_plan = size_of::<BulkPlanNode<K, V>>()
+            .checked_add(size_of::<Option<BulkAssembly<K, V>>>())?
+            .checked_add(node_bytes)?;
+        let per_collision_slot = size_of::<Vec<Arc<Entry<K, V>>>>()
+            .checked_add(size_of::<Vec<Arc<CollisionSequenceNode<K, V>>>>())?
+            .checked_add(size_of::<Arc<Entry<K, V>>>())?
+            .checked_add(size_of::<Arc<CollisionSequenceNode<K, V>>>())?
+            .checked_add(node_bytes)?
+            .checked_add(FANOUT.checked_mul(size_of::<Arc<CollisionSequenceNode<K, V>>>())?)?;
+        let per_entry = size_of::<Entry<K, V>>()
+            .checked_add(2 * size_of::<usize>())?
+            .checked_add(size_of::<Option<Arc<Entry<K, V>>>>())?
+            .checked_add(2 * size_of::<usize>())?;
+        plans
+            .checked_mul(per_plan)?
+            .checked_add(
+                plan_children
+                    .checked_mul(size_of::<Child<K, V>>())?
+                    .checked_mul(2)?,
+            )?
+            .checked_add(collision_slots.checked_mul(per_collision_slot)?)?
+            .checked_add(len.checked_mul(per_entry)?)
+            .and_then(|bytes| bytes.checked_add(size_of::<OtpHamtMap<K, V>>()))
+    }
+
     /// Borrow the original logical node tree for OTP internal hashing.
     pub(crate) fn hash_root_node(&self) -> Option<OtpHamtHashNode<'_, K, V>> {
         self.root.as_deref().map(|head| {

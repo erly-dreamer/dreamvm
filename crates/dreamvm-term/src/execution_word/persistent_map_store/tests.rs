@@ -9929,6 +9929,78 @@ fn large_raw_flat_map_nested_in_tuple_keeps_canonical_key_route() {
     assert!(query_probe.upgrade().is_none());
 }
 
+#[test]
+fn prepared_raw_flat_hamt_store_shares_the_operation_payload_budget() {
+    let domains = TestDomains::new();
+    let pairs = (0..40_i64).map(|key| (key, key * 10)).collect::<Vec<_>>();
+    let (root, probe) = domains.compound_with_flat_map(FragmentObjectShape::Tuple, &pairs);
+    let retained_root = root.clone();
+    let build_bound =
+        OtpHamtMap::<PersistentRoot, PersistentRoot>::preplanned_build_payload_bound(pairs.len())
+            .unwrap();
+    assert!(build_bound < MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES);
+
+    let mut limited =
+        PreparedSemanticOperation::with_limit(PersistentSemanticWorkspace::default(), build_bound);
+    let error = limited
+        .prepared
+        .prepare_nested_maps(&[&root], Some(&limited.budget));
+    assert!(matches!(
+        error,
+        Err(PersistentMapRejection::SemanticWorkspaceLimit {
+            required_known_payload_bytes,
+            configured_known_payload_bytes,
+            ..
+        }) if required_known_payload_bytes > build_bound
+            && configured_known_payload_bytes == build_bound
+    ));
+    assert!(root.same_storage(&retained_root));
+    drop(limited);
+
+    let mut admitted = PreparedSemanticOperation::with_limit(
+        PersistentSemanticWorkspace::default(),
+        MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+    );
+    admitted
+        .prepared
+        .prepare_nested_maps(&[&root], Some(&admitted.budget))
+        .unwrap();
+    let created = admitted.prepared.prepared_fragment_store_payload_bytes;
+    assert!(created > size_of::<PersistentMapStore>());
+    let derived = admitted
+        .prepared
+        .fragment_map_store_overrides
+        .values()
+        .map(|&index| admitted.prepared.nested_stores[index].store())
+        .next()
+        .expect("large raw Flat map receives one derived Store");
+    assert_eq!(created, prepared_hamt_store_payload(&derived.map).unwrap());
+    assert!(admitted.budget.live_known_payload_bytes.get() >= created);
+    assert!(
+        admitted
+            .prepared
+            .bulk_latched_known_payload_bytes()
+            .unwrap()
+            >= created
+    );
+    admitted.prepared.finish_nested_operation().unwrap();
+    assert!(
+        admitted.prepared.work().scratch_peak_known_payload_bytes >= build_bound as u64,
+        "the reported preparation peak includes the admitted build bound"
+    );
+    drop(admitted);
+
+    let mut workspace = PersistentSemanticWorkspace::default();
+    assert_eq!(
+        workspace.hash_root(&FixedMapKeyState, &root).unwrap(),
+        workspace
+            .hash_root(&FixedMapKeyState, &retained_root)
+            .unwrap()
+    );
+    drop((workspace, root, retained_root));
+    assert!(probe.upgrade().is_none());
+}
+
 fn assert_fragment_schedule_report_totals(workspace: &PersistentSemanticWorkspace) {
     let reports = workspace
         .fragment_schedules

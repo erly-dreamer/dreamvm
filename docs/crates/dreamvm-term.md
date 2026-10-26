@@ -223,6 +223,11 @@ the fallible semantic preparation for each operation owns a canonical Store
 projection until that operation completes. Repeated operations on such a
 Fragment may repeat preparation. Ordinary canonical maps read their actual
 nodes directly.
+The uncommon operation-owned Store preparation charges key hashing and
+comparison to the same semantic workspace budget. It admits a conservative
+HAMT construction bound before allocation, then counts retained Store nodes
+through their physical event cursor. That construction bound is a capacity
+admission limit, not a measurement of allocated bytes.
 Keys whose OTP internal hash uses portable value fields retain pinned route
 geometry. Immediate atoms use runtime atom-table indices, while external funs
 use instance-local Export identity. VM-local ports use the full 60-bit

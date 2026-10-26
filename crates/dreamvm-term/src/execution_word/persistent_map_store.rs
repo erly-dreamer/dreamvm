@@ -563,6 +563,13 @@ impl SemanticWorkspaceBudget {
         Ok(())
     }
 
+    fn retain_owned_payload(
+        &self,
+        additional_known_payload_bytes: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        self.commit_growth(0, additional_known_payload_bytes, 1)
+    }
+
     fn reserve_vec<T>(
         &self,
         values: &mut Vec<T>,
@@ -2983,6 +2990,61 @@ fn route_layout_payload(layout: &HamtRouteLayout) -> Result<(u64, u64), Persiste
             .ok_or(PersistentMapRejection::CounterOverflow)?;
     }
     Ok((bytes, allocations))
+}
+
+/// Census only allocations created for one newly built Store. Its Fragment
+/// keys and values keep their original owners, so their backing payload is
+/// outside this charge. Bulk construction gives this map unique HAMT nodes.
+fn prepared_hamt_store_payload(
+    map: &OtpHamtMap<PersistentRoot, PersistentRoot>,
+) -> Result<usize, PersistentMapRejection> {
+    let mut bytes = size_of::<PersistentMapStore>();
+    for event in map.physical_events() {
+        let additional = match event {
+            OtpHamtPhysicalEvent::HeadBitmapStart {
+                node_bytes,
+                child_bytes,
+                ..
+            }
+            | OtpHamtPhysicalEvent::HeadArray16Start {
+                node_bytes,
+                child_bytes,
+                ..
+            }
+            | OtpHamtPhysicalEvent::BitmapStart {
+                node_bytes,
+                child_bytes,
+                ..
+            }
+            | OtpHamtPhysicalEvent::CollisionSequenceBranchStart {
+                node_bytes,
+                child_bytes,
+                ..
+            } => node_bytes
+                .checked_add(child_bytes)
+                .ok_or(PersistentMapRejection::CounterOverflow)?,
+            OtpHamtPhysicalEvent::CollisionStart { node_bytes, .. } => node_bytes,
+            OtpHamtPhysicalEvent::CollisionSequenceLeafStart {
+                node_bytes,
+                entry_bytes,
+                ..
+            } => node_bytes
+                .checked_add(entry_bytes)
+                .ok_or(PersistentMapRejection::CounterOverflow)?,
+            OtpHamtPhysicalEvent::Entry(_) => {
+                size_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>()
+            }
+            OtpHamtPhysicalEvent::Empty
+            | OtpHamtPhysicalEvent::HeadEnd
+            | OtpHamtPhysicalEvent::BitmapEnd
+            | OtpHamtPhysicalEvent::CollisionEnd
+            | OtpHamtPhysicalEvent::CollisionSequenceEnd => 0,
+        };
+        bytes = bytes
+            .checked_add(additional)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+    }
+    Ok(bytes)
 }
 
 /// Canonical pair routing prepared from one sealed module-literal Flat map.
@@ -7663,6 +7725,7 @@ struct PersistentSemanticWorkspace {
     complete_literal_roots: bool,
     prepare_fragment_routes: bool,
     pending_fragment_overrides: Vec<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot, usize)>,
+    prepared_fragment_store_payload_bytes: usize,
     nested_stores: Vec<PersistentNestedStoreEdge>,
     nested_store_indices: SemanticTable<PersistentNestedStoreIdentity, usize>,
     nested_plan_store_roots: Vec<usize>,
@@ -7729,6 +7792,7 @@ impl Default for PersistentSemanticWorkspace {
             complete_literal_roots: false,
             prepare_fragment_routes: true,
             pending_fragment_overrides: Vec::new(),
+            prepared_fragment_store_payload_bytes: 0,
             nested_stores: Vec::new(),
             nested_store_indices: SemanticTable::default(),
             nested_plan_store_roots: Vec::new(),
@@ -10240,6 +10304,13 @@ impl PersistentSemanticWorkspace {
                     .remove(&(prepared_owner, locus));
             }
         }
+        if let Some(budget) = budget {
+            // The comparison workspace is local to this postorder pass. Its
+            // retained vector capacities cease to be live after the pass.
+            budget.release_known_payload_bytes(
+                compare_workspace.bulk_latched_known_payload_bytes()?,
+            )?;
+        }
         Ok(())
     }
 
@@ -10251,6 +10322,10 @@ impl PersistentSemanticWorkspace {
         compare_workspace: &mut PersistentSemanticWorkspace,
         budget: Option<&SemanticWorkspaceBudget>,
     ) -> Result<Arc<PersistentMapStore>, PersistentMapRejection> {
+        let pair_payload = pairs
+            .capacity()
+            .checked_mul(size_of::<(PersistentRoot, PersistentRoot)>())
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
         let mut rows = Vec::new();
         Self::reserve_vec(
             &mut rows,
@@ -10275,7 +10350,7 @@ impl PersistentSemanticWorkspace {
             let mut visits = std::mem::take(&mut self.prepared_hash_visits);
             let result = (|| {
                 let source = self.prepared_source(&key)?;
-                Self::run_prepared_hash(&source, &mut tasks, &mut visits, true)
+                Self::run_prepared_hash(&source, &mut tasks, &mut visits, true, budget)
             })();
             tasks.clear();
             visits.clear();
@@ -10285,8 +10360,47 @@ impl PersistentSemanticWorkspace {
             self.record(work)?;
             rows.push(PreplannedRow::new(MapKeyHash64::from_raw(hash), key, value));
         }
-        let map = OtpHamtMap::build_preplanned(rows, &PersistentSemantics, compare_workspace)
+        let row_payload = rows
+            .capacity()
+            .checked_mul(size_of::<PreplannedRow<PersistentRoot, PersistentRoot>>())
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let build_bound =
+            OtpHamtMap::<PersistentRoot, PersistentRoot>::preplanned_build_payload_bound(
+                rows.len(),
+            )
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        if let Some(budget) = budget {
+            // Hold the construction bound while semantic comparisons grow
+            // their own scratch inside the bulk builder.
+            budget.retain_owned_payload(build_bound)?;
+            self.fragment_schedule_builder_peak = self
+                .fragment_schedule_builder_peak
+                .max(usize_u64(budget.peak_known_payload_bytes.get())?);
+        }
+        let semantics = PreparedFragmentStoreSemantics { budget };
+        let map = OtpHamtMap::build_preplanned(rows, &semantics, compare_workspace)
             .map_err(|error| map_hamt_error(error.into_parts().0))?;
+        let owned_payload = prepared_hamt_store_payload(&map)?;
+        if owned_payload > build_bound {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "prepared Fragment HAMT exceeded its admitted build payload",
+            });
+        }
+        if let Some(budget) = budget {
+            self.fragment_schedule_builder_peak = self
+                .fragment_schedule_builder_peak
+                .max(usize_u64(budget.peak_known_payload_bytes.get())?);
+            budget.release_known_payload_bytes(build_bound - owned_payload)?;
+            budget.release_known_payload_bytes(
+                pair_payload
+                    .checked_add(row_payload)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            )?;
+        }
+        self.prepared_fragment_store_payload_bytes = self
+            .prepared_fragment_store_payload_bytes
+            .checked_add(owned_payload)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
         Ok(Arc::new(PersistentMapStore {
             vm,
             map,
@@ -10608,6 +10722,7 @@ impl PersistentSemanticWorkspace {
                 usize::try_from(self.fragment_schedule_retained_totals()?.0)
                     .map_err(|_| PersistentMapRejection::CounterOverflow)?,
             )
+            .and_then(|bytes| bytes.checked_add(self.prepared_fragment_store_payload_bytes))
             .ok_or(PersistentMapRejection::CounterOverflow)?;
         Ok(bytes)
     }
@@ -11104,6 +11219,7 @@ impl PersistentSemanticWorkspace {
         self.fragment_owner_schedule_indices.clear();
         self.fragment_map_store_overrides.clear();
         self.pending_fragment_overrides.clear();
+        self.prepared_fragment_store_payload_bytes = 0;
         self.fragment_edge_clone_operations = 0;
         self.fragment_edge_peak = 0;
         self.fragment_schedule_builder_peak = 0;
@@ -11651,6 +11767,7 @@ impl PersistentSemanticWorkspace {
         tasks: &mut Vec<OtpHashTask<PreparedSemanticObject>>,
         visited: &mut SemanticTable<PreparedSemanticObject, OtpHashVisit>,
         allow_growth: bool,
+        budget: Option<&SemanticWorkspaceBudget>,
     ) -> Result<(u64, SemanticWork), PersistentMapRejection> {
         let (hash, report) = otp_internal_hash_with_workspace(
             source,
@@ -11658,7 +11775,7 @@ impl PersistentSemanticWorkspace {
             tasks,
             visited,
             allow_growth,
-            None,
+            budget,
         )?;
         Ok((hash, otp_hash_work(report)?))
     }
@@ -11854,7 +11971,7 @@ impl PersistentSemanticWorkspace {
         let mut visited = std::mem::take(&mut self.prepared_hash_visits);
         let result = (|| {
             let source = self.prepared_source(root)?;
-            Self::run_prepared_hash(&source, &mut tasks, &mut visited, self.allow_growth)
+            Self::run_prepared_hash(&source, &mut tasks, &mut visited, self.allow_growth, None)
         })();
         tasks.clear();
         visited.clear();
@@ -12005,6 +12122,73 @@ impl PersistentSemanticWorkspace {
 
 #[derive(Clone, Copy)]
 struct PersistentSemantics;
+
+/// Bulk comparisons for an operation-owned Fragment Store share the same
+/// source and payload budget as its key hashes and physical construction.
+struct PreparedFragmentStoreSemantics<'a> {
+    budget: Option<&'a SemanticWorkspaceBudget>,
+}
+
+impl KeySemantics<PersistentRoot> for PreparedFragmentStoreSemantics<'_> {
+    type Error = PersistentMapRejection;
+    type Workspace = PersistentSemanticWorkspace;
+
+    fn strict_eq(
+        &self,
+        left: &PersistentRoot,
+        right: &PersistentRoot,
+        workspace: &mut Self::Workspace,
+    ) -> Result<bool, Self::Error> {
+        let result = (|| {
+            workspace.prepare_nested_maps(&[left, right], self.budget)?;
+            let left_source = workspace.prepared_source(left)?;
+            let right_source = workspace.prepared_source(right)?;
+            let fallback_budget =
+                SemanticWorkspaceBudget::new(MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES);
+            let budget = self.budget.unwrap_or(&fallback_budget);
+            let (equal, work) = semantic_kernel::semantic_equal_using_budget(
+                &left_source,
+                &right_source,
+                SemanticEquality::Exact,
+                budget,
+            )?;
+            workspace.record(work)?;
+            Ok(equal)
+        })();
+        let finish = workspace.finish_nested_operation();
+        match result {
+            Err(error) => Err(error),
+            Ok(equal) => finish.map(|()| equal),
+        }
+    }
+
+    fn compare(
+        &self,
+        left: &PersistentRoot,
+        right: &PersistentRoot,
+        workspace: &mut Self::Workspace,
+    ) -> Result<Ordering, Self::Error> {
+        let result = workspace
+            .prepare_nested_maps(&[left, right], self.budget)
+            .and_then(|()| workspace.compare_prepared_roots(left, right, self.budget));
+        let finish = workspace.finish_nested_operation();
+        match result {
+            Err(error) => Err(error),
+            Ok(ordering) => finish.map(|()| ordering),
+        }
+    }
+}
+
+impl BulkKeySemantics<PersistentRoot> for PreparedFragmentStoreSemantics<'_> {
+    fn strict_total_compare(
+        &self,
+        left: &PersistentRoot,
+        right: &PersistentRoot,
+        workspace: &mut Self::Workspace,
+    ) -> Result<Ordering, Self::Error> {
+        self.compare(left, right, workspace)
+    }
+}
 
 impl KeySemantics<PersistentRoot> for PersistentSemantics {
     type Error = PersistentMapRejection;
