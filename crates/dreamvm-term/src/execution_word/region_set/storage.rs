@@ -4243,8 +4243,10 @@ pub struct TermBuilder<'build> {
 /// Exact work envelope for canonical map staging.
 ///
 /// The caller owns the scheduler-facing policy. Pair admission, stable merge
-/// ordering, duplicate collapse, and each exact semantic comparison consume
-/// this finite envelope before a map node can enter the build plan.
+/// ordering, duplicate collapse, exact key hashing and route preparation share
+/// this finite envelope before a map node can enter the build plan. Hash and
+/// route events use only the allowance left after conservative admission of
+/// source and comparison work. `usize::MAX` retains the unbounded convention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct CanonicalMapBuildBudget {

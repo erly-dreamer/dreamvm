@@ -1898,8 +1898,8 @@ impl<'build> TermBuilder<'build> {
     /// Keys are ordered by the same exact semantic kernel as resident and
     /// persistent maps. Exact duplicates collapse with the last input value
     /// winning, matching `maps:from_list/1` and the default NIF map encoder.
-    /// Stable merge ordering and every semantic comparison consume the
-    /// supplied finite work envelope before this builder is mutated.
+    /// Stable merge ordering, semantic comparisons, key hashes and route
+    /// preparation share the supplied finite work envelope before publication.
     ///
     /// # Errors
     ///
@@ -1914,7 +1914,7 @@ impl<'build> TermBuilder<'build> {
         pairs: &[(BuiltTerm<'build>, BuiltTerm<'build>)],
         budget: CanonicalMapBuildBudget,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.check_canonical_map_budget(pairs, budget)?;
+        let route_work_limit = self.check_canonical_map_budget(pairs, budget)?;
 
         let mut indices = BuildVec::new_in(self.values.allocator().clone());
         let mut scratch = BuildVec::new_in(self.values.allocator().clone());
@@ -2031,14 +2031,20 @@ impl<'build> TermBuilder<'build> {
             children.push(pairs[pair].0.value);
             children.push(pairs[pair].1.value);
         }
-        self.canonical_map_from_prepared_children(children, budget)
+        self.canonical_map_from_prepared_children(
+            children,
+            CanonicalMapBuildBudget {
+                maximum_semantic_work: route_work_limit,
+                ..budget
+            },
+        )
     }
 
     fn check_canonical_map_budget(
         &mut self,
         pairs: &[(BuiltTerm<'build>, BuiltTerm<'build>)],
         budget: CanonicalMapBuildBudget,
-    ) -> Result<(), RegionSetTermBuildRejection> {
+    ) -> Result<usize, RegionSetTermBuildRejection> {
         if pairs.len() > budget.maximum_pairs {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
@@ -2081,7 +2087,7 @@ impl<'build> TermBuilder<'build> {
         pair_count: usize,
         budget: CanonicalMapBuildBudget,
         source_work: CanonicalMapSourceWork,
-    ) -> Result<(), RegionSetTermBuildRejection> {
+    ) -> Result<usize, RegionSetTermBuildRejection> {
         if pair_count > budget.maximum_pairs {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
@@ -2111,7 +2117,13 @@ impl<'build> TermBuilder<'build> {
         if required_semantic_work > budget.maximum_semantic_work {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
-        Ok(())
+        // Hash events and route placement use the unspent finite envelope.
+        // MAX keeps the existing saturating-estimate convention.
+        Ok(if budget.maximum_semantic_work == usize::MAX {
+            usize::MAX
+        } else {
+            budget.maximum_semantic_work - required_semantic_work
+        })
     }
 
     fn canonical_map_from_prepared_children(
@@ -3655,6 +3667,7 @@ pub(super) struct SelectedTermBuildMapSort {
     indices: BuildVec<usize>,
     scratch: BuildVec<usize>,
     comparisons: usize,
+    route_work_limit: usize,
     pair_cursor: OwnedSemanticPairCursor<usize>,
     map_route: Option<ControlBox<TermBuildMapRoutePreparation, OriginAllocator>>,
     pub(super) phase: SelectedTermBuildMapPhase,
@@ -3704,6 +3717,7 @@ impl SelectedTermBuildMapSort {
         start: usize,
         pairs: BuildVec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
         budget: CanonicalMapBuildBudget,
+        route_work_limit: usize,
     ) -> Result<Self, RegionSetTermBuildRejection> {
         let mut indices = BuildVec::new_in(pairs.allocator().clone());
         let mut scratch = BuildVec::new_in(pairs.allocator().clone());
@@ -3720,6 +3734,7 @@ impl SelectedTermBuildMapSort {
             indices,
             scratch,
             comparisons: 0,
+            route_work_limit,
             pair_cursor: OwnedSemanticPairCursor::new(),
             map_route: None,
             phase: SelectedTermBuildMapPhase::Initialize { next: 0 },
@@ -4031,7 +4046,13 @@ impl SelectedTermBuildMapSort {
                         }
                         self.map_route = Some(
                             ControlBox::try_new_in(
-                                TermBuildMapRoutePreparation::new(unique, self.budget)?,
+                                TermBuildMapRoutePreparation::new(
+                                    unique,
+                                    CanonicalMapBuildBudget {
+                                        maximum_semantic_work: self.route_work_limit,
+                                        ..self.budget
+                                    },
+                                )?,
                                 self.pairs.allocator().clone(),
                             )
                             .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
@@ -4467,13 +4488,19 @@ impl SelectedTermBuildSession {
             {
                 let (source_work, work) = census.resume(&mut self.builder, budget)?;
                 if let Some(source_work) = source_work {
-                    TermBuilder::check_canonical_map_budget_after_source_work(
-                        pair_count,
-                        map_budget,
-                        source_work,
-                    )?;
+                    let route_work_limit =
+                        TermBuilder::check_canonical_map_budget_after_source_work(
+                            pair_count,
+                            map_budget,
+                            source_work,
+                        )?;
                     self.pending = Some(SelectedTermBuildPending::MapSort(
-                        SelectedTermBuildMapSort::new(census.start, census.pairs, map_budget)?,
+                        SelectedTermBuildMapSort::new(
+                            census.start,
+                            census.pairs,
+                            map_budget,
+                            route_work_limit,
+                        )?,
                     ));
                 } else {
                     self.pending = Some(SelectedTermBuildPending::MapCensus(census));
@@ -5213,6 +5240,45 @@ mod tests {
     }
 
     #[test]
+    fn large_map_routes_use_only_the_unspent_semantic_work_envelope() {
+        let mut builder = TermBuilder::new(0);
+        let mut pairs = Vec::new();
+        for key in 0..33 {
+            pairs.push((builder.small(key).unwrap(), builder.nil().unwrap()));
+        }
+        let budget = |maximum_semantic_work| {
+            CanonicalMapBuildBudget::new(33, 4096, maximum_semantic_work, 1 << 20)
+        };
+        let (mut lower, mut upper) = (0, 100_000);
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2;
+            if builder
+                .check_canonical_map_budget(&pairs, budget(middle))
+                .is_ok()
+            {
+                upper = middle;
+            } else {
+                lower = middle + 1;
+            }
+        }
+        assert_eq!(
+            builder.check_canonical_map_budget(&pairs, budget(lower)),
+            Ok(0)
+        );
+        let before = (builder.values.len(), builder.nodes.len());
+        assert!(matches!(
+            builder.canonical_map(&pairs, budget(lower)),
+            Err(RegionSetTermBuildRejection::Capacity)
+        ));
+        assert_eq!((builder.values.len(), builder.nodes.len()), before);
+        builder.canonical_map(&pairs, budget(lower + 4096)).unwrap();
+        assert!(matches!(
+            builder.nodes.last(),
+            Some(TermBuildNode::HamtMap { .. })
+        ));
+    }
+
+    #[test]
     fn canonical_map_saturates_only_the_conservative_work_estimate() {
         let count = 1_000_001;
         let estimate = |ceiling| {
@@ -5225,7 +5291,7 @@ mod tests {
                 },
             )
         };
-        assert_eq!(estimate(usize::MAX), Ok(()));
+        assert_eq!(estimate(usize::MAX), Ok(usize::MAX));
         assert_eq!(
             estimate(usize::MAX - 1),
             Err(RegionSetTermBuildRejection::Capacity)

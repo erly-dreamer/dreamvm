@@ -1439,8 +1439,9 @@ fn selected_native_map_encoder_preserves_large_nested_maps() {
             )
         })
         .collect::<std::collections::HashMap<_, _>>();
-    let recipe = EncodeRecipe::try_from_borrowed(&expected)
-        .unwrap_or_else(|failure| panic!("large canonical map recipe: {:?}", failure.into_parts().1));
+    let recipe = EncodeRecipe::try_from_borrowed(&expected).unwrap_or_else(|failure| {
+        panic!("large canonical map recipe: {:?}", failure.into_parts().1)
+    });
     let (roles, plan) = recipe.into_parts();
     assert!(roles.is_empty());
     let (source, _fixture) = materialize(plan);
