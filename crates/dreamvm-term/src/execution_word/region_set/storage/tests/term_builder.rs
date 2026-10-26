@@ -5189,7 +5189,8 @@ fn canonical_large_map_build_hashes_nested_keys_through_its_output_routes() {
     );
     receiver.close();
     let detached = owner
-        .detach_fragment_root_batch(&domain.lease, &[commit.exported_root])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[commit.exported_root])
+        .result
         .unwrap();
     let actual = PersistentRoot::from_fragment_group(
         detached

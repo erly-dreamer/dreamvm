@@ -3678,7 +3678,8 @@ fn direct_map_remove_downgrades_33_to_flat_32_and_preserves_refused_source() {
         expected_hash
     );
     let detached = owner
-        .detach_fragment_root_batch(&domain.lease, &[roots[1]])
+        .detach_fragment_root_batch_for_test(&domain.lease, &[roots[1]])
+        .result
         .unwrap();
     let actual = PersistentRoot::from_fragment_group(
         detached
