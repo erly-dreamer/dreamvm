@@ -61,6 +61,47 @@ fn nested_store_hash_order_matches_published_forest() {
     assert_eq!(fields, vec![1, 2, 10, 20], "order={ordinary_order:?}");
 }
 
+#[test]
+fn detached_forest_hashes_retained_raw_hamt_value_through_typed_nodes() {
+    let domains = TestDomains::new();
+    let pairs = (0..64).map(|key| (key, key + 100)).collect::<Vec<_>>();
+    let (raw_map, probe) =
+        domains.structural_map_of_small_pairs(FragmentObjectShape::HamtMap, &pairs);
+    let store = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(1), raw_map)],
+        )
+        .unwrap(),
+    );
+    let forest = PersistentSemanticForest::from_store(Arc::clone(&store)).unwrap();
+    let SemanticValue::Object(outer) = forest.root_value_at(0).unwrap() else {
+        panic!("the detached forest has a Store map root")
+    };
+    let SemanticValue::Object(nested) = forest.object_field_value_at(0, outer, 1).unwrap() else {
+        panic!("the Store value is a nested map")
+    };
+    assert!(
+        forest
+            .resident_map_hash_node_at(0, nested)
+            .unwrap()
+            .is_some(),
+        "the retained raw Fragment map needs its typed HAMT route"
+    );
+    let mut workspace = PersistentSemanticWorkspace::default();
+    let original = PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(
+        Arc::clone(&store),
+    ));
+    assert_eq!(
+        exact_semantic_hash(&FixedMapKeyState, &forest.root(0).unwrap())
+            .unwrap()
+            .0,
+        workspace.hash_root(&FixedMapKeyState, &original).unwrap()
+    );
+    drop((forest, store, original));
+    assert!(probe.upgrade().is_none());
+}
+
 enum IndependentNode {
     Small(i64),
     BigInt(NumBigInt),
