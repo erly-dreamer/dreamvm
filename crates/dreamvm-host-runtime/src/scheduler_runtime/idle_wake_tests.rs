@@ -383,7 +383,9 @@ fn fiber_receive_timeout_does_not_wait_for_the_idle_backstop() {
                 .send(())
                 .expect("test observes the receive timeout");
             assert!(fiber.recv_refs::<Ping>(&[], RECEIVE_TIMEOUT).is_err());
-            refs_tx.send(()).expect("test observes the selective receive deadline");
+            refs_tx
+                .send(())
+                .expect("test observes the selective receive deadline");
             fiber.sleep(RECEIVE_TIMEOUT);
             slept_tx.send(()).expect("test observes the sleep deadline");
             let self_pid = fiber.self_pid();

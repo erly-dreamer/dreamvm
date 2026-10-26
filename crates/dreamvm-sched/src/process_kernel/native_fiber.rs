@@ -566,7 +566,9 @@ impl NativeFiberRegistry {
                     | NativeFiberPark::RecvRefs {
                         deadline: Some(deadline),
                         ..
-                    } => Some(std::time::Duration::from_millis(deadline.saturating_sub(now_ms))),
+                    } => Some(std::time::Duration::from_millis(
+                        deadline.saturating_sub(now_ms),
+                    )),
                     _ => None,
                 };
                 request.into_iter().chain(park).min()
