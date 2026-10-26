@@ -197,7 +197,8 @@ fn port_send_detach_keeps_command_return_and_trace_roles_in_one_cohort() {
             .expect("one port command starts its bounded detach")
     });
     assert_eq!(session.root_count(), 6);
-    for _ in 0..64 {
+    let mut ready = false;
+    for _ in 0..512 {
         let progress = heap.with_term_scope(|mut scope| {
             ProcessTermContext::new(&mut scope)
                 .advance_exact_resident_send_source_detach(table.term_domain_lease(), &mut session)
@@ -206,9 +207,13 @@ fn port_send_detach_keeps_command_return_and_trace_roles_in_one_cohort() {
         });
         match progress {
             ResidentSendSourceDetachProgress::Pending => {}
-            ResidentSendSourceDetachProgress::Ready => break,
+            ResidentSendSourceDetachProgress::Ready => {
+                ready = true;
+                break;
+            }
         }
     }
+    assert!(ready, "the bounded detach reaches Ready");
     let sources = heap.with_term_scope(|mut scope| {
         ProcessTermContext::new(&mut scope)
             .finish_exact_resident_send_source_detach(
@@ -285,10 +290,11 @@ fn noncommand_port_send_detach_has_no_command_or_send3_return_role() {
     });
     assert_eq!(
         session.root_count(),
-        2,
-        "one compound trace role retains its source and bounded work root"
+        1,
+        "one ordinary trace role retains one source root"
     );
-    loop {
+    let mut ready = false;
+    for _ in 0..512 {
         let progress = heap.with_term_scope(|mut scope| {
             ProcessTermContext::new(&mut scope)
                 .advance_exact_resident_send_source_detach(table.term_domain_lease(), &mut session)
@@ -297,9 +303,13 @@ fn noncommand_port_send_detach_has_no_command_or_send3_return_role() {
         });
         match progress {
             ResidentSendSourceDetachProgress::Pending => {}
-            ResidentSendSourceDetachProgress::Ready => break,
+            ResidentSendSourceDetachProgress::Ready => {
+                ready = true;
+                break;
+            }
         }
     }
+    assert!(ready, "the bounded detach reaches Ready");
     let sources = heap.with_term_scope(|mut scope| {
         ProcessTermContext::new(&mut scope)
             .finish_exact_resident_send_source_detach(

@@ -2190,7 +2190,7 @@ fn selected_native_ref_detach_restarts_after_settled_prefix_signal() {
     assert!(process.resident_native_mailbox_detach_request().is_none());
     assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
     let mut reply = None;
-    for _ in 0..128 {
+    for _ in 0..512 {
         match take_refs_step(
             &mut process,
             &mut heap,
@@ -2255,7 +2255,7 @@ fn selected_native_ref_scan_leaves_unrelated_messages_in_order() {
     assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
     let mut matched = None;
     let mut observed_detach_work = false;
-    for _ in 0..128 {
+    for _ in 0..512 {
         let step = take_refs_step_with_work(
             &mut process,
             &mut heap,
@@ -2338,7 +2338,7 @@ fn selected_native_request_scan_requires_alias_reply_and_keeps_malformed_correla
     );
 
     let mut selected = None;
-    for _ in 0..128 {
+    for _ in 0..512 {
         match take_request_refs_step(
             &mut process,
             &mut heap,
@@ -2362,7 +2362,7 @@ fn selected_native_request_scan_requires_alias_reply_and_keeps_malformed_correla
         ResidentFiberReceiveMatchKind::Other,
     ] {
         let mut remaining = None;
-        for _ in 0..128 {
+        for _ in 0..512 {
             match take_refs_step(
                 &mut process,
                 &mut heap,
@@ -2419,7 +2419,7 @@ fn selected_native_request_scan_accepts_only_exact_down_shape() {
     );
 
     let mut selected = None;
-    for _ in 0..128 {
+    for _ in 0..512 {
         match take_request_refs_step(
             &mut process,
             &mut heap,

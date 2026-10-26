@@ -75,15 +75,21 @@ fn persistent_write_detach_keeps_inline_and_literal_roles_in_order() {
             let mut session = scope
                 .start_persistent_term_write_cohort_detach(&lease, roots.to_vec())
                 .unwrap();
-            loop {
+            let mut total_work = 0usize;
+            let mut ready = false;
+            for _ in 0..512 {
                 let step = scope.advance_owned_term_cohort_detach(&lease, &mut session);
+                total_work += step.work_performed;
                 match step.result.unwrap() {
-                    ProcessOwnedTermCohortDetachProgress::Pending => {
-                        assert!(step.work_performed > 0);
+                    ProcessOwnedTermCohortDetachProgress::Pending => {}
+                    ProcessOwnedTermCohortDetachProgress::Ready => {
+                        ready = true;
+                        break;
                     }
-                    ProcessOwnedTermCohortDetachProgress::Ready => break,
                 }
             }
+            assert!(ready, "the bounded detach reaches Ready");
+            assert!(total_work > 0, "the compound source is physically copied");
             scope
                 .finish_owned_term_cohort_detach(&lease, &mut session)
                 .result

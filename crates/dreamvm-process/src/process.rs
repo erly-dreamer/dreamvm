@@ -17250,7 +17250,8 @@ mod migration_tests {
                 )
                 .expect("the rooted target joins the bounded detach")
         });
-        for _ in 0..16 {
+        let mut ready = false;
+        for _ in 0..512 {
             let progress = admission.heap.with_term_scope(|mut scope| {
                 ProcessTermContext::new(&mut scope)
                     .advance_exact_resident_send_source_detach(lease, &mut session)
@@ -17259,9 +17260,13 @@ mod migration_tests {
             });
             match progress {
                 crate::ResidentSendSourceDetachProgress::Pending => continue,
-                crate::ResidentSendSourceDetachProgress::Ready => break,
+                crate::ResidentSendSourceDetachProgress::Ready => {
+                    ready = true;
+                    break;
+                }
             }
         }
+        assert!(ready, "the bounded detach reaches Ready");
         let sources = admission.heap.with_term_scope(|mut scope| {
             ProcessTermContext::new(&mut scope)
                 .finish_exact_resident_send_source_detach(
