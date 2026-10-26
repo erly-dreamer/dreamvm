@@ -244,7 +244,7 @@ fn poll_for_reply(
             }
             Ok(None)
             | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
             )) => {}
             Err(error) => panic!("caller mailbox remains available: {error:?}"),
         }

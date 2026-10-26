@@ -305,7 +305,7 @@ fn owner_routes_wheel_access_while_distinct_destination_receives_the_fire() {
             }
             Ok(None) => panic!("destination has no fired timer message"),
             Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
             )) => {}
             Err(failure) => panic!("timer message detach failed: {failure:?}"),
         }

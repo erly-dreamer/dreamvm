@@ -235,7 +235,7 @@ impl DreamConformance {
                     });
                 }
                 Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                 )) => continue,
                 Err(failure) => panic!("canonical conformance mailbox take failed: {failure:?}"),
             }

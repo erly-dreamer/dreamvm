@@ -628,7 +628,7 @@ fn pop_owned_message(sched: &mut Scheduler, pid: &DreamPid) -> Option<OwnedTerm>
     match sched.test_take_mailbox_message(pid) {
         Ok(message) => message,
         Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-            dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
         )) => {
             // The exact mailbox candidate remains owned by its continuation.
             // Each caller's bounded run_one loop settles it before retrying.

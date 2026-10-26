@@ -450,7 +450,7 @@ async fn cancellation_drops_the_consumed_owner_once() {
             Ok(Some(owner)) => break owner,
             Ok(None)
             | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
             )) => std::thread::yield_now(),
             Err(error) => panic!("prepared cancellation mailbox remains available: {error:?}"),
         }

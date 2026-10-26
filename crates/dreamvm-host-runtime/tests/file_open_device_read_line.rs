@@ -507,7 +507,7 @@ fn poll_for_reply(sched: &mut Scheduler, caller: &Pid, tries: usize, operation: 
             }
             Ok(None)
             | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
             )) => {}
             Err(error) => panic!("caller mailbox remains available: {error:?}"),
         }
