@@ -7115,17 +7115,27 @@ fn measure_fragment_head_memo() {
         "heads={heads} repetitions={repetitions} shared={shared} nested={nested} bindings={bindings} digest={digest}"
     );
 }
+fn canonical_binary_collision_bytes() -> [Vec<u8>; 5] {
+    // With the 256-bit binary tag and length fixed, invert the third alpha
+    // and fourth beta mixers so each body reaches the all-zero body's final
+    // state. These are distinct complete 64-bit OTP stream collisions.
+    [
+        [0_u64, 0, 0, 0],
+        [1, 0, 0xa382_696e_96ea_7ebf, 0x613e_85a9_e8da_4a3d],
+        [2, 0, 0xafac_4736_1e96_f0ce, 0x0cec_fcb5_0bfb_07f8],
+        [3, 0, 0x9d86_b9c4_30f6_16a8, 0x7c44_5ad1_f95b_203a],
+        [4, 0, 0x0bfb_8bc9_d928_3238, 0x7b41_429d_c9fa_914b],
+    ]
+    .map(|words| words.iter().flat_map(|word| word.to_le_bytes()).collect())
+}
+
 #[test]
 fn retained_binary_pair_has_equal_full_hash_and_distinct_exact_order() {
     let domain = Domain::new();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let [left_bytes, right_bytes, ..] = canonical_binary_collision_bytes();
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-        let left = builder.binary(OwnedBinaryBytes::from_vec(vec![0; 16]))?;
-        let right_bytes = [
-            1_u64.to_be_bytes(),
-            13_273_473_002_673_812_088_u64.to_be_bytes(),
-        ]
-        .concat();
+        let left = builder.binary(OwnedBinaryBytes::from_vec(left_bytes))?;
         let right = builder.binary(OwnedBinaryBytes::from_vec(right_bytes))?;
         let pair = builder.tuple(&[left, right])?;
         builder.select_result(pair)
@@ -7160,6 +7170,7 @@ fn retained_binary_pair_has_equal_full_hash_and_distinct_exact_order() {
         .with_owner_term_ref_pair(left, right, |left, right| {
             assert!(!left.exact_equal(&right).unwrap());
             assert_eq!(left.exact_hash().unwrap(), right.exact_hash().unwrap());
+            assert_eq!(left.exact_hash().unwrap(), 0xe3c4_9f9f_59e1_68ca);
             assert_eq!(left.total_cmp(&right).unwrap(), core::cmp::Ordering::Less);
             assert_eq!(
                 right.total_cmp(&left).unwrap(),
@@ -10203,20 +10214,7 @@ fn direct_and_area_get_map_elements_routes_only_the_requested_key() {
 
 #[test]
 fn direct_and_area_routed_collision_keys_retry_and_collect_exactly() {
-    // Each second word inverts the current routing mix after the first
-    // word, producing distinct complete hash collisions without a hash hook.
-    let collisions = [
-        (0_u64, 0_u64),
-        (1, 13273473002673812088),
-        (2, 6749343866351747214),
-        (3, 371743567440782575),
-        (4, 6791781362157196554),
-    ]
-    .map(|(first, second)| {
-        let mut bytes = first.to_be_bytes().to_vec();
-        bytes.extend_from_slice(&second.to_be_bytes());
-        bytes
-    });
+    let collisions = canonical_binary_collision_bytes();
     for area in [false, true] {
         for query_area in [false, true] {
             let domain = Domain::new();

@@ -783,6 +783,125 @@ impl HamtFragmentDomain {
         self.sealed_structural_map(FragmentObjectShape::HamtMap, pairs, 2)
     }
 
+    fn sealed_flat_map_with_hamt_key(
+        &self,
+        inner: &[(i64, i64)],
+        outer: &[(i64, i64)],
+    ) -> (SealedUniqueFragment, Weak<()>) {
+        let proof = execution_word_proof();
+        let segment = SegmentId::new(1).unwrap();
+        let hash_source = PersistentMapStore::new_dynamic(self.vm.clone());
+        let hashes = inner
+            .iter()
+            .map(|(key, _)| {
+                hash_source
+                    .map_update_hash_for_test(&persistent_small(*key))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let pair_order = (0..inner.len()).collect::<Vec<_>>();
+        let layout =
+            crate::execution_word::hamt_layout::build_hamt_route_layout(&hashes, &pair_order)
+                .unwrap();
+        let mut words = vec![proof.fragment_nil(); layout.physical_words];
+        for (ordinal, child) in layout.children.iter().enumerate() {
+            words[layout.head_offset + 3 + ordinal] =
+                write_fragment_hamt_node(&proof, segment, inner, child, &mut words);
+        }
+        words[layout.head_offset] = proof
+            .fragment_header(ObjectKind::HamtMap, (layout.children.len() + 2) as u64)
+            .unwrap();
+        words[layout.head_offset + 1] =
+            FragmentStorageWord::from_region_set_scalar(u64::from(layout.bitmap));
+        words[layout.head_offset + 2] =
+            FragmentStorageWord::from_region_set_scalar(inner.len() as u64);
+        let mut starts = layout
+            .starts
+            .iter()
+            .map(|start| {
+                let offset = WordOffset::new(start.offset as u64).unwrap();
+                if start.private {
+                    FragmentObjectStart::private_map_from_region_set_detach(offset, start.shape)
+                } else {
+                    proof.fragment_object_start(offset, start.shape)
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let pair_count = outer.len() + 1;
+        let keys_offset = words.len();
+        starts.push(proof.fragment_object_start(
+            WordOffset::new(keys_offset as u64).unwrap(),
+            FragmentObjectShape::Tuple,
+        ));
+        words.push(
+            proof
+                .fragment_header(ObjectKind::Tuple, pair_count as u64)
+                .unwrap(),
+        );
+        words.extend(
+            outer
+                .iter()
+                .map(|(key, _)| proof.fragment_small(*key).unwrap()),
+        );
+        words.push(proof.fragment_local(
+            FragmentReferenceKind::Boxed,
+            segment,
+            WordOffset::new(layout.head_offset as u64).unwrap(),
+        ));
+        let root_offset = words.len();
+        starts.push(proof.fragment_object_start(
+            WordOffset::new(root_offset as u64).unwrap(),
+            FragmentObjectShape::FlatMap,
+        ));
+        words.push(
+            proof
+                .fragment_header(ObjectKind::FlatMap, (pair_count + 2) as u64)
+                .unwrap(),
+        );
+        words.push(FragmentStorageWord::from_region_set_scalar(
+            pair_count as u64,
+        ));
+        words.push(proof.fragment_local(
+            FragmentReferenceKind::Boxed,
+            segment,
+            WordOffset::new(keys_offset as u64).unwrap(),
+        ));
+        words.extend(
+            outer
+                .iter()
+                .map(|(_, value)| proof.fragment_small(*value).unwrap()),
+        );
+        words.push(proof.fragment_small(777).unwrap());
+
+        let structural = proof.structural_fragment_segment(
+            segment,
+            WordCount::new(words.len() as u64).unwrap(),
+            words,
+            starts,
+        );
+        let root = proof.fragment_root_location(
+            FragmentRootShape::Boxed,
+            segment,
+            WordOffset::new(root_offset as u64).unwrap(),
+        );
+        let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+        let drop_probe = Arc::new(());
+        let weak = Arc::downgrade(&drop_probe);
+        candidate.install_drop_probe(drop_probe);
+        let (storage, _) = candidate.seal().unwrap().into_parts();
+        let sealed = self
+            .fragment_domain
+            .begin_local(
+                storage,
+                self.fragment_domain.empty_local_manifest().unwrap(),
+            )
+            .unwrap()
+            .seal()
+            .unwrap();
+        (sealed, weak)
+    }
+
     fn sealed_structural_map(
         &self,
         shape: FragmentObjectShape,

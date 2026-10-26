@@ -210,8 +210,10 @@ order and packed HAMT paths. Exact full-hash collisions retain all remaining
 routing levels before the collision tuple. Routing hashes qualified keys with
 the pinned OTP internal stream, including the continuous state through nested
 maps and the actual typed HAMT nodes of each source.
-Portable keys retain pinned OTP route geometry. VM-local ports use the full
-60-bit canonical number in DREAM's local route. OTP 29.0.5 first permutes a
+Keys whose OTP internal hash uses portable value fields retain pinned route
+geometry. Immediate atoms use runtime atom-table indices, while external funs
+use instance-local Export identity. VM-local ports use the full 60-bit
+canonical number in DREAM's local route. OTP 29.0.5 first permutes a
 local port number through its physical port-table layout in `make_internal_port`
 (`external.c`, `erl_ptab.h`, `erl_ptab.c`); that permutation depends on `+Q`.
 DREAM's PortTable has a different physical layout, so local route checks require

@@ -206,14 +206,11 @@ impl<Object, Position: Copy + PartialEq> OtpHashTask<Object, Position> {
                 replace(resume_tail) || first
             }
             Self::Fields {
-                override_position, ..
-            } => {
-                if *override_position == Some(from) {
-                    *override_position = Some(to);
-                    true
-                } else {
-                    false
-                }
+                override_position: Some(position),
+                ..
+            } if *position == from => {
+                *position = to;
+                true
             }
             _ => false,
         }
@@ -555,6 +552,10 @@ where
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hash event custody stays explicit"
+)]
 fn otp_stream_preflight<'source, Source, Resolver, Tasks, Visited>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
@@ -673,6 +674,10 @@ where
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hash event custody stays explicit"
+)]
 fn otp_stream_process_value<'source, Source, Resolver, Tasks, Visited>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
@@ -869,6 +874,10 @@ where
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hash event custody stays explicit"
+)]
 fn otp_stream_field<'source, Source, Resolver, Tasks>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
@@ -914,6 +923,10 @@ where
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hash event custody stays explicit"
+)]
 fn otp_stream_store_child<'source, Source, Resolver, Tasks>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
@@ -1043,6 +1056,10 @@ where
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hash event custody stays explicit"
+)]
 fn otp_stream_cons_pair<'source, Source, Resolver, Tasks, Visited>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
@@ -1128,6 +1145,10 @@ where
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hash event custody stays explicit"
+)]
 fn otp_stream_string_scan<'source, Source, Resolver, Tasks, Visited>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
@@ -1205,6 +1226,10 @@ where
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hash event custody stays explicit"
+)]
 fn otp_stream_string_release<'source, Source, Resolver, Tasks, Visited>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
@@ -1360,6 +1385,10 @@ where
 /// Consume one bounded hash event. A capacity request does not pop or mutate
 /// the retained task, hash state, or source position, so Service can reserve
 /// outside the lexical source loan and retry the same event.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hash event custody stays explicit"
+)]
 pub(super) fn otp_hash_step<'source, Source, Resolver, Tasks, Visited>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
@@ -1888,7 +1917,7 @@ fn mix_semantic_binary_chunk(
             .wrapping_mul(IHASH_C2);
         hasher.alpha ^= word;
     }
-    if bit_len % 8 != 0 {
+    if !bit_len.is_multiple_of(8) {
         let (chunk, width) = binary
             .chunk_bits(full_bytes * 8)
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;

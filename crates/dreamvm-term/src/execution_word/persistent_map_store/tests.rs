@@ -10949,7 +10949,7 @@ fn high_local_port_hash_keeps_full_id_across_semantic_sources() {
     // They intentionally do not pin OTP's process-table-dependent port word.
     for (id, word, digest) in [
         (1, 0x17, 0xc77e_7623_6bac_4799),
-        ((1_u64 << 32) + 1, 0x100_0000_017, 0xd3c6_dda8_1a9b_f09f),
+        ((1_u64 << 32) + 1, 0x0010_0000_0017, 0xd3c6_dda8_1a9b_f09f),
         ((1_u64 << 40) + 1, 0x1000_0000_0017, 0x8c5d_36dc_2ef2_dc17),
         (
             (1_u64 << 60) - 1,

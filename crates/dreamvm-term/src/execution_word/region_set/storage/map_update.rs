@@ -2278,14 +2278,12 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             snapshot.representation_position,
             snapshot.representation_entry.as_ref(),
         ) && matches_entry(entry)
-        {
-            if !self
+            && !self
                 .semantic_for_target_mut(target)
                 .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
                 .admit_hash_resident_entry(node, index, role, ordinal, pair_count)
-            {
-                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
-            }
+        {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         }
         Ok(Some(
             PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule,

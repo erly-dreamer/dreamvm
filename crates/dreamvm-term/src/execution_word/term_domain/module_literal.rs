@@ -4313,10 +4313,17 @@ mod tests {
 
     #[test]
     fn ownerless_plan_reads_nested_hamt_from_fragment_after_dense_stores_retire() {
+        // The sparse head and all-slot head take distinct OTP hash events.
+        for pair_count in [33_u8, 64] {
+            ownerless_plan_reads_nested_hamt_case(pair_count);
+        }
+    }
+
+    fn ownerless_plan_reads_nested_hamt_case(pair_count: u8) {
         let (_runtime, _owner, lease) = term_domain();
         let large = |offset: u8| {
             EtfTerm::Map(
-                (0_u8..33)
+                (0_u8..pair_count)
                     .map(|key| {
                         (
                             EtfTerm::SmallInteger(key),
@@ -4407,21 +4414,37 @@ mod tests {
             let SemanticValue::Object(map) = source.object_field_value(tuple, 0).unwrap() else {
                 panic!("tuple child must remain a semantic map");
             };
+            let tag = source.resident_map_hash_node(map).unwrap().unwrap().tag();
+            assert_eq!(
+                tag,
+                if pair_count == 64 {
+                    crate::otp_hamt::OtpHamtHashNodeTag::HeadArray16 {
+                        size: usize::from(pair_count),
+                    }
+                } else {
+                    crate::otp_hamt::OtpHamtHashNodeTag::HeadBitmap {
+                        size: usize::from(pair_count),
+                    }
+                }
+            );
             assert!(matches!(
                 source.object_header(map).unwrap(),
                 SemanticObjectHeader::Map {
-                    pair_count: 33,
-                    field_count: 66
-                }
+                    pair_count: observed,
+                    field_count
+                } if observed == usize::from(pair_count)
+                    && field_count == usize::from(pair_count) * 2
             ));
-            for pair in 0_usize..33 {
+            for pair in 0..usize::from(pair_count) {
                 assert!(matches!(
                     source.object_field_value(map, pair).unwrap(),
                     SemanticValue::Scalar(SemanticScalar::Small(value))
                         if usize::try_from(value.value()).unwrap() == pair
                 ));
                 assert!(matches!(
-                    source.object_field_value(map, 33 + pair).unwrap(),
+                    source
+                        .object_field_value(map, usize::from(pair_count) + pair)
+                        .unwrap(),
                     SemanticValue::Scalar(SemanticScalar::Small(value))
                         if usize::try_from(value.value()).unwrap() == pair + offset
                 ));

@@ -3632,6 +3632,86 @@ pub(super) fn fragment_heap_copy_normalizes_large_structural_maps_to_direct_hamt
 }
 
 #[test]
+fn fragment_heap_copy_hashes_nested_raw_hamt_key_through_its_typed_nodes() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let inner = (0..64_i64).map(|key| (key, key + 100)).collect::<Vec<_>>();
+    let outer = (100..132_i64)
+        .map(|key| (key, key + 200))
+        .collect::<Vec<_>>();
+    let inner_store = PersistentMapStore::from_hamt_pairs_last_wins(
+        domain.vm.clone(),
+        inner
+            .iter()
+            .map(|(key, value)| (persistent_small(*key), persistent_small(*value)))
+            .collect(),
+    )
+    .unwrap();
+    let inner_root = PersistentRoot::from_nested_store_edge(
+        crate::execution_word::persistent_map_store::PersistentNestedStoreEdge::from_shared(
+            Arc::new(inner_store),
+        ),
+    );
+    let expected_inner_hash = PersistentMapStore::new_dynamic(domain.vm.clone())
+        .map_update_hash_for_test(&inner_root)
+        .unwrap();
+    let outer_store = PersistentMapStore::from_hamt_pairs_last_wins(
+        domain.vm.clone(),
+        outer
+            .iter()
+            .map(|(key, value)| (persistent_small(*key), persistent_small(*value)))
+            .chain([(inner_root, persistent_small(777))])
+            .collect(),
+    )
+    .unwrap();
+    let outer_root = PersistentRoot::from_nested_store_edge(
+        crate::execution_word::persistent_map_store::PersistentNestedStoreEdge::from_shared(
+            Arc::new(outer_store),
+        ),
+    );
+    let expected_hash = PersistentMapStore::new_dynamic(domain.vm.clone())
+        .map_update_hash_for_test(&outer_root)
+        .unwrap();
+
+    let (fragment, probe) = fragments.sealed_flat_map_with_hamt_key(&inner, &outer);
+    let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let transit = owner
+        .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+        .unwrap();
+    let success = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
+        Ok(success) => success,
+        Err(failure) => panic!("nested raw HAMT copy failed: {:?}", failure.rejection),
+    };
+    assert!(probe.upgrade().is_none());
+    let map = success.exported_roots[0];
+    let mut nested_hash = None;
+    let copied_hash = success
+        .owner
+        .with_owner_term_ref(map, |term| {
+            assert_eq!(
+                term.visit_map_entries(|key, value| {
+                    if matches!(key.class().unwrap(), LexicalTermClass::Map { pairs: 64 }) {
+                        assert_eq!(value.as_small().unwrap(), 777);
+                        nested_hash = Some(key.exact_hash().unwrap());
+                    }
+                    true
+                })
+                .unwrap(),
+                Some(33)
+            );
+            term.exact_hash().unwrap()
+        })
+        .unwrap();
+    assert!(
+        nested_hash.is_some(),
+        "the copied map retains its nested key"
+    );
+    assert_eq!(nested_hash, Some(expected_inner_hash));
+    assert_eq!(copied_hash, expected_hash);
+    success.owner.close();
+}
+
+#[test]
 fn fragment_heap_copy_rebuilds_and_retires_ten_thousand_nested_structural_maps() {
     for (shape, depth) in [
         (FragmentObjectShape::FlatMap, 1),

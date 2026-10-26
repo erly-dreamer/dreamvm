@@ -69,7 +69,8 @@ use super::persistent_map::{
 use super::region_set::{RegionSetFragmentDetachRejection, seal_nested_store_owned_fragment};
 use super::structural_fragment::{
     FragmentBackingV1, FragmentBigIntLimbs, FragmentBigIntSign, FragmentNumericProjection,
-    FragmentProjectionRejection, FragmentStructuralMapCursor, ResolvedFragmentRoot,
+    FragmentProjectionRejection, FragmentStructuralHamtNodeKind, FragmentStructuralMapCursor,
+    ResolvedFragmentRoot,
 };
 use super::term_domain::SchedulerTermLease;
 use super::{
@@ -2584,6 +2585,103 @@ pub(super) enum ResidentMapHashChildKind<Object> {
     Entry,
 }
 
+/// One checked raw Fragment HAMT edge. Each semantic owner decodes the leaf
+/// words through its own source so this projection grants no identity or root.
+pub(in crate::execution_word) enum FragmentHashChild<Object> {
+    Node(ResidentMapHashNode<Object>),
+    Entry {
+        key: FragmentStorageWord,
+        value: FragmentStorageWord,
+    },
+}
+
+pub(in crate::execution_word) fn fragment_hash_node<Object: Copy>(
+    object: Object,
+    backing: &FragmentBackingV1,
+    current: ResolvedFragmentRoot,
+    path: [u8; 16],
+    depth: u8,
+) -> Result<ResidentMapHashNode<Object>, PersistentMapRejection> {
+    let projection = backing
+        .structural_hamt_node(current)
+        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+    let tag = match projection.kind {
+        FragmentStructuralHamtNodeKind::Head { bitmap, map_size } if depth == 0 => {
+            if bitmap == u16::MAX {
+                OtpHamtHashNodeTag::HeadArray16 { size: map_size }
+            } else {
+                OtpHamtHashNodeTag::HeadBitmap { size: map_size }
+            }
+        }
+        FragmentStructuralHamtNodeKind::Bitmap { .. } if depth > 0 => OtpHamtHashNodeTag::Bitmap,
+        FragmentStructuralHamtNodeKind::Collision { pair_count } if depth > 0 => {
+            OtpHamtHashNodeTag::Collision { len: pair_count }
+        }
+        _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
+    };
+    Ok(ResidentMapHashNode::new(
+        object,
+        path,
+        depth,
+        tag,
+        projection.children.len(),
+    ))
+}
+
+pub(in crate::execution_word) fn fragment_hash_child<Object: Copy>(
+    backing: &FragmentBackingV1,
+    root: ResolvedFragmentRoot,
+    node: ResidentMapHashNode<Object>,
+    index: usize,
+) -> Result<FragmentHashChild<Object>, PersistentMapRejection> {
+    let depth = usize::from(node.depth());
+    if depth > 16 || index >= node.child_count() {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    }
+    let mut current = root;
+    for &ordinal in &node.path()[..depth] {
+        current = backing
+            .structural_hamt_child(current, usize::from(ordinal))
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+    }
+    let checked = fragment_hash_node(node.object(), backing, current, node.path(), node.depth())?;
+    if checked.tag() != node.tag() || checked.child_count() != node.child_count() {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    }
+    let child = backing
+        .structural_hamt_child(current, index)
+        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+    let projection = backing
+        .structural_hamt_node(child)
+        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+    if projection.kind == FragmentStructuralHamtNodeKind::Leaf {
+        let [key, value] = projection.children else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        return Ok(FragmentHashChild::Entry {
+            key: *key,
+            value: *value,
+        });
+    }
+    let child_depth = depth
+        .checked_add(1)
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    if child_depth > 16 {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    }
+    let mut path = node.path();
+    path[depth] = u8::try_from(index).map_err(|_| PersistentMapRejection::CounterOverflow)?;
+    Ok(FragmentHashChild::Node(fragment_hash_node(
+        node.object(),
+        backing,
+        child,
+        path,
+        u8::try_from(child_depth).map_err(|_| PersistentMapRejection::CounterOverflow)?,
+    )?))
+}
+
 impl<Source> ExactMapKeySemanticSource for &Source
 where
     Source: ExactMapKeySemanticSource,
@@ -3592,6 +3690,21 @@ impl<'owner, Owner> FragmentMapSemanticSource<'owner, Owner>
 where
     Owner: FragmentSemanticOwner,
 {
+    fn raw_hash_root(
+        &self,
+        object: FragmentPlanObject,
+    ) -> Result<Option<ResolvedFragmentRoot>, PersistentMapRejection> {
+        let FragmentPlanObject::Map(map) = object else {
+            return Ok(None);
+        };
+        let resolved = *self
+            .plan
+            .maps
+            .get(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        Ok((resolved.shape() == FragmentObjectShape::HamtMap).then_some(resolved))
+    }
+
     fn new(
         owner: &'owner Owner,
         plan: &'owner CanonicalFragmentMapSchedule,
@@ -3908,6 +4021,73 @@ where
             }
         }
     }
+
+    fn map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<Option<OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>>, PersistentMapRejection>
+    {
+        let FragmentPlanObject::OpaqueMap { map, object } = object else {
+            return Ok(None);
+        };
+        self.opaque_maps
+            .get(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+            .semantic
+            .map_hash_node_at(0, object)
+    }
+
+    fn map_hash_entry_at(
+        &self,
+        object: Self::Object,
+        path: OtpMapHashPath,
+        index: usize,
+        role: OtpHashEntryRole,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        let FragmentPlanObject::OpaqueMap { map, object } = object else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let value = self
+            .opaque_maps
+            .get(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+            .semantic
+            .map_hash_entry_at(0, object, path, index, role)?;
+        Ok(self.opaque_value(map, value))
+    }
+
+    fn resident_map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<Option<ResidentMapHashNode<Self::Object>>, PersistentMapRejection> {
+        let Some(resolved) = self.raw_hash_root(object)? else {
+            return Ok(None);
+        };
+        Ok(Some(fragment_hash_node(
+            object,
+            self.owner.fragment_backing()?,
+            resolved,
+            [0; 16],
+            0,
+        )?))
+    }
+
+    fn resident_map_hash_child<'borrow>(
+        &'borrow self,
+        node: ResidentMapHashNode<Self::Object>,
+        index: usize,
+    ) -> Result<ResidentMapHashChild<'borrow, Self::Object>, PersistentMapRejection> {
+        let resolved = self
+            .raw_hash_root(node.object())?
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        match fragment_hash_child(self.owner.fragment_backing()?, resolved, node, index)? {
+            FragmentHashChild::Node(child) => Ok(ResidentMapHashChild::Node(child)),
+            FragmentHashChild::Entry { key, value } => Ok(ResidentMapHashChild::Entry {
+                key: self.word_value(key)?,
+                value: self.word_value(value)?,
+            }),
+        }
+    }
 }
 
 /// Exact semantic source whose nested Flat maps follow the loader's virtual
@@ -3977,6 +4157,39 @@ where
                 self.inner.object_field_value(object, index)
             }
         }
+    }
+
+    fn map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<Option<OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>>, PersistentMapRejection>
+    {
+        self.inner.map_hash_node(object)
+    }
+
+    fn map_hash_entry_at(
+        &self,
+        map: Self::Object,
+        path: OtpMapHashPath,
+        index: usize,
+        role: OtpHashEntryRole,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        self.inner.map_hash_entry_at(map, path, index, role)
+    }
+
+    fn resident_map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<Option<ResidentMapHashNode<Self::Object>>, PersistentMapRejection> {
+        self.inner.resident_map_hash_node(object)
+    }
+
+    fn resident_map_hash_child<'borrow>(
+        &'borrow self,
+        node: ResidentMapHashNode<Self::Object>,
+        index: usize,
+    ) -> Result<ResidentMapHashChild<'borrow, Self::Object>, PersistentMapRejection> {
+        self.inner.resident_map_hash_child(node, index)
     }
 }
 
@@ -4246,6 +4459,23 @@ impl<'source> PreparedNestedStoreOwner<'source> {
 }
 
 impl<'source> PreparedSemanticSource<'source> {
+    fn fragment_hash_root(
+        &self,
+        object: PreparedSemanticObject,
+    ) -> Result<Option<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot)>, PersistentMapRejection>
+    {
+        let PreparedSemanticObject::Map(SemanticMapLocation::Fragment { owner, map }) = object
+        else {
+            return Ok(None);
+        };
+        let resolved = *self
+            .fragment_plan(owner)?
+            .maps
+            .get(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        Ok((resolved.shape() == FragmentObjectShape::HamtMap).then_some((owner, resolved)))
+    }
+
     fn fragment_edge(
         &self,
         owner: SemanticFragmentOwnerLocus,
@@ -4865,6 +5095,37 @@ impl<'source> ExactMapKeySemanticSource for PreparedSemanticSource<'source> {
                 .then(|| store.map.hash_root_node())
                 .flatten()
         }))
+    }
+
+    fn resident_map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<Option<ResidentMapHashNode<Self::Object>>, PersistentMapRejection> {
+        let Some((owner, resolved)) = self.fragment_hash_root(object)? else {
+            return Ok(None);
+        };
+        let backing = self.fragment_edge(owner)?.fragment_backing()?;
+        Ok(Some(fragment_hash_node(
+            object, backing, resolved, [0; 16], 0,
+        )?))
+    }
+
+    fn resident_map_hash_child<'borrow>(
+        &'borrow self,
+        node: ResidentMapHashNode<Self::Object>,
+        index: usize,
+    ) -> Result<ResidentMapHashChild<'borrow, Self::Object>, PersistentMapRejection> {
+        let Some((owner, resolved)) = self.fragment_hash_root(node.object())? else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let backing = self.fragment_edge(owner)?.fragment_backing()?;
+        match fragment_hash_child(backing, resolved, node, index)? {
+            FragmentHashChild::Node(child) => Ok(ResidentMapHashChild::Node(child)),
+            FragmentHashChild::Entry { key, value } => Ok(ResidentMapHashChild::Entry {
+                key: self.fragment_word_value(owner, key)?,
+                value: self.fragment_word_value(owner, value)?,
+            }),
+        }
     }
 
     fn map_hash_entry_value<'borrow>(
@@ -6020,6 +6281,39 @@ impl ExactMapKeySemanticSource for PreparedSemanticLocusSource<'_, '_> {
         index: usize,
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
         self.source.object_field_value_borrowed(object, index)
+    }
+
+    fn map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<Option<OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>>, PersistentMapRejection>
+    {
+        self.source.map_hash_node(object)
+    }
+
+    fn map_hash_entry_at(
+        &self,
+        map: Self::Object,
+        path: OtpMapHashPath,
+        index: usize,
+        role: OtpHashEntryRole,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        self.source.map_hash_entry_at(map, path, index, role)
+    }
+
+    fn resident_map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<Option<ResidentMapHashNode<Self::Object>>, PersistentMapRejection> {
+        self.source.resident_map_hash_node(object)
+    }
+
+    fn resident_map_hash_child<'borrow>(
+        &'borrow self,
+        node: ResidentMapHashNode<Self::Object>,
+        index: usize,
+    ) -> Result<ResidentMapHashChild<'borrow, Self::Object>, PersistentMapRejection> {
+        self.source.resident_map_hash_child(node, index)
     }
 }
 

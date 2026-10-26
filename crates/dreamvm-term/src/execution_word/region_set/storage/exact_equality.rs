@@ -893,6 +893,10 @@ fn push<T>(stack: &mut Vec<T>, frame: T) -> Result<(), PersistentMapRejection> {
 
 /// The equality dependency hashes the source-qualified candidate with the
 /// same OTP event stream that supplied its stored route.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "visited keys use immutable source coordinates, not retained Arc state"
+)]
 fn key_hash<'a>(
     source: &'a ExactSource<'a>,
     root: ExactNode<'a>,
