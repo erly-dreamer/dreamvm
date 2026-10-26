@@ -5380,6 +5380,7 @@ fn bounded_origin_install_retains_unique_custody_and_rejects_unordered_origins()
     );
     assert!(!unmatched_root.is_literal_copy_root(unmatched_resolved));
 
+    drop((no_origin, unmatched));
     drop(donor);
     assert_eq!(domain.lifecycle_snapshot().live_registrations, 0);
     assert_eq!(
