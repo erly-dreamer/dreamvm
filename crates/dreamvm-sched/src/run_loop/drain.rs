@@ -16334,6 +16334,32 @@ impl Scheduler {
         {
             return false;
         }
+        // A hard load_binary purge must poll its original trap to collect
+        // the live-code scan, reap old-code holders, and publish the retained
+        // candidate. Its fatal exit remains queued for the interpreter's
+        // post-publication signal drain. Republishing the trap through the
+        // generic direct-kill path would nominate an immediate Service while
+        // that Service correctly defers the kill, leaving both owners spinning.
+        let retained_hard_load_scan = self
+            .kernel
+            .with_resident(pid, |process| {
+                process
+                    .rare_opt()
+                    .and_then(|rare| rare.pending_purge_scan.as_ref())
+                    .is_some_and(|scan| {
+                        scan.is_hard
+                            && scan.purpose
+                                == dreamvm_process::PendingPurgePurpose::ResumeLoadBinary
+                    })
+            })
+            .unwrap_or(false);
+        let retained_load_final = self
+            .kernel
+            .with_beam_task(pid, |task| task.interp.has_retained_load_binary_signal_barrier())
+            .unwrap_or(false);
+        if retained_hard_load_scan || retained_load_final {
+            return false;
+        }
         assert!(
             self.kernel.publish_pending_trap(pid),
             "an accepted direct kill retains the original trap notification"

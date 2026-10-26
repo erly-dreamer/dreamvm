@@ -2363,9 +2363,20 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
                 });
             }
-            Some(Err(self
+            let request = self
                 .process
-                .request_persistent_term_settlement(owner, operation)))
+                .request_persistent_term_settlement(owner, operation);
+            if matches!(
+                &request,
+                InterpError::PersistentTermSettlementRequested { .. }
+            ) {
+                // OTP saves the export arity before a BIF context switch.
+                // The retained same-IP call still owes this exact register
+                // prefix to a literal-area check while its source is parked.
+                self.process
+                    .record_saved_otp_argument_register_count(arity as usize);
+            }
+            Some(Err(request))
         }
     }
 }

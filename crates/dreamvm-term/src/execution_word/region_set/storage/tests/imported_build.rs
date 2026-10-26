@@ -1210,6 +1210,132 @@ fn fused_module_empty_tuple_update_constructs_no_object_or_words() {
 }
 
 #[test]
+fn fused_module_literal_area_tuple_update_rewrites_unchanged_local_children() {
+    let domain = Domain::new();
+    let tuple = EtfTerm::Tuple(vec![
+        EtfTerm::Tuple(vec![EtfTerm::SmallInteger(71)]),
+        EtfTerm::SmallInteger(23),
+    ]);
+    let binary = EtfTerm::Binary(vec![0x65, 0x66]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[
+                ModuleLiteralInput::etf(&tuple),
+                ModuleLiteralInput::etf(&binary),
+            ],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    cohort.enable_literal_area_admission_for_test();
+
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(0, 16, DirectStartShape::Boxed),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 4,
+        },
+    )
+    .unwrap();
+    let literals = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0, 1], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    assert_eq!(literals.literal_area_admissions.len(), 1);
+    let tuple_root = literals.exported_roots[0];
+    let binary_root = literals.exported_roots[1];
+    let _literal_area_admissions = literals.literal_area_admissions;
+    let source = LiveB5Source::open(&owner).unwrap();
+    let DecodedExecutionWord::External(tuple_reference) = tuple_root.decode().unwrap() else {
+        panic!("the activated tuple must use its literal-area root");
+    };
+    let tuple_view =
+        LiteralAreaObjectView::at(&source, tuple_reference, RelocationWordLocation::Root(0))
+            .unwrap();
+    assert_eq!(tuple_view.shape(), FragmentObjectShape::Tuple);
+    let DecodedExecutionWord::External(binary_reference) = binary_root.decode().unwrap() else {
+        panic!("the activated binary must use its literal-area root");
+    };
+    let binary_view =
+        LiteralAreaObjectView::at(&source, binary_reference, RelocationWordLocation::Root(1))
+            .unwrap();
+    assert_eq!(binary_view.shape(), FragmentObjectShape::Binary);
+    drop(source);
+
+    let prepare_update = |source_ordinal| {
+        PreparedTermBuildPlan::build(3, |builder, roots| {
+            let source = builder.existing(roots.get(source_ordinal).unwrap())?;
+            let replacement = builder.existing(roots.get(2).unwrap())?;
+            let updated = builder.tuple_update(source, 2, &[(1, replacement)])?;
+            builder.select_result(updated)
+        })
+        .unwrap()
+        .prepare_same_vm_native_record_term_build(
+            crate::PreparedModuleLiteralValueBatch::empty(),
+            |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(3, Box::new([0, 1, 2])).unwrap(),
+        )
+        .unwrap()
+    };
+
+    let updated = owner
+        .install_prepared_same_vm_module_literal_term_build(
+            &domain.lease,
+            Box::new([tuple_root, binary_root, ExecutionWord::small(91).unwrap()]),
+            prepare_update(0),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let child = owner
+        .with_owner_term_ref(updated.exported_root, |term| {
+            assert_eq!(term.tuple_arity().unwrap(), Some(2));
+            term.with_tuple_element(1, |value| {
+                assert_eq!(value.as_small(), Some(91));
+            })
+            .unwrap()
+            .unwrap();
+            term.tuple_element_word(0).unwrap().unwrap()
+        })
+        .unwrap();
+    owner
+        .with_owner_term_ref(child, |term| {
+            assert_eq!(term.tuple_arity().unwrap(), Some(1));
+            term.with_tuple_element(0, |value| {
+                assert_eq!(value.as_small(), Some(71));
+            })
+            .unwrap()
+            .unwrap();
+        })
+        .unwrap();
+
+    let current_roots = updated.rewritten_existing_roots.as_ref();
+    let before = owner_projection_state(&owner);
+    let refusal = owner
+        .install_prepared_same_vm_module_literal_term_build(
+            &domain.lease,
+            Box::new([current_roots[0], current_roots[1], current_roots[2]]),
+            prepare_update(1),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        refusal.rejection,
+        RegionSetFragmentInstallRejection::InvalidSource
+    );
+    assert!(!refusal.retirement_incident);
+    assert_eq!(owner_projection_state(&owner), before);
+    owner.close();
+}
+
+#[test]
 fn fused_module_literal_build_supports_zero_and_one_role_with_root_relocation() {
     let domain = Domain::new();
     let mut empty = RegionSetOwner::build_empty(&domain.lease).unwrap();

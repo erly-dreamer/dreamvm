@@ -223,6 +223,11 @@ before indexing values. Insertion positions and promotion hashes retain
 physical loader order. Replacement preserves the original keys tuple,
 including a tuple retained in a literal area.
 
+Tuple-update recipes accept initialized Direct tuples and checked Area tuples
+in the current draft. Unchanged Area children retain that binding in the new
+tuple; updated fields use the original recipe. Shape and arity failures discard
+the private draft and leave the original owner unchanged.
+
 Native records retain the actual definition tuple as their sole metadata
 owner, including field order, portable hash, module, name, export flag and
 keys. Public enumeration retains declaration ordinals, including repeated

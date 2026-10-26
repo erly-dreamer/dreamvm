@@ -19032,39 +19032,71 @@ fn initialize_term_build_tuple_update(
             })
         };
     }
-    let DecodedExecutionWord::Direct(reference) = tuple_word
+    let tuple_word_location = RelocationWordLocation::Direct {
+        space: DirectSpace::Young,
+        index: destination_index,
+    };
+    let (source_direct, literal_area_source, source_arity) = match tuple_word
         .decode()
         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
-    else {
-        return Err(RegionSetTermBuildRejection::TupleUpdateSource {
-            expected: fields.len(),
-            observed: None,
-        });
+    {
+        DecodedExecutionWord::Direct(reference) => {
+            if reference.kind() != DirectKind::Boxed {
+                return Err(RegionSetTermBuildRejection::TupleUpdateSource {
+                    expected: fields.len(),
+                    observed: None,
+                });
+            }
+            let (space, index) = initialized_draft_direct_coordinate(draft, reference)?;
+            let header = read_initialized_draft_direct_word(draft, space, index)?
+                .decode_control()
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            let ObjectStorageControl::Header(header) = header else {
+                return Err(RegionSetTermBuildRejection::TupleUpdateSource {
+                    expected: fields.len(),
+                    observed: None,
+                });
+            };
+            if header.kind() != ObjectKind::Tuple {
+                return Err(RegionSetTermBuildRejection::TupleUpdateSource {
+                    expected: fields.len(),
+                    observed: None,
+                });
+            }
+            let arity = usize::try_from(header.payload_words())
+                .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+            (Some((space, index)), None, arity)
+        }
+        DecodedExecutionWord::External(reference) => {
+            let view = LiteralAreaObjectView::at_draft(draft, reference, tuple_word_location)
+                .map_err(|rejection| match rejection {
+                    B5RelocationRejection::ExternalShapeMismatch { .. } => {
+                        RegionSetTermBuildRejection::TupleUpdateSource {
+                            expected: fields.len(),
+                            observed: None,
+                        }
+                    }
+                    rejection => map_term_build_relocation_rejection(rejection),
+                })?;
+            if view.shape() != FragmentObjectShape::Tuple {
+                return Err(RegionSetTermBuildRejection::TupleUpdateSource {
+                    expected: fields.len(),
+                    observed: None,
+                });
+            }
+            let arity = view
+                .physical_words()
+                .checked_sub(1)
+                .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            (None, Some(reference), arity)
+        }
+        _ => {
+            return Err(RegionSetTermBuildRejection::TupleUpdateSource {
+                expected: fields.len(),
+                observed: None,
+            });
+        }
     };
-    if reference.kind() != DirectKind::Boxed {
-        return Err(RegionSetTermBuildRejection::TupleUpdateSource {
-            expected: fields.len(),
-            observed: None,
-        });
-    }
-    let (source_space, source_index) = initialized_draft_direct_coordinate(draft, reference)?;
-    let header = read_initialized_draft_direct_word(draft, source_space, source_index)?
-        .decode_control()
-        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-    let ObjectStorageControl::Header(header) = header else {
-        return Err(RegionSetTermBuildRejection::TupleUpdateSource {
-            expected: fields.len(),
-            observed: None,
-        });
-    };
-    if header.kind() != ObjectKind::Tuple {
-        return Err(RegionSetTermBuildRejection::TupleUpdateSource {
-            expected: fields.len(),
-            observed: None,
-        });
-    }
-    let source_arity = usize::try_from(header.payload_words())
-        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
     if source_arity != fields.len() {
         return Err(RegionSetTermBuildRejection::TupleUpdateSource {
             expected: fields.len(),
@@ -19102,7 +19134,15 @@ fn initialize_term_build_tuple_update(
                 },
                 work,
             )?
+        } else if let Some(reference) = literal_area_source {
+            let view = LiteralAreaObjectView::at_draft(draft, reference, tuple_word_location)
+                .map_err(map_term_build_relocation_rejection)?;
+            view.public_value_at(offset + 1, tuple_word_location)
+                .map_err(map_term_build_relocation_rejection)?
+                .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?
         } else {
+            let (source_space, source_index) =
+                source_direct.ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
             read_initialized_draft_direct_word(
                 draft,
                 source_space,

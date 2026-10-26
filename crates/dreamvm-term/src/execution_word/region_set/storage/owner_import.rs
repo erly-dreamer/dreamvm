@@ -3143,11 +3143,13 @@ impl RegionSetOwner {
             let tuple = *roots
                 .get(*source_root)
                 .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-            let DecodedExecutionWord::Direct(reference) = tuple
+            let reference = match tuple
                 .decode()
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
-            else {
-                return Err(FragmentHeapCopyRejection::InvalidReference);
+            {
+                DecodedExecutionWord::Direct(reference) => reference,
+                DecodedExecutionWord::External(_) => return Ok(None),
+                _ => return Err(FragmentHeapCopyRejection::InvalidReference),
             };
             let (space, tuple_index, kind) = source
                 .direct_coordinate(reference, RelocationWordLocation::Root(*source_root))
@@ -3796,11 +3798,13 @@ impl RegionSetOwner {
         let tuple = *roots
             .get(*source_root)
             .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
-        let DecodedExecutionWord::Direct(reference) = tuple
+        let reference = match tuple
             .decode()
             .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
-        else {
-            return Err(FragmentHeapCopyRejection::InvalidReference);
+        {
+            DecodedExecutionWord::Direct(reference) => reference,
+            DecodedExecutionWord::External(_) => return Ok(None),
+            _ => return Err(FragmentHeapCopyRejection::InvalidReference),
         };
         let (space, index, kind) = source
             .direct_coordinate(reference, RelocationWordLocation::Root(*source_root))

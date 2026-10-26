@@ -87,6 +87,12 @@ the requested collection. `AllocateHeap` and `TestHeap` record their live bound
 and hand collection to the scheduler at the unchanged IP; they cannot collect
 without the scheduler's mailbox and other resident roots.
 
+A retained `persistent_term` BIF publishes its exact export arity when its
+same-IP settlement parks before the table operation. A literal-area check
+scans that argument-register prefix while the original operand and result
+holders remain pending. An unavailable prefix refuses the semantic check;
+it does not stand for an empty argument span.
+
 Fitting nonmoving operations may use qualified local roots without enumerating
 the whole process. A miss preserves its prepared result and original holder
 before entering the complete moving transaction. No empty inventory stands in
