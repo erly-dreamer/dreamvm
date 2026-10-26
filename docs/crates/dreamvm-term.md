@@ -212,6 +212,10 @@ lexical comparator orders those keys. Each selected key or value is requalified
 from the current public map root, so collection can move the owner between
 steps without retaining HAMT coordinates or private links. Literal-area roots
 use their actual word offset; private HAMT links never become public map roots.
+The active cursor occupies a reusable `Vec` with at most one entry. Capacity is
+reserved fallibly before activation. A source-free request retains its parent
+role, pair count, initial position, order and direction across retries and
+collection. Clearing the cursor retains its capacity for reuse.
 
 Flat replacement and removal receipts retain canonical membership ordinals.
 The stopped writer resolves the selected source key to its physical slot
@@ -326,7 +330,14 @@ integers, finite floats, ordinary Ref/PID/Port leaves, generated recipes and
 Store-map fields. Small maps publish resident Flat children; large copied maps
 use resident-origin HAMT entries. Canonical identity leases remain unchanged.
 Qualified literals share their original backing; ordinary runtime edges keep
-occurrence copies. Payload-bearing references and other cold or literal
+occurrence copies. An admitted Area leaf contributes no copied words and keeps
+its original public root and shared descriptor. An activated literal can reuse
+that public root through the current source-qualified Area binding. Legacy
+Direct origins keep their per-root lookup. The Area leaf participates in the
+same on-heap fit decision without forcing Fragment placement. Source exports that
+feed one Message recipe retain this purpose; independently exported trace
+labels keep their separate `copy_struct` rules.
+Payload-bearing references and other cold or literal
 graphs outside the supported capability retain copying gaps. Across distinct
 owners, complete message-purpose fit and copying for empty tuples and
 remaining unqualified cold graphs are unfinished.

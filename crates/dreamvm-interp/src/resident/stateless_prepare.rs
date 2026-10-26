@@ -445,6 +445,7 @@ impl ProcessImpl {
         fail: Label,
         owner: ExecutionModuleDispatchBorrow,
         operands: &[Operand],
+        immediate: Option<&LiteralImmediateResolver<'_>>,
     ) -> Result<(), InterpError> {
         if !matches!(
             site,
@@ -452,14 +453,15 @@ impl ProcessImpl {
         ) {
             return Err(ResidentStatelessBifFailure::StaleRequest.into());
         }
-        self.prepare_resident_stateless_operands(
+        self.prepare_resident_stateless_operand_iter(
             ResidentBifTarget::InlineProcessBif(bif),
             site,
             destination,
             fail,
             false,
             owner,
-            operands,
+            operands.iter(),
+            immediate,
         )
     }
 

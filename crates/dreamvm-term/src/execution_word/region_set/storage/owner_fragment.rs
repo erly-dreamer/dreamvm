@@ -2768,6 +2768,10 @@ impl RegionSetOwner {
                         next_direct,
                         next_descriptor,
                         payload_ordinal,
+                        matches!(
+                            output_plan,
+                            MultiFragmentOutputPlan::ImportedTermBuild { .. }
+                        ),
                     )?;
                     message_copy_complete &= expanded;
                     plan.materialize_message_map_graphs(

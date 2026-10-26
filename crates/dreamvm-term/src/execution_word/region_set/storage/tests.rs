@@ -6825,13 +6825,13 @@ fn finish_resident_snapshot_entry_for_test(
             .unwrap()
         {
             PreparedResidentMapSnapshotProgress::Pending { work_charged }
-                if workspace.direct_hamt_snapshot.is_some() =>
+                if !workspace.direct_hamt_snapshot.is_empty() =>
             {
                 assert!((1..=64).contains(&work_charged));
                 let sorting_comparison =
                     workspace
                         .direct_hamt_snapshot
-                        .as_ref()
+                        .last()
                         .is_some_and(|snapshot| {
                             snapshot.order == PreparedResidentMapSnapshotOrder::ExactKey
                                 && matches!(
@@ -6843,7 +6843,7 @@ fn finish_resident_snapshot_entry_for_test(
                 if !*collected_pending_need && sorting_comparison {
                     let sort_progress = workspace
                         .direct_hamt_snapshot
-                        .as_ref()
+                        .last()
                         .and_then(|snapshot| match &snapshot.phase {
                             PreparedMapUpdateDirectHamtSnapshotPhase::Sort(sort) => Some((
                                 matches!(
@@ -6891,7 +6891,7 @@ fn finish_resident_snapshot_entry_for_test(
                     );
                     let refreshed_sort_progress = workspace
                         .direct_hamt_snapshot
-                        .as_ref()
+                        .last()
                         .and_then(|snapshot| match &snapshot.phase {
                             PreparedMapUpdateDirectHamtSnapshotPhase::Sort(sort) => Some((
                                 matches!(
@@ -6913,7 +6913,7 @@ fn finish_resident_snapshot_entry_for_test(
             }
             PreparedResidentMapSnapshotProgress::Pending { work_charged: 1 } => {}
             PreparedResidentMapSnapshotProgress::NeedPairCapacity { work_charged, .. }
-                if workspace.direct_hamt_snapshot.is_some() =>
+                if !workspace.direct_hamt_snapshot.is_empty() =>
             {
                 assert!(work_charged <= 64);
                 workspace.try_reserve_pending_pair_capacity().unwrap()
@@ -6922,7 +6922,7 @@ fn finish_resident_snapshot_entry_for_test(
                 work_charged: 0, ..
             } => workspace.try_reserve_pending_pair_capacity().unwrap(),
             PreparedResidentMapSnapshotProgress::NeedBindingCapacity { work_charged, .. }
-                if workspace.direct_hamt_snapshot.is_some() =>
+                if !workspace.direct_hamt_snapshot.is_empty() =>
             {
                 assert!(work_charged <= 64);
                 workspace.try_reserve_pending_binding_capacity().unwrap()
@@ -6931,7 +6931,7 @@ fn finish_resident_snapshot_entry_for_test(
                 work_charged: 0, ..
             } => workspace.try_reserve_pending_binding_capacity().unwrap(),
             PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity { work_charged }
-                if workspace.direct_hamt_snapshot.is_some() =>
+                if !workspace.direct_hamt_snapshot.is_empty() =>
             {
                 assert!(work_charged <= 64);
                 workspace
@@ -6944,7 +6944,7 @@ fn finish_resident_snapshot_entry_for_test(
                 .try_reserve_pending_resident_identity_capacity()
                 .unwrap(),
             PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged }
-                if workspace.direct_hamt_snapshot.is_some() =>
+                if !workspace.direct_hamt_snapshot.is_empty() =>
             {
                 assert!(work_charged <= 64);
                 workspace

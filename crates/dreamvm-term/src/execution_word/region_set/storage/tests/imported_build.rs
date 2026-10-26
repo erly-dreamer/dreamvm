@@ -4314,6 +4314,68 @@ fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
 }
 
 #[test]
+fn activated_area_literal_reuse_tracks_source_and_current_binding() {
+    let domain = Domain::new();
+    let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(17)]);
+    let activate = || {
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        cohort.enable_literal_area_admission_for_test();
+        cohort
+    };
+    let cohort = activate();
+    let selection = cohort.select_role(&cohort.roles()[0]).unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    assert_eq!(owner.reused_module_literal_word(&selection), None);
+    let other_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut imported = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    drop(std::mem::take(&mut imported.literal_area_admissions));
+    let mut roots = imported.exported_roots.into_vec();
+    let DecodedExecutionWord::External(_) = roots[0].decode().unwrap() else {
+        panic!("an activated tuple retains its Area binding")
+    };
+    assert_eq!(owner.reused_module_literal_word(&selection), Some(roots[0]));
+    assert_eq!(other_owner.reused_module_literal_word(&selection), None);
+
+    // Identical contents in another activation have a distinct source area.
+    let unrelated = activate();
+    let unrelated_selection = unrelated.select_role(&unrelated.roles()[0]).unwrap();
+    assert_eq!(owner.reused_module_literal_word(&unrelated_selection), None);
+    drop(unrelated_selection);
+    drop(unrelated);
+
+    for kind in [
+        RegionSetCollectionKind::Minor,
+        RegionSetCollectionKind::Full,
+    ] {
+        owner
+            .compact_stopped_roots(&domain.lease, kind, &mut roots)
+            .unwrap();
+        assert_eq!(owner.reused_module_literal_word(&selection), Some(roots[0]));
+    }
+    roots.clear();
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+        .unwrap();
+    assert_eq!(owner.reused_module_literal_word(&selection), None);
+    other_owner.close();
+    owner.close();
+}
+
+#[test]
 fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
     let domain = Domain::new();
     let nested = EtfTerm::Map(
@@ -6775,6 +6837,11 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
             .unwrap_or_else(|failure| {
                 panic!("actual Message arrival {arrival} refused: {failure:?}")
             });
+        assert!(
+            !copied.report.placed_in_fragment,
+            "qualified literal leaves do not prevent an on-heap Message fit"
+        );
+        assert_eq!(receiver.heap_word_observation().young_fragment_words, 0);
         assert_eq!(
             copied.report.imported_young_binary_words, 128,
             "only the ordinary sibling imports a process-owned BinRef at arrival {arrival}"

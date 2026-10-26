@@ -937,8 +937,8 @@ impl RegionSetOwner {
             .map(Some)
     }
 
-    /// The copy an earlier move of this activated literal left in the process,
-    /// read without publishing anything.
+    /// A surviving process-owned copy of this activated literal, read without
+    /// publishing anything. An Area binding serves its public roots directly.
     ///
     /// Returns the word that `try_reuse_activated_module_literals` would hand
     /// back for the same selection, and `None` for a literal never copied, one
@@ -946,7 +946,7 @@ impl RegionSetOwner {
     /// is not an error: the caller runs the installing path, which refreshes
     /// the origin and reports any real failure. Nothing is bound or reserved,
     /// because the word already belongs to this owner and the caller writes it
-    /// to a register before any collection can run.
+    /// to a register or retained argument holder before any collection can run.
     ///
     /// The caller is the running process on its own heap and has already
     /// established that the selection's module belongs to its VM. A literal
@@ -1919,6 +1919,7 @@ impl RegionSetOwner {
                         next_direct,
                         next_descriptor,
                         payload_ordinal,
+                        false,
                     )?
                 {
                     return Ok(None);

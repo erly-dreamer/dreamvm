@@ -6487,7 +6487,7 @@ impl ModuleLiteralSourceQualification {
             .map_err(|_| FragmentBuildRejection::ManifestMetadata)
     }
 
-    fn resident_area(&self) -> Option<ResidentLiteralArea> {
+    pub(in crate::execution_word) fn resident_area(&self) -> Option<ResidentLiteralArea> {
         self.area
             .get()?
             .upgrade()

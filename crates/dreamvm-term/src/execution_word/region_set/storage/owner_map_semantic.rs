@@ -1726,7 +1726,9 @@ impl RegionSetOwner {
                         fail(rejection, work_charged)
                     });
             }
-            if workspace.direct_hamt_snapshot.is_some() {
+            if !workspace.direct_hamt_snapshot.is_empty()
+                || workspace.pending_direct_hamt_snapshot.is_some()
+            {
                 workspace.clear();
                 return Err(fail(
                     PreparedMapUpdateSemanticPlanRejection::SourceChanged,
@@ -4703,6 +4705,14 @@ impl RegionSetOwner {
             } => {
                 if *parent_role != source_role || *pair >= *pair_count {
                     return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
+                }
+                if open_source.is_none() {
+                    *open_source =
+                        Some(LiveB5Source::open_region_set_detach(self).map_err(|_| {
+                            map_map_update_plan_rejection(
+                                PersistentMapRejection::InvalidFragmentProjection,
+                            )
+                        })?);
                 }
                 let live = open_source.as_ref().ok_or_else(|| {
                     map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)

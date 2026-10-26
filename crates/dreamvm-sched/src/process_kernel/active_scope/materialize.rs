@@ -3326,10 +3326,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         match transaction {
             Ok((target, built)) => {
                 let mut value = heap_scope.nil();
+                let mut built = built;
+                let literal_area_admissions = built.take_literal_area_admission_custody();
                 built.publish_into(&mut value);
                 drop(request);
                 task.interp
                     .finish_update_record_materialization(target, value);
+                drop(literal_area_admissions);
                 RunningResidentMaterialization::Installed
             }
             Err(

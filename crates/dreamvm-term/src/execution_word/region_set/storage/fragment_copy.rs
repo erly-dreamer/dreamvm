@@ -4184,14 +4184,14 @@ impl FragmentCopyPlan {
         first_direct: usize,
         first_descriptor: usize,
         payload_root: Option<usize>,
+        source_exports_feed_message_build: bool,
     ) -> Result<bool, FragmentHeapCopyRejection> {
-        if self
+        // Immutable area roots keep their checked binding while ordinary
+        // message ancestors expand per occurrence.
+        let has_area_roots = self
             .objects
             .iter()
-            .any(|object| matches!(object.placement, FragmentCopyPlacement::LiteralArea { .. }))
-        {
-            return Ok(false);
-        }
+            .any(|object| matches!(object.placement, FragmentCopyPlacement::LiteralArea { .. }));
         #[derive(Clone, Copy)]
         enum LiteralBinding {
             Unvisited,
@@ -4247,24 +4247,27 @@ impl FragmentCopyPlan {
                 })
         };
         for object in self.objects.iter().filter(|object| object.reused.is_none()) {
-            if !matches!(
-                object.root.shape(),
-                FragmentObjectShape::Tuple
-                    | FragmentObjectShape::FlatMap
-                    | FragmentObjectShape::Cons
-                    | FragmentObjectShape::BigInt
-                    | FragmentObjectShape::Float
-                    | FragmentObjectShape::Ref
-                    | FragmentObjectShape::Port
-                    | FragmentObjectShape::Pid
-                    | FragmentObjectShape::Binary
-                    | FragmentObjectShape::BitBinary
-                    | FragmentObjectShape::HamtMap
-            ) && !copied_map(object)
+            if !matches!(object.placement, FragmentCopyPlacement::LiteralArea { .. })
+                && !matches!(
+                    object.root.shape(),
+                    FragmentObjectShape::Tuple
+                        | FragmentObjectShape::FlatMap
+                        | FragmentObjectShape::Cons
+                        | FragmentObjectShape::BigInt
+                        | FragmentObjectShape::Float
+                        | FragmentObjectShape::Ref
+                        | FragmentObjectShape::Port
+                        | FragmentObjectShape::Pid
+                        | FragmentObjectShape::Binary
+                        | FragmentObjectShape::BitBinary
+                        | FragmentObjectShape::HamtMap
+                )
+                && !copied_map(object)
             {
                 return Ok(false);
             }
-            if object.root.shape() == FragmentObjectShape::Tuple
+            if !matches!(object.placement, FragmentCopyPlacement::LiteralArea { .. })
+                && object.root.shape() == FragmentObjectShape::Tuple
                 && source
                     .storage()
                     .object_fields(object.root)
@@ -4277,7 +4280,8 @@ impl FragmentCopyPlan {
         let allocator = AllocBox::allocator(&self.objects).clone();
         let mut literal_bindings = PlanVec::new_in(allocator.clone());
         let mut literal_work = PlanVec::new_in(allocator.clone());
-        if source.borrowed_literal_source_origin().is_some()
+        if has_area_roots
+            || source.borrowed_literal_source_origin().is_some()
             || !source.detached_module_literal_origins().is_empty()
         {
             literal_bindings
@@ -4300,13 +4304,16 @@ impl FragmentCopyPlan {
             }
             let object = &self.objects[index];
             let literal = inherited
+                || matches!(object.placement, FragmentCopyPlacement::LiteralArea { .. })
                 || LiveB5Source::literal_origin_for_fragment(source, object.root).is_some();
             literal_bindings[index] = if literal {
                 LiteralBinding::Pending
             } else {
                 LiteralBinding::Ordinary
             };
-            if object.reused.is_some() {
+            if object.reused.is_some()
+                || matches!(object.placement, FragmentCopyPlacement::LiteralArea { .. })
+            {
                 continue;
             }
             if !matches!(
@@ -4337,7 +4344,11 @@ impl FragmentCopyPlan {
         // A trace label uses ordinary copy_struct rather than the payload's
         // literal-skipping purpose. A pruned literal plan cannot establish
         // that copy yet, so preserve the original source policy here.
-        if (has_literal_bindings || self.objects.iter().any(|object| object.reused.is_some()))
+        // ImportedTermBuild uses every source export as an input to one
+        // message. ExportSelectedRoots can carry trace labels, which retain
+        // their ordinary copy_struct purpose outside the message payload.
+        if !source_exports_feed_message_build
+            && (has_literal_bindings || self.objects.iter().any(|object| object.reused.is_some()))
             && self
                 .exported
                 .iter()
@@ -4358,51 +4369,59 @@ impl FragmentCopyPlan {
             if !matches!(literal_bindings.get(index), Some(LiteralBinding::Pending)) {
                 continue;
             }
-            let mut extent = if object.reused.is_some()
-                || object.placement == FragmentCopyPlacement::EmptyTuple
-            {
-                FragmentMessageExtent {
-                    objects: 1,
-                    ..Default::default()
-                }
-            } else if let Some(binary) = self.binary_inputs.get(index).and_then(Option::as_ref) {
-                binary.message_extent()?
-            } else if matches!(object.placement, FragmentCopyPlacement::Cold { .. }) {
-                FragmentMessageExtent {
-                    objects: 1,
-                    descriptors: 1,
-                    ..Default::default()
-                }
-            } else {
-                let fields = source
-                    .storage()
-                    .object_fields(object.root)
-                    .map_err(FragmentHeapCopyRejection::Projection)?;
-                FragmentMessageExtent {
-                    objects: 1,
-                    fields: fields.len(),
-                    words: fields
-                        .len()
-                        .checked_add(match object.root.shape() {
-                            FragmentObjectShape::Tuple => 1,
-                            FragmentObjectShape::HamtMap => {
-                                if source
-                                    .storage()
-                                    .is_private_map_allocation(object.root)
-                                    .map_err(FragmentHeapCopyRejection::Projection)?
-                                {
-                                    2
-                                } else {
-                                    3
+            let mut extent =
+                if matches!(object.placement, FragmentCopyPlacement::LiteralArea { .. }) {
+                    FragmentMessageExtent {
+                        objects: 1,
+                        descriptors: 1,
+                        ..Default::default()
+                    }
+                } else if object.reused.is_some()
+                    || object.placement == FragmentCopyPlacement::EmptyTuple
+                {
+                    FragmentMessageExtent {
+                        objects: 1,
+                        ..Default::default()
+                    }
+                } else if let Some(binary) = self.binary_inputs.get(index).and_then(Option::as_ref)
+                {
+                    binary.message_extent()?
+                } else if matches!(object.placement, FragmentCopyPlacement::Cold { .. }) {
+                    FragmentMessageExtent {
+                        objects: 1,
+                        descriptors: 1,
+                        ..Default::default()
+                    }
+                } else {
+                    let fields = source
+                        .storage()
+                        .object_fields(object.root)
+                        .map_err(FragmentHeapCopyRejection::Projection)?;
+                    FragmentMessageExtent {
+                        objects: 1,
+                        fields: fields.len(),
+                        words: fields
+                            .len()
+                            .checked_add(match object.root.shape() {
+                                FragmentObjectShape::Tuple => 1,
+                                FragmentObjectShape::HamtMap => {
+                                    if source
+                                        .storage()
+                                        .is_private_map_allocation(object.root)
+                                        .map_err(FragmentHeapCopyRejection::Projection)?
+                                    {
+                                        2
+                                    } else {
+                                        3
+                                    }
                                 }
-                            }
-                            FragmentObjectShape::FlatMap => 2,
-                            _ => 0,
-                        })
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                    ..Default::default()
-                }
-            };
+                                FragmentObjectShape::FlatMap => 2,
+                                _ => 0,
+                            })
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                        ..Default::default()
+                    }
+                };
             extent.copied_words = 0;
             if extent.descriptors != 0 {
                 let slot = object
@@ -4698,7 +4717,43 @@ impl FragmentCopyPlan {
             }
             first_fields.push(children.len());
             let mut binary_input = None;
-            if object.reused.is_none()
+            // The source already qualified this area and reserved its admission.
+            // Keep one descriptor per original area slot in the expanded plan.
+            if let FragmentCopyPlacement::LiteralArea {
+                zero_based_slot,
+                root,
+            } = object.placement
+            {
+                let source_slot = zero_based_slot
+                    .checked_sub(first_descriptor)
+                    .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                let shared = shared_descriptor_bindings
+                    .get(source_slot)
+                    .copied()
+                    .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                let destination_slot = if let Some(shared) = shared {
+                    shared
+                } else {
+                    let Some(Some(PreparedFragmentDescriptor::Resident(
+                        ResidentDescriptorInput::LiteralArea(area),
+                    ))) = self.descriptor_inputs.get(source_slot)
+                    else {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    };
+                    let slot = first_descriptor
+                        .checked_add(descriptors.len())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    descriptors.push(Some(PreparedFragmentDescriptor::Resident(
+                        ResidentDescriptorInput::LiteralArea(area.clone()),
+                    )));
+                    shared_descriptor_bindings[source_slot] = Some(slot);
+                    slot
+                };
+                object.placement = FragmentCopyPlacement::LiteralArea {
+                    zero_based_slot: destination_slot,
+                    root,
+                };
+            } else if object.reused.is_none()
                 && self
                     .binary_inputs
                     .get(original)
@@ -5220,6 +5275,7 @@ impl FragmentCopyPlan {
             .iter()
             .all(|object| {
                 object.reused.is_some()
+                    || matches!(object.placement, FragmentCopyPlacement::LiteralArea { .. })
                     || matches!(
                         object.root.shape(),
                         FragmentObjectShape::Tuple

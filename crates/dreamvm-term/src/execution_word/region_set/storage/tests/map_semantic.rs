@@ -9188,7 +9188,7 @@ fn assert_direct_hamt_snapshot_orders(
                         && !matches!(
                             workspace
                                 .direct_hamt_snapshot
-                                .as_ref()
+                                .last()
                                 .map(|snapshot| snapshot.order),
                             Some(PreparedResidentMapSnapshotOrder::ExactKey)
                         )
@@ -9217,7 +9217,7 @@ fn assert_direct_hamt_snapshot_orders(
                 {
                     let retained_roles = workspace
                         .direct_hamt_snapshot
-                        .as_ref()
+                        .last()
                         .map(|snapshot| {
                             snapshot
                                 .entries
@@ -9257,7 +9257,7 @@ fn assert_direct_hamt_snapshot_orders(
                         .unwrap();
                     let refreshed_roles = workspace
                         .direct_hamt_snapshot
-                        .as_ref()
+                        .last()
                         .map(|snapshot| {
                             snapshot
                                 .entries
@@ -9403,6 +9403,149 @@ fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
             ));
         })
         .unwrap();
+
+    // The large cursor gets a fallible active seat. A repeated capacity
+    // request preserves its exact source-free receipt across collection.
+    let mut admission_roots = vec![direct_root];
+    let mut admission_workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+    assert_eq!(admission_workspace.direct_hamt_snapshot.capacity(), 0);
+    assert!(matches!(
+        admission_workspace.try_reserve_pending_hybrid_schedule_capacity(),
+        Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
+    ));
+    assert!(admission_workspace.is_clear());
+    let request_snapshot = |owner: &mut RegionSetOwner,
+                            workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+                            roots: &mut Vec<ExecutionWord>| {
+        owner
+            .start_or_resume_resident_map_snapshot(
+                &domain.lease,
+                410,
+                workspace,
+                PreparedMapUpdateResidentRootSet::new(roots, &[]),
+                &capability,
+                0,
+                0,
+                RegionSetPersistentMapSnapshotDirection::Forward,
+                RegionSetPersistentMapSnapshotRole::Association,
+                PreparedResidentMapSnapshotOrder::Representation,
+                1,
+            )
+            .unwrap()
+    };
+    assert!(matches!(
+        request_snapshot(
+            &mut direct_owner,
+            &mut admission_workspace,
+            &mut admission_roots
+        ),
+        PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity { work_charged: 0 }
+    ));
+    admission_workspace
+        .try_reserve_pending_resident_identity_capacity()
+        .unwrap();
+    assert!(matches!(
+        request_snapshot(
+            &mut direct_owner,
+            &mut admission_workspace,
+            &mut admission_roots
+        ),
+        PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged: 0 }
+    ));
+    let pending = admission_workspace
+        .pending_direct_hamt_snapshot
+        .expect("the admission request retains its source coordinates");
+    assert_eq!(pending.parent_role, 0);
+    assert_eq!(pending.pair_count, direct_pair_count);
+    assert_eq!(pending.position, 0);
+    assert_eq!(
+        pending.order,
+        PreparedResidentMapSnapshotOrder::Representation
+    );
+    assert_eq!(
+        pending.direction,
+        RegionSetPersistentMapSnapshotDirection::Forward
+    );
+    assert!(matches!(
+        request_snapshot(
+            &mut direct_owner,
+            &mut admission_workspace,
+            &mut admission_roots
+        ),
+        PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged: 0 }
+    ));
+    assert_eq!(
+        admission_workspace.pending_direct_hamt_snapshot,
+        Some(pending)
+    );
+    assert!(admission_workspace.direct_hamt_snapshot.is_empty());
+
+    direct_owner
+        .compact_stopped_roots(
+            &domain.lease,
+            RegionSetCollectionKind::Full,
+            &mut admission_roots,
+        )
+        .unwrap();
+    direct_owner
+        .refresh_lexical_map_update_candidate_semantics_after_collection(
+            &domain.lease,
+            &capability,
+            410,
+            &mut admission_workspace,
+            &admission_roots,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        admission_workspace.pending_direct_hamt_snapshot,
+        Some(pending)
+    );
+    assert!(matches!(
+        request_snapshot(
+            &mut direct_owner,
+            &mut admission_workspace,
+            &mut admission_roots
+        ),
+        PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged: 0 }
+    ));
+    admission_workspace
+        .try_reserve_pending_hybrid_schedule_capacity()
+        .unwrap();
+    assert!(admission_workspace.direct_hamt_snapshot.capacity() >= 1);
+    assert_eq!(
+        admission_workspace.pending_direct_hamt_snapshot,
+        Some(pending)
+    );
+    assert!(matches!(
+        admission_workspace.try_reserve_pending_hybrid_schedule_capacity(),
+        Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
+    ));
+    assert_eq!(
+        admission_workspace.pending_direct_hamt_snapshot,
+        Some(pending)
+    );
+    let admitted_capacity = admission_workspace.direct_hamt_snapshot.capacity();
+    admission_workspace.clear();
+    assert!(admission_workspace.is_clear());
+    assert_eq!(
+        admission_workspace.direct_hamt_snapshot.capacity(),
+        admitted_capacity
+    );
+    let progress = request_snapshot(
+        &mut direct_owner,
+        &mut admission_workspace,
+        &mut admission_roots,
+    );
+    assert!(!matches!(
+        progress,
+        PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged: 0 }
+    ));
+    assert_eq!(admission_workspace.direct_hamt_snapshot.len(), 1);
+    assert!(admission_workspace.pending_direct_hamt_snapshot.is_none());
+    direct_root = admission_roots[0];
+    admission_workspace.clear();
+
     assert_direct_hamt_snapshot_orders(
         &mut direct_owner,
         &domain,
@@ -9488,6 +9631,190 @@ fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
         );
         owner.close();
     }
+}
+
+#[test]
+fn direct_hamt_exact_key_snapshot_schedules_nested_hamt_map_keys() {
+    let domain = Domain::new();
+    let nested_maps = (0..32)
+        .map(|key| {
+            Arc::new(
+                PersistentMapStore::from_hamt_pairs_last_wins(
+                    domain.vm.clone(),
+                    vec![(persistent_small(key), persistent_small(key + 100))],
+                )
+                .unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut resident_descriptors = Vec::with_capacity(nested_maps.len());
+    let mut hamt_descriptors = Vec::with_capacity(nested_maps.len());
+    for (index, map) in nested_maps.iter().enumerate() {
+        let origin_key = i64::try_from(index + 1_000).unwrap();
+        let origin_value = i64::try_from(index + 2_000).unwrap();
+        let hash = map
+            .map_update_hash_for_test(&persistent_small(origin_key))
+            .unwrap();
+        resident_descriptors.push(Some(ResidentDescriptorInput::MapOrigin(
+            ResidentMapOriginDescriptor::new([
+                ExecutionWord::small(origin_key).unwrap(),
+                ExecutionWord::small(origin_value).unwrap(),
+            ]),
+        )));
+        hamt_descriptors.push(hybrid_hamt_descriptor_for_store_origin_hash(
+            Arc::clone(map),
+            nested_maps.len() + index,
+            u32::try_from(index + 1).unwrap(),
+            hash,
+        ));
+    }
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput::empty(),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: resident_descriptors.into_boxed_slice(),
+            hamt_descriptors: hamt_descriptors.into_boxed_slice(),
+            descriptor_capacity: nested_maps.len() * 2,
+        },
+    )
+    .unwrap();
+    let mut roots = (0..nested_maps.len())
+        .map(|index| external_word(u32::try_from(nested_maps.len() + index + 1).unwrap()))
+        .collect::<Vec<_>>();
+    let inventory_ordinals = (0..roots.len()).collect::<Vec<_>>().into_boxed_slice();
+    let plan = PreparedTermBuildPlan::build(roots.len(), |builder, inventory| {
+        let mut pairs = Vec::with_capacity(32);
+        for (index, _) in nested_maps.iter().enumerate() {
+            let key = builder.existing(inventory.get(index).unwrap())?;
+            pairs.push((key, builder.small(i64::try_from(index + 100).unwrap())?));
+        }
+        let map = builder.canonical_map_from_destination_ordered_roots(&pairs)?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(roots.len(), inventory_ordinals)
+            .unwrap(),
+    )
+    .unwrap();
+    let mut flat_map = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            roots.clone().into_boxed_slice(),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    if let Some(rewritten) = flat_map.rewritten_existing_roots.take() {
+        roots = rewritten.into_vec();
+    }
+    let flat_root = flat_map.exported_root;
+    let flat_pairs = resident_map_pairs(&owner, flat_root);
+    assert_eq!(flat_pairs.len(), 32);
+    for (index, (key, _)) in flat_pairs.iter().enumerate() {
+        assert_eq!(*key, roots[index]);
+    }
+
+    let hashes = flat_pairs
+        .iter()
+        .map(|(key, _)| rooted_hash_for_detach_test(&owner, &domain, *key))
+        .collect();
+    let map_role = roots.len();
+    roots.push(flat_root);
+    let inserted_key = ExecutionWord::small(-1).unwrap();
+    let key_role = roots.len();
+    roots.push(inserted_key);
+    let inserted_value = ExecutionWord::small(999).unwrap();
+    let value_role = roots.len();
+    roots.push(inserted_value);
+    let receipt = owner
+        .prepare_map_update_point_receipt(
+            &domain.lease,
+            901,
+            map_role,
+            flat_root,
+            key_role,
+            inserted_key,
+            value_role,
+            inserted_value,
+            rooted_hash_for_detach_test(&owner, &domain, inserted_key),
+            PreparedMapUpdatePointRoute::FlatPromote {
+                insertion: 0,
+                pair_count: 32,
+            },
+        )
+        .unwrap();
+    let promotion = PreparedMapUpdateFlatPromotion::new(hashes, (0..=32).collect(), 32).unwrap();
+    let RegionSetMapUpdatePointCommit::Changed {
+        rewritten_existing_roots,
+        result_root_ordinal,
+        ..
+    } = owner
+        .install_prepared_map_update_point_with_flat_promotion(
+            &domain.lease,
+            901,
+            roots.into_boxed_slice(),
+            receipt,
+            Some(promotion),
+        )
+        .unwrap()
+    else {
+        panic!("the ordered map promotes to a direct HAMT")
+    };
+    let direct_root = rewritten_existing_roots[result_root_ordinal];
+
+    let qualification = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let capability = qualification.lexical_semantic_capability();
+    let mut snapshot_roots = vec![direct_root];
+    let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+    let mut rejected_bind = false;
+    let mut collected_pending_need = false;
+    let PreparedResidentMapSnapshotProgress::Ready {
+        entry, has_more, ..
+    } = finish_resident_snapshot_entry_for_test(
+        &mut owner,
+        &domain.lease,
+        &capability,
+        902,
+        &mut workspace,
+        &mut snapshot_roots,
+        0,
+        RegionSetPersistentMapSnapshotDirection::Forward,
+        RegionSetPersistentMapSnapshotRole::Association,
+        PreparedResidentMapSnapshotOrder::ExactKey,
+        &mut rejected_bind,
+        &mut collected_pending_need,
+    )
+    else {
+        panic!("the Direct ExactKey snapshot compares its nested map keys")
+    };
+    assert!(has_more);
+    assert!(rejected_bind);
+    assert_eq!(
+        snapshot_roots[entry.key_role().unwrap()].decode().unwrap(),
+        DecodedExecutionWord::Small(-1),
+    );
+    assert!(
+        workspace.hybrid_schedules.iter().any(|schedule| {
+            matches!(
+                schedule.requester,
+                PreparedMapUpdateSemanticTaskTarget::DirectHamtOrder(_)
+            )
+        }),
+        "comparing map-valued keys uses the nested DirectHamtOrder schedule",
+    );
+    workspace.clear();
+    assert!(workspace.is_clear());
+    owner.close();
 }
 
 #[test]

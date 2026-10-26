@@ -5064,7 +5064,8 @@ pub struct PreparedMapUpdateCandidateSemanticWorkspaceIn<C: PinCustody> {
     resident_roles: Vec<usize>,
     pending_resident_identity_capacity: bool,
     flat_snapshot_entry: Option<PreparedMapUpdateFlatSnapshotEntry>,
-    direct_hamt_snapshot: Option<PreparedMapUpdateDirectHamtSnapshot>,
+    direct_hamt_snapshot: Vec<PreparedMapUpdateDirectHamtSnapshot>,
+    pending_direct_hamt_snapshot: Option<PreparedMapUpdateDirectHamtSnapshotRequest>,
     hybrid_schedules: Vec<PreparedMapUpdateHybridScheduleIn<C>>,
     cancellation_bindings: Vec<PersistentSemanticPlanBindingSession>,
     hybrid_schedule_indices: HashMap<usize, usize>,
@@ -5405,6 +5406,15 @@ struct PreparedMapUpdateDirectHamtSnapshotEntry {
     checkpoint: DirectHamtLeafCheckpoint,
     key_role: Option<usize>,
     value_role: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreparedMapUpdateDirectHamtSnapshotRequest {
+    parent_role: usize,
+    pair_count: usize,
+    position: usize,
+    order: PreparedResidentMapSnapshotOrder,
+    direction: RegionSetPersistentMapSnapshotDirection,
 }
 
 struct PreparedMapUpdateDirectHamtSnapshot {
@@ -8028,9 +8038,30 @@ impl<'owner> LiveB5Source<'owner> {
         fragment: crate::execution_word::UniqueFragmentIdentity,
         root: ResolvedFragmentRoot,
     ) -> Result<Option<ExecutionWord>, FragmentHeapCopyRejection> {
-        // The search is logarithmic over the origins this process's own
-        // literals created, not work proportional to the term, so it charges
-        // nothing: a reused literal costs no reductions, as in OTP.
+        // An Area import keeps one live binding for the whole source, not an
+        // origin row for each selected root. The activation, VM and Fragment
+        // must still name that exact area, and only a public root may leave it.
+        if let Some(area) = qualification.resident_area()
+            && area.belongs_to_vm(vm)
+            && area.fragment_identity() == fragment
+            && area.contains_public_root(root)
+            && let Some(slot) = self.lookup_literal_area_slot(&area)?
+        {
+            let word = area
+                .external_word_for_root(slot, root)
+                .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+            let DecodedExecutionWord::External(reference) = word
+                .decode()
+                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+            else {
+                return Err(FragmentHeapCopyRejection::InvalidReference);
+            };
+            self.literal_area_binding(reference, RelocationWordLocation::Root(0))
+                .map_err(map_fragment_relocation_rejection)?;
+            return Ok(Some(word));
+        }
+        // Direct imports retain their original per-root provenance rows.
+        // Neither lookup charges reductions: reuse does no semantic copying.
         let first = self.literal_origins.partition_point(|entry| {
             entry
                 .origin

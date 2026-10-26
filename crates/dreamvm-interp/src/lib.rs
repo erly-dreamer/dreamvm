@@ -20768,6 +20768,31 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             })
         });
         if let Some(process_index) = process_index {
+            let terms = self.proc_ctx.as_deref().and_then(|context| {
+                self.cur_module
+                    .activated_module()
+                    .belongs_to_vm(context.services.identity_domain())
+                    .then_some(context.term_context)
+                    .flatten()
+            });
+            let module = self.cur_module.activated_module();
+            let nil = self.process.nil_word;
+            let immediate = |value: &ModuleValue| match value {
+                ModuleValue::Small(value) => terms.and_then(|terms| terms.small_word(*value).ok()),
+                ModuleValue::Atom(locus) => terms.and_then(|terms| {
+                    module
+                        .atom(*locus)
+                        .and_then(|atom| terms.atom_word(atom).ok())
+                }),
+                ModuleValue::Nil => terms.map(|_| nil),
+                // Reuse only this process's surviving copy. A missing or
+                // collected origin takes the existing literal install path.
+                ModuleValue::Image(_) => terms.and_then(|terms| {
+                    module.operand(value).ok().and_then(|operand| {
+                        terms.reused_module_literal_word(&operand.into_selection())
+                    })
+                }),
+            };
             self.process.prepare_resident_inline_process_bif_operands(
                 process_index,
                 site,
@@ -20775,6 +20800,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 fail,
                 self.cur_module.owner().dispatch_borrow(),
                 operands,
+                Some(&immediate),
             )?;
             // Preparation validates the original site, owner and destination.
             // A completed call consumes its retained terminal instead of

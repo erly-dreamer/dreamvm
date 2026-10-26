@@ -200,9 +200,9 @@ impl<'scope> ProcessTermContext<'scope> {
     /// The copy an earlier move of this activated literal left in this
     /// process, or `None` when it was never copied or no longer stands.
     ///
-    /// A pure read for the move path: the word is written to a register before
-    /// any collection can run, and `None` sends the caller to the installing
-    /// materialization.
+    /// A pure read for resident operand preparation: the word is written to
+    /// a register or retained argument holder before any collection can run.
+    /// `None` sends the caller to the installing materialization.
     #[doc(hidden)]
     #[must_use]
     pub fn reused_module_literal_word(

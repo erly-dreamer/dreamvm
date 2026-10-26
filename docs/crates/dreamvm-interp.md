@@ -65,8 +65,10 @@ same locations. A holder's absence or source-free status is established by its
 exhaustive owner classification, not inferred from an idle-looking flag.
 
 Imported built values carry source-qualified literal-area admissions until the
-interpreter has written their words into the reserved holder and published its
-ready or terminal state. A yielded cohort value retains shared custody even if
+interpreter publishes their words into the original root inventory. A holder
+whose roots are conditional also publishes its ready or terminal state before
+retiring those claims. An unconditional root slot is sufficient without a
+second state handshake. A yielded cohort value retains shared custody even if
 its iterator has been dropped. These claims do not add roots or permanent
 interpreter state.
 
@@ -225,8 +227,10 @@ bytecode still performs zero-cost preparation and reaches its real call or
 return admission. That admission publishes the original frame and argument
 bank before yielding; an already admitted BIF body waits for a fresh allowance.
 Inline `Bif` and `GcBif` sites remain instruction preparation even when they
-use a resident process-BIF provider. A completed return can settle on a spent
-allowance without invoking its body again.
+use a resident process-BIF provider. Their activated compound literal operands
+reuse a surviving process-owned copy in the retained argument holder; a missing
+or collected copy follows the existing installation path. A completed return
+can settle on a spent allowance without invoking its body again.
 
 Atomic map lookup, update and lexical preparation use their existing bounded
 physical work slices independently of the remaining allowance. Their virtual
