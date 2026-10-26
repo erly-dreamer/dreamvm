@@ -1270,12 +1270,18 @@ mod tests {
         scheduler.install_file_device_service(Box::new(driver));
         let mut delivered = Vec::new();
         for _ in 0..128 {
-            let _ = scheduler.run_one();
+            let result = scheduler.run_one();
             while let Ok((pid, message)) = device_msg_rx.try_recv() {
                 delivered.push((pid, owned_to_etf(message).expect("device source projects")));
             }
             if delivered.len() == 3 {
                 break;
+            }
+            if matches!(result, dreamvm_sched::RunResult::Drained) {
+                assert!(
+                    scheduler.has_runnable_work(),
+                    "the retained device scan keeps unread mail eligible before idle"
+                );
             }
         }
         assert_eq!(
