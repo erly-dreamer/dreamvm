@@ -1110,7 +1110,10 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("scheduler parks after publication");
         vm.node()
-            .send_blocking(device_pid.clone(), Atom::known("device_message"))
+            .send_blocking(
+                vm.node().scope_identity(device_pid.clone()),
+                Atom::known("device_message"),
+            )
             .expect("device message admitted");
         let (received_pid, _) = runtime
             .block_on(async {
