@@ -6838,11 +6838,14 @@ impl SharedFragmentRoot {
             return Some(true);
         }
 
-        let origin = self
+        let Some(origin) = self
             .fragment
             .backing
             .detached_module_literal_origins
-            .get(index)?;
+            .get(index)
+        else {
+            return Some(false);
+        };
         if origin.detached_root == resolved.root_location() {
             Some(true)
         } else {

@@ -5318,6 +5318,68 @@ fn bounded_origin_install_retains_unique_custody_and_rejects_unordered_origins()
         }
         drop(install);
     }
+
+    let no_origin = make(1)
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let no_origin_root = no_origin.storage.fragment_root().unwrap();
+    let no_origin_resolved = no_origin_root.resolve().unwrap();
+    assert_eq!(
+        no_origin_root.literal_copy_root_step(no_origin_resolved, 0),
+        Some(false)
+    );
+    assert!(!no_origin_root.is_literal_copy_root(no_origin_resolved));
+
+    let unmatched_target = make(COUNT);
+    let unmatched_locations = (0..COUNT)
+        .map(|index| {
+            unmatched_target
+                .backing
+                .root_group
+                .roots
+                .location(NonZeroU32::new(index as u32 + 1).unwrap())
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let entry = DetachedModuleLiteralOrigin {
+        detached_root: unmatched_locations[1],
+        origin: origin.clone(),
+        source_root,
+    };
+    let mut install = unmatched_target
+        .start_detached_module_literal_origins(vec![entry].into_boxed_slice());
+    loop {
+        let step = install.advance(1);
+        assert_eq!(step.work_performed, 1);
+        match step.result.unwrap() {
+            FragmentDetachedOriginsPreparationProgress::Pending => {}
+            FragmentDetachedOriginsPreparationProgress::Ready => break,
+        }
+    }
+    let unmatched = install
+        .take_ready()
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let unmatched_root = unmatched.storage.fragment_root().unwrap();
+    let unmatched_resolved = unmatched_root.resolve().unwrap();
+    assert_eq!(
+        unmatched_root.literal_copy_root_step(unmatched_resolved, 0),
+        None,
+        "an extant nonmatching origin asks the cursor to advance"
+    );
+    assert_eq!(
+        unmatched_root.literal_copy_root_step(unmatched_resolved, 1),
+        Some(false),
+        "origin exhaustion terminates as a nonliteral result"
+    );
+    assert!(!unmatched_root.is_literal_copy_root(unmatched_resolved));
+
     drop(donor);
     assert_eq!(domain.lifecycle_snapshot().live_registrations, 0);
     assert_eq!(
