@@ -1958,6 +1958,7 @@ fn detached_head_reuses_resident_literal_after_graft_discovery() {
         finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session);
         let detached = sender
             .finish_fragment_root_batch_detach(&domain.lease, session)
+            .result
             .unwrap();
         let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let resident = receiver
@@ -5934,10 +5935,12 @@ fn flat_replacement_detaches_with_qualified_literal_keys_tuple() {
             finish_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
             owner
                 .finish_fragment_root_batch_detach(&domain.lease, session)
+                .result
                 .unwrap()
         } else {
             owner
                 .detach_fragment_root_batch(&domain.lease, &[result])
+                .result
                 .unwrap()
         };
         let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -6532,6 +6535,7 @@ fn point_validation_workload(operation: &str, family: &str, len: usize, repetiti
             finish_fragment_detach_session_for_test(owner, &domain.lease, &mut session);
             let detached = owner
                 .finish_fragment_root_batch_detach(&domain.lease, session)
+                .result
                 .unwrap();
             assert_eq!(detached.report.exported_roots, 1);
             let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -6729,10 +6733,12 @@ fn hybrid_detach_selects_each_inventoried_head_when_base_versions_share_overlay(
             finish_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
             owner
                 .finish_fragment_root_batch_detach(&domain.lease, session)
+                .result
                 .unwrap()
         } else {
             owner
                 .detach_fragment_root_batch(&domain.lease, &roots)
+                .result
                 .unwrap()
         };
         let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -6847,6 +6853,7 @@ fn run_fragment_head_memo_case(
         finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session);
         let detached = sender
             .finish_fragment_root_batch_detach(&domain.lease, session)
+            .result
             .unwrap();
         let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let detached = if refuse_first && repetition == 0 {
@@ -6871,6 +6878,7 @@ fn run_fragment_head_memo_case(
             finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut retry);
             sender
                 .finish_fragment_root_batch_detach(&domain.lease, retry)
+                .result
                 .unwrap()
         } else {
             detached
@@ -7497,16 +7505,16 @@ fn copied_literal_map_heads_remain_distinct_after_fragment_import() {
         let traversal = trace_region_set_detach_source(
             capture_allocator(),
             source,
-            roots.iter().copied(),
+            RegionSetDetachRootSet::Selected(&roots),
             faults,
             copy_literals,
-            None,
         )
         .unwrap();
         let detached = seal_region_set_detach_borrowed_source(
             source,
             RegionSetDetachPublication::Resident(&domain.lease),
-            roots.iter().copied(),
+            roots.len(),
+            |index| roots[index],
             traversal,
             faults,
         )
@@ -7940,6 +7948,8 @@ fn check_flat_map_head_detach(
         assert!(
             ordinary_session
                 .traversal
+                .as_ref()
+                .unwrap()
                 .nodes
                 .iter()
                 .any(|node| node.selection.resident_word().is_err()),
@@ -7958,6 +7968,8 @@ fn check_flat_map_head_detach(
         assert!(
             session
                 .traversal
+                .as_ref()
+                .unwrap()
                 .nodes
                 .iter()
                 .any(|node| node.selection.resident_word().is_err()),
@@ -7972,16 +7984,18 @@ fn check_flat_map_head_detach(
         let source_raw = session.roots[raw_ordinal];
         let node = session
             .traversal
+            .as_ref()
+            .unwrap()
             .nodes
             .iter()
             .find(|node| node.selection.resident_word().ok() == Some(source_raw))
             .unwrap();
         assert_eq!(node.shape, FragmentObjectShape::FlatMap);
-        assert!(!node.hybrid, "literal descendants retain the pair copier");
     }
     finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session);
     let detached = sender
         .finish_fragment_root_batch_detach(&domain.lease, session)
+        .result
         .unwrap();
     let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let exported_roots = if small_control {
@@ -8026,6 +8040,7 @@ fn check_flat_map_head_detach(
         finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut receiver_session);
         let receiver_detached = sender
             .finish_fragment_root_batch_detach(&domain.lease, receiver_session)
+            .result
             .unwrap();
         receiver
             .install_fragment_root_batch(

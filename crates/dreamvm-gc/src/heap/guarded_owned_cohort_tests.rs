@@ -317,6 +317,7 @@ fn bare_float_off_heap_incoming_message_reports_fragment_words() {
 
     let owned_float = source_heap
         .with_term_scope(|mut scope| scope.detach_owned_term(&lease, float_word))
+        .result
         .unwrap();
 
     let mut target_heap = ProcessHeap::new_in_term_domain(&lease).unwrap();

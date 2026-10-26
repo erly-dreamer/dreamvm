@@ -174,7 +174,6 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
     let inverse = session
         .prepare_owner_rollback_storage(&owner, &domain.lease)
         .unwrap();
-    let inverse_buffers = detach_storage_buffers(&inverse);
     let transfer = session.into_prepared_owner_transfer(forward);
     assert_foreign_owner_refusal(transfer.prepare_owner_restore_storage(&sibling, &domain.lease));
     assert_foreign_owner_refusal(
@@ -187,11 +186,6 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
         .unwrap();
     let session = transfer.into_prepared_owner_restore(inverse);
     assert_eq!(detach_progress_marker(&session), marker);
-    assert_eq!(
-        detach_session_buffers(&session),
-        inverse_buffers,
-        "rollback reuses the preadmitted inverse buffers"
-    );
 
     let forward = session
         .prepare_owner_transfer_storage(&owner, &domain.lease)
@@ -208,6 +202,7 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
         finish_fragment_detach_session_for_test(&mut owner, &lease, &mut session);
         let detached = owner
             .finish_fragment_root_batch_detach(&lease, session)
+            .result
             .unwrap();
         (owner, detached)
     })

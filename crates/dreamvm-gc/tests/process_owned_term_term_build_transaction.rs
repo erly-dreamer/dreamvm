@@ -182,6 +182,7 @@ fn owned_reason_roles_and_exit_envelope_commit_as_one_recipient_transaction() {
     let source_word = install_binary_alias(&mut source, &lease);
     let owned = source
         .with_term_scope(|mut scope| scope.detach_owned_term(&lease, source_word))
+        .result
         .unwrap();
 
     let mut destination = ProcessHeap::new_in_term_domain(&lease).unwrap();
@@ -285,6 +286,7 @@ fn foreign_owned_reason_rejects_with_roots_and_all_vheap_policy_unchanged() {
     let source_word = install_binary_alias(&mut source, &source_lease);
     let owned = source
         .with_term_scope(|mut scope| scope.detach_owned_term(&source_lease, source_word))
+        .result
         .unwrap();
 
     let destination_vm = VmIdentityDomain::new();

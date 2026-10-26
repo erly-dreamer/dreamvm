@@ -3475,10 +3475,9 @@ fn b5_borrowed_original_detach_keeps_provenance_and_occurrence_aliases() {
         let traversal = trace_region_set_detach_source(
             capture_allocator(),
             source,
-            roots.iter().copied(),
+            RegionSetDetachRootSet::Selected(&roots),
             RegionSetFragmentDetachFaultSelector::default(),
             true,
-            None,
         )
         .unwrap();
         assert_eq!(traversal.nodes.len(), 2);
@@ -3486,7 +3485,8 @@ fn b5_borrowed_original_detach_keeps_provenance_and_occurrence_aliases() {
         let detached = seal_region_set_detach_borrowed_source(
             source,
             RegionSetDetachPublication::Resident(&domain.lease),
-            roots.iter().copied(),
+            roots.len(),
+            |index| roots[index],
             traversal,
             RegionSetFragmentDetachFaultSelector::default(),
         )

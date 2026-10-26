@@ -16602,6 +16602,7 @@ mod persistent_literal_birth_tests {
                                         scheduler.kernel.state().term_domain_lease(),
                                         words,
                                     )
+                                    .result
                                     .unwrap()
                             })
                             .unwrap()
@@ -16702,6 +16703,7 @@ mod persistent_literal_birth_tests {
                                                 scheduler.kernel.state.term_domain_lease(),
                                                 words,
                                             )
+                                            .result
                                             .unwrap();
                                         assert!(
                                             !copied.persistent_literals_are_published(),

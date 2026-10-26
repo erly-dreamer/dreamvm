@@ -46,6 +46,7 @@ fn materialize(domain: VmIdentityDomain, plan: PreparedTermBuildPlan) -> (OwnedT
     commit.into_parts().0.publish_into(&mut output);
     let source = heap
         .with_term_scope(|mut scope| scope.detach_owned_term(&lease, output))
+        .result
         .unwrap();
     drop(heap);
     (

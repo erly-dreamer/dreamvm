@@ -164,6 +164,7 @@ fn mixed_detach_preserves_portable_roles_and_compound_aliases() {
 
     let cohort = source
         .with_term_scope(|mut scope| scope.detach_owned_term_cohort(&lease, &roots))
+        .result
         .unwrap();
     assert_eq!(cohort.len(), roots.len());
     source.with_term_scope(|mut scope| {
@@ -609,6 +610,7 @@ fn replacement_fanout_preserves_compound_aliases_for_one_and_many_destinations()
     let word = install_aliased_compound(&mut source, &lease);
     let reason = source
         .with_term_scope(|mut scope| scope.detach_owned_term(&lease, word))
+        .result
         .unwrap();
     drop(source);
 
@@ -653,6 +655,7 @@ fn replacement_fanout_shares_one_resource_owner_and_drops_it_once() {
     let word = install_resource(&mut source, &lease, resource);
     let reason = source
         .with_term_scope(|mut scope| scope.detach_owned_term(&lease, word))
+        .result
         .unwrap();
     drop(source);
     assert_eq!(drops.load(Ordering::Relaxed), 0);

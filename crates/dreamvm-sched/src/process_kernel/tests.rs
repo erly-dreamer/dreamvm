@@ -8276,7 +8276,7 @@ fn native_literal_release_without_references_finishes_without_collection() {
             .into_parts();
         assert!(!incident);
         built.publish_into(&mut root);
-        scope.detach_owned_term(term_lease, root).unwrap()
+        scope.detach_owned_term(term_lease, root).result.unwrap()
     });
     let key = || OwnedTerm::portable_small(1).unwrap();
     let publication = term_lease.fragment_publication_domain();
@@ -8368,7 +8368,7 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
                 .into_parts();
             assert!(!incident);
             built.publish_into(&mut root);
-            scope.detach_owned_term(term_lease, root).unwrap()
+            scope.detach_owned_term(term_lease, root).result.unwrap()
         });
         let key = || OwnedTerm::portable_small(1).unwrap();
         table.put(key(), value).unwrap();
@@ -12527,7 +12527,7 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
                 .into_parts();
             assert!(!incident);
             built.publish_into(&mut root);
-            scope.detach_owned_term(term_lease, root).unwrap()
+            scope.detach_owned_term(term_lease, root).result.unwrap()
         });
         let key = || OwnedTerm::portable_small(1).unwrap();
         table.put(key(), value).unwrap();
@@ -12632,7 +12632,7 @@ fn taskless_runtime_mailbox_literal_release_retains_major_and_copy() {
             literal_area_admissions = built.take_literal_area_admission_custody();
             let mut word = heap.nil();
             built.publish_into(&mut word);
-            heap.detach_owned_term(term_lease, word).unwrap()
+            heap.detach_owned_term(term_lease, word).result.unwrap()
         });
         kernel
             .publish_selected_mailbox_payload(

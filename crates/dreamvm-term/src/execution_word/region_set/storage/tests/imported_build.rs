@@ -1631,6 +1631,7 @@ fn native_ordered_atom_map_equals_its_detached_import_in_registry_order() {
         .unwrap();
     let detached = owner
         .detach_term(&domain.lease, commit.exported_root)
+        .result
         .unwrap();
     let imported = owner
         .install_detached_term(
@@ -2162,6 +2163,7 @@ fn fitting_cold_literal_cohort_uses_vacancies_and_preserves_compound_aliases() {
         while step_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session) {}
         let detached = sender
             .finish_fragment_root_batch_detach(&domain.lease, session)
+            .result
             .unwrap();
         assert_eq!(
             detached
@@ -2351,6 +2353,7 @@ fn fitting_ets_row_build_reuses_vacant_imported_and_generated_cold_slots() {
         .exported_root;
     let row = sender
         .detach_fragment_root_batch(&domain.lease, &[row])
+        .result
         .unwrap()
         .fragment
         .into_owned_roots()
@@ -2549,6 +2552,7 @@ fn fused_flat_map_remaps_generated_key_and_value_into_reused_cold_slots() {
         .exported_root;
     let imported = sender
         .detach_fragment_root_batch(&domain.lease, &[imported])
+        .result
         .unwrap()
         .fragment
         .into_owned_roots()
@@ -5766,6 +5770,7 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
     }
     let detached = owner
         .detach_fragment_root_batch(&domain.lease, &[root])
+        .result
         .expect("the exact public area root remains valid on detach");
     assert_eq!(
         detached
@@ -6204,6 +6209,7 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
         .unwrap();
     let value = seed
         .detach_fragment_root_batch(&domain.lease, &[built.exported_root])
+        .result
         .unwrap()
         .fragment
         .into_owned_roots()
@@ -6960,6 +6966,7 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
         .unwrap();
     let binary = seed
         .detach_fragment_root_batch(&domain.lease, &[value.exported_root])
+        .result
         .unwrap()
         .fragment
         .into_owned_roots()
@@ -7057,6 +7064,7 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
         .unwrap();
     let detached = sender
         .detach_fragment_root_batch(&domain.lease, &[built.exported_root])
+        .result
         .unwrap();
     assert!(detached.report.literal_origin_metadata_requested_bytes > 0);
     let message: Vec<OwnedTerm> = detached
@@ -7595,6 +7603,7 @@ fn persistent_write_detach_rebinds_value_and_copies_key_binary_origin() {
     drop(std::mem::take(&mut commit.literal_area_admissions));
     let ordinary = owner
         .detach_fragment_root_batch(&domain.lease, &original)
+        .result
         .unwrap();
     assert!(ordinary.report.literal_origin_metadata_requested_bytes > 0);
     let ordinary_roles = ordinary
@@ -7621,6 +7630,7 @@ fn persistent_write_detach_rebinds_value_and_copies_key_binary_origin() {
         .unwrap();
     let copied = owner
         .finish_fragment_root_batch_detach(&domain.lease, session)
+        .result
         .unwrap();
     assert_eq!(copied.report.literal_origin_metadata_requested_bytes, 0);
     let cohort = OwnedTermCohort::new(
@@ -8545,6 +8555,7 @@ fn incoming_owned_message_copies_each_child_and_role_occurrence() {
     assert_eq!(sender.heap_word_observation().young_words, 23);
     let detached = sender
         .detach_fragment_root_batch(&domain.lease, &[root])
+        .result
         .unwrap();
     let owned = detached
         .fragment
@@ -8720,6 +8731,7 @@ fn incoming_direct_hamt_message_numbers_term_links_without_controls() {
         .exported_root;
     let flat_owned = flat_owner
         .detach_fragment_root_batch(&domain.lease, &[flat])
+        .result
         .unwrap()
         .fragment
         .into_owned_roots()
@@ -8769,6 +8781,7 @@ fn incoming_direct_hamt_message_numbers_term_links_without_controls() {
         .unwrap();
     let owned = sender
         .detach_fragment_root_batch(&domain.lease, &[root])
+        .result
         .unwrap()
         .fragment
         .into_owned_roots()
@@ -8893,6 +8906,7 @@ fn incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit() {
     assert_eq!(sender.heap_word_observation().young_words, 6);
     let detached = sender
         .detach_fragment_root_batch(&domain.lease, &[root])
+        .result
         .unwrap();
     let owned = detached
         .fragment
@@ -9180,6 +9194,7 @@ fn ordinary_detach_transports_area_provenance_to_a_fresh_binding() {
         );
         let detached = original
             .detach_fragment_root_batch(&domain.lease, &[root])
+            .result
             .unwrap();
         assert_eq!(
             detached
@@ -9632,6 +9647,7 @@ fn incoming_float_message_copies_numeric_edges_and_strict_fit() {
         assert_eq!(sender.heap_word_observation().young_words, 5);
         let detached = sender
             .detach_fragment_root_batch(&domain.lease, &[root])
+            .result
             .unwrap();
         let owned = detached
             .fragment
@@ -9797,6 +9813,7 @@ fn incoming_identity_message_copies_shells_and_strict_fit() {
         assert_eq!(sender.heap_word_observation().young_words, 3 + leaf_words);
         let detached = sender
             .detach_fragment_root_batch(&domain.lease, &[root])
+            .result
             .unwrap();
         let owned = detached
             .fragment
@@ -10981,6 +10998,7 @@ fn measure_literal_origin_owned_import() {
     let detach = |owner: &mut RegionSetOwner, root| {
         let detached = owner
             .detach_fragment_root_batch(&domain.lease, &[root])
+            .result
             .unwrap();
         assert!(detached.report.literal_origin_metadata_requested_bytes > 0);
         detached
@@ -11186,6 +11204,7 @@ fn incoming_magic_reference_carrier_retains_complete_semantic_extent() {
         .exported_root;
     let owned = sender
         .detach_fragment_root_batch(&domain.lease, &[root])
+        .result
         .unwrap()
         .fragment
         .into_owned_roots()
@@ -11297,6 +11316,7 @@ fn imported_mixed_cold_shells_keep_extent_and_refusal_across_copy_purposes() {
         .exported_root;
     let owned = sender
         .detach_fragment_root_batch(&domain.lease, &[root])
+        .result
         .unwrap()
         .fragment
         .into_owned_roots()

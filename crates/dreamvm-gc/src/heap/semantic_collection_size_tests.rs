@@ -102,6 +102,7 @@ fn literal_copy_keeps_zero_binary_credit_until_full_collection() {
     let original = build(&mut seed, &lease, plan);
     let value = seed
         .with_term_scope(|mut scope| scope.detach_owned_term(&lease, original))
+        .result
         .unwrap();
     drop(seed);
     let publication = dreamvm_term::ResidentPersistentTermStoreVersion::new(
@@ -1143,6 +1144,7 @@ fn queued_fragment_custody_refreshes_after_collection_without_payload_reachabili
     );
     let owned = sender
         .with_term_scope(|mut scope| scope.detach_owned_term(&lease, original))
+        .result
         .unwrap();
     let prepared = dreamvm_term::OwnedTerm::prepare_same_vm_process_import_batch(
         vec![owned],

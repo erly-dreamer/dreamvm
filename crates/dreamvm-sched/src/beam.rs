@@ -7310,7 +7310,10 @@ impl Scheduler {
                 .unwrap()
                 .unwrap()
                 .0;
-            let row = scope.detach_owned_term(lease, row_word).unwrap();
+            let row = scope
+                .detach_owned_term(lease, row_word)
+                .result
+                .unwrap();
             let path = dreamvm_term::OwnedTermRolePath::root()
                 .tuple_field(0)
                 .unwrap();

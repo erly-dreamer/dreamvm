@@ -909,6 +909,7 @@ fn binary_match_slice_pins_active_backing_without_losing_writer_charge() {
         .unwrap();
     let detached = owner
         .detach_fragment_root_batch(&domain.lease, &[extraction.exported_root])
+        .result
         .unwrap();
     assert_eq!(detached.report.manifest_leases, 1);
     owner.close();
@@ -1461,6 +1462,7 @@ fn active_writable_fragment_detach_faults_restore_and_success_pins_persistently(
 
     let detached = owner
         .detach_fragment_root_batch(&domain.lease, &[active])
+        .result
         .unwrap();
     let (window_epoch, descriptor_epoch, writable, writer_current, charge, observed) =
         active_writable_state(&owner, active);

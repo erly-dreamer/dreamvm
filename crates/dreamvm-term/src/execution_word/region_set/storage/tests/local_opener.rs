@@ -318,6 +318,7 @@ fn detaching_multiple_active_writers_pins_each_epoch_and_keeps_windows_readable(
 
     let commit = owner
         .detach_fragment_root_batch(&domain.lease, &roots)
+        .result
         .unwrap();
     assert_eq!(commit.active_writable_slots.as_ref(), &[0, 1, 2, 3]);
     let mut expected_bytes = vec![0xa5; usize::try_from(ACTIVE_WRITER_BITS.div_ceil(8)).unwrap()];

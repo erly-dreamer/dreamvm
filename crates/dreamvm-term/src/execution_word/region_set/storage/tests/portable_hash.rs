@@ -185,6 +185,7 @@ fn resident_portable_hash_preserves_repeated_native_record_occurrences() {
     assert_eq!(projected, ExecutionWord::small(low_value + 1).unwrap());
     let detached = owner
         .detach_fragment_root_batch(&domain.lease, &[source])
+        .result
         .unwrap();
     let mut roots = detached.fragment.into_owned_roots().unwrap().into_terms();
     let mut cursor = OwnedTermVisitCursor::new_for_portable_hash(roots.next().unwrap());

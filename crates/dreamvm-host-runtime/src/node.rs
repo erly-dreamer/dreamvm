@@ -5932,6 +5932,7 @@ mod detached_reply_tests {
         commit.into_parts().0.publish_into(&mut output);
         let owned = heap
             .with_term_scope(|mut scope| scope.detach_owned_term(lease, output))
+            .result
             .unwrap();
         drop(heap);
         owned

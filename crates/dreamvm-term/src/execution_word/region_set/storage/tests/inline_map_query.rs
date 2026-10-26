@@ -71,6 +71,7 @@ fn persistent_root(domain: &Domain, shape: &Shape) -> PersistentRoot {
     let words = install(domain, &mut owner, std::slice::from_ref(shape));
     let detached = owner
         .detach_fragment_root_batch(&domain.lease, &words)
+        .result
         .unwrap();
     let shared = detached.fragment.into_shared().unwrap();
     let root = PersistentRoot::from_fragment_group(shared.publish_roots().unwrap(), 0).unwrap();

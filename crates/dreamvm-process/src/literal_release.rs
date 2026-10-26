@@ -547,7 +547,7 @@ mod tests {
                 .into_parts()
                 .0;
             built.publish_into(&mut root);
-            scope.detach_owned_term(lease, root).unwrap()
+            scope.detach_owned_term(lease, root).result.unwrap()
         });
         let mutation = ResidentPersistentTermStoreVersion::new(lease.fragment_publication_domain())
             .put(OwnedTerm::portable_small(1).unwrap(), value)

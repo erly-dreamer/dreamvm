@@ -2976,6 +2976,7 @@ fn inverse_detach_round_trip(
     let detached = installed
         .owner
         .detach_fragment_root_batch(&domain.lease, &installed.exported_roots)
+        .result
         .unwrap();
     assert_eq!(owner_projection_state(&installed.owner), source_before);
     for root in installed.exported_roots.iter().copied() {
@@ -6325,20 +6326,6 @@ fn candidate_workspace_buffers(
     )
 }
 
-fn detach_storage_buffers(
-    storage: &RegionSetFragmentDetachSessionOwnerRestoreStorage,
-) -> Option<CandidateBuffers> {
-    storage.0.as_ref().map(candidate_storage_buffers)
-}
-
-fn detach_session_buffers(session: &RegionSetFragmentDetachSession) -> Option<CandidateBuffers> {
-    session
-        .hybrid
-        .current
-        .as_ref()
-        .map(|current| candidate_workspace_buffers(&current.workspace))
-}
-
 fn portable_hash_storage_buffers(
     storage: &RegionSetPortableHashSessionOwnerRestoreStorage,
 ) -> (*const (), Vec<CandidateBuffers>) {
@@ -7767,6 +7754,7 @@ fn persistent_internal_pid_port_keep_their_literal_area_coordinates() {
         .unwrap();
     let value = seed
         .detach_fragment_root_batch(&domain.lease, &[built.exported_root])
+        .result
         .unwrap()
         .fragment
         .into_owned_roots()
@@ -8228,6 +8216,7 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
             .unwrap();
         let detached = seed
             .detach_fragment_root_batch(&domain.lease, &[built.exported_root])
+            .result
             .unwrap();
         let fragment = detached.fragment.into_shared().unwrap();
         let value = PersistentRoot::from_fragment_group(fragment.publish_roots().unwrap(), 0)
@@ -8675,6 +8664,7 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             // the receiver as garbage.
             let detached = owner
                 .detach_fragment_root_batch(&domain.lease, &[message])
+                .result
                 .unwrap();
             let owned = detached
                 .fragment

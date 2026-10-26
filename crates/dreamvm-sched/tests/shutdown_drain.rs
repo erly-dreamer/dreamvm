@@ -177,7 +177,7 @@ fn seed_application_env(sched: &mut Scheduler, app: &str, key: &str, value: Shut
                     .unwrap()
                     .unwrap()
                     .unwrap();
-                let row = scope.detach_owned_term(lease, word).unwrap();
+                let row = scope.detach_owned_term(lease, word).result.unwrap();
                 let key = row
                     .clone()
                     .select_same_backing_roles(Box::new([OwnedTermRolePath::root()

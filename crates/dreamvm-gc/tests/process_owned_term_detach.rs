@@ -73,6 +73,7 @@ fn process_detach_preserves_exit_sentinel_as_portable_atom() {
 
     let owned = heap
         .with_term_scope(|mut scope| scope.detach_owned_term(&lease, word))
+        .result
         .unwrap();
 
     assert_eq!(owned.as_portable_atom(), Some(kill.atom()));
@@ -94,6 +95,7 @@ fn process_detach_copies_one_compound_backing_and_preserves_aliases() {
 
     let owned = source
         .with_term_scope(|mut scope| scope.detach_owned_term(&lease, word))
+        .result
         .unwrap();
     assert_aliased_compound(&mut source, word);
 
@@ -137,6 +139,7 @@ fn compound_detach_domain_rejection_rolls_back_source_and_can_retry() {
 
     let owned = source
         .with_term_scope(|mut scope| scope.detach_owned_term(&lease, word))
+        .result
         .unwrap();
     drop(owned);
     assert_aliased_compound(&mut source, word);
@@ -150,9 +153,11 @@ fn process_detach_empty_tuple_preserves_single_and_cohort_shape() {
     let root = dreamvm_term::execution_word_proof().empty_tuple();
     let single = heap
         .with_term_scope(|mut scope| scope.detach_owned_term(&lease, root))
+        .result
         .unwrap();
     let cohort = heap
         .with_term_scope(|mut scope| scope.detach_owned_term_cohort(&lease, &[root, root]))
+        .result
         .unwrap();
     for owned in std::iter::once(single).chain(cohort.into_terms()) {
         let mut shape = dreamvm_term::OwnedTermExactCompareWorkspace::for_container_shape(

@@ -16677,9 +16677,12 @@ mod migration_tests {
                 .0
                 .publish_into(&mut resident_value);
         });
-        let value = admission
-            .heap
-            .with_term_scope(|mut scope| scope.detach_owned_term(lease, resident_value).unwrap());
+        let value = admission.heap.with_term_scope(|mut scope| {
+            scope
+                .detach_owned_term(lease, resident_value)
+                .result
+                .unwrap()
+        });
         let key = || OwnedTerm::portable_small(1).unwrap();
         let version = ResidentPersistentTermStoreVersion::new(lease.fragment_publication_domain())
             .put(key(), value)

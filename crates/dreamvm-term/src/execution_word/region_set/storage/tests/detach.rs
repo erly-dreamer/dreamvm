@@ -385,6 +385,7 @@ fn persistent_literal_detach_rejects_flat_dag_overflow_before_expansion() {
         .exported_root;
     let value = seed
         .detach_fragment_root_batch(&domain.lease, &[root])
+        .result
         .unwrap()
         .fragment
         .into_owned_roots()
@@ -450,6 +451,7 @@ fn persistent_literal_detach_rejects_flat_dag_overflow_before_expansion() {
     assert_eq!(owner_projection_state(&owner), before);
     let ordinary = owner
         .detach_fragment_root_batch(&domain.lease, &[root])
+        .result
         .unwrap();
     assert_eq!(ordinary.report.copied_objects, 65);
     assert_eq!(owner_projection_state(&owner), before);
@@ -481,6 +483,7 @@ fn production_b5_root_batch_detaches_without_source_authority() {
     let lifecycle_before_detach = domain.lease.fragment_lifecycle_snapshot_for_test();
     let detached = source_owner
         .detach_fragment_root_batch(&domain.lease, &source_roots)
+        .result
         .unwrap();
     let lifecycle_with_detached = domain.lease.fragment_lifecycle_snapshot_for_test();
     assert_eq!(detached.report.source_projection_plan_capacity, 0);
@@ -575,7 +578,9 @@ fn production_b5_root_batch_detaches_without_source_authority() {
         );
     }
     assert!(matches!(
-        source_owner.detach_fragment_root_batch(&domain.lease, &stale_source_roots),
+        source_owner
+            .detach_fragment_root_batch(&domain.lease, &stale_source_roots)
+            .result,
         Err(RegionSetFragmentDetachRejection::Root { .. })
     ));
     let collected_source = LiveB5Source::open(&source_owner).unwrap();
@@ -966,6 +971,7 @@ fn production_b5_detach_does_not_observe_unselected_hamt_descriptors() {
     let detached = installed
         .owner
         .detach_fragment_root_batch(&domain.lease, &installed.exported_roots)
+        .result
         .expect("a cohort-local detach must not census an unselected HAMT sibling");
     assert_eq!(Arc::strong_count(&store), 4);
 
@@ -1115,6 +1121,7 @@ fn production_b5_inverse_detach_preserves_hamt_store_lineage_and_rollback() {
     let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let inspected = owner
         .detach_fragment_root_batch(&domain.lease, &roots)
+        .result
         .unwrap();
     let transit = receiver
         .prepare_fragment_heap_copy_transit(&domain.lease, inspected.fragment)
@@ -1144,6 +1151,7 @@ fn production_b5_inverse_detach_preserves_hamt_store_lineage_and_rollback() {
     assert!(!inspected.retire_contained());
     let detached = owner
         .detach_fragment_root_batch(&domain.lease, &roots)
+        .result
         .unwrap();
     assert_eq!(
         Arc::strong_count(&store),
@@ -1260,6 +1268,7 @@ fn production_b5_binary_detach_preserves_qualified_slot_aliasing_and_rollback() 
         fixture
             .owner
             .detach_fragment_root_batch(&domain.lease, &[external_word(3)])
+            .result
             .unwrap_err(),
         RegionSetFragmentDetachRejection::UnsupportedFamily(TermFamily::MatchContext,)
     );
@@ -1335,6 +1344,7 @@ fn production_b5_binary_detach_preserves_qualified_slot_aliasing_and_rollback() 
             &domain.lease,
             &[young_binary, young_bit_binary, young_binary],
         )
+        .result
         .unwrap();
     assert_eq!(detached.report.exported_roots, 3);
     assert_eq!(detached.report.copied_objects, 2);
@@ -1510,6 +1520,7 @@ fn production_b5_binary_detach_preserves_qualified_slot_aliasing_and_rollback() 
     let detached = rollback
         .owner
         .detach_fragment_root_batch(&domain.lease, &[rollback_binary, rollback_alias])
+        .result
         .unwrap();
     assert_eq!(Arc::strong_count(&rollback.payload), 4);
     rollback.owner.close();
@@ -1571,6 +1582,7 @@ fn production_b5_binary_detach_preserves_qualified_slot_aliasing_and_rollback() 
     let detached = distinct
         .owner
         .detach_fragment_root_batch(&domain.lease, &[young, old])
+        .result
         .unwrap();
     assert_eq!(detached.report.manifest_leases, 2);
     assert_eq!(detached.report.binary_manifest_plan_capacity, 2);
@@ -1635,6 +1647,7 @@ fn selected_binary_reply_excludes_unselected_manifest_owners_and_charge() {
     let detached = distinct
         .owner
         .detach_fragment_root_batch(&domain.lease, &[young, old])
+        .result
         .unwrap();
     assert_eq!(detached.report.manifest_leases, 2);
     assert_eq!(Arc::strong_count(&distinct.payload), 5);
@@ -1720,6 +1733,7 @@ fn selected_binary_reply_excludes_unselected_manifest_owners_and_charge() {
     let detached = alias
         .owner
         .detach_fragment_root_batch(&domain.lease, &[carrier, alias_window])
+        .result
         .unwrap();
     assert_eq!(detached.report.manifest_leases, 1);
     assert_eq!(Arc::strong_count(&alias.payload), 4);
@@ -1791,6 +1805,7 @@ fn selected_binary_reply_excludes_unselected_manifest_owners_and_charge() {
     let detached = rollback
         .owner
         .detach_fragment_root_batch(&domain.lease, &[selected_binary, unselected_binary])
+        .result
         .unwrap();
     let selected = RegionSetDetachedMessageCommit {
         fragment: Some(detached.fragment),
@@ -1888,6 +1903,7 @@ fn selected_inline_io_reply_retires_compound_fragment_before_exact_atom_install(
     let lifecycle_before = domain.lease.fragment_lifecycle_snapshot_for_test();
     let detached = source
         .detach_process_message_root_batch(&domain.lease, payload, None, &io_reply)
+        .result
         .unwrap();
     detached
         .io_reply_as()
@@ -1988,6 +2004,7 @@ fn io_reply_classifier_distinguishes_positive_integer_before_detach() {
             .unwrap();
         let selected = source
             .detach_process_message_root_batch(&domain.lease, payload, None, io_reply)
+            .result
             .unwrap()
             .into_selected_reply()
             .unwrap();
@@ -2039,6 +2056,7 @@ fn production_b5_detach_rejections_and_faults_preserve_source() {
     assert_eq!(
         source
             .detach_fragment_root_batch(&domain.lease, &[])
+            .result
             .unwrap_err(),
         RegionSetFragmentDetachRejection::ZeroRoots
     );
@@ -2046,12 +2064,14 @@ fn production_b5_detach_rejections_and_faults_preserve_source() {
     assert_eq!(
         source
             .detach_fragment_root_batch(&foreign.lease, &roots)
+            .result
             .unwrap_err(),
         RegionSetFragmentDetachRejection::TermDomain(TermDomainClockRejection::DomainMismatch)
     );
     assert_eq!(
         source
             .detach_fragment_root_batch(&domain.lease, &[ExecutionWord::non_value()])
+            .result
             .unwrap_err(),
         RegionSetFragmentDetachRejection::Word(FragmentStorageWordError::InternalNonValueForbidden)
     );
@@ -2199,6 +2219,7 @@ fn production_b5_detach_rejections_and_faults_preserve_source() {
     let before_lifecycle = domain.lease.fragment_lifecycle_snapshot_for_test();
     let detached = source
         .detach_fragment_root_batch(&domain.lease, &roots)
+        .result
         .unwrap();
     let live_lifecycle = domain.lease.fragment_lifecycle_snapshot_for_test();
     assert_eq!(live_lifecycle.builds, before_lifecycle.builds + 1);
@@ -2341,6 +2362,7 @@ fn production_b5_detach_is_iterative_for_deep_cons_graphs() {
             let detached = installed
                 .owner
                 .detach_fragment_root_batch(&domain.lease, &installed.exported_roots)
+                .result
                 .unwrap();
             assert_eq!(detached.report.exported_roots, 1);
             assert_eq!(detached.report.copied_objects, DEPTH);
@@ -2709,6 +2731,31 @@ fn literal_area_detach_fixture(
     (owner, root)
 }
 
+fn prepare_detach_output_for_test(
+    source: &LiveB5Source<'_>,
+    lease: &SchedulerTermLease,
+    roots: &[ExecutionWord],
+    traversal: RegionSetDetachTraversal,
+    faults: RegionSetFragmentDetachFaultSelector,
+) -> Result<RegionSetDetachPreparedPayload, RegionSetFragmentDetachRejection> {
+    let mut output = RegionSetDetachOutputPreparation::new(traversal, roots.len(), faults);
+    let vm = lease.vm_identity_domain();
+    loop {
+        match output
+            .advance(
+                RegionSetDetachSource::Resident(source),
+                |index| RegionSetDetachSelection::Resident(roots[index]),
+                &vm,
+                usize::MAX,
+            )
+            .result?
+        {
+            RegionSetDetachOutputProgress::Pending => {}
+            RegionSetDetachOutputProgress::Ready => return Ok(output.take_ready()),
+        }
+    }
+}
+
 #[test]
 fn module_literal_copy_detach_unpublished_area_stays_copy_only() {
     use core::convert::Infallible;
@@ -2774,6 +2821,7 @@ fn module_literal_copy_detach_unpublished_area_stays_copy_only() {
 
     let detached = owner
         .detach_fragment_root_batch(&domain.lease, &[retained, second])
+        .result
         .unwrap();
     assert_eq!(
         detached
@@ -2905,6 +2953,7 @@ fn detached_interior_area_root_reimports_while_live_and_copies_after_close() {
     let mut detach_owned_root = || {
         source_owner
             .detach_fragment_root_batch(&domain.lease, &[interior])
+            .result
             .unwrap()
             .fragment
             .into_owned_roots()
@@ -3024,15 +3073,22 @@ fn literal_area_detach_skips_process_origin_scratch() {
         )
         .unwrap();
         traversal.copy_literals = copy_literals;
-        let selection = select_detach_literal_origins(
+        let prepared = prepare_detach_output_for_test(
             &source,
-            &traversal.nodes,
-            &traversal.index,
-            copy_literals,
+            &domain.lease,
+            &[root],
+            traversal,
             RegionSetFragmentDetachFaultSelector::default(),
-        );
+        )
+        .unwrap();
         assert!(source.literal_origins.is_empty());
-        assert_eq!(selection.unwrap().capacity(), 0);
+        assert!(prepared.literal_origins.is_empty());
+        assert_eq!(
+            prepared
+                .accounting
+                .literal_origin_metadata_requested_allocations,
+            0
+        );
         assert_eq!(owner_projection_state(&owner), before);
     }
 }
@@ -3099,18 +3155,6 @@ fn legacy_direct_origin_selection_refusal_preserves_the_owner() {
         RegionSetFragmentDetachFaultPoint::LiteralOriginSelectionAllocation,
     );
     assert!(matches!(
-        select_detach_literal_origins(&source, &traversal.nodes, &traversal.index, false, fault),
-        Err(RegionSetFragmentDetachRejection::AllocationFailure)
-    ));
-
-    let traversal = trace_region_set_detach_cohort(
-        &source,
-        &[root],
-        RegionSetFragmentDetachFaultSelector::default(),
-        false,
-    )
-    .unwrap();
-    assert!(matches!(
         seal_region_set_detach_source(&source, &domain.lease, &[root], traversal, fault),
         Err(RegionSetFragmentDetachRejection::AllocationFailure)
     ));
@@ -3145,28 +3189,6 @@ fn literal_area_detach_fixed_work_consumer() {
                     .unwrap();
                     traversal.copy_literals = copy_literals;
                     let expected_origins = usize::from(!copy_literals && selected.is_some());
-                    {
-                        let selected_origins = select_detach_literal_origins(
-                            &source,
-                            &traversal.nodes,
-                            &traversal.index,
-                            copy_literals,
-                            RegionSetFragmentDetachFaultSelector::default(),
-                        )
-                        .unwrap();
-                        for (ordinal, node) in traversal.nodes.iter().enumerate() {
-                            assert_eq!(
-                                selected_origins.get(ordinal).copied().flatten(),
-                                (!copy_literals && traversal.nodes.len() > 1)
-                                    .then(|| {
-                                        source.literal_origins.iter().position(|origin| {
-                                            node.selection.resident_word().ok() == Some(origin.word)
-                                        })
-                                    })
-                                    .flatten()
-                            );
-                        }
-                    }
                     let detached = seal_region_set_detach_traversal(
                         &owner,
                         &domain.lease,

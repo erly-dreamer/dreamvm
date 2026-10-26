@@ -1583,12 +1583,11 @@ impl RegionSetOwner {
             self.shallow_validate_root_word(&identity, root)
                 .map_err(|rejection| RegionSetFragmentDetachRejection::Root { index, rejection })?;
         }
-        let commit = detach_region_set_root_batch(
-            self,
-            lease,
-            roots,
-            RegionSetFragmentDetachFaultSelector::selected(fault),
-        )?;
+        let faults = RegionSetFragmentDetachFaultSelector::selected(fault);
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+        let traversal = trace_region_set_detach_cohort(&source, roots, faults, false)?;
+        let commit = seal_region_set_detach_source(&source, lease, roots, traversal, faults)?;
         self.pin_active_writable_slots(&commit.active_writable_slots);
         Ok(commit)
     }
