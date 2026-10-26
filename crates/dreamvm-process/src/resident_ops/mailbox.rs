@@ -27,6 +27,20 @@ pub enum ResidentNativeMailboxTakeFailure {
     Projection(RegionSetTermProjectionRejection),
 }
 
+impl ResidentNativeMailboxTakeFailure {
+    /// Whether the unchanged source can be retried after temporary refusal.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Pending | Self::SlotOccupied | Self::ColdState(_) | Self::StaleCandidate => true,
+            Self::Detach(failure) => native_mailbox_detach_failure_is_allocation_retry(failure),
+            Self::Projection(dreamvm_term::RegionSetTermProjectionRejection::Allocation) => true,
+            Self::Dictionary | Self::Term(_) | Self::Projection(_) => false,
+        }
+    }
+}
+
 /// Original native process metadata detached under its existing heap loan.
 #[doc(hidden)]
 pub struct ResidentNativeSysMetadata {

@@ -521,6 +521,7 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
     fn drive(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) -> u32 {
         self.apply_lifecycle(context);
 
+        let mut messages = 0u32;
         if let Some(PendingSelectedFileDeviceMessage::Settling(pending)) =
             self.pending_selected_message.as_mut()
         {
@@ -540,7 +541,10 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
                 self.closed = true;
             }
             self.pending_selected_message = None;
-            return 1;
+            messages = 1;
+            if self.closed {
+                return messages;
+            }
         }
 
         #[derive(Copy, Clone, PartialEq, Eq)]
@@ -549,24 +553,29 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
             Discard,
         }
 
-        let mut messages = 0u32;
         let mut action = None;
-        let mut selected = match self.pending_selected_message.take() {
+        let selected = match self.pending_selected_message.take() {
             Some(PendingSelectedFileDeviceMessage::Receiving(pid)) => Some(pid),
             None => None,
             Some(PendingSelectedFileDeviceMessage::Settling(_)) => unreachable!(),
         };
+        if let Some(index) = selected
+            .as_ref()
+            .and_then(|pid| self.devices.iter().position(|device| device == pid))
+        {
+            // Finish the retained device first, then still inspect every other
+            // tracked device once before allowing this pass to go idle.
+            self.devices.rotate_left(index);
+        }
         self.devices.retain(|pid| {
             if let Some(action) = action {
                 return action == SuffixAction::Keep;
             }
-            if selected.as_ref().is_some_and(|pending| pending != pid) {
-                return true;
-            }
-            selected = None;
             let resident = match context.mailbox_is_resident(pid) {
                 Ok(resident) => resident,
                 Err(_) => {
+                    self.pending_selected_message =
+                        Some(PendingSelectedFileDeviceMessage::Receiving(pid.clone()));
                     action = Some(SuffixAction::Keep);
                     return true;
                 }
@@ -578,12 +587,11 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
                 let taken = match context.take_mailbox_message(pid) {
                     Ok(taken) => taken,
                     Err(error) => {
-                        if matches!(
-                            error,
-                            dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending
-                            )
-                        ) {
+                        let retry = match error {
+                            dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::AuthorityUnavailable => true,
+                            dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(failure) => failure.is_retryable(),
+                        };
+                        if retry {
                             self.pending_selected_message =
                                 Some(PendingSelectedFileDeviceMessage::Receiving(pid.clone()));
                         }
@@ -727,6 +735,7 @@ impl NodeSubstrate for DeviceObservingTx<'_> {
                 published: published_tx,
             })
             .map_err(|_| dreamvm_node_substrate::SubstrateError::ChannelClosed)?;
+        self.inner.prompt_scheduler();
         #[cfg(test)]
         if let Some(probe) = &self.publication_wait_probe {
             let _ = probe.send(retained_pid);
@@ -1101,7 +1110,9 @@ mod tests {
             let device = observing
                 .spawn_local(SpawnOptions::default())
                 .expect("device publishes");
-            published_tx.send(device).expect("test observes publication");
+            published_tx
+                .send(device)
+                .expect("test observes publication");
         });
         let device_pid = probe_rx
             .recv_timeout(Duration::from_secs(1))
@@ -1133,6 +1144,66 @@ mod tests {
         );
         drop(vm);
         drop(lifecycle_tx);
+    }
+
+    #[test]
+    fn beam_send_reaches_device_while_a_peer_remains_runnable() {
+        let mut scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("test VM clock");
+        let (_lifecycle_tx, lifecycle_rx) = std_channel();
+        let (device_msg_tx, mut device_msg_rx) = tokio_unbounded_channel();
+        let device_pid = scheduler.test_admit_resident(SpawnOpts::default());
+        let mut driver =
+            FileDeviceDriver::new(lifecycle_rx, device_msg_tx, test_reaper(&scheduler));
+        driver.devices.push(device_pid.clone());
+        scheduler.install_file_device_service(Box::new(driver));
+
+        let mut spawn_fixture = |fixture: &str, function: &str, args: &[erly_etf::Term]| {
+            let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+                .expect("parse committed BEAM fixture");
+            let module =
+                dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+                    .expect("lower committed BEAM fixture");
+            let module = scheduler
+                .activate_portable_module(Arc::new(module))
+                .expect("activate fixture");
+            let function = scheduler.atom_table().intern(function).expect("entry atom");
+            let entry = scheduler
+                .prepare_selected_direct_entry(function, args)
+                .expect("fixture arguments");
+            scheduler.spawn_activated_module(module, entry, SpawnOpts::default())
+        };
+        spawn_fixture(
+            "selected_send_destinations",
+            "bang",
+            &[
+                erly_etf::Term::Pid(device_pid.to_erly()),
+                erly_etf::Term::Atom(Atom::known("device_message")),
+            ],
+        );
+        let spinner = spawn_fixture("signal_drain_sites", "spin", &[]);
+        let mut received = None;
+        {
+            let mut drive = scheduler.drive_context();
+            for _ in 0..128 {
+                let _ = drive.run_one();
+                if let Ok(message) = device_msg_rx.try_recv() {
+                    received = Some(message);
+                    break;
+                }
+            }
+        }
+        assert!(
+            scheduler.is_alive(&spinner),
+            "the BEAM peer remains runnable"
+        );
+        let (received_pid, message) =
+            received.expect("local BEAM send reaches the device while busy");
+        assert_eq!(received_pid, device_pid);
+        assert_eq!(
+            owned_to_etf(message).unwrap(),
+            erly_etf::Term::Atom(Atom::known("device_message"))
+        );
     }
 
     #[test]

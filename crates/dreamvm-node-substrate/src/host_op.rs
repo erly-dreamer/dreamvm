@@ -3510,6 +3510,10 @@ impl core::fmt::Debug for ResidentHostOpRejected {
 }
 
 impl ResidentHostEffects {
+    pub(crate) fn prompt_scheduler(&self) {
+        self.sender.wake_scheduler();
+    }
+
     /// Prompt service of the resident's existing request endpoint.
     #[doc(hidden)]
     pub fn wake_scheduler(&self) -> bool {

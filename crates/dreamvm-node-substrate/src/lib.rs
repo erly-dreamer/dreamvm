@@ -524,6 +524,16 @@ impl Default for HostMailbox {
 }
 
 impl DreamSubstrateTx {
+    /// Prompt the scheduler after publishing work on an existing external queue.
+    /// This notification carries no process or mutation authority.
+    #[doc(hidden)]
+    pub fn prompt_scheduler(&self) {
+        match &self.tx {
+            HostEffectLane::Trusted(sender) => sender.wake_scheduler(),
+            HostEffectLane::Resident(sender) => sender.prompt_scheduler(),
+        }
+    }
+
     /// Borrow the VM identity domain used to classify source-erased protocol
     /// values at adapter boundaries.
     #[doc(hidden)]
