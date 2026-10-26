@@ -504,6 +504,9 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// fields unchanged. The resident label moves directly from the removed
     /// entry into the receiver's active token; only an owned copy paired with
     /// rootless scalar metadata can cross this call.
+    ///
+    /// # Panics
+    /// Panics if the current resident and heap lack post-loan cancellation custody.
     #[doc(hidden)]
     pub fn take_native_mailbox_message_owned(
         &mut self,
@@ -520,6 +523,9 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     }
 
     /// Detach one correlated reply or DOWN from the frozen ordinary cleanup prefix.
+    ///
+    /// # Panics
+    /// Panics if the current resident and heap lack post-loan cancellation custody.
     #[doc(hidden)]
     pub fn take_native_request_cleanup_message_owned(
         &mut self,
@@ -569,6 +575,9 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
 
     /// Detach one service message with its original-parent classification.
     /// Suspended services select only system envelopes and that exact exit.
+    ///
+    /// # Panics
+    /// Panics if the current resident and heap lack post-loan cancellation custody.
     #[doc(hidden)]
     pub fn take_native_service_message_owned(
         &mut self,
@@ -603,6 +612,9 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     }
 
     /// Detach the original native dictionary without withdrawing inbox mail.
+    ///
+    /// # Panics
+    /// Panics if the current resident and heap lack post-loan cancellation custody.
     #[doc(hidden)]
     pub fn take_native_sys_metadata_owned(
         &mut self,
@@ -643,12 +655,10 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
                 result: Ok(None),
             };
         };
-        let Some(retirement) = self.native_mailbox_detach_retirement.as_deref_mut() else {
-            return ResidentNativeMailboxTakeOutcome {
-                work_performed: 0,
-                result: Err(ResidentNativeMailboxTakeFailure::Pending),
-            };
-        };
+        let retirement = self
+            .native_mailbox_detach_retirement
+            .as_deref_mut()
+            .expect("a native mailbox take retains cancellation custody beyond the resident loan");
         self.backend.take_native_mailbox_message_owned(
             pid,
             ResidentNativeMailboxTermScope {

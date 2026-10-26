@@ -392,10 +392,8 @@ pub struct FileDeviceDriver {
     devices: Vec<DreamPid>,
     /// Set once the lifecycle channel disconnects (the drive task ended).
     closed: bool,
-    /// One selected message retained while its receive event settles.
+    /// One selected receive retained through detach, settlement and dispatch.
     pending_selected_message: Option<PendingSelectedFileDeviceMessage>,
-    /// The device whose bounded mailbox take needs another scheduler turn.
-    pending_mailbox_take: Option<DreamPid>,
     /// How to kill the tracked devices once the service is dropped.
     reaper: DeviceReaper,
 }
@@ -422,7 +420,21 @@ impl Drop for FileDeviceDriver {
     }
 }
 
-struct PendingSelectedFileDeviceMessage {
+enum PendingSelectedFileDeviceMessage {
+    Receiving(DreamPid),
+    Settling(SelectedFileDeviceMessage),
+}
+
+impl PendingSelectedFileDeviceMessage {
+    fn pid(&self) -> &DreamPid {
+        match self {
+            Self::Receiving(pid) => pid,
+            Self::Settling(message) => &message.pid,
+        }
+    }
+}
+
+struct SelectedFileDeviceMessage {
     pid: DreamPid,
     message: Option<OwnedTerm>,
     settlement: Option<SelectedFileDeviceReceiveSettlement>,
@@ -442,7 +454,6 @@ impl FileDeviceDriver {
             closed: false,
 
             pending_selected_message: None,
-            pending_mailbox_take: None,
             reaper,
         }
     }
@@ -484,7 +495,7 @@ impl FileDeviceDriver {
                     if self
                         .pending_selected_message
                         .as_ref()
-                        .is_some_and(|pending| pending.pid == pid)
+                        .is_some_and(|pending| pending.pid() == &pid)
                     {
                         self.pending_selected_message = None;
                     }
@@ -508,10 +519,11 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
     }
 
     fn drive(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) -> u32 {
-        self.pending_mailbox_take = None;
         self.apply_lifecycle(context);
 
-        if let Some(pending) = self.pending_selected_message.as_mut() {
+        if let Some(PendingSelectedFileDeviceMessage::Settling(pending)) =
+            self.pending_selected_message.as_mut()
+        {
             if pending.settlement.is_some() {
                 return 0;
             }
@@ -539,10 +551,19 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
 
         let mut messages = 0u32;
         let mut action = None;
+        let mut selected = match self.pending_selected_message.take() {
+            Some(PendingSelectedFileDeviceMessage::Receiving(pid)) => Some(pid),
+            None => None,
+            Some(PendingSelectedFileDeviceMessage::Settling(_)) => unreachable!(),
+        };
         self.devices.retain(|pid| {
             if let Some(action) = action {
                 return action == SuffixAction::Keep;
             }
+            if selected.as_ref().is_some_and(|pending| pending != pid) {
+                return true;
+            }
+            selected = None;
             let resident = match context.mailbox_is_resident(pid) {
                 Ok(resident) => resident,
                 Err(_) => {
@@ -563,7 +584,8 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
                                 dreamvm_process::ResidentNativeMailboxTakeFailure::Pending
                             )
                         ) {
-                            self.pending_mailbox_take = Some(pid.clone());
+                            self.pending_selected_message =
+                                Some(PendingSelectedFileDeviceMessage::Receiving(pid.clone()));
                         }
                         action = Some(SuffixAction::Keep);
                         return true;
@@ -579,12 +601,14 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
                         message.clone(),
                         token,
                     );
-                    self.pending_selected_message = Some(PendingSelectedFileDeviceMessage {
-                        pid: pid.clone(),
-                        message: Some(message),
-                        settlement: Some(settlement),
-                        settled: false,
-                    });
+                    self.pending_selected_message = Some(
+                        PendingSelectedFileDeviceMessage::Settling(SelectedFileDeviceMessage {
+                            pid: pid.clone(),
+                            message: Some(message),
+                            settlement: Some(settlement),
+                            settled: false,
+                        }),
+                    );
                     action = Some(SuffixAction::Keep);
                     return true;
                 }
@@ -600,33 +624,38 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
     }
 
     fn has_pending_mailbox_work(&self) -> bool {
-        self.pending_mailbox_take.is_some() || self.pending_selected_message.is_some()
+        self.pending_selected_message.is_some()
     }
 
     fn take_pending_receive_settlement(&mut self) -> Option<SelectedFileDeviceReceiveSettlement> {
         self.pending_selected_message
             .as_mut()
-            .and_then(|pending| pending.settlement.take())
+            .and_then(|pending| match pending {
+                PendingSelectedFileDeviceMessage::Receiving(_) => None,
+                PendingSelectedFileDeviceMessage::Settling(pending) => pending.settlement.take(),
+            })
     }
 
     fn restore_pending_receive_settlement(
         &mut self,
         settlement: SelectedFileDeviceReceiveSettlement,
     ) {
-        let pending = self
-            .pending_selected_message
-            .as_mut()
-            .expect("a file-device settlement retry retains its callback source");
+        let Some(PendingSelectedFileDeviceMessage::Settling(pending)) =
+            self.pending_selected_message.as_mut()
+        else {
+            panic!("a file-device settlement retry retains its callback source");
+        };
         assert!(pending.settlement.is_none());
         assert!(!pending.settled);
         pending.settlement = Some(settlement);
     }
 
     fn commit_pending_receive_settlement(&mut self) {
-        let pending = self
-            .pending_selected_message
-            .as_mut()
-            .expect("a committed file-device settlement retains its callback source");
+        let Some(PendingSelectedFileDeviceMessage::Settling(pending)) =
+            self.pending_selected_message.as_mut()
+        else {
+            panic!("a committed file-device settlement retains its callback source");
+        };
         assert!(pending.settlement.is_none());
         pending.settled = true;
     }
@@ -1013,6 +1042,85 @@ mod tests {
             host_op_tx: scheduler.host_op_sender(),
             pid_gen: scheduler.arc_pid_gen(),
         }
+    }
+
+    #[test]
+    fn device_mailbox_detach_continues_before_idle_backstop() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime builds");
+        let scheduler =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("test VM clock");
+        let (lifecycle_tx, lifecycle_rx) = std_channel();
+        let (device_msg_tx, mut device_msg_rx) = tokio_unbounded_channel();
+        let (setup_tx, setup_rx) = std_channel();
+        let (park_tx, park_rx) = std_channel();
+        let vm = crate::scheduler_runtime::SchedulerRuntime::try_spawn_inner_with_idle_park(
+            vec![scheduler],
+            runtime.handle().clone(),
+            None,
+            crate::process_tier::DEFAULT_THREAD_CEILING,
+            5_000,
+            Some(park_tx),
+            move |scheduler, _| {
+                let supervisor = scheduler.test_admit_resident(SpawnOpts::default());
+                let reaper = test_reaper(scheduler);
+                setup_tx
+                    .send((
+                        supervisor,
+                        reaper.host_op_tx.clone(),
+                        reaper.pid_gen.clone(),
+                    ))
+                    .unwrap();
+                scheduler.install_file_device_service(Box::new(FileDeviceDriver::new(
+                    lifecycle_rx,
+                    device_msg_tx,
+                    reaper,
+                )));
+                Ok::<_, std::convert::Infallible>(None)
+            },
+        )
+        .expect("scheduler starts");
+        let (supervisor, host_op_tx, pid_gen) =
+            setup_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        park_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("scheduler parks");
+        let (probe_tx, probe_rx) = std_channel();
+        let worker = std::thread::spawn(move || {
+            let mut substrate = DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, supervisor);
+            let mut observing = DeviceObservingTx {
+                inner: &mut substrate,
+                lifecycle_tx: &lifecycle_tx,
+                publication_wait_probe: Some(probe_tx),
+            };
+            let device = observing
+                .spawn_local(SpawnOptions::default())
+                .expect("device publishes");
+            (device, lifecycle_tx)
+        });
+        let device_pid = probe_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("device reservation");
+        assert!(vm.quiesce(), "wake the scheduler for device publication");
+        let (_device, lifecycle_tx) = worker.join().expect("device publication completes");
+        park_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("scheduler parks after publication");
+        vm.node()
+            .send_blocking(device_pid.clone(), Atom::known("device_message"))
+            .expect("device message admitted");
+        let (received_pid, _) = runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_millis(500), device_msg_rx.recv()).await
+            })
+            .expect("bounded device detach completes before idle backstop")
+            .expect("device message delivered");
+        assert_eq!(received_pid, device_pid);
+        drop(vm);
+        drop(lifecycle_tx);
     }
 
     #[test]

@@ -603,7 +603,7 @@ impl SchedulerRuntime {
         .expect("injected scheduler runtime starts")
     }
 
-    fn try_spawn_inner_with_idle_park<E, F>(
+    pub(crate) fn try_spawn_inner_with_idle_park<E, F>(
         schedulers: Vec<Scheduler>,
         handle: tokio::runtime::Handle,
         mut owned_runtime: Option<tokio::runtime::Runtime>,
