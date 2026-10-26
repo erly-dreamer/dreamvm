@@ -692,12 +692,16 @@ impl Scenario {
     fn drive_until_query_waiting(&mut self, requester: &DreamPid) {
         for _ in 0..DRIVE_BUDGET {
             #[cfg(feature = "test-observability")]
-            let parked =
-                self.schedulers[CALLER_HOME].test_at_process_info_receive_boundary(requester);
+            let parked = self.schedulers[CALLER_HOME]
+                .test_at_process_info_receive_boundary(requester)
+                || self.schedulers[CALLER_HOME]
+                    .test_at_process_info_owner_query_boundary(requester);
             #[cfg(not(feature = "test-observability"))]
             let parked = self.schedulers[CALLER_HOME].test_with_resident(requester, |process| {
-                process.status == ProcessStatus::Waiting
-                    && process.pending_trap.is_none()
+                matches!(
+                    process.status,
+                    ProcessStatus::Waiting | ProcessStatus::TrapWaiting
+                ) && process.pending_trap.is_none()
                     && !process.has_staged_arrival()
                     && process.pending_signal_len() == 0
                     && !process.inbox.has_unscanned_message()
@@ -960,6 +964,12 @@ impl Value {
 
     fn tuple(fields: Vec<Self>) -> Self {
         Self::Tuple(fields)
+    }
+
+    fn list(values: Vec<Self>) -> Self {
+        values.into_iter().rev().fold(Self::Nil, |tail, head| {
+            Self::Cons(Box::new(head), Box::new(tail))
+        })
     }
 }
 
@@ -1327,7 +1337,7 @@ fn foreign_process_info_helper_survives_requested_major_gc_while_parked() {
         vec![
             EtfTerm::Pid(observer.to_erly()),
             EtfTerm::Pid(target.to_erly()),
-            atom("message_queue_len"),
+            atom_list(&["message_queue_len", "messages"]),
         ],
     );
     scenario.drive_until_query_waiting(&requester);
@@ -1371,7 +1381,10 @@ fn foreign_process_info_helper_survives_requested_major_gc_while_parked() {
     assert_eq!(exits.value(&requester), exits.value(&observer));
     let reply = envelope_fields(exits.value(&requester), "process_info_reply", 4);
     assert_eq!(reply[2], Value::Pid(target));
-    assert_empty_message_queue_snapshot(&reply[3]);
+    let rows = proper_list(&reply[3]);
+    assert_eq!(rows.len(), 2);
+    assert_empty_message_queue_snapshot(rows[0]);
+    assert_eq!(*process_info_row_value(rows[1], "messages"), Value::Nil);
     assert!(!scenario.schedulers[CALLER_HOME].test_contains_resident(&requester));
 }
 
@@ -1543,7 +1556,10 @@ fn trapped_abnormal_exit_preserves_foreign_query_receive() {
     let requester = scenario.spawn_fixture(
         CALLER_HOME,
         "probe_trapped_exit",
-        vec![EtfTerm::Pid(target.to_erly()), atom("message_queue_len")],
+        vec![
+            EtfTerm::Pid(target.to_erly()),
+            atom_list(&["message_queue_len", "messages"]),
+        ],
     );
     scenario.drive_until_query_waiting(&requester);
     scenario.schedulers[CALLER_HOME]
@@ -1571,7 +1587,10 @@ fn trapped_abnormal_exit_preserves_foreign_query_receive() {
     assert_eq!(
         exits.value(&requester),
         &Value::tuple(vec![
-            Value::tuple(vec![Value::atom("message_queue_len"), Value::Small(0)]),
+            Value::list(vec![
+                Value::tuple(vec![Value::atom("message_queue_len"), Value::Small(0)]),
+                Value::tuple(vec![Value::atom("messages"), Value::Nil]),
+            ]),
             Value::tuple(vec![
                 Value::atom("EXIT"),
                 Value::Pid(target.clone()),
@@ -1593,7 +1612,10 @@ fn fatal_exit_retires_foreign_query_receive() {
     let requester = scenario.spawn_fixture(
         CALLER_HOME,
         "probe_tail",
-        vec![EtfTerm::Pid(target.to_erly()), atom("message_queue_len")],
+        vec![
+            EtfTerm::Pid(target.to_erly()),
+            atom_list(&["message_queue_len", "messages"]),
+        ],
     );
     scenario.drive_until_query_waiting(&requester);
 
@@ -1794,7 +1816,14 @@ fn process_info_contract_matches_pinned_otp(function: &str) {
         "{{module,{FIXTURE}}} = code:load_abs(\"{}\"), io:format(\"~w~n\", [{FIXTURE}:{function}()]), halt().",
         fixture.display(),
     );
-    let output = std::process::Command::new(otp.executable("erl").expect("pinned erl executable"))
+    let mut oracle =
+        std::process::Command::new(otp.executable("erl").expect("pinned erl executable"));
+    if function == "foreign_query_contract" {
+        // One physical owner makes the target lock available while the real
+        // caller measures its positive-budget direct-query receipt.
+        oracle.args(["+S", "1:1"]);
+    }
+    let output = oracle
         .args(["-noshell", "-eval", &eval])
         .output()
         .expect("run self-query oracle");
@@ -2292,7 +2321,7 @@ fn process_info_promotion_refusal_retains_exact_request_and_source() {
         vec![
             EtfTerm::Pid(observer.to_erly()),
             EtfTerm::Pid(target.to_erly()),
-            atom_list(&["heap_size", "reductions", "message_queue_len"]),
+            atom_list(&["heap_size", "reductions", "message_queue_len", "messages"]),
         ],
     );
     scenario.drive_until_query_waiting(&requester);
@@ -2313,7 +2342,7 @@ fn process_info_promotion_refusal_retains_exact_request_and_source() {
         vec![
             EtfTerm::Pid(second_observer.to_erly()),
             EtfTerm::Pid(target.to_erly()),
-            atom_list(&["message_queue_len", "status"]),
+            atom_list(&["message_queue_len", "status", "messages"]),
         ],
     );
     scenario.drive_until_query_waiting(&second_requester);
@@ -2457,7 +2486,7 @@ fn process_info_promotion_refusal_retains_exact_request_and_source() {
     assert_eq!(exits.value(&requester), exits.value(&observer));
     let reply = envelope_fields(exits.value(&requester), "process_info_reply", 4);
     let rows = proper_list(&reply[3]);
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 4);
     assert_eq!(
         *process_info_row_value(rows[0], "heap_size"),
         Value::Small(original_heap.unwrap().0 as i64)
@@ -2479,7 +2508,7 @@ fn process_info_promotion_refusal_retains_exact_request_and_source() {
     assert_eq!(second_reply[1], Value::Pid(second_requester));
     assert_eq!(second_reply[2], Value::Pid(target.clone()));
     let second_rows = proper_list(&second_reply[3]);
-    assert_eq!(second_rows.len(), 2);
+    assert_eq!(second_rows.len(), 3);
     assert_eq!(
         *process_info_row_value(second_rows[0], "message_queue_len"),
         Value::Small(0),
@@ -2488,6 +2517,11 @@ fn process_info_promotion_refusal_retains_exact_request_and_source() {
     assert_eq!(
         *process_info_row_value(second_rows[1], "status"),
         Value::atom("waiting")
+    );
+    assert_eq!(*process_info_row_value(rows[3], "messages"), Value::Nil);
+    assert_eq!(
+        *process_info_row_value(second_rows[2], "messages"),
+        Value::Nil
     );
     assert_eq!(exits.value(&target), &Value::atom("ok"));
     assert!(!scenario.schedulers[TARGET_HOME].test_contains_resident(&target));
@@ -2498,4 +2532,316 @@ fn process_info_promotion_refusal_retains_exact_request_and_source() {
         None,
         "the target's exact normal terminal retires every pending request owner"
     );
+}
+
+/// The source fixture also remains the pinned-OTP oracle for caller item
+/// deduplication, empty lists and non-tail foreign return charging.
+#[test]
+fn no_force_foreign_process_info_receipts_match_pinned_otp() {
+    process_info_contract_matches_pinned_otp("foreign_query_contract");
+}
+
+#[test]
+fn no_force_pending_process_info_initial_call_matches_pinned_otp() {
+    process_info_contract_matches_pinned_otp("pending_initial_call_contract");
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn no_force_foreign_process_info_reads_offline_never_run_target_at_zero() {
+    let mut scenario = Scenario::new();
+    let target = scenario.spawn_fixture_with_opts(
+        TARGET_HOME,
+        "await_one",
+        vec![],
+        SpawnOpts {
+            scheduler_binding: core::num::NonZeroUsize::new(2),
+            ..SpawnOpts::default()
+        },
+    );
+    scenario.schedulers[CALLER_HOME]
+        .vm_registries()
+        .online_schedulers
+        .store(1, Ordering::Relaxed);
+    let requester = scenario.spawn_fixture(
+        CALLER_HOME,
+        "probe_tail",
+        vec![EtfTerm::Pid(target.to_erly()), atom("reductions")],
+    );
+    scenario.drive_until_query_waiting(&requester);
+    assert!(scenario.schedulers[CALLER_HOME].test_at_process_info_owner_query_boundary(&requester));
+    assert_eq!(
+        scenario.schedulers[TARGET_HOME].test_with_resident(&target, |process| (
+            process.reductions,
+            process.pending_signal_len()
+        )),
+        Some((0, 0))
+    );
+    let _ = scenario.schedulers[TARGET_HOME].run_one();
+    let exits = scenario.drive_home_until_exits(CALLER_HOME, std::slice::from_ref(&requester));
+    assert_eq!(
+        exits.value(&requester),
+        &Value::tuple(vec![Value::atom("reductions"), Value::Small(0)])
+    );
+    assert_eq!(
+        scenario.schedulers[TARGET_HOME].test_with_resident(&target, |process| (
+            process.reductions,
+            process.pending_signal_len()
+        )),
+        Some((0, 0)),
+        "the query neither executes the offline target nor adds its own signal unit"
+    );
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn no_force_foreign_process_info_pending_arrival_uses_original_counted_signal() {
+    let mut scenario = Scenario::new();
+    let target = scenario.spawn_fixture_with_opts(
+        TARGET_HOME,
+        "await_one",
+        vec![],
+        SpawnOpts {
+            scheduler_binding: core::num::NonZeroUsize::new(2),
+            ..SpawnOpts::default()
+        },
+    );
+    scenario.schedulers[CALLER_HOME]
+        .vm_registries()
+        .online_schedulers
+        .store(1, Ordering::Relaxed);
+    let sender = scenario.spawn_fixture(
+        CALLER_HOME,
+        "marker",
+        vec![
+            EtfTerm::Pid(target.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
+            atom("queued"),
+        ],
+    );
+    scenario.drive_home_until_exits(CALLER_HOME, std::slice::from_ref(&sender));
+    assert_eq!(
+        scenario.schedulers[TARGET_HOME].test_with_resident(&target, |process| (
+            process.reductions,
+            process.inbox.message_len(),
+            process
+                .generation_claim()
+                .is_some_and(|claim| claim.has_staged_arrival()),
+        )),
+        Some((0, 0, true)),
+        "the ordinary arrival is still unclaimed shared ingress"
+    );
+    let requester = scenario.spawn_fixture(
+        CALLER_HOME,
+        "probe_tail",
+        vec![
+            EtfTerm::Pid(target.to_erly()),
+            atom_list(&["reductions", "message_queue_len"]),
+        ],
+    );
+    scenario.drive_until_query_waiting(&requester);
+    assert!(scenario.schedulers[CALLER_HOME].test_at_process_info_owner_query_boundary(&requester));
+    let _ = scenario.schedulers[TARGET_HOME].run_one();
+    for _ in 0..DRIVE_BUDGET {
+        if scenario.schedulers[CALLER_HOME].test_at_process_info_receive_boundary(&requester) {
+            break;
+        }
+        let _ = scenario.schedulers[CALLER_HOME].run_one();
+    }
+    assert!(
+        scenario.schedulers[CALLER_HOME].test_at_process_info_receive_boundary(&requester),
+        "an ordinary queued arrival rejects the shortcut and enters the original await_result"
+    );
+    let exits = scenario.drive_until_exits(std::slice::from_ref(&requester));
+    assert_eq!(
+        exits.value(&requester),
+        &Value::list(vec![
+            Value::tuple(vec![Value::atom("reductions"), Value::Small(1)]),
+            Value::tuple(vec![Value::atom("message_queue_len"), Value::Small(1)]),
+        ])
+    );
+    assert_eq!(
+        scenario.schedulers[TARGET_HOME].test_with_resident(&target, |process| (
+            process.reductions,
+            process.inbox.message_len()
+        )),
+        Some((1, 1)),
+        "offline signal service counts the real query and leaves ordinary mail unread"
+    );
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn no_force_foreign_process_info_keeps_old_inner_mail_and_frozen_reply_on_refusal() {
+    let mut scenario = Scenario::new();
+    let target = scenario.spawn_sensitive_target();
+    let before = scenario.schedulers[TARGET_HOME]
+        .test_with_resident(&target, |process| {
+            (
+                process.reductions,
+                process.inbox.message_len(),
+                process.inbox.inner_message_count(),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        (before.1, before.2),
+        (1, 1),
+        "the original target has fetched its unmatched inner message"
+    );
+    let requester = scenario.spawn_fixture(
+        CALLER_HOME,
+        "probe_tail",
+        vec![EtfTerm::Pid(target.to_erly()), atom("reductions")],
+    );
+    scenario.drive_until_query_waiting(&requester);
+    assert!(scenario.schedulers[CALLER_HOME].test_at_process_info_owner_query_boundary(&requester));
+    let original_allowance = scenario.schedulers[CALLER_HOME]
+        .test_process_info_probe_allowance(&requester)
+        .unwrap();
+    assert!(original_allowance.1);
+    let _ = scenario.schedulers[TARGET_HOME].run_one();
+    scenario.schedulers[CALLER_HOME].test_refuse_process_info_probe_install_once();
+    let _ = scenario.schedulers[CALLER_HOME].run_one();
+    let (frozen, allowance, open) = scenario.schedulers[CALLER_HOME]
+        .test_process_info_probe_frozen_result(&requester)
+        .expect("the refused original result stays in its materialization purpose");
+    assert_eq!(
+        (allowance, open),
+        original_allowance,
+        "private owner service and refusal cannot refill or debit the caller's logical allowance"
+    );
+    assert_eq!(
+        decode_owned(frozen.clone()),
+        Value::tuple(vec![
+            Value::atom("reductions"),
+            Value::Small(before.0 as i64)
+        ])
+    );
+    assert_eq!(
+        scenario.schedulers[TARGET_HOME].test_with_resident(&target, |process| (
+            process.reductions,
+            process.inbox.message_len(),
+            process.inbox.inner_message_count(),
+        )),
+        Some(before),
+        "old inner mail alone neither forces a counted signal nor advances target bytecode"
+    );
+    // Change the actual target after its successful snapshot. Caller retry must
+    // install that same detached value even when no target remains to query.
+    scenario.schedulers[TARGET_HOME].terminate_process(&target, dreamvm_process::ExitReason::Kill);
+    scenario.drive_until_absent(TARGET_HOME, &target);
+    let retained = scenario.schedulers[CALLER_HOME]
+        .test_process_info_probe_frozen_result(&requester)
+        .unwrap();
+    assert!(frozen.has_same_retained_root(&retained.0));
+    assert_eq!(
+        (retained.1, retained.2),
+        (allowance, true),
+        "unrelated target retirement cannot refill or debit the stopped caller"
+    );
+    let exits = scenario.drive_home_until_exits(CALLER_HOME, std::slice::from_ref(&requester));
+    assert_eq!(exits.value(&requester), &decode_owned(frozen));
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn no_force_foreign_process_info_retires_late_completion_for_dead_caller() {
+    let mut scenario = Scenario::new();
+    let target = scenario.spawn_target();
+    let before = scenario.schedulers[TARGET_HOME]
+        .test_with_resident(&target, |process| process.reductions)
+        .unwrap();
+    let requester = scenario.spawn_fixture(
+        CALLER_HOME,
+        "probe_tail",
+        vec![EtfTerm::Pid(target.to_erly()), atom("reductions")],
+    );
+    scenario.drive_until_query_waiting(&requester);
+    assert!(scenario.schedulers[CALLER_HOME].test_at_process_info_owner_query_boundary(&requester));
+    scenario.schedulers[CALLER_HOME]
+        .terminate_process(&requester, dreamvm_process::ExitReason::Kill);
+    scenario.drive_until_absent(CALLER_HOME, &requester);
+    let _ = scenario.schedulers[TARGET_HOME].run_one();
+    scenario.settle(8);
+    assert!(!scenario.schedulers[CALLER_HOME].test_contains_resident(&requester));
+    assert_eq!(
+        scenario.schedulers[TARGET_HOME].test_with_resident(&target, |process| (
+            process.reductions,
+            process.pending_introspect_is_empty(),
+            process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::ResidentIntrospectSource),
+        )),
+        Some((before, true, 0)),
+        "a rejected private reply creates no target signal or resident source owner"
+    );
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn no_force_foreign_process_info_retired_owner_query_returns_to_original_signal() {
+    let mut scenario = Scenario::new();
+    let target = scenario.spawn_fixture_with_opts(
+        TARGET_HOME,
+        "await_one",
+        vec![],
+        SpawnOpts {
+            scheduler_binding: core::num::NonZeroUsize::new(2),
+            ..SpawnOpts::default()
+        },
+    );
+    scenario.schedulers[CALLER_HOME]
+        .vm_registries()
+        .online_schedulers
+        .store(1, Ordering::Relaxed);
+    let requester = scenario.spawn_fixture(
+        CALLER_HOME,
+        "probe_tail",
+        vec![EtfTerm::Pid(target.to_erly()), atom("reductions")],
+    );
+    scenario.drive_until_query_waiting(&requester);
+    assert!(scenario.schedulers[CALLER_HOME].test_at_process_info_owner_query_boundary(&requester));
+    assert!(
+        scenario.schedulers[TARGET_HOME].test_discard_process_info_probe_query(),
+        "the actual queued input retires before any target loan"
+    );
+    for _ in 0..DRIVE_BUDGET {
+        if scenario.schedulers[CALLER_HOME].test_at_process_info_receive_boundary(&requester) {
+            break;
+        }
+        let _ = scenario.schedulers[CALLER_HOME].run_one();
+    }
+    assert!(
+        scenario.schedulers[CALLER_HOME].test_at_process_info_receive_boundary(&requester),
+        "retired query custody wakes the original caller into the real ordered fallback"
+    );
+    let exits = scenario.drive_until_exits(std::slice::from_ref(&requester));
+    assert_eq!(
+        exits.value(&requester),
+        &Value::tuple(vec![Value::atom("reductions"), Value::Small(1)])
+    );
+    assert_eq!(
+        scenario.schedulers[TARGET_HOME].test_with_resident(&target, |process| process.reductions),
+        Some(1),
+        "only the fallback's real introspection signal is charged"
+    );
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn no_force_foreign_process_info_target_retirement_before_owner_loan_is_undefined() {
+    let mut scenario = Scenario::new();
+    let target = scenario.spawn_target();
+    let requester = scenario.spawn_fixture(
+        CALLER_HOME,
+        "probe_tail",
+        vec![EtfTerm::Pid(target.to_erly()), atom("reductions")],
+    );
+    scenario.drive_until_query_waiting(&requester);
+    assert!(scenario.schedulers[CALLER_HOME].test_at_process_info_owner_query_boundary(&requester));
+    scenario.schedulers[TARGET_HOME].terminate_process(&target, dreamvm_process::ExitReason::Kill);
+    scenario.drive_until_absent(TARGET_HOME, &target);
+    let exits = scenario.drive_until_exits(std::slice::from_ref(&requester));
+    assert_eq!(exits.value(&requester), &Value::atom("undefined"));
 }

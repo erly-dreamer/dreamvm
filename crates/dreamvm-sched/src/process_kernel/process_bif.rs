@@ -273,6 +273,7 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
     Continue,
     CallbackApply(dreamvm_process::SelectedProcessApply),
     NameRegistry(crate::task::PendingResidentNameRegistry),
+    ProcessInfoProbe(crate::process_info_probe::PendingResidentProcessInfoProbe),
     LocalSpawn(crate::task::PendingResidentLocalSpawn),
     NativeSpawn(crate::selected_native_spawn::PendingResidentNativeSpawn),
     TraceDelivered(crate::io::SelectedTraceDeliveredStartBatch),

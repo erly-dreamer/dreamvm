@@ -127,6 +127,8 @@ mod offline_evacuation;
 mod port_home_operation;
 #[cfg(feature = "beam")]
 mod primitive_port_connect;
+#[cfg(feature = "beam")]
+mod process_info_probe;
 mod process_kernel;
 
 /// Run the private fixed-work alias-reply lookup comparison.

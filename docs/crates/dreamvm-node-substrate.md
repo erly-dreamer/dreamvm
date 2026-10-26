@@ -101,6 +101,17 @@ the selected arrival owner; this protocol owns no allocator accounting store.
 The selected three-element allocator queries admit their complete batch before
 publication and await each home's receipt through the ordinary trap boundary.
 
+No-force process-info carries atom-only item metadata through the fixed-home
+query lane. Its generation-bound completion returns through the original
+caller's resident control ingress, not its mailbox. The target owner returns a
+frozen detached result or asks the original invocation to use ordered signal
+transport. A moved or unavailable fixed home cannot report false absence or
+leave an admitted caller waiting on a dropped query. Completion consumption
+rechecks the caller's current home and forwards through the existing HostOp
+router. Moving and refused forwarding retain the exact reply in the trusted
+HostOp FIFO, including an already frozen result. This internal protocol
+adds no application query API or process owner.
+
 Distributed-spawn connection binding uses the existing process-target query
 lane. The exact requester owner validates the original request reference and
 connection epoch; a primary distribution driver never reads a sibling's

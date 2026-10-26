@@ -101,7 +101,18 @@ able to observe work it has already performed without waiting for a context
 switch. Positive-budget collection, materialization and required signal Service
 retain the same allowance. Each scheduler return publishes only newly completed
 ordinary work, and running observations add only the suffix not yet published.
-Parked and foreign observations use the original Process tally. Explicit yield,
+Parked and foreign observations use the original Process tally. A no-force
+foreign process-info query first asks the actual stopped owner, without draining
+its target prefix or charging a target signal. Its private caller wait retains
+the original allowance. A successful detached snapshot debits the caller once
+for the validated item count plus OTP's requested collection fees, clamped to
+that allowance. Physical plan construction and result import add no item fee.
+Duplicate atom items retain the lexical deduplication rule. Missing
+targets return before that debit. Busy or queued targets keep the real ordered
+signal and loaded receive helper, including their ordinary costs. These paths
+follow pinned OTP `erl_bif_info.c::process_info_bif` and
+`erl_process.c::erts_try_lock_sig_free_proc`.
+Explicit yield,
 budget exhaustion, actual receive or asynchronous trap wait, suspension and
 terminal completion close the turn; a retained collection completion cannot open one.
 

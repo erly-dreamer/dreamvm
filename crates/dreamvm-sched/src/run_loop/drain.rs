@@ -4803,6 +4803,9 @@ impl Scheduler {
 
     fn apply_substrate_query(&mut self, query: SubstrateQuery) {
         match query {
+            SubstrateQuery::ProcessInfoProbe(request) => {
+                self.kernel.complete_process_info_probe(request, &self.env.bifs.process_bif_table, Some(&self.io.port_table));
+            }
             SubstrateQuery::BindDistSpawnConnection {
                 requester,
                 request_ref,
@@ -8916,6 +8919,12 @@ impl Scheduler {
                     dreamvm_node_substrate::ResidentHostOp::PortNameCompleted(completion) => {
                         self.kernel
                             .accept_port_name_completion(subject, generation, completion);
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::ProcessInfoProbeCompleted(completion) => {
+                        if self.kernel.accept_process_info_probe_completion(subject, generation, completion) {
+                            self.arm_selected_native_continuation_retry();
+                        }
                         return;
                     }
                     dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(completion) => {

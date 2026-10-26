@@ -39,7 +39,7 @@
 %% scheduler and pass its pid as ReadyTo or ReplyTo; its exit value is the first
 %% message it receives.
 -module(process_info_selected_transport).
--export([target/1, marker/3, marker_then_stop/3, probe/3, probe_tail/2, display_tail/1, probe_trapped_exit/2, self_status/1, self_query_contract/0, self_query_receive_probe/0, populated_query_contract/0,
+-export([pending_initial_call_contract/0, foreign_query_contract/0, probe_receipt/2, target/1, marker/3, marker_then_stop/3, probe/3, probe_tail/2, display_tail/1, probe_trapped_exit/2, self_status/1, self_query_contract/0, self_query_receive_probe/0, populated_query_contract/0,
          probe_with_prequeued_marker/4, killer/2,
          request_then_kill/3, kill_then_request/3, hibernated_target/1,
          hibernated_target_resume/1, suspend_then_probe/3,
@@ -716,3 +716,28 @@ snapshot_capture_backtrace(Backtrace) ->
          <<"process_info_selected_transport:snapshot_capture_5/2">>,
          <<"process_info_selected_transport:snapshot_capture_6/2">>,
          <<"process_info_selected_transport:snapshot_capture_7/2">>]).
+
+%% No-force foreign reads keep the caller's ordinary item receipt, including
+%% duplicate atom keys and an empty item list. The child's own tally is not a
+%% caller-cost oracle; the deterministic offline-home test checks its zero.
+foreign_query_contract() ->
+    Target = spawn(?MODULE, await_one, []),
+    {[{reductions, R}, {reductions, R}], ItemCost} =
+        probe_receipt(Target, [reductions, reductions]),
+    {[], EmptyCost} = probe_receipt(Target, []),
+    Target ! stop,
+    {ItemCost, EmptyCost}.
+
+probe_receipt(Target, Items) ->
+    {reductions, Before} = erlang:process_info(self(), reductions),
+    Result = erlang:process_info(Target, Items),
+    {reductions, After} = erlang:process_info(self(), reductions),
+    {Result, After - Before}.
+
+%% A fresh child still owns a pending birth when its parent asks immediately.
+%% The scheduler control checks this boundary before consuming the real fallback.
+pending_initial_call_contract() ->
+    Target = spawn(?MODULE, await_one, []),
+    Result = erlang:process_info(Target, initial_call),
+    Target ! stop,
+    Result.

@@ -472,6 +472,89 @@ impl ProcessKernel {
         self.test_receive_boundary(pid, "erts_internal", "await_result", 1, true)
     }
 
+    /// Observe only the original source-free owner query while it awaits its
+    /// captured completion. A genuine trap or receive helper cannot satisfy it.
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn test_at_process_info_owner_query_boundary(&self, pid: &DreamPid) -> bool {
+        self.with_resident(pid, |process| process.status == ProcessStatus::TrapWaiting && process.pending_trap.is_none()) == Some(true)
+            && self.with_beam_task(pid, |task| {
+                matches!(task.pending_resident_materialization.as_ref(),
+                    Some(crate::task::PendingResidentMaterialization::ProcessInfoProbe(pending))
+                        if pending.validates(&task.interp) && matches!(pending.phase, crate::process_info_probe::ProcessInfoProbePhase::Running))
+                    && task.reduction_accounting.open
+            }) == Some(true)
+    }
+
+    /// Discard one original queued probe as fixed-home receiver retirement
+    /// would. Keep every unrelated query on its original local lane.
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn test_discard_process_info_probe_query(&mut self) -> bool {
+        let mut discarded = false;
+        for query in self.take_queries() {
+            if !discarded
+                && matches!(
+                    &query,
+                    dreamvm_node_substrate::SubstrateQuery::ProcessInfoProbe(_)
+                )
+            {
+                drop(query);
+                discarded = true;
+            } else if let Err(rejected) = self.query_tx.send(query) {
+                drop(rejected);
+            }
+        }
+        discarded
+    }
+
+    /// Read only the original private query's remaining logical allowance.
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn test_process_info_probe_allowance(&self, pid: &DreamPid) -> Option<(i64, bool)> {
+        self.with_beam_task(pid, |task| {
+            matches!(
+                task.pending_resident_materialization.as_ref(),
+                Some(crate::task::PendingResidentMaterialization::ProcessInfoProbe(_))
+            )
+            .then_some((
+                i64::from(task.interp.fcalls),
+                task.reduction_accounting.open,
+            ))
+        })
+        .flatten()
+    }
+
+    /// Read the actual frozen reply and retained allowance without advancing it.
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    pub(crate) fn test_process_info_probe_frozen_result(
+        &self,
+        pid: &DreamPid,
+    ) -> Option<(dreamvm_term::OwnedTerm, i64, bool)> {
+        self.with_beam_task(pid, |task| {
+            let Some(crate::task::PendingResidentMaterialization::ProcessInfoProbe(pending)) =
+                task.pending_resident_materialization.as_ref()
+            else {
+                return None;
+            };
+            let crate::process_info_probe::ProcessInfoProbePhase::Completed(completion) =
+                &pending.phase
+            else {
+                return None;
+            };
+            let dreamvm_node_substrate::process_info_probe::ProcessInfoProbeResult::Ready {
+                owned: Some(owned),
+                ..
+            } = &completion.result
+            else {
+                return None;
+            };
+            Some((
+                owned.first()?.clone(),
+                i64::from(task.interp.fcalls),
+                task.reduction_accounting.open,
+            ))
+        })
+        .flatten()
+    }
+
     #[cfg(all(feature = "beam", feature = "test-observability"))]
     fn test_receive_boundary(
         &self,

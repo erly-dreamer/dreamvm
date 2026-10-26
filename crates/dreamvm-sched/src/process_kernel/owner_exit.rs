@@ -5740,6 +5740,7 @@ impl PreparedResidentTerminal {
                             | crate::task::PendingResidentMaterialization::ExceptionFrom(_)
                             | crate::task::PendingResidentMaterialization::Send(_)
                             | crate::task::PendingResidentMaterialization::NameRegistry(_)
+                            | crate::task::PendingResidentMaterialization::ProcessInfoProbe(_)
                             | crate::task::PendingResidentMaterialization::RootlessTrace(_)
                             | crate::task::PendingResidentMaterialization::LocalSpawn(_)
                             | crate::task::PendingResidentMaterialization::NativeSpawn(_)
@@ -6161,6 +6162,9 @@ pub(crate) fn finish_prepared_resident_close(
                 }
             }
             crate::task::PendingResidentMaterialization::NameRegistry(pending) => {
+                retain_first_panic(pending.retire(), &mut first)
+            }
+            crate::task::PendingResidentMaterialization::ProcessInfoProbe(pending) => {
                 retain_first_panic(pending.retire(), &mut first)
             }
             crate::task::PendingResidentMaterialization::RootlessTrace(pending) => {

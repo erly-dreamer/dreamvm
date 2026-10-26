@@ -11,6 +11,8 @@ mod port;
 #[cfg(feature = "beam")]
 mod process_bif;
 #[cfg(feature = "beam")]
+mod process_info;
+#[cfg(feature = "beam")]
 mod resident_bif;
 #[cfg(feature = "beam")]
 mod send;

@@ -10,6 +10,8 @@ mod owner_transfer;
 #[cfg(feature = "beam")]
 mod parked;
 mod port;
+#[cfg(feature = "beam")]
+mod process_info;
 mod publish;
 mod residents;
 mod rust_host;

@@ -2678,6 +2678,10 @@ pub enum ResidentHostOp {
     #[doc(hidden)]
     #[cfg(feature = "beam")]
     PortHomeCompleted(crate::selected_port_home::SelectedPortHomeCompletion),
+    /// Complete one original generation-qualified process-info probe.
+    #[doc(hidden)]
+    #[cfg(feature = "beam")]
+    ProcessInfoProbeCompleted(crate::process_info_probe::ProcessInfoProbeCompletion),
     /// Original generation/IP-qualified selected name result.
     #[doc(hidden)]
     #[cfg(feature = "beam")]
@@ -2942,6 +2946,13 @@ impl ResidentHostOp {
                 panic!("Port name completion requires its original name terminal")
             }
             #[cfg(feature = "beam")]
+            Self::ProcessInfoProbeCompleted(completion) => {
+                if let Err(incident) = completion.retire() {
+                    retire_primitive_connect_incident(incident);
+                }
+                panic!("process-info probe completion requires its original task terminal")
+            }
+            #[cfg(feature = "beam")]
             Self::PortHomeCompleted(completion) => {
                 if let Err(incident) = completion.retire() {
                     retire_primitive_connect_incident(incident);
@@ -3096,6 +3107,12 @@ impl ResidentHostOp {
             Self::NativeChildReady { .. } => {}
             #[cfg(feature = "beam")]
             Self::PortNameCompleted(completion) => {
+                if let Err(incident) = completion.retire() {
+                    retire_primitive_connect_incident(incident);
+                }
+            }
+            #[cfg(feature = "beam")]
+            Self::ProcessInfoProbeCompleted(completion) => {
                 if let Err(incident) = completion.retire() {
                     retire_primitive_connect_incident(incident);
                 }

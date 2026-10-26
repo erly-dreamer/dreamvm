@@ -125,6 +125,9 @@ pub use process_apply::{
 pub use process_request::{
     ProcessRequest, ProcessRequestAck, ProcessRequestControl, ProcessRequestStorage,
 };
+#[cfg(feature = "beam")]
+#[doc(hidden)]
+pub mod process_info_probe;
 mod query;
 #[doc(hidden)]
 #[cfg(feature = "beam")]

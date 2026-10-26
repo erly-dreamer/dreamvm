@@ -824,6 +824,10 @@ pub struct ProcessKillEntry {
 // refusal after that admission.
 #[allow(clippy::large_enum_variant)]
 pub enum SubstrateQuery {
+    /// Probe one stopped process at its captured owner without admitting a signal.
+    #[doc(hidden)]
+    #[cfg(feature = "beam")]
+    ProcessInfoProbe(crate::process_info_probe::ProcessInfoProbeRequest),
     /// Bind one original distributed-spawn reference on its requester owner.
     #[doc(hidden)]
     BindDistSpawnConnection {
@@ -1089,6 +1093,10 @@ impl SubstrateQuery {
     #[must_use]
     pub fn process_target(&self) -> Option<&DreamPid> {
         match self {
+            // This request already names its fixed home. A moving owner must
+            // answer NeedSignal rather than dropping an admitted caller wait.
+            #[cfg(feature = "beam")]
+            Self::ProcessInfoProbe(_) => None,
             Self::BindDistSpawnConnection { requester, .. } => Some(requester),
             Self::RustlerNifSend { caller, .. } => Some(caller),
             Self::IsProcessAlive { pid, .. }

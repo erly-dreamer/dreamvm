@@ -373,6 +373,12 @@ enum PendingResidentMaterializationAttempt {
     ClassicBirthPostlease(crate::task::PendingResidentClassicBirth),
     NativeSpawnPostlease(crate::selected_native_spawn::PendingResidentNativeSpawn),
     PortHomePostlease(crate::port_home_operation::PendingResidentPortHome),
+    ProcessInfoProbePostlease(crate::process_info_probe::PendingResidentProcessInfoProbe),
+    ProcessInfoProbeSignalYield,
+    ProcessInfoProbeFatal {
+        pending: crate::process_info_probe::PendingResidentProcessInfoProbe,
+        failure: dreamvm_interp::ResidentStatelessBifFailure,
+    },
     PrimitiveConnectPostlease(crate::primitive_port_connect::PendingResidentPrimitivePortConnect),
     ClassicDatagramPostlease(crate::classic_datagram::PendingResidentClassicDatagram),
     ClassicDatagramSendPostlease(crate::task::PendingResidentSend),
@@ -3178,6 +3184,23 @@ fn settle_running_non_send_materialization<'scope>(
                         InterpError::SelectedTracePatternSourceFailed(failure),
                     )
                 }
+            }
+        }
+        PendingResidentMaterialization::ProcessInfoProbe(mut pending) => {
+            use crate::process_kernel::RunningSelectedProcessBifSettlement as Settlement;
+            use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+            match active_kernel.settle_running_process_info_probe(
+                task, heap_scope, &slot.env.bifs.process_bif_table, &mut pending,
+            ) {
+                Ok(None) => PendingResidentMaterializationAttempt::ProcessInfoProbePostlease(pending),
+                Ok(Some(Settlement::Continue)) => PendingResidentMaterializationAttempt::Installed,
+                Ok(Some(Settlement::DirectProcessBifYield { .. })) => PendingResidentMaterializationAttempt::ProcessInfoProbeSignalYield,
+                Ok(Some(Settlement::PostpublicationIncident(containment))) => PendingResidentMaterializationAttempt::SpawnPostpublication(containment),
+                Ok(Some(_)) => unreachable!("a probe has only the original direct or signaled terminal"),
+                Err(Failure::HolderAllocation | Failure::DestinationReservation | Failure::RootInventory)
+                    if pending.call.is_some() => PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::ProcessInfoProbe(pending)),
+                Err(failure) => PendingResidentMaterializationAttempt::ProcessInfoProbeFatal { pending, failure },
             }
         }
         PendingResidentMaterialization::PortHome(pending) => {
@@ -6163,8 +6186,8 @@ impl Scheduler {
 
                     self.settle_selected_inet_control_quiescence();
                     // Serve purge live-frame scans for tasks parked in a trapping BIF before
-                    // polling trap completions. Ordinary cross-process introspection still
-                    // runs in the target's interpreter slot.
+                    // polling trap completions. Forced and busy-target introspection
+                    // retains its ordered target Service.
 
                     // Resume any process whose blocking-I/O BIF trap has completed: its
                     // driver task pushed the result, so write it into X[0] and unpark the
@@ -6382,6 +6405,8 @@ impl Scheduler {
             let selected_name_trace_callback = std::cell::RefCell::new(None);
             let selected_rootless_trace_callback = std::cell::RefCell::new(None);
             let selected_classic_birth_callback = std::cell::RefCell::new(None);
+            let selected_process_info_probe = std::cell::RefCell::new(None);
+            let selected_process_info_probe_retirement = std::cell::RefCell::new(None);
 
             let selected_system_task_containment = std::cell::RefCell::new(None);
 
@@ -7848,6 +7873,30 @@ impl Scheduler {
                                     process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
                                     selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Primitive(erl_pid.clone())));
                                     finish_slot!(RunResult::Waiting(erl_pid));
+                                }
+                                PendingResidentMaterializationAttempt::ProcessInfoProbePostlease(pending) => {
+                                    task.pending_resident_materialization.set(Some(PendingResidentMaterialization::ProcessInfoProbe(pending)));
+                                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                    selected_process_info_probe.replace(Some(erl_pid.clone()));
+                                    finish_slot!(RunResult::Waiting(erl_pid));
+                                }
+                                PendingResidentMaterializationAttempt::ProcessInfoProbeSignalYield => {
+                                    selected_turn_completion.set(crate::BeamTurnCompletion::ScheduleOut);
+                                    break (
+                                        Err(InterpError::Yielded { resume_ip: task.interp.ip }),
+                                        slot.take_default_message_wakes(), slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        resume_start.map(|_| operand_materialization_elapsed),
+                                    );
+                                }
+                                PendingResidentMaterializationAttempt::ProcessInfoProbeFatal { pending, failure } => {
+                                    selected_process_info_probe_retirement.replace(Some((erl_pid.clone(), pending)));
+                                    break (
+                                        Err(InterpError::StatelessBifDispatchFailed(failure)),
+                                        slot.take_default_message_wakes(), slot.take_default_signal_wakes(),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        resume_start.map(|_| operand_materialization_elapsed),
+                                    );
                                 }
                                 PendingResidentMaterializationAttempt::PortHomePostlease(pending) => {
                                     task.pending_resident_materialization.set(Some(
@@ -10059,6 +10108,12 @@ impl Scheduler {
                                 task.pending_resident_materialization.set(Some(PendingResidentMaterialization::LocalSpawn(pending)));
                                 selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
                                 finish_slot!(RunResult::Yielded(erl_pid));
+                            }
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::ProcessInfoProbe(pending)) => {
+                                task.pending_resident_materialization.set(Some(PendingResidentMaterialization::ProcessInfoProbe(pending)));
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_process_info_probe.replace(Some(erl_pid.clone()));
+                                finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::NameRegistry(pending)) => {
                                 task.pending_resident_materialization.set(Some(PendingResidentMaterialization::NameRegistry(pending)));
@@ -12738,6 +12793,15 @@ impl Scheduler {
 
             if let Some(pid) = selected_send_trace_callback.borrow_mut().take() {
                 self.drive_selected_send_trace_callback(&pid);
+            }
+
+            if let Some((pid, pending)) = selected_process_info_probe_retirement.borrow_mut().take()
+                && let Err(incident) = pending.retire()
+            {
+                self.terminate_process_immediately_with_incident(&pid, ExitReason::SystemLimit, incident);
+            }
+            if let Some(pid) = selected_process_info_probe.borrow_mut().take() {
+                self.kernel.advance_process_info_probe(&pid, &self.env.bifs.process_bif_table, &self.io.port_table);
             }
 
             if let Some(callback) = selected_classic_birth_callback.borrow_mut().take() {

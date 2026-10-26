@@ -306,6 +306,9 @@ impl ProcessKernel {
                 route.state(),
                 dreamvm_process::ResolvedPidRouteState::Moving { .. }
             ),
+            // The directory deliberately withholds an admissible route while
+            // its live arrival cell is Moving. That phase resolves as NotActive.
+            Err(dreamvm_process::PidMigrationError::NotActive) => true,
             Err(_) => false,
         }
     }

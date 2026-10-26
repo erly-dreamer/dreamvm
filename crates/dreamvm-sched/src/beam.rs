@@ -5555,6 +5555,43 @@ impl Scheduler {
         self.kernel.test_at_process_info_receive_boundary(pid)
     }
 
+    /// Observe the original private process-info owner wait and logical allowance.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_at_process_info_owner_query_boundary(&self, pid: &DreamPid) -> bool {
+        self.kernel.test_at_process_info_owner_query_boundary(pid)
+    }
+
+    /// Retire one queued process-info probe before its target owner can read it.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_discard_process_info_probe_query(&mut self) -> bool {
+        self.claim_test_resident_home();
+        self.kernel.test_discard_process_info_probe_query()
+    }
+
+    /// Observe only the original private process-info query's logical allowance.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_process_info_probe_allowance(&self, pid: &DreamPid) -> Option<(i64, bool)> {
+        self.kernel.test_process_info_probe_allowance(pid)
+    }
+
+    /// Observe the frozen process-info result, remaining allowance and open turn.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_process_info_probe_frozen_result(&self, pid: &DreamPid) -> Option<(OwnedTerm, i64, bool)> {
+        self.kernel.test_process_info_probe_frozen_result(pid)
+    }
+
+    /// Refuse one original frozen process-info result before caller installation.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_refuse_process_info_probe_install_once(&mut self) {
+        self.claim_test_resident_home();
+        ProcessKernel::test_refuse_process_info_probe_install_once();
+    }
+
     /// Observe only scalar heap state for one selected resident.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]

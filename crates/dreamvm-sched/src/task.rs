@@ -136,6 +136,7 @@ pub(crate) enum PendingResidentMaterialization {
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(PendingResidentCallTrace),
     NameRegistry(PendingResidentNameRegistry),
+    ProcessInfoProbe(crate::process_info_probe::PendingResidentProcessInfoProbe),
     RootlessTrace(crate::process_kernel::PendingSelectedRootlessTrace),
     FailedNativeBuild(PendingNativeBuildRetirement),
     FiberEval(PendingResidentFiberEval),
@@ -5208,6 +5209,7 @@ pub(crate) enum PendingResidentMaterializationFlight {
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(PendingResidentCallTrace),
     NameRegistry(PendingResidentNameRegistryFlight),
+    ProcessInfoProbe(crate::process_info_probe::PendingResidentProcessInfoProbeFlight),
     RootlessTrace(crate::process_kernel::PendingSelectedRootlessTraceFlight),
     FailedNativeBuild(PendingNativeBuildRetirementFlight),
     FiberEval(PendingResidentFiberEvalFlight),
@@ -5313,6 +5315,7 @@ impl PendingResidentMaterialization {
             Self::NameRegistry(value) => {
                 PendingResidentMaterializationFlight::NameRegistry(value.into_owner_transfer())
             }
+            Self::ProcessInfoProbe(value) => PendingResidentMaterializationFlight::ProcessInfoProbe(value.into_owner_transfer()),
             Self::RootlessTrace(value) => {
                 PendingResidentMaterializationFlight::RootlessTrace(value.into_owner_transfer())
             }
@@ -5442,6 +5445,7 @@ impl PendingResidentMaterializationFlight {
             Self::NameRegistry(value) => {
                 PendingResidentMaterialization::NameRegistry(value.restore())
             }
+            Self::ProcessInfoProbe(value) => PendingResidentMaterialization::ProcessInfoProbe(value.restore()),
             Self::RootlessTrace(value) => {
                 PendingResidentMaterialization::RootlessTrace(value.restore())
             }

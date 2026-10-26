@@ -330,10 +330,14 @@ physical root inventory. An exact persistent-term holder awaited by a release
 may finish its original continuation; the retained span stays armed and the
 postlude stops before the following instruction.
 
-Foreign process-info uses the real loaded `erts_internal:await_result/1`
-helper. Its return authorizes the current save cursor rather than restoring an
-obsolete outer candidate. Other native introspection and liveness purposes
-complete through original caller ingress. System-task request identifiers
+Foreign no-force process-info first queries the target's fixed owner without
+publishing a target signal. Its original call stays rooted through the Task's
+materialization purpose; a detached result survives caller allocation refusal
+without another target snapshot. Forced items and a busy target use the real
+loaded `erts_internal:await_result/1` helper. That helper's return authorizes the
+current save cursor rather than restoring an obsolete outer candidate. A direct
+result does not touch that cursor. Other native introspection and liveness
+purposes complete through original caller ingress. System-task request identifiers
 remain rooted opaque values until the scheduler builds their replies.
 `demonitor(..., [flush])` resolves the actual OTP flush helper before publishing
 the monitor effect, leaving selective removal to that helper.

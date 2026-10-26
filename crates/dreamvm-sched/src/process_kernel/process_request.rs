@@ -920,6 +920,7 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             Op::NativeChildReady { .. }
             | Op::PortHomeCompleted(_)
+            | Op::ProcessInfoProbeCompleted(_)
             | Op::PortNameCompleted(_)
             | Op::ClassicBirthCompleted { .. } => false,
         };

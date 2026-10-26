@@ -1909,6 +1909,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             call,
                             target,
                             request,
+                            item_reductions,
                             force_signal,
                         );
                     }
@@ -3041,6 +3042,41 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     #[allow(clippy::too_many_arguments)]
     fn settle_running_foreign_process_info(
+        &mut self,
+        task: &mut crate::Task,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        target: dreamvm_term::Pid,
+        request: dreamvm_process::SelectedIntrospectRequest,
+        item_reductions: u32,
+        force_signal: bool,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        if !force_signal {
+            return self.prepare_running_process_info_probe(
+                task,
+                heap_scope,
+                process_table,
+                call,
+                target,
+                request,
+                item_reductions,
+            );
+        }
+        self.settle_running_signaled_process_info(
+            task,
+            heap_scope,
+            process_table,
+            call,
+            target,
+            request,
+            force_signal,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn settle_running_signaled_process_info(
         &mut self,
         task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,

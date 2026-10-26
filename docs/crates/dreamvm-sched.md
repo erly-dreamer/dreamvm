@@ -290,6 +290,31 @@ arbitration against cancellation/close. Notifications never own unread mail.
 The detailed endpoint and timeout contracts live in
 [ProcessHome receive](../design/process/process-home-mailbox.md).
 
+Foreign no-force process-info uses the existing fixed-home query lane before
+target prefix service. A standalone scheduler uses that same read under its
+sole local owner, without requiring sibling transport wiring. Only the actual
+nonrunning owner can qualify the read.
+Pending control signals, unclaimed ingress, unread arrivals beyond the inner
+prefix, required prefix work, frozen collection sources and owner movement
+reject it. Old inner messages alone do not. BEAM, taskless and borrowable
+RustHost scopes reuse the selected introspection snapshot and detached reply
+builders with their complete root inventories, without target heap allocation.
+Pending births can serve source-free Process fields through the same builder;
+requests needing their uninstalled execution or birth sources retain fallback.
+
+The original caller retains its validated call, item receipt and logical
+allowance in its existing materialization seat. This owner-control wait is
+private Service, with no BEAM trap, receive marker or pending-monitor flush.
+A generation-qualified completion installs the frozen result once; caller
+allocation refusal retains that exact result. Busy, moving and unavailable
+homes return the original invocation to ordered signal transport. Missing
+owners produce `undefined` without an item debit or receive-cursor change.
+Completion consumption rechecks the caller's current directory home. Moving
+or refused forwarding retains the same envelope in the existing trusted HostOp
+FIFO; a settled destination receives that original frozen result. Complete Task
+transfer preserves its call and logical allowance. Caller exit and stale
+completion retire detached owners after resident loans.
+
 ## Multiple schedulers and owner movement
 
 `SchedulerSet` builds sibling homes over one Environment. Scheduler IDs are
