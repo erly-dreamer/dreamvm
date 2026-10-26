@@ -501,7 +501,7 @@ impl ProcessKernel {
         }
         self.with_beam_task(pid, |task| {
             if task.pending_resident_materialization.is_some()
-                || task.pending_post_dispatch_gc.is_some()
+                || task.has_pending_gc_purpose()
                 || task.pending_hibernate_collection.is_some()
                 || task.interp.has_resident_yielding_bif()
             {

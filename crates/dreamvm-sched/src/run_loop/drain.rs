@@ -1471,11 +1471,11 @@ impl Scheduler {
 
         if self
             .kernel
-            .with_beam_task(pid, |task| task.pending_post_dispatch_gc.is_some())
+            .with_beam_task(pid, |task| task.has_pending_gc_purpose())
             .unwrap_or(false)
         {
-            // This task already owns its post-dispatch collection purpose.
-            // Fold the canonical signal prefix, including fatal cancellation,
+            // This task already owns a GC continuation. Fold the canonical
+            // signal prefix, including fatal cancellation,
             // but do not start another collector or introspection transaction.
             if self
                 .kernel

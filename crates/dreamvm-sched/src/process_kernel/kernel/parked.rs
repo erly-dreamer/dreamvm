@@ -1636,7 +1636,7 @@ impl ProcessKernel {
         // retained by this exact task. Continue folding so fatal signals behind
         // the request can still retire the same owner and its pending replies.
         let gc_purpose_live = self
-            .with_beam_task(pid, |task| task.pending_post_dispatch_gc.is_some())
+            .with_beam_task(pid, |task| task.has_pending_gc_purpose())
             .unwrap_or(false);
         let defer_collection =
             gc_purpose_live && matches!(kind, SystemTaskKind::GarbageCollect { .. });
@@ -2707,20 +2707,36 @@ impl ProcessKernel {
             return Ok(None);
         }
         let vm = self.vm_registries.clone();
-        // Allocate the original continuation seat before admitting any edge.
         if !self
-            .with_beam_task(pid, |task| task.pending_post_dispatch_gc.is_some())
+            .with_beam_task(pid, |task| task.has_pending_gc_purpose())
             .unwrap_or(false)
         {
-            let mut values = Vec::new();
-            if values.try_reserve_exact(1).is_err() || values.capacity() != 1 {
+            // Keep an empty seat attached across service retries. Run-loop
+            // admission may already have supplied it.
+            let seat_ready = self
+                .with_beam_task_mut(pid, |task| {
+                    if task.has_pending_gc_purpose() {
+                        return false;
+                    }
+                    if task.pending_post_dispatch_gc.is_some() {
+                        return true;
+                    }
+                    let mut values = Vec::new();
+                    if values.try_reserve_exact(1).is_err() || values.capacity() != 1 {
+                        return false;
+                    }
+                    values.push(None);
+                    let seat: crate::run_loop::GcRetrySeat = values
+                        .into_boxed_slice()
+                        .try_into()
+                        .unwrap_or_else(|_| panic!("one admitted GC seat"));
+                    task.pending_post_dispatch_gc = Some(seat);
+                    true
+                })
+                .unwrap_or(false);
+            if !seat_ready {
                 return Ok(None);
             }
-            values.push(None);
-            let mut seat: crate::run_loop::GcRetrySeat = values
-                .into_boxed_slice()
-                .try_into()
-                .unwrap_or_else(|_| panic!("one admitted GC seat"));
             let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
             let Some(mut lease) = residents.lease_pid(pid).expect("coherent parked GC owner")
             else {
@@ -3009,7 +3025,7 @@ impl ProcessKernel {
                         Purpose::Requests
                     };
                     let process = resident.process();
-                    seat[0] = Some(PendingGc::SystemTask(PendingSystemTaskGc {
+                    let pending = PendingSystemTaskGc {
                         purpose,
                         requested_mode: mode,
                         start_info,
@@ -3028,7 +3044,13 @@ impl ProcessKernel {
                                 Phase::Start(request)
                             },
                         ),
-                    }));
+                    };
+                    let mut seat = task
+                        .pending_post_dispatch_gc
+                        .take()
+                        .expect("parked GC keeps its admitted seat through initialization");
+                    assert!(seat[0].is_none(), "the admitted GC seat stays empty until commit");
+                    seat[0] = Some(PendingGc::SystemTask(pending));
                     task.pending_post_dispatch_gc = Some(seat);
                     Some(None)
                 })

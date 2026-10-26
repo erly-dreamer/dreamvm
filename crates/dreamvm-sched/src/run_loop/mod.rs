@@ -6961,7 +6961,7 @@ impl Scheduler {
                         selected_signal_service.replace(Some(erl_pid.clone()));
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
-                    let gc_purpose_live = task.pending_post_dispatch_gc.is_some();
+                    let gc_purpose_live = task.has_pending_gc_purpose();
                     if gc_purpose_live && terminal_signal_pending {
                         let process = active_kernel.process_mut();
                         process.status = ProcessStatus::Waiting;
@@ -15621,7 +15621,7 @@ mod suspended_signal_service_tests {
                             0
                         );
                         assert!(
-                            task.pending_post_dispatch_gc.is_none(),
+                            !task.has_pending_gc_purpose(),
                             "the system collector retires its original purpose"
                         );
                     })
@@ -15839,7 +15839,12 @@ mod suspended_signal_service_tests {
                             check_minor_before_full: true,
                         },
                     };
-                    let mut seat = Box::new([None]);
+                    assert!(!task.has_pending_gc_purpose());
+                    let mut seat = task
+                        .pending_post_dispatch_gc
+                        .take()
+                        .unwrap_or_else(|| Box::new([None]));
+                    assert!(seat[0].is_none(), "the test starts with an empty GC seat");
                     retain_post_dispatch_gc(
                         &mut seat,
                         resident.directory_generation(),
@@ -15859,7 +15864,6 @@ mod suspended_signal_service_tests {
                         start_info,
                         Some(PendingSelectedGcPhase::CaptureStart(request)),
                     );
-                    assert!(task.pending_post_dispatch_gc.is_none());
                     task.pending_post_dispatch_gc = Some(seat);
                 })
                 .unwrap();
@@ -15899,6 +15903,15 @@ mod suspended_signal_service_tests {
                     .unwrap()
             );
             let _ = sched.kernel.drain_selected_resident_staging(&target, None);
+            // Empty storage is pre-admitted capacity, not an active GC purpose.
+            assert!(sched
+                .kernel
+                .with_beam_task_mut(&target, |task| {
+                    assert!(!task.has_pending_gc_purpose());
+                    assert!(task.pending_post_dispatch_gc.is_none());
+                    task.pending_post_dispatch_gc = Some(Box::new([None]));
+                })
+                .is_some());
             let _ = sched.kernel.drain_selected_signals_with_progress(
                 &target,
                 &mut sched.io.port_table,

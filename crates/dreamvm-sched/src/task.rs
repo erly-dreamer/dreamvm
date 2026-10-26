@@ -3893,8 +3893,8 @@ pub struct Task {
     /// Sources enter only when this owner transfers to the selected terminal.
     terminal_cleanup: Option<crate::process_kernel::TaskTerminalCleanupSpare>,
 
-    /// One original slot outcome waiting only for its GC trace publication.
-    /// All escaping values are already canonical owned sources, not heap words.
+    /// One-element seat for GC work. An empty box is pre-admitted capacity;
+    /// only an occupied entry retains an active continuation.
     pub(crate) pending_post_dispatch_gc: Option<crate::run_loop::GcRetrySeat>,
 
     /// Already prepared hibernate continuation awaiting only collection admission.
@@ -3983,16 +3983,19 @@ impl TaskDetachedRootAuthority {
 }
 
 impl Task {
+    /// Whether the seat currently carries a GC continuation.
+    pub(crate) fn has_pending_gc_purpose(&self) -> bool {
+        self.pending_post_dispatch_gc
+            .as_ref()
+            .is_some_and(|seat| seat[0].is_some())
+    }
+
     /// Whether this Fiber's existing Task owns work for its next run-lane turn.
     /// Ordinary receive and body-trap resumptions use their owner Service.
     pub(crate) fn has_pending_fiber_slot_work(&self) -> bool {
         self.pending_resident_materialization.is_some()
             || self.pending_fiber_relationship.is_some()
-            || self
-                .pending_post_dispatch_gc
-                .as_ref()
-                .and_then(|seat| seat[0].as_ref())
-                .is_some()
+            || self.has_pending_gc_purpose()
     }
 
     /// Install a detached Fiber request group in fallible active-only storage.

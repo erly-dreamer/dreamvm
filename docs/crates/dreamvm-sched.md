@@ -53,7 +53,9 @@ roles.
 The resident body also owns its inline slot requests. GC and system-task yield
 obligations are one-shots cleared at slot entry; required inbox-prefix service
 is a separate level refreshed from the retained prefix and cleared only by
-its owner acknowledgment. Active BEAM scopes lend this cell to `ResidentOps`,
+its owner acknowledgment. A GC retry seat can remain attached while empty as
+pre-admitted capacity; only an occupied entry retains active GC work.
+Active BEAM scopes lend this cell to `ResidentOps`,
 so the interpreter checks an action without a scheduler callback per
 instruction.
 
