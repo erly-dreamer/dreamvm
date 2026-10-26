@@ -3713,6 +3713,7 @@ impl ProcessKernel {
                 result: Ok(None),
             };
         };
+        let mut detach_retirement = None;
         assert_eq!(lease.execution_kind(), ResidentExecutionKind::Fiber);
         let taken = lease.with_exact_resident(|mut resident, mut heap_scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
@@ -3720,9 +3721,15 @@ impl ProcessKernel {
                 resident.process_mut(),
                 term_lease,
                 refs,
+                &mut detach_retirement,
             )
         });
         lease.finish_parked();
+        if let Some(retirement) = detach_retirement
+            && let Err(payload) = retirement.retire()
+        {
+            crate::host_attachment::retire_panic_contained(payload);
+        }
         dreamvm_process::ResidentNativeMailboxTakeOutcome {
             work_performed: taken.work_performed,
             result: taken.result.map(|message| {

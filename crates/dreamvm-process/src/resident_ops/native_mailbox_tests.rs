@@ -202,11 +202,13 @@ fn selected_mailbox_await_moves_one_exact_root_and_commits_its_placeholder() {
             .expect("the collected matched graph projects");
         assert_eq!(arity, Some(2));
         assert!(matches!(
-            context.prepare_selected_mailbox_await_receive_trace(
-                &mut process,
-                foreign.term_domain_lease(),
-                generation,
-            ),
+            context
+                .prepare_selected_mailbox_await_receive_trace(
+                    &mut process,
+                    foreign.term_domain_lease(),
+                    generation,
+                )
+                .result,
             Err(ResidentMailboxAwaitReceiveTracePreparationFailure::Detach(
                 _
             ))
@@ -230,16 +232,19 @@ fn selected_mailbox_await_moves_one_exact_root_and_commits_its_placeholder() {
                 table.term_domain_lease(),
                 generation,
             )
+            .result
             .expect("the exact receive trace detaches once")
     });
     assert!(receive_trace.is_some());
     heap.with_term_scope(|mut scope| {
         assert!(matches!(
-            ProcessTermContext::new(&mut scope).prepare_selected_mailbox_await_receive_trace(
-                &mut process,
-                table.term_domain_lease(),
-                generation,
-            ),
+            ProcessTermContext::new(&mut scope)
+                .prepare_selected_mailbox_await_receive_trace(
+                    &mut process,
+                    table.term_domain_lease(),
+                    generation,
+                )
+                .result,
             Err(ResidentMailboxAwaitReceiveTracePreparationFailure::Candidate(_))
         ));
     });
@@ -359,6 +364,7 @@ fn selected_mailbox_await_down_after_timeout_commits_exact_monitor_and_token() {
                 table.term_domain_lease(),
                 generation,
             )
+            .result
             .expect("the exact DOWN trace detaches once")
     });
     assert!(receive_trace.is_some());
@@ -1028,7 +1034,7 @@ fn selected_inet_forward_proof_is_public_and_commits_only_at_the_terminal() {
         message,
         trace,
         saw_tcp_closed,
-    } = prepared.expect("fixture inet message is valid")
+    } = prepared.result.expect("fixture inet message is valid")
     else {
         panic!("fixture inet message must prepare one forward")
     };
@@ -1077,6 +1083,19 @@ fn take_step(
     take_step_with_work(process, heap, lease).result
 }
 
+fn cancel_native_detach_for_test(
+    process: &mut Process,
+    request: ResidentNativeMailboxDetachRequest,
+) -> bool {
+    let Some(retirement) = process.cancel_resident_native_mailbox_detach(request) else {
+        return false;
+    };
+    retirement
+        .retire()
+        .expect("test detach cancellation retires after the process borrow");
+    true
+}
+
 fn take_until_terminal_with_work(
     process: &mut Process,
     heap: &mut ProcessHeap,
@@ -1103,13 +1122,15 @@ fn take_step_with_work(
     heap: &mut ProcessHeap,
     lease: &SchedulerTermLease,
 ) -> ResidentNativeMailboxTakeOutcome<Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>> {
-    heap.with_term_scope(|mut scope| {
+    let mut retirement = None;
+    let step = heap.with_term_scope(|mut scope| {
         let context = ProcessTermContext::new(&mut scope);
         let step = take_native_mailbox_message_owned_from(
             process,
             &context,
             lease,
             NativeMailboxTakeMode::Any,
+            &mut retirement,
         );
         ResidentNativeMailboxTakeOutcome {
             work_performed: step.work_performed,
@@ -1122,7 +1143,13 @@ fn take_step_with_work(
                 })
             }),
         }
-    })
+    });
+    if let Some(retirement) = retirement
+        && let Err(payload) = retirement.retire()
+    {
+        std::panic::resume_unwind(payload);
+    }
+    step
 }
 
 fn take_refs_step(
@@ -1140,10 +1167,21 @@ fn take_refs_step_with_work(
     lease: &SchedulerTermLease,
     refs: &[DreamRef],
 ) -> ResidentNativeMailboxTakeOutcome<Option<ResidentNativeOwnedMatch>> {
-    heap.with_term_scope(|mut scope| {
-        ProcessTermContext::new(&mut scope)
-            .take_native_mailbox_matching_owned_with_kind(process, lease, refs)
-    })
+    let mut retirement = None;
+    let step = heap.with_term_scope(|mut scope| {
+        ProcessTermContext::new(&mut scope).take_native_mailbox_matching_owned_with_kind(
+            process,
+            lease,
+            refs,
+            &mut retirement,
+        )
+    });
+    if let Some(retirement) = retirement
+        && let Err(payload) = retirement.retire()
+    {
+        std::panic::resume_unwind(payload);
+    }
+    step
 }
 
 fn take_request_refs_step(
@@ -1152,11 +1190,18 @@ fn take_request_refs_step(
     lease: &SchedulerTermLease,
     refs: &[DreamRef],
 ) -> Result<Option<ResidentNativeOwnedMatch>, ResidentNativeMailboxTakeFailure> {
-    heap.with_term_scope(|mut scope| {
+    let mut retirement = None;
+    let result = heap.with_term_scope(|mut scope| {
         ProcessTermContext::new(&mut scope)
-            .take_native_request_matching_owned_with_kind(process, lease, refs)
+            .take_native_request_matching_owned_with_kind(process, lease, refs, &mut retirement)
             .result
-    })
+    });
+    if let Some(retirement) = retirement
+        && let Err(payload) = retirement.retire()
+    {
+        std::panic::resume_unwind(payload);
+    }
+    result
 }
 
 fn collect_process_roots(
@@ -1216,6 +1261,7 @@ fn prepare_receive(
             identity_domain,
         )
     })
+    .result
 }
 
 fn prepare_fiber_receive(
@@ -1233,6 +1279,7 @@ fn prepare_fiber_receive(
             identity_domain,
         )
     })
+    .result
 }
 
 fn prepare_fiber_receive_any(
@@ -1249,6 +1296,7 @@ fn prepare_fiber_receive_any(
             identity_domain,
         )
     })
+    .result
 }
 
 #[test]
@@ -1956,14 +2004,14 @@ fn selected_native_receive_detach_is_generation_bound_and_commits_only_when_read
         generation: core::num::NonZeroU64::new(request.generation.get() + 1)
             .expect("one later fixture generation is nonzero"),
     };
-    assert!(!process.cancel_resident_native_mailbox_detach(stale));
+    assert!(!cancel_native_detach_for_test(&mut process, stale));
     assert_eq!(
         process.resident_native_mailbox_detach_request(),
         Some(request)
     );
     assert_eq!(process.inbox.native_receive_snapshot_for_test(), installed);
 
-    assert!(process.cancel_resident_native_mailbox_detach(request));
+    assert!(cancel_native_detach_for_test(&mut process, request));
     assert!(process.resident_native_mailbox_detach_request().is_none());
     assert_eq!(process.inbox.native_receive_snapshot_for_test(), installed);
 
@@ -2003,7 +2051,7 @@ fn selected_native_receive_restarts_after_signal_removal_without_consuming_sourc
         Err(ResidentNativeMailboxTakeFailure::Pending)
     ));
     assert!(process.resident_native_mailbox_detach_request().is_none());
-    assert!(!process.cancel_resident_native_mailbox_detach(request));
+    assert!(!cancel_native_detach_for_test(&mut process, request));
     assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
     assert!(take(&mut process, &mut heap, &table).unwrap().is_some());
     assert_eq!(process.inbox.resident_root_counts(), (0, 0));
@@ -2148,8 +2196,12 @@ fn selected_native_ref_scan_leaves_unrelated_messages_in_order() {
     );
     assert_eq!(first.work_performed, 1);
     assert!(
-        matches!(first.result, Err(ResidentNativeMailboxTakeFailure::Pending)),
-        "the unrelated candidate advances exactly once: {first:?}"
+        matches!(
+            &first.result,
+            Err(ResidentNativeMailboxTakeFailure::Pending)
+        ),
+        "the unrelated candidate advances exactly once: {:?}",
+        first.result
     );
     assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
     let mut matched = None;
@@ -2392,6 +2444,7 @@ fn native_sys_metadata_refreshes_and_cancels_without_consuming_the_inbox() {
         process.parent = Some(parent.clone());
         let before = process.inbox.native_receive_snapshot_for_test();
         let step = |process: &mut Process, heap: &mut ProcessHeap| {
+            let mut retirement = None;
             inside_loan.store(true, Ordering::SeqCst);
             let result = heap.with_term_scope(|mut scope| {
                 let context = ProcessTermContext::new(&mut scope);
@@ -2400,9 +2453,15 @@ fn native_sys_metadata_refreshes_and_cancels_without_consuming_the_inbox() {
                     &context,
                     lease,
                     NativeMailboxTakeMode::Metadata,
+                    &mut retirement,
                 )
             });
             inside_loan.store(false, Ordering::SeqCst);
+            if let Some(retirement) = retirement {
+                retirement
+                    .retire()
+                    .expect("the deferred native detach retires after the heap loan");
+            }
             result
         };
         assert!(matches!(
@@ -2420,14 +2479,14 @@ fn native_sys_metadata_refreshes_and_cancels_without_consuming_the_inbox() {
         );
         if cancel {
             let request = process.resident_native_mailbox_detach_request().unwrap();
-            assert!(process.cancel_resident_native_mailbox_detach(request));
+            assert!(cancel_native_detach_for_test(&mut process, request));
             assert!(process.resident_native_mailbox_detach_request().is_none());
             assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
             assert_eq!(drops.load(Ordering::SeqCst), 0);
             assert_eq!(wrong_scope.load(Ordering::SeqCst), 0);
         }
         let metadata = loop {
-            match step(&mut process, &mut heap) {
+            match step(&mut process, &mut heap).result {
                 Err(ResidentNativeMailboxTakeFailure::Pending) => {}
                 Ok(Some(NativeMailboxTaken::Metadata(metadata))) => break metadata,
                 _ => panic!("the original dictionary cohort must finish"),
@@ -2473,7 +2532,7 @@ fn native_sys_metadata_refreshes_and_cancels_without_consuming_the_inbox() {
             128
         );
         let dictionary = process.take_native_process_dictionary();
-        match step(&mut process, &mut heap).unwrap() {
+        match step(&mut process, &mut heap).result.unwrap() {
             Some(NativeMailboxTaken::Metadata(empty)) => {
                 assert!(empty.dictionary_roles.is_empty());
                 assert_eq!(empty.parent, process.parent);

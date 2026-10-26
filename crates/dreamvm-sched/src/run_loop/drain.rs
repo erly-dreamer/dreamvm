@@ -16810,10 +16810,10 @@ impl Scheduler {
                 let retry = match self.kernel.drive_fiber_requests(pid) {
                     crate::process_kernel::FiberRequestDrive::Ready {
                         resume,
-                        work_performed: _,
+                        ..
                     } => return Some(resume),
-                    crate::process_kernel::FiberRequestDrive::Retry { work_performed: _ } => true,
-                    crate::process_kernel::FiberRequestDrive::Waiting { work_performed: _ } => false,
+                    crate::process_kernel::FiberRequestDrive::Retry { .. } => true,
+                    crate::process_kernel::FiberRequestDrive::Waiting { .. } => false,
                 };
                 self.kernel.with_resident_mut(pid, |process| {
                     process.set_fiber_park(FiberPark::RequestPending);

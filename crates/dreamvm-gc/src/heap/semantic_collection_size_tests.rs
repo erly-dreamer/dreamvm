@@ -591,6 +591,7 @@ fn message_fragment_observation_stays_coherent_through_minor_and_full() {
         let cohort = sender.with_term_scope(|mut scope| {
             scope
                 .detach_message_root_batch(&lease, payload, None, &tag)
+                .result
                 .unwrap()
                 .into_mailbox()
         });
@@ -680,6 +681,7 @@ fn incoming_mailbox_fragment_waits_for_the_original_collection() {
         let cohort = sender.with_term_scope(|mut scope| {
             scope
                 .detach_message_root_batch(&lease, payload, None, &tag)
+                .result
                 .unwrap()
                 .into_mailbox()
         });
@@ -1010,6 +1012,7 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
             let cohort = sender.with_term_scope(|mut scope| {
                 scope
                     .detach_message_root_batch(&lease, payload, None, &tag)
+                    .result
                     .unwrap()
                     .into_mailbox()
             });

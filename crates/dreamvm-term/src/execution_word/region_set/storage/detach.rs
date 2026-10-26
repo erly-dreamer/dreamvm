@@ -180,14 +180,71 @@ impl RegionSetDetachNode {
     }
 }
 
+fn retire_cancellation_field<T>(field: T) {
+    drop(field);
+}
+
 impl RegionSetFragmentDetachCancellation {
     /// Retire every immutable source outside the former execution scope.
     ///
     /// # Errors
     /// Returns the first retirement panic after all other sources retire.
     pub fn retire(self) -> std::thread::Result<()> {
-        drop(self);
-        Ok(())
+        let Self {
+            identity,
+            roots,
+            traversal,
+            output,
+            prepared_output,
+            seal_storage,
+            backing_preparation,
+            proof_parts,
+            manifest_preparation,
+            manifest,
+            local_preparation,
+            pending_building_retirement,
+            origin_install_storage,
+            pending_unique_fragment,
+            structural_report,
+            publication_report,
+            publication,
+            output_refresh,
+        } = self;
+        let mut incident = None;
+        macro_rules! retire_field {
+            ($value:expr) => {
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    retire_cancellation_field($value)
+                })) {
+                    if incident.is_none() {
+                        incident = Some(payload);
+                    } else if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+                    {
+                        core::mem::forget(payload);
+                    }
+                }
+            };
+        }
+        retire_field!(roots);
+        retire_field!(traversal);
+        retire_field!(output);
+        retire_field!(prepared_output);
+        retire_field!(seal_storage);
+        retire_field!(backing_preparation);
+        retire_field!(proof_parts);
+        retire_field!(manifest_preparation);
+        retire_field!(manifest);
+        retire_field!(local_preparation);
+        retire_field!(pending_building_retirement.map(LocalFragmentBuildingRetirement::retire));
+        retire_field!(origin_install_storage);
+        retire_field!(pending_unique_fragment);
+        retire_field!(publication);
+        retire_field!(output_refresh);
+        retire_field!(identity);
+        retire_field!(structural_report);
+        retire_field!(publication_report);
+        incident.map_or(Ok(()), Err)
     }
 }
 
@@ -200,8 +257,49 @@ impl RegionSetFragmentDetachSession {
     /// invariants are violated.
     #[must_use]
     pub fn into_cancellation(self) -> RegionSetFragmentDetachCancellation {
-        drop(self);
-        RegionSetFragmentDetachCancellation {}
+        let Self {
+            identity,
+            roots,
+            traversal,
+            output,
+            prepared_output,
+            seal_storage,
+            backing_preparation,
+            proof_parts,
+            manifest_preparation,
+            manifest,
+            local_preparation,
+            pending_building_retirement,
+            origin_install_storage,
+            pending_unique_fragment,
+            structural_report,
+            publication_report,
+            publication,
+            output_refresh,
+            completion: _,
+            retained_structural: _,
+            _custody: _,
+        } = self;
+        RegionSetFragmentDetachCancellation {
+            identity,
+            roots,
+            traversal,
+            output,
+            prepared_output,
+            seal_storage,
+            backing_preparation,
+            proof_parts,
+            manifest_preparation,
+            manifest,
+            local_preparation,
+            pending_building_retirement,
+            origin_install_storage,
+            pending_unique_fragment,
+            structural_report,
+            publication_report,
+            publication,
+            output_refresh,
+        }
     }
 
     /// Visit every root retained by the suspended transaction.
@@ -563,26 +661,6 @@ pub(super) fn encode_detached_selection(
     ))
 }
 
-pub(super) fn encode_detached_execution_word_with_occurrence(
-    source: &LiveB5Source<'_>,
-    nodes: &[RegionSetDetachNode],
-    index: &DetachMap<RegionSetDetachCoordinate, usize>,
-    segment: SegmentId,
-    word: ExecutionWord,
-    location: RelocationWordLocation,
-    occurrence: Option<usize>,
-) -> Result<FragmentStorageWord, RegionSetFragmentDetachRejection> {
-    encode_detached_selection_with_occurrence(
-        RegionSetDetachSource::Resident(source),
-        nodes,
-        index,
-        segment,
-        RegionSetDetachSelection::Resident(word),
-        location,
-        occurrence,
-    )
-}
-
 pub(super) fn encode_detached_selection_with_occurrence(
     source: RegionSetDetachSource<'_, '_>,
     nodes: &[RegionSetDetachNode],
@@ -922,16 +1000,4 @@ pub(super) fn refresh_detach_node_after_collection(
     node.selection = selection;
     node.coordinate = coordinate;
     Ok(coordinate)
-}
-
-pub(super) fn detach_region_set_root_batch(
-    owner: &RegionSetOwner,
-    lease: &SchedulerTermLease,
-    roots: &[ExecutionWord],
-    faults: RegionSetFragmentDetachFaultSelector,
-) -> Result<RegionSetFragmentDetachCommit, RegionSetFragmentDetachRejection> {
-    let source = LiveB5Source::open_region_set_detach(owner)
-        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-    let traversal = trace_region_set_detach_cohort(&source, roots, faults, false)?;
-    seal_region_set_detach_traversal(owner, lease, roots, traversal, faults)
 }

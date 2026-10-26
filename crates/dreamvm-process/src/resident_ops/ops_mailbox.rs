@@ -119,14 +119,29 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     /// Retire canceled native receive preparation while leaving its source unread.
     #[doc(hidden)]
     pub fn cancel_native_mailbox_receive(&mut self, pid: &Pid) {
-        self.write_process(pid, |process| {
-            if let Some(process) = process {
-                if let Some(request) = process.resident_native_mailbox_detach_request() {
-                    process.cancel_resident_native_mailbox_detach(request);
-                }
-                process.clear_selected_native_ref_scan();
-            }
+        let Some(retirement) = self.native_mailbox_detach_retirement.as_deref() else {
+            return;
+        };
+        if retirement.is_some() {
+            return;
+        }
+        let cancellation = self.write_process(pid, |process| {
+            let Some(process) = process else {
+                return None;
+            };
+            let cancellation = process
+                .resident_native_mailbox_detach_request()
+                .and_then(|request| process.cancel_resident_native_mailbox_detach(request));
+            process.clear_selected_native_ref_scan();
+            cancellation
         });
+        if let Some(cancellation) = cancellation {
+            *self
+                .native_mailbox_detach_retirement
+                .as_deref_mut()
+                .expect("native cancellation retains its scheduler retirement sink") =
+                Some(cancellation);
+        }
     }
 
     /// Reserve one exact current-process mailbox publication and mint its
@@ -630,6 +645,12 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
                 result: Ok(None),
             };
         };
+        let Some(retirement) = self.native_mailbox_detach_retirement.as_deref_mut() else {
+            return ResidentNativeMailboxTakeOutcome {
+                work_performed: 0,
+                result: Err(ResidentNativeMailboxTakeFailure::Pending),
+            };
+        };
         self.backend.take_native_mailbox_message_owned(
             pid,
             ResidentNativeMailboxTermScope {
@@ -639,6 +660,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
                 request_cleanup,
                 output,
             },
+            retirement,
         )
     }
 

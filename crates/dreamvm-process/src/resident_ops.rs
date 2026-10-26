@@ -136,6 +136,7 @@ pub type TakeNativeMailboxMessageOwned<C> =
         &mut C,
         &Pid,
         ResidentNativeMailboxTermScope<'output, 'scope>,
+        &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> ResidentNativeMailboxTakeOutcome<
         Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
     >;
@@ -379,6 +380,7 @@ trait ResidentBackend: ResidentSemanticBackend {
         &mut self,
         _pid: &Pid,
         _heap: ResidentNativeMailboxTermScope<'_, '_>,
+        _retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> ResidentNativeMailboxTakeOutcome<Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>>
     {
         ResidentNativeMailboxTakeOutcome {
@@ -629,6 +631,8 @@ pub struct ResidentOps<'a, 'heap> {
     current: Option<CurrentResident<'a>>,
 
     current_heap: Option<&'a ProcessTermContext<'heap>>,
+    native_mailbox_detach_retirement:
+        Option<&'a mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>>,
     slot_requests: SlotRequestBinding<'a>,
     // A process operation context belongs to one scheduler call. Keep that
     // property structural even if every field happens to become Send + Sync.
@@ -691,9 +695,12 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         assert!(visited, "a resident backend must invoke its visitor once");
     }
 
-    fn with_backend<R>(
-        backend: &mut dyn ResidentBackend,
-        current: Option<CurrentResident<'_>>,
+    fn with_backend<'ops, R>(
+        backend: &'ops mut dyn ResidentBackend,
+        current: Option<CurrentResident<'ops>>,
+        native_mailbox_detach_retirement: Option<
+            &'ops mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+        >,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'scope>) -> R,
     ) -> R {
         Self::validate_current(backend, current);
@@ -702,6 +709,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             current,
 
             current_heap: None,
+            native_mailbox_detach_retirement,
             slot_requests: SlotRequestBinding::Owned(ResidentSlotRequests::new()),
             _thread_bound: PhantomData,
         };
@@ -712,6 +720,9 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         backend: &'ops mut dyn ResidentBackend,
         current: CurrentResident<'ops>,
         current_heap: &'ops ProcessTermContext<'heap>,
+        native_mailbox_detach_retirement: Option<
+            &'ops mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+        >,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
     ) -> R {
         Self::validate_current(backend, Some(current));
@@ -719,6 +730,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             backend,
             current: Some(current),
             current_heap: Some(current_heap),
+            native_mailbox_detach_retirement,
             slot_requests: SlotRequestBinding::Owned(ResidentSlotRequests::new()),
             _thread_bound: PhantomData,
         };
@@ -823,7 +835,24 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             callbacks,
             fitting_effect: None,
         };
-        Self::with_backend(&mut backend, current, run)
+        Self::with_backend(&mut backend, current, None, run)
+    }
+
+    /// Run callbacks with post-loan custody for native mailbox cancellation.
+    #[doc(hidden)]
+    pub fn with_callbacks_and_native_mailbox_detach_retirement<C, R>(
+        context: &mut C,
+        callbacks: &ResidentCallbacks<C>,
+        current: Option<CurrentResident<'_>>,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'scope>) -> R,
+    ) -> R {
+        let mut backend = CallbackBackend {
+            context,
+            callbacks,
+            fitting_effect: None,
+        };
+        Self::with_backend(&mut backend, current, Some(retirement), run)
     }
 
     /// Run one callback-backed operation beside the exact current heap scope.
@@ -844,7 +873,31 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             callbacks,
             fitting_effect: None,
         };
-        Self::with_backend_and_current_heap(&mut backend, current, current_heap, run)
+        Self::with_backend_and_current_heap(&mut backend, current, current_heap, None, run)
+    }
+
+    /// Run callbacks beside the exact heap scope with native detach retirement.
+    #[doc(hidden)]
+    pub fn with_callbacks_with_current_heap_and_native_mailbox_detach_retirement<C, R>(
+        context: &mut C,
+        callbacks: &ResidentCallbacks<C>,
+        current: CurrentResident<'_>,
+        current_heap: &ProcessTermContext<'heap>,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+        run: impl for<'scope> FnOnce(&mut ResidentOps<'scope, 'heap>) -> R,
+    ) -> R {
+        let mut backend = CallbackBackend {
+            context,
+            callbacks,
+            fitting_effect: None,
+        };
+        Self::with_backend_and_current_heap(
+            &mut backend,
+            current,
+            current_heap,
+            Some(retirement),
+            run,
+        )
     }
 
     /// Bind one caller-held callback backend for a scheduler slice.
@@ -870,6 +923,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             current,
 
             current_heap: None,
+            native_mailbox_detach_retirement: None,
             slot_requests: SlotRequestBinding::Owned(ResidentSlotRequests::new()),
             _thread_bound: PhantomData,
         }
@@ -898,6 +952,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             backend: &mut backend.inner,
             current: Some(current),
             current_heap: Some(current_heap),
+            native_mailbox_detach_retirement: None,
             slot_requests: SlotRequestBinding::Borrowed(slot_requests),
             _thread_bound: PhantomData,
         }
@@ -916,6 +971,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             current,
 
             current_heap: None,
+            native_mailbox_detach_retirement: None,
             slot_requests: SlotRequestBinding::Owned(ResidentSlotRequests::new()),
             _thread_bound: PhantomData,
         }

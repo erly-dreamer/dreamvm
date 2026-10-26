@@ -566,12 +566,14 @@ impl<'scope> ProcessTermContext<'scope> {
         process: &mut Process,
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> ResidentNativeMailboxTakeOutcome<Option<ResidentNativeOwnedMatch>> {
         take_native_mailbox_message_owned_from(
             process,
             self,
             lease,
             NativeMailboxTakeMode::Refs { refs },
+            retirement,
         )
         .map(|matched| {
             matched.map(|taken| {
@@ -593,12 +595,14 @@ impl<'scope> ProcessTermContext<'scope> {
         process: &mut Process,
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> ResidentNativeMailboxTakeOutcome<Option<ResidentNativeOwnedMatch>> {
         take_native_mailbox_message_owned_from(
             process,
             self,
             lease,
             NativeMailboxTakeMode::AliasRequest(refs),
+            retirement,
         )
         .map(|matched| {
             matched.map(|taken| {
@@ -620,12 +624,14 @@ impl<'scope> ProcessTermContext<'scope> {
         process: &mut Process,
         lease: &SchedulerTermLease,
         refs: &[DreamRef],
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> ResidentNativeMailboxTakeOutcome<Option<ResidentNativeOwnedMatch>> {
         take_native_mailbox_message_owned_from(
             process,
             self,
             lease,
             NativeMailboxTakeMode::AliasRequestCleanup(refs),
+            retirement,
         )
         .map(|matched| {
             matched.map(|taken| {
@@ -1304,7 +1310,7 @@ impl<'scope> ProcessTermContext<'scope> {
     pub fn finish_resident_nif_init_detach(
         &self,
         lease: &SchedulerTermLease,
-        session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep<OwnedTerm> {
         let finish = self.finish_owned_term_cohort_detach(lease, session);
         let result = finish.result.and_then(|cohort| {
@@ -1372,7 +1378,7 @@ impl<'scope> ProcessTermContext<'scope> {
     pub(super) fn finish_owned_term_cohort_detach(
         &self,
         lease: &SchedulerTermLease,
-        session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep<OwnedTermCohort> {
         self.borrow_mut()
             .finish_owned_term_cohort_detach(lease, session)

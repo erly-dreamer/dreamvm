@@ -670,6 +670,7 @@ impl ResidentCallbackContext<'_, '_> {
         context: &mut Self,
         pid: &DreamPid,
         heap: dreamvm_process::ResidentNativeMailboxTermScope<'_, '_>,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> dreamvm_process::ResidentNativeMailboxTakeOutcome<
         Option<(
             dreamvm_term::OwnedTerm,
@@ -696,7 +697,12 @@ impl ResidentCallbackContext<'_, '_> {
                 result: Ok(None),
             };
         }
-        heap.take(resident.process_mut(), term_lease, identity_domain)
+        heap.take(
+            resident.process_mut(),
+            term_lease,
+            identity_domain,
+            retirement,
+        )
     }
 
     fn visit_process(

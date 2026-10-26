@@ -490,15 +490,22 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
         &mut self,
         pid: &Pid,
         heap: ResidentNativeMailboxTermScope<'_, '_>,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> ResidentNativeMailboxTakeOutcome<Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>>
     {
+        if retirement.is_some() {
+            return ResidentNativeMailboxTakeOutcome {
+                work_performed: 0,
+                result: Err(ResidentNativeMailboxTakeFailure::Pending),
+            };
+        }
         let Some(take) = self.callbacks.take_native_mailbox_message_owned else {
             return ResidentNativeMailboxTakeOutcome {
                 work_performed: 0,
                 result: Ok(None),
             };
         };
-        take(self.context, pid, heap)
+        take(self.context, pid, heap, retirement)
     }
 
     #[cfg(feature = "test-observability")]

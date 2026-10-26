@@ -85,7 +85,7 @@ fn persistent_write_detach_keeps_inline_and_literal_roles_in_order() {
                 }
             }
             scope
-                .finish_owned_term_cohort_detach(&lease, session)
+                .finish_owned_term_cohort_detach(&lease, &mut session)
                 .result
                 .unwrap()
         });
@@ -284,6 +284,71 @@ fn guarded_batch_preserves_originals_until_successful_publication() {
         }),
         [Some(17), Some(29)]
     );
+}
+
+#[test]
+fn failed_detach_pin_keeps_publication_and_cohort_for_deferred_retirement() {
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+        let child = builder.small(73)?;
+        let tuple = builder.tuple(&[child])?;
+        builder.select_result(tuple)
+    })
+    .unwrap();
+    let mut source = heap.with_term_scope(|scope| scope.nil());
+    heap.with_term_scope(|mut scope| {
+        scope
+            .prepare_term_build(
+                &lease,
+                plan,
+                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                    .unwrap(),
+                |_| -> Result<dreamvm_term::AtomIndex, Infallible> {
+                    unreachable!("the tuple fixture contains no atoms")
+                },
+                |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_parts()
+            .0
+            .publish_into(&mut source);
+    });
+    let mut session = heap.with_term_scope(|mut scope| {
+        scope
+            .start_owned_term_cohort_detach(&lease, vec![source])
+            .unwrap()
+    });
+    loop {
+        let step = heap.with_term_scope(|mut scope| {
+            scope.advance_owned_term_cohort_detach(&lease, &mut session)
+        });
+        match step.result.unwrap() {
+            ProcessOwnedTermCohortDetachProgress::Pending => {
+                assert!(step.work_performed > 0);
+            }
+            ProcessOwnedTermCohortDetachProgress::Ready => break,
+        }
+    }
+    let retained_roots = session.root_count();
+    assert!(retained_roots > 0);
+
+    // Closing the runtime after preparation forces the atomic pin tail to
+    // refuse. The caller keeps the same prepared owners until its source loan
+    // ends, then retires them through the cancellation carrier.
+    drop(runtime);
+    let cancellation = heap.with_term_scope(|mut scope| {
+        let finish = scope.finish_owned_term_cohort_detach(&lease, &mut session);
+        assert!(finish.result.is_err());
+        assert_eq!(session.root_count(), retained_roots);
+        session.into_cancellation()
+    });
+    cancellation
+        .retire()
+        .expect("prepared detach owners retire after the loan ends");
 }
 
 #[test]

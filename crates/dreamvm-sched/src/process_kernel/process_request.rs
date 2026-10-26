@@ -82,12 +82,15 @@ enum RequestStep {
 pub(crate) enum FiberRequestDrive {
     Ready {
         resume: dreamvm_fiber::channel::Resume,
+        #[cfg(not(feature = "beam"))]
         work_performed: usize,
     },
     Waiting {
+        #[cfg(not(feature = "beam"))]
         work_performed: usize,
     },
     Retry {
+        #[cfg(not(feature = "beam"))]
         work_performed: usize,
     },
 }
@@ -561,7 +564,10 @@ impl ProcessKernel {
     /// seq_trace, monitor retirement and the finite final prefix for all homes.
     pub(crate) fn drive_fiber_requests(&mut self, caller: &DreamPid) -> FiberRequestDrive {
         let Some(mut storage) = self.take_fiber_requests(caller) else {
-            return FiberRequestDrive::Waiting { work_performed: 0 };
+            return FiberRequestDrive::Waiting {
+                #[cfg(not(feature = "beam"))]
+                work_performed: 0,
+            };
         };
         let group = &mut storage[0];
         let mut retry = false;
@@ -591,6 +597,7 @@ impl ProcessKernel {
                 let [group] = *storage;
                 return FiberRequestDrive::Ready {
                     resume: group.into_resume(),
+                    #[cfg(not(feature = "beam"))]
                     work_performed,
                 };
             }
@@ -727,9 +734,15 @@ impl ProcessKernel {
             self.arm_fiber_request_wake(caller, deadline);
         }
         if retry {
-            FiberRequestDrive::Retry { work_performed }
+            FiberRequestDrive::Retry {
+                #[cfg(not(feature = "beam"))]
+                work_performed,
+            }
         } else {
-            FiberRequestDrive::Waiting { work_performed }
+            FiberRequestDrive::Waiting {
+                #[cfg(not(feature = "beam"))]
+                work_performed,
+            }
         }
     }
 
@@ -1360,6 +1373,7 @@ impl ProcessKernel {
                 result: Ok(None),
             };
         };
+        let mut detach_retirement = None;
         let result = lease.with_exact_resident(|mut resident, mut heap_scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
             if cleanup {
@@ -1367,16 +1381,23 @@ impl ProcessKernel {
                     resident.process_mut(),
                     self.state.term_domain_lease(),
                     refs,
+                    &mut detach_retirement,
                 )
             } else {
                 terms.take_native_request_matching_owned_with_kind(
                     resident.process_mut(),
                     self.state.term_domain_lease(),
                     refs,
+                    &mut detach_retirement,
                 )
             }
         });
         lease.finish_parked();
+        if let Some(retirement) = detach_retirement
+            && let Err(payload) = retirement.retire()
+        {
+            crate::host_attachment::retire_panic_contained(payload);
+        }
         dreamvm_process::ResidentNativeMailboxTakeOutcome {
             work_performed: result.work_performed,
             result: result.result,

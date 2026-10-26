@@ -220,9 +220,10 @@ use super::super::fragment_lifecycle::{
     FragmentHeapCopyAdmissionRejection, FragmentHeapCopySource, FragmentHeapCopyTransferFailure,
     FragmentHeapCopyTransferRejection, FragmentHeapCopyTransit, FragmentLocalPreparationSession,
     ImmutableLiteralSourceOrigin, IncomingOwnedMessageCopy, LiteralAreaBorrowPreparationRejection,
-    LiteralAreaCopySelection, LocalFragmentManifest, ModuleLiteralSourceQualification, OwnedTerm,
-    OwnedTermImportBatchPreparationRejection, OwnedTermIter, OwnedTermPublicationRejection,
-    OwnedTermRootGroup, OwnedTermRootGroupPreparation, PreparedOwnedTerm, PreparedOwnedTermCohort,
+    LiteralAreaCopySelection, LocalFragmentBuildingRetirement, LocalFragmentManifest,
+    ModuleLiteralSourceQualification, OwnedTerm, OwnedTermImportBatchPreparationRejection,
+    OwnedTermIter, OwnedTermPublicationRejection, OwnedTermRootGroup,
+    OwnedTermRootGroupPreparation, PreparedOwnedTerm, PreparedOwnedTermCohort,
     PreparedOwnedTermImportBatch, PreparedOwnedTermImportRole, PreparedOwnedTermStorage,
     PreparedSharedModuleLiteralImport, PreparedSharedOwnedTermImport,
     RegionSetDetachBinaryManifestEntry, ResidentLiteralArea, ResidentLiteralAreaAdmission,
@@ -6735,8 +6736,6 @@ pub enum RegionSetFragmentDetachRejection {
     Structural(StructuralFragmentSealRejection),
     /// Structural backing proof preparation rejected sealed output.
     StructuralBacking(FragmentBackingRejection),
-    /// Structural manifest projection rejected sealed output.
-    StructuralProjection(FragmentProjectionRejection),
     /// The joined VM-local Fragment lifecycle rejected publication.
     Fragment(FragmentBuildRejection),
     /// Shared backing or complete owned-root admission was refused.
@@ -6833,6 +6832,7 @@ pub struct RegionSetFragmentDetachCommit {
     pub fragment: SealedUniqueFragment,
     /// Exact scalar observation from the inverse-copy plan.
     pub report: RegionSetFragmentDetachReport,
+    #[cfg(test)]
     active_writable_slots: Box<[usize]>,
 }
 
@@ -20894,15 +20894,6 @@ enum RegionSetDetachSourcePath {
     Field { parent: usize, index: usize },
 }
 
-impl RegionSetDetachSourcePath {
-    const fn parent(self) -> Option<usize> {
-        match self {
-            Self::Root(_) => None,
-            Self::Field { parent, .. } => Some(parent),
-        }
-    }
-}
-
 // Private traversal controls retain the admitting allocation origin through
 // refresh, semantic materialization, seal, and cancellation. Payload owners
 // and supplied root containers keep their existing ownership.
@@ -21026,31 +21017,6 @@ struct RegionSetDetachRefresh {
     binary_carriers: DetachMap<RegionSetDetachBinaryLeaseKey, usize>,
 }
 
-fn resolve_detach_active_writable_slots(
-    traversal: &RegionSetDetachTraversal,
-    node_ordinals: &[usize],
-) -> Result<Vec<usize>, RegionSetFragmentDetachRejection> {
-    let mut slots = Vec::new();
-    slots
-        .try_reserve_exact(node_ordinals.len())
-        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-    for ordinal in node_ordinals.iter().copied() {
-        let node = traversal
-            .nodes
-            .get(ordinal)
-            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        let Some(RegionSetDetachBinaryMode::Carrier {
-            key: RegionSetDetachBinaryLeaseKey::Resident { slot_index, .. },
-            ..
-        }) = node.binary
-        else {
-            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
-        };
-        slots.push(slot_index);
-    }
-    Ok(slots)
-}
-
 /// One status from a bounded Fragment detach session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
@@ -21097,6 +21063,7 @@ pub struct RegionSetFragmentDetachSessionIn<C: PinCustody> {
     manifest_preparation: Option<FragmentDetachManifestPreparation>,
     manifest: Option<LocalFragmentManifest>,
     local_preparation: Option<FragmentLocalPreparationSession>,
+    pending_building_retirement: Option<LocalFragmentBuildingRetirement>,
     origin_install_storage: Option<FragmentDetachedOriginsPreparationStorage>,
     pending_unique_fragment: Option<SealedUniqueFragment>,
     structural_report: Option<StructuralFragmentSealReport>,
@@ -21383,10 +21350,32 @@ const _: () = {
     assert_send::<RegionSetFragmentDetachSessionTransfer>();
 };
 
-/// Immutable sources withdrawn from a cancelled detach transaction.
-/// No execution word, heap coordinate or resumable session is retained.
+/// Inert owners withdrawn from a cancelled detach transaction.
+///
+/// This carrier cannot resolve a source, visit roots, retain an execution
+/// seat, or resume the transaction. Partial owners remain here until
+/// post-loan retirement.
 #[doc(hidden)]
-pub struct RegionSetFragmentDetachCancellation {}
+pub struct RegionSetFragmentDetachCancellation {
+    identity: RegionRootScanIdentity,
+    roots: Vec<ExecutionWord>,
+    traversal: Option<RegionSetDetachTraversal>,
+    output: Option<RegionSetDetachOutputPreparation>,
+    prepared_output: Option<RegionSetDetachPreparedSource>,
+    seal_storage: Option<FragmentStorageSealSessionStorage>,
+    backing_preparation: Option<FragmentBackingPreparationSession>,
+    proof_parts: Option<FragmentProofParts>,
+    manifest_preparation: Option<FragmentDetachManifestPreparation>,
+    manifest: Option<LocalFragmentManifest>,
+    local_preparation: Option<FragmentLocalPreparationSession>,
+    pending_building_retirement: Option<LocalFragmentBuildingRetirement>,
+    origin_install_storage: Option<FragmentDetachedOriginsPreparationStorage>,
+    pending_unique_fragment: Option<SealedUniqueFragment>,
+    structural_report: Option<StructuralFragmentSealReport>,
+    publication_report: Option<RegionSetFragmentDetachReport>,
+    publication: Option<RegionSetFragmentDetachPublication>,
+    output_refresh: Option<RegionSetDetachOutputRefresh>,
+}
 
 #[derive(Clone, Copy)]
 struct RegionSetDetachDirectPlan {
@@ -22142,6 +22131,7 @@ fn detached_literal_origin_candidate(
     Ok(legacy.map(|entry| (entry.origin.clone(), entry.source_root)))
 }
 
+#[cfg(test)]
 fn seal_region_set_detach_traversal(
     owner: &RegionSetOwner,
     lease: &SchedulerTermLease,
@@ -22154,6 +22144,7 @@ fn seal_region_set_detach_traversal(
     seal_region_set_detach_source(&source, lease, roots, traversal, faults)
 }
 
+#[cfg(test)]
 fn seal_region_set_detach_source(
     source: &LiveB5Source<'_>,
     lease: &SchedulerTermLease,
@@ -22297,12 +22288,6 @@ fn seal_region_set_detach_borrowed_source(
         }
     };
     let (proof, structural) = structural.into_parts();
-    let retained_structural_requested_bytes = proof
-        .retained_requested_bytes()
-        .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
-    let retained_structural_requested_allocations = proof
-        .retained_requested_allocations()
-        .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
     let fragment = publication.seal(proof, manifest_entries, faults);
     let mut fragment = fragment.map_err(RegionSetFragmentDetachRejection::Fragment)?;
     fragment
@@ -22313,8 +22298,13 @@ fn seal_region_set_detach_borrowed_source(
         retained_manifest_requested_allocations,
         retained_manifest_binary_bytes,
     ) = fragment.region_set_detach_retained_manifest_accounting();
+    let (retained_backing_requested_bytes, retained_backing_requested_allocations) =
+        fragment.region_set_detach_retained_backing_accounting();
+    let retained_structural_requested_bytes = retained_backing_requested_bytes;
+    let retained_structural_requested_allocations = retained_backing_requested_allocations;
     Ok(RegionSetFragmentDetachCommit {
         fragment,
+        #[cfg(test)]
         active_writable_slots,
         report: RegionSetFragmentDetachReport {
             literal_origin_metadata_requested_bytes,

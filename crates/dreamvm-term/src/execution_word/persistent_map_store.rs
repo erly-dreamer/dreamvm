@@ -7713,38 +7713,6 @@ fn map_infallible_otp_hamt_error(
 }
 
 impl PersistentSemanticPlanBindingSession {
-    pub(super) fn retire(self) -> std::thread::Result<()> {
-        let Self {
-            fragment_edges,
-            fragment_indices: _,
-            nested_stores,
-            nested_indices: _,
-        } = self;
-        let mut incident = None;
-        let mut record = |result: std::thread::Result<()>| {
-            if let Err(error) = result {
-                if incident.is_none() {
-                    incident = Some(error);
-                } else if let Err(payload) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(error)))
-                {
-                    core::mem::forget(payload);
-                }
-            }
-        };
-        for (_, edge) in fragment_edges {
-            record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop(edge),
-            )));
-        }
-        for (_, store) in nested_stores {
-            record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || drop(store),
-            )));
-        }
-        incident.map_or(Ok(()), Err)
-    }
-
     pub(super) fn new() -> Self {
         Self {
             fragment_edges: Vec::new(),
@@ -18431,6 +18399,7 @@ impl PersistentMapStore {
     }
 
     /// Mint one detach-head wrapper without changing its representation order.
+    #[cfg(test)]
     pub(super) fn clone_for_detach_head(&self) -> Result<Self, PersistentMapRejection> {
         let order_lineage = match &self.order_lineage {
             PersistentMapOrderLineage::HamtDynamic => PersistentMapOrderLineage::HamtDynamic,
@@ -18595,6 +18564,7 @@ impl PersistentMapStore {
         clippy::result_large_err,
         reason = "rejection retains both unchanged candidate owners without allocation"
     )]
+    #[cfg(test)]
     pub(super) fn put_independent(
         &self,
         key: PersistentRoot,
@@ -18691,13 +18661,6 @@ impl PersistentMapStore {
             }
         }
         Ok(releases)
-    }
-
-    #[cfg(test)]
-    pub(super) fn persistent_term_snapshot(
-        &self,
-    ) -> Result<Vec<(PersistentMapPairRoot, PersistentMapPairRoot)>, PersistentMapRejection> {
-        self.materialize_portable_pairs()
     }
 
     pub(super) fn persistent_term_memory_bytes(&self) -> Result<u64, PersistentMapRejection> {

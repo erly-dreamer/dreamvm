@@ -1369,15 +1369,17 @@ impl PendingMessageTracePrimitive {
         match progress {
             Progress::Pending => {}
             Progress::Ready => {
-                let detach = bank
-                    .detach
-                    .take()
-                    .expect("one ready result retains its source");
-                let finish = scope.finish_owned_term_cohort_detach(lease, detach);
+                let finish = scope.finish_owned_term_cohort_detach(
+                    lease,
+                    bank.detach
+                        .as_mut()
+                        .expect("one ready result retains its source"),
+                );
                 let work = work
                     .checked_add(finish.work_performed)
                     .expect("message detach finish work fits usize");
                 let cohort = finish.result.map_err(|_| (Failure::Publication, work))?;
+                bank.detach.take();
                 let mut terms = cohort.into_terms();
                 let result = terms.next().ok_or((Failure::Publication, work))?;
                 if terms.next().is_some() {

@@ -952,289 +952,6 @@ fn owned_visitor_rejects_resource_and_saves_magic_reference_once() {
 }
 
 #[test]
-fn production_b5_detach_does_not_observe_unselected_hamt_descriptors() {
-    let domain = Domain::new();
-    let fixtures = HamtFragmentDomain::new(&domain.vm);
-    let store = persistent_store(&domain);
-    let hamt_owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
-    assert_eq!(Arc::strong_count(&store), 4);
-    let (payload_fragment, _) = fixtures.sealed_two_root_alias_graph();
-    let payload_transit = hamt_owner
-        .prepare_fragment_heap_copy_transit(&domain.lease, payload_fragment)
-        .unwrap();
-    let mut installed = hamt_owner
-        .install_fragment_copy(&domain.lease, Box::new([]), payload_transit)
-        .unwrap_or_else(|_| panic!("payload fixture must preserve the HAMT sibling"));
-    assert_eq!(Arc::strong_count(&store), 4);
-
-    arm_persistent_map_fault(PersistentMapFault::BeforeExternalLeaseObservation);
-    let detached = installed
-        .owner
-        .detach_fragment_root_batch(&domain.lease, &installed.exported_roots)
-        .result
-        .expect("a cohort-local detach must not census an unselected HAMT sibling");
-    assert_eq!(Arc::strong_count(&store), 4);
-
-    assert_eq!(
-        store.external_lease_census().unwrap_err(),
-        PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeExternalLeaseObservation,),
-        "the detacher must leave the unselected Store census fault armed"
-    );
-    drop(detached.fragment);
-    assert_eq!(Arc::strong_count(&store), 4);
-    installed.owner.close();
-    assert_eq!(Arc::strong_count(&store), 1);
-}
-
-#[test]
-fn production_b5_inverse_detach_preserves_hamt_store_lineage_and_rollback() {
-    let domain = Domain::new();
-    let fragments = HamtFragmentDomain::new(&domain.vm);
-    let (fragment_key, fragment_probe) = fragments.tuple_root(&[211, 223, 227]);
-    let nested_store = Arc::new(
-        PersistentMapStore::from_hamt_pairs_last_wins(
-            domain.vm.clone(),
-            vec![(persistent_small(5), persistent_small(7))],
-        )
-        .unwrap(),
-    );
-    let nested_value = PersistentRoot::from_nested_store_edge(
-        PersistentNestedStoreEdge::from_shared(Arc::clone(&nested_store)),
-    );
-    let mut pairs = (0_i64..128)
-        .map(|value| (persistent_small(value), persistent_small(value + 1000)))
-        .collect::<Vec<_>>();
-    pairs.push((fragment_key, nested_value));
-    let store =
-        Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap());
-    let store_before = store.observe().unwrap();
-    let census_before = store.external_lease_census().unwrap();
-    let mut owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
-    let roots = [external_word(1), external_word(1)];
-    let owner_before = owner_projection_state(&owner);
-    let root_identity = owner.root_scan_identity(&domain.lease).unwrap();
-    assert_eq!(Arc::strong_count(&store), 4);
-
-    for (fault, expected) in [
-        (
-            RegionSetFragmentDetachFaultPoint::TraversalWorkAllocation,
-            RegionSetFragmentDetachRejection::AllocationFailure,
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::ReachableNodeAllocation,
-            RegionSetFragmentDetachRejection::AllocationFailure,
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::ReachableIndexAllocation,
-            RegionSetFragmentDetachRejection::AllocationFailure,
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::WordBackingAllocation,
-            RegionSetFragmentDetachRejection::AllocationFailure,
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::ObjectLedgerAllocation,
-            RegionSetFragmentDetachRejection::AllocationFailure,
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::ManifestPlanAllocation,
-            RegionSetFragmentDetachRejection::AllocationFailure,
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::AfterManifestOwnerClone(1),
-            RegionSetFragmentDetachRejection::AllocationFailure,
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::RootBackingAllocation,
-            RegionSetFragmentDetachRejection::AllocationFailure,
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::SegmentBackingAllocation,
-            RegionSetFragmentDetachRejection::AllocationFailure,
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::StructuralObjectIndexAllocation,
-            RegionSetFragmentDetachRejection::Structural(
-                StructuralFragmentSealRejection::TemporaryAllocation,
-            ),
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::StructuralColorAllocation,
-            RegionSetFragmentDetachRejection::Structural(
-                StructuralFragmentSealRejection::TemporaryAllocation,
-            ),
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::StructuralWorklistAllocation,
-            RegionSetFragmentDetachRejection::Structural(
-                StructuralFragmentSealRejection::TemporaryAllocation,
-            ),
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::StructuralSealedSegmentAllocation,
-            RegionSetFragmentDetachRejection::Structural(
-                StructuralFragmentSealRejection::TemporaryAllocation,
-            ),
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::StructuralStartIndexAllocation,
-            RegionSetFragmentDetachRejection::Structural(
-                StructuralFragmentSealRejection::TemporaryAllocation,
-            ),
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::StructuralCounterOverflow,
-            RegionSetFragmentDetachRejection::Structural(
-                StructuralFragmentSealRejection::CounterOverflow,
-            ),
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::LifecycleManifestAllocation,
-            RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::ManifestStorage),
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::LifecycleAfterJoin,
-            RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::DomainClosed),
-        ),
-        (
-            RegionSetFragmentDetachFaultPoint::LifecycleSealPublication,
-            RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::VmTerminal),
-        ),
-    ] {
-        assert_eq!(
-            owner
-                .detach_fragment_root_batch_with_fault(&domain.lease, &roots, fault)
-                .unwrap_err(),
-            expected
-        );
-        assert_eq!(owner_projection_state(&owner), owner_before);
-        assert_eq!(Arc::strong_count(&store), 4);
-        assert_eq!(store.observe().unwrap(), store_before);
-        assert_eq!(store.external_lease_census().unwrap(), census_before);
-        for root in roots {
-            owner
-                .shallow_validate_root_word(&root_identity, root)
-                .unwrap();
-        }
-    }
-
-    let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let inspected = owner
-        .detach_fragment_root_batch(&domain.lease, &roots)
-        .result
-        .unwrap();
-    let transit = receiver
-        .prepare_fragment_heap_copy_transit(&domain.lease, inspected.fragment)
-        .unwrap();
-    let (destination, _) = receiver.begin_fragment_heap_copy(&domain.lease).unwrap();
-    let inspected = transit.into_heap_copy_source(&destination).ok().unwrap();
-    {
-        let head = inspected
-            .detached_map_head(inspected.resolve_root(0).unwrap())
-            .unwrap()
-            .unwrap();
-        assert!(!Arc::ptr_eq(head, &store));
-        let physical_identity = |map: &PersistentMapStore| {
-            map.physical_events()
-                .filter_map(|event| event.allocation_identity())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            physical_identity(head),
-            physical_identity(&store),
-            "the certified detached head shares the original physical kernel"
-        );
-        assert_eq!(head.observe().unwrap(), store_before);
-        assert_eq!(head.external_lease_census().unwrap(), census_before);
-        assert!(fragment_probe.upgrade().is_some());
-    }
-    assert!(!inspected.retire_contained());
-    let detached = owner
-        .detach_fragment_root_batch(&domain.lease, &roots)
-        .result
-        .unwrap();
-    assert_eq!(
-        Arc::strong_count(&store),
-        4,
-        "the fresh head wrapper shares the kernel without retaining its old Store wrapper"
-    );
-    assert!(fragment_probe.upgrade().is_some());
-    owner.close();
-    assert_eq!(Arc::strong_count(&store), 1);
-
-    let received = receiver
-        .install_fragment_root_batch(
-            &domain.lease,
-            Box::new([]),
-            detached.fragment,
-            roots.len(),
-            RegionSetFragmentInstallVHeapBase::default(),
-        )
-        .unwrap();
-    assert_eq!(received.exported_roots[0], received.exported_roots[1]);
-    let copied_root = received.exported_roots[0];
-    assert!(matches!(
-        copied_root.decode().unwrap(),
-        DecodedExecutionWord::Direct(_)
-    ));
-    let copied_pairs = resident_map_pairs(&receiver, copied_root);
-    assert_eq!(copied_pairs.len(), 129);
-    for value in 0_i64..128 {
-        assert!(copied_pairs.contains(&(
-            ExecutionWord::small(value).unwrap(),
-            ExecutionWord::small(value + 1000).unwrap()
-        )));
-    }
-    let (compound_key, nested_value) = copied_pairs
-        .iter()
-        .copied()
-        .find(|(key, _)| !matches!(key.decode().unwrap(), DecodedExecutionWord::Small(_)))
-        .unwrap();
-    receiver
-        .with_term_ref(&domain.lease, compound_key, |term| {
-            assert_eq!(term.tuple_arity().unwrap(), Some(3));
-            for (index, value) in [211, 223, 227].into_iter().enumerate() {
-                assert_eq!(
-                    term.tuple_element_word(index).unwrap(),
-                    Some(ExecutionWord::small(value).unwrap())
-                );
-            }
-        })
-        .unwrap();
-    assert!(matches!(
-        nested_value.decode().unwrap(),
-        DecodedExecutionWord::Direct(_)
-    ));
-    assert_eq!(
-        resident_map_pairs(&receiver, nested_value),
-        vec![(
-            ExecutionWord::small(5).unwrap(),
-            ExecutionWord::small(7).unwrap(),
-        )]
-    );
-    assert_eq!(Arc::strong_count(&store), 1);
-    assert_eq!(Arc::strong_count(&nested_store), 2);
-    let original_wrapper = Arc::downgrade(&store);
-    drop(store);
-    assert!(original_wrapper.upgrade().is_none());
-    assert!(
-        fragment_probe.upgrade().is_none(),
-        "canonical receiver rows no longer need the original Fragment backing"
-    );
-    receiver.close();
-    assert_eq!(Arc::strong_count(&nested_store), 1);
-    assert!(fragment_probe.upgrade().is_none());
-
-    let foreign = Domain::new();
-    let foreign_store = persistent_store(&foreign);
-    assert!(matches!(
-        RegionSetOwner::build(&domain.lease, hamt_only_input(&foreign_store, 1, 1)),
-        Err(B5BuildRejection::ForeignPersistentMapStore { one_based_slot: 1 })
-    ));
-    assert_eq!(Arc::strong_count(&foreign_store), 1);
-}
-
-#[test]
 fn production_b5_binary_detach_preserves_qualified_slot_aliasing_and_rollback() {
     let domain = Domain::new();
     let mut fixture = binary_graph_fixture(&domain);
@@ -3243,4 +2960,63 @@ fn literal_area_detach_fixed_work_consumer() {
             }
         }
     }
+}
+
+#[test]
+fn cancellation_keeps_the_final_unique_backing_until_post_loan_retirement() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let child = builder.small(37)?;
+        let root = builder.tuple(&[child])?;
+        builder.select_result(root)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let root = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    let mut session = owner
+        .start_fragment_root_batch_detach(&domain.lease, vec![root])
+        .unwrap();
+    while session.pending_unique_fragment.is_none() {
+        let step = owner.advance_fragment_root_batch_detach(&domain.lease, &mut session);
+        match step.result.unwrap() {
+            RegionSetFragmentDetachProgress::Pending => assert!(step.work_performed > 0),
+            RegionSetFragmentDetachProgress::Ready => {
+                panic!("the private backing appears before publication becomes ready")
+            }
+        }
+    }
+
+    let before_retirement = domain.lease.fragment_lifecycle_snapshot_for_test();
+    let cancellation = session.into_cancellation();
+    assert_eq!(
+        domain
+            .lease
+            .fragment_lifecycle_snapshot_for_test()
+            .retirements,
+        before_retirement.retirements,
+        "withdrawing the session preserves its final unique backing",
+    );
+    cancellation
+        .retire()
+        .expect("the final unique backing retires outside the source loan");
+    assert_eq!(
+        domain
+            .lease
+            .fragment_lifecycle_snapshot_for_test()
+            .retirements,
+        before_retirement.retirements + 1,
+    );
 }

@@ -115,6 +115,11 @@ impl ResidentNativeMailboxDetachSession {
     pub fn root_count(&self) -> usize {
         self.detach.root_count()
     }
+
+    /// Withdraw immutable owners while keeping them for post-loan retirement.
+    pub(crate) fn into_cancellation(self) -> dreamvm_gc::ProcessOwnedTermCohortDetachCancellation {
+        self.detach.into_cancellation()
+    }
 }
 
 pub(super) fn native_mailbox_detach_failure_is_allocation_retry(
@@ -136,10 +141,16 @@ pub(super) fn retain_or_cancel_native_mailbox_detach_failure(
     process: &mut Process,
     request: ResidentNativeMailboxDetachRequest,
     failure: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+    retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
 ) -> ResidentNativeMailboxTakeFailure {
     if !native_mailbox_detach_failure_is_allocation_retry(&failure) {
         assert!(
-            process.cancel_resident_native_mailbox_detach(request),
+            retirement.is_none(),
+            "one resident loan owns one cancellation"
+        );
+        *retirement = process.cancel_resident_native_mailbox_detach(request);
+        assert!(
+            retirement.is_some(),
             "one fatal native-mailbox detach refusal retires its exact generation"
         );
     }
@@ -150,9 +161,10 @@ pub(super) fn settle_native_mailbox_detach_operation<T>(
     process: &mut Process,
     request: ResidentNativeMailboxDetachRequest,
     operation: dreamvm_gc::ProcessOwnedTermCohortDetachStep<T>,
+    retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
 ) -> ResidentNativeMailboxTakeOutcome<T> {
     let result = operation.result.map_err(|failure| {
-        retain_or_cancel_native_mailbox_detach_failure(process, request, failure)
+        retain_or_cancel_native_mailbox_detach_failure(process, request, failure, retirement)
     });
     ResidentNativeMailboxTakeOutcome {
         work_performed: operation.work_performed,
@@ -2004,34 +2016,41 @@ impl ProcessTermContext<'_> {
         &self,
         process: &mut Process,
         lease: &SchedulerTermLease,
-        session: ResidentSendSourceDetachSession,
+        session: &mut ResidentSendSourceDetachSession,
     ) -> ResidentSendSourceDetachStep<ResidentSendSources> {
-        let ResidentSendSourceDetachSession {
-            detach,
-            payload,
-            prepared_token,
-            mut ordinary_trace_messages,
-            ordinary_trace_count,
-            authored_trace_target_count,
-            mut authored_trace_targets,
-        } = session;
+        let mut work_performed = 0;
+        let cohort = match session.detach.as_mut() {
+            Some(detach) => {
+                let finish = self.finish_owned_term_cohort_detach(lease, detach);
+                work_performed = finish.work_performed;
+                match finish.result {
+                    Ok(cohort) => Some(cohort),
+                    Err(error) => {
+                        return ResidentSendSourceDetachStep {
+                            work_performed,
+                            result: Err(ResidentSendSourcePreparationFailure::Detach(error)),
+                        };
+                    }
+                }
+            }
+            None => None,
+        };
+
+        // Pin refusal leaves the original transaction untouched. Once pinning
+        // succeeds, the lower session has no remaining publication owner and
+        // the already prepared role vectors can move into the terminal result.
+        drop(session.detach.take());
+        let payload = std::mem::replace(&mut session.payload, ResidentSendDetachPayload::Resident);
+        let prepared_token = session.prepared_token.take();
+        let mut ordinary_trace_messages = std::mem::take(&mut session.ordinary_trace_messages);
+        let ordinary_trace_count = std::mem::replace(&mut session.ordinary_trace_count, 0);
+        let authored_trace_target_count =
+            std::mem::replace(&mut session.authored_trace_target_count, 0);
+        let mut authored_trace_targets = std::mem::take(&mut session.authored_trace_targets);
         let token_parts = prepared_token
             .as_ref()
             .map(crate::process::PreparedResidentSeqTraceSend::fanout_parts);
-        let mut work_performed = 0;
         let result = (|| {
-            let cohort = match detach {
-                Some(detach) => {
-                    let finish = self.finish_owned_term_cohort_detach(lease, detach);
-                    work_performed = finish.work_performed;
-                    Some(
-                        finish
-                            .result
-                            .map_err(ResidentSendSourcePreparationFailure::Detach)?,
-                    )
-                }
-                None => None,
-            };
             let mut roles = cohort.map(OwnedTermCohort::into_terms);
             if let ResidentSendDetachPayload::Port {
                 project_command_data,
@@ -2444,8 +2463,15 @@ impl ResidentNativeMailboxTermScope<'_, '_> {
         process: &mut Process,
         lease: &SchedulerTermLease,
         _identity_domain: &VmIdentityDomain,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> ResidentNativeMailboxTakeOutcome<Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>>
     {
+        if retirement.is_some() {
+            return ResidentNativeMailboxTakeOutcome {
+                work_performed: 0,
+                result: Err(ResidentNativeMailboxTakeFailure::Pending),
+            };
+        }
         if self.request_cleanup {
             let reference = self
                 .request_ref
@@ -2457,6 +2483,7 @@ impl ResidentNativeMailboxTermScope<'_, '_> {
                     process,
                     lease,
                     std::slice::from_ref(reference),
+                    retirement,
                 )
                 .map(|matched| matched.map(|(message, _, _, token)| (message, token)));
         }
@@ -2466,9 +2493,16 @@ impl ResidentNativeMailboxTermScope<'_, '_> {
                 self.heap,
                 lease,
                 NativeMailboxTakeMode::AliasRequest(std::slice::from_ref(reference)),
+                retirement,
             )
         } else {
-            take_native_mailbox_message_owned_from(process, self.heap, lease, self.purpose)
+            take_native_mailbox_message_owned_from(
+                process,
+                self.heap,
+                lease,
+                self.purpose,
+                retirement,
+            )
         };
         taken.map(|taken| match taken {
             Some(NativeMailboxTaken::Message(message, token, _, kind)) => {
@@ -2512,8 +2546,15 @@ pub(super) fn take_native_mailbox_message_owned_from(
     heap: &ProcessTermContext<'_>,
     lease: &SchedulerTermLease,
     mode: NativeMailboxTakeMode<'_>,
+    retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
 ) -> ResidentNativeMailboxTakeOutcome<Option<NativeMailboxTaken>> {
     let mut work_performed = 0usize;
+    if retirement.is_some() {
+        return ResidentNativeMailboxTakeOutcome {
+            work_performed,
+            result: Err(ResidentNativeMailboxTakeFailure::Pending),
+        };
+    }
     let result = (|| -> Result<Option<NativeMailboxTaken>, ResidentNativeMailboxTakeFailure> {
         let request = match process.resident_native_mailbox_detach_request() {
             Some(request) => {
@@ -2781,7 +2822,7 @@ pub(super) fn take_native_mailbox_message_owned_from(
             if matches!(session.candidate, ResidentNativeMailboxCandidate::Refs(..)) {
                 process.clear_selected_native_ref_scan();
             }
-            drop(session);
+            *retirement = Some(session.into_cancellation());
             // Cancellation is a bounded transition. Keep the owner runnable so
             // the current mailbox front is reconsidered without another arrival.
             return Err(ResidentNativeMailboxTakeFailure::Pending);
@@ -2791,13 +2832,13 @@ pub(super) fn take_native_mailbox_message_owned_from(
         let refresh = process.with_resident_native_mailbox_detach_mut(request, |session| {
             heap.refresh_owned_term_cohort_detach_after_collection(lease, &mut session.detach)
         })?;
-        let refresh = settle_native_mailbox_detach_operation(process, request, refresh);
+        let refresh = settle_native_mailbox_detach_operation(process, request, refresh, retirement);
         work_performed = refresh.work_performed;
         let refresh_work = refresh.result?;
         let advance = process.with_resident_native_mailbox_detach_mut(request, |session| {
             heap.advance_owned_term_cohort_detach(lease, &mut session.detach)
         })?;
-        let step = settle_native_mailbox_detach_operation(process, request, advance);
+        let step = settle_native_mailbox_detach_operation(process, request, advance, retirement);
         work_performed = refresh_work
             .checked_add(step.work_performed)
             .expect("one native-mailbox detach receipt fits usize");
@@ -2807,19 +2848,22 @@ pub(super) fn take_native_mailbox_message_owned_from(
                 Err(ResidentNativeMailboxTakeFailure::Pending)
             }
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready => {
-                let session = process.take_resident_native_mailbox_detach(request)?;
-                let ResidentNativeMailboxDetachSession {
-                    detach,
-                    candidate,
-                    live_token,
-                } = session;
-                let finish = heap.finish_owned_term_cohort_detach(lease, detach);
+                let finish = process
+                    .with_resident_native_mailbox_detach_mut(request, |session| {
+                        heap.finish_owned_term_cohort_detach(lease, &mut session.detach)
+                    })?;
+                let finish =
+                    settle_native_mailbox_detach_operation(process, request, finish, retirement);
                 work_performed = work_performed
                     .checked_add(finish.work_performed)
                     .expect("native-mailbox finish receipt fits usize");
-                let cohort = finish
-                    .result
-                    .map_err(ResidentNativeMailboxTakeFailure::Detach)?;
+                let cohort = finish.result?;
+                let session = process.take_resident_native_mailbox_detach(request)?;
+                let ResidentNativeMailboxDetachSession {
+                    detach: _,
+                    candidate,
+                    live_token,
+                } = session;
                 if let ResidentNativeMailboxCandidate::Metadata { parent } = candidate {
                     return Ok(Some(NativeMailboxTaken::Metadata(
                         ResidentNativeSysMetadata {

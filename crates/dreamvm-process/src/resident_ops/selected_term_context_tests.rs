@@ -201,41 +201,12 @@ fn port_send_detach_keeps_command_return_and_trace_roles_in_one_cohort() {
         let progress = heap.with_term_scope(|mut scope| {
             ProcessTermContext::new(&mut scope)
                 .advance_exact_resident_send_source_detach(table.term_domain_lease(), &mut session)
+                .result
                 .expect("one port cohort advances")
         });
         match progress {
-            ResidentSendSourceDetachProgress::Pending { .. }
-            | ResidentSendSourceDetachProgress::NeedEntryAllocation { .. } => {}
-            ResidentSendSourceDetachProgress::NeedCapacity { need, .. } => {
-                heap.with_term_scope(|mut scope| {
-                    ProcessTermContext::new(&mut scope)
-                        .reserve_exact_resident_send_source_detach_capacity(&mut session, need)
-                        .expect("the port cohort reserves the requested capacity")
-                });
-            }
-            ResidentSendSourceDetachProgress::NeedResidentSemanticRoot {
-                need,
-                placeholder_prepared,
-                ..
-            } => {
-                heap.with_term_scope(|mut scope| {
-                    let context = ProcessTermContext::new(&mut scope);
-                    if placeholder_prepared {
-                        context.fulfill_exact_resident_send_source_detach_semantic_root(
-                            table.term_domain_lease(),
-                            &mut session,
-                            &need,
-                        )
-                    } else {
-                        context.prepare_exact_resident_send_source_detach_semantic_root(
-                            &mut session,
-                            &need,
-                        )
-                    }
-                    .expect("the port cohort settles its semantic-root need")
-                });
-            }
-            ResidentSendSourceDetachProgress::Ready { .. } => break,
+            ResidentSendSourceDetachProgress::Pending => {}
+            ResidentSendSourceDetachProgress::Ready => break,
         }
     }
     let sources = heap.with_term_scope(|mut scope| {
@@ -243,8 +214,9 @@ fn port_send_detach_keeps_command_return_and_trace_roles_in_one_cohort() {
             .finish_exact_resident_send_source_detach(
                 &mut process,
                 table.term_domain_lease(),
-                session,
+                &mut session,
             )
+            .result
             .expect("one ready port cohort finishes")
     });
     let (command_data, message_return, ordinary, seq) = sources.into_port_parts();
@@ -320,16 +292,12 @@ fn noncommand_port_send_detach_has_no_command_or_send3_return_role() {
         let progress = heap.with_term_scope(|mut scope| {
             ProcessTermContext::new(&mut scope)
                 .advance_exact_resident_send_source_detach(table.term_domain_lease(), &mut session)
+                .result
                 .expect("one noncommand port cohort advances")
         });
         match progress {
-            ResidentSendSourceDetachProgress::Pending { .. }
-            | ResidentSendSourceDetachProgress::NeedEntryAllocation { .. } => {}
-            ResidentSendSourceDetachProgress::Ready { .. } => break,
-            ResidentSendSourceDetachProgress::NeedCapacity { .. }
-            | ResidentSendSourceDetachProgress::NeedResidentSemanticRoot { .. } => {
-                panic!("the single close trace role is already allocation-complete")
-            }
+            ResidentSendSourceDetachProgress::Pending => {}
+            ResidentSendSourceDetachProgress::Ready => break,
         }
     }
     let sources = heap.with_term_scope(|mut scope| {
@@ -337,8 +305,9 @@ fn noncommand_port_send_detach_has_no_command_or_send3_return_role() {
             .finish_exact_resident_send_source_detach(
                 &mut process,
                 table.term_domain_lease(),
-                session,
+                &mut session,
             )
+            .result
             .expect("one ready noncommand port cohort finishes")
     });
     let (command_data, message_return, ordinary, seq) = sources.into_port_parts();

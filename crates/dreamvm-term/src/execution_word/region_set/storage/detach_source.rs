@@ -476,7 +476,9 @@ impl<'source, 'owner> RegionSetDetachSource<'source, 'owner> {
                     | DecodedExecutionWord::Atom(_)
                     | DecodedExecutionWord::EmptyTuple
                     | DecodedExecutionWord::Nil => Ok(None),
-                    DecodedExecutionWord::NonValue => Err(invalid()),
+                    DecodedExecutionWord::NonValue => Err(RegionSetFragmentDetachRejection::Word(
+                        FragmentStorageWordError::InternalNonValueForbidden,
+                    )),
                     DecodedExecutionWord::Direct(reference) => {
                         let (space, index, _) = source
                             .direct_coordinate(reference, location)
@@ -1538,6 +1540,7 @@ impl RegionSetDetachSource<'_, '_> {
 /// scheduler lease or independent shutdown owner.
 #[derive(Clone, Copy)]
 pub(super) enum RegionSetDetachPublication<'publication> {
+    #[cfg(test)]
     Resident(&'publication SchedulerTermLease),
     Original(&'publication crate::FragmentVmDomain),
 }
@@ -1545,6 +1548,7 @@ pub(super) enum RegionSetDetachPublication<'publication> {
 impl RegionSetDetachPublication<'_> {
     pub(super) fn vm(self) -> VmIdentityDomain {
         match self {
+            #[cfg(test)]
             Self::Resident(lease) => lease.vm_identity_domain(),
             Self::Original(domain) => domain.vm_identity_domain(),
         }
@@ -1566,6 +1570,7 @@ impl RegionSetDetachPublication<'_> {
         #[cfg(test)]
         if faults.matches(RegionSetFragmentDetachFaultPoint::LifecycleManifestAllocation) {
             return match self {
+                #[cfg(test)]
                 Self::Resident(lease) => {
                     lease.seal_region_set_detach_manifest_fault(proof, entries)
                 }
@@ -1577,6 +1582,7 @@ impl RegionSetDetachPublication<'_> {
         #[cfg(test)]
         if faults.matches(RegionSetFragmentDetachFaultPoint::LifecycleAfterJoin) {
             return match self {
+                #[cfg(test)]
                 Self::Resident(lease) => {
                     lease.seal_region_set_detach_after_join_fault(proof, entries)
                 }
@@ -1588,6 +1594,7 @@ impl RegionSetDetachPublication<'_> {
         #[cfg(test)]
         if faults.matches(RegionSetFragmentDetachFaultPoint::LifecycleSealPublication) {
             return match self {
+                #[cfg(test)]
                 Self::Resident(lease) => {
                     lease.seal_region_set_detach_publication_fault(proof, entries)
                 }
@@ -1597,6 +1604,7 @@ impl RegionSetDetachPublication<'_> {
             };
         }
         match self {
+            #[cfg(test)]
             Self::Resident(lease) => lease.seal_region_set_detach(proof, entries),
             Self::Original(domain) => domain.seal_region_set_detach(proof, entries),
         }

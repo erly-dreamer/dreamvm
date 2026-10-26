@@ -2,7 +2,9 @@
 
 use core::convert::Infallible;
 
-use dreamvm_gc::{ProcessHeap, ProcessOwnedTermDetachFailure, Rootset};
+use dreamvm_gc::{
+    ProcessHeap, ProcessOwnedTermCohortDetachFailure, ProcessOwnedTermDetachFailure, Rootset,
+};
 use dreamvm_term::{
     AtomIndex, ExecutionWord, PreparedTermBuildPlan, SchedulerTermLease, TermBuildRootMap,
     VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
@@ -129,10 +131,11 @@ fn compound_detach_domain_rejection_rolls_back_source_and_can_retry() {
 
     let failure = source
         .with_term_scope(|mut scope| scope.detach_owned_term(&foreign_lease, word))
+        .result
         .unwrap_err();
     assert!(matches!(
         failure,
-        ProcessOwnedTermDetachFailure::Fragment(_)
+        ProcessOwnedTermDetachFailure::Cohort(ProcessOwnedTermCohortDetachFailure::Fragment(_))
     ));
     assert_eq!(source.observation(), before);
     assert_aliased_compound(&mut source, word);

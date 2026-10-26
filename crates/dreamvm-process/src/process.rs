@@ -7799,8 +7799,10 @@ impl Process {
     pub fn cancel_resident_native_mailbox_detach(
         &mut self,
         request: crate::ResidentNativeMailboxDetachRequest,
-    ) -> bool {
-        self.take_resident_native_mailbox_detach(request).is_ok()
+    ) -> Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation> {
+        self.take_resident_native_mailbox_detach(request)
+            .ok()
+            .map(crate::ResidentNativeMailboxDetachSession::into_cancellation)
     }
 
     /// Select one independent native-fiber ref-scan candidate without moving
@@ -17098,7 +17100,7 @@ mod migration_tests {
             rare.seq_trace_lastcnt = 5;
         }
         let source = OwnedTerm::portable_small(47).expect("one portable payload");
-        let session = admission.heap.with_term_scope(|mut scope| {
+        let mut session = admission.heap.with_term_scope(|mut scope| {
             ProcessTermContext::new(&mut scope)
                 .start_owned_resident_send_source_detach(
                     &admission.process,
@@ -17112,7 +17114,12 @@ mod migration_tests {
         assert_eq!(session.root_count(), 0);
         let sources = admission.heap.with_term_scope(|mut scope| {
             ProcessTermContext::new(&mut scope)
-                .finish_exact_resident_send_source_detach(&mut admission.process, lease, session)
+                .finish_exact_resident_send_source_detach(
+                    &mut admission.process,
+                    lease,
+                    &mut session,
+                )
+                .result
                 .expect("a rootless no-delivery source finishes")
         });
         assert!(sources.seq_trace_event.is_none());
@@ -17167,21 +17174,22 @@ mod migration_tests {
             let progress = admission.heap.with_term_scope(|mut scope| {
                 ProcessTermContext::new(&mut scope)
                     .advance_exact_resident_send_source_detach(lease, &mut session)
+                    .result
                     .expect("portable label roles advance")
             });
             match progress {
-                crate::ResidentSendSourceDetachProgress::Ready { .. } => break,
-                crate::ResidentSendSourceDetachProgress::Pending { .. }
-                | crate::ResidentSendSourceDetachProgress::NeedEntryAllocation { .. } => continue,
-                crate::ResidentSendSourceDetachProgress::NeedCapacity { .. }
-                | crate::ResidentSendSourceDetachProgress::NeedResidentSemanticRoot { .. } => {
-                    panic!("portable label roles need no semantic allocation")
-                }
+                crate::ResidentSendSourceDetachProgress::Pending => continue,
+                crate::ResidentSendSourceDetachProgress::Ready => break,
             }
         }
         let sources = admission.heap.with_term_scope(|mut scope| {
             ProcessTermContext::new(&mut scope)
-                .finish_exact_resident_send_source_detach(&mut admission.process, lease, session)
+                .finish_exact_resident_send_source_detach(
+                    &mut admission.process,
+                    lease,
+                    &mut session,
+                )
+                .result
                 .expect("the alias-attempt source finishes")
         });
         let (payload, ordinary, seq, authored_targets) = sources.into_parts();
@@ -17221,21 +17229,22 @@ mod migration_tests {
             let progress = admission.heap.with_term_scope(|mut scope| {
                 ProcessTermContext::new(&mut scope)
                     .advance_exact_resident_send_source_detach(lease, &mut session)
+                    .result
                     .expect("portable immediate roles advance")
             });
             match progress {
-                crate::ResidentSendSourceDetachProgress::Ready { .. } => break,
-                crate::ResidentSendSourceDetachProgress::Pending { .. }
-                | crate::ResidentSendSourceDetachProgress::NeedEntryAllocation { .. } => continue,
-                crate::ResidentSendSourceDetachProgress::NeedCapacity { .. }
-                | crate::ResidentSendSourceDetachProgress::NeedResidentSemanticRoot { .. } => {
-                    panic!("portable immediate roles need no semantic allocation")
-                }
+                crate::ResidentSendSourceDetachProgress::Pending => continue,
+                crate::ResidentSendSourceDetachProgress::Ready => break,
             }
         }
         let sources = admission.heap.with_term_scope(|mut scope| {
             ProcessTermContext::new(&mut scope)
-                .finish_exact_resident_send_source_detach(&mut admission.process, lease, session)
+                .finish_exact_resident_send_source_detach(
+                    &mut admission.process,
+                    lease,
+                    &mut session,
+                )
+                .result
                 .expect("the ready detach finishes exactly once")
         });
         let (payload, ordinary, seq, authored_targets) = sources.into_parts();

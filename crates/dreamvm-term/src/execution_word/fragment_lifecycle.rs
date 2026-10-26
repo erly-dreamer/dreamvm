@@ -199,7 +199,6 @@ enum FragmentLeaseOwner {
     Magic(FragmentBox<FragmentMagicOwner>),
     ExternalIdentity(FragmentBox<FragmentExternalIdentityOwner>),
     PersistentMap(Arc<PersistentMapStore>),
-    DetachedMapHead(Arc<PersistentMapStore>),
 }
 
 #[derive(Debug)]
@@ -277,7 +276,7 @@ impl ContainedFragmentLeaseOwner {
             FragmentLeaseOwner::Binary(owner) => Some(owner),
             FragmentLeaseOwner::Resource(_) => None,
             FragmentLeaseOwner::Magic(_) | FragmentLeaseOwner::ExternalIdentity(_) => None,
-            FragmentLeaseOwner::PersistentMap(_) | FragmentLeaseOwner::DetachedMapHead(_) => None,
+            FragmentLeaseOwner::PersistentMap(_) => None,
         }
     }
 
@@ -291,7 +290,7 @@ impl ContainedFragmentLeaseOwner {
                 Some(owner)
             }
             FragmentLeaseOwner::Magic(_) | FragmentLeaseOwner::ExternalIdentity(_) => None,
-            FragmentLeaseOwner::PersistentMap(_) | FragmentLeaseOwner::DetachedMapHead(_) => None,
+            FragmentLeaseOwner::PersistentMap(_) => None,
         }
     }
 
@@ -300,8 +299,7 @@ impl ContainedFragmentLeaseOwner {
             FragmentLeaseOwner::Binary(_)
             | FragmentLeaseOwner::Resource(_)
             | FragmentLeaseOwner::ExternalIdentity(_)
-            | FragmentLeaseOwner::PersistentMap(_)
-            | FragmentLeaseOwner::DetachedMapHead(_) => None,
+            | FragmentLeaseOwner::PersistentMap(_) => None,
             FragmentLeaseOwner::Magic(owners) => {
                 let [owner] = owners.as_ref() else {
                     panic!("one MagicRef locus owns one manifest entry");
@@ -322,26 +320,17 @@ impl ContainedFragmentLeaseOwner {
             FragmentLeaseOwner::Binary(_)
             | FragmentLeaseOwner::Resource(_)
             | FragmentLeaseOwner::Magic(_)
-            | FragmentLeaseOwner::PersistentMap(_)
-            | FragmentLeaseOwner::DetachedMapHead(_) => None,
+            | FragmentLeaseOwner::PersistentMap(_) => None,
         }
     }
 
     fn persistent_map_owner(&self) -> Option<&Arc<PersistentMapStore>> {
         match self.0.as_ref().expect("live contained Fragment owner") {
-            FragmentLeaseOwner::PersistentMap(owner)
-            | FragmentLeaseOwner::DetachedMapHead(owner) => Some(owner),
+            FragmentLeaseOwner::PersistentMap(owner) => Some(owner),
             FragmentLeaseOwner::Binary(_)
             | FragmentLeaseOwner::Resource(_)
             | FragmentLeaseOwner::Magic(_)
             | FragmentLeaseOwner::ExternalIdentity(_) => None,
-        }
-    }
-
-    fn detached_map_head_owner(&self) -> Option<&Arc<PersistentMapStore>> {
-        match self.0.as_ref().expect("live contained Fragment owner") {
-            FragmentLeaseOwner::DetachedMapHead(owner) => Some(owner),
-            _ => None,
         }
     }
 
@@ -372,9 +361,7 @@ impl ContainedFragmentLeaseOwner {
                     1,
                 ))
             }
-            FragmentLeaseOwner::PersistentMap(_) | FragmentLeaseOwner::DetachedMapHead(_) => {
-                Some((0, 0))
-            }
+            FragmentLeaseOwner::PersistentMap(_) => Some((0, 0)),
         }
     }
 
@@ -581,19 +568,6 @@ impl RegionSetDetachBinaryManifestEntry {
     ) -> Self {
         Self {
             owner: ContainedFragmentLeaseOwner(Some(FragmentLeaseOwner::PersistentMap(owner))),
-            segment,
-            lease_word_offset,
-        }
-    }
-    // Only inventoried process-head sealing uses this constructor. Generic
-    // opaque Store wrappers deliberately remain ordinary PersistentMap owners.
-    pub(super) const fn detached_map_head(
-        owner: Arc<PersistentMapStore>,
-        segment: SegmentId,
-        lease_word_offset: WordOffset,
-    ) -> Self {
-        Self {
-            owner: ContainedFragmentLeaseOwner(Some(FragmentLeaseOwner::DetachedMapHead(owner))),
             segment,
             lease_word_offset,
         }
@@ -1203,8 +1177,7 @@ impl FragmentDetachManifestPreparation {
                         *carrier = carrier.clone_exact().retained_in(&self.domain.0.vm)?;
                         ExternalLeaseKind::ExternalIdentity
                     }
-                    FragmentLeaseOwner::PersistentMap(_)
-                    | FragmentLeaseOwner::DetachedMapHead(_) => ExternalLeaseKind::PersistentMap,
+                    FragmentLeaseOwner::PersistentMap(_) => ExternalLeaseKind::PersistentMap,
                 };
                 let entry = self
                     .pending_entry
@@ -3479,15 +3452,6 @@ impl SealedFragmentBacking {
             .and_then(ContainedFragmentLeaseOwner::persistent_map_owner))
     }
 
-    fn detached_map_head_owner(
-        &self,
-        resolved: ResolvedFragmentRoot,
-    ) -> Result<Option<&Arc<PersistentMapStore>>, FragmentBuildRejection> {
-        Ok(self
-            .joined_persistent_map_owner(resolved)?
-            .and_then(ContainedFragmentLeaseOwner::detached_map_head_owner))
-    }
-
     pub(super) fn joined_external_identity_semantic(
         &self,
         resolved: ResolvedFragmentRoot,
@@ -3748,21 +3712,42 @@ impl LocalFragmentBuilding {
     /// Consumes and retires Building state if its VM terminalized before the
     /// publication linearization point.
     pub fn seal(self) -> Result<SealedUniqueFragment, FragmentBuildRejection> {
+        match self.seal_recoverable() {
+            Ok(fragment) => Ok(fragment),
+            Err((building, rejection)) => {
+                building.retire();
+                Err(rejection)
+            }
+        }
+    }
+
+    /// Seal without retiring a backing when the VM closes at publication.
+    pub(super) fn seal_recoverable(
+        self,
+    ) -> Result<SealedUniqueFragment, (Self, FragmentBuildRejection)> {
+        if !self.backing.vm().accepts_fragment_publication() {
+            #[cfg(any(test, feature = "test-observability"))]
+            increment(
+                &self.backing.domain().0.counters.seal_vm_terminal_rejections,
+                "terminal Fragment seal rejection",
+            );
+            return Err((self, FragmentBuildRejection::VmTerminal));
+        }
+        #[cfg(any(test, feature = "test-observability"))]
+        increment(&self.backing.domain().0.counters.seals, "Fragment seal");
         let Self {
             backing,
             _thread_bound: _,
         } = self;
-        if !backing.vm().accepts_fragment_publication() {
-            #[cfg(any(test, feature = "test-observability"))]
-            increment(
-                &backing.domain().0.counters.seal_vm_terminal_rejections,
-                "terminal Fragment seal rejection",
-            );
-            return Err(FragmentBuildRejection::VmTerminal);
-        }
-        #[cfg(any(test, feature = "test-observability"))]
-        increment(&backing.domain().0.counters.seals, "Fragment seal");
         Ok(SealedUniqueFragment { backing })
+    }
+
+    /// Strip the thread-bound construction marker while retaining only the
+    /// registered backing for retirement after the source loan ends.
+    pub(super) fn into_retirement(self) -> LocalFragmentBuildingRetirement {
+        LocalFragmentBuildingRetirement {
+            backing: self.backing,
+        }
     }
 
     #[cfg(test)]
@@ -3785,6 +3770,19 @@ impl LocalFragmentBuilding {
     /// Explicitly retire an unpublished Building owner.
     pub fn retire(self) {
         drop(self);
+    }
+}
+
+/// Inert retirement custody for a rejected unpublished Building backing.
+#[doc(hidden)]
+#[must_use = "retire the unpublished Fragment backing after its source loan"]
+pub(super) struct LocalFragmentBuildingRetirement {
+    backing: SealedFragmentBacking,
+}
+
+impl LocalFragmentBuildingRetirement {
+    pub(super) fn retire(self) {
+        drop(self.backing);
     }
 }
 
@@ -6428,6 +6426,14 @@ impl SealedUniqueFragment {
         )
     }
 
+    pub(super) fn region_set_detach_retained_backing_accounting(&self) -> (u64, u64) {
+        let registration = &self.backing.registration;
+        (
+            registration.backing_requested_bytes,
+            registration.backing_requested_allocations,
+        )
+    }
+
     pub(super) fn reject_heap_copy_destination(
         self,
         rejection: TermDomainClockRejection,
@@ -8498,17 +8504,6 @@ impl FragmentHeapCopySource {
             return Ok(None);
         }
         self.backing().clone_persistent_map_for_b5(root)
-    }
-
-    /// Join the private inventoried-head qualification at this exact map locus.
-    pub(super) fn detached_map_head(
-        &self,
-        root: ResolvedFragmentRoot,
-    ) -> Result<Option<&Arc<PersistentMapStore>>, FragmentBuildRejection> {
-        if root.shape() != super::structural_fragment::FragmentObjectShape::HamtMap {
-            return Ok(None);
-        }
-        self.backing().detached_map_head_owner(root)
     }
 
     pub(super) fn has_joined_persistent_map(

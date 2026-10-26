@@ -688,6 +688,7 @@ impl RegionSetOwner {
             manifest_preparation: None,
             manifest: None,
             local_preparation: None,
+            pending_building_retirement: None,
             origin_install_storage: None,
             pending_unique_fragment: None,
             structural_report: None,
@@ -886,14 +887,27 @@ impl RegionSetOwner {
                     None => {}
                     Some(building) => {
                         session.local_preparation = None;
-                        let unique = building
-                            .seal()
-                            .map_err(RegionSetFragmentDetachRejection::Fragment)?;
                         let origins = session
                             .prepared_output
                             .as_mut()
-                            .and_then(|prepared| prepared.literal_origins.take())
-                            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                            .and_then(|prepared| prepared.literal_origins.take());
+                        let Some(origins) = origins else {
+                            session.pending_building_retirement = Some(building.into_retirement());
+                            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+                        };
+                        let unique = match building.seal_recoverable() {
+                            Ok(unique) => unique,
+                            Err((building, rejection)) => {
+                                session
+                                    .prepared_output
+                                    .as_mut()
+                                    .expect("the building still owns its prepared output")
+                                    .literal_origins = Some(origins);
+                                session.pending_building_retirement =
+                                    Some(building.into_retirement());
+                                return Err(RegionSetFragmentDetachRejection::Fragment(rejection));
+                            }
+                        };
                         session.origin_install_storage = Some(
                             unique
                                 .start_detached_module_literal_origins(origins)
@@ -1185,15 +1199,18 @@ impl RegionSetOwner {
             let RegionSetFragmentDetachPublication {
                 unique_fragment,
                 report,
+                #[cfg(test)]
                 active_slots,
                 ..
             } = publication;
             let fragment =
                 unique_fragment.ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            #[cfg(test)]
             let active_writable_slots = active_slots.into_boxed_slice();
             Ok(RegionSetFragmentDetachCommit {
                 fragment,
                 report,
+                #[cfg(test)]
                 active_writable_slots,
             })
         })();
@@ -1229,7 +1246,7 @@ impl RegionSetOwner {
     pub fn pin_fragment_root_batch_detach_publication(
         &mut self,
         lease: &SchedulerTermLease,
-        publication: RegionSetFragmentDetachPublication,
+        publication: &RegionSetFragmentDetachPublication,
     ) -> RegionSetFragmentDetachStep<()> {
         let mut work_performed = 0usize;
         let result = (|| {

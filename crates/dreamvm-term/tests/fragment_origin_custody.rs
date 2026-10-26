@@ -163,6 +163,7 @@ fn imported_and_detached_fragments_keep_original_allocation_until_final_drop() {
             .expect("install tuple");
         let detached = region
             .detach_fragment_root_batch(&lease, &[built.exported_root])
+            .result
             .expect("detach tuple Fragment");
         drop(region);
         let shared = detached

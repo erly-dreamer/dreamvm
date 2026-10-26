@@ -2961,7 +2961,8 @@ impl ProcessKernel {
                                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
                                 pending_selected_timer_delivery: None,
                             };
-                            let stop = ResidentOps::with_callbacks(&mut context, &ResidentCallbackContext::CALLBACKS, None, |residents| {
+                            let mut detach_retirement = None;
+                            let stop = ResidentOps::with_callbacks_and_native_mailbox_detach_retirement(&mut context, &ResidentCallbackContext::CALLBACKS, None, &mut detach_retirement, |residents| {
                                 match host.service_cancelled_receive(residents) {
                                     Ok(progressed) => {
                                         cancelled_progress |= progressed;
@@ -2970,6 +2971,11 @@ impl ProcessKernel {
                                     Err(failure) => dreamvm_rust_process::SelectedRustProcessDriveStop::Fatal(failure),
                                 }
                             });
+                            if let Some(retirement) = detach_retirement
+                                && let Err(payload) = retirement.retire()
+                            {
+                                crate::host_attachment::retire_panic_contained(payload);
+                            }
                             return SelectedHostServiceOutcome::Drive(Some(dreamvm_rust_process::DriveOutcome {
                                 messages: 0,
                                 detach_work_performed: 0,
@@ -2996,6 +3002,7 @@ impl ProcessKernel {
                         }
                         let current_key = LocalPidKey::validated(state.identity_domain(), pid)
                             .expect("an installed Rust host belongs to this VM");
+                        let mut detach_retirement = None;
                         let outcome = lease.with_exact_resident(|resident, mut heap_scope| {
                             let term_context =
                                 dreamvm_process::ProcessTermContext::new(&mut heap_scope);
@@ -3005,11 +3012,12 @@ impl ProcessKernel {
                                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
                                 pending_selected_timer_delivery: None,
                             };
-                            ResidentOps::with_callbacks_with_current_heap(
+                            ResidentOps::with_callbacks_with_current_heap_and_native_mailbox_detach_retirement(
                                 &mut context,
                                 &ResidentCallbackContext::CALLBACKS,
                                 CurrentResident::new(pid, &current_key),
                                 &term_context,
+                                &mut detach_retirement,
                                 |residents| host.drive(residents),
                             )
                         });
@@ -3024,6 +3032,11 @@ impl ProcessKernel {
                                 .request_gc(dreamvm_process::GcRequest::Major);
                         }
                         lease.finish_parked();
+                        if let Some(retirement) = detach_retirement
+                            && let Err(payload) = retirement.retire()
+                        {
+                            crate::host_attachment::retire_panic_contained(payload);
+                        }
                         SelectedHostServiceOutcome::Drive(Some(outcome))
                     }
                     SelectedHostServiceWork::Settle(pending) => {

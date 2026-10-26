@@ -1291,6 +1291,7 @@ fn live_persistent_literal_signal_source(
             .publish_into(&mut root);
         scope
             .detach_owned_term(lease, root)
+            .result
             .expect("the tuple fixture detaches into one owned source")
     });
 

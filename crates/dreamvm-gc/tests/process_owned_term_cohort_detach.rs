@@ -222,6 +222,7 @@ fn empty_detach_rejects_without_touching_the_heap() {
     let before = heap.observation();
     let rejection = heap
         .with_term_scope(|mut scope| scope.detach_owned_term_cohort(&lease, &[]))
+        .result
         .unwrap_err();
     assert!(matches!(
         rejection,

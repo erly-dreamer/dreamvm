@@ -1134,20 +1134,16 @@ impl ProcessTermScope<'_> {
     pub fn finish_owned_term_cohort_detach(
         &mut self,
         lease: &SchedulerTermLease,
-        session: ProcessOwnedTermCohortDetachSession,
+        session: &mut ProcessOwnedTermCohortDetachSession,
     ) -> ProcessOwnedTermCohortDetachStep<OwnedTermCohort> {
         let mut work_performed = 0usize;
-        let ProcessOwnedTermCohortDetachSession {
-            detach,
-            publication,
-            prepared_cohort,
-            ..
-        } = session;
         let result = (|| {
-            let cohort = prepared_cohort.ok_or(ProcessOwnedTermCohortDetachFailure::Cohort(
-                OwnedTermCohortRejection::Storage,
-            ))?;
-            if let Some(publication) = publication {
+            if session.prepared_cohort.is_none() {
+                return Err(ProcessOwnedTermCohortDetachFailure::Cohort(
+                    OwnedTermCohortRejection::Storage,
+                ));
+            }
+            if let Some(publication) = session.publication.as_ref() {
                 let pin = self
                     .region
                     .owner_mut()
@@ -1155,12 +1151,18 @@ impl ProcessTermScope<'_> {
                 work_performed = work_performed.saturating_add(pin.work_performed);
                 pin.result
                     .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)?;
-            } else if detach.is_some() {
+                session.publication.take();
+            } else if session.detach.is_some() {
                 return Err(ProcessOwnedTermCohortDetachFailure::Fragment(
                     RegionSetFragmentDetachRejection::OwnerStorageInvariant,
                 ));
             }
-            Ok(cohort)
+            session
+                .prepared_cohort
+                .take()
+                .ok_or(ProcessOwnedTermCohortDetachFailure::Cohort(
+                    OwnedTermCohortRejection::Storage,
+                ))
         })();
         ProcessOwnedTermCohortDetachStep {
             work_performed,
@@ -1218,8 +1220,14 @@ impl ProcessTermScope<'_> {
                 }
                 Ok(ProcessOwnedTermCohortDetachProgress::Pending) => {}
                 Ok(ProcessOwnedTermCohortDetachProgress::Ready) => {
-                    let finish = self.finish_owned_term_cohort_detach(lease, session);
+                    let finish = self.finish_owned_term_cohort_detach(lease, &mut session);
                     work_performed = work_performed.saturating_add(finish.work_performed);
+                    if finish.result.is_err() {
+                        let cancellation = session.into_cancellation();
+                        if let Err(payload) = cancellation.retire() {
+                            std::panic::resume_unwind(payload);
+                        }
+                    }
                     return ProcessOwnedTermCohortDetachStep {
                         work_performed,
                         result: finish.result,

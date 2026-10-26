@@ -731,12 +731,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let outcome = match progress {
                 Progress::Pending => RunningResidentSendDetachOutcome::Retry,
                 Progress::Ready => {
-                    let detach = interp
+                    let mut detach = interp
                         .take_selected_send_detach(request)
                         .map_err(Failure::Request)?;
-                    let finish = term_context
-                        .finish_exact_resident_send_source_detach(process, term_lease, detach);
-                    let sources = finish.result.map_err(Failure::Source)?;
+                    let finish = term_context.finish_exact_resident_send_source_detach(
+                        process,
+                        term_lease,
+                        &mut detach,
+                    );
+                    let sources = match finish.result {
+                        Ok(sources) => sources,
+                        Err(error) => {
+                            interp
+                                .restore_selected_send_detach(request, detach)
+                                .map_err(Failure::Request)?;
+                            return Err(Failure::Source(error));
+                        }
+                    };
                     RunningResidentSendDetachOutcome::Ready { sources }
                 }
             };

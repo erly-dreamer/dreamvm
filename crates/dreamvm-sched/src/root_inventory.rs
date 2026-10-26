@@ -3451,7 +3451,7 @@ impl<'roots> RustHostRootInventory<'roots> {
             match step.result? {
                 Progress::Pending => Ok(RustHostResidentSendDetachOutcome::Retry),
                 Progress::Ready => {
-                    let detach = process.take_resident_send_source_detach(request).map_err(|_| {
+                    let mut detach = process.take_resident_send_source_detach(request).map_err(|_| {
                         Failure::Detach(
                             dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
                                 dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
@@ -3461,12 +3461,18 @@ impl<'roots> RustHostRootInventory<'roots> {
                     let finish = term_context.finish_exact_resident_send_source_detach(
                         process,
                         term_lease,
-                        detach,
+                        &mut detach,
                     );
                     work_performed = step_work
                         .checked_add(finish.work_performed)
                         .expect("RustHost send finish work fits usize");
-                    let sources = finish.result?;
+                    let sources = match finish.result {
+                        Ok(sources) => sources,
+                        Err(error) => {
+                            process.install_resident_send_source_detach(request, detach);
+                            return Err(error);
+                        }
+                    };
                     Ok(RustHostResidentSendDetachOutcome::Ready { sources })
                 }
             }
@@ -4497,13 +4503,17 @@ impl<'roots> RunningRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         request: &dreamvm_interp::ResidentNifInitRequest,
     ) -> Result<(), RunningResidentNifInitPreparationFailure> {
-        let detach = interp
-            .take_resident_nif_init_detach(request)
+        let finish = interp
+            .with_resident_nif_init_detach_mut(request, |detach| {
+                term_context.finish_resident_nif_init_detach(term_lease, detach)
+            })
             .map_err(RunningResidentNifInitPreparationFailure::Request)?;
-        let finish = term_context.finish_resident_nif_init_detach(term_lease, detach);
         let source = finish
             .result
             .map_err(|_| RunningResidentNifInitPreparationFailure::Source)?;
+        let _detach = interp
+            .take_resident_nif_init_detach(request)
+            .map_err(RunningResidentNifInitPreparationFailure::Request)?;
         interp
             .install_resident_nif_init_document_session(request, source)
             .map_err(RunningResidentNifInitPreparationFailure::Request)?;
@@ -4578,18 +4588,20 @@ impl<'roots> RunningRootInventory<'roots> {
         let outcome = match progress {
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending => RunningResidentRustlerCallDetachOutcome::Retry,
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready => {
-                let detach = interp
-                    .take_resident_rustler_call_detach(call)
+                let finish = interp
+                    .with_resident_rustler_call_detach_mut(call, |detach| {
+                        heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
+                    })
                     .map_err(RunningResidentRustlerCallDetachFailure::Request)?;
-                let finish = heap_scope
-                    .finish_owned_term_cohort_detach(term_lease, detach);
                 let cohort = finish.result.map_err(|failure| RunningResidentRustlerCallDetachFailure::Source {
-                        // The lower finish consumes its session. Its receipt
-                        // proves that every allocation need was already
-                        // satisfied, so any failure here is terminal.
+                        // A ready transaction has completed every allocation
+                        // admission, so a pin refusal is terminal.
                         retry_safe: false,
                         failure,
                     })?;
+                interp
+                    .take_resident_rustler_call_detach(call)
+                    .map_err(RunningResidentRustlerCallDetachFailure::Request)?;
 
                 let finish = interp.finish_resident_rustler_call_detach(call, cohort);
                 if let Err((failure, cohort)) = finish {
@@ -4719,7 +4731,29 @@ impl<'roots> RunningRootInventory<'roots> {
         let outcome = match progress {
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending => RunningResidentCallSourceDetachOutcome::Retry,
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready => {
-                let detach = match purpose {
+                let finish = match purpose {
+                    ResidentCallSourceDetachPurpose::ConfigFd { .. } => {
+                        interp.with_init_config_fd_detach_mut(target, |detach| {
+                            heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
+                        })
+                    }
+                    ResidentCallSourceDetachPurpose::CodeAtomicLoad => interp
+                        .with_code_atomic_load_detach_mut(target, |detach| {
+                            heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
+                        }),
+                    ResidentCallSourceDetachPurpose::RemoteFlag => interp
+                        .with_remote_flag_detach_mut(target, |detach| {
+                            heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
+                        }),
+                }
+                .map_err(RunningResidentCallSourceDetachFailure::Request)?;
+                let cohort = finish.result.map_err(|failure| RunningResidentCallSourceDetachFailure::Source {
+                        // The ready source has completed every allocation
+                        // admission, so a pin refusal is terminal.
+                        retry_safe: false,
+                        failure,
+                    })?;
+                match purpose {
                     ResidentCallSourceDetachPurpose::ConfigFd { .. } => {
                         interp.take_init_config_fd_detach(target)
                     }
@@ -4731,15 +4765,6 @@ impl<'roots> RunningRootInventory<'roots> {
                     }
                 }
                 .map_err(RunningResidentCallSourceDetachFailure::Request)?;
-                let finish = heap_scope
-                    .finish_owned_term_cohort_detach(term_lease, detach);
-                let cohort = finish.result.map_err(|failure| RunningResidentCallSourceDetachFailure::Source {
-                        // The lower finish consumes its session. Its receipt
-                        // proves that every allocation need was already
-                        // satisfied, so any failure here is terminal.
-                        retry_safe: false,
-                        failure,
-                    })?;
 
                 let finish = match purpose {
                     ResidentCallSourceDetachPurpose::ConfigFd { updated_map: true } => {
@@ -4843,19 +4868,22 @@ impl<'roots> RunningRootInventory<'roots> {
         let outcome = match progress {
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending => RunningResidentPersistentTermDetachOutcome::Retry,
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready => {
-                let detach = interp
-                    .take_persistent_term_detach(request)
+                let finish = interp
+                    .with_persistent_term_detach_mut(request, |detach| {
+                        heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
+                    })
                     .map_err(RunningResidentPersistentTermDetachFailure::Request)?;
-                let finish = heap_scope
-                    .finish_owned_term_cohort_detach(term_lease, detach);
                 let cohort = finish.result.map_err(
                         |failure| RunningResidentPersistentTermDetachFailure::Source {
-                            // Finish consumes the session, so failure cannot
-                            // preserve this transaction for another retry.
+                            // A ready transaction has completed every
+                            // allocation admission, so pin refusal is terminal.
                             retry_safe: false,
                             failure,
                         },
                     )?;
+                interp
+                    .take_persistent_term_detach(request)
+                    .map_err(RunningResidentPersistentTermDetachFailure::Request)?;
                 if let Err((failure, cohort)) =
                     interp.finish_persistent_term_detach(request, cohort)
                 {
@@ -4937,17 +4965,20 @@ impl<'roots> RunningRootInventory<'roots> {
         let outcome = match progress {
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending => RunningResidentEtsDetachOutcome::Retry,
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready => {
-                let detach = interp
-                    .take_ets_source_detach(request)
+                let finish = interp
+                    .with_ets_source_detach_mut(request, |detach| {
+                        heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
+                    })
                     .map_err(RunningResidentEtsDetachFailure::Request)?;
-                let finish = heap_scope
-                    .finish_owned_term_cohort_detach(term_lease, detach);
                 let cohort = finish.result.map_err(|failure| RunningResidentEtsDetachFailure::Source {
-                        // Finish consumes the session, so failure cannot
-                        // preserve this transaction for another retry.
+                        // A ready transaction has completed every allocation
+                        // admission, so pin refusal is terminal.
                         retry_safe: false,
                         failure,
                     })?;
+                interp
+                    .take_ets_source_detach(request)
+                    .map_err(RunningResidentEtsDetachFailure::Request)?;
 
                 if let Err(failure) = interp.finish_ets_source_detach(request, source, cohort) {
                     return Err(RunningResidentEtsDetachFailure::Request(failure));
@@ -5028,17 +5059,20 @@ impl<'roots> RunningRootInventory<'roots> {
         let outcome = match progress {
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending => RunningResidentDirectPortDetachOutcome::Retry,
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready => {
-                let detach = interp
-                    .take_direct_port_source_detach(request)
+                let finish = interp
+                    .with_direct_port_source_detach_mut(request, |detach| {
+                        heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
+                    })
                     .map_err(RunningResidentDirectPortDetachFailure::Request)?;
-                let finish = heap_scope
-                    .finish_owned_term_cohort_detach(term_lease, detach);
                 let cohort = finish.result.map_err(|failure| RunningResidentDirectPortDetachFailure::Source {
-                        // Finish consumes the session, so failure cannot
-                        // preserve this transaction for another retry.
+                        // A ready transaction has completed every allocation
+                        // admission, so pin refusal is terminal.
                         retry_safe: false,
                         failure,
                     })?;
+                interp
+                    .take_direct_port_source_detach(request)
+                    .map_err(RunningResidentDirectPortDetachFailure::Request)?;
 
                 if let Err(failure) = interp.finish_direct_port_source_detach(request, cohort) {
                     return Err(RunningResidentDirectPortDetachFailure::Request(failure));
@@ -5125,19 +5159,22 @@ impl<'roots> RunningRootInventory<'roots> {
         let outcome = match progress {
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending => RunningResidentCompletedReturnDetachOutcome::Retry,
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready => {
-                let detach = interp
-                    .take_completed_return_source_detach()
+                let finish = interp
+                    .with_completed_return_source_detach_mut(|detach| {
+                        heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
+                    })
                     .map_err(RunningResidentCompletedReturnDetachFailure::Request)?;
-                let finish = heap_scope
-                    .finish_owned_term_cohort_detach(term_lease, detach);
                 let cohort = finish.result.map_err(
                         |failure| RunningResidentCompletedReturnDetachFailure::Source {
-                            // Finish consumes the session, so failure cannot
-                            // preserve this transaction for another retry.
+                            // The ready transaction has completed every
+                            // allocation admission, so pin refusal is terminal.
                             retry_safe: false,
                             failure,
                         },
                     )?;
+                interp
+                    .take_completed_return_source_detach()
+                    .map_err(RunningResidentCompletedReturnDetachFailure::Request)?;
                 if let Err(failure) = interp.finish_completed_return_source_detach(cohort) {
                     return Err(RunningResidentCompletedReturnDetachFailure::Request(failure));
                 }
@@ -5225,19 +5262,22 @@ impl<'roots> RunningRootInventory<'roots> {
         let outcome = match progress {
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending => RunningResidentInitNotificationDetachOutcome::Retry,
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready => {
-                let detach = interp
-                    .take_resident_init_notification_detach(request)
+                let finish = interp
+                    .with_resident_init_notification_detach_mut(request, |detach| {
+                        heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
+                    })
                     .map_err(RunningResidentInitNotificationDetachFailure::Request)?;
-                let finish = heap_scope
-                    .finish_owned_term_cohort_detach(term_lease, detach);
                 let cohort = finish.result.map_err(
                         |failure| RunningResidentInitNotificationDetachFailure::Source {
-                            // Finish consumes the session, so failure cannot
-                            // preserve this transaction for another retry.
+                            // The ready transaction has completed every
+                            // allocation admission, so pin refusal is terminal.
                             retry_safe: false,
                             failure,
                         },
                     )?;
+                interp
+                    .take_resident_init_notification_detach(request)
+                    .map_err(RunningResidentInitNotificationDetachFailure::Request)?;
                 if let Err(failure) =
                     interp.finish_resident_init_notification_detach(request, cohort)
                 {
@@ -5319,15 +5359,18 @@ impl<'roots> RunningRootInventory<'roots> {
         let outcome = match progress {
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending => RunningSelectedTracePatternDetachOutcome::Retry,
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready => {
-                let detach = interp
-                    .take_selected_match_spec_detach(request)
+                let finish = interp
+                    .with_selected_match_spec_detach_mut(request, |detach| {
+                        heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
+                    })
                     .map_err(RunningSelectedMatchSpecDetachFailure::Request)?;
-                let finish = heap_scope
-                    .finish_owned_term_cohort_detach(term_lease, detach);
                 let cohort = finish.result.map_err(|failure| RunningSelectedMatchSpecDetachFailure::Source {
                         retry_safe: false,
                         failure,
                     })?;
+                interp
+                    .take_selected_match_spec_detach(request)
+                    .map_err(RunningSelectedMatchSpecDetachFailure::Request)?;
 
                 if let Err((failure, cohort)) =
                     interp.finish_selected_match_spec_detach(request, cohort)
@@ -5412,15 +5455,18 @@ impl<'roots> RunningRootInventory<'roots> {
         let outcome = match progress {
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending => RunningSelectedTracePatternDetachOutcome::Retry,
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready => {
-                let detach = interp
-                    .take_selected_trace_pattern_detach(request)
+                let finish = interp
+                    .with_selected_trace_pattern_detach_mut(request, |detach| {
+                        heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
+                    })
                     .map_err(RunningSelectedTracePatternDetachFailure::Request)?;
-                let finish = heap_scope
-                    .finish_owned_term_cohort_detach(term_lease, detach);
                 let cohort = finish.result.map_err(|failure| RunningSelectedTracePatternDetachFailure::Source {
                         retry_safe: false,
                         failure,
                     })?;
+                interp
+                    .take_selected_trace_pattern_detach(request)
+                    .map_err(RunningSelectedTracePatternDetachFailure::Request)?;
 
                 if let Err((failure, cohort)) =
                     interp.finish_selected_trace_pattern_detach(request, cohort, backtrace_depth)
@@ -5504,15 +5550,18 @@ impl<'roots> RunningRootInventory<'roots> {
         let outcome = match progress {
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending => RunningSelectedTracePatternDetachOutcome::Retry,
             dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready => {
-                let detach = interp
-                    .take_selected_call_trace_source_detach(request)
+                let finish = interp
+                    .with_selected_call_trace_source_detach_mut(request, |detach| {
+                        heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
+                    })
                     .map_err(RunningSelectedCallTraceSourceFailure::Request)?;
-                let finish = heap_scope
-                    .finish_owned_term_cohort_detach(term_lease, detach);
                 let cohort = finish.result.map_err(|failure| RunningSelectedCallTraceSourceFailure::Source {
                         retry_safe: false,
                         failure,
                     })?;
+                interp
+                    .take_selected_call_trace_source_detach(request)
+                    .map_err(RunningSelectedCallTraceSourceFailure::Request)?;
 
                 interp
                     .finish_selected_call_trace_source_detach(request, cohort)

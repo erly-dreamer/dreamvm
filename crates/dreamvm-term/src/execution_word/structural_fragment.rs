@@ -441,8 +441,6 @@ pub(super) struct FragmentFunProjection<'backing> {
     pub(super) new_uniq: Option<[u8; 16]>,
     pub(super) creator: Option<ValidatedLocalIdentityPayload>,
     pub(super) env: &'backing [FragmentStorageWord],
-    /// Original validated dormant metadata, without environment children.
-    pub(super) metadata: &'backing [FragmentStorageWord],
 }
 
 #[derive(Clone, Copy)]
@@ -908,18 +906,6 @@ impl FragmentStorageSealCandidate {
             #[cfg(test)]
             drop_probe: None,
         }
-    }
-
-    #[cfg(test)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "the fault probe preserves the exact unsealed candidate in its typed failure"
-    )]
-    pub(super) fn seal_region_set_detach_with_fault(
-        self,
-        fault: RegionSetDetachStructuralFault,
-    ) -> Result<StructuralFragmentSealSuccess, StructuralFragmentSealError> {
-        self.start_seal_region_set_detach_with_fault(fault).finish()
     }
 
     #[cfg(test)]
@@ -1913,7 +1899,6 @@ fn fragment_fun_payload(payload: &[FragmentStorageWord]) -> Option<FragmentFunPr
         new_uniq: shape.new_uniq,
         creator: shape.creator,
         env: shape.env,
-        metadata: &payload[..FRAGMENT_FUN_METADATA_WORDS],
     })
 }
 
@@ -2067,10 +2052,6 @@ impl FragmentBackingV1 {
             .map(|segment| segment._extent.get())
     }
 
-    pub(super) fn retained_requested_allocations(&self) -> u64 {
-        segment_backing_allocation_count(&self.segments)
-    }
-
     pub(super) const fn manifest_cursor(&self) -> FragmentManifestCursor {
         FragmentManifestCursor {
             segment: 0,
@@ -2078,6 +2059,7 @@ impl FragmentBackingV1 {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn visit_manifest_projections(
         &self,
         mut visit: impl FnMut(
@@ -3148,10 +3130,6 @@ impl ValidatedFragmentRootTable {
         self.count
     }
 
-    pub(super) fn retained_requested_allocations(&self) -> u64 {
-        root_table_allocation_count(&self.roots)
-    }
-
     pub(super) fn location(&self, ordinal: NonZeroU32) -> Option<FragmentRootLocation> {
         let index = usize::try_from(ordinal.get().checked_sub(1)?).ok()?;
         self.roots.get(index).copied()
@@ -3226,12 +3204,14 @@ pub struct ValidatedFragmentStorageProof {
 }
 
 impl ValidatedFragmentStorageProof {
+    #[cfg(test)]
     pub(super) fn retained_requested_bytes(&self) -> Option<u64> {
         retained_backing_report(&self._segments, &self._roots)
             .map(RetainedFragmentBackingReport::requested_bytes)
             .ok()
     }
 
+    #[cfg(test)]
     pub(super) fn retained_requested_allocations(&self) -> Option<u64> {
         retained_backing_report(&self._segments, &self._roots)
             .map(RetainedFragmentBackingReport::requested_allocations)
@@ -3254,6 +3234,7 @@ impl ValidatedFragmentStorageProof {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn into_fragment_backing(
         self,
     ) -> Result<FragmentProofParts, FragmentBackingRejection> {
@@ -3340,6 +3321,7 @@ impl FragmentBackingPreparationSession {
         }
     }
 
+    #[cfg(test)]
     fn finish(mut self) -> Result<FragmentProofParts, FragmentBackingRejection> {
         loop {
             match self.advance(usize::MAX).result? {
@@ -4817,6 +4799,7 @@ fn accumulate_retained_segment(
     Ok(())
 }
 
+#[cfg(test)]
 fn retained_backing_report(
     segments: &[SealedFragmentSegment],
     roots: &[FragmentRootLocation],
@@ -4833,16 +4816,6 @@ fn retained_backing_report(
         requested_bytes: bytes,
         requested_allocations: allocations,
     })
-}
-
-fn segment_backing_allocation_count(segments: &[SealedFragmentSegment]) -> u64 {
-    segments
-        .iter()
-        .fold(u64::from(!segments.is_empty()), |allocations, segment| {
-            allocations
-                .saturating_add(u64::from(segment.words.capacity() != 0))
-                .saturating_add(u64::from(segment.start_index.requested_bytes() != 0))
-        })
 }
 
 fn root_table_allocation_count(roots: &[FragmentRootLocation]) -> u64 {

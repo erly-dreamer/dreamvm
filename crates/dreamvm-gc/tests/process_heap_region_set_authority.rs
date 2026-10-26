@@ -2196,6 +2196,7 @@ fn detached_selected_fragment_root_installs_only_the_reply_body() {
             .with_term_scope(|mut scope| {
                 scope.detach_message_root_batch(&lease, roots[0], Some(roots[1]), &io_reply)
             })
+            .result
             .unwrap();
         batch
             .io_reply_as()
@@ -2394,6 +2395,7 @@ fn detached_mailbox_cohort_installs_inline_and_mixed_roles_atomically() {
         .with_term_scope(|mut scope| {
             scope.detach_message_root_batch(&lease, inline_payload, Some(inline_label), &io_reply)
         })
+        .result
         .unwrap()
         .into_mailbox();
     assert_eq!(
@@ -2457,6 +2459,7 @@ fn detached_mailbox_cohort_installs_inline_and_mixed_roles_atomically() {
                 };
                 scope.detach_message_root_batch(&lease, payload, Some(label), &io_reply)
             })
+            .result
             .unwrap();
         source
             .collect_with_region_root_inventory(
@@ -2577,6 +2580,7 @@ fn detached_io_reply_inline_atom_preserves_exact_registry_identity() {
         .with_term_scope(|mut scope| {
             scope.detach_message_root_batch(&lease, payload, None, &io_reply)
         })
+        .result
         .unwrap();
     detached
         .io_reply_as()
