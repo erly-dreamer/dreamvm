@@ -2291,16 +2291,19 @@ fn fitting_cold_literal_cohort_uses_vacancies_and_preserves_compound_aliases() {
     assert_heap_stock_matches_census(&owner);
     // The two separately detached float roots each contribute two
     // semantic words, and the 16-byte magnitude occupies two limbs plus
-    // its header. These cold records are not direct imported words.
+    // its header. The import receipt includes these cold shells alongside
+    // the four-word parent tuple and six-word single-entry map.
     let imported_cold_semantic_words =
         2 * super::FLOAT_HEAP_WORDS + super::normalized_bigint_heap_words(2).unwrap();
     assert_eq!(imported_cold_semantic_words, 7);
     assert_eq!(
+        commit.report.imported_allocation_words,
+        4 + 6 + imported_cold_semantic_words,
+        "the import receipt includes each cold shell exactly once"
+    );
+    assert_eq!(
         owner.heap_word_observation().young_words,
-        young_words_before
-            + commit.report.imported_allocation_words
-            + commit.constructed_words
-            + imported_cold_semantic_words,
+        young_words_before + commit.report.imported_allocation_words + commit.constructed_words,
         "the owner census includes imported cold semantic words"
     );
     let collected = owner

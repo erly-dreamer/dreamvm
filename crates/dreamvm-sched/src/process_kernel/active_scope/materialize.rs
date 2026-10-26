@@ -3398,6 +3398,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 _ => ResidentStatelessBifFailure::TerminalInstall,
             })? {
             dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => {
+                // This build mutates the running owner. Keep the active
+                // allocation interval current before replaying the BIF.
+                let (_, occupied) = heap_scope.young_allocation_pressure_base();
+                dreamvm_term::refresh_young_alloc_occupancy(occupied);
                 task.interp
                     .charge_resident_process_dictionary_bif(target, heap_scope, table)?;
                 return task.interp.finish_resident_process_dictionary(
@@ -3461,6 +3465,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
             )
             .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+        let (_, occupied) = heap_scope.young_allocation_pressure_base();
+        dreamvm_term::refresh_young_alloc_occupancy(occupied);
         task.interp
             .charge_resident_process_dictionary_bif(target, heap_scope, table)?;
         task.interp

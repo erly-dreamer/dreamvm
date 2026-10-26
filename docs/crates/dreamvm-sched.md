@@ -65,9 +65,10 @@ ordinary signal fold until that service completes the semantic check. The
 original persistent-term generation, public predecessors, complete roots and
 fatal-signal guards still determine when the service may advance.
 
-Successful stateless result construction refreshes the running owner's
-allocation-pressure occupancy from its committed contiguous young stock.
-Tail fits and complete-root growth share this publication boundary. The
+Successful stateless and process-dictionary result construction refreshes the
+running owner's allocation-pressure occupancy from its committed contiguous
+young stock. Tail fits and complete-root growth share this publication
+boundary. The
 refresh preserves the pending reservation, logical stack and sticky pressure;
 stopped-peer builds cannot replace the sender's allocation cache.
 
