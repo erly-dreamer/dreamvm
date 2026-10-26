@@ -1334,6 +1334,10 @@ impl ProcessTermScope<'_> {
                 .result
                 .map_err(ProcessOwnedTermFanoutDetachFailure::Detach)?
                 .into_exact_terms();
+            // Every destination is a nonempty prefix of this already
+            // validated source cohort, and its exact backing was reserved
+            // before detachment. The final seal repeats those ownership checks
+            // without a fallible capacity or cross-backing case remaining.
             let seal = |destination, storage| {
                 OwnedTermCohort::from_preallocated(storage).map_err(|rejection| {
                     ProcessOwnedTermFanoutDetachFailure::Cohort {

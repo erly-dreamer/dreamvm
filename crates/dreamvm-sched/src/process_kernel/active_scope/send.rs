@@ -1704,7 +1704,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             let sources = match sources {
                 Ok(Ok(step)) => {
-                    let _physical_work_performed = step.work_performed;
                     match step.result {
                         Ok(sources) => sources,
                         Err(dreamvm_process::ResidentSendSourcePreparationFailure::Storage)
