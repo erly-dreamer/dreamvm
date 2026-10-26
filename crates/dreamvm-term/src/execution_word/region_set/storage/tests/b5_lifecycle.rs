@@ -7354,6 +7354,12 @@ fn literal_area_append_expected_bytes(
 
 #[test]
 fn literal_area_binary_projection_and_active_append_preserve_exact_window() {
+    for alias_bit_len in [2040, 2045] {
+        check_literal_area_binary_projection_and_active_append(alias_bit_len);
+    }
+}
+
+fn check_literal_area_binary_projection_and_active_append(alias_bit_len: u64) {
     let domain = Domain::new();
     let fragments = HamtFragmentDomain::new(&domain.vm);
     let proof = execution_word_proof();
@@ -7381,8 +7387,12 @@ fn literal_area_binary_projection_and_active_append_preserve_exact_window() {
 
     // The alias object at word 5 selects an unaligned window in the carrier
     // at word 0. Inline, empty, and tuple roots cover the other append sources.
-    let alias_bit_len = 2045_u64;
     let alias_bit_start = 3_u64;
+    let (alias_kind, alias_shape) = if alias_bit_len.is_multiple_of(8) {
+        (ObjectKind::Binary, FragmentObjectShape::Binary)
+    } else {
+        (ObjectKind::BitBinary, FragmentObjectShape::BitBinary)
+    };
     let inline_bytes = [0x5a_u8; 64];
     let mut words = vec![
         proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
@@ -7390,7 +7400,7 @@ fn literal_area_binary_projection_and_active_append_preserve_exact_window() {
         proof.fragment_bigint_limb(2400),
         proof.fragment_bigint_limb(0),
         proof.fragment_bigint_limb(u64::from(lease_id.get().get())),
-        proof.fragment_header(ObjectKind::BitBinary, 4).unwrap(),
+        proof.fragment_header(alias_kind, 4).unwrap(),
         proof.fragment_bigint_limb(BINARY_WINDOW_ALIAS),
         proof.fragment_bigint_limb(alias_bit_len),
         proof.fragment_bigint_limb(alias_bit_start),
@@ -7419,8 +7429,7 @@ fn literal_area_binary_projection_and_active_append_preserve_exact_window() {
         words,
         vec![
             proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Binary),
-            proof
-                .fragment_object_start(WordOffset::new(5).unwrap(), FragmentObjectShape::BitBinary),
+            proof.fragment_object_start(WordOffset::new(5).unwrap(), alias_shape),
             proof.fragment_object_start(WordOffset::new(10).unwrap(), FragmentObjectShape::Binary),
             proof.fragment_object_start(WordOffset::new(21).unwrap(), FragmentObjectShape::Binary),
             proof.fragment_object_start(WordOffset::new(24).unwrap(), FragmentObjectShape::Tuple),
@@ -7511,6 +7520,20 @@ fn literal_area_binary_projection_and_active_append_preserve_exact_window() {
         })
         .unwrap();
     assert_eq!(alias_binary_layout, (Ok(Some(false)), Ok(Some(300))));
+    let aligned_bytes = owner
+        .with_owner_term_ref(alias_word, |term| term.copy_aligned_bitstring_bytes())
+        .unwrap()
+        .unwrap();
+    let expected_bytes = alias_bit_len.is_multiple_of(8).then(|| {
+        literal_area_append_expected_bytes(
+            &expected_carrier_bytes,
+            alias_bit_start,
+            alias_bit_len,
+            &[],
+            0,
+        )
+    });
+    assert_eq!(aligned_bytes, expected_bytes);
     let inline_binary_layout = owner
         .with_owner_term_ref(inline_word, |term| {
             (

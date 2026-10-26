@@ -3,6 +3,66 @@
 use super::*;
 
 #[test]
+fn literal_area_aligned_byte_copy_rejects_partial_byte_extents() {
+    let domain = Domain::new();
+    let cases = [
+        (EtfTerm::Binary(Vec::new()), Some(Vec::new())),
+        (EtfTerm::Binary(vec![0xa5, 0x12]), Some(vec![0xa5, 0x12])),
+        (
+            EtfTerm::BitBinary(erly_etf::BitBinary::new(vec![0x80], 1).unwrap()),
+            None,
+        ),
+        (
+            EtfTerm::BitBinary(erly_etf::BitBinary::new(vec![0xfe], 7).unwrap()),
+            None,
+        ),
+        (
+            EtfTerm::BitBinary(erly_etf::BitBinary::new(vec![0xa5, 0x80], 1).unwrap()),
+            None,
+        ),
+    ];
+    let inputs = cases
+        .iter()
+        .map(|(value, _)| ModuleLiteralInput::etf(value))
+        .collect::<Vec<_>>();
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(&inputs, module_literal_activation_identity(), |atom| {
+            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+        })
+        .unwrap();
+    cohort.enable_literal_area_admission_for_test();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let roles = (0..cases.len()).collect::<Vec<_>>();
+    let commit = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &roles, &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    for (root, (literal, expected)) in commit.exported_roots.iter().zip(&cases) {
+        let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+            panic!("the byte-copy source must retain its literal area: {literal:?}");
+        };
+        LiveB5Source::open(&owner)
+            .unwrap()
+            .literal_area_binding(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        assert_eq!(
+            owner
+                .with_owner_term_ref(*root, |term| term.copy_aligned_bitstring_bytes())
+                .unwrap()
+                .unwrap(),
+            *expected,
+            "{literal:?}",
+        );
+    }
+    owner.close();
+}
+
+#[test]
 fn exact_bitstring_payload_rejects_extent_and_nonzero_trailing_bits() {
     for (bytes, bit_len, expected) in [
         (

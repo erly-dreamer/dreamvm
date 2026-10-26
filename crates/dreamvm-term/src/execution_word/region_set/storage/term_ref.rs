@@ -195,7 +195,10 @@ fn copy_literal_area_bitstring(
         .area()
         .joined_binary_semantic_view(view.root())
         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-    let byte_len = usize::try_from(binary.bit_len().div_ceil(8))
+    if !binary.bit_len().is_multiple_of(8) {
+        return Ok(None);
+    }
+    let byte_len = usize::try_from(binary.bit_len() / 8)
         .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
     let mut bytes = Vec::new();
     bytes
