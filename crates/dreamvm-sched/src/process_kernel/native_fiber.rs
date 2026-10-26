@@ -546,15 +546,30 @@ impl NativeFiberRegistry {
     }
 
     #[cfg(not(feature = "beam"))]
-    pub(crate) fn next_request_deadline(&self) -> Option<std::time::Instant> {
+    pub(crate) fn next_wake_delay(
+        &self,
+        now_ms: u64,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
         self.entries
             .values()
             .filter_map(|entry| {
-                entry
-                    .fiber
+                let fiber = &entry.fiber;
+                let request = fiber
                     .requests
                     .as_ref()
                     .and_then(|group| group[0].deadline())
+                    .map(|deadline| deadline.saturating_duration_since(now));
+                let park = match &fiber.park {
+                    NativeFiberPark::Sleep(deadline)
+                    | NativeFiberPark::RecvAny(Some(deadline))
+                    | NativeFiberPark::RecvRefs {
+                        deadline: Some(deadline),
+                        ..
+                    } => Some(std::time::Duration::from_millis(deadline.saturating_sub(now_ms))),
+                    _ => None,
+                };
+                request.into_iter().chain(park).min()
             })
             .min()
     }

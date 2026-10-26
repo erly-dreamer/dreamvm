@@ -815,7 +815,6 @@ impl ProcessKernel {
     /// but idle parking and virtual-clock compression must observe both through
     /// one scalar authority or a short owner-exit retry can hide behind a much
     /// later receive timer.
-    #[cfg(any(feature = "beam", test))]
     pub(crate) fn next_scheduler_deadline(&mut self) -> Option<u64> {
         let process = self.state.next_timer_deadline();
         let owner_exit = self.residents.pending_owner_exit_earliest_deadline();
@@ -1097,17 +1096,17 @@ impl ProcessKernel {
 
     /// Park briefly while waiting for local ingress.
     pub fn park_for_io_public(&mut self, max_wait_ms: u64) {
+        let now_ms = dreamvm_timer::now_ms();
         let max_wait_ms = self
-            .residents
-            .pending_service_earliest_deadline()
-            .map(|deadline| max_wait_ms.min(deadline.saturating_sub(dreamvm_timer::now_ms())))
+            .next_scheduler_deadline()
+            .map(|deadline| max_wait_ms.min(deadline.saturating_sub(now_ms)))
             .unwrap_or(max_wait_ms);
         let wait = Duration::from_millis(max_wait_ms);
         #[cfg(not(feature = "beam"))]
         let wait = self
             .fibers
-            .next_request_deadline()
-            .map(|deadline| wait.min(deadline.saturating_duration_since(Instant::now())))
+            .next_wake_delay(now_ms, Instant::now())
+            .map(|delay| wait.min(delay))
             .unwrap_or(wait);
         // Child lifecycle publication shares this wake without activating
         // host ingress. Always arm it so the first publication can wake park.
