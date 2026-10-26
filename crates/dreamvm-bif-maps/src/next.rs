@@ -227,11 +227,13 @@ impl Next {
     ) -> Result<core::cmp::Ordering, YieldingResumeFailure> {
         let left = self.rows[left];
         let right = self.rows[right];
-        let order = dreamvm_term::selected_map_iteration_route_order(left.hash).cmp(
-            &dreamvm_term::selected_map_iteration_route_order(right.hash),
-        );
-        if order != core::cmp::Ordering::Equal {
-            return Ok(order);
+        if !self.physical {
+            let order = dreamvm_term::selected_map_iteration_route_order(left.hash).cmp(
+                &dreamvm_term::selected_map_iteration_route_order(right.hash),
+            );
+            if order != core::cmp::Ordering::Equal {
+                return Ok(order);
+            }
         }
         let order = context.roots_total_cmp(left.key, right.key)?;
         if order == core::cmp::Ordering::Equal {
@@ -557,11 +559,12 @@ impl YieldingBifContinuation for Next {
                     if self.key.is_none() {
                         self.key = Some(context.retain_tuple_element(self.item.unwrap(), 0)?);
                     }
-                    let hash = self.run.as_ref().unwrap().stored_hash();
                     self.rows.push(Row {
                         item: self.item.take().unwrap(),
                         key: self.key.take().unwrap(),
-                        hash,
+                        // Physical runs are selected by stored topology. Only
+                        // collision keys are compared; no leaf hash is needed.
+                        hash: 0,
                     });
                     self.run_position += 1;
                     self.phase = Phase::UnionOpen;

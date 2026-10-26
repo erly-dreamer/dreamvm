@@ -54,7 +54,10 @@ impl<C: PinCustody> PreparedMapUpdateResidentMapScheduleIn<C> {
 }
 
 impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
-    fn direct_schedule(&self, role: usize) -> Option<&PreparedMapUpdateDirectHamtScheduleIn<C>> {
+    pub(super) fn direct_schedule(
+        &self,
+        role: usize,
+    ) -> Option<&PreparedMapUpdateDirectHamtScheduleIn<C>> {
         self.map_schedules
             .get(*self.map_schedule_indices.get(&role)?)?
             .direct()
@@ -89,6 +92,42 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
             PreparedResidentMapSnapshotOrder::ExactKey => schedule.canonical.as_mut(),
         }
     }
+    fn direct_snapshot_entry_mut(
+        &mut self,
+        parent_role: usize,
+        order: PreparedResidentMapSnapshotOrder,
+        pair: usize,
+        pair_count: usize,
+        checkpoint: DirectHamtLeafCheckpoint,
+    ) -> Option<&mut PreparedMapUpdateDirectHamtSnapshotEntry> {
+        let schedule = self.direct_schedule_mut(parent_role)?;
+        if let Some(selected) = &mut schedule.selected {
+            return (order == PreparedResidentMapSnapshotOrder::Representation
+                && pair == 0
+                && selected.pair_count == pair_count
+                && selected.entry.checkpoint == checkpoint)
+                .then_some(&mut selected.entry);
+        }
+        let snapshot = match order {
+            PreparedResidentMapSnapshotOrder::Representation => schedule.physical.as_mut(),
+            PreparedResidentMapSnapshotOrder::ExactKey => schedule.canonical.as_mut(),
+        }?;
+        if snapshot.pair_count != pair_count {
+            return None;
+        }
+        let position = snapshot.representation_position;
+        match order {
+            PreparedResidentMapSnapshotOrder::Representation => snapshot
+                .representation_entry
+                .as_mut()
+                .filter(|entry| position == Some(pair) && entry.checkpoint == checkpoint),
+            PreparedResidentMapSnapshotOrder::ExactKey => snapshot
+                .entries
+                .get_mut(pair)
+                .filter(|entry| entry.checkpoint == checkpoint),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn direct_snapshots_for_test(
         &self,
@@ -144,6 +183,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 .push(PreparedMapUpdateResidentMapScheduleIn::Direct(
                     PreparedMapUpdateDirectHamtScheduleIn {
                         parent_role: request.parent_role,
+                        selected: None,
                         physical: None,
                         canonical: None,
                         order_semantic: PreparedLexicalSemanticWorkspace::new(),
@@ -203,10 +243,68 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         if !self.is_clear() {
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         }
+        if let PreparedResidentMapIterationSource::Direct {
+            pair_count,
+            checkpoint,
+            entry_count,
+        } = &run.source
+        {
+            if overlay || member >= *entry_count {
+                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+            }
+            let checkpoint = if *entry_count > 1 {
+                checkpoint.with_member(member)
+            } else {
+                *checkpoint
+            };
+            self.map_schedules
+                .try_reserve(1)
+                .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
+            self.map_schedule_indices
+                .try_reserve(1)
+                .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
+            self.cancellation_bindings
+                .try_reserve(1)
+                .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
+            self.map_schedules
+                .push(PreparedMapUpdateResidentMapScheduleIn::Direct(
+                    PreparedMapUpdateDirectHamtScheduleIn {
+                        parent_role: source_role,
+                        selected: Some(PreparedMapUpdateDirectHamtSelectedEntry {
+                            pair_count: *pair_count,
+                            entry: PreparedMapUpdateDirectHamtSnapshotEntry {
+                                checkpoint,
+                                key_role: None,
+                                value_role: None,
+                            },
+                        }),
+                        physical: None,
+                        canonical: None,
+                        order_semantic: PreparedLexicalSemanticWorkspace::new(),
+                    },
+                ));
+            self.map_schedule_indices.insert(source_role, 0);
+            self.receipt_update_generation = Some(generation);
+            self.receipt_source = Some(PreparedMapUpdateSemanticReceiptSource::ResidentRole(
+                source_role,
+            ));
+            return Ok(());
+        }
+        let PreparedResidentMapIterationSource::Hybrid {
+            version,
+            base,
+            overlay: overlay_entry,
+            base_len,
+            overlay_len,
+            ..
+        } = &run.source
+        else {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        };
         let (selected, len) = if overlay {
-            (run.overlay, run.overlay_len)
+            (*overlay_entry, *overlay_len)
         } else {
-            (run.base, run.base_len)
+            (*base, *base_len)
         };
         let checkpoint = selected
             .filter(|_| member < len)
@@ -242,7 +340,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 PreparedMapUpdateHybridSchedule {
                     parent_role: source_role,
                     requester: PreparedMapUpdateSemanticTaskTarget::Snapshot,
-                    version: run.version.clone(),
+                    version: version.clone(),
                     permutation: Vec::new(),
                     order_phase: ResidentMapSchedulePhase::Discover,
                     entries,
@@ -1716,6 +1814,63 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
             }
         }
+        for schedule in self
+            .map_schedules
+            .iter()
+            .filter_map(PreparedMapUpdateResidentMapScheduleIn::direct)
+        {
+            if let Some(selected) = &schedule.selected {
+                let valid = roots
+                    .word(schedule.parent_role)
+                    .and_then(|word| LiveRegionSemanticSource::new(owner, word).ok())
+                    .and_then(|source| {
+                        let SemanticValue::Object(object) = source.root_value().ok()? else {
+                            return None;
+                        };
+                        let (root, pair_count) = source.direct_hamt_root(object).ok().flatten()?;
+                        if pair_count != selected.pair_count {
+                            return None;
+                        }
+                        selected
+                            .entry
+                            .checkpoint
+                            .pair(&source.source, root, pair_count)
+                            .ok()
+                    })
+                    .is_some();
+                if !valid {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                }
+                if let Some(PreparedMapUpdateResidentSemanticRootNeed {
+                    locus:
+                        PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+                            parent_role,
+                            pair,
+                            pair_count,
+                            order,
+                            checkpoint,
+                            ..
+                        },
+                    ..
+                }) = self.pending_resident_root.as_ref()
+                    && *parent_role == schedule.parent_role
+                    && (*pair != 0
+                        || *pair_count != selected.pair_count
+                        || *order != PreparedResidentMapSnapshotOrder::Representation
+                        || *checkpoint != selected.entry.checkpoint)
+                {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                }
+                for role in [selected.entry.key_role, selected.entry.value_role]
+                    .into_iter()
+                    .flatten()
+                {
+                    if roots.word(role).is_none() {
+                        return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
+                    }
+                }
+            }
+        }
         for snapshot in self
             .map_schedules
             .iter()
@@ -1930,7 +2085,12 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         role: usize,
         open_source: &mut Option<LiveB5Source<'owner>>,
     ) -> Result<PreparedResidentRoleCanonicalization, PreparedMapUpdateSemanticPlanRejection> {
-        let direct_source = self.direct_schedule(role).is_some();
+        // Sequential schedules are admitted after identity registration.
+        // A selected entry is configured before its first source admission;
+        // once registered it retains the same role and identity guard.
+        let direct_source = self.direct_schedule(role).is_some_and(|schedule| {
+            schedule.selected.is_none() || self.resident_roles.contains(&role)
+        });
         let Some(object) =
             Self::live_object_for_role_with_open_source(owner, roots, role, open_source)?
         else {
@@ -2055,6 +2215,71 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 value_role: entry.value_role,
             },
             has_more,
+        })
+    }
+
+    pub(super) fn step_direct_hamt_iteration_entry(
+        &mut self,
+        generation: u64,
+        parent_role: usize,
+        pair_count: usize,
+        position: usize,
+    ) -> Result<PreparedResidentMapSnapshotProgress, PreparedMapUpdateSemanticPlanRejection> {
+        let selected = self
+            .direct_schedule(parent_role)
+            .and_then(|schedule| schedule.selected.as_ref())
+            .filter(|selected| selected.pair_count == pair_count)
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+        if position == 1 {
+            if selected.entry.key_role.is_none() || selected.entry.value_role.is_none() {
+                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+            }
+            return Ok(PreparedResidentMapSnapshotProgress::End { work_charged: 0 });
+        }
+        if position != 0 {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        }
+        let entry = selected.entry;
+        let side = if entry.key_role.is_none() {
+            Some(PreparedMapUpdateHybridEntrySide::Key)
+        } else if entry.value_role.is_none() {
+            Some(PreparedMapUpdateHybridEntrySide::Value)
+        } else {
+            None
+        };
+        if let Some(side) = side {
+            let need = PreparedMapUpdateResidentSemanticRootNeed {
+                update_generation: generation,
+                source_role: parent_role,
+                locus: PreparedMapUpdateResidentSemanticRootLocus::DirectHamtSnapshotEntry {
+                    parent_role,
+                    pair: 0,
+                    pair_count,
+                    order: PreparedResidentMapSnapshotOrder::Representation,
+                    checkpoint: entry.checkpoint,
+                    side,
+                },
+            };
+            match self.pending_resident_root.as_ref() {
+                None => self.pending_resident_root = Some(need.clone()),
+                Some(pending) if pending.matches(&need) => {}
+                Some(_) => return Err(PreparedMapUpdateSemanticPlanRejection::Candidate),
+            }
+            return Ok(
+                PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
+                    work_charged: 0,
+                    need,
+                },
+            );
+        }
+        Ok(PreparedResidentMapSnapshotProgress::Ready {
+            work_charged: 0,
+            entry: PreparedResidentMapSnapshotEntry {
+                checkpoint: None,
+                key_role: entry.key_role,
+                value_role: entry.value_role,
+            },
+            has_more: false,
         })
     }
 
@@ -4577,31 +4802,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             side,
         } = &need.locus
         {
-            let snapshot = self
-                .direct_snapshot_mut(*parent_role, *order)
-                .filter(|snapshot| {
-                    snapshot.parent_role == *parent_role
-                        && snapshot.pair_count == *pair_count
-                        && snapshot.order == *order
-                })
+            let entry = self
+                .direct_snapshot_entry_mut(*parent_role, *order, *pair, *pair_count, *checkpoint)
                 .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
-            let entry = match order {
-                PreparedResidentMapSnapshotOrder::Representation => {
-                    if snapshot.representation_position != Some(*pair) {
-                        return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
-                    }
-                    snapshot
-                        .representation_entry
-                        .as_mut()
-                        .filter(|entry| entry.checkpoint == *checkpoint)
-                        .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
-                }
-                PreparedResidentMapSnapshotOrder::ExactKey => snapshot
-                    .entries
-                    .get_mut(*pair)
-                    .filter(|entry| entry.checkpoint == *checkpoint)
-                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?,
-            };
             let role = match side {
                 PreparedMapUpdateHybridEntrySide::Key => &mut entry.key_role,
                 PreparedMapUpdateHybridEntrySide::Value => &mut entry.value_role,
@@ -5091,32 +5294,13 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             .as_ref()
             .map(|need| &need.locus)
         {
-            let Some(snapshot) =
-                self.direct_snapshot_mut(*parent_role, *order)
-                    .filter(|snapshot| {
-                        snapshot.parent_role == *parent_role
-                            && snapshot.pair_count == *pair_count
-                            && snapshot.order == *order
-                    })
-            else {
-                return false;
-            };
-            let entry = match order {
-                PreparedResidentMapSnapshotOrder::Representation => {
-                    if snapshot.representation_position != Some(*pair) {
-                        return false;
-                    }
-                    snapshot
-                        .representation_entry
-                        .as_mut()
-                        .filter(|entry| entry.checkpoint == *checkpoint)
-                }
-                PreparedResidentMapSnapshotOrder::ExactKey => snapshot
-                    .entries
-                    .get_mut(*pair)
-                    .filter(|entry| entry.checkpoint == *checkpoint),
-            };
-            let Some(entry) = entry else {
+            let Some(entry) = self.direct_snapshot_entry_mut(
+                *parent_role,
+                *order,
+                *pair,
+                *pair_count,
+                *checkpoint,
+            ) else {
                 return false;
             };
             let role = match side {

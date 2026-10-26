@@ -5432,6 +5432,27 @@ impl<'owner> RegionSetTermRef<'owner> {
         }
         self.with_published_source(|source| {
             let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+            let semantic =
+                LiveRegionSemanticSource::from_open_source(self.owner, source, self.word)
+                    .map_err(|_| malformed())?;
+            let SemanticValue::Object(object) = semantic.root_value().map_err(|_| malformed())?
+            else {
+                return Err(malformed());
+            };
+            if let Some((root, pair_count)) =
+                semantic.direct_hamt_root(object).map_err(|_| malformed())?
+            {
+                return super::map_allocation::select_direct_hamt_iteration(
+                    source, root, pair_count, path, reverse,
+                )
+                .map(|run| {
+                    run.map_or(
+                        PreparedResidentMapIterationSelection::InvalidPath,
+                        PreparedResidentMapIterationSelection::Run,
+                    )
+                })
+                .map_err(|_| malformed());
+            }
             let DecodedExecutionWord::External(reference) =
                 self.word.decode().map_err(|_| malformed())?
             else {
@@ -5506,15 +5527,17 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .ok_or_else(malformed)?;
             Ok(PreparedResidentMapIterationSelection::Run(
                 PreparedResidentMapIterationRun {
-                    version: PreparedMapUpdateHybridVersion::new(descriptor)
-                        .map_err(map_live_semantic_rejection)?,
-                    base: selected.base.checkpoint(0),
-                    overlay: selected.overlay.checkpoint(0),
-                    base_len: selected.base.len(),
-                    overlay_len: selected.overlay.len(),
+                    source: PreparedResidentMapIterationSource::Hybrid {
+                        version: PreparedMapUpdateHybridVersion::new(descriptor)
+                            .map_err(map_live_semantic_rejection)?,
+                        base: selected.base.checkpoint(0),
+                        overlay: selected.overlay.checkpoint(0),
+                        base_len: selected.base.len(),
+                        overlay_len: selected.overlay.len(),
+                        stored_hash,
+                    },
                     member: selected.member,
                     next_path: selected.next,
-                    stored_hash,
                 },
             ))
         })

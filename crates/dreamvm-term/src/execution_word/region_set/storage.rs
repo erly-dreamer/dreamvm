@@ -5209,34 +5209,52 @@ pub enum PreparedResidentMapSnapshotOrder {
 pub enum PreparedResidentMapIterationSelection {
     /// A valid Flat map has no stored HAMT routes.
     Flat,
-    /// The packed child rank lies outside the map's actual union node.
+    /// The packed child rank lies outside the map's actual physical node.
     InvalidPath,
-    /// One terminal of the original base/overlay union.
+    /// One terminal of the actual Direct/Area HAMT or Store/overlay union.
     Run(PreparedResidentMapIterationRun),
 }
 
 /// Source-free terminal run selected from a retained resident map root.
 ///
-/// This retains only logical weak version receipts and selected coordinates.
-/// The caller keeps the original map root and requalifies it before import.
+/// This retains only source-free selected ordinals and optional weak Store
+/// version receipts. The caller retains the original map root; each selected
+/// entry requalifies that root before projection or import.
 #[doc(hidden)]
 pub struct PreparedResidentMapIterationRun {
-    version: PreparedMapUpdateHybridVersion,
-    base: Option<crate::otp_hamt::OtpHamtIterationEntryCheckpoint>,
-    overlay: Option<crate::otp_hamt::OtpHamtIterationEntryCheckpoint>,
-    base_len: usize,
-    overlay_len: usize,
+    source: PreparedResidentMapIterationSource,
     member: usize,
     next_path: Option<[u64; 2]>,
-    stored_hash: u64,
+}
+
+enum PreparedResidentMapIterationSource {
+    Hybrid {
+        version: PreparedMapUpdateHybridVersion,
+        base: Option<crate::otp_hamt::OtpHamtIterationEntryCheckpoint>,
+        overlay: Option<crate::otp_hamt::OtpHamtIterationEntryCheckpoint>,
+        base_len: usize,
+        overlay_len: usize,
+        stored_hash: u64,
+    },
+    Direct {
+        pair_count: usize,
+        checkpoint: DirectHamtLeafCheckpoint,
+        entry_count: usize,
+    },
 }
 
 impl PreparedResidentMapIterationRun {
     pub const fn base_len(&self) -> usize {
-        self.base_len
+        match &self.source {
+            PreparedResidentMapIterationSource::Hybrid { base_len, .. } => *base_len,
+            PreparedResidentMapIterationSource::Direct { entry_count, .. } => *entry_count,
+        }
     }
     pub const fn overlay_len(&self) -> usize {
-        self.overlay_len
+        match &self.source {
+            PreparedResidentMapIterationSource::Hybrid { overlay_len, .. } => *overlay_len,
+            PreparedResidentMapIterationSource::Direct { .. } => 0,
+        }
     }
     pub const fn member(&self) -> usize {
         self.member
@@ -5244,8 +5262,13 @@ impl PreparedResidentMapIterationRun {
     pub const fn next_path(&self) -> Option<[u64; 2]> {
         self.next_path
     }
-    pub const fn stored_hash(&self) -> u64 {
-        self.stored_hash
+    /// The immutable Store/overlay hash, when that representation stores one.
+    /// Direct HAMT leaves retain no cached hash.
+    pub const fn stored_hash(&self) -> Option<u64> {
+        match &self.source {
+            PreparedResidentMapIterationSource::Hybrid { stored_hash, .. } => Some(*stored_hash),
+            PreparedResidentMapIterationSource::Direct { .. } => None,
+        }
     }
 }
 
@@ -5420,6 +5443,7 @@ struct PreparedMapUpdateDirectHamtSnapshotRequest {
 // Cursors and entries retain logical ordinals, never resident coordinates.
 struct PreparedMapUpdateDirectHamtScheduleIn<C: PinCustody> {
     parent_role: usize,
+    selected: Option<PreparedMapUpdateDirectHamtSelectedEntry>,
     physical: Option<PreparedMapUpdateDirectHamtSnapshot>,
     canonical: Option<PreparedMapUpdateDirectHamtSnapshot>,
     order_semantic: PreparedLexicalSemanticWorkspaceIn<C>,
@@ -5435,6 +5459,11 @@ enum PreparedMapUpdateResidentMapScheduleIn<C: PinCustody> {
 }
 
 type PreparedMapUpdateResidentMapSchedule = PreparedMapUpdateResidentMapScheduleIn<Seated>;
+
+struct PreparedMapUpdateDirectHamtSelectedEntry {
+    pair_count: usize,
+    entry: PreparedMapUpdateDirectHamtSnapshotEntry,
+}
 
 struct PreparedMapUpdateDirectHamtSnapshot {
     parent_role: usize,

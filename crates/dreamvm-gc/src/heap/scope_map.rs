@@ -3,6 +3,171 @@
 use super::*;
 
 impl ProcessTermScope<'_> {
+    /// Build a large canonical map from transient resident pins without moving.
+    /// The first pin is the result placeholder, followed by key/value pairs.
+    ///
+    /// # Errors
+    /// Refusal preserves the retained producer cohort and process policy.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn try_build_ordered_hamt_map(
+        &mut self,
+        lease: &SchedulerTermLease,
+        pins: Vec<RegionSetPinnedTerm>,
+        hashes: &[u64],
+    ) -> Result<
+        Option<ProcessBuiltTerm>,
+        ProcessRegionMapUpdatePointFailure<core::convert::Infallible>,
+    > {
+        use ProcessRegionMapUpdatePointFailure as Failure;
+        let identity = self
+            .region
+            .owner()
+            .root_scan_identity(lease)
+            .map_err(|rejection| Failure::TermDomain {
+                rejection,
+                promotion: None,
+            })?;
+        if self.is_encode_fenced() {
+            return Err(Failure::Prepare {
+                rejection: dreamvm_term::RegionSetMapUpdatePointRejection::EncodeFenced,
+                promotion: None,
+            });
+        }
+        let roots = self
+            .region
+            .owner()
+            .combine_complete_roots_and_pins(&identity, 0, core::iter::empty(), pins)
+            .map_err(|_| Failure::RootScratchAllocationFailure { promotion: None })?;
+        if roots.len() != hashes.len().saturating_mul(2).saturating_add(1) {
+            return Err(Failure::CommitInvariant { promotion: None });
+        }
+        let mut pairs = Vec::new();
+        pairs
+            .try_reserve_exact(hashes.len())
+            .map_err(|_| Failure::RootScratchAllocationFailure { promotion: None })?;
+        pairs.extend((0..hashes.len()).map(|pair| (pair * 2 + 1, pair * 2 + 2)));
+        let baseline = self.policy.region_set_binary_vheap_base();
+        let Some(commit) = self
+            .region
+            .owner_mut()
+            .install_ordered_hamt_map(lease, roots, 0, &pairs, hashes, false, baseline)
+            .map_err(|rejection| Failure::Prepare {
+                rejection,
+                promotion: None,
+            })?
+        else {
+            return Ok(None);
+        };
+        let dreamvm_term::RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots,
+            result_root_ordinal,
+            replacement_young_binary_words,
+            replacement_old_binary_words,
+            allocation_words,
+            retirement_incident,
+            ..
+        } = commit
+        else {
+            unreachable!("a fresh HAMT build changes its placeholder");
+        };
+        debug_assert!(!retirement_incident, "a nonmoving append retires no heap");
+        self.policy.account_constructed_words(allocation_words);
+        self.policy.settle_region_set_binary_usage(
+            replacement_young_binary_words,
+            replacement_old_binary_words,
+        );
+        Ok(Some(ProcessBuiltTerm {
+            fragment_words: 0,
+            fragment_span: None,
+            cohort_outputs: None,
+            literal_area_admissions: None,
+            word: rewritten_existing_roots[result_root_ordinal],
+            _thread_bound: core::marker::PhantomData,
+        }))
+    }
+
+    /// Complete a canonical map build under the original full root inventory.
+    ///
+    /// # Errors
+    /// Inventory, source and allocation refusal precede publication.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err, clippy::type_complexity)]
+    pub fn build_ordered_hamt_map_with_inventory<'roots, Retained, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        hashes: &[u64],
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, Retained, usize, Box<[(usize, usize)]>),
+            InventoryError,
+        >,
+    ) -> Result<(Retained, bool), ProcessRegionMapUpdatePointFailure<InventoryError>> {
+        use ProcessRegionMapUpdatePointFailure as Failure;
+        let identity = self
+            .region
+            .owner()
+            .root_scan_identity(lease)
+            .map_err(|rejection| Failure::TermDomain {
+                rejection,
+                promotion: None,
+            })?;
+        if self.is_encode_fenced() {
+            return Err(Failure::Prepare {
+                rejection: dreamvm_term::RegionSetMapUpdatePointRejection::EncodeFenced,
+                promotion: None,
+            });
+        }
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
+        let (mut roots, retained, target, pairs) =
+            build(&mut admission).map_err(|rejection| Failure::Inventory {
+                rejection,
+                promotion: None,
+            })?;
+        drop(admission);
+        let words = exact_root_scratch(roots.len(), roots.iter())
+            .ok_or(Failure::RootScratchAllocationFailure { promotion: None })?;
+        let baseline = self.policy.region_set_binary_vheap_base();
+        let commit = self
+            .region
+            .owner_mut()
+            .install_ordered_hamt_map(
+                lease,
+                words.into_boxed_slice(),
+                target,
+                &pairs,
+                hashes,
+                true,
+                baseline,
+            )
+            .map_err(|rejection| Failure::Prepare {
+                rejection,
+                promotion: None,
+            })?
+            .expect("a complete inventory admits moving HAMT construction");
+        let dreamvm_term::RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots,
+            replacement_young_binary_words,
+            replacement_old_binary_words,
+            allocation_words,
+            retirement_incident,
+            ..
+        } = commit
+        else {
+            unreachable!("a fresh HAMT build changes its placeholder");
+        };
+        roots.publish_rewritten(self.region.owner(), lease, &rewritten_existing_roots);
+        self.policy.account_constructed_words(allocation_words);
+        self.policy.settle_region_set_binary_usage(
+            replacement_young_binary_words,
+            replacement_old_binary_words,
+        );
+        drop(roots);
+        Ok((retained, retirement_incident))
+    }
+
     /// Lend one immutable RegionSet source through a bounded yielding
     /// semantic pair operation and its nonmoving descendant fulfillment.
     #[doc(hidden)]

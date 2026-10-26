@@ -738,3 +738,536 @@ fn canonical_empty_tuple_module_inline_and_update_keep_zero_storage() {
     }
     owner.close();
 }
+
+fn owner_with_map_capacity(domain: &Domain) -> RegionSetOwner {
+    RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(0, 512, DirectStartShape::Boxed),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap()
+}
+
+fn promote_32_pair_map(
+    owner: &mut RegionSetOwner,
+    domain: &Domain,
+    roots: Box<[ExecutionWord]>,
+) -> ExecutionWord {
+    promote_32_pair_map_with_hashes(owner, domain, roots, (0_u64..32).collect(), 32)
+}
+
+fn promote_32_pair_map_with_hashes(
+    owner: &mut RegionSetOwner,
+    domain: &Domain,
+    roots: Box<[ExecutionWord]>,
+    hashes: Vec<u64>,
+    incoming_hash: u64,
+) -> ExecutionWord {
+    assert_eq!(hashes.len(), 32);
+    assert!(roots.len() >= 4);
+    let source = roots[1];
+    let key = roots[2];
+    let value = roots[3];
+    let promotion =
+        PreparedMapUpdateFlatPromotion::new(hashes, (0_usize..33).collect(), 32).unwrap();
+    let receipt = owner
+        .prepare_map_update_point_receipt(
+            &domain.lease,
+            300,
+            1,
+            source,
+            2,
+            key,
+            3,
+            value,
+            incoming_hash,
+            PreparedMapUpdatePointRoute::FlatPromote {
+                insertion: 32,
+                pair_count: 32,
+            },
+        )
+        .unwrap();
+    let RegionSetMapUpdatePointCommit::Changed {
+        rewritten_existing_roots,
+        result_root_ordinal,
+        ..
+    } = owner
+        .install_prepared_map_update_point_with_flat_promotion(
+            &domain.lease,
+            300,
+            roots,
+            receipt,
+            Some(promotion),
+        )
+        .unwrap()
+    else {
+        panic!("the thirty-third key promotes the FlatMap to a direct HAMT")
+    };
+    assert_eq!(result_root_ordinal, 1);
+    rewritten_existing_roots[result_root_ordinal]
+}
+
+fn small_direct_hamt(domain: &Domain) -> (RegionSetOwner, ExecutionWord) {
+    small_direct_hamt_with_hashes(domain, (0_u64..32).collect(), 32)
+}
+
+fn small_direct_hamt_with_hashes(
+    domain: &Domain,
+    hashes: Vec<u64>,
+    incoming_hash: u64,
+) -> (RegionSetOwner, ExecutionWord) {
+    let mut owner = owner_with_map_capacity(domain);
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut pairs = Vec::new();
+        for key in 0_i64..32 {
+            pairs.push((builder.small(key)?, builder.small(key + 100)?));
+        }
+        let map = builder.canonical_map_from_destination_ordered_roots(&pairs)?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let source = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    let key = ExecutionWord::small(32).unwrap();
+    let value = ExecutionWord::small(132).unwrap();
+    let map = promote_32_pair_map_with_hashes(
+        &mut owner,
+        domain,
+        Box::new([source, source, key, value]),
+        hashes,
+        incoming_hash,
+    );
+    (owner, map)
+}
+
+fn shared_words(owner: &RegionSetOwner, domain: &Domain, root: ExecutionWord) -> u64 {
+    owner
+        .with_term_ref(&domain.lease, root, |term| term.shared_copy_words())
+        .unwrap()
+        .unwrap()
+}
+
+fn pair_of_map_roots(
+    owner: &mut RegionSetOwner,
+    domain: &Domain,
+    original: ExecutionWord,
+    updated: ExecutionWord,
+) -> ExecutionWord {
+    let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
+        let original = builder.existing(roots.get(0).unwrap())?;
+        let updated = builder.existing(roots.get(1).unwrap())?;
+        let pair = builder.tuple(&[original, updated])?;
+        builder.select_result(pair)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(2, Box::new([0, 1])).unwrap(),
+    )
+    .unwrap();
+    owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([original, updated]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root
+}
+
+fn direct_hamt_words_and_nonzero_area_offset(
+    owner: &RegionSetOwner,
+    root: ExecutionWord,
+) -> (u64, bool) {
+    use super::map_allocation::{
+        DirectHamtNodeRef, DirectMapAllocationKind as Kind, DirectMapAllocationView,
+        LiteralAreaMapAllocationView, direct_hamt_child,
+    };
+
+    let source = LiveB5Source::open_region_set_detach(owner).unwrap();
+    let (map_root, _) = owner
+        .map_update_direct_hamt_shape(root)
+        .unwrap()
+        .expect("the updated map is a direct HAMT");
+    let mut nodes = vec![map_root];
+    let mut visited = std::collections::HashSet::new();
+    let mut words = 0_u64;
+    let mut nonzero_area_offset = false;
+    while let Some(node) = nodes.pop() {
+        if !visited.insert(node) {
+            continue;
+        }
+        match node {
+            DirectHamtNodeRef::Process { space, start, kind } => {
+                let view = DirectMapAllocationView::at(&source, space, start)
+                    .unwrap()
+                    .expect("each process node is a checked map allocation");
+                assert_eq!(view.kind(), kind);
+                words = words.checked_add(view.semantic_words()).unwrap();
+                let child_count = match kind {
+                    Kind::HamtHead { bitmap, .. } | Kind::Bitmap { bitmap } => {
+                        bitmap.count_ones() as usize
+                    }
+                    Kind::Collision { entry_count } => entry_count,
+                    Kind::Leaf => 0,
+                    Kind::FlatMap { .. } => panic!("a direct HAMT contains no FlatMap nodes"),
+                };
+                for ordinal in 0..child_count {
+                    nodes.push(direct_hamt_child(&source, node, ordinal).unwrap());
+                }
+            }
+            DirectHamtNodeRef::LiteralArea {
+                reference,
+                generation,
+                kind,
+            } => {
+                let location = RelocationWordLocation::Root(reference.word_offset() as usize);
+                let view =
+                    LiteralAreaMapAllocationView::at(&source, reference, kind, location).unwrap();
+                assert_eq!(view.generation(), generation);
+                assert_eq!(view.kind(), kind);
+                nonzero_area_offset |= reference.word_offset() > 0;
+            }
+        }
+    }
+    (words, nonzero_area_offset)
+}
+
+#[test]
+fn direct_hamt_shared_size_counts_unshared_words_and_survives_relocation() {
+    let domain = Domain::new();
+    let (mut owner, mut map) = small_direct_hamt(&domain);
+
+    // The sequential hashes route two entries through each root slot, with
+    // three entries in slot zero. The checked graph has one head, sixteen
+    // bitmap nodes, and thirty-three leaf cons cells.
+    assert_eq!(shared_words(&owner, &domain, map), 133);
+
+    for mode in [B5CollectionMode::Minor, B5CollectionMode::Full] {
+        let collected = owner
+            .collect_stopped_for(&domain.lease, Box::new([map]), mode, None)
+            .ok()
+            .expect("the promoted direct HAMT survives collection");
+        owner = collected.owner;
+        map = collected.roots[0];
+        assert_eq!(shared_words(&owner, &domain, map), 133);
+    }
+    owner.close();
+}
+
+#[test]
+fn direct_hamt_shared_size_counts_compound_keys_and_nested_maps_once() {
+    let domain = Domain::new();
+    let mut owner = owner_with_map_capacity(&domain);
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let seven = builder.small(7)?;
+        let eight = builder.small(8)?;
+        let child = builder.tuple(&[seven, eight])?;
+        let nested = builder.canonical_map_from_destination_ordered_roots(&[(child, child)])?;
+        let nine = builder.small(9)?;
+        let compound_key = builder.tuple(&[child, nine])?;
+        let mut pairs = Vec::new();
+        for key in 0_i64..32 {
+            pairs.push((builder.small(key)?, nested));
+        }
+        let map = builder.canonical_map_from_destination_ordered_roots(&pairs)?;
+        let roots = builder.tuple(&[map, compound_key, nested])?;
+        builder.select_result(roots)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let bundle = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    let [source, key, value] = owner
+        .with_term_ref(&domain.lease, bundle, |term| {
+            [
+                term.tuple_element_word(0).unwrap().unwrap(),
+                term.tuple_element_word(1).unwrap().unwrap(),
+                term.tuple_element_word(2).unwrap().unwrap(),
+            ]
+        })
+        .unwrap();
+    let map = promote_32_pair_map(&mut owner, &domain, Box::new([bundle, source, key, value]));
+
+    // HAMT 133, nested one-entry FlatMap plus its key tuple and shared child
+    // (9), and the compound key tuple (3). Both map roles reuse the child.
+    assert_eq!(shared_words(&owner, &domain, map), 145);
+    owner.close();
+}
+
+#[test]
+fn direct_hamt_shared_size_counts_shared_path_copies_once() {
+    let domain = Domain::new();
+    let (mut owner, original) = small_direct_hamt(&domain);
+    let key = ExecutionWord::small(0).unwrap();
+    let replacement = ExecutionWord::small(999).unwrap();
+    let receipt = owner
+        .prepare_map_update_point_receipt(
+            &domain.lease,
+            301,
+            1,
+            original,
+            2,
+            key,
+            3,
+            replacement,
+            0,
+            PreparedMapUpdatePointRoute::DirectHamtReplace {
+                candidate: 0,
+                pair_count: 33,
+            },
+        )
+        .unwrap();
+    let RegionSetMapUpdatePointCommit::Changed {
+        rewritten_existing_roots,
+        result_root_ordinal,
+        ..
+    } = owner
+        .install_prepared_map_update_point(
+            &domain.lease,
+            301,
+            Box::new([original, original, key, replacement]),
+            receipt,
+        )
+        .unwrap()
+    else {
+        panic!("changing one HAMT value creates a path-copied map root")
+    };
+    let updated = rewritten_existing_roots[result_root_ordinal];
+    assert_eq!(shared_words(&owner, &domain, original), 133);
+    assert_eq!(shared_words(&owner, &domain, updated), 133);
+
+    let pair = pair_of_map_roots(&mut owner, &domain, original, updated);
+    // The changed root and its key-zero path are new. The other fifteen
+    // bitmap branches and their leaves, plus two leaves under branch zero,
+    // retain their original allocation identities.
+    assert_eq!(shared_words(&owner, &domain, pair), 160);
+    owner.close();
+}
+
+#[test]
+fn direct_hamt_shared_size_counts_full_hash_collision_nodes_and_shared_leaves() {
+    use super::map_allocation::{DirectMapAllocationKind as Kind, direct_hamt_child, node_kind};
+
+    let domain = Domain::new();
+    let (mut owner, original) = small_direct_hamt_with_hashes(&domain, vec![7; 32], 7);
+
+    let live = LiveB5Source::open_region_set_detach(&owner).unwrap();
+    let (mut node, pair_count) = owner
+        .map_update_direct_hamt_shape(original)
+        .unwrap()
+        .expect("the promoted map is a direct HAMT");
+    assert_eq!(pair_count, 33);
+    let mut depth = 0;
+    loop {
+        match node_kind(node) {
+            Kind::HamtHead { bitmap, .. } | Kind::Bitmap { bitmap } => {
+                assert_eq!(bitmap.count_ones(), 1);
+                node = direct_hamt_child(&live, node, 0).unwrap();
+                depth += 1;
+            }
+            Kind::Collision { entry_count } => {
+                assert_eq!(depth, 16);
+                assert_eq!(entry_count, 33);
+                break;
+            }
+            _ => panic!("identical full hashes route through a collision tuple"),
+        }
+    }
+    assert_eq!(shared_words(&owner, &domain, original), 133);
+
+    let key = ExecutionWord::small(0).unwrap();
+    let replacement = ExecutionWord::small(999).unwrap();
+    let receipt = owner
+        .prepare_map_update_point_receipt(
+            &domain.lease,
+            303,
+            1,
+            original,
+            2,
+            key,
+            3,
+            replacement,
+            7,
+            PreparedMapUpdatePointRoute::DirectHamtReplace {
+                candidate: 0,
+                pair_count: 33,
+            },
+        )
+        .unwrap();
+    let RegionSetMapUpdatePointCommit::Changed {
+        rewritten_existing_roots,
+        result_root_ordinal,
+        ..
+    } = owner
+        .install_prepared_map_update_point(
+            &domain.lease,
+            303,
+            Box::new([original, original, key, replacement]),
+            receipt,
+        )
+        .unwrap()
+    else {
+        panic!("changing one collision value creates a path-copied map root")
+    };
+    let updated = rewritten_existing_roots[result_root_ordinal];
+    let pair = pair_of_map_roots(&mut owner, &domain, original, updated);
+    // Every collision-path allocation is copied. The thirty-two unchanged
+    // leaves retain their identities and are counted once across both roots.
+    assert_eq!(shared_words(&owner, &domain, pair), 205);
+    owner.close();
+}
+
+#[test]
+fn direct_hamt_shared_size_excludes_nonzero_literal_area_nodes() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let (literal_tuple, _) = fragments.tuple_root(&[707, 709]);
+    let mut pairs: Vec<_> = (0_i64..64)
+        .map(|key| (persistent_small(key), persistent_small(key + 1)))
+        .collect();
+    pairs[63].1 = literal_tuple;
+    let store =
+        Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap());
+    let edge = PersistentNestedStoreEdge::from_shared(Arc::clone(&store));
+    let (fragment, _) = seal_nested_store_owned_fragment(&domain.lease, &edge).unwrap();
+    let mut owned: Vec<_> = fragment.into_owned_roots().unwrap().into_terms().collect();
+    let version = publish_persistent_term_mutation(
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(
+                OwnedTerm::portable_small(777).unwrap(),
+                owned.pop().unwrap(),
+            )
+            .unwrap(),
+    );
+    owned.push(
+        version
+            .lookup(OwnedTerm::portable_small(777).unwrap())
+            .unwrap()
+            .unwrap(),
+    );
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        owned,
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let imported = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let mut roots = imported.exported_roots.to_vec();
+    owner
+        .compact_stopped_roots(
+            &domain.lease,
+            RegionSetCollectionKind::Hibernate,
+            &mut roots,
+        )
+        .unwrap();
+    let source = roots[0];
+    let (area_root, pair_count) = owner
+        .map_update_direct_hamt_shape(source)
+        .unwrap()
+        .expect("the imported literal map retains a checked HAMT head");
+    assert_eq!(pair_count, 64);
+    assert!(matches!(
+        area_root,
+        super::map_allocation::DirectHamtNodeRef::LiteralArea { .. }
+    ));
+    // Keep an allocated tuple in key 63's literal leaf. The source zero and
+    // updated-map comparison detect counting its Area descendants.
+    assert_eq!(shared_words(&owner, &domain, source), 0);
+
+    let key = ExecutionWord::small(0).unwrap();
+    let value = ExecutionWord::small(999).unwrap();
+    let hash = store
+        .map_update_hash_for_test(&persistent_small(0))
+        .unwrap();
+    let live = LiveB5Source::open_region_set_detach(&owner).unwrap();
+    let route = super::map_allocation::direct_hamt_point_route_from_node(
+        &live,
+        area_root,
+        crate::otp_hamt::MapKeyHash64::from_raw(hash),
+    )
+    .unwrap();
+    let candidate = (0..route.candidate_count())
+        .find(|candidate| route.candidate_key(&live, *candidate).unwrap() == key)
+        .expect("the source hash selects key zero");
+    let receipt = owner
+        .prepare_map_update_point_receipt(
+            &domain.lease,
+            302,
+            1,
+            source,
+            2,
+            key,
+            3,
+            value,
+            hash,
+            PreparedMapUpdatePointRoute::DirectHamtReplace {
+                candidate,
+                pair_count,
+            },
+        )
+        .unwrap();
+    let RegionSetMapUpdatePointCommit::Changed {
+        rewritten_existing_roots,
+        result_root_ordinal,
+        ..
+    } = owner
+        .install_prepared_map_update_point(
+            &domain.lease,
+            302,
+            Box::new([source, source, key, value]),
+            receipt,
+        )
+        .unwrap()
+    else {
+        panic!("changing a literal map value creates a resident path copy")
+    };
+    let updated = rewritten_existing_roots[result_root_ordinal];
+    let (direct_words, nonzero_area_offset) =
+        direct_hamt_words_and_nonzero_area_offset(&owner, updated);
+    assert!(
+        nonzero_area_offset,
+        "the resident path retains an area node at a nonzero offset"
+    );
+    assert_eq!(shared_words(&owner, &domain, updated), direct_words);
+    drop(version);
+    owner.close();
+}

@@ -427,6 +427,13 @@ pub(super) struct DirectHamtLeafCheckpoint {
 }
 
 impl DirectHamtLeafCheckpoint {
+    pub(super) fn with_member(self, member: usize) -> Self {
+        Self {
+            leaf_ordinal: member,
+            ..self
+        }
+    }
+
     pub(super) fn pair(
         self,
         source: &LiveB5Source<'_>,
@@ -448,6 +455,103 @@ impl DirectHamtLeafCheckpoint {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
         direct_hamt_leaf_pair(source, leaf)
+    }
+}
+
+/// Decode a packed traversal-rank path against the actual typed HAMT graph.
+/// A full collision consumes the complete terminal; high digits after a leaf
+/// are ignored. Only inert leaf ordinals and the successor path leave the loan.
+pub(super) fn select_direct_hamt_iteration(
+    source: &LiveB5Source<'_>,
+    root: DirectHamtNodeRef,
+    pair_count: usize,
+    packed: [u64; 2],
+    reverse: bool,
+) -> Result<Option<PreparedResidentMapIterationRun>, B5RelocationRejection> {
+    if !matches!(node_kind(root), DirectMapAllocationKind::HamtHead { map_size, .. } if map_size == pair_count)
+    {
+        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+    }
+    let mut parent = root;
+    let mut ranks = [0_usize; 16];
+    let mut counts = [0_usize; 16];
+    let mut path = [0_u8; 17];
+    let mut depth = 0;
+    loop {
+        let count = match node_kind(parent) {
+            DirectMapAllocationKind::HamtHead { bitmap, .. }
+            | DirectMapAllocationKind::Bitmap { bitmap }
+                if depth < 16 =>
+            {
+                bitmap.count_ones() as usize
+            }
+            _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
+        };
+        let rank = ((packed[0] >> (depth * 4)) & 15) as usize;
+        if rank >= count {
+            return Ok(None);
+        }
+        let ordinal = if reverse { count - rank - 1 } else { rank };
+        ranks[depth] = rank;
+        counts[depth] = count;
+        let child = direct_hamt_child(source, parent, ordinal)?;
+        let terminal = match node_kind(child) {
+            DirectMapAllocationKind::Leaf => Some((
+                DirectHamtLeafCheckpoint {
+                    path,
+                    depth: depth as u8,
+                    leaf_ordinal: ordinal,
+                },
+                1,
+                0,
+            )),
+            DirectMapAllocationKind::Collision { entry_count }
+                if depth == 15 && entry_count > 1 =>
+            {
+                path[depth] = ordinal as u8;
+                let member = (packed[1] & 15) as usize;
+                if member >= entry_count {
+                    return Ok(None);
+                }
+                Some((
+                    DirectHamtLeafCheckpoint {
+                        path,
+                        depth: 16,
+                        leaf_ordinal: 0,
+                    },
+                    entry_count,
+                    member,
+                ))
+            }
+            DirectMapAllocationKind::Bitmap { .. } if depth < 15 => None,
+            _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
+        };
+        if let Some((checkpoint, entry_count, member)) = terminal {
+            let mut next_path = None;
+            for level in (0..=depth).rev() {
+                if ranks[level] + 1 < counts[level] {
+                    ranks[level] += 1;
+                    let mut next = 0;
+                    for (index, rank) in ranks[..=level].iter().enumerate() {
+                        next |= (*rank as u64) << (index * 4);
+                    }
+                    next_path = Some([next, 0]);
+                    break;
+                }
+            }
+            return Ok(Some(PreparedResidentMapIterationRun {
+                source: PreparedResidentMapIterationSource::Direct {
+                    pair_count,
+                    checkpoint,
+                    entry_count,
+                },
+                member,
+                next_path,
+            }));
+        }
+        path[depth] = ordinal as u8;
+        parent = child;
+        depth += 1;
     }
 }
 

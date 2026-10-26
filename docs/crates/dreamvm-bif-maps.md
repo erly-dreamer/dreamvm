@@ -43,8 +43,12 @@ cohort; successful publication consumes it once. Pair admission and coordinate
 moves retain their outer slice bound. Comparison does not add public reductions;
 existing read and construction billing remains unchanged.
 The typed exact unique ascending qualification lets the same canonical
-destination build skip synchronous graph comparisons. Existing unqualified
-callers retain their current source-order destination preparation.
+destination build skip synchronous graph comparisons. Above the Flat-map
+limit, the same bounded producer hashes each unique resident key and publishes
+a Direct HAMT through the ordinary heap-owned map writer. The fitting path
+borrows local pins; growth rewrites the complete inventory before publication.
+Existing unqualified callers retain their current source-order destination
+preparation.
 
 `maps:keys/1` and
 `maps:values/1`. It has no owning `Term` map, callback table, or
@@ -52,11 +56,12 @@ scheduler. Applications use the loaded OTP `maps` module.
 
 The lexical inventory is unconditional; the crate exposes no migration selector.
 
-Large unordered incremental `erts_internal:map_next/3` walks the original
-Store/resident HAMT union by packed child rank. Each selected association enters
+Large unordered incremental `erts_internal:map_next/3` walks actual Direct and
+literal-area HAMT nodes by packed child rank. Store-backed roots retain their
+original Store/resident union routing. Each selected association enters
 through the existing snapshot transaction. Only a full-hash collision terminal
-needs retained-root exact-key sorting; singleton terminals use their stored
-routing hash without rehashing. Full `maps:keys/1` and `maps:values/1`
+needs retained-root exact-key sorting. Physical runs need no leaf rehash or
+cached routing hash. Full `maps:keys/1` and `maps:values/1`
 enumeration retain the direct snapshot walk, including key collection for
 ordered iteration. Physical Flat maps retain representation-order snapshots
 and the existing hash-route/exact-collision reconstruction, including valid

@@ -7909,7 +7909,7 @@ fn selected_union_snapshot_rebinds_pending_overlay_roots_and_run_after_collectio
         }
         path = run.next_path().expect("the overlay key is in the union");
     };
-    assert_eq!(run.stored_hash(), overlay_hash);
+    assert_eq!(run.stored_hash(), Some(overlay_hash));
     let store_edges = Arc::strong_count(&store);
     for collect in [true, false] {
         let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
@@ -8048,7 +8048,7 @@ fn selected_union_stored_compound_hash_matches_retained_key_in_base_and_overlay(
                     run
                 })
                 .unwrap();
-            if run.stored_hash() == retained_hash {
+            if run.stored_hash() == Some(retained_hash) {
                 break run;
             }
             path = run.next_path().expect("the nested-map key is in the union");
@@ -8057,7 +8057,13 @@ fn selected_union_stored_compound_hash_matches_retained_key_in_base_and_overlay(
         assert_eq!(selected.overlay_len(), usize::from(overlay));
         if !overlay {
             let descriptor = owner.map_update_hamt_descriptor(external_word(3)).unwrap();
-            let checkpoint = selected.base.unwrap();
+            let PreparedResidentMapIterationSource::Hybrid {
+                base: Some(checkpoint),
+                ..
+            } = selected.source
+            else {
+                panic!("the Store base retains its selected checkpoint");
+            };
             let PersistentMapSnapshotBorrowedSelection::Selected {
                 key,
                 value,
@@ -9152,6 +9158,343 @@ fn flat_snapshot_reads_direct_area_and_cold_roots_across_collection() {
     }
 }
 
+fn assert_direct_hamt_iteration_routes(
+    owner: &mut RegionSetOwner,
+    domain: &Domain,
+    capability: &crate::ActivatedModuleLiteralSemanticCapability<'_>,
+    root: &mut ExecutionWord,
+    generation: u64,
+) {
+    for reverse in [false, true] {
+        let mut roots = vec![*root];
+        let expected = resident_map_pairs(owner, roots[0]);
+        for (key, value) in expected {
+            roots.extend([key, value]);
+        }
+        let pair_count = (roots.len() - 1) / 2;
+        let retained_count = roots.len();
+        let mut path = [0; 2];
+        let mut visited = 0;
+        let mut collected = false;
+        loop {
+            let run = owner
+                .with_owner_term_ref(roots[0], |term| {
+                    let PreparedResidentMapIterationSelection::Run(run) =
+                        term.prepare_map_iteration_run(path, reverse).unwrap()
+                    else {
+                        panic!("an actual Direct/Area HAMT selects stored topology");
+                    };
+                    run
+                })
+                .unwrap();
+            assert_eq!(run.overlay_len(), 0);
+            assert_eq!(run.stored_hash(), None);
+            assert_eq!(run.member(), 0);
+            for ordinal in 0..run.base_len() {
+                let member = if reverse {
+                    run.base_len() - ordinal - 1
+                } else {
+                    ordinal
+                };
+                let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+                assert_eq!(
+                    workspace
+                        .configure_resident_map_iteration_entry(generation, 0, &run, true, member),
+                    Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
+                );
+                assert!(workspace.is_clear());
+                workspace
+                    .configure_resident_map_iteration_entry(generation, 0, &run, false, member)
+                    .unwrap();
+                let mut rejected_bind = false;
+                let PreparedResidentMapSnapshotProgress::Ready {
+                    entry, has_more, ..
+                } = finish_resident_snapshot_entry_for_test(
+                    owner,
+                    &domain.lease,
+                    capability,
+                    generation,
+                    &mut workspace,
+                    &mut roots,
+                    0,
+                    RegionSetPersistentMapSnapshotDirection::Forward,
+                    RegionSetPersistentMapSnapshotRole::Association,
+                    PreparedResidentMapSnapshotOrder::Representation,
+                    &mut rejected_bind,
+                    &mut collected,
+                )
+                else {
+                    panic!("the selected leaf publishes one association");
+                };
+                assert!(rejected_bind);
+                assert!(
+                    !has_more,
+                    "the selected snapshot ends before another map leaf"
+                );
+                let position = if reverse {
+                    pair_count - visited - 1
+                } else {
+                    visited
+                };
+                for (actual, expected) in [
+                    (entry.key_role().unwrap(), 1 + position * 2),
+                    (entry.value_role().unwrap(), 2 + position * 2),
+                ] {
+                    assert!(
+                        owner
+                            .with_owner_term_ref_pair(
+                                roots[actual],
+                                roots[expected],
+                                |actual, expected| actual.exact_equal(&expected).unwrap()
+                            )
+                            .unwrap()
+                    );
+                }
+                assert!(matches!(
+                    owner
+                        .start_or_resume_resident_map_snapshot(
+                            &domain.lease,
+                            generation,
+                            &mut workspace,
+                            PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                            capability,
+                            0,
+                            1,
+                            RegionSetPersistentMapSnapshotDirection::Forward,
+                            RegionSetPersistentMapSnapshotRole::Association,
+                            PreparedResidentMapSnapshotOrder::Representation,
+                            1,
+                        )
+                        .unwrap(),
+                    PreparedResidentMapSnapshotProgress::End { work_charged: 0 }
+                ));
+                workspace.clear();
+                roots.truncate(retained_count);
+                visited += 1;
+            }
+            let Some(next) = run.next_path() else {
+                break;
+            };
+            assert_ne!(next, path);
+            path = next;
+        }
+        assert_eq!(visited, pair_count);
+        assert!(
+            collected,
+            "a selected leaf survives Full collection before fulfillment"
+        );
+        *root = roots[0];
+    }
+}
+
+#[test]
+fn direct_hamt_packed_paths_validate_ranks_and_collision_members() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput {
+                words: Box::new([]),
+                starts: Box::new([]),
+                capacity: 4096,
+            },
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let mut roots = vec![ExecutionWord::nil()];
+    let mut pairs = Vec::new();
+    for key in 0..33 {
+        pairs.push((roots.len(), roots.len() + 1));
+        roots.extend([
+            ExecutionWord::small(key).unwrap(),
+            ExecutionWord::small(key + 1000).unwrap(),
+        ]);
+    }
+    // This unit input fixes route geometry independently of semantic hashing.
+    // map_large_iteration:iterator_binary_pair/0 checks complete real iterator
+    // outputs using the collision pinned by the retained-binary-pair hash test.
+    // real_map_iterator_binary_collision_* adds live GC and refusal coverage.
+    // This unit law checks packed ranks and members, not BIF batch quotas.
+    let hashes = vec![0x1234_5678_9abc_def0; pairs.len()];
+    let identity = owner.root_scan_identity(&domain.lease).unwrap();
+    let RegionSetMapUpdatePointCommit::Changed {
+        rewritten_existing_roots,
+        ..
+    } = owner
+        .install_ordered_hamt_map(
+            &domain.lease,
+            roots.into_boxed_slice(),
+            0,
+            &pairs,
+            &hashes,
+            false,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .expect("the prepared vacant tail fits without complete inventory")
+    else {
+        panic!("fresh direct map");
+    };
+    assert!(
+        owner
+            .root_scan_identity(&domain.lease)
+            .unwrap()
+            .same_publication(&identity)
+    );
+    owner
+        .with_owner_term_ref(rewritten_existing_roots[0], |term| {
+            for reverse in [false, true] {
+                for member in [0, 1, 15] {
+                    let PreparedResidentMapIterationSelection::Run(run) = term
+                        .prepare_map_iteration_run([0, member], reverse)
+                        .unwrap()
+                    else {
+                        panic!("the member names the collision terminal");
+                    };
+                    assert_eq!(run.base_len(), 33);
+                    assert_eq!(run.member(), member as usize);
+                    assert_eq!(run.next_path(), None);
+                }
+                assert!(matches!(
+                    term.prepare_map_iteration_run([1, 0], reverse).unwrap(),
+                    PreparedResidentMapIterationSelection::InvalidPath
+                ));
+                assert!(matches!(
+                    term.prepare_map_iteration_run([1_u64 << 60, 0], reverse)
+                        .unwrap(),
+                    PreparedResidentMapIterationSelection::InvalidPath
+                ));
+            }
+        })
+        .unwrap();
+    owner.close();
+}
+
+#[test]
+fn ordered_hamt_bulk_build_keeps_local_refusal_and_complete_growth_atomic() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut roots = vec![ExecutionWord::nil()];
+    let mut hashes = Vec::new();
+    let mut pairs = Vec::new();
+    for key in 0..65 {
+        let word = ExecutionWord::small(key).unwrap();
+        pairs.push((roots.len(), roots.len() + 1));
+        roots.extend([word, ExecutionWord::small(key + 1000).unwrap()]);
+        hashes.push(rooted_hash_for_detach_test(&owner, &domain, word));
+    }
+    let identity = owner.root_scan_identity(&domain.lease).unwrap();
+    assert!(
+        owner
+            .install_ordered_hamt_map(
+                &domain.lease,
+                roots.clone().into_boxed_slice(),
+                0,
+                &pairs,
+                &hashes,
+                false,
+                RegionSetFragmentInstallVHeapBase::default()
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        owner
+            .root_scan_identity(&domain.lease)
+            .unwrap()
+            .same_publication(&identity)
+    );
+    assert_eq!(roots[0], ExecutionWord::nil());
+    let RegionSetMapUpdatePointCommit::Changed {
+        rewritten_existing_roots,
+        result_root_ordinal,
+        allocation_words,
+        ..
+    } = owner
+        .install_ordered_hamt_map(
+            &domain.lease,
+            roots.into_boxed_slice(),
+            0,
+            &pairs,
+            &hashes,
+            true,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("the complete inventory builds the map");
+    };
+    assert_eq!(result_root_ordinal, 0);
+    assert!(allocation_words > 0);
+    roots = rewritten_existing_roots.into_vec();
+    let old_map = roots[0];
+    assert_eq!(
+        owner
+            .map_update_source_kind(&domain.lease, old_map)
+            .unwrap(),
+        PreparedMapUpdateSourceKind::DirectHamt
+    );
+    owner
+        .with_owner_term_ref(old_map, |term| {
+            let PreparedResidentMapIterationSelection::Run(run) = term
+                .prepare_map_iteration_run([0, u64::MAX], false)
+                .unwrap()
+            else {
+                panic!("ordinary leaf ignores the unused high path digit");
+            };
+            assert_eq!(run.base_len(), 1);
+            assert_eq!(run.member(), 0);
+        })
+        .unwrap();
+    let actual = resident_map_pairs(&owner, old_map);
+    assert_eq!(actual.len(), pairs.len());
+    for (key, value) in actual {
+        let DecodedExecutionWord::Small(key) = key.decode().unwrap() else {
+            panic!("small fixture key");
+        };
+        assert_eq!(
+            value.decode().unwrap(),
+            DecodedExecutionWord::Small(key + 1000)
+        );
+    }
+    roots.push(old_map);
+    roots[0] = ExecutionWord::nil();
+    let grown = owner
+        .install_ordered_hamt_map(
+            &domain.lease,
+            roots.into_boxed_slice(),
+            0,
+            &pairs,
+            &hashes,
+            true,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .unwrap();
+    let RegionSetMapUpdatePointCommit::Changed {
+        rewritten_existing_roots,
+        ..
+    } = grown
+    else {
+        panic!("the second map builds under complete roots");
+    };
+    let roots = rewritten_existing_roots;
+    assert_ne!(roots[0], roots[roots.len() - 1]);
+    assert!(
+        owner
+            .with_owner_term_ref_pair(roots[0], roots[roots.len() - 1], |left, right| left
+                .exact_equal(&right)
+                .unwrap())
+            .unwrap()
+    );
+    owner.close();
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the fixture controls map source, projection, ordering, and GC expectations independently"
@@ -9166,6 +9509,7 @@ fn assert_direct_hamt_snapshot_orders(
     expect_exact_key_sort_collection: bool,
     generation: u64,
 ) {
+    assert_direct_hamt_iteration_routes(owner, domain, capability, root, generation + 10_000);
     let physical_pairs = resident_map_pairs(owner, *root);
     assert_eq!(physical_pairs.len(), pair_count);
     assert_eq!(exact_pairs.len(), pair_count);
@@ -9454,9 +9798,8 @@ fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
                 }
             );
             assert!(matches!(
-                term.prepare_map_iteration_run([u64::MAX; 2], false)
-                    .unwrap(),
-                PreparedResidentMapIterationSelection::Flat
+                term.prepare_map_iteration_run([0; 2], false).unwrap(),
+                PreparedResidentMapIterationSelection::Run(_)
             ));
         })
         .unwrap();
@@ -9662,9 +10005,8 @@ fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
                     LexicalTermClass::Map { pairs: pair_count }
                 );
                 assert!(matches!(
-                    term.prepare_map_iteration_run([u64::MAX; 2], false)
-                        .unwrap(),
-                    PreparedResidentMapIterationSelection::Flat
+                    term.prepare_map_iteration_run([0; 2], false).unwrap(),
+                    PreparedResidentMapIterationSelection::Run(_)
                 ));
             })
             .unwrap();

@@ -438,6 +438,98 @@ impl RunningYieldingResumeDestination<'_, '_> {
         Ok(relocated)
     }
 
+    fn install_ordered_hamt_map(
+        &mut self,
+        target: dreamvm_interp::PreparedYieldingBuildTarget,
+        local_roots: &[dreamvm_error::YieldingRootId],
+        hashes: &[u64],
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        let pins = self
+            .task
+            .interp
+            .pin_resident_yielding_roots(self.heap_scope, local_roots)?;
+        let lease = self.resident.context.state.term_domain_lease();
+        if let Some(built) = self
+            .heap_scope
+            .try_build_ordered_hamt_map(lease, pins, hashes)
+            .map_err(|_| Failure::Build)?
+        {
+            self.task
+                .interp
+                .resident_yielding_build_result_partition(target)
+                .publish(built);
+            return Ok(());
+        }
+        let ordinals = self
+            .task
+            .interp
+            .resident_yielding_root_category_ordinals(local_roots)?;
+        let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
+        self.task.interp.resident_yielding_root_storage_extent()?;
+        let root_plan = RootCountPlan::running(
+            self.resident.process(),
+            &self.task.interp,
+            x_extent,
+            y_extent,
+            self.task.parked_apply_task(),
+        );
+        let target_ordinal = root_plan
+            .yielding_bif_complete_ordinal(ordinals[0])
+            .map_err(|_| Failure::RootInventory)?;
+        let mut pairs = Vec::new();
+        pairs
+            .try_reserve_exact(hashes.len())
+            .map_err(|_| Failure::Allocation)?;
+        for pair in ordinals[1..].chunks_exact(2) {
+            pairs.push((
+                root_plan
+                    .yielding_bif_complete_ordinal(pair[0])
+                    .map_err(|_| Failure::RootInventory)?,
+                root_plan
+                    .yielding_bif_complete_ordinal(pair[1])
+                    .map_err(|_| Failure::RootInventory)?,
+            ));
+        }
+        let outcome = self
+            .resident
+            .with_running_root_inventory(
+                self.task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |lease, inventory| {
+                    let result = self.heap_scope.build_ordered_hamt_map_with_inventory(
+                        lease,
+                        hashes,
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero) = inventory.into_process_region_install_parts();
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                roots,
+                                zero,
+                                target_ordinal,
+                                pairs.into_boxed_slice(),
+                            ))
+                        },
+                    );
+                    result
+                        .map(|(zero, retirement_incident)| {
+                            drop(zero);
+                            retirement_incident
+                        })
+                        .map_err(|_| Failure::Build)
+                },
+            )
+            .map_err(|_| Failure::RootInventory)?;
+        let retirement_incident = outcome?;
+        report_running_resident_stateless_build_retirement(
+            retirement_incident,
+            "yielding canonical HAMT",
+        );
+        Ok(())
+    }
+
     fn build_plan(
         &mut self,
         plan: PreparedTermBuildPlan,
@@ -3283,6 +3375,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         target: dreamvm_error::YieldingRootId,
         pairs: &[(dreamvm_error::YieldingRootId, dreamvm_error::YieldingRootId)],
         order: dreamvm_error::YieldingCanonicalMapOrder,
+        hashes: Option<&[u64]>,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         let target_partition = self.task.interp.prepare_resident_yielding_build_target(
             dreamvm_error::YieldingBuildTarget::Retained(target),
@@ -3303,6 +3396,26 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             roots.push(value);
         }
         self.task.interp.validate_resident_yielding_roots(&roots)?;
+
+        if let Some(hashes) = hashes {
+            if order != dreamvm_error::YieldingCanonicalMapOrder::ExactUniqueAscending
+                || (pairs.len() > 32 && hashes.len() != pairs.len())
+                || (pairs.len() <= 32 && !hashes.is_empty())
+            {
+                return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+            }
+            if pairs.len() > 32 {
+                roots
+                    .try_reserve(1)
+                    .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+                roots.insert(0, target);
+                self.install_ordered_hamt_map(target_partition, &roots, hashes)?;
+                self.task
+                    .interp
+                    .consume_resident_yielding_canonical_map_roots(pairs);
+                return Ok(());
+            }
+        }
 
         let mut indices = Vec::new();
         indices

@@ -23,6 +23,81 @@ struct DirectFlatMapUpdateShape {
 }
 
 impl RegionSetOwner {
+    /// Install a producer-qualified ascending unique resident map cohort.
+    ///
+    /// The key hashes come from the exact resident-key authority. Local roots
+    /// permit a fitting append only; a capacity miss returns `None` without
+    /// changing roots or policy. Moving publication requires complete roots.
+    ///
+    /// # Errors
+    /// Returns a typed source, geometry or allocation rejection before commit.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_ordered_hamt_map(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        result_root_ordinal: usize,
+        pairs: &[(usize, usize)],
+        hashes: &[u64],
+        complete_roots: bool,
+        baseline: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<Option<RegionSetMapUpdatePointCommit>, RegionSetMapUpdatePointRejection> {
+        if pairs.len() <= 32
+            || pairs.len() != hashes.len()
+            || result_root_ordinal >= existing_roots.len()
+        {
+            return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
+        }
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(|_| RegionSetMapUpdatePointRejection::TermDomain)?;
+        for word in &existing_roots {
+            self.shallow_validate_root_word(&identity, *word)
+                .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
+        }
+        let mut entries = BuildVec::new_in(capture_allocator());
+        entries
+            .try_reserve_exact(pairs.len())
+            .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
+        for ((key, value), hash) in pairs.iter().zip(hashes) {
+            if *key == result_root_ordinal || *value == result_root_ordinal {
+                return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
+            }
+            entries.push(DirectHamtBuildEntry {
+                hash: MapKeyHash64::from_raw(*hash),
+                key: *existing_roots
+                    .get(*key)
+                    .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?,
+                value: *existing_roots
+                    .get(*value)
+                    .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?,
+            });
+        }
+        let coverage = if complete_roots {
+            MapUpdatePointRootCoverage::Complete
+        } else {
+            MapUpdatePointRootCoverage::Local
+        };
+        let prepared = self.prepare_direct_hamt_map_candidate(
+            lease,
+            &existing_roots,
+            result_root_ordinal,
+            &entries,
+            Some(baseline),
+            &RelocationFaultSelector::default(),
+            coverage,
+        )?;
+        if matches!(&prepared, PreparedRegionSetMapUpdatePoint::NeedsInventory) {
+            return Ok(None);
+        }
+        Ok(Some(self.commit_prepared_resident_map(
+            existing_roots,
+            result_root_ordinal,
+            prepared,
+        )))
+    }
+
     /// Admit the payload-owner-free plan carried by one current HAMT source.
     #[doc(hidden)]
     pub fn prepare_map_update_semantic_plan_receipt(
@@ -1347,14 +1422,23 @@ impl RegionSetOwner {
         receipt: PreparedMapUpdatePointReceipt,
         prepared: PreparedRegionSetMapUpdatePoint,
     ) -> Result<RegionSetMapUpdatePointCommit, RegionSetMapUpdatePointFailure> {
+        Ok(self.commit_prepared_resident_map(existing_roots, receipt.current_map_role, prepared))
+    }
+
+    fn commit_prepared_resident_map(
+        &mut self,
+        existing_roots: Box<[ExecutionWord]>,
+        result_root_ordinal: usize,
+        prepared: PreparedRegionSetMapUpdatePoint,
+    ) -> RegionSetMapUpdatePointCommit {
         match prepared {
             PreparedRegionSetMapUpdatePoint::NeedsInventory => {
                 unreachable!("the complete point installer permits moving preparation")
             }
-            PreparedRegionSetMapUpdatePoint::NoOp => Ok(RegionSetMapUpdatePointCommit::NoOp {
+            PreparedRegionSetMapUpdatePoint::NoOp => RegionSetMapUpdatePointCommit::NoOp {
                 rewritten_existing_roots: existing_roots,
-                result_root_ordinal: receipt.current_map_role,
-            }),
+                result_root_ordinal,
+            },
             PreparedRegionSetMapUpdatePoint::FlatAppend {
                 tail,
                 result_word,
@@ -1365,14 +1449,14 @@ impl RegionSetOwner {
                 self.commit_prepared_term_tail(tail);
                 let mut rewritten_roots = existing_roots;
                 rewritten_roots[result_root_ordinal] = result_word;
-                Ok(RegionSetMapUpdatePointCommit::Changed {
+                RegionSetMapUpdatePointCommit::Changed {
                     rewritten_existing_roots: rewritten_roots,
                     result_root_ordinal,
                     replacement_young_binary_words: binary_vheap_words.0,
                     replacement_old_binary_words: binary_vheap_words.1,
                     retirement_incident: false,
                     allocation_words,
-                })
+                }
             }
             PreparedRegionSetMapUpdatePoint::Append {
                 result,
@@ -1394,14 +1478,14 @@ impl RegionSetOwner {
                     new_cold_len,
                 );
                 rewritten_roots[result_root_ordinal] = result_word;
-                Ok(RegionSetMapUpdatePointCommit::Changed {
+                RegionSetMapUpdatePointCommit::Changed {
                     rewritten_existing_roots: rewritten_roots,
                     result_root_ordinal,
                     replacement_young_binary_words: binary_vheap_words.0,
                     replacement_old_binary_words: binary_vheap_words.1,
                     retirement_incident: false,
                     allocation_words,
-                })
+                }
             }
             PreparedRegionSetMapUpdatePoint::Changed {
                 mut candidate,
@@ -1416,14 +1500,14 @@ impl RegionSetOwner {
                     retirement,
                     "a validated map-update point publishes one handle",
                 );
-                Ok(RegionSetMapUpdatePointCommit::Changed {
+                RegionSetMapUpdatePointCommit::Changed {
                     rewritten_existing_roots: rewritten_roots,
                     result_root_ordinal,
                     replacement_young_binary_words: binary_vheap_words.0,
                     replacement_old_binary_words: binary_vheap_words.1,
                     retirement_incident: retirement_incident.is_some(),
                     allocation_words,
-                })
+                }
             }
         }
     }
@@ -3039,8 +3123,6 @@ impl RegionSetOwner {
             });
         }
 
-        let source = LiveB5Source::open_region_set_detach(self)
-            .map_err(map_map_update_point_relocation_rejection)?;
         let map_word = existing_roots
             .get(receipt.current_map_role)
             .copied()
@@ -3069,9 +3151,33 @@ impl RegionSetOwner {
             return Err(RegionSetMapUpdatePointRejection::SourceChanged);
         }
 
+        self.prepare_direct_hamt_map_candidate(
+            lease,
+            existing_roots,
+            receipt.current_map_role,
+            &entries,
+            baseline,
+            faults,
+            root_coverage,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_direct_hamt_map_candidate(
+        &self,
+        lease: &SchedulerTermLease,
+        existing_roots: &[ExecutionWord],
+        result_root_ordinal: usize,
+        entries: &[DirectHamtBuildEntry],
+        baseline: Option<RegionSetFragmentInstallVHeapBase>,
+        faults: &RelocationFaultSelector,
+        root_coverage: MapUpdatePointRootCoverage,
+    ) -> Result<PreparedRegionSetMapUpdatePoint, RegionSetMapUpdatePointRejection> {
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_map_update_point_relocation_rejection)?;
         let descriptor = source.descriptor;
         let start = descriptor.young_len;
-        let route = prepare_direct_hamt_route(&entries)
+        let route = prepare_direct_hamt_route(entries)
             .map_err(map_map_update_point_relocation_rejection)?;
         let physical_words = route.physical_words();
         let end = start
@@ -3154,7 +3260,7 @@ impl RegionSetOwner {
                     )
                     .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
             }
-            rewritten_roots[receipt.current_map_role] = build.root;
+            rewritten_roots[result_root_ordinal] = build.root;
             draft
                 .validate_before_publication(Some(descriptor_layout))
                 .map_err(map_map_update_point_build_rejection)?;
@@ -3185,7 +3291,7 @@ impl RegionSetOwner {
             return Ok(PreparedRegionSetMapUpdatePoint::Changed {
                 candidate,
                 rewritten_roots,
-                result_root_ordinal: receipt.current_map_role,
+                result_root_ordinal,
                 binary_vheap_words,
                 retirement,
                 allocation_words,
@@ -3202,7 +3308,7 @@ impl RegionSetOwner {
         faults
             .check(RelocationFaultPoint::BeforeAllocation)
             .map_err(map_map_update_point_relocation_rejection)?;
-        let build = build_direct_hamt(source.core, start, &entries, &route)
+        let build = build_direct_hamt(source.core, start, entries, &route)
             .map_err(map_map_update_point_relocation_rejection)?;
         if build.words.len() != physical_words || build.starts.len() != physical_words {
             return Err(RegionSetMapUpdatePointRejection::SourceChanged);
@@ -3230,7 +3336,7 @@ impl RegionSetOwner {
                 records: BuildVec::new_in(capture_allocator()),
             },
             result_word: build.root,
-            result_root_ordinal: receipt.current_map_role,
+            result_root_ordinal,
             binary_vheap_words,
             allocation_words,
         })

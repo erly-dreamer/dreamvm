@@ -146,6 +146,7 @@ impl YieldingBifSeed for Seed {
             value: None,
             rows: Vec::new(),
             unique: Vec::new(),
+            hashes: Vec::new(),
             phase: if maps.is_some() {
                 Phase::ValidateMerge
             } else {
@@ -180,6 +181,7 @@ enum Phase {
     Sort,
     Merge,
     Dedup,
+    Hash,
     Build,
     Return,
 }
@@ -195,6 +197,7 @@ struct Construction {
     value: Option<YieldingRootId>,
     rows: Vec<Row>,
     unique: Vec<(YieldingRootId, YieldingRootId)>,
+    hashes: Vec<u64>,
     phase: Phase,
     scratch: Vec<Row>,
     width: usize,
@@ -436,7 +439,11 @@ impl YieldingBifContinuation for Construction {
                         // before destination admission, including across retries.
                         self.rows = Vec::new();
                         self.scratch = Vec::new();
-                        self.phase = Phase::Build;
+                        self.phase = if self.unique.len() > 32 {
+                            Phase::Hash
+                        } else {
+                            Phase::Build
+                        };
                         continue;
                     }
                     let row = self.rows[self.read];
@@ -461,10 +468,27 @@ impl YieldingBifContinuation for Construction {
                     }
                     self.read += 1;
                 }
+                Phase::Hash => {
+                    if self.hashes.capacity() < self.unique.len() {
+                        self.hashes
+                            .try_reserve_exact(self.unique.len() - self.hashes.len())
+                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    }
+                    if self.hashes.len() == self.unique.len() {
+                        self.phase = Phase::Build;
+                        continue;
+                    }
+                    let hash = context.root_hash(self.unique[self.hashes.len()].0)?;
+                    self.hashes.push(hash);
+                }
                 Phase::Build => {
                     // Qualification and its live pair seats survive refusal.
                     // The destination skips graph comparison and consumes once.
-                    context.replace_root_with_ordered_canonical_map(self.result, &self.unique)?;
+                    context.replace_root_with_ordered_canonical_map(
+                        self.result,
+                        &self.unique,
+                        &self.hashes,
+                    )?;
                     self.unique.clear();
                     self.phase = Phase::Return;
                 }

@@ -1699,6 +1699,32 @@ impl RegionSetOwner {
                 SemanticValue::Scalar(_) => None,
             };
             if let Some((root, pair_count)) = direct_hamt {
+                if workspace
+                    .direct_schedule(source_role)
+                    .is_some_and(|schedule| schedule.selected.is_some())
+                {
+                    if direction != RegionSetPersistentMapSnapshotDirection::Forward
+                        || role != RegionSetPersistentMapSnapshotRole::Association
+                        || order != PreparedResidentMapSnapshotOrder::Representation
+                    {
+                        workspace.clear();
+                        return Err(fail(
+                            PreparedMapUpdateSemanticPlanRejection::RoleMismatch,
+                            work_charged,
+                        ));
+                    }
+                    return workspace
+                        .step_direct_hamt_iteration_entry(
+                            snapshot_generation,
+                            source_role,
+                            pair_count,
+                            position,
+                        )
+                        .map_err(|rejection| {
+                            workspace.clear();
+                            fail(rejection, work_charged)
+                        });
+                }
                 let authority = match capability {
                     Some(capability) => PreparedLexicalSemanticAuthority::Activated(capability),
                     None => PreparedLexicalSemanticAuthority::Resident(lease),

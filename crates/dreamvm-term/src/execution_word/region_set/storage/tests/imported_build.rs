@@ -8689,6 +8689,184 @@ fn incoming_owned_message_copies_each_child_and_role_occurrence() {
 }
 
 #[test]
+fn incoming_direct_hamt_message_numbers_term_links_without_controls() {
+    let domain = Domain::new();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut pairs = Vec::new();
+        for number in 1..=64 {
+            let element = builder.small(number)?;
+            let key = builder.tuple(&[element])?;
+            // Ordinary construction shares this tuple across both edges.
+            pairs.push((key, key));
+        }
+        let map = builder.canonical_map_from_destination_ordered_roots(&pairs)?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let mut flat_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let flat = flat_owner
+        .install_prepared_term_build(&domain.lease, Box::new([]), base, plan)
+        .unwrap()
+        .exported_root;
+    let flat_owned = flat_owner
+        .detach_fragment_root_batch(&domain.lease, &[flat])
+        .unwrap()
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    flat_owner.close();
+
+    // Canonical ordinary import selects the real direct HAMT producer.
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![flat_owned],
+        |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let root = sender
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            base,
+        )
+        .unwrap()
+        .exported_roots[0];
+    assert!(matches!(
+        checked_map_root_kind(&sender, root),
+        DirectMapAllocationKind::HamtHead { map_size: 64, .. }
+    ));
+    let source = LiveB5Source::open(&sender).unwrap();
+    assert!((0..source.descriptor.young_len).any(|index| {
+        super::map_allocation::DirectMapAllocationView::at(&source, DirectSpace::Young, index)
+            .unwrap()
+            .is_some_and(|view| matches!(view.kind(), DirectMapAllocationKind::Bitmap { .. }))
+    }));
+    sender
+        .with_owner_term_ref(root, |term| {
+            assert_eq!(
+                term.visit_map_entries(|key, value| {
+                    assert_eq!(key.execution_word(), value.execution_word());
+                    true
+                })
+                .unwrap(),
+                Some(64)
+            );
+        })
+        .unwrap();
+    let owned = sender
+        .detach_fragment_root_batch(&domain.lease, &[root])
+        .unwrap()
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let source_before = owner_projection_state(&sender);
+    for nonmoving in [false, true] {
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 4096;
+        let mut receiver = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let original = owner_projection_state(&receiver);
+        let commit = if nonmoving {
+            let mut retained = Some(vec![owned.clone(), owned.clone()]);
+            let commit = receiver
+                .try_install_same_vm_incoming_message_batch(
+                    &domain.lease,
+                    &mut retained,
+                    |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                    None,
+                    base,
+                )
+                .unwrap()
+                .unwrap()
+                .expect("the complete direct HAMT message fits the original tail");
+            assert!(retained.is_none());
+            assert_eq!(
+                owner_projection_state(&receiver).base_address,
+                original.base_address
+            );
+            commit
+        } else {
+            let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+                vec![owned.clone(), owned.clone()],
+                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+            )
+            .unwrap()
+            .with_incoming_message_allocation(None);
+            receiver
+                .install_prepared_same_vm_owned_term_import_batch(
+                    &domain.lease,
+                    Box::new([]),
+                    prepared,
+                    base,
+                )
+                .unwrap()
+        };
+        assert_ne!(commit.exported_roots[0], commit.exported_roots[1]);
+        for root in commit.exported_roots.iter().copied() {
+            receiver
+                .with_owner_term_ref(root, |term| {
+                    let mut seen = [false; 64];
+                    assert_eq!(
+                        term.visit_map_entries(|key, value| {
+                            assert_ne!(key.execution_word(), value.execution_word());
+                            assert_eq!(key.tuple_arity().unwrap(), Some(1));
+                            assert_eq!(value.tuple_arity().unwrap(), Some(1));
+                            let number = key
+                                .with_tuple_element(0, |item| item.as_small())
+                                .unwrap()
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(
+                                value.with_tuple_element(0, |item| item.as_small()).unwrap(),
+                                Some(Some(number))
+                            );
+                            let index = usize::try_from(number - 1).unwrap();
+                            assert!(!seen[index]);
+                            seen[index] = true;
+                            true
+                        })
+                        .unwrap(),
+                        Some(64)
+                    );
+                    assert!(seen.into_iter().all(|entry| entry));
+                })
+                .unwrap();
+        }
+        trace_b5_reachability(
+            &LiveB5Source::open(&receiver).unwrap(),
+            &commit.exported_roots,
+        )
+        .unwrap();
+        assert_eq!(owner_projection_state(&sender), source_before);
+        receiver.close();
+    }
+    sender.close();
+}
+
+#[test]
 fn incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit() {
     let domain = Domain::new();
     let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -9015,7 +9193,8 @@ fn ordinary_detach_transports_area_provenance_to_a_fresh_binding() {
             .next()
             .unwrap();
         let key = fragments
-            .sealed_native_record_graph()
+            .sealed_tuple(&[19])
+            .0
             .into_owned_roots()
             .unwrap()
             .into_terms()

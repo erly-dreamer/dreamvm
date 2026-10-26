@@ -2391,14 +2391,13 @@ impl RegionSetOwner {
                             .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
                     }
                     for (field_index, field) in links.iter().copied().enumerate() {
-                        let source_field_index = control_words
-                            .checked_add(field_index)
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        // Message occurrences number term links only. Raw HAMT
+                        // controls are written separately above.
                         words.push(ObjectStorageWord::execution(fragment_message_field_word(
                             fragment,
                             plan,
                             object_ordinal,
-                            source_field_index,
+                            field_index,
                             field,
                             source.core,
                         )?));

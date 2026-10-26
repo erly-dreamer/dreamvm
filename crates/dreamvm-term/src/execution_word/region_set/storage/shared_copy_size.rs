@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 
+use super::map_allocation::{direct_hamt_child, direct_hamt_leaf_pair, node_kind};
 use super::*;
 use crate::execution_word::UniqueFragmentIdentity;
 use crate::execution_word::persistent_map::PersistentRootProjection;
@@ -17,6 +18,7 @@ enum SharedSizeLocus {
     Descriptor(NonZeroU32),
     BinRef(usize),
     FlatMapKeys(Box<[u64]>),
+    DirectHamtNode(DirectHamtNodeRef),
     HamtNode(OtpHamtAllocationIdentity),
     PersistentFragment(UniqueFragmentIdentity, ResolvedFragmentRoot),
 }
@@ -169,6 +171,42 @@ fn traverse(
                                             RegionSetTermProjectionRejection::OwnerStorageMalformed,
                                         ),
                                     };
+                                if header.kind() == ObjectKind::HamtMap {
+                                    let view = DirectMapAllocationView::at(source, space, index)
+                                        .map_err(|_| {
+                                            RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                        })?
+                                        .ok_or(
+                                            RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                        )?;
+                                    let DirectMapAllocationKind::HamtHead { map_size, .. } =
+                                        view.kind()
+                                    else {
+                                        return Err(
+                                            RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                        );
+                                    };
+                                    if view.is_private() {
+                                        return Err(
+                                            RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                        );
+                                    }
+                                    traverse_direct_hamt_map(
+                                        source,
+                                        DirectHamtNodeRef::Process {
+                                            space,
+                                            start: index,
+                                            kind: view.kind(),
+                                        },
+                                        map_size,
+                                        literal_coords,
+                                        visited,
+                                        work_stack,
+                                        count_words,
+                                        total_words,
+                                    )?;
+                                    continue;
+                                }
                                 let family = object_family(header.kind());
                                 match b5_family_admission(family) {
                                     B5FamilyAdmission::DirectTuple => {
@@ -757,6 +795,234 @@ fn traverse(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn traverse_direct_hamt_map(
+    source: &LiveB5Source<'_>,
+    root: DirectHamtNodeRef,
+    map_size: usize,
+    literal_coords: &HashSet<SharedSizeLocus>,
+    visited: &mut HashSet<SharedSizeLocus>,
+    work_stack: &mut Vec<Work>,
+    count_words: bool,
+    total_words: &mut u64,
+) -> Result<(), RegionSetTermProjectionRejection> {
+    use DirectMapAllocationKind as Kind;
+
+    if !matches!(node_kind(root), Kind::HamtHead { map_size: observed, .. } if observed == map_size)
+    {
+        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+    }
+    let mut nodes = Vec::new();
+    nodes
+        .try_reserve(1)
+        .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+    nodes.push((root, 0_usize));
+    let mut observed_pairs = 0_usize;
+    while let Some((node, depth)) = nodes.pop() {
+        match node {
+            DirectHamtNodeRef::LiteralArea {
+                reference,
+                generation,
+                kind,
+            } => {
+                let location = RelocationWordLocation::Root(reference.word_offset() as usize);
+                let view = LiteralAreaMapAllocationView::at(source, reference, kind, location)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                if view.generation() != generation
+                    || view.kind() != kind
+                    || !matches!(
+                        kind,
+                        Kind::Bitmap { .. } | Kind::Leaf | Kind::Collision { .. }
+                    )
+                {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                // Immutable-area allocations are literals even when a
+                // resident HAMT reuses them as private path nodes. Walk only
+                // their typed links so the resident head's pair count is
+                // still checked; their words and public values remain out.
+                match kind {
+                    Kind::Bitmap { bitmap } => {
+                        if depth == 0 || depth >= 16 {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                        push_direct_hamt_children(
+                            source,
+                            node,
+                            depth,
+                            bitmap.count_ones() as usize,
+                            &mut nodes,
+                            &mut observed_pairs,
+                        )?;
+                    }
+                    Kind::Collision { entry_count } => {
+                        if depth != 16 {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                        push_direct_hamt_children(
+                            source,
+                            node,
+                            depth,
+                            entry_count,
+                            &mut nodes,
+                            &mut observed_pairs,
+                        )?;
+                    }
+                    Kind::Leaf => {
+                        if depth == 0 || depth > 16 {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                    }
+                    Kind::FlatMap { .. } | Kind::HamtHead { .. } => {
+                        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                    }
+                }
+            }
+            DirectHamtNodeRef::Process { space, start, kind } => {
+                let locus = SharedSizeLocus::DirectHamtNode(node);
+                let visit_terms = if literal_coords.contains(&locus) || visited.contains(&locus) {
+                    false
+                } else {
+                    visited
+                        .try_reserve(1)
+                        .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                    visited.insert(locus);
+                    true
+                };
+                let view = DirectMapAllocationView::at(source, space, start)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let expected_private = !matches!(kind, Kind::HamtHead { .. });
+                if view.kind() != kind || view.is_private() != expected_private {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                if count_words && visit_terms {
+                    *total_words = total_words
+                        .checked_add(view.semantic_words())
+                        .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                }
+                match kind {
+                    Kind::HamtHead {
+                        bitmap,
+                        map_size: observed,
+                    } => {
+                        if depth != 0 || observed != map_size {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                        push_direct_hamt_children(
+                            source,
+                            node,
+                            depth,
+                            bitmap.count_ones() as usize,
+                            &mut nodes,
+                            &mut observed_pairs,
+                        )?;
+                    }
+                    Kind::Bitmap { bitmap } => {
+                        if depth == 0 || depth >= 16 {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                        push_direct_hamt_children(
+                            source,
+                            node,
+                            depth,
+                            bitmap.count_ones() as usize,
+                            &mut nodes,
+                            &mut observed_pairs,
+                        )?;
+                    }
+                    Kind::Collision { entry_count } => {
+                        if depth != 16 {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                        push_direct_hamt_children(
+                            source,
+                            node,
+                            depth,
+                            entry_count,
+                            &mut nodes,
+                            &mut observed_pairs,
+                        )?;
+                    }
+                    Kind::Leaf => {
+                        if depth == 0 || depth > 16 {
+                            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                        }
+                        let pair = direct_hamt_leaf_pair(source, node)
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        if visit_terms {
+                            work_stack
+                                .try_reserve(2)
+                                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                            work_stack.push(Work::Word(pair[1]));
+                            work_stack.push(Work::Word(pair[0]));
+                        }
+                    }
+                    Kind::FlatMap { .. } => {
+                        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                    }
+                }
+            }
+        }
+    }
+    if observed_pairs != map_size {
+        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+    }
+    Ok(())
+}
+
+fn push_direct_hamt_children(
+    source: &LiveB5Source<'_>,
+    parent: DirectHamtNodeRef,
+    depth: usize,
+    child_count: usize,
+    nodes: &mut Vec<(DirectHamtNodeRef, usize)>,
+    observed_pairs: &mut usize,
+) -> Result<(), RegionSetTermProjectionRejection> {
+    use DirectMapAllocationKind as Kind;
+
+    nodes
+        .try_reserve(child_count)
+        .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+    let parent_kind = node_kind(parent);
+    for ordinal in (0..child_count).rev() {
+        let child = direct_hamt_child(source, parent, ordinal)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let child_depth = match parent_kind {
+            Kind::Collision { .. } => {
+                if node_kind(child) != Kind::Leaf || depth != 16 {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                *observed_pairs = observed_pairs
+                    .checked_add(1)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                depth
+            }
+            Kind::HamtHead { .. } | Kind::Bitmap { .. } => {
+                let child_depth = depth
+                    .checked_add(1)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                match node_kind(child) {
+                    Kind::Leaf if child_depth <= 16 => {
+                        *observed_pairs = observed_pairs
+                            .checked_add(1)
+                            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    }
+                    Kind::Bitmap { .. } if child_depth < 16 => {}
+                    Kind::Collision { .. } if child_depth == 16 => {}
+                    _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+                }
+                child_depth
+            }
+            Kind::FlatMap { .. } | Kind::Leaf => {
+                return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            }
+        };
+        nodes.push((child, child_depth));
     }
     Ok(())
 }

@@ -1354,8 +1354,9 @@ pub trait YieldingResumeDestination {
         target: YieldingRootId,
         pairs: &[(YieldingRootId, YieldingRootId)],
         order: YieldingCanonicalMapOrder,
+        hashes: Option<&[u64]>,
     ) -> Result<(), YieldingResumeFailure> {
-        let _ = (target, pairs, order);
+        let _ = (target, pairs, order, hashes);
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
@@ -2569,6 +2570,7 @@ impl<'resume> YieldingResumeContext<'resume> {
             target,
             pairs,
             YieldingCanonicalMapOrder::SourceOrder,
+            None,
         )
     }
 
@@ -2576,6 +2578,8 @@ impl<'resume> YieldingResumeContext<'resume> {
     ///
     /// The producer retains qualification across retries. Success consumes
     /// every pair seat; refusal retains the cohort and target unchanged.
+    /// Maps above 32 pairs require an exact hash for each key in pair order;
+    /// small maps use an empty hash slice.
     ///
     /// # Errors
     /// Returns [`YieldingResumeFailure`] for a rejected destination transaction.
@@ -2583,12 +2587,14 @@ impl<'resume> YieldingResumeContext<'resume> {
         &mut self,
         target: YieldingRootId,
         pairs: &[(YieldingRootId, YieldingRootId)],
+        hashes: &[u64],
     ) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
         self.destination.install_canonical_map(
             target,
             pairs,
             YieldingCanonicalMapOrder::ExactUniqueAscending,
+            Some(hashes),
         )
     }
 
@@ -4106,7 +4112,9 @@ mod selected_yielding_resume_tests {
             target: YieldingRootId,
             pairs: &[(YieldingRootId, YieldingRootId)],
             order: YieldingCanonicalMapOrder,
+            hashes: Option<&[u64]>,
         ) -> Result<(), YieldingResumeFailure> {
+            assert_eq!(hashes, None);
             assert_eq!(order, YieldingCanonicalMapOrder::SourceOrder);
             assert_eq!(target, self.root);
             assert_eq!(pairs, &[(self.root, self.root)]);

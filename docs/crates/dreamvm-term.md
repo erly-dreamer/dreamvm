@@ -206,6 +206,13 @@ Structural Fragment HAMT heads and bitmap nodes store their bitmaps as raw
 scalar words; heads store the pair count the same way. Their child links
 retain private map allocation roles.
 
+Direct and literal-area HAMTs select incremental iterator terminals directly
+from their actual packed child-rank paths. The original rooted map qualifies
+source-free leaf checkpoints across collection. A selected association uses
+one entry facet in the same per-role schedule and ends after that entry;
+whole-map snapshots retain their sequential cursor and canonical ordering
+facets. Direct leaves carry no cached hash.
+
 Direct and literal-area HAMT snapshots preserve Representation order with one
 resumable typed-link cursor. ExactKey snapshots retain source-free leaf
 checkpoints and admitted key roles for sorting, then project values on demand
@@ -332,6 +339,9 @@ purpose: within qualified nonliteral graphs, repeated roots and child edges
 expand per occurrence. The absence of an on-heap fit receipt still selects
 Message purpose with Fragment placement. Preparation bounds occurrence extents
 before a destination loan; refusal leaves both owners unchanged.
+Direct HAMT message writers bind occurrences by term-link ordinal. Raw head
+and private bitmap controls do not occupy child ordinals in either fitting
+tail preparation or complete-root replacement.
 
 The qualified Message path includes cons/tuple graphs, normalized boxed
 integers, finite floats, ordinary Ref/PID/Port leaves, generated recipes and
@@ -503,7 +513,10 @@ including literals. The global empty tuple contributes zero. Map geometry joins
 Store and resident routes as one logical head. `erts_debug:size_shared/1`
 counts unique logical objects and excludes literals. Physical graph loci,
 canonical Flat key tuples, shared BinRefs and HAMT allocation identities decide
-sharing; equal values alone do not. External copied fun shells retain their
+sharing; equal values alone do not. Direct resident HAMTs use their checked
+allocation locations, so path-copied nodes shared by two roots count once.
+Private nodes borrowed from a literal area are validated at their bound offset
+and excluded with the rest of that area. External copied fun shells retain their
 physical identity and two-word cost. Resource and magic shells count separately
 from their payload allocation.
 

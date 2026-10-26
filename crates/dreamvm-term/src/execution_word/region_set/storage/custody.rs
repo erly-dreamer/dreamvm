@@ -528,6 +528,7 @@ impl<C: PinCustody> PreparedMapUpdateResidentMapScheduleIn<C> {
             Self::Direct(schedule) => PreparedMapUpdateResidentMapScheduleIn::Direct(
                 PreparedMapUpdateDirectHamtScheduleIn {
                     parent_role: schedule.parent_role,
+                    selected: schedule.selected,
                     physical: schedule.physical,
                     canonical: schedule.canonical,
                     order_semantic: schedule.order_semantic.into_custody(storage),
