@@ -5349,8 +5349,8 @@ fn bounded_origin_install_retains_unique_custody_and_rejects_unordered_origins()
         origin: origin.clone(),
         source_root,
     };
-    let mut install = unmatched_target
-        .start_detached_module_literal_origins(vec![entry].into_boxed_slice());
+    let mut install =
+        unmatched_target.start_detached_module_literal_origins(vec![entry].into_boxed_slice());
     loop {
         let step = install.advance(1);
         assert_eq!(step.work_performed, 1);
