@@ -3,13 +3,14 @@
 //! Pinned OTP hashes map keys using `erts_map_hash(key)`, which forwards to
 //! `erts_internal_hash(key)`. Immediate terms take the fast path `ihash_mix64(tagged)`,
 //! while non-immediates traverse a streaming hash state (`alpha`, `beta`, `ticks`)
-//! with MurmurHash3-style mixing. Prepared Store sources borrow their actual
-//! large-map nodes; other semantic sources retain the flat-map projection,
-//! and external funs still use a Rust hash. This stream does not establish
-//! exact OTP map-key routes across all sources.
+//! with MurmurHash3-style mixing. Store and resident sources project their
+//! actual typed large-map nodes. External funs retain a local hash because
+//! OTP hashes an instance-local Export pointer; cross-VM route identity is
+//! not defined for that family.
 
 use core::hash::{Hash, Hasher};
 use core::mem::size_of;
+use smallvec::SmallVec;
 use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::HashSet;
@@ -266,6 +267,7 @@ pub(super) enum OtpHashVisit {
 #[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
 pub(super) struct OtpHashReport {
     pub(super) unique_objects: usize,
+    pub(super) maps_seen: bool,
     pub(super) field_visits: u64,
     pub(super) maximum_object_arity: usize,
     pub(super) task_peak_len: usize,
@@ -302,12 +304,165 @@ pub(super) enum OtpHashStep {
     },
 }
 
-fn reserve_otp_tasks<Object, Position>(
-    tasks: &mut Vec<OtpHashTask<Object, Position>>,
+/// The retained lexical workspace grows before its sealed phase. Inline
+/// queries use fixed stack storage and decline when these same bounds fill.
+pub(super) trait OtpTaskBuffer<Task> {
+    fn len(&self) -> usize;
+    fn capacity(&self) -> usize;
+    fn last(&self) -> Option<&Task>;
+    fn pop(&mut self) -> Option<Task>;
+    fn push(&mut self, task: Task);
+    fn reserve(
+        &mut self,
+        additional: usize,
+        budget: Option<&SemanticWorkspaceBudget>,
+    ) -> Result<(), PersistentMapRejection>;
+}
+
+impl<Task> OtpTaskBuffer<Task> for Vec<Task> {
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+    fn capacity(&self) -> usize {
+        Vec::capacity(self)
+    }
+    fn last(&self) -> Option<&Task> {
+        self.as_slice().last()
+    }
+    fn pop(&mut self) -> Option<Task> {
+        Vec::pop(self)
+    }
+    fn push(&mut self, task: Task) {
+        Vec::push(self, task);
+    }
+    fn reserve(
+        &mut self,
+        additional: usize,
+        budget: Option<&SemanticWorkspaceBudget>,
+    ) -> Result<(), PersistentMapRejection> {
+        reserve_semantic_vec_with_budget(self, additional, true, "OTP internal hash tasks", budget)
+    }
+}
+
+impl<Task> OtpTaskBuffer<Task> for SmallVec<[Task; 64]> {
+    fn len(&self) -> usize {
+        SmallVec::len(self)
+    }
+    fn capacity(&self) -> usize {
+        SmallVec::capacity(self)
+    }
+    fn last(&self) -> Option<&Task> {
+        self.as_slice().last()
+    }
+    fn pop(&mut self) -> Option<Task> {
+        SmallVec::pop(self)
+    }
+    fn push(&mut self, task: Task) {
+        assert!(
+            self.len() < self.capacity(),
+            "inline OTP task bound was preflighted"
+        );
+        SmallVec::push(self, task);
+    }
+    fn reserve(
+        &mut self,
+        _additional: usize,
+        _budget: Option<&SemanticWorkspaceBudget>,
+    ) -> Result<(), PersistentMapRejection> {
+        Err(PersistentMapRejection::SemanticContract {
+            message: "inline OTP hash task growth",
+        })
+    }
+}
+
+pub(super) trait OtpVisitBuffer<Object> {
+    fn len(&self) -> usize;
+    fn capacity(&self) -> usize;
+    fn contains_key(&self, object: &Object) -> bool;
+    fn get(&self, object: &Object) -> Option<&OtpHashVisit>;
+    fn get_mut(&mut self, object: &Object) -> Option<&mut OtpHashVisit>;
+    fn insert(&mut self, object: Object, state: OtpHashVisit);
+    fn reserve(
+        &mut self,
+        budget: Option<&SemanticWorkspaceBudget>,
+    ) -> Result<(), PersistentMapRejection>;
+}
+
+impl<Object: Eq + Hash, S: core::hash::BuildHasher> OtpVisitBuffer<Object>
+    for HashMap<Object, OtpHashVisit, S>
+{
+    fn len(&self) -> usize {
+        HashMap::len(self)
+    }
+    fn capacity(&self) -> usize {
+        HashMap::capacity(self)
+    }
+    fn contains_key(&self, object: &Object) -> bool {
+        HashMap::contains_key(self, object)
+    }
+    fn get(&self, object: &Object) -> Option<&OtpHashVisit> {
+        HashMap::get(self, object)
+    }
+    fn get_mut(&mut self, object: &Object) -> Option<&mut OtpHashVisit> {
+        HashMap::get_mut(self, object)
+    }
+    fn insert(&mut self, object: Object, state: OtpHashVisit) {
+        HashMap::insert(self, object, state);
+    }
+    fn reserve(
+        &mut self,
+        budget: Option<&SemanticWorkspaceBudget>,
+    ) -> Result<(), PersistentMapRejection> {
+        reserve_semantic_table_with_budget(self, 1, "OTP internal hash visits", budget)
+    }
+}
+
+impl<Object: Eq> OtpVisitBuffer<Object> for SmallVec<[(Object, OtpHashVisit); 64]> {
+    fn len(&self) -> usize {
+        SmallVec::len(self)
+    }
+    fn capacity(&self) -> usize {
+        SmallVec::capacity(self)
+    }
+    fn contains_key(&self, object: &Object) -> bool {
+        self.iter().any(|(key, _)| key == object)
+    }
+    fn get(&self, object: &Object) -> Option<&OtpHashVisit> {
+        self.iter()
+            .find(|(key, _)| key == object)
+            .map(|(_, state)| state)
+    }
+    fn get_mut(&mut self, object: &Object) -> Option<&mut OtpHashVisit> {
+        self.iter_mut()
+            .find(|(key, _)| key == object)
+            .map(|(_, state)| state)
+    }
+    fn insert(&mut self, object: Object, state: OtpHashVisit) {
+        assert!(
+            self.len() < self.capacity(),
+            "inline OTP visit bound was preflighted"
+        );
+        SmallVec::push(self, (object, state));
+    }
+    fn reserve(
+        &mut self,
+        _budget: Option<&SemanticWorkspaceBudget>,
+    ) -> Result<(), PersistentMapRejection> {
+        Err(PersistentMapRejection::SemanticContract {
+            message: "inline OTP hash visit growth",
+        })
+    }
+}
+
+fn reserve_otp_tasks<Object, Position, Tasks>(
+    tasks: &mut Tasks,
     additional: usize,
     allow_growth: bool,
     budget: Option<&SemanticWorkspaceBudget>,
-) -> Result<(), PersistentMapRejection> {
+) -> Result<(), PersistentMapRejection>
+where
+    Tasks: OtpTaskBuffer<OtpHashTask<Object, Position>>,
+{
     if tasks
         .len()
         .checked_add(additional)
@@ -319,25 +474,18 @@ fn reserve_otp_tasks<Object, Position>(
                 message: "prepared OTP hash task capacity",
             });
         }
-        reserve_semantic_vec_with_budget(
-            tasks,
-            additional,
-            true,
-            "OTP internal hash tasks",
-            budget,
-        )?;
+        tasks.reserve(additional, budget)?;
     }
     Ok(())
 }
 
-fn reserve_otp_visit<Object, S>(
-    visited: &mut HashMap<Object, OtpHashVisit, S>,
+fn reserve_otp_visit<Object, Visited>(
+    visited: &mut Visited,
     allow_growth: bool,
     budget: Option<&SemanticWorkspaceBudget>,
 ) -> Result<(), PersistentMapRejection>
 where
-    Object: Eq + Hash,
-    S: core::hash::BuildHasher,
+    Visited: OtpVisitBuffer<Object>,
 {
     if visited
         .len()
@@ -350,7 +498,7 @@ where
                 message: "prepared OTP hash visit capacity",
             });
         }
-        reserve_semantic_table_with_budget(visited, 1, "OTP internal hash visits", budget)?;
+        visited.reserve(budget)?;
     }
     Ok(())
 }
@@ -407,20 +555,21 @@ where
     }
 }
 
-fn otp_stream_preflight<'source, Source, Resolver, S>(
+fn otp_stream_preflight<'source, Source, Resolver, Tasks, Visited>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
     resolver: &Resolver,
     task: OtpHashTask<Source::Object, Resolver::Position>,
-    tasks: &mut Vec<OtpHashTask<Source::Object, Resolver::Position>>,
-    visited: &mut HashMap<Source::Object, OtpHashVisit, S>,
+    tasks: &mut Tasks,
+    visited: &mut Visited,
     allow_growth: bool,
     budget: Option<&SemanticWorkspaceBudget>,
 ) -> Result<Option<(usize, usize)>, PersistentMapRejection>
 where
     Source: ExactMapKeySemanticSource,
     Resolver: OtpHashPositionResolver<Source>,
-    S: core::hash::BuildHasher,
+    Tasks: OtpTaskBuffer<OtpHashTask<Source::Object, Resolver::Position>>,
+    Visited: OtpVisitBuffer<Source::Object>,
 {
     let (pushes, new_visit) = match task {
         OtpHashTask::RootValue(location) | OtpHashTask::Value(location) => {
@@ -503,17 +652,18 @@ where
     Ok(None)
 }
 
-fn otp_stream_push_location<'source, Source, Resolver>(
+fn otp_stream_push_location<'source, Source, Resolver, Tasks>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
     resolver: &Resolver,
     stream: &mut OtpHashStream,
-    tasks: &mut Vec<OtpHashTask<Source::Object, Resolver::Position>>,
+    tasks: &mut Tasks,
     location: OtpHashValueLocation<Source::Object, Resolver::Position>,
 ) -> Result<(), PersistentMapRejection>
 where
     Source: ExactMapKeySemanticSource,
     Resolver: OtpHashPositionResolver<Source>,
+    Tasks: OtpTaskBuffer<OtpHashTask<Source::Object, Resolver::Position>>,
 {
     let immediate = otp_with_value_at(source, root_override, resolver, &location, |value| {
         if is_immediate_value(value) {
@@ -531,13 +681,13 @@ where
     Ok(())
 }
 
-fn otp_stream_process_value<'source, Source, Resolver, S>(
+fn otp_stream_process_value<'source, Source, Resolver, Tasks, Visited>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
     resolver: &Resolver,
     stream: &mut OtpHashStream,
-    tasks: &mut Vec<OtpHashTask<Source::Object, Resolver::Position>>,
-    visited: &mut HashMap<Source::Object, OtpHashVisit, S>,
+    tasks: &mut Tasks,
+    visited: &mut Visited,
     location: OtpHashValueLocation<Source::Object, Resolver::Position>,
     root: bool,
     allow_growth: bool,
@@ -546,7 +696,8 @@ fn otp_stream_process_value<'source, Source, Resolver, S>(
 where
     Source: ExactMapKeySemanticSource,
     Resolver: OtpHashPositionResolver<Source>,
-    S: core::hash::BuildHasher,
+    Tasks: OtpTaskBuffer<OtpHashTask<Source::Object, Resolver::Position>>,
+    Visited: OtpVisitBuffer<Source::Object>,
 {
     otp_with_value_at(source, root_override, resolver, &location, |value| {
         match value {
@@ -622,6 +773,7 @@ where
                         pair_count,
                         field_count,
                     } => {
+                        stream.report.maps_seen = true;
                         if source.map_hash_node(*object)?.is_some() {
                             tasks.push(OtpHashTask::ExitObject(*object));
                             tasks.push(OtpHashTask::StoreChild {
@@ -725,12 +877,12 @@ where
     })
 }
 
-fn otp_stream_field<'source, Source, Resolver>(
+fn otp_stream_field<'source, Source, Resolver, Tasks>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
     resolver: &Resolver,
     stream: &mut OtpHashStream,
-    tasks: &mut Vec<OtpHashTask<Source::Object, Resolver::Position>>,
+    tasks: &mut Tasks,
     object: Source::Object,
     next: usize,
     count: usize,
@@ -740,6 +892,7 @@ fn otp_stream_field<'source, Source, Resolver>(
 where
     Source: ExactMapKeySemanticSource,
     Resolver: OtpHashPositionResolver<Source>,
+    Tasks: OtpTaskBuffer<OtpHashTask<Source::Object, Resolver::Position>>,
 {
     if next >= count {
         return Err(PersistentMapRejection::InvalidFragmentProjection);
@@ -769,12 +922,12 @@ where
     Ok(())
 }
 
-fn otp_stream_store_child<'source, Source, Resolver>(
+fn otp_stream_store_child<'source, Source, Resolver, Tasks>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
     resolver: &Resolver,
     stream: &mut OtpHashStream,
-    tasks: &mut Vec<OtpHashTask<Source::Object, Resolver::Position>>,
+    tasks: &mut Tasks,
     map: Source::Object,
     path: OtpMapHashPath,
     next: usize,
@@ -782,6 +935,7 @@ fn otp_stream_store_child<'source, Source, Resolver>(
 where
     Source: ExactMapKeySemanticSource,
     Resolver: OtpHashPositionResolver<Source>,
+    Tasks: OtpTaskBuffer<OtpHashTask<Source::Object, Resolver::Position>>,
 {
     let node = otp_hash_store_node(source, map, path)?;
     if next == 0 {
@@ -838,18 +992,19 @@ where
     Ok(())
 }
 
-fn otp_stream_resident_child<'source, Source, Resolver>(
+fn otp_stream_resident_child<'source, Source, Resolver, Tasks>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
     resolver: &Resolver,
     stream: &mut OtpHashStream,
-    tasks: &mut Vec<OtpHashTask<Source::Object, Resolver::Position>>,
+    tasks: &mut Tasks,
     node: ResidentMapHashNode<Source::Object>,
     next: usize,
 ) -> Result<(), PersistentMapRejection>
 where
     Source: ExactMapKeySemanticSource,
     Resolver: OtpHashPositionResolver<Source>,
+    Tasks: OtpTaskBuffer<OtpHashTask<Source::Object, Resolver::Position>>,
 {
     if next == 0 {
         otp_mix_node_tag(&mut stream.hasher, node.tag());
@@ -896,13 +1051,13 @@ where
     Ok(())
 }
 
-fn otp_stream_cons_pair<'source, Source, Resolver, S>(
+fn otp_stream_cons_pair<'source, Source, Resolver, Tasks, Visited>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
     resolver: &Resolver,
     stream: &mut OtpHashStream,
-    tasks: &mut Vec<OtpHashTask<Source::Object, Resolver::Position>>,
-    visited: &mut HashMap<Source::Object, OtpHashVisit, S>,
+    tasks: &mut Tasks,
+    visited: &mut Visited,
     object: Option<Source::Object>,
     head: OtpHashValueLocation<Source::Object, Resolver::Position>,
     tail: OtpHashValueLocation<Source::Object, Resolver::Position>,
@@ -910,7 +1065,8 @@ fn otp_stream_cons_pair<'source, Source, Resolver, S>(
 where
     Source: ExactMapKeySemanticSource,
     Resolver: OtpHashPositionResolver<Source>,
-    S: core::hash::BuildHasher,
+    Tasks: OtpTaskBuffer<OtpHashTask<Source::Object, Resolver::Position>>,
+    Visited: OtpVisitBuffer<Source::Object>,
 {
     let (immediate, byte) = otp_with_value_at(source, root_override, resolver, &head, |value| {
         let byte = match value {
@@ -980,13 +1136,13 @@ where
     Ok(())
 }
 
-fn otp_stream_string_scan<'source, Source, Resolver, S>(
+fn otp_stream_string_scan<'source, Source, Resolver, Tasks, Visited>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
     resolver: &Resolver,
     stream: &mut OtpHashStream,
-    tasks: &mut Vec<OtpHashTask<Source::Object, Resolver::Position>>,
-    visited: &mut HashMap<Source::Object, OtpHashVisit, S>,
+    tasks: &mut Tasks,
+    visited: &mut Visited,
     first_object: Option<Source::Object>,
     first_tail: OtpHashValueLocation<Source::Object, Resolver::Position>,
     current_tail: OtpHashValueLocation<Source::Object, Resolver::Position>,
@@ -999,7 +1155,8 @@ fn otp_stream_string_scan<'source, Source, Resolver, S>(
 where
     Source: ExactMapKeySemanticSource,
     Resolver: OtpHashPositionResolver<Source>,
-    S: core::hash::BuildHasher,
+    Tasks: OtpTaskBuffer<OtpHashTask<Source::Object, Resolver::Position>>,
+    Visited: OtpVisitBuffer<Source::Object>,
 {
     let next = otp_with_value_at(source, root_override, resolver, &current_tail, |value| {
         let SemanticValue::Object(object) = value else {
@@ -1062,12 +1219,12 @@ where
     Ok(())
 }
 
-fn otp_stream_string_release<'source, Source, Resolver, S>(
+fn otp_stream_string_release<'source, Source, Resolver, Tasks, Visited>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
     resolver: &Resolver,
-    tasks: &mut Vec<OtpHashTask<Source::Object, Resolver::Position>>,
-    visited: &mut HashMap<Source::Object, OtpHashVisit, S>,
+    tasks: &mut Tasks,
+    visited: &mut Visited,
     first_object: Option<Source::Object>,
     release_tail: OtpHashValueLocation<Source::Object, Resolver::Position>,
     remaining: usize,
@@ -1076,7 +1233,8 @@ fn otp_stream_string_release<'source, Source, Resolver, S>(
 where
     Source: ExactMapKeySemanticSource,
     Resolver: OtpHashPositionResolver<Source>,
-    S: core::hash::BuildHasher,
+    Tasks: OtpTaskBuffer<OtpHashTask<Source::Object, Resolver::Position>>,
+    Visited: OtpVisitBuffer<Source::Object>,
 {
     if remaining != 0 {
         let object =
@@ -1108,18 +1266,19 @@ where
     Ok(())
 }
 
-fn otp_stream_bigint_chunk<'source, Source, Resolver>(
+fn otp_stream_bigint_chunk<'source, Source, Resolver, Tasks>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
     resolver: &Resolver,
     stream: &mut OtpHashStream,
-    tasks: &mut Vec<OtpHashTask<Source::Object, Resolver::Position>>,
+    tasks: &mut Tasks,
     location: OtpHashValueLocation<Source::Object, Resolver::Position>,
     next: usize,
 ) -> Result<(), PersistentMapRejection>
 where
     Source: ExactMapKeySemanticSource,
     Resolver: OtpHashPositionResolver<Source>,
+    Tasks: OtpTaskBuffer<OtpHashTask<Source::Object, Resolver::Position>>,
 {
     let count = otp_with_value_at(source, root_override, resolver, &location, |value| {
         let SemanticValue::Scalar(SemanticScalar::BigInt(big)) = value else {
@@ -1152,18 +1311,19 @@ where
     Ok(())
 }
 
-fn otp_stream_binary_chunk<'source, Source, Resolver>(
+fn otp_stream_binary_chunk<'source, Source, Resolver, Tasks>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
     resolver: &Resolver,
     stream: &mut OtpHashStream,
-    tasks: &mut Vec<OtpHashTask<Source::Object, Resolver::Position>>,
+    tasks: &mut Tasks,
     location: OtpHashValueLocation<Source::Object, Resolver::Position>,
     next_byte: u64,
 ) -> Result<(), PersistentMapRejection>
 where
     Source: ExactMapKeySemanticSource,
     Resolver: OtpHashPositionResolver<Source>,
+    Tasks: OtpTaskBuffer<OtpHashTask<Source::Object, Resolver::Position>>,
 {
     let next = otp_with_value_at(source, root_override, resolver, &location, |value| {
         let SemanticValue::Scalar(SemanticScalar::Binary(binary)) = value else {
@@ -1180,15 +1340,16 @@ where
     Ok(())
 }
 
-fn otp_stream_finish<Object, Position, S>(
+fn otp_stream_finish<Object, Position, Tasks, Visited>(
     stream: &mut OtpHashStream,
-    tasks: &Vec<OtpHashTask<Object, Position>>,
-    visited: &HashMap<Object, OtpHashVisit, S>,
+    tasks: &Tasks,
+    visited: &Visited,
     immediate: Option<u64>,
 ) -> Result<OtpHashStep, PersistentMapRejection>
 where
     Object: Eq + Hash,
-    S: core::hash::BuildHasher,
+    Tasks: OtpTaskBuffer<OtpHashTask<Object, Position>>,
+    Visited: OtpVisitBuffer<Object>,
 {
     stream.report.task_capacity = tasks.capacity();
     stream.report.visit_capacity = visited.capacity();
@@ -1213,20 +1374,21 @@ where
 /// Consume one bounded hash event. A capacity request does not pop or mutate
 /// the retained task, hash state, or source position, so Service can reserve
 /// outside the lexical source loan and retry the same event.
-pub(super) fn otp_hash_step<'source, Source, Resolver, S>(
+pub(super) fn otp_hash_step<'source, Source, Resolver, Tasks, Visited>(
     source: &'source Source,
     root_override: Option<&SemanticValue<'source, Source::Object>>,
     resolver: &Resolver,
     stream: &mut OtpHashStream,
-    tasks: &mut Vec<OtpHashTask<Source::Object, Resolver::Position>>,
-    visited: &mut HashMap<Source::Object, OtpHashVisit, S>,
+    tasks: &mut Tasks,
+    visited: &mut Visited,
     allow_growth: bool,
     budget: Option<&SemanticWorkspaceBudget>,
 ) -> Result<OtpHashStep, PersistentMapRejection>
 where
     Source: ExactMapKeySemanticSource,
     Resolver: OtpHashPositionResolver<Source>,
-    S: core::hash::BuildHasher,
+    Tasks: OtpTaskBuffer<OtpHashTask<Source::Object, Resolver::Position>>,
+    Visited: OtpVisitBuffer<Source::Object>,
 {
     let Some(task) = tasks.last().copied() else {
         return otp_stream_finish(stream, tasks, visited, None);
@@ -1386,7 +1548,7 @@ where
         }),
     }
     stream.report.task_peak_len = stream.report.task_peak_len.max(tasks.len());
-    if immediate.is_some() || tasks.is_empty() {
+    if immediate.is_some() || tasks.len() == 0 {
         otp_stream_finish(stream, tasks, visited, immediate)
     } else {
         Ok(OtpHashStep::Pending)
@@ -1415,8 +1577,8 @@ fn otp_resident_entry_location<Object, Position>(
     OtpHashValueLocation::ResidentEntry { node, index, role }
 }
 
-fn otp_enter_object<Object, S>(
-    visited: &mut HashMap<Object, OtpHashVisit, S>,
+fn otp_enter_object<Object, Visited>(
+    visited: &mut Visited,
     object: Object,
     arity: usize,
     report: &mut OtpHashReport,
@@ -1425,7 +1587,7 @@ fn otp_enter_object<Object, S>(
 ) -> Result<(), PersistentMapRejection>
 where
     Object: Copy + Eq + Hash,
-    S: core::hash::BuildHasher,
+    Visited: OtpVisitBuffer<Object>,
 {
     match visited.get_mut(&object) {
         Some(OtpHashVisit::Visiting) => return Err(PersistentMapRejection::CyclicFragmentGraph),
@@ -1447,13 +1609,13 @@ where
     Ok(())
 }
 
-fn otp_exit_object<Object, S>(
-    visited: &mut HashMap<Object, OtpHashVisit, S>,
+fn otp_exit_object<Object, Visited>(
+    visited: &mut Visited,
     object: Object,
 ) -> Result<(), PersistentMapRejection>
 where
     Object: Eq + Hash,
-    S: core::hash::BuildHasher,
+    Visited: OtpVisitBuffer<Object>,
 {
     let Some(state @ OtpHashVisit::Visiting) = visited.get_mut(&object) else {
         return Err(PersistentMapRejection::InvalidFragmentProjection);
@@ -1934,14 +2096,6 @@ pub(crate) fn otp_internal_hash_scalar(
 enum OtpStackItem<'source, Object> {
     Value(SemanticValue<'source, Object>),
     CdrMarker,
-    ExitObject(Object),
-    MapNode(OtpHamtHashNode<'source, PersistentRoot, PersistentRoot>),
-    MapCollisionEntry(&'source OtpHamtEntry<PersistentRoot, PersistentRoot>),
-    ResidentMapNode(ResidentMapHashNode<Object>),
-    ResidentMapCollisionEntry {
-        key: SemanticValue<'source, Object>,
-        value: SemanticValue<'source, Object>,
-    },
 }
 
 #[cfg(test)]
@@ -1958,23 +2112,6 @@ fn push_hash_task<'source, Object>(
     Ok(())
 }
 
-#[inline]
-#[cfg(test)]
-fn push_term_to_stack<'source, Source: ExactMapKeySemanticSource>(
-    hasher: &mut OtpInternalHasher,
-    stack: &mut Vec<OtpStackItem<'source, Source::Object>>,
-    term: SemanticValue<'source, Source::Object>,
-) -> Result<(), PersistentMapRejection> {
-    if is_immediate_value(&term) {
-        let word = otp_immediate_value_word(&term)?;
-        hasher.mix_immediate(word);
-    } else {
-        hasher.mix_alpha(IHASH_TYPE_ARRAY_ELEMENT);
-        push_hash_task(stack, OtpStackItem::Value(term))?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 fn is_cons_value<Source: ExactMapKeySemanticSource>(
     source: &Source,
@@ -1986,104 +2123,6 @@ fn is_cons_value<Source: ExactMapKeySemanticSource>(
         return true;
     }
     false
-}
-
-#[cfg(test)]
-fn scan_hamt_node<'source, Source: ExactMapKeySemanticSource>(
-    source: &'source Source,
-    hasher: &mut OtpInternalHasher,
-    stack: &mut Vec<OtpStackItem<'source, Source::Object>>,
-    node: OtpHamtHashNode<'source, PersistentRoot, PersistentRoot>,
-) -> Result<(), PersistentMapRejection> {
-    match node.tag() {
-        OtpHamtHashNodeTag::HeadArray16 { size } => {
-            hasher.mix_alpha(IHASH_TYPE_HASHMAP_HEAD_ARRAY);
-            hasher.mix_beta(size as u64);
-        }
-        OtpHamtHashNodeTag::HeadBitmap { size } => {
-            hasher.mix_alpha(IHASH_TYPE_HASHMAP_HEAD_BITMAP);
-            hasher.mix_beta(size as u64);
-        }
-        OtpHamtHashNodeTag::Bitmap => hasher.mix_alpha(IHASH_TYPE_HASHMAP_NODE),
-        OtpHamtHashNodeTag::Collision { len } => {
-            hasher.mix_alpha(IHASH_TYPE_TUPLE);
-            hasher.mix_beta(len as u64);
-        }
-    }
-    for index in 0..node.child_count() {
-        let child = node
-            .child(index)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        match (node.tag(), child) {
-            (OtpHamtHashNodeTag::Collision { .. }, OtpHamtHashChild::Entry(entry)) => {
-                if index + 1 < node.child_count() {
-                    hasher.mix_alpha(IHASH_TYPE_ARRAY_ELEMENT);
-                }
-                push_hash_task(stack, OtpStackItem::MapCollisionEntry(entry))?;
-            }
-            (_, OtpHamtHashChild::Entry(entry)) => {
-                push_term_to_stack::<Source>(
-                    hasher,
-                    stack,
-                    source.map_hash_entry_value(entry.value())?,
-                )?;
-                push_term_to_stack::<Source>(
-                    hasher,
-                    stack,
-                    source.map_hash_entry_value(entry.key())?,
-                )?;
-            }
-            (_, OtpHamtHashChild::Node(child)) => {
-                push_hash_task(stack, OtpStackItem::MapNode(child))?
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-fn scan_resident_hamt_node<'source, Source: ExactMapKeySemanticSource>(
-    source: &'source Source,
-    hasher: &mut OtpInternalHasher,
-    stack: &mut Vec<OtpStackItem<'source, Source::Object>>,
-    node: ResidentMapHashNode<Source::Object>,
-) -> Result<(), PersistentMapRejection> {
-    match node.tag() {
-        OtpHamtHashNodeTag::HeadArray16 { size } => {
-            hasher.mix_alpha(IHASH_TYPE_HASHMAP_HEAD_ARRAY);
-            hasher.mix_beta(size as u64);
-        }
-        OtpHamtHashNodeTag::HeadBitmap { size } => {
-            hasher.mix_alpha(IHASH_TYPE_HASHMAP_HEAD_BITMAP);
-            hasher.mix_beta(size as u64);
-        }
-        OtpHamtHashNodeTag::Bitmap => hasher.mix_alpha(IHASH_TYPE_HASHMAP_NODE),
-        OtpHamtHashNodeTag::Collision { len } => {
-            hasher.mix_alpha(IHASH_TYPE_TUPLE);
-            hasher.mix_beta(len as u64);
-        }
-    }
-    for index in 0..node.child_count() {
-        match (node.tag(), source.resident_map_hash_child(node, index)?) {
-            (OtpHamtHashNodeTag::Collision { .. }, ResidentMapHashChild::Entry { key, value }) => {
-                if index + 1 < node.child_count() {
-                    hasher.mix_alpha(IHASH_TYPE_ARRAY_ELEMENT);
-                }
-                push_hash_task(
-                    stack,
-                    OtpStackItem::ResidentMapCollisionEntry { key, value },
-                )?;
-            }
-            (_, ResidentMapHashChild::Entry { key, value }) => {
-                push_term_to_stack::<Source>(hasher, stack, value)?;
-                push_term_to_stack::<Source>(hasher, stack, key)?;
-            }
-            (_, ResidentMapHashChild::Node(child)) => {
-                push_hash_task(stack, OtpStackItem::ResidentMapNode(child))?
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Process a collision tuple's `[Key | Value]` term as one ordinary cons.

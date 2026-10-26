@@ -110,16 +110,6 @@ impl MapKeyHasher64 {
         }
     }
 
-    /// Suspend this private mixer without retaining a borrowed semantic value.
-    pub(crate) const fn checkpoint(&self) -> (u64, u64) {
-        (self.state, self.bytes)
-    }
-
-    /// Resume one previously checkpointed private mixer.
-    pub(crate) const fn from_checkpoint((state, bytes): (u64, u64)) -> Self {
-        Self { state, bytes }
-    }
-
     #[inline]
     fn mix_word(&mut self, word: u64) {
         let lane = word
