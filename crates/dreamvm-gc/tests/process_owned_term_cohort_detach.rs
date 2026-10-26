@@ -506,7 +506,7 @@ fn fanout_workload(
         .collect::<Vec<_>>();
     *arities.last_mut().unwrap() = NonZeroUsize::new(final_arity).unwrap();
     // Verify role order and source contents outside the measured loop.
-    let check = with_detach_scope(source, |mut scope, retirement| {
+    let check = with_detach_scope(&mut source, |mut scope, retirement| {
         scope.detach_owned_term_fanout(lease, &roots, &arities, retirement)
     })
     .unwrap();
@@ -540,7 +540,7 @@ fn fanout_workload(
     }
     let mut digest = 0;
     for _ in 0..iterations {
-        let fanout = with_detach_scope(source, |mut scope, retirement| {
+        let fanout = with_detach_scope(&mut source, |mut scope, retirement| {
             scope.detach_owned_term_fanout(lease, &roots, &arities, retirement)
         })
         .unwrap();
