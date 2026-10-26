@@ -117,11 +117,15 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     }
 
     /// Retire canceled native receive preparation while leaving its source unread.
+    ///
+    /// # Panics
+    /// Panics if post-loan cancellation custody is not bound.
     #[doc(hidden)]
     pub fn cancel_native_mailbox_receive(&mut self, pid: &Pid) {
-        let Some(retirement) = self.native_mailbox_detach_retirement.as_deref() else {
-            return;
-        };
+        let retirement = self
+            .native_mailbox_detach_retirement
+            .as_deref()
+            .expect("native mailbox cancellation retains post-loan custody");
         if retirement.is_some() {
             return;
         }
