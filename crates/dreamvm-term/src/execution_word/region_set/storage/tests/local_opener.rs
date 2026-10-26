@@ -431,3 +431,235 @@ fn literal_area_hamt_bounded_map_pairs_use_rooted_cursor() {
     assert_eq!(owner_projection_state(&owner), before);
     owner.close();
 }
+
+fn literal_area_map_pair_fixture(
+    domain: &Domain,
+    maps: [EtfTerm; 2],
+) -> (RegionSetOwner, [ExecutionWord; 2]) {
+    let [first, second] = maps;
+    let literal = EtfTerm::Tuple(vec![
+        EtfTerm::SmallInteger(253),
+        first,
+        second,
+        EtfTerm::SmallInteger(254),
+    ]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    cohort.enable_literal_area_admission_for_test();
+
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let tuple = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    assert!(matches!(
+        literal_area_etf_small_next(&owner, tuple, &mut RegionSetEtfEncodeMapCursor::default(),),
+        Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+    ));
+    let maps = owner
+        .with_owner_term_ref(tuple, |term| {
+            [
+                term.tuple_element_word(1).unwrap().unwrap(),
+                term.tuple_element_word(2).unwrap().unwrap(),
+            ]
+        })
+        .unwrap();
+    for map in maps {
+        let DecodedExecutionWord::External(reference) = map.decode().unwrap() else {
+            panic!("the nested map keeps its literal-area binding");
+        };
+        assert!(reference.word_offset() > 0);
+    }
+    (owner, maps)
+}
+
+fn literal_area_small_map_pairs(owner: &RegionSetOwner, map: ExecutionWord) -> Vec<(i64, i64)> {
+    let mut pairs = Vec::new();
+    let visited = owner
+        .with_owner_term_ref(map, |term| {
+            term.visit_map_entries(|key, value| {
+                pairs.push((
+                    key.as_small().expect("small map key"),
+                    value.as_small().expect("small map value"),
+                ));
+                true
+            })
+            .unwrap()
+        })
+        .unwrap();
+    assert_eq!(visited, Some(pairs.len()));
+    pairs
+}
+
+fn literal_area_private_hamt_word(owner: &RegionSetOwner, map: ExecutionWord) -> ExecutionWord {
+    let source = LiveB5Source::open_region_set_detach(owner).unwrap();
+    let DecodedExecutionWord::External(reference) = map.decode().unwrap() else {
+        panic!("the nested map keeps its literal-area binding");
+    };
+    let location = RelocationWordLocation::Root(0);
+    let kind = LiteralAreaMapAllocationView::public_root_kind(&source, reference, location)
+        .unwrap()
+        .expect("the public Area root is a map head");
+    assert!(matches!(kind, DirectMapAllocationKind::HamtHead { .. }));
+    let head = LiteralAreaMapAllocationView::at(&source, reference, kind, location).unwrap();
+    let LiteralAreaMapAllocationField::PrivateMapLink {
+        reference: private_reference,
+        ..
+    } = head.field_at(3, location).unwrap().unwrap()
+    else {
+        panic!("the HAMT head retains a typed private child");
+    };
+    ExecutionWord::external(
+        private_reference.kind(),
+        private_reference.owner_slot(),
+        private_reference.word_offset(),
+    )
+    .unwrap()
+}
+
+fn literal_area_etf_small_next(
+    owner: &RegionSetOwner,
+    map: ExecutionWord,
+    cursor: &mut RegionSetEtfEncodeMapCursor,
+) -> Result<Option<(i64, i64)>, RegionSetTermProjectionRejection> {
+    owner.with_owner_term_read_loan(|reader| {
+        let source = reader.etf_encode_source(map)?;
+        let Some((key, value)) = reader.etf_encode_map_next(&source, cursor)? else {
+            return Ok(None);
+        };
+        let key = reader
+            .etf_encode_small(&key)?
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let value = reader
+            .etf_encode_small(&value)?
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        Ok(Some((key, value)))
+    })
+}
+
+fn check_literal_area_etf_stream(
+    domain: &Domain,
+    owner: &mut RegionSetOwner,
+    map: ExecutionWord,
+    foreign_map: ExecutionWord,
+    reverse_expected: bool,
+) {
+    let mut expected = literal_area_small_map_pairs(owner, map);
+    if reverse_expected {
+        expected.reverse();
+    }
+    assert!(expected.len() >= 2);
+
+    let mut cursor = RegionSetEtfEncodeMapCursor::default();
+    assert_eq!(
+        literal_area_etf_small_next(owner, map, &mut cursor).unwrap(),
+        Some(expected[0])
+    );
+    if reverse_expected {
+        let private_map = literal_area_private_hamt_word(owner, map);
+        let mut private_cursor = RegionSetEtfEncodeMapCursor::default();
+        assert!(matches!(
+            literal_area_etf_small_next(owner, private_map, &mut private_cursor),
+            Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+        ));
+        assert!(matches!(
+            literal_area_etf_small_next(owner, private_map, &mut cursor),
+            Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+        ));
+    }
+    assert!(matches!(
+        literal_area_etf_small_next(owner, foreign_map, &mut cursor),
+        Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+    ));
+    for pair in expected.iter().skip(1).copied() {
+        assert_eq!(
+            literal_area_etf_small_next(owner, map, &mut cursor).unwrap(),
+            Some(pair)
+        );
+    }
+    assert!(
+        literal_area_etf_small_next(owner, map, &mut cursor)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        literal_area_etf_small_next(owner, map, &mut cursor)
+            .unwrap()
+            .is_none()
+    );
+
+    let mut stale_cursor = RegionSetEtfEncodeMapCursor::default();
+    assert_eq!(
+        literal_area_etf_small_next(owner, map, &mut stale_cursor).unwrap(),
+        Some(expected[0])
+    );
+    let mut roots = [map];
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+        .unwrap();
+    assert_eq!(roots[0], map, "the map coordinate survives Full collection");
+    assert!(matches!(
+        literal_area_etf_small_next(owner, roots[0], &mut stale_cursor),
+        Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+    ));
+}
+
+#[test]
+fn literal_area_flat_etf_map_streams_reordered_pairs_and_rejects_stale_cursors() {
+    let domain = Domain::new();
+    let flat = EtfTerm::Map(vec![
+        (EtfTerm::SmallInteger(2), EtfTerm::SmallInteger(120)),
+        (EtfTerm::SmallInteger(0), EtfTerm::SmallInteger(100)),
+        (EtfTerm::SmallInteger(1), EtfTerm::SmallInteger(110)),
+    ]);
+    let other_flat = EtfTerm::Map(vec![
+        (EtfTerm::SmallInteger(5), EtfTerm::SmallInteger(150)),
+        (EtfTerm::SmallInteger(4), EtfTerm::SmallInteger(140)),
+    ]);
+    let (mut owner, [map, foreign_map]) =
+        literal_area_map_pair_fixture(&domain, [flat, other_flat]);
+    check_literal_area_etf_stream(&domain, &mut owner, map, foreign_map, false);
+    owner.close();
+}
+
+#[test]
+fn literal_area_hamt_etf_streams_reverse_pairs_across_fresh_read_loans() {
+    const PAIR_COUNT: usize = 40;
+
+    let domain = Domain::new();
+    let hamt = EtfTerm::Map(
+        (0..PAIR_COUNT)
+            .map(|key| {
+                (
+                    EtfTerm::SmallInteger(u8::try_from(key).unwrap()),
+                    EtfTerm::SmallInteger(u8::try_from(key + 100).unwrap()),
+                )
+            })
+            .collect(),
+    );
+    let other_hamt = EtfTerm::Map(
+        (PAIR_COUNT..PAIR_COUNT + 33)
+            .map(|key| {
+                (
+                    EtfTerm::SmallInteger(u8::try_from(key).unwrap()),
+                    EtfTerm::SmallInteger(u8::try_from(key + 100).unwrap()),
+                )
+            })
+            .collect(),
+    );
+    let (mut owner, [map, foreign_map]) =
+        literal_area_map_pair_fixture(&domain, [hamt, other_hamt]);
+    check_literal_area_etf_stream(&domain, &mut owner, map, foreign_map, true);
+    owner.close();
+}

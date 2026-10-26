@@ -196,7 +196,7 @@ pub struct RegionSetEtfEncodeMapCursor {
     previous: Option<crate::otp_hamt::OtpHamtCursorCheckpoint>,
     entered_internal_bitmaps: usize,
     direct_hamt: Option<DirectHamtPairCursor>,
-    direct_map: Option<(ExecutionWord, PublicationTargetReceipt)>,
+    bound_public_map: Option<(ExecutionWord, PublicationTargetReceipt)>,
 }
 
 #[derive(Clone, Copy)]
@@ -225,18 +225,18 @@ impl Default for RegionSetEtfEncodeMapCursor {
             previous: None,
             entered_internal_bitmaps: 0,
             direct_hamt: None,
-            direct_map: None,
+            bound_public_map: None,
         }
     }
 }
 
 impl RegionSetEtfEncodeMapCursor {
-    fn bind_direct_map(
+    fn bind_public_map(
         &mut self,
         word: ExecutionWord,
         marker: &PublicationTargetMarker,
     ) -> Result<(), RegionSetTermProjectionRejection> {
-        match &self.direct_map {
+        match &self.bound_public_map {
             Some((bound, publication)) if *bound == word && publication.matches_marker(marker) => {
                 Ok(())
             }
@@ -245,7 +245,7 @@ impl RegionSetEtfEncodeMapCursor {
                 MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial)
             ) =>
             {
-                self.direct_map = Some((word, marker.pin_receipt()));
+                self.bound_public_map = Some((word, marker.pin_receipt()));
                 Ok(())
             }
             _ => Err(invalid()),
@@ -1274,8 +1274,8 @@ impl RegionSetTermReadLoan<'_> {
     > {
         self.with_encode_read(value, |read| match read {
             EncodeRead::Resident(term) => {
-                if cursor.direct_map.is_some() {
-                    cursor.bind_direct_map(term.word, term.source.ok_or_else(invalid)?.marker())?;
+                if cursor.bound_public_map.is_some() {
+                    cursor.bind_public_map(term.word, term.source.ok_or_else(invalid)?.marker())?;
                 }
                 if let DecodedExecutionWord::Direct(reference) =
                     term.word.decode().map_err(|_| invalid())?
@@ -1291,7 +1291,7 @@ impl RegionSetTermReadLoan<'_> {
                         if view.is_private() {
                             return Err(invalid());
                         }
-                        cursor.bind_direct_map(term.word, live.marker())?;
+                        cursor.bind_public_map(term.word, live.marker())?;
                         match view.kind() {
                             DirectMapAllocationKind::FlatMap { pair_count } => {
                                 let index = match cursor.phase {
@@ -1394,6 +1394,153 @@ impl RegionSetTermReadLoan<'_> {
                         .owner
                         .descriptor_reference_in_source(slot, term.source)
                         .map_err(|_| invalid())?;
+                    if qualified.kind == DescriptorRecordKind::ResidentLiteralArea {
+                        let live = term.source.ok_or_else(invalid)?;
+                        let location = RelocationWordLocation::Root(0);
+                        let (binding, area) = live
+                            .literal_area_binding(reference, location)
+                            .map_err(|_| invalid())?;
+                        let resolved = area.resolve_external_root(reference).ok_or_else(invalid)?;
+                        let kind = LiteralAreaMapAllocationView::public_value_kind(
+                            live, reference, location,
+                        )
+                        .map_err(|_| invalid())?
+                        .ok_or_else(invalid)?;
+                        let map = LiteralAreaMapAllocationView::at(live, reference, kind, location)
+                            .map_err(|_| invalid())?;
+                        if map.generation() != binding.generation {
+                            return Err(invalid());
+                        }
+                        cursor.bind_public_map(term.word, live.marker())?;
+                        match kind {
+                            DirectMapAllocationKind::HamtHead { map_size, .. } => {
+                                if matches!(cursor.phase, MapPhase::Complete) {
+                                    return Ok(None);
+                                }
+                                if matches!(
+                                    cursor.phase,
+                                    MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial)
+                                ) {
+                                    cursor.direct_hamt =
+                                        Some(DirectHamtPairCursor::new_reverse(map_size));
+                                    cursor.phase = MapPhase::DirectHamt;
+                                }
+                                if !matches!(cursor.phase, MapPhase::DirectHamt) {
+                                    return Err(invalid());
+                                }
+                                let root = DirectHamtNodeRef::LiteralArea {
+                                    reference,
+                                    generation: binding.generation,
+                                    kind,
+                                };
+                                let selected = cursor
+                                    .direct_hamt
+                                    .as_mut()
+                                    .ok_or_else(invalid)?
+                                    .next_pair(live, root)
+                                    .map_err(|_| invalid())?;
+                                let Some([key, item]) = selected else {
+                                    cursor.phase = MapPhase::Complete;
+                                    cursor.direct_hamt = None;
+                                    return Ok(None);
+                                };
+                                term.owner
+                                    .validate_owner_term_word(key)
+                                    .map_err(|_| invalid())?;
+                                term.owner
+                                    .validate_owner_term_word(item)
+                                    .map_err(|_| invalid())?;
+                                cursor.entered_internal_bitmaps = cursor
+                                    .direct_hamt
+                                    .as_mut()
+                                    .ok_or_else(invalid)?
+                                    .take_internal_bitmap_work();
+                                return Ok(Some((
+                                    RegionSetEtfEncodeValue::resident(key),
+                                    RegionSetEtfEncodeValue::resident(item),
+                                )));
+                            }
+                            DirectMapAllocationKind::FlatMap { pair_count } => {
+                                let index = match cursor.phase {
+                                    MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial) => 0,
+                                    MapPhase::Indexed(index) => index,
+                                    MapPhase::Complete => return Ok(None),
+                                    _ => return Err(invalid()),
+                                };
+                                if resolved.shape() != FragmentObjectShape::FlatMap {
+                                    return Err(invalid());
+                                }
+                                if index == pair_count {
+                                    cursor.phase = MapPhase::Complete;
+                                    return Ok(None);
+                                }
+                                let key_tuple_word =
+                                    match map.field_at(2, location).map_err(|_| invalid())? {
+                                        Some(LiteralAreaMapAllocationField::PublicValue {
+                                            value,
+                                        }) => value,
+                                        _ => return Err(invalid()),
+                                    };
+                                let DecodedExecutionWord::External(key_tuple_reference) =
+                                    key_tuple_word.decode().map_err(|_| invalid())?
+                                else {
+                                    return Err(invalid());
+                                };
+                                let keys =
+                                    LiteralAreaObjectView::at(live, key_tuple_reference, location)
+                                        .map_err(|_| invalid())?;
+                                if keys.generation() != binding.generation
+                                    || keys.shape() != FragmentObjectShape::Tuple
+                                    || keys.physical_words()
+                                        != pair_count.checked_add(1).ok_or_else(invalid)?
+                                {
+                                    return Err(invalid());
+                                }
+                                let order = area
+                                    .module_literal_map_lineage()
+                                    .and_then(|lineage| lineage.flat_order(resolved));
+                                if order.is_some_and(|order| order.len() != pair_count) {
+                                    return Err(invalid());
+                                }
+                                let physical = order.map_or(index, |order| order[index]);
+                                if physical >= pair_count {
+                                    return Err(invalid());
+                                }
+                                let key_word = keys
+                                    .words()
+                                    .get(physical + 1)
+                                    .copied()
+                                    .ok_or_else(invalid)?;
+                                let key = keys
+                                    .execution_value(key_word, location)
+                                    .map_err(|_| invalid())?;
+                                let item = match map
+                                    .field_at(
+                                        physical.checked_add(3).ok_or_else(invalid)?,
+                                        location,
+                                    )
+                                    .map_err(|_| invalid())?
+                                {
+                                    Some(LiteralAreaMapAllocationField::PublicValue { value }) => {
+                                        value
+                                    }
+                                    _ => return Err(invalid()),
+                                };
+                                term.owner
+                                    .validate_owner_term_word(key)
+                                    .map_err(|_| invalid())?;
+                                term.owner
+                                    .validate_owner_term_word(item)
+                                    .map_err(|_| invalid())?;
+                                cursor.phase = MapPhase::Indexed(index + 1);
+                                return Ok(Some((
+                                    RegionSetEtfEncodeValue::resident(key),
+                                    RegionSetEtfEncodeValue::resident(item),
+                                )));
+                            }
+                            _ => return Err(invalid()),
+                        }
+                    }
                     if qualified.kind == DescriptorRecordKind::HamtMap {
                         let descriptor = term
                             .owner
@@ -1436,7 +1583,7 @@ impl RegionSetTermReadLoan<'_> {
                 }
             }
             EncodeRead::Persistent(source) => {
-                if cursor.direct_map.is_some() {
+                if cursor.bound_public_map.is_some() {
                     return Err(invalid());
                 }
                 let SemanticValue::Object(object) = source
