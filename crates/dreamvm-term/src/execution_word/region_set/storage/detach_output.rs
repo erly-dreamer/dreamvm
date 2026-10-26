@@ -1665,7 +1665,6 @@ mod tests {
                 }
             }
         }
-        drop(source);
         owner.close();
         domain.begin_close();
     }

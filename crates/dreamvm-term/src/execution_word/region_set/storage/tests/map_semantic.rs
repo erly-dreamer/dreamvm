@@ -2012,7 +2012,7 @@ fn detached_head_reuses_resident_literal_after_graft_discovery() {
         let mut session = sender
             .start_fragment_root_batch_detach(&domain.lease, roots)
             .unwrap();
-        finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session);
+        finish_fragment_detach_session_for_test(&sender, &domain.lease, &mut session);
         let detached = sender
             .finish_fragment_root_batch_detach(&domain.lease, &mut session)
             .result
@@ -5985,7 +5985,7 @@ fn flat_replacement_detaches_with_qualified_literal_keys_tuple() {
             let mut session = owner
                 .start_persistent_term_root_batch_detach(&domain.lease, vec![result])
                 .unwrap();
-            finish_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
+            finish_fragment_detach_session_for_test(&owner, &domain.lease, &mut session);
             owner
                 .finish_fragment_root_batch_detach(&domain.lease, &mut session)
                 .result
@@ -6763,7 +6763,7 @@ fn run_fragment_head_memo_case(
         let mut session = sender
             .start_fragment_root_batch_detach(&domain.lease, roots.clone())
             .unwrap();
-        finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session);
+        finish_fragment_detach_session_for_test(&sender, &domain.lease, &mut session);
         let detached = sender
             .finish_fragment_root_batch_detach(&domain.lease, &mut session)
             .result
@@ -6788,7 +6788,7 @@ fn run_fragment_head_memo_case(
             let mut retry = sender
                 .start_fragment_root_batch_detach(&domain.lease, roots.clone())
                 .unwrap();
-            finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut retry);
+            finish_fragment_detach_session_for_test(&sender, &domain.lease, &mut retry);
             sender
                 .finish_fragment_root_batch_detach(&domain.lease, &mut retry)
                 .result
@@ -7916,7 +7916,7 @@ fn check_flat_map_head_detach(
             .unwrap();
         assert_eq!(node.shape, FragmentObjectShape::FlatMap);
     }
-    finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session);
+    finish_fragment_detach_session_for_test(&sender, &domain.lease, &mut session);
     let detached = sender
         .finish_fragment_root_batch_detach(&domain.lease, &mut session)
         .result
@@ -7961,7 +7961,7 @@ fn check_flat_map_head_detach(
         let mut receiver_session = sender
             .start_persistent_term_root_batch_detach(&domain.lease, cohort)
             .unwrap();
-        finish_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut receiver_session);
+        finish_fragment_detach_session_for_test(&sender, &domain.lease, &mut receiver_session);
         let receiver_detached = sender
             .finish_fragment_root_batch_detach(&domain.lease, &mut receiver_session)
             .result

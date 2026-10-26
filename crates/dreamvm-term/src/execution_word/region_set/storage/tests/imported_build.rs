@@ -2173,7 +2173,7 @@ fn fitting_cold_literal_cohort_uses_vacancies_and_preserves_compound_aliases() {
         let mut session = sender
             .start_persistent_term_root_batch_detach(&domain.lease, vec![root])
             .unwrap();
-        while step_fragment_detach_session_for_test(&mut sender, &domain.lease, &mut session) {}
+        while step_fragment_detach_session_for_test(&sender, &domain.lease, &mut session) {}
         let detached = sender
             .finish_fragment_root_batch_detach(&domain.lease, &mut session)
             .result

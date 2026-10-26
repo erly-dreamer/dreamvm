@@ -161,7 +161,7 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
     let domain = Domain::new();
     let (mut owner, root) = direct_detach_fixture(&domain);
     let sibling = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let session = start_midway_detach_session(&mut owner, &domain.lease, root);
+    let session = start_midway_detach_session(&owner, &domain.lease, root);
     let marker = detach_progress_marker(&session);
 
     assert_foreign_owner_refusal(session.prepare_owner_transfer_storage(&sibling, &domain.lease));
@@ -199,7 +199,7 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
             .unwrap();
         let mut session = transfer.into_prepared_owner_restore(inverse);
         assert_eq!(detach_progress_marker(&session), marker);
-        finish_fragment_detach_session_for_test(&mut owner, &lease, &mut session);
+        finish_fragment_detach_session_for_test(&owner, &lease, &mut session);
         let detached = owner
             .finish_fragment_root_batch_detach(&lease, &mut session)
             .result
@@ -220,7 +220,7 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
 fn detach_session_custody_storage_must_match_the_converted_source() {
     let domain = Domain::new();
     let (mut owner, root) = direct_detach_fixture(&domain);
-    let midway = start_midway_detach_session(&mut owner, &domain.lease, root);
+    let midway = start_midway_detach_session(&owner, &domain.lease, root);
     let fresh = owner
         .start_fragment_root_batch_detach(&domain.lease, vec![root])
         .unwrap();
