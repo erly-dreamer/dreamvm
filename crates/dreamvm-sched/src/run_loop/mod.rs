@@ -6335,6 +6335,9 @@ impl Scheduler {
                     // run queue atomically with the signal append; DREAM defers the enqueue
                     // to this drain, so the drain must run after the last signal-append of the
                     // slot, not before it.
+                    let drive_file_devices = drive_native_services
+                        || self.kernel.pending_resident_action_len() != 0
+                        || self.kernel.pending_resident_service_len() != 0;
                     self.drain_resident_signal_wakeups();
 
                     {
@@ -6352,7 +6355,7 @@ impl Scheduler {
                     // File devices are taskless residents. Their accepted
                     // arrivals become mailbox messages during the Service
                     // drain above, so the device consumer must run afterward.
-                    if drive_native_services {
+                    if drive_file_devices {
                         self.drive_file_devices();
                     }
 

@@ -1089,24 +1089,27 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("scheduler parks");
         let (probe_tx, probe_rx) = std_channel();
+        let (published_tx, published_rx) = std_channel();
+        let worker_lifecycle = lifecycle_tx.clone();
         let worker = std::thread::spawn(move || {
             let mut substrate = DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, supervisor);
             let mut observing = DeviceObservingTx {
                 inner: &mut substrate,
-                lifecycle_tx: &lifecycle_tx,
+                lifecycle_tx: &worker_lifecycle,
                 publication_wait_probe: Some(probe_tx),
             };
             let device = observing
                 .spawn_local(SpawnOptions::default())
                 .expect("device publishes");
-            (device, lifecycle_tx)
+            published_tx.send(device).expect("test observes publication");
         });
         let device_pid = probe_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("device reservation");
-        assert!(vm.quiesce(), "wake the scheduler for device publication");
-        let ((published_pid, _mailbox), lifecycle_tx) =
-            worker.join().expect("device publication completes");
+        let (published_pid, _mailbox) = published_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("device publication wakes the idle scheduler");
+        worker.join().expect("device publication completes");
         assert_eq!(published_pid, device_pid.to_erly());
         park_rx
             .recv_timeout(Duration::from_secs(1))
