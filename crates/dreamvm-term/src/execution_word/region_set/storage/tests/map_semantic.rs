@@ -2932,10 +2932,18 @@ fn map_update_semantic_pair_orders_hybrid_entries_before_comparison() {
     );
     assert!(matches!(
         schedule.entries[0].checkpoint,
-        PreparedMapUpdateHybridEntryCheckpoint::Overlay(_)
+        PreparedMapUpdateHybridEntryCheckpoint::Base(_)
     ));
     assert!(matches!(
         schedule.entries[1].checkpoint,
+        PreparedMapUpdateHybridEntryCheckpoint::Overlay(_)
+    ));
+    assert!(matches!(
+        schedule.entries[schedule.permutation[0]].checkpoint,
+        PreparedMapUpdateHybridEntryCheckpoint::Overlay(_)
+    ));
+    assert!(matches!(
+        schedule.entries[schedule.permutation[1]].checkpoint,
         PreparedMapUpdateHybridEntryCheckpoint::Base(_)
     ));
     assert!(

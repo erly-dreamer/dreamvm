@@ -3952,6 +3952,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                 }
                                 PreparedHybridScheduleStep::Ready => {}
                             }
+                            // Only the task that requested this ordering
+                            // drives its comparator. A nested comparator may
+                            // read an active ancestor's stable entries; the
+                            // lexical seen set detects cyclic source graphs.
                             if mode == PreparedMapUpdateHybridScheduleMode::Ordered
                                 && self
                                     .map_schedule_indices
@@ -3962,10 +3966,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                         matches!(
                                             schedule.state,
                                             PreparedMapUpdateHybridScheduleState::Order
-                                        ) && target
-                                            != PreparedMapUpdateSemanticTaskTarget::HybridOrder(
-                                                parent_role,
-                                            )
+                                        ) && schedule.requester == target
                                     })
                             {
                                 return self.step_hybrid_schedule_order(
@@ -3982,10 +3983,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                 .copied()
                                 .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
                             let (entry, version, pair) = self
-                            .map_schedules
-                            .get(schedule_index).and_then(PreparedMapUpdateResidentMapScheduleIn::hybrid)
-                            .filter(|schedule| {
-                                schedule.parent_role == parent_role
+                                .map_schedules
+                                .get(schedule_index)
+                                .and_then(PreparedMapUpdateResidentMapScheduleIn::hybrid)
+                                .filter(|schedule| {
+                                    schedule.parent_role == parent_role
                                 && schedule.version.matches(descriptor)
                                 && match mode {
                                     PreparedMapUpdateHybridScheduleMode::Ordered => {
@@ -3994,23 +3996,32 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                             || matches!(
                                                 schedule.state,
                                                 PreparedMapUpdateHybridScheduleState::Order
-                                            ) && target == PreparedMapUpdateSemanticTaskTarget::HybridOrder(parent_role)
+                                            ) && schedule.requester != target
                                                 && schedule.order_semantic.is_active()
                                     }
                                     PreparedMapUpdateHybridScheduleMode::UnorderedHash => {
                                         schedule.state.entries_are_projectable()
                                     }
                                 }
-                            })
-                            .and_then(|schedule| {
-                                let pair = if mode == PreparedMapUpdateHybridScheduleMode::Ordered
-                                    && target != PreparedMapUpdateSemanticTaskTarget::HybridOrder(parent_role) {
-                                    *schedule.permutation.get(pair)?
-                                } else { pair };
-                                schedule.entries.get(pair).copied()
-                                    .map(|entry| (entry, schedule.version.clone(), pair))
-                            })
-                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                                })
+                                .and_then(|schedule| {
+                                    let pair = if mode
+                                        == PreparedMapUpdateHybridScheduleMode::Ordered
+                                        && target
+                                            != PreparedMapUpdateSemanticTaskTarget::HybridOrder(
+                                                parent_role,
+                                            ) {
+                                        *schedule.permutation.get(pair)?
+                                    } else {
+                                        pair
+                                    };
+                                    schedule
+                                        .entries
+                                        .get(pair)
+                                        .copied()
+                                        .map(|entry| (entry, schedule.version.clone(), pair))
+                                })
+                                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
                             match entry.checkpoint {
                                 PreparedMapUpdateHybridEntryCheckpoint::Base(checkpoint) => {
                                     let borrowed = descriptor
