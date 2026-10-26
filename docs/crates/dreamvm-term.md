@@ -210,6 +210,14 @@ order and packed HAMT paths. Exact full-hash collisions retain all remaining
 routing levels before the collision tuple. Routing hashes qualified keys with
 the pinned OTP internal stream, including the continuous state through nested
 maps and the actual typed HAMT nodes of each source.
+Canonical map births use Flat nodes through the Flat limit and actual HAMT
+nodes above it. Copy and module-literal preparation use the same admitted
+route layout for hashing and output. An immutable Fragment whose older
+physical map shape crosses that limit keeps its original cohort and identity;
+the fallible semantic preparation for each operation owns a canonical Store
+projection until that operation completes. Repeated operations on such a
+Fragment may repeat preparation. Ordinary canonical maps read their actual
+nodes directly.
 Keys whose OTP internal hash uses portable value fields retain pinned route
 geometry. Immediate atoms use runtime atom-table indices, while external funs
 use instance-local Export identity. VM-local ports use the full 60-bit

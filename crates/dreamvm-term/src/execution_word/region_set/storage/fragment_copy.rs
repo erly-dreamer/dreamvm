@@ -49,9 +49,8 @@ use crate::execution_word::persistent_map_store::{
 use crate::execution_word::persistent_map_store::{
     ModuleLiteralMapLineage, ModuleLiteralMapRepresentation, PERSISTENT_FLAT_MAP_LIMIT,
     PersistentMapRejection, PersistentMapStore, PersistentNestedStoreIdentity,
-    build_module_literal_hamt_store, module_literal_fragment_persistent_root,
-    module_literal_nested_persistent_root, prepare_fragment_copy_hamt_pairs,
-    validate_fragment_copy_map_keys,
+    PreparedFragmentCopyMapRoutes, build_module_literal_hamt_store,
+    module_literal_fragment_persistent_root, module_literal_nested_persistent_root,
 };
 use crate::execution_word::structural_fragment::{
     FragmentBigIntSign, FragmentNumericProjection, FragmentObjectShape,
@@ -687,7 +686,7 @@ pub(super) struct PreparedCopiedMapGraph {
     pub(super) physical_words: usize,
     pub(super) semantic_words: u64,
     pub(super) rows: PreparedCopiedMapRows,
-    pub(super) route: Option<super::map_allocation::DirectHamtRouteLayout>,
+    pub(super) route: Option<Arc<crate::execution_word::hamt_layout::HamtRouteLayout>>,
 }
 
 impl PreparedCopiedMapGraph {
@@ -718,10 +717,23 @@ impl PreparedCopiedMapGraph {
                     }
                     _ => FragmentHeapCopyRejection::InvalidReference,
                 })?;
-            let physical_words = route.physical_words();
-            let semantic_words = route.semantic_words();
+            return Self::prepare_with_layout(base, rows, Some(Arc::new(route.into_layout())));
+        }
+        Self::prepare_with_layout(base, rows, None)
+    }
+
+    fn prepare_with_layout(
+        base: usize,
+        rows: PreparedCopiedMapRows,
+        route: Option<Arc<crate::execution_word::hamt_layout::HamtRouteLayout>>,
+    ) -> Result<Self, FragmentHeapCopyRejection> {
+        let pair_count = rows.len();
+        if pair_count > PERSISTENT_FLAT_MAP_LIMIT {
+            let route = route.ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+            let physical_words = route.physical_words;
+            let semantic_words = route.semantic_words;
             let root_index = base
-                .checked_add(route.head_offset())
+                .checked_add(route.head_offset)
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
             Ok(Self {
                 base,
@@ -1357,6 +1369,7 @@ struct FragmentCopyDiscovery {
     resource_by_locus: PlanMap<FragmentLocus, ContainedResourceDescriptor>,
     magic_by_locus: PlanMap<FragmentLocus, ContainedMagicRefDescriptor>,
     copied_maps: PlanMap<FragmentLocus, PreparedCopiedMapRows>,
+    map_routes: Option<PreparedFragmentCopyMapRoutes>,
     ref_event_store_maps: PlanMap<FragmentLocus, ()>,
     #[cfg(test)]
     module_literal_hamt_report: ModuleLiteralHamtPlanningReport,
@@ -1719,6 +1732,7 @@ impl FragmentCopyPlan {
             mut resource_by_locus,
             mut magic_by_locus,
             mut copied_maps,
+            map_routes,
             ref_event_store_maps,
             resident_literal_area_slots: _resident_literal_area_slots,
             #[cfg(test)]
@@ -2055,6 +2069,81 @@ impl FragmentCopyPlan {
                 binary_inputs.push(None);
                 continue;
             }
+            if root.shape() == FragmentObjectShape::HamtMap
+                && !source
+                    .storage()
+                    .is_private_map_allocation(root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?
+                && !source
+                    .has_joined_persistent_map(root)
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+                && source
+                    .storage()
+                    .structural_map_projection(root)
+                    .map_err(FragmentHeapCopyRejection::Projection)?
+                    .pair_count()
+                    <= PERSISTENT_FLAT_MAP_LIMIT
+            {
+                let prepared = map_routes
+                    .as_ref()
+                    .ok_or(FragmentHeapCopyRejection::InvalidReference)?
+                    .map_route(source, root)
+                    .map_err(FragmentHeapCopyRejection::MapSemantics)?;
+                let source_index = earlier_layouts.map_or(0, |(_, layouts)| layouts.len());
+                let mut rows = Vec::new();
+                rows.try_reserve_exact(prepared.rows.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                for (hash, key, value) in prepared.rows {
+                    rows.push((
+                        hash,
+                        prepared_fragment_map_field(source, source_index, key)?,
+                        prepared_fragment_map_field(source, source_index, value)?,
+                    ));
+                }
+                let base = first_direct_index
+                    .checked_add(direct_words)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                let graph =
+                    PreparedCopiedMapGraph::prepare_with_layout(base, rows, prepared.layout)?;
+                let placement = FragmentCopyPlacement::Direct {
+                    index: graph.root_index,
+                    kind: DirectKind::Boxed,
+                };
+                direct_words = direct_words
+                    .checked_add(graph.physical_words)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                if LiveB5Source::literal_origin_for_fragment(source, root).is_none() {
+                    imported_allocation_words = imported_allocation_words
+                        .checked_add(
+                            usize::try_from(graph.semantic_words)
+                                .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                        )
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                }
+                copied_map_graphs
+                    .try_reserve(1)
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                if copied_map_graphs
+                    .insert(FragmentLocus::from(root), graph)
+                    .is_some()
+                {
+                    return Err(FragmentHeapCopyRejection::DuplicateObject);
+                }
+                let index = objects.len();
+                if by_locus.insert(FragmentLocus::from(root), index).is_some() {
+                    return Err(FragmentHeapCopyRejection::DuplicateObject);
+                }
+                objects.push(PlannedFragmentObject {
+                    root,
+                    placement,
+                    reused: None,
+                    binary_lease_slot: None,
+                    initializes_binary_lease: false,
+                    allocation_binary_carrier: None,
+                });
+                binary_inputs.push(None);
+                continue;
+            }
             let hamt_as_descriptor = root.shape() == FragmentObjectShape::HamtMap
                 && (source
                     .has_joined_persistent_map(root)
@@ -2144,16 +2233,19 @@ impl FragmentCopyPlan {
                         .map_err(FragmentHeapCopyRejection::Projection)?;
                     let pair_count = projection.pair_count();
                     if pair_count > PERSISTENT_FLAT_MAP_LIMIT {
-                        let pairs = prepare_fragment_copy_hamt_pairs(source, root)
+                        let prepared = map_routes
+                            .as_ref()
+                            .ok_or(FragmentHeapCopyRejection::InvalidReference)?
+                            .map_route(source, root)
                             .map_err(FragmentHeapCopyRejection::MapSemantics)?;
-                        if pairs.len() != pair_count {
+                        if prepared.rows.len() != pair_count {
                             return Err(FragmentHeapCopyRejection::InvalidReference);
                         }
                         let source_index = earlier_layouts.map_or(0, |(_, layouts)| layouts.len());
                         let mut rows = Vec::new();
                         rows.try_reserve_exact(pair_count)
                             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                        for (hash, key, value) in pairs {
+                        for (hash, key, value) in prepared.rows {
                             rows.push((
                                 hash,
                                 prepared_fragment_map_field(source, source_index, key)?,
@@ -2163,7 +2255,11 @@ impl FragmentCopyPlan {
                         let base = first_direct_index
                             .checked_add(direct_words)
                             .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                        let graph = PreparedCopiedMapGraph::prepare(base, rows)?;
+                        let graph = PreparedCopiedMapGraph::prepare_with_layout(
+                            base,
+                            rows,
+                            prepared.layout,
+                        )?;
                         let root_index = graph.root_index;
                         direct_words = direct_words
                             .checked_add(graph.physical_words)
@@ -2740,7 +2836,7 @@ impl FragmentCopyPlan {
         }
         for graph in copied_map_graphs.values() {
             if let Some(route) = graph.route.as_ref() {
-                for start in route.starts() {
+                for start in &route.starts {
                     let local = graph
                         .base
                         .checked_add(start.offset)
@@ -3050,6 +3146,7 @@ impl FragmentCopyPlan {
             resource_by_locus,
             magic_by_locus,
             copied_maps,
+            map_routes: None,
             ref_event_store_maps,
             #[cfg(test)]
             module_literal_hamt_report,
@@ -3337,12 +3434,24 @@ impl FragmentCopyPlan {
             });
             return Ok(true);
         }
-        let large_flat_map_projection = if frame.root.shape() == FragmentObjectShape::FlatMap {
+        let large_flat_map_projection = if matches!(
+            frame.root.shape(),
+            FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
+        ) && !manifest_hamt
+            && !source
+                .storage()
+                .is_private_map_allocation(frame.root)
+                .map_err(FragmentHeapCopyRejection::Projection)?
+        {
             let projection = source
                 .storage()
                 .structural_map_projection(frame.root)
                 .map_err(FragmentHeapCopyRejection::Projection)?;
-            (projection.pair_count() > PERSISTENT_FLAT_MAP_LIMIT).then_some(projection)
+            ((frame.root.shape() == FragmentObjectShape::FlatMap
+                && projection.pair_count() > PERSISTENT_FLAT_MAP_LIMIT)
+                || (frame.root.shape() == FragmentObjectShape::HamtMap
+                    && projection.pair_count() <= PERSISTENT_FLAT_MAP_LIMIT))
+                .then_some(projection)
         } else {
             None
         };
@@ -3830,6 +3939,7 @@ impl FragmentCopyPlan {
             binary_lease_by_carrier,
             resource_by_locus,
             magic_by_locus,
+            map_routes,
             ..
         } = discovery;
         if let Some((resident, vm, previous, retiring_fragment)) = reuse {
@@ -4055,22 +4165,13 @@ impl FragmentCopyPlan {
                 {
                     continue;
                 }
-                if root.shape() == FragmentObjectShape::FlatMap
-                    && source
-                        .storage()
-                        .structural_map_projection(root)
-                        .map_err(FragmentHeapCopyRejection::Projection)?
-                        .pair_count()
-                        > PERSISTENT_FLAT_MAP_LIMIT
-                {
-                    // HAMT route preparation validates large FlatMap keys.
-                    continue;
-                }
                 validation_roots.push(root);
             }
             if !validation_roots.is_empty() {
-                validate_fragment_copy_map_keys(source, &validation_roots)
-                    .map_err(FragmentHeapCopyRejection::MapSemantics)?;
+                *map_routes = Some(
+                    PreparedFragmentCopyMapRoutes::prepare(source, &validation_roots)
+                        .map_err(FragmentHeapCopyRejection::MapSemantics)?,
+                );
             }
         }
 
@@ -5123,7 +5224,7 @@ impl FragmentCopyPlan {
                 DirectStartShape::Interior,
             );
             if let Some(route) = graph.route.as_ref() {
-                for start in route.starts() {
+                for start in &route.starts {
                     starts[graph_start + start.offset] = match start.shape {
                         FragmentObjectShape::Cons => DirectStartShape::Cons,
                         FragmentObjectShape::Tuple | FragmentObjectShape::HamtMap => {

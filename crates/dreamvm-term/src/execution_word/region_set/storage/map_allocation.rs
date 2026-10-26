@@ -88,6 +88,9 @@ pub(super) struct DirectHamtBuild {
 pub(super) struct DirectHamtRouteLayout(HamtRouteLayout);
 
 impl DirectHamtRouteLayout {
+    pub(super) fn into_layout(self) -> HamtRouteLayout {
+        self.0
+    }
     pub(super) const fn physical_words(&self) -> usize {
         self.0.physical_words
     }
@@ -115,7 +118,15 @@ pub(super) fn build_direct_hamt(
     entries: &[DirectHamtBuildEntry],
     route: &DirectHamtRouteLayout,
 ) -> Result<DirectHamtBuild, B5RelocationRejection> {
-    let layout = &route.0;
+    build_direct_hamt_layout(destination, start, entries, &route.0)
+}
+
+pub(super) fn build_direct_hamt_layout(
+    destination: &RegionSetCore,
+    start: usize,
+    entries: &[DirectHamtBuildEntry],
+    layout: &HamtRouteLayout,
+) -> Result<DirectHamtBuild, B5RelocationRejection> {
     let word_count = layout.physical_words;
     let mut words = BuildVec::new_in(capture_allocator());
     words

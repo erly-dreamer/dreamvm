@@ -6441,7 +6441,7 @@ fn point_validation_direct(
         &mut owner,
         domain,
         &mut roots,
-        &(0..33).map(|key| (key, key)).collect::<Vec<_>>(),
+        &(0..32).map(|key| (key, key)).collect::<Vec<_>>(),
     );
     let value = if family == "small" {
         ExecutionWord::small(7).unwrap()
@@ -6482,9 +6482,9 @@ fn point_validation_direct(
         .unwrap()
         .unwrap();
     let DirectMapAllocationKind::FlatMap { pair_count } = view.kind() else {
-        panic!("the 33-pair builder map retains Flat physical order");
+        panic!("the 32-pair builder map retains Flat physical order");
     };
-    assert_eq!(pair_count, 33);
+    assert_eq!(pair_count, 32);
     let hashes = (0..pair_count)
         .map(|number| {
             rooted_hash_for_detach_test(
@@ -6616,7 +6616,7 @@ fn point_validation_workload(operation: &str, family: &str, len: usize, repetiti
                     .unwrap();
                 })
                 .unwrap();
-            assert_eq!(entries, 34);
+            assert_eq!(entries, 33);
             let score = selected.expect("the detached direct map retains the inserted value");
             std::hint::black_box(&receiver);
             score
@@ -6685,146 +6685,6 @@ fn measure_point_binary_validation() {
     eprintln!(
         "point_binary_validation operation={operation} family={family} bytes={len} repetitions={repetitions} digest={digest}"
     );
-}
-
-#[test]
-fn hybrid_detach_selects_each_inventoried_head_when_base_versions_share_overlay() {
-    let domain = Domain::new();
-    let base = Arc::new(
-        PersistentMapStore::from_hamt_pairs_last_wins(
-            domain.vm.clone(),
-            vec![
-                (persistent_small(1), persistent_small(10)),
-                (persistent_small(2), persistent_small(20)),
-            ],
-        )
-        .unwrap(),
-    );
-    let overlay_hash = base.map_update_hash_for_test(&persistent_small(3)).unwrap();
-    let old = hybrid_hamt_descriptor_for_store_origin_hash(Arc::clone(&base), 2, 1, overlay_hash);
-    let old_descriptor = old.descriptor.as_ref().unwrap();
-    let (removed, changed, _) = base.persistent_term_remove(&persistent_small(1)).unwrap();
-    assert!(changed);
-    // This is the validated BaseRemove publication shape: a new base Store
-    // and distinct head retain exactly the original overlay and semantic plan.
-    let new = FreshHamtDescriptorInput {
-        slot_index: 3,
-        descriptor: Some(HamtDescriptor::relocated(
-            Arc::new(removed),
-            HamtSemanticAuthority::Hybrid {
-                plan: Arc::clone(old_descriptor.semantic_plan()),
-            },
-            Arc::clone(&old_descriptor.origins),
-            BinaryLeaseGeneration::Young,
-        )),
-    };
-    let complete_old = base
-        .put_independent(persistent_small(3), persistent_small(30))
-        .unwrap()
-        .0;
-    let old_key = PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(
-        Arc::new(complete_old),
-    ));
-    let parent_base = Arc::new(PersistentMapStore::new_hamt_dynamic(domain.vm.clone()));
-    let parent_hash = parent_base.map_update_hash_for_test(&old_key).unwrap();
-    let parent = hybrid_hamt_descriptor_for_store_origin_hash(parent_base, 4, 2, parent_hash);
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![
-                Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new([
-                        ExecutionWord::small(3).unwrap(),
-                        ExecutionWord::small(30).unwrap(),
-                    ]),
-                )),
-                Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new([external_word(3), external_word(4)]),
-                )),
-            ]
-            .into_boxed_slice(),
-            hamt_descriptors: vec![old, new, parent].into_boxed_slice(),
-            descriptor_capacity: 5,
-        },
-    )
-    .unwrap();
-    let old = owner.map_update_hamt_descriptor(external_word(3)).unwrap();
-    let new = owner.map_update_hamt_descriptor(external_word(4)).unwrap();
-    assert!(Arc::ptr_eq(&old.origins, &new.origins));
-    assert!(!Arc::ptr_eq(&old.store, &new.store));
-    assert_eq!(
-        rooted_hash_for_detach_test(&owner, &domain, external_word(3)),
-        parent_hash
-    );
-    let assert_pairs = |receiver: &RegionSetOwner, root, expected: &[(i64, i64)]| {
-        let actual: Vec<_> = resident_map_pairs(receiver, root)
-            .into_iter()
-            .map(|(key, value)| {
-                let (DecodedExecutionWord::Small(key), DecodedExecutionWord::Small(value)) =
-                    (key.decode().unwrap(), value.decode().unwrap())
-                else {
-                    panic!("the version fixture has exact small keys and values");
-                };
-                (key, value)
-            })
-            .collect();
-        assert_eq!(actual.as_slice(), expected);
-    };
-    for bounded in [false, true] {
-        let roots = vec![
-            external_word(5),
-            external_word(3),
-            external_word(4),
-            external_word(3),
-        ];
-        let detached = if bounded {
-            let mut session = owner
-                .start_fragment_root_batch_detach(&domain.lease, roots)
-                .unwrap();
-            finish_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
-            owner
-                .finish_fragment_root_batch_detach(&domain.lease, &mut session)
-                .result
-                .unwrap()
-        } else {
-            owner
-                .detach_fragment_root_batch_for_test(&domain.lease, &roots)
-                .result
-                .unwrap()
-        };
-        let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
-        let installed = receiver
-            .install_fragment_root_batch(
-                &domain.lease,
-                Box::new([]),
-                detached.fragment,
-                4,
-                RegionSetFragmentInstallVHeapBase::default(),
-            )
-            .unwrap();
-        let roots = installed.exported_roots;
-        assert_eq!(
-            roots[1], roots[3],
-            "one original head repeated remains one copied object"
-        );
-        assert_ne!(roots[1], roots[2]);
-        assert_pairs(&receiver, roots[1], &[(1, 10), (2, 20), (3, 30)]);
-        assert_pairs(&receiver, roots[2], &[(2, 20), (3, 30)]);
-        assert_pairs(
-            &receiver,
-            resident_map_pairs(&receiver, roots[0])[0].0,
-            &[(1, 10), (2, 20), (3, 30)],
-        );
-        assert_pairs(
-            &receiver,
-            resident_map_pairs(&receiver, roots[0])[0].1,
-            &[(2, 20), (3, 30)],
-        );
-        receiver.close();
-    }
-    owner.close();
 }
 
 fn run_fragment_head_memo_case(

@@ -29,9 +29,7 @@ use super::super::fragment_lifecycle::{
     ModuleLiteralImportPreparationRejection, ModuleLiteralManifestEntry,
     ModuleLiteralSourceQualification, PreparedSharedModuleLiteralImport, ResidentLiteralArea,
 };
-use super::super::hamt_layout::{
-    HamtLayoutRejection, HamtRouteLayout, HamtRouteNode, build_hamt_route_layout,
-};
+use super::super::hamt_layout::{HamtRouteLayout, HamtRouteNode};
 use super::super::otp_internal_hash::{OtpHashEntryRole, OtpMapHashPath};
 use super::super::persistent_map::{PersistentRoot, PortableImmediate};
 use super::super::persistent_map_store::{
@@ -1858,7 +1856,7 @@ enum ModuleLiteralMapBuildMode {
 
 struct ModuleLiteralMapPlan {
     route: ModuleLiteralFragmentMapBuildPlan,
-    hamt: Option<ModuleHamtLayout>,
+    hamt: Option<Arc<ModuleHamtLayout>>,
 }
 
 type ModuleHamtLayout = HamtRouteLayout;
@@ -3497,20 +3495,17 @@ fn node_shape_span<Error>(
 
 fn module_hamt_layout<Error>(
     route: &ModuleLiteralFragmentMapBuildPlan,
-) -> Result<ModuleHamtLayout, ModuleLiteralActivationRejection<Error>> {
+) -> Result<Arc<ModuleHamtLayout>, ModuleLiteralActivationRejection<Error>> {
     if route.pair_hashes.len() <= PERSISTENT_FLAT_MAP_LIMIT
         || route.semantic_order.len() != route.pair_hashes.len()
         || route.loader_order.len() != route.pair_hashes.len()
     {
         return Err(ModuleLiteralActivationRejection::MapSemantics);
     }
-    build_hamt_route_layout(&route.pair_hashes, &route.semantic_order).map_err(|rejection| {
-        match rejection {
-            HamtLayoutRejection::Allocation => ModuleLiteralActivationRejection::Allocation,
-            HamtLayoutRejection::Capacity => ModuleLiteralActivationRejection::Capacity,
-            HamtLayoutRejection::InvalidInput => ModuleLiteralActivationRejection::MapSemantics,
-        }
-    })
+    route
+        .hamt
+        .clone()
+        .ok_or(ModuleLiteralActivationRejection::MapSemantics)
 }
 
 fn module_hamt_node_word<Error>(

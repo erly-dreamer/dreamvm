@@ -5,7 +5,7 @@
 use super::*;
 use crate::execution_word::otp_internal_hash::{OtpMapHashPath, otp_internal_hash_with_workspace};
 use crate::execution_word::persistent_map_store::{
-    compare_object_headers, socket_persistent_field_with_plan,
+    compare_object_headers, hash_persistent_fragment_object, socket_persistent_field_with_plan,
 };
 use crate::otp_hamt::{OtpHamtBorrowedCandidates, OtpHamtIter};
 
@@ -902,6 +902,22 @@ fn key_hash<'a>(
     root: ExactNode<'a>,
 ) -> Result<u64, PersistentMapRejection> {
     let root = source.value(root)?;
+    // A selected persistent child still carries its original Fragment owner.
+    // Its raw physical map shape may predate the canonical route threshold;
+    // prepare that one key under the same semantic workspace as Store queries.
+    let fragment = match &root {
+        SemanticValue::Object(ExactObject::Persistent(
+            SocketPersistentObject::Fragment { root, resolved },
+            _,
+        ))
+        | SemanticValue::Object(ExactObject::Live(SocketMessageObject::Persistent(
+            SocketPersistentObject::Fragment { root, resolved },
+        ))) => Some((*root, *resolved)),
+        _ => None,
+    };
+    if let Some((root, resolved)) = fragment {
+        return hash_persistent_fragment_object(root, resolved);
+    }
     let mut tasks = Vec::new();
     let mut visited = HashMap::new();
     let (hash, _) =

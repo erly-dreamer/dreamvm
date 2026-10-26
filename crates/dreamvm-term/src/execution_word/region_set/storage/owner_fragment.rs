@@ -472,8 +472,9 @@ fn append_copied_map_graph(
                 value: copied_map_field_word(plans, *value, destination)?,
             });
         }
-        let build = build_direct_hamt(destination, graph.base, &entries, route)
-            .map_err(map_fragment_relocation_rejection)?;
+        let build =
+            map_allocation::build_direct_hamt_layout(destination, graph.base, &entries, route)
+                .map_err(map_fragment_relocation_rejection)?;
         let expected_root = ExecutionWord::direct(
             destination_direct_pointer(destination, DirectSpace::Young, graph.root_index)
                 .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?,
