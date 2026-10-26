@@ -1187,10 +1187,10 @@ impl RegionSetOwner {
             {
                 return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
             }
+            work_performed = work_performed.saturating_add(1);
             let observed = self
                 .root_scan_identity(lease)
                 .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
-            work_performed = work_performed.saturating_add(1);
             if !publication.identity.same_publication(&observed) {
                 return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
             }
@@ -1269,10 +1269,10 @@ impl RegionSetOwner {
             {
                 return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
             }
+            work_performed = work_performed.saturating_add(1);
             let observed = self
                 .root_scan_identity(lease)
                 .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
-            work_performed = work_performed.saturating_add(1);
             if !publication.identity.same_publication(&observed) {
                 return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
             }

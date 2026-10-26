@@ -289,7 +289,9 @@ fn guarded_batch_preserves_originals_until_successful_publication() {
 #[test]
 fn failed_detach_pin_keeps_publication_and_cohort_for_deferred_retirement() {
     let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
-    let (owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let foreign_runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_foreign_owner, foreign_lease) = foreign_runtime.claim_term_domain_owner().unwrap();
     let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
         let child = builder.small(73)?;
@@ -317,6 +319,8 @@ fn failed_detach_pin_keeps_publication_and_cohort_for_deferred_retirement() {
             .0
             .publish_into(&mut source);
     });
+    let source_identity = heap.region_set.root_scan_identity(&lease).unwrap();
+    let live_registrations = lease.fragment_lifecycle_snapshot().live_registrations;
     let mut session = heap.with_term_scope(|mut scope| {
         scope
             .start_owned_term_cohort_detach(&lease, vec![source])
@@ -336,20 +340,48 @@ fn failed_detach_pin_keeps_publication_and_cohort_for_deferred_retirement() {
     assert!(work_performed > 0);
     let retained_roots = session.root_count();
     assert!(retained_roots > 0);
+    assert_eq!(
+        lease.fragment_lifecycle_snapshot().live_registrations,
+        live_registrations + 1
+    );
 
-    // Closing the term domain after preparation forces the atomic pin tail to
-    // refuse. The caller keeps the same prepared owners until its source loan
-    // ends, then retires them through the cancellation carrier.
-    owner.begin_close();
+    // A different admitted term domain reaches the real final pin tail but
+    // cannot qualify this publication. The refusal must leave both the source
+    // epoch and the prepared Fragment cohort in their original custody.
     let cancellation = heap.with_term_scope(|mut scope| {
-        let finish = scope.finish_owned_term_cohort_detach(&lease, &mut session);
-        assert!(finish.result.is_err());
+        let finish = scope.finish_owned_term_cohort_detach(&foreign_lease, &mut session);
+        assert_eq!(finish.work_performed, 1, "lease qualification is one unit");
+        assert!(matches!(
+            finish.result,
+            Err(ProcessOwnedTermCohortDetachFailure::Fragment(
+                dreamvm_term::RegionSetFragmentDetachRejection::TermDomain(
+                    dreamvm_term::TermDomainClockRejection::DomainMismatch
+                )
+            ))
+        ));
         assert_eq!(session.root_count(), retained_roots);
         session.into_cancellation()
     });
+    let source_identity_after = heap.region_set.root_scan_identity(&lease).unwrap();
+    assert!(source_identity.same_publication(&source_identity_after));
+    assert_eq!(
+        source_identity.owner_generation(),
+        source_identity_after.owner_generation()
+    );
+    assert_eq!(source_identity.scope_epoch(), source_identity_after.scope_epoch());
+    assert_eq!(
+        lease.fragment_lifecycle_snapshot().live_registrations,
+        live_registrations + 1,
+        "the failed pin leaves the prepared Fragment registered until retirement"
+    );
     cancellation
         .retire()
         .expect("prepared detach owners retire after the loan ends");
+    assert_eq!(
+        lease.fragment_lifecycle_snapshot().live_registrations,
+        live_registrations,
+        "the cancellation retires its Fragment after the source loan ends"
+    );
 }
 
 #[test]

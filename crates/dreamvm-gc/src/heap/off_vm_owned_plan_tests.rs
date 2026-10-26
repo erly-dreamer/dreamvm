@@ -194,16 +194,22 @@ fn detached_reply_keeps_source_publication_counters_and_pinned_aliases() {
         })
     };
     let pins = vec![capture(&mut source), capture(&mut source)];
-    let (reply, incident) = source
-        .with_term_scope(|mut scope| {
-            scope.build_detached_reply_with_pins(
-                &lease,
-                reply_plan(),
-                pins,
-                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
-            )
-        })
-        .unwrap();
+    let mut retirement = None;
+    let reply = source.with_term_scope(|mut scope| {
+        scope.build_detached_reply_with_pins(
+            &lease,
+            reply_plan(),
+            pins,
+            |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+            &mut retirement,
+        )
+    });
+    if let Some(cancellation) = retirement.take() {
+        cancellation
+            .retire()
+            .expect("a refused reply retires after its source loan");
+    }
+    let (reply, incident) = reply.unwrap();
     assert!(!incident);
     assert_eq!(source.committed_allocation_words(), before_allocated);
     assert_eq!(source.region_set.heap_word_observation(), before_words);
@@ -288,16 +294,22 @@ fn detached_reply_keeps_source_publication_counters_and_pinned_aliases() {
     });
 
     let pins = vec![capture(&mut source), capture(&mut source)];
-    let failure = verifier
-        .with_term_scope(|mut scope| {
-            scope.build_detached_reply_with_pins(
-                &lease,
-                reply_plan(),
-                pins,
-                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
-            )
-        })
-        .expect_err("foreign pins cannot authorize a reply from another owner");
+    let mut retirement = None;
+    let failure = verifier.with_term_scope(|mut scope| {
+        scope.build_detached_reply_with_pins(
+            &lease,
+            reply_plan(),
+            pins,
+            |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+            &mut retirement,
+        )
+    });
+    if let Some(cancellation) = retirement.take() {
+        cancellation
+            .retire()
+            .expect("the failed reply retires after its verifier loan");
+    }
+    let failure = failure.expect_err("foreign pins cannot authorize a reply from another owner");
     assert!(matches!(failure, ProcessDetachedReplyBuildFailure::Pins(_)));
     assert_eq!(source.region_set.heap_word_observation(), before_words);
 }
