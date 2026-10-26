@@ -157,6 +157,12 @@ release and ordered queue conversion now reach the selected node and literal
 owners. Focused map, source, SDK and literal-release consumers exercise these
 paths; integrated workspace nextest and release qualification remain open.
 
+Direct detach uses one budgeted session through discovery, copying, validation
+and publication preparation. Native consumers retain its physical work receipt;
+synchronous drains preserve cancellation custody until source and resident
+loans end. The [GC scope](../crates/dreamvm-gc.md) owns that contract. Physical
+detach work does not supply selected send's separate OTP copy debit.
+
 [S5](../design/s5-bounded-data-operations.md) and proposed
 [ADR 0063](../decisions/0063-bounded-data-operations.md) retain these outcomes:
 
@@ -170,10 +176,8 @@ paths; integrated workspace nextest and release qualification remain open.
   Area and preserve that source on lookup. Supported maps participate; a Fun
   or NativeRecord makes the binding copy-only. Module-literal Areas are a
   separate producer and do not close this binding-specific acceptance.
-- Bound Direct detach discovery, copy, validation and sealing in the existing
-  session, preserving physical work on every consumer outcome. Keep that work
-  separate from OTP reductions and complete selected send's actual semantic
-  copy debit through its original sender/receiver transaction.
+- Complete selected send's semantic copy debit through its original
+  sender/receiver transaction.
 - Delete cold process HAMT and MapOrigin producer families that no admitted
   production birth can reach. Keep the detached/table `PersistentMapStore`
   and immutable literal Areas, and move useful semantic coverage to Direct or
