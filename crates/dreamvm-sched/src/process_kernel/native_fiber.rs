@@ -3666,6 +3666,7 @@ impl ProcessKernel {
         assert_eq!(lease.execution_kind(), ResidentExecutionKind::Fiber);
         let key = LocalPidKey::validated(state.identity_domain(), pid)
             .expect("a native fiber belongs to this VM");
+        let mut detach_retirement = None;
         let taken = lease.with_exact_resident(|resident, mut heap_scope| {
             let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
             let mut context = ResidentCallbackContext {
@@ -3674,17 +3675,23 @@ impl ProcessKernel {
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
-            ResidentOps::with_callbacks_with_current_heap(
+            ResidentOps::with_callbacks_with_current_heap_and_native_mailbox_detach_retirement(
                 &mut context,
                 &ResidentCallbackContext::CALLBACKS,
                 CurrentResident::new(pid, &key),
                 &term_context,
+                &mut detach_retirement,
                 |residents| {
                     dreamvm_rust_process::take_native_message_with_residents(residents, pid)
                 },
             )
         });
         lease.finish_parked();
+        if let Some(retirement) = detach_retirement
+            && let Err(payload) = retirement.retire()
+        {
+            crate::host_attachment::retire_panic_contained(payload);
+        }
         dreamvm_process::ResidentNativeMailboxTakeOutcome {
             work_performed: taken.work_performed,
             result: taken.result.map(|message| {

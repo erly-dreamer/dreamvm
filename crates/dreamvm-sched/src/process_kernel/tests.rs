@@ -9778,6 +9778,7 @@ fn taskless_drain_delivers_priority_exit_and_down_to_the_prefix() {
             let key = LocalPidKey::validated(kernel.state.identity_domain(), &host).unwrap();
             let state = &mut kernel.state;
             let mut lease = kernel.residents.lease_pid(&host).unwrap().unwrap();
+            let mut detach_retirement = None;
             let taken = lease.with_exact_resident(|resident, mut heap_scope| {
                 let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
                 let mut context = ResidentCallbackContext {
@@ -9786,15 +9787,19 @@ fn taskless_drain_delivers_priority_exit_and_down_to_the_prefix() {
                     current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
                     pending_selected_timer_delivery: None,
                 };
-                ResidentOps::with_callbacks_with_current_heap(
+                ResidentOps::with_callbacks_with_current_heap_and_native_mailbox_detach_retirement(
                     &mut context,
                     &ResidentCallbackContext::CALLBACKS,
                     CurrentResident::new(&host, &key),
                     &terms,
+                    &mut detach_retirement,
                     |ops| ops.take_native_mailbox_message_owned(&host),
                 )
             });
             lease.finish_parked();
+            if let Some(retirement) = detach_retirement {
+                retirement.retire().unwrap();
+            }
             work_performed += taken.work_performed;
             match taken.result {
                 Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending) if attempt < 63 => {
@@ -10667,6 +10672,7 @@ fn take_native_fixture_message(kernel: &mut ProcessKernel, pid: &DreamPid) -> Op
     for attempt in 0..64 {
         let state = &mut kernel.state;
         let mut lease = kernel.residents.lease_pid(pid).unwrap().unwrap();
+        let mut detach_retirement = None;
         let taken = lease.with_exact_resident(|resident, mut heap_scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
             let mut context = ResidentCallbackContext {
@@ -10675,15 +10681,19 @@ fn take_native_fixture_message(kernel: &mut ProcessKernel, pid: &DreamPid) -> Op
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
                 pending_selected_timer_delivery: None,
             };
-            ResidentOps::with_callbacks_with_current_heap(
+            ResidentOps::with_callbacks_with_current_heap_and_native_mailbox_detach_retirement(
                 &mut context,
                 &ResidentCallbackContext::CALLBACKS,
                 CurrentResident::new(pid, &key),
                 &terms,
+                &mut detach_retirement,
                 |ops| ops.take_native_mailbox_message_owned(pid),
             )
         });
         lease.finish_parked();
+        if let Some(retirement) = detach_retirement {
+            retirement.retire().unwrap();
+        }
         work_performed += taken.work_performed;
         match taken.result {
             Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending) if attempt < 63 => {}
