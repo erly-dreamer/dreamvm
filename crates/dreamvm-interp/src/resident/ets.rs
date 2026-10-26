@@ -1181,6 +1181,7 @@ pub(crate) struct ResidentEtsHolder {
     pub(crate) resume_ip: usize,
     pub(crate) owner: ExecutionModuleDispatchBorrow,
     pub(crate) operation: ResidentEtsOperation,
+    pub(crate) export_arity: u32,
     pub(crate) destination: ResidentOperandDestination,
     pub(crate) registry: Arc<ResidentEtsRegistry>,
     pub(crate) ets_super_user_target: Option<bool>,
@@ -1830,6 +1831,7 @@ impl ProcessImpl {
         &mut self,
         owner: ExecutionModuleDispatchBorrow,
         operation: ResidentEtsOperation,
+        export_arity: u32,
         registry: Arc<ResidentEtsRegistry>,
     ) -> Result<(), ResidentEtsFailure> {
         if self.resident_ets.is_some() {
@@ -1863,6 +1865,7 @@ impl ProcessImpl {
             resume_ip: self.ip,
             owner: owner.shared_dispatch_borrow(),
             operation,
+            export_arity,
             destination,
             registry,
             ets_super_user_target: None,
@@ -1991,6 +1994,7 @@ impl ProcessImpl {
             },
         });
         self.resident_ets = admitted;
+        self.record_saved_otp_argument_register_count(export_arity as usize);
         Ok(())
     }
 
@@ -4018,12 +4022,14 @@ impl ProcessImpl {
         &mut self,
         owner: &ExecutionModuleDispatchBorrow,
         operation: ResidentEtsOperation,
+        export_arity: u32,
     ) -> Result<Option<ResidentEtsTerminal>, ResidentEtsFailure> {
         let Some(holder) = self.resident_ets.as_ref() else {
             return Ok(None);
         };
         if holder.resume_ip != self.ip
             || holder.operation != operation
+            || holder.export_arity != export_arity
             || !holder.owner.same_dispatch_owner(owner)
         {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -10267,8 +10273,12 @@ impl ProcessImpl {
         holder.fold_acc_root = Some(result);
         holder.candidate_root = None;
         holder.stage = ResidentEtsStage::FoldCursor { cursor };
+        let export_arity = holder.export_arity;
         self.ip = holder.resume_ip;
         self.resident_ets = holder;
+        // The callback changed the running X prefix. The restored ETS holder
+        // owns the original call before any same-IP stop can service signals.
+        self.record_saved_otp_argument_register_count(export_arity as usize);
         Ok(())
     }
 

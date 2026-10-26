@@ -10427,6 +10427,155 @@ mod tests {
         Scheduler::new(atom_table, bif_table).expect("qualified test VM clock")
     }
 
+    #[test]
+    fn ets_fold_callback_return_keeps_its_export_span_at_the_resume_stop() {
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut scheduler = Scheduler::new(AtomTable::default(), bifs)
+            .expect("the parked-fold scheduler has its process BIF resolver");
+        scheduler
+            .kernel
+            .claim_resident_home()
+            .expect("the test scheduler owns its resident home");
+
+        let repr = dreamvm_loader::parse_beam(
+            dreamvm_test_fixtures::fixture_bytes("ets_foldl_receive_park_test"),
+        )
+        .expect("parse the committed parked-fold fixture");
+        let module_ir = Arc::new(
+            dreamvm_ir::lower(
+                &repr,
+                scheduler.arc_environment().bifs.bif_table.as_ref(),
+            )
+            .expect("lower the committed parked-fold fixture"),
+        );
+        let entry_function = module_ir
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 0
+                    && module_ir
+                        .atom(function.name)
+                        .is_some_and(|name| name.as_str() == "fold_with_callback_wait")
+            })
+            .expect("the fixture's observable fold entry exists");
+        let fold_call_ip = module_ir
+            .function_instruction_range(entry_function)
+            .expect("the observable fold entry has an instruction range")
+            .find_map(|ip| {
+                let dest = match &module_ir.instructions[ip] {
+                    dreamvm_ir::Instruction::CallExt { dest, .. }
+                    | dreamvm_ir::Instruction::CallExtOnly { dest, .. } => dest,
+                    _ => return None,
+                };
+                (module_ir.atom(dest.module)?.as_str() == "ets"
+                    && module_ir.atom(dest.function)?.as_str() == "foldl"
+                    && dest.arity == 3)
+                    .then_some(ip)
+            })
+            .expect("the observable entry calls ets:foldl/3");
+        let activated = scheduler
+            .activate_portable_module(Arc::clone(&module_ir))
+            .expect("activate the exact parked-fold fixture");
+        let function = scheduler
+            .atom_table()
+            .intern("fold_with_callback_wait")
+            .expect("the fixture entry atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(function, &[])
+            .expect("prepare the real fixture entry");
+        let fixture_owner = Arc::clone(&activated);
+        let pid = scheduler.spawn_activated_module(activated, entry, SpawnOpts::default());
+
+        // Keep a real BEAM task runnable so quiet refill cannot replace the
+        // fold process's deliberately small call allowance.
+        let spinner_repr = dreamvm_loader::parse_beam(
+            dreamvm_test_fixtures::fixture_bytes("signal_drain_sites"),
+        )
+        .expect("parse the committed signal fixture");
+        let spinner_ir = Arc::new(
+            dreamvm_ir::lower(
+                &spinner_repr,
+                scheduler.arc_environment().bifs.bif_table.as_ref(),
+            )
+            .expect("lower the committed signal fixture"),
+        );
+        let spinner_module = scheduler
+            .activate_portable_module(spinner_ir)
+            .expect("activate the committed signal fixture");
+        let spin = scheduler
+            .atom_table()
+            .intern("spin")
+            .expect("the fixture loop atom");
+        let spinner_entry = scheduler
+            .prepare_selected_direct_entry(spin, &[])
+            .expect("prepare the real fixture loop");
+        let _spinner_pid =
+            scheduler.spawn_activated_module(spinner_module, spinner_entry, SpawnOpts::default());
+
+        let mut saw_fold_callback = false;
+        for _ in 0..20_000 {
+            let result = scheduler.run_one();
+            let observation = scheduler.kernel.with_beam_task(&pid, |task| {
+                let fixture_module = task
+                    .interp
+                    .current_dispatch_activated_module()
+                    .is_some_and(|module| std::ptr::eq(module, fixture_owner.as_ref()));
+                let fold_callback = fixture_module
+                    && task
+                        .interp
+                        .call_stack
+                        .iter()
+                        .any(|frame| frame.return_ip == dreamvm_interp::APPLY_FUN_RETURN_SENTINEL)
+                    && module_ir
+                        .function_at_ip(task.interp.ip)
+                        .is_some_and(|function| function.arity == 2);
+                (
+                    fold_callback,
+                    fixture_module && task.interp.ip == fold_call_ip,
+                    task.interp.saved_otp_argument_register_count(),
+                )
+            });
+            let Some((fold_callback, fold_resume, saved_span)) = observation else {
+                panic!("the fold process retired before its resume boundary: {result:?}");
+            };
+            saw_fold_callback |= fold_callback;
+
+            if saw_fold_callback
+                && fold_resume
+                && matches!(&result, RunResult::Yielded(yielded) if yielded == &pid)
+            {
+                assert_eq!(
+                    saved_span,
+                    Some(3),
+                    "the restored fold holder owns ets:foldl/3 at its retry IP"
+                );
+                return;
+            }
+
+            if fold_callback
+                && matches!(
+                    &result,
+                    RunResult::Waiting(waiting) | RunResult::Yielded(waiting) if waiting == &pid
+                )
+            {
+                // Carry an exhausted slot allowance across the fixture's real
+                // timeout wake so callback Return stops at the ETS retry.
+                scheduler
+                    .kernel
+                    .with_beam_task_mut(&pid, |task| {
+                        task.reduction_accounting.open = true;
+                        task.interp.fcalls = 0;
+                    })
+                    .expect("the waiting callback retains its original task");
+            }
+        }
+
+        panic!("the parked ETS callback never stopped at its fold retry IP");
+    }
+
+
+
     fn drain_os_signal_queue(scheduler: &mut Scheduler) {
         {
             for _ in 0..64 {

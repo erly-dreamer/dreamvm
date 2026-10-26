@@ -1680,6 +1680,7 @@ pub(crate) struct ResidentEtsHolderOwnerFlight {
     resume_ip: usize,
     owner: ExecutionModuleDispatchBorrow,
     operation: ResidentEtsOperation,
+    export_arity: u32,
     destination: ResidentOperandDestination,
     registry: Arc<ResidentEtsRegistry>,
     ets_super_user_target: Option<bool>,
@@ -1860,6 +1861,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsHolder {
             resume_ip,
             owner,
             operation,
+            export_arity,
             destination,
             registry,
             ets_super_user_target,
@@ -1893,7 +1895,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsHolder {
             tail_call,
             stage,
         } = self;
-        ResidentEtsHolderOwnerFlight { retirement_token: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::withdraw(retirement_token, retirement_token_storage), generation, resume_ip, owner, operation, destination, registry, ets_super_user_target, endpoint_badarg_cause, lookup_element_index, key_root, candidate_root, default_root, result_root, heir_data_root, fold_fun_root, fold_acc_root, match_compile, match_program, match_object_compile, match_evaluation, match_candidate, match_retirement, match_results, match_binding_next, match_binding_count, match_row_count, match_result_steps, source_detach: <Option<(
+        ResidentEtsHolderOwnerFlight { retirement_token: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::withdraw(retirement_token, retirement_token_storage), generation, resume_ip, owner, operation, export_arity, destination, registry, ets_super_user_target, endpoint_badarg_cause, lookup_element_index, key_root, candidate_root, default_root, result_root, heir_data_root, fold_fun_root, fold_acc_root, match_compile, match_program, match_object_compile, match_evaluation, match_candidate, match_retirement, match_results, match_binding_next, match_binding_count, match_row_count, match_result_steps, source_detach: <Option<(
         ResidentEtsDetachSource,
         dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     )> as crate::resident_owner_transfer::Custody>::withdraw(source_detach, source_detach_storage), insert_batch, counter: <Option<ResidentEtsCounter> as crate::resident_owner_transfer::Custody>::withdraw(counter, counter_storage), select_delete_table, select_delete, pagination, pagination_request, tail_call, stage: <ResidentEtsStage as crate::resident_owner_transfer::Custody>::withdraw(stage, stage_storage) }
@@ -1908,6 +1910,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsHolder {
             resume_ip,
             owner,
             operation,
+            export_arity,
             destination,
             registry,
             ets_super_user_target,
@@ -1941,7 +1944,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsHolder {
             tail_call,
             stage,
         } = source;
-        ResidentEtsHolder { retirement_token: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::restore(retirement_token, retirement_token_storage), generation, resume_ip, owner, operation, destination, registry, ets_super_user_target, endpoint_badarg_cause, lookup_element_index, key_root, candidate_root, default_root, result_root, heir_data_root, fold_fun_root, fold_acc_root, match_compile, match_program, match_object_compile, match_evaluation, match_candidate, match_retirement, match_results, match_binding_next, match_binding_count, match_row_count, match_result_steps, source_detach: <Option<(
+        ResidentEtsHolder { retirement_token: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::restore(retirement_token, retirement_token_storage), generation, resume_ip, owner, operation, export_arity, destination, registry, ets_super_user_target, endpoint_badarg_cause, lookup_element_index, key_root, candidate_root, default_root, result_root, heir_data_root, fold_fun_root, fold_acc_root, match_compile, match_program, match_object_compile, match_evaluation, match_candidate, match_retirement, match_results, match_binding_next, match_binding_count, match_row_count, match_result_steps, source_detach: <Option<(
         ResidentEtsDetachSource,
         dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     )> as crate::resident_owner_transfer::Custody>::restore(source_detach, source_detach_storage), insert_batch, counter: <Option<ResidentEtsCounter> as crate::resident_owner_transfer::Custody>::restore(counter, counter_storage), select_delete_table, select_delete, pagination, pagination_request, tail_call, stage: <ResidentEtsStage as crate::resident_owner_transfer::Custody>::restore(stage, stage_storage) }

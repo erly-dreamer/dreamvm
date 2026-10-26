@@ -71,6 +71,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             if let Err(failure) = self.process.begin_ets_settlement(
                 owner.shared_dispatch_borrow(),
                 operation,
+                arity,
                 Arc::clone(registry),
             ) {
                 return Some(Err(
@@ -131,7 +132,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     resume_ip: self.process.ip,
                 }));
             }
-            match self.process.consume_ets_terminal(&owner, operation) {
+            match self.process.consume_ets_terminal(&owner, operation, arity) {
                 Ok(Some(ResidentEtsTerminal::Ready)) => {
                     if let Some(result) = self.process.pending_dynamic_apply_ready_result.take() {
                         self.process.x_regs[0] = result;

@@ -10341,10 +10341,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     // existing exhaustion debit, including any overshoot.
                     fcalls = fcalls_before_instruction;
                 } else {
-                    // OTP's generic `context_switch` records the MFA arity at
-                    // this actual reduction boundary. Service and pressure
-                    // stops preserve the prior saved value.
-                    self.record_saved_otp_mfa_context_switch(ip);
+                    // OTP records the active call's argument span at this
+                    // reduction boundary. Service and pressure stops preserve
+                    // the prior saved value.
+                    self.record_saved_otp_context_switch(ip);
                 }
                 // Boundary: flush the loop-locals so the signal drain and the
                 // scheduler observe the live position/budget.
@@ -10874,10 +10874,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
     }
 
-    /// Capture OTP's generic `context_switch` source while its actual active
-    /// module and saved instruction pointer are still owned by this
-    /// dispatcher. Call and special trap paths record their own operands.
-    fn record_saved_otp_mfa_context_switch(&mut self, ip: usize) {
+    /// Publish the argument span at an actual context switch. A matching
+    /// retained ETS holder still owns its original export; otherwise the
+    /// active MFA supplies OTP's generic `context_switch` prefix.
+    fn record_saved_otp_context_switch(&mut self, ip: usize) {
+        if let Some(arity) = self.process.resident_ets.as_ref().and_then(|holder| {
+            (holder.resume_ip == ip && holder.owner.same_owner(self.cur_module.owner()))
+                .then_some(holder.export_arity)
+        }) {
+            self.process
+                .record_saved_otp_argument_register_count(arity as usize);
+            return;
+        }
         let count = self
             .cur_module
             .function_at_ip(ip)
@@ -10901,9 +10909,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         self.process.ip = *ip;
         self.process.fcalls = *fcalls;
         // Either selected action switches out after this successful
-        // instruction. Publish the active MFA's argument prefix while its
+        // instruction. Publish its current call's argument prefix while the
         // owner and next IP are still live for a parked literal-release scan.
-        self.record_saved_otp_mfa_context_switch(*ip);
+        self.record_saved_otp_context_switch(*ip);
         if action == dreamvm_process::ResidentInstructionAction::Yield {
             self.save_dispatch_module();
             return Err(InterpError::InstructionService { resume_ip: *ip });
@@ -13519,7 +13527,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             && LatencyPolicy::ALLOW_PREEMPTION
             && LatencyPolicy::should_yield(self.process.fcalls)
         {
-            self.record_saved_otp_mfa_context_switch(self.process.ip);
+            self.record_saved_otp_context_switch(self.process.ip);
             // OTP DISPATCH_RETURN saves X0 after restoring the caller's CP.
             *self.process.gates.debugger_x_context_mut() = Some(SavedDebuggerXContext {
                 owner: Arc::clone(&self.cur_module.owner().record),

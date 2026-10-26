@@ -1283,7 +1283,12 @@ fn raw_cursor_cancellation_retires_deleted_table_resources_after_scope() {
     process.seed_activated_dispatch_module(&module);
     let owner = process.dispatch_module.as_ref().unwrap().dispatch_borrow();
     process
-        .begin_ets_settlement(owner, ResidentEtsOperation::RawNext, Arc::clone(&registry))
+        .begin_ets_settlement(
+            owner,
+            ResidentEtsOperation::RawNext,
+            2,
+            Arc::clone(&registry),
+        )
         .unwrap();
     process.resident_ets.as_mut().unwrap().stage = ResidentEtsStage::RawKeys {
         cursor: table.begin_raw_keys(false).unwrap(),
@@ -3454,7 +3459,7 @@ fn dynamic_apply_ready_targets_restore_their_prepublished_x0_result() {
     let owner = dispatcher.cur_module.owner().dispatch_borrow();
     dispatcher
         .process
-        .begin_ets_settlement(owner, ResidentEtsOperation::All, registry)
+        .begin_ets_settlement(owner, ResidentEtsOperation::All, 0, registry)
         .expect("selected ETS point holder");
     dispatcher
         .process

@@ -1,26 +1,10 @@
-%% #54 receive-park regression pin: ets:foldl closure doing `receive after 0`.
-%%
-%% The closure calls `receive after 0`, which goes through the wait_timeout
-%% machinery in BEAM bytecode.  Pre-#54 this would promote to
-%% `apply_fun_interp_fault`; post-#54 the trap+resume substrate parks the
-%% process on the timer, fires immediately, and the fold resumes.
-%%
-%% `fold_with_after_zero/0`:
-%%   Five-item ETS set; ets:foldl with a closure that does
-%%   `receive after 0 -> ok end` on every element (timeout branch fires
-%%   immediately -- mailbox is empty).  Returns the accumulated list of
-%%   second-element values in insertion order, demonstrating the fold
-%%   completes correctly after five park+resume cycles.
-%%
-%% OTP verification (OTP 28.3):
-%%   erl -noshell -eval \
-%%     "T=ets:new(t,[ordered_set]),
-%%      [ets:insert(T,{I,I*10})||I<-lists:seq(1,5)],
-%%      R=ets:foldl(fun({_,V},A)->receive after 0->ok end,[V|A] end,[],T),
-%%      io:format(\"~p~n\",[R]),halt(0)."
-%%   % [50,40,30,20,10]
+%% ETS fold callbacks using zero and positive receive timeouts.
+%% The zero-timeout entry checks the callback result without requiring a
+%% scheduler park. The positive-timeout entry provides an observable wait
+%% for callback-return and retained argument-span tests.
 -module(ets_foldl_receive_park_test).
--export([fold_with_after_zero/0]).
+%% The positive timeout leaves the real fold callback observable while it waits.
+-export([fold_with_after_zero/0, fold_with_callback_wait/0]).
 
 fold_with_after_zero() ->
     Tab = ets:new(t, [ordered_set]),
@@ -32,6 +16,19 @@ fold_with_after_zero() ->
             [Val | Acc]
         end,
         [],
+        Tab),
+    ets:delete(Tab),
+    Result.
+
+fold_with_callback_wait() ->
+    Tab = ets:new(t, [ordered_set]),
+    true = ets:insert(Tab, {key, value}),
+    Result = ets:foldl(
+        fun(_Entry, Acc) ->
+            receive after 10 -> ok end,
+            Acc + 1
+        end,
+        0,
         Tab),
     ets:delete(Tab),
     Result.

@@ -87,11 +87,14 @@ the requested collection. `AllocateHeap` and `TestHeap` record their live bound
 and hand collection to the scheduler at the unchanged IP; they cannot collect
 without the scheduler's mailbox and other resident roots.
 
-A retained `persistent_term` BIF publishes its exact export arity when its
-same-IP settlement parks before the table operation. A literal-area check
-scans that argument-register prefix while the original operand and result
-holders remain pending. An unavailable prefix refuses the semantic check;
-it does not stand for an empty argument span.
+Retained `persistent_term` and selected ETS calls publish their exact export
+arity before admitted same-IP work can park. The selected ETS holder keeps its
+original export arity across owner transfer and BEAM callbacks. A matching
+same-IP context switch and callback return restore that prefix before signal
+service, including when the enclosing function has another arity. A
+literal-area check scans the published argument-register prefix while the
+original operand and result holders remain pending. An unavailable prefix
+refuses the semantic check; it does not stand for an empty argument span.
 
 Fitting nonmoving operations may use qualified local roots without enumerating
 the whole process. A miss preserves its prepared result and original holder

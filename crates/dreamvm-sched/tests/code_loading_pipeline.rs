@@ -718,6 +718,68 @@ fn load_binary_auto_purge_runs_on_load_once_and_restores_failed_candidate() {
 }
 
 #[test]
+fn load_binary_auto_purge_on_load_ets_lookup_keeps_argument_span() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skipping: mise OTP 29.0.5 not installed");
+        return;
+    };
+    let dir = unique_tmpdir("load-binary-ets-on-load-argument-span");
+    let key = "ets-literal-release-key".repeat(4);
+    let old_literal = "old-module-literal".repeat(32);
+    let sources = [
+        format!(
+            "-module(ets_load_hook_target).\n-export([value/0]).\nvalue() -> <<\"{old_literal}0\">>.\n"
+        ),
+        format!(
+            "-module(ets_load_hook_target).\n-export([value/0]).\nvalue() -> <<\"{old_literal}1\">>.\n"
+        ),
+        format!(
+            "-module(ets_load_hook_target).\n\
+             -on_load(init/0).\n-export([value/0]).\n\
+             init() ->\n\
+                 [{{<<\"{key}\">>, ready}}] =\n\
+                     ets:lookup(ets_load_hook_table, <<\"{key}\">>),\n\
+                 ok.\n\
+             value() -> 2.\n"
+        ),
+    ];
+    let mut versions = Vec::new();
+    for source in &sources {
+        compile(&erlc, &dir, "ets_load_hook_target", source);
+        versions.push(
+            std::fs::read(dir.join("ets_load_hook_target.beam"))
+                .expect("read ETS on-load target version"),
+        );
+    }
+    let caller = format!(
+        "-module(ets_load_hook_caller).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             ets:new(ets_load_hook_table, [named_table, public, set]),\n\
+             true = ets:insert(ets_load_hook_table, {{<<\"{key}\">>, ready}}),\n\
+             B0 = <<{}>>, B1 = <<{}>>, B2 = <<{}>>,\n\
+             R0 = code:load_binary(ets_load_hook_target, zero, B0),\n\
+             R1 = code:load_binary(ets_load_hook_target, one, B1),\n\
+             R2 = code:load_binary(ets_load_hook_target, on_load, B2),\n\
+             {{R0, R1, R2, ets:lookup(ets_load_hook_table, <<\"{key}\">>),\n\
+               ets_load_hook_target:value()}}.\n",
+        beam_binary_literal(&versions[0]),
+        beam_binary_literal(&versions[1]),
+        beam_binary_literal(&versions[2]),
+    );
+    compile(&erlc, &dir, "ets_load_hook_caller", &caller);
+
+    let expected = pinned_caller_result(&dir, "ets_load_hook_caller");
+    let actual = drive_caller(&dir, "ets_load_hook_caller");
+    assert_eq!(
+        actual, expected,
+        "selected ETS on_load call diverged from OTP"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn load_binary_self_old_holder_dies_only_after_retained_candidate_publishes() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.5 not installed");
