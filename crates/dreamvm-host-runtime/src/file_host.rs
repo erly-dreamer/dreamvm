@@ -420,6 +420,10 @@ impl Drop for FileDeviceDriver {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "retain the existing selected message inline without a new allocation"
+)]
 enum PendingSelectedFileDeviceMessage {
     Receiving(DreamPid),
     Settling(SelectedFileDeviceMessage),
