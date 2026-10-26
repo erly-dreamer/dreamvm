@@ -219,7 +219,7 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
 #[test]
 fn detach_session_custody_storage_must_match_the_converted_source() {
     let domain = Domain::new();
-    let (mut owner, root) = direct_detach_fixture(&domain);
+    let (owner, root) = direct_detach_fixture(&domain);
     let midway = start_midway_detach_session(&owner, &domain.lease, root);
     let fresh = owner
         .start_fragment_root_batch_detach(&domain.lease, vec![root])
