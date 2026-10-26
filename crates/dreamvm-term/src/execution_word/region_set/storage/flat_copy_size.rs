@@ -1,5 +1,6 @@
 //! Borrowed copied-word observation over the original qualified graph.
 
+use super::semantic_source::map_direct_hamt_semantic_rejection;
 use super::*;
 use crate::execution_word::persistent_map_store::{
     FixedMapKeyState, SemanticWorkspaceBudget, exact_semantic_value_hash_using_budget,
@@ -40,6 +41,65 @@ fn container_words(
     match object {
         SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) => {
             store.flat_copy_hamt_words(std::iter::empty())
+        }
+        SocketMessageObject::Live(object @ LiveSemanticObject::Resident(_))
+            if source.live.direct_hamt_root(object)?.is_some() =>
+        {
+            let (root, map_size) = source
+                .live
+                .direct_hamt_root(object)?
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            if map_size != pair_count {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+            let mut cursor = DirectHamtPairCursor::new(pair_count);
+            let mut visited = 0usize;
+            let mut cursor_failure = None;
+            let routes = std::iter::from_fn(|| {
+                let route = (|| {
+                    let Some([key, _]) = cursor
+                        .next_pair(&source.live.source, root)
+                        .map_err(map_direct_hamt_semantic_rejection)?
+                    else {
+                        return Ok(None);
+                    };
+                    let value = source.word_value(key)?;
+                    let (digest, _) = exact_semantic_value_hash_using_budget(
+                        &FixedMapKeyState,
+                        source,
+                        value,
+                        &budget,
+                    )?;
+                    visited = visited
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    Ok(Some(MapKeyHash64::from_raw(digest)))
+                })();
+                match route {
+                    Ok(route) => route,
+                    Err(rejection) => {
+                        cursor_failure = Some(rejection);
+                        None
+                    }
+                }
+            });
+            let words =
+                crate::otp_hamt::flat_copy_container_words(routes).map_err(
+                    |error| match error {
+                        crate::otp_hamt::OtpHamtError::Semantic(never) => match never {},
+                        crate::otp_hamt::OtpHamtError::Storage(stage) => {
+                            PersistentMapRejection::Storage { stage }
+                        }
+                        _ => PersistentMapRejection::InvalidFragmentProjection,
+                    },
+                )?;
+            if let Some(rejection) = cursor_failure {
+                return Err(rejection);
+            }
+            if visited != pair_count {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+            Ok(words)
         }
         SocketMessageObject::Live(LiveSemanticObject::Resident(
             LiveResidentSemanticObject::Descriptor(reference),
@@ -106,6 +166,201 @@ fn container_words(
 // Persistent object keys compare only their borrowed owner address and sealed
 // fragment coordinates. Allocator accounting inside those owners cannot change
 // their Eq/Hash identity during this lexical graph loan.
+enum MapFields<'source> {
+    Resident {
+        root: DirectHamtNodeRef,
+        pair_count: usize,
+        cursor: DirectHamtPairCursor,
+        values_started: bool,
+    },
+    Hybrid {
+        descriptor: &'source HamtDescriptor,
+        pair_count: usize,
+        base_count: usize,
+        checkpoint: PersistentMapSnapshotCheckpoint,
+        origins:
+            crate::otp_hamt::OtpHamtIter<'source, ResidentMapOriginToken, ResidentMapOriginToken>,
+        values_started: bool,
+    },
+    Persistent {
+        store: &'source PersistentMapStore,
+        pair_count: usize,
+        checkpoint: PersistentMapSnapshotCheckpoint,
+        values_started: bool,
+    },
+}
+
+fn next_map_field<'source>(
+    source: &'source SocketMessageSource<'source>,
+    fields: &mut MapFields<'source>,
+    index: usize,
+) -> Result<SemanticValue<'source, SocketMessageObject<'source>>, PersistentMapRejection> {
+    let (pair, is_value) = match fields {
+        MapFields::Resident { pair_count, .. }
+        | MapFields::Hybrid { pair_count, .. }
+        | MapFields::Persistent { pair_count, .. } => {
+            let field_count = (*pair_count)
+                .checked_mul(2)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            if index >= field_count {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+            if index < *pair_count {
+                (index, false)
+            } else {
+                (index - *pair_count, true)
+            }
+        }
+    };
+    match fields {
+        MapFields::Resident {
+            root,
+            pair_count,
+            cursor,
+            values_started,
+        } => {
+            if is_value && !*values_started {
+                *cursor = DirectHamtPairCursor::new(*pair_count);
+                *values_started = true;
+            }
+            let [key, value] = cursor
+                .next_pair(&source.live.source, *root)
+                .map_err(map_direct_hamt_semantic_rejection)?
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            source.word_value(if is_value { value } else { key })
+        }
+        MapFields::Hybrid {
+            descriptor,
+            base_count,
+            checkpoint,
+            origins,
+            values_started,
+            ..
+        } => {
+            if is_value && !*values_started {
+                *checkpoint = PersistentMapSnapshotCheckpoint::Initial;
+                *origins = descriptor.origins.map.iter();
+                *values_started = true;
+            }
+            if pair < *base_count {
+                let PersistentMapSnapshotBorrowedSelection::Selected {
+                    key,
+                    value,
+                    next_checkpoint,
+                    ..
+                } = descriptor.store.representation_snapshot_borrowed_entry(
+                    *checkpoint,
+                    PersistentMapSnapshotDirection::Forward,
+                )?
+                else {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                };
+                *checkpoint = next_checkpoint;
+                source.persistent_value(if is_value { value } else { key })
+            } else {
+                if pair == *base_count
+                    && !matches!(
+                        descriptor.store.representation_snapshot_borrowed_entry(
+                            *checkpoint,
+                            PersistentMapSnapshotDirection::Forward,
+                        )?,
+                        PersistentMapSnapshotBorrowedSelection::End { .. }
+                    )
+                {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                let entry = origins
+                    .next()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                source.origin_value(
+                    descriptor,
+                    if is_value {
+                        *entry.value()
+                    } else {
+                        *entry.key()
+                    },
+                    if is_value {
+                        ResidentMapOriginRole::Value
+                    } else {
+                        ResidentMapOriginRole::Key
+                    },
+                )
+            }
+        }
+        MapFields::Persistent {
+            store,
+            checkpoint,
+            values_started,
+            ..
+        } => {
+            if is_value && !*values_started {
+                *checkpoint = PersistentMapSnapshotCheckpoint::Initial;
+                *values_started = true;
+            }
+            let PersistentMapSnapshotBorrowedSelection::Selected {
+                key,
+                value,
+                next_checkpoint,
+                ..
+            } = store.representation_snapshot_borrowed_entry(
+                *checkpoint,
+                PersistentMapSnapshotDirection::Forward,
+            )?
+            else {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            };
+            *checkpoint = next_checkpoint;
+            source.persistent_value(if is_value { value } else { key })
+        }
+    }
+}
+
+fn map_fields_are_exhausted(
+    source: &SocketMessageSource<'_>,
+    fields: &mut MapFields<'_>,
+) -> Result<bool, PersistentMapRejection> {
+    match fields {
+        MapFields::Resident {
+            root,
+            cursor,
+            values_started,
+            ..
+        } => Ok(*values_started
+            && cursor
+                .next_pair(&source.live.source, *root)
+                .map_err(map_direct_hamt_semantic_rejection)?
+                .is_none()),
+        MapFields::Hybrid {
+            descriptor,
+            checkpoint,
+            origins,
+            values_started,
+            ..
+        } => Ok(*values_started
+            && matches!(
+                descriptor.store.representation_snapshot_borrowed_entry(
+                    *checkpoint,
+                    PersistentMapSnapshotDirection::Forward,
+                )?,
+                PersistentMapSnapshotBorrowedSelection::End { .. }
+            )
+            && origins.next().is_none()),
+        MapFields::Persistent {
+            store,
+            checkpoint,
+            values_started,
+            ..
+        } => Ok(*values_started
+            && matches!(
+                store.representation_snapshot_borrowed_entry(
+                    *checkpoint,
+                    PersistentMapSnapshotDirection::Forward,
+                )?,
+                PersistentMapSnapshotBorrowedSelection::End { .. }
+            )),
+    }
+}
+
 #[allow(clippy::mutable_key_type)]
 pub(super) fn count(source: &SocketMessageSource<'_>) -> Result<u64, PersistentMapRejection> {
     struct Frame<Object> {
@@ -113,8 +368,10 @@ pub(super) fn count(source: &SocketMessageSource<'_>) -> Result<u64, PersistentM
         next: usize,
         fields: usize,
         words: u64,
+        has_map_fields: bool,
     }
     let mut stack: Vec<Frame<SocketMessageObject<'_>>> = Vec::new();
+    let mut map_fields: Vec<MapFields<'_>> = Vec::new();
     let mut completed: HashMap<_, _, CoordinateHashState> =
         HashMap::with_hasher(CoordinateHashState);
     let mut active: HashSet<_, CoordinateHashState> = HashSet::with_hasher(CoordinateHashState);
@@ -132,6 +389,75 @@ pub(super) fn count(source: &SocketMessageSource<'_>) -> Result<u64, PersistentM
                     let header = source.object_header(object)?;
                     let fields = header.value_count();
                     let words = container_words(source, object, header)?;
+                    let mut map_fields_for_object = match object {
+                        SocketMessageObject::Live(LiveSemanticObject::Resident(
+                            LiveResidentSemanticObject::Descriptor(reference),
+                        )) if reference.kind == DescriptorRecordKind::HamtMap => {
+                            let descriptor = source
+                                .live
+                                .owner
+                                .project_hamt_descriptor(reference)
+                                .map_err(|_| {
+                                PersistentMapRejection::InvalidFragmentProjection
+                            })?;
+                            let SemanticObjectHeader::Map {
+                                pair_count: observed,
+                                ..
+                            } = header
+                            else {
+                                return Err(PersistentMapRejection::InvalidFragmentProjection);
+                            };
+                            if descriptor.logical_len()? != observed {
+                                return Err(PersistentMapRejection::InvalidFragmentProjection);
+                            }
+                            Some(MapFields::Hybrid {
+                                descriptor,
+                                pair_count: observed,
+                                base_count: descriptor.store.len(),
+                                checkpoint: PersistentMapSnapshotCheckpoint::Initial,
+                                origins: descriptor.origins.map.iter(),
+                                values_started: false,
+                            })
+                        }
+                        SocketMessageObject::Live(object) => source
+                            .live
+                            .direct_hamt_root(object)?
+                            .map(|(root, pair_count)| {
+                                if !matches!(header, SemanticObjectHeader::Map {
+                                    pair_count: observed,
+                                    ..
+                                } if observed == pair_count)
+                                {
+                                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                                }
+                                Ok(MapFields::Resident {
+                                    root,
+                                    pair_count,
+                                    cursor: DirectHamtPairCursor::new(pair_count),
+                                    values_started: false,
+                                })
+                            })
+                            .transpose()?,
+                        SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) => {
+                            let SemanticObjectHeader::Map {
+                                pair_count: observed,
+                                ..
+                            } = header
+                            else {
+                                return Err(PersistentMapRejection::InvalidFragmentProjection);
+                            };
+                            if store.len() != observed {
+                                return Err(PersistentMapRejection::InvalidFragmentProjection);
+                            }
+                            Some(MapFields::Persistent {
+                                store,
+                                pair_count: observed,
+                                checkpoint: PersistentMapSnapshotCheckpoint::Initial,
+                                values_started: false,
+                            })
+                        }
+                        SocketMessageObject::Persistent(_) => None,
+                    };
                     if fields == 0 {
                         words
                     } else {
@@ -145,14 +471,30 @@ pub(super) fn count(source: &SocketMessageSource<'_>) -> Result<u64, PersistentM
                             .map_err(|_| PersistentMapRejection::Storage {
                                 stage: "copied-size active path",
                             })?;
+                        if map_fields_for_object.is_some() {
+                            map_fields.try_reserve(1).map_err(|_| {
+                                PersistentMapRejection::Storage {
+                                    stage: "copied-size HAMT cursors",
+                                }
+                            })?;
+                        }
+                        let first = match map_fields_for_object.as_mut() {
+                            Some(fields) => next_map_field(source, fields, 0)?,
+                            None => source.object_field_value(object, 0)?,
+                        };
                         active.insert(object);
+                        let has_map_fields = map_fields_for_object.is_some();
+                        if let Some(fields) = map_fields_for_object {
+                            map_fields.push(fields);
+                        }
                         stack.push(Frame {
                             object,
                             next: 1,
                             fields,
                             words,
+                            has_map_fields,
                         });
-                        value = source.object_field_value(object, 0)?;
+                        value = first;
                         continue;
                     }
                 }
@@ -168,11 +510,36 @@ pub(super) fn count(source: &SocketMessageSource<'_>) -> Result<u64, PersistentM
                 .checked_add(subtotal)
                 .ok_or(PersistentMapRejection::CounterOverflow)?;
             if frame.next < frame.fields {
-                value = source.object_field_value(frame.object, frame.next)?;
+                value = if frame.has_map_fields {
+                    next_map_field(
+                        source,
+                        map_fields
+                            .last_mut()
+                            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+                        frame.next,
+                    )?
+                } else {
+                    source.object_field_value(frame.object, frame.next)?
+                };
                 frame.next += 1;
                 break;
             }
+            if frame.has_map_fields {
+                if !map_fields_are_exhausted(
+                    source,
+                    map_fields
+                        .last_mut()
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+                )? {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+            }
             let frame = stack.pop().expect("the completed frame is present");
+            if frame.has_map_fields {
+                map_fields
+                    .pop()
+                    .expect("a map frame owns the last pair cursor");
+            }
             active.remove(&frame.object);
             completed
                 .try_reserve(1)

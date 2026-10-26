@@ -4649,7 +4649,7 @@ pub type PreparedLexicalSemanticWorkspaceOwnerRestoreStorage =
 pub struct PreparedMapUpdateCandidateSemanticWorkspaceStorage<D: PinCustody> {
     semantic: PreparedLexicalSemanticWorkspaceStorage<D>,
     hybrid_semantics: Vec<PreparedLexicalSemanticWorkspaceStorage<D>>,
-    hybrid_schedules: Vec<PreparedMapUpdateHybridScheduleIn<D>>,
+    map_schedules: Vec<PreparedMapUpdateResidentMapScheduleIn<D>>,
 }
 
 #[doc(hidden)]
@@ -5064,11 +5064,10 @@ pub struct PreparedMapUpdateCandidateSemanticWorkspaceIn<C: PinCustody> {
     resident_roles: Vec<usize>,
     pending_resident_identity_capacity: bool,
     flat_snapshot_entry: Option<PreparedMapUpdateFlatSnapshotEntry>,
-    direct_hamt_snapshot: Vec<PreparedMapUpdateDirectHamtSnapshot>,
     pending_direct_hamt_snapshot: Option<PreparedMapUpdateDirectHamtSnapshotRequest>,
-    hybrid_schedules: Vec<PreparedMapUpdateHybridScheduleIn<C>>,
+    map_schedules: Vec<PreparedMapUpdateResidentMapScheduleIn<C>>,
     cancellation_bindings: Vec<PersistentSemanticPlanBindingSession>,
-    hybrid_schedule_indices: HashMap<usize, usize>,
+    map_schedule_indices: HashMap<usize, usize>,
     pending_hybrid_schedule: Option<PreparedMapUpdatePendingHybridSchedule>,
     pending_binding_parent_role: Option<usize>,
     pending_binding_task_target: Option<PreparedMapUpdateSemanticTaskTarget>,
@@ -5417,6 +5416,22 @@ struct PreparedMapUpdateDirectHamtSnapshotRequest {
     direction: RegionSetPersistentMapSnapshotDirection,
 }
 
+// The role root and the enclosing publication receipt qualify both facets.
+// Cursors and entries retain logical ordinals, never resident coordinates.
+struct PreparedMapUpdateDirectHamtScheduleIn<C: PinCustody> {
+    parent_role: usize,
+    physical: Option<PreparedMapUpdateDirectHamtSnapshot>,
+    canonical: Option<PreparedMapUpdateDirectHamtSnapshot>,
+    order_semantic: PreparedLexicalSemanticWorkspaceIn<C>,
+}
+
+enum PreparedMapUpdateResidentMapScheduleIn<C: PinCustody> {
+    Hybrid(PreparedMapUpdateHybridScheduleIn<C>),
+    Direct(PreparedMapUpdateDirectHamtScheduleIn<C>),
+}
+
+type PreparedMapUpdateResidentMapSchedule = PreparedMapUpdateResidentMapScheduleIn<Seated>;
+
 struct PreparedMapUpdateDirectHamtSnapshot {
     parent_role: usize,
     pair_count: usize,
@@ -5425,47 +5440,48 @@ struct PreparedMapUpdateDirectHamtSnapshot {
     cursor: DirectHamtPairCursor,
     discovered: usize,
     entries: Vec<PreparedMapUpdateDirectHamtSnapshotEntry>,
+    permutation: Vec<usize>,
     representation_position: Option<usize>,
     representation_entry: Option<PreparedMapUpdateDirectHamtSnapshotEntry>,
-    phase: PreparedMapUpdateDirectHamtSnapshotPhase,
+    phase: ResidentMapSchedulePhase,
 }
 
-enum PreparedMapUpdateDirectHamtSnapshotPhase {
+enum ResidentMapSchedulePhase {
     Discover,
-    Sort(PreparedMapUpdateDirectHamtHeapSort),
+    Sort(ResidentMapHeapSort),
     Ready,
 }
 
 #[derive(Clone, Copy)]
-enum PreparedMapUpdateDirectHamtSnapshotPhaseTag {
+enum ResidentMapSchedulePhaseTag {
     Discover,
     Sort,
     Ready,
 }
 
-struct PreparedMapUpdateDirectHamtHeapSort {
-    phase: PreparedMapUpdateDirectHamtHeapSortPhase,
+struct ResidentMapHeapSort {
+    phase: ResidentMapHeapSortPhase,
     next_parent: usize,
     end: usize,
-    sift: Option<PreparedMapUpdateDirectHamtSift>,
-    compare: Option<PreparedMapUpdateDirectHamtCompare>,
+    sift: Option<ResidentMapHeapSift>,
+    compare: Option<ResidentMapHeapCompare>,
 }
 
 #[derive(Clone, Copy)]
-struct PreparedMapUpdateDirectHamtSift {
+struct ResidentMapHeapSift {
     root: usize,
     end: usize,
     selected_child: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
-enum PreparedMapUpdateDirectHamtHeapSortPhase {
+enum ResidentMapHeapSortPhase {
     Build,
     Extract,
 }
 
 #[derive(Clone, Copy)]
-enum PreparedMapUpdateDirectHamtCompare {
+enum ResidentMapHeapCompare {
     ChooseChild {
         left: usize,
         right: usize,
@@ -5486,11 +5502,7 @@ enum PreparedMapUpdateHybridScheduleState {
         next: Option<OtpHamtCursorCheckpoint>,
         visited: usize,
     },
-    Order {
-        sorted: usize,
-        low: usize,
-        high: usize,
-    },
+    Order,
     ReadyOrdered,
     ReadyUnordered,
 }
@@ -5506,6 +5518,8 @@ struct PreparedMapUpdateHybridScheduleIn<C: PinCustody> {
     requester: PreparedMapUpdateSemanticTaskTarget,
     version: PreparedMapUpdateHybridVersion,
     entries: Vec<PreparedMapUpdateHybridScheduleEntry>,
+    permutation: Vec<usize>,
+    order_phase: ResidentMapSchedulePhase,
     state: PreparedMapUpdateHybridScheduleState,
     mode: PreparedMapUpdateHybridScheduleMode,
     bindings: PersistentSemanticPlanBindingSession,
@@ -5537,12 +5551,14 @@ enum PreparedMapUpdateResidentSemanticRootLocus {
     ObjectField {
         parent_role: usize,
         field: usize,
+        map_checkpoint: Option<(usize, DirectHamtLeafCheckpoint)>,
         loader_order: bool,
         task: PreparedMapUpdateResidentSemanticTaskSide,
         target: PreparedMapUpdateSemanticTaskTarget,
     },
     HybridEntry {
         parent_role: usize,
+        field: usize,
         pair: usize,
         pair_count: usize,
         side: PreparedMapUpdateHybridEntrySide,
@@ -5882,6 +5898,12 @@ enum PreparedLexicalSemanticObjectLocus {
 enum PreparedLexicalSemanticValueLocus {
     Root,
     RootedRole(usize),
+    DirectHamtScalar {
+        parent_role: usize,
+        pair_count: usize,
+        checkpoint: DirectHamtLeafCheckpoint,
+        side: PreparedMapUpdateHybridEntrySide,
+    },
     HybridBaseRoot {
         parent_role: usize,
         pair: usize,
@@ -16207,7 +16229,7 @@ struct LiveRegionSemanticSource<'owner> {
     // OTP's generic internal-hash reader asks for map fields by ordinal.
     // Materialize only those direct HAMTs once per immutable source loan;
     // stream-oriented consumers use DirectHamtPairCursor instead.
-    direct_hamt_pair_cache: std::cell::RefCell<HashMap<DirectHamtNodeRef, Vec<[ExecutionWord; 2]>>>,
+
     // This VM's wire identity, read the first time an identity-bearing value
     // needs it. Class, shape and element reads never do (the identity is a
     // dynamic observation, not part of the heap).
@@ -16237,8 +16259,8 @@ struct RootedLiveRegionSemanticSource<'source> {
     roots: PreparedMapUpdateResidentRootSet<'source>,
     root_role: usize,
     identities: &'source HashMap<LiveSemanticObject, usize>,
-    hybrid_schedules: &'source [PreparedMapUpdateHybridSchedule],
-    hybrid_schedule_indices: &'source HashMap<usize, usize>,
+    map_schedules: &'source [PreparedMapUpdateResidentMapSchedule],
+    map_schedule_indices: &'source HashMap<usize, usize>,
 }
 
 enum PreparedLexicalSemanticSource<'source> {

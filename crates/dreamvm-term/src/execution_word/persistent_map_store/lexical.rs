@@ -286,26 +286,23 @@ where
         if pass == 2 && (!read_number || !result.buffer_present) {
             break;
         }
-        for index in 0..pair_count {
-            let SemanticValue::Scalar(SemanticScalar::Atom(key)) =
-                source.object_field_value(map, index)?
-            else {
-                continue;
+        source.visit_map_pairs(map, pair_count, &mut |index, key, value| {
+            let SemanticValue::Scalar(SemanticScalar::Atom(key)) = key else {
+                return Ok(true);
             };
             let Some(role) = keys.iter().position(|candidate| candidate.as_str() == key) else {
-                continue;
+                return Ok(true);
             };
             if match pass {
                 0 => role != 0,
                 1 => role == 0 || role == 3,
                 _ => role != 3,
             } {
-                continue;
+                return Ok(true);
             }
             let value_slot_index = pair_count
                 .checked_add(index)
                 .ok_or(PersistentMapRejection::CounterOverflow)?;
-            let value = source.object_field_value(map, value_slot_index)?;
             match (role, value) {
                 (0, SemanticValue::Scalar(SemanticScalar::CanonicalIdentity(identity))) => {
                     result.owner_matches =
@@ -383,7 +380,8 @@ where
                 }
                 _ => unreachable!("the requested map field role is in the fixed cohort"),
             }
-        }
+            Ok(true)
+        })?;
     }
     // All validation and fallible numeric storage precede either resource clone.
     result.resource = resource_identity.map(SemanticResourceIdentity::clone_resource);
@@ -418,29 +416,25 @@ where
     if pair_count > pair_limit {
         return Ok(None);
     }
-    for index in 0..pair_count {
-        let matches = matches!(
-            source.object_field_value(map, index)?,
-            SemanticValue::Scalar(SemanticScalar::Atom(candidate)) if candidate == key
-        );
-        if !matches {
-            continue;
+    let mut selected = None;
+    source.visit_map_pairs(map, pair_count, &mut |_index, candidate, value| {
+        if !matches!(candidate, SemanticValue::Scalar(SemanticScalar::Atom(candidate)) if candidate == key) {
+            return Ok(true);
         }
-        return Ok(Some(
-            match source.object_field_value(map, pair_count + index)? {
-                SemanticValue::Scalar(SemanticScalar::Atom(value)) => (
-                    Some(
-                        Atom::from_utf8(value.as_bytes())
-                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
-                    ),
-                    None,
+        selected = Some(match value {
+            SemanticValue::Scalar(SemanticScalar::Atom(value)) => (
+                Some(
+                    Atom::from_utf8(value.as_bytes())
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
                 ),
-                SemanticValue::Scalar(SemanticScalar::Small(value)) => (None, Some(value.value())),
-                _ => (None, None),
-            },
-        ));
-    }
-    Ok(None)
+                None,
+            ),
+            SemanticValue::Scalar(SemanticScalar::Small(value)) => (None, Some(value.value())),
+            _ => (None, None),
+        });
+        Ok(false)
+    })?;
+    Ok(selected)
 }
 
 /// Source-free lexical roles of a bounded map pair. A caller may inspect
@@ -743,13 +737,15 @@ pub(in crate::execution_word) fn socket_map_field<'source, Source: ExactMapKeySe
     let SemanticObjectHeader::Map { pair_count, .. } = source.object_header(map)? else {
         return Ok(None);
     };
-    for index in 0..pair_count {
-        if matches!(source.object_field_value(map, index)?, SemanticValue::Scalar(SemanticScalar::Atom(name)) if name == key)
-        {
-            return source.object_field_value(map, pair_count + index).map(Some);
+    let mut selected = None;
+    source.visit_map_pairs(map, pair_count, &mut |_index, candidate, value| {
+        if matches!(candidate, SemanticValue::Scalar(SemanticScalar::Atom(name)) if name == key) {
+            selected = Some(value);
+            return Ok(false);
         }
-    }
-    Ok(None)
+        Ok(true)
+    })?;
+    Ok(selected)
 }
 
 fn socket_scalar<Object>(

@@ -1712,7 +1712,7 @@ fn resident_snapshot_orders_a_detached_store_without_overlay_state() {
     }
     assert!(!rejected_bind);
     assert!(matches!(
-        workspace.hybrid_schedules[0].version.overlay,
+        workspace.map_schedules[0].hybrid().unwrap().version.overlay,
         PreparedMapUpdateHybridOverlayVersion::Detached
     ));
     owner.close();
@@ -2790,7 +2790,7 @@ fn map_update_semantic_pair_orders_hybrid_entries_before_comparison() {
                     "ordered Hybrid equality failed after {calls} calls, main capacity {}, main active {}, schedules {}: {failure:?}",
                     workspace.semantic.pair_tasks.capacity(),
                     workspace.semantic.is_active(),
-                    workspace.hybrid_schedules.len(),
+                    workspace.map_schedules.iter().filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid).count(),
                 )
             });
         let check_work_charged = |work_charged: usize, budget_one_charge: usize| {
@@ -2839,12 +2839,18 @@ fn map_update_semantic_pair_orders_hybrid_entries_before_comparison() {
             } => {
                 check_work_charged(work_charged, 0);
                 if !collected_during_order {
-                    let state = workspace.hybrid_schedules[0].state;
-                    let tasks = workspace.hybrid_schedules[0]
+                    let state = workspace.map_schedules[0].hybrid().unwrap().state;
+                    let tasks = workspace.map_schedules[0]
+                        .hybrid()
+                        .unwrap()
                         .order_semantic
                         .pair_tasks
                         .clone();
-                    let scalar = workspace.hybrid_schedules[0].order_semantic.scalar_cursor;
+                    let scalar = workspace.map_schedules[0]
+                        .hybrid()
+                        .unwrap()
+                        .order_semantic
+                        .scalar_cursor;
                     assert!(matches!(
                         state,
                         PreparedMapUpdateHybridScheduleState::Order { .. }
@@ -2866,13 +2872,21 @@ fn map_update_semantic_pair_orders_hybrid_entries_before_comparison() {
                         )
                         .unwrap();
                     expect_fresh_projection = true;
-                    assert_eq!(workspace.hybrid_schedules[0].state, state);
+                    assert_eq!(workspace.map_schedules[0].hybrid().unwrap().state, state);
                     assert_eq!(
-                        workspace.hybrid_schedules[0].order_semantic.pair_tasks,
+                        workspace.map_schedules[0]
+                            .hybrid()
+                            .unwrap()
+                            .order_semantic
+                            .pair_tasks,
                         tasks
                     );
                     assert_eq!(
-                        workspace.hybrid_schedules[0].order_semantic.scalar_cursor,
+                        workspace.map_schedules[0]
+                            .hybrid()
+                            .unwrap()
+                            .order_semantic
+                            .scalar_cursor,
                         scalar
                     );
                     assert!(workspace.expects_resident_semantic_root(&need));
@@ -2903,7 +2917,7 @@ fn map_update_semantic_pair_orders_hybrid_entries_before_comparison() {
             other => panic!("ordered Hybrid equality returned {other:?}"),
         }
     };
-    let schedule = &workspace.hybrid_schedules[0];
+    let schedule = &workspace.map_schedules[0].hybrid().unwrap();
     assert!(collected_during_order);
     assert!(
         equal,
@@ -3099,8 +3113,9 @@ fn map_update_ordered_hybrid_rejects_a_cross_side_duplicate_key() {
         result.is_err(),
         "duplicate result {result:?}, schedule {:?}",
         workspace
-            .hybrid_schedules
+            .map_schedules
             .first()
+            .and_then(PreparedMapUpdateResidentMapScheduleIn::hybrid)
             .map(|schedule| (schedule.state, schedule.entries.clone()))
     );
     let failure = result.unwrap_err();
@@ -3294,19 +3309,28 @@ fn map_update_ordered_hybrid_schedules_share_one_dag_child() {
     );
     assert!(saw_nested_requester);
     assert_eq!(
-        workspace.hybrid_schedules.len(),
+        workspace
+            .map_schedules
+            .iter()
+            .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
+            .count(),
         3,
         "DAG schedules {:?}",
         workspace
-            .hybrid_schedules
+            .map_schedules
             .iter()
+            .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
             .map(|schedule| (schedule.parent_role, schedule.requester))
             .collect::<Vec<_>>()
     );
     assert!(
-        workspace.hybrid_schedules.iter().all(|schedule| {
-            schedule.state == PreparedMapUpdateHybridScheduleState::ReadyOrdered
-        })
+        workspace
+            .map_schedules
+            .iter()
+            .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
+            .all(|schedule| {
+                schedule.state == PreparedMapUpdateHybridScheduleState::ReadyOrdered
+            })
     );
     owner.close();
 }
@@ -3542,8 +3566,9 @@ fn map_update_rooted_hash_streams_one_hybrid_overlay_transactionally() {
                     let hash_seen = workspace.semantic.hash_seen.clone();
                     let hash_returned = workspace.semantic.hash_returned;
                     let scalar_cursor = workspace.semantic.scalar_cursor;
-                    let schedule_state = workspace.hybrid_schedules[0].state;
-                    let schedule_entries = workspace.hybrid_schedules[0].entries.clone();
+                    let schedule_state = workspace.map_schedules[0].hybrid().unwrap().state;
+                    let schedule_entries =
+                        workspace.map_schedules[0].hybrid().unwrap().entries.clone();
                     let old_origins =
                         Arc::clone(&owner.map_update_hamt_descriptor(roots[0]).unwrap().origins);
                     let lineage = Arc::clone(old_origins.lineage.as_ref().unwrap());
@@ -3573,8 +3598,14 @@ fn map_update_rooted_hash_streams_one_hybrid_overlay_transactionally() {
                     assert_eq!(workspace.semantic.hash_seen, hash_seen);
                     assert_eq!(workspace.semantic.hash_returned, hash_returned);
                     assert_eq!(workspace.semantic.scalar_cursor, scalar_cursor);
-                    assert_eq!(workspace.hybrid_schedules[0].state, schedule_state);
-                    assert_eq!(workspace.hybrid_schedules[0].entries, schedule_entries);
+                    assert_eq!(
+                        workspace.map_schedules[0].hybrid().unwrap().state,
+                        schedule_state
+                    );
+                    assert_eq!(
+                        workspace.map_schedules[0].hybrid().unwrap().entries,
+                        schedule_entries
+                    );
                     assert!(workspace.expects_resident_semantic_root(&need));
                 }
                 let mut child = ExecutionWord::nil();
@@ -3603,7 +3634,7 @@ fn map_update_rooted_hash_streams_one_hybrid_overlay_transactionally() {
     assert_ne!(hash, 0);
     assert!(schedule_need_seen);
     assert_eq!(field_needs, 2);
-    let schedule = &workspace.hybrid_schedules[0];
+    let schedule = &workspace.map_schedules[0].hybrid().unwrap();
     assert_eq!(schedule.parent_role, 0);
     assert_eq!(
         schedule.state,
@@ -3626,6 +3657,11 @@ fn map_update_rooted_hash_streams_one_hybrid_overlay_transactionally() {
             value_role: Some(2),
         }
     ));
+    owner
+        .with_owner_term_ref(roots[0], |term| {
+            assert_eq!(term.flat_copy_words(), Ok(8));
+        })
+        .unwrap();
     owner.close();
 }
 
@@ -3756,8 +3792,8 @@ fn map_update_hybrid_schedule_tracks_overlay_finality_once_per_entry() {
             .unwrap(),
         PreparedHybridScheduleStep::Advanced
     ));
-    let discover_base = workspace.hybrid_schedules[0].state;
-    let discover_base_entries = workspace.hybrid_schedules[0].entries.len();
+    let discover_base = workspace.map_schedules[0].hybrid().unwrap().state;
+    let discover_base_entries = workspace.map_schedules[0].hybrid().unwrap().entries.len();
     let old_origins = Arc::clone(&owner.map_update_hamt_descriptor(roots[0]).unwrap().origins);
     let lineage = Arc::clone(old_origins.lineage.as_ref().unwrap());
     owner
@@ -3778,9 +3814,12 @@ fn map_update_hybrid_schedule_tracks_overlay_finality_once_per_entry() {
             &[],
         )
         .unwrap();
-    assert_eq!(workspace.hybrid_schedules[0].state, discover_base);
     assert_eq!(
-        workspace.hybrid_schedules[0].entries.len(),
+        workspace.map_schedules[0].hybrid().unwrap().state,
+        discover_base
+    );
+    assert_eq!(
+        workspace.map_schedules[0].hybrid().unwrap().entries.len(),
         discover_base_entries
     );
     assert!(matches!(
@@ -3796,14 +3835,14 @@ fn map_update_hybrid_schedule_tracks_overlay_finality_once_per_entry() {
         PreparedHybridScheduleStep::Advanced
     ));
     assert!(matches!(
-        workspace.hybrid_schedules[0].state,
+        workspace.map_schedules[0].hybrid().unwrap().state,
         PreparedMapUpdateHybridScheduleState::DiscoverOverlay {
             next: Some(_),
             visited: 1,
         }
     ));
-    let discover_overlay = workspace.hybrid_schedules[0].state;
-    let discover_overlay_entries = workspace.hybrid_schedules[0].entries.len();
+    let discover_overlay = workspace.map_schedules[0].hybrid().unwrap().state;
+    let discover_overlay_entries = workspace.map_schedules[0].hybrid().unwrap().entries.len();
     owner
         .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
         .unwrap();
@@ -3816,9 +3855,12 @@ fn map_update_hybrid_schedule_tracks_overlay_finality_once_per_entry() {
             &[],
         )
         .unwrap();
-    assert_eq!(workspace.hybrid_schedules[0].state, discover_overlay);
     assert_eq!(
-        workspace.hybrid_schedules[0].entries.len(),
+        workspace.map_schedules[0].hybrid().unwrap().state,
+        discover_overlay
+    );
+    assert_eq!(
+        workspace.map_schedules[0].hybrid().unwrap().entries.len(),
         discover_overlay_entries
     );
     assert!(matches!(
@@ -3834,7 +3876,7 @@ fn map_update_hybrid_schedule_tracks_overlay_finality_once_per_entry() {
         PreparedHybridScheduleStep::Advanced
     ));
     assert!(matches!(
-        workspace.hybrid_schedules[0].state,
+        workspace.map_schedules[0].hybrid().unwrap().state,
         PreparedMapUpdateHybridScheduleState::DiscoverOverlay {
             next: None,
             visited: 2,
@@ -3852,8 +3894,11 @@ fn map_update_hybrid_schedule_tracks_overlay_finality_once_per_entry() {
             .unwrap(),
         PreparedHybridScheduleStep::Ready
     ));
-    assert_eq!(workspace.hybrid_schedules[0].entries.len(), 3);
-    let ready = workspace.hybrid_schedules[0].state;
+    assert_eq!(
+        workspace.map_schedules[0].hybrid().unwrap().entries.len(),
+        3
+    );
+    let ready = workspace.map_schedules[0].hybrid().unwrap().state;
     owner
         .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
         .unwrap();
@@ -3866,8 +3911,11 @@ fn map_update_hybrid_schedule_tracks_overlay_finality_once_per_entry() {
             &[],
         )
         .unwrap();
-    assert_eq!(workspace.hybrid_schedules[0].state, ready);
-    assert_eq!(workspace.hybrid_schedules[0].entries.len(), 3);
+    assert_eq!(workspace.map_schedules[0].hybrid().unwrap().state, ready);
+    assert_eq!(
+        workspace.map_schedules[0].hybrid().unwrap().entries.len(),
+        3
+    );
     owner.close();
 }
 
@@ -9187,7 +9235,7 @@ fn assert_direct_hamt_snapshot_orders(
                     if position == 0
                         && !matches!(
                             workspace
-                                .direct_hamt_snapshot
+                                .direct_snapshots_for_test()
                                 .last()
                                 .map(|snapshot| snapshot.order),
                             Some(PreparedResidentMapSnapshotOrder::ExactKey)
@@ -9216,7 +9264,7 @@ fn assert_direct_hamt_snapshot_orders(
                     && role == RegionSetPersistentMapSnapshotRole::Association
                 {
                     let retained_roles = workspace
-                        .direct_hamt_snapshot
+                        .direct_snapshots_for_test()
                         .last()
                         .map(|snapshot| {
                             snapshot
@@ -9256,7 +9304,7 @@ fn assert_direct_hamt_snapshot_orders(
                         )
                         .unwrap();
                     let refreshed_roles = workspace
-                        .direct_hamt_snapshot
+                        .direct_snapshots_for_test()
                         .last()
                         .map(|snapshot| {
                             snapshot
@@ -9408,7 +9456,7 @@ fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
     // request preserves its exact source-free receipt across collection.
     let mut admission_roots = vec![direct_root];
     let mut admission_workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
-    assert_eq!(admission_workspace.direct_hamt_snapshot.capacity(), 0);
+    assert_eq!(admission_workspace.map_schedules.capacity(), 0);
     assert!(matches!(
         admission_workspace.try_reserve_pending_hybrid_schedule_capacity(),
         Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
@@ -9478,7 +9526,12 @@ fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
         admission_workspace.pending_direct_hamt_snapshot,
         Some(pending)
     );
-    assert!(admission_workspace.direct_hamt_snapshot.is_empty());
+    assert!(
+        admission_workspace
+            .direct_snapshots_for_test()
+            .next()
+            .is_none()
+    );
 
     direct_owner
         .compact_stopped_roots(
@@ -9512,7 +9565,7 @@ fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
     admission_workspace
         .try_reserve_pending_hybrid_schedule_capacity()
         .unwrap();
-    assert!(admission_workspace.direct_hamt_snapshot.capacity() >= 1);
+    assert!(admission_workspace.map_schedules.capacity() >= 1);
     assert_eq!(
         admission_workspace.pending_direct_hamt_snapshot,
         Some(pending)
@@ -9525,11 +9578,11 @@ fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
         admission_workspace.pending_direct_hamt_snapshot,
         Some(pending)
     );
-    let admitted_capacity = admission_workspace.direct_hamt_snapshot.capacity();
+    let admitted_capacity = admission_workspace.map_schedules.capacity();
     admission_workspace.clear();
     assert!(admission_workspace.is_clear());
     assert_eq!(
-        admission_workspace.direct_hamt_snapshot.capacity(),
+        admission_workspace.map_schedules.capacity(),
         admitted_capacity
     );
     let progress = request_snapshot(
@@ -9541,7 +9594,7 @@ fn direct_and_nested_literal_hamt_snapshots_survive_collection() {
         progress,
         PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged: 0 }
     ));
-    assert_eq!(admission_workspace.direct_hamt_snapshot.len(), 1);
+    assert_eq!(admission_workspace.direct_snapshots_for_test().count(), 1);
     assert!(admission_workspace.pending_direct_hamt_snapshot.is_none());
     direct_root = admission_roots[0];
     admission_workspace.clear();
@@ -9804,12 +9857,16 @@ fn direct_hamt_exact_key_snapshot_schedules_nested_hamt_map_keys() {
         DecodedExecutionWord::Small(-1),
     );
     assert!(
-        workspace.hybrid_schedules.iter().any(|schedule| {
-            matches!(
-                schedule.requester,
-                PreparedMapUpdateSemanticTaskTarget::DirectHamtOrder(_)
-            )
-        }),
+        workspace
+            .map_schedules
+            .iter()
+            .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
+            .any(|schedule| {
+                matches!(
+                    schedule.requester,
+                    PreparedMapUpdateSemanticTaskTarget::DirectHamtOrder(_)
+                )
+            }),
         "comparing map-valued keys uses the nested DirectHamtOrder schedule",
     );
     workspace.clear();
@@ -9912,4 +9969,378 @@ fn literal_area_flat_snapshot_separates_representation_and_exact_key_order() {
         }
     }
     owner.close();
+}
+
+#[test]
+fn literal_area_hamt_streams_named_fields_and_flat_copy_children() {
+    let domain = Domain::new();
+    let list_key = Atom::from_utf8(b"area_snapshot_list").unwrap();
+    let iodata_key = Atom::from_utf8(b"area_snapshot_iodata").unwrap();
+    let scalar_key = Atom::from_utf8(b"area_snapshot_scalar").unwrap();
+    let mut fields = vec![
+        (
+            EtfTerm::Atom(list_key.clone()),
+            EtfTerm::List {
+                elements: vec![EtfTerm::SmallInteger(253), EtfTerm::SmallInteger(254)],
+                tail: Box::new(EtfTerm::Nil),
+            },
+        ),
+        (
+            EtfTerm::Atom(iodata_key.clone()),
+            EtfTerm::List {
+                elements: vec![EtfTerm::SmallInteger(65), EtfTerm::SmallInteger(66)],
+                tail: Box::new(EtfTerm::Nil),
+            },
+        ),
+        (
+            EtfTerm::Atom(scalar_key.clone()),
+            EtfTerm::SmallInteger(253),
+        ),
+    ];
+    for index in 0..37 {
+        let name = format!("area_snapshot_padding_{index:02}");
+        fields.push((
+            EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).unwrap()),
+            EtfTerm::SmallInteger(index),
+        ));
+    }
+    assert_eq!(fields.len(), 40);
+    let expected_container = PersistentMapStore::from_hamt_pairs_last_wins(
+        domain.vm.clone(),
+        fields
+            .iter()
+            .map(|(key, _)| {
+                let EtfTerm::Atom(key) = key else {
+                    unreachable!("the fixture uses atom keys");
+                };
+                (
+                    PersistentRoot::inline(PortableImmediate::atom(key.clone())),
+                    persistent_small(0),
+                )
+            })
+            .collect(),
+    )
+    .unwrap()
+    .flat_copy_hamt_words(std::iter::empty())
+    .unwrap();
+    let literal = EtfTerm::Map(fields);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    cohort
+        .resident_literal_area()
+        .expect("the module image retains its immutable map area")
+        .enable_admission()
+        .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let root = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    {
+        let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+            panic!("the selected map keeps its public literal-area root");
+        };
+        assert!(matches!(
+            LiteralAreaMapAllocationView::public_root_kind(
+                &source,
+                reference,
+                RelocationWordLocation::Root(0),
+            )
+            .unwrap(),
+            Some(DirectMapAllocationKind::HamtHead { map_size: 40, .. })
+        ));
+    }
+
+    let copied_words = owner
+        .with_owner_term_ref(root, |term| {
+            assert_eq!(
+                term.atom_map_scalar(&scalar_key, 40).unwrap(),
+                Some((None, Some(253)))
+            );
+            assert_eq!(
+                term.atom_map_iodata(&iodata_key).unwrap(),
+                Some(vec![65, 66])
+            );
+            let mut observed = Vec::new();
+            assert_eq!(
+                term.visit_atom_map_list(&list_key, 4, |field| {
+                    observed.push(field);
+                    true
+                })
+                .unwrap(),
+                Some(RegionSetListVisit::Proper { elements: 2 })
+            );
+            assert_eq!(
+                observed,
+                vec![
+                    LexicalBoundedMapField::Small(253),
+                    LexicalBoundedMapField::Small(254),
+                ]
+            );
+            term.flat_copy_words().unwrap()
+        })
+        .unwrap();
+    assert_eq!(copied_words, expected_container + 8);
+    owner.close();
+}
+
+#[test]
+fn direct_and_area_map_alias_queries_keep_the_original_candidate_after_collection() {
+    const PAIRS: usize = 33;
+    let domain = Domain::new();
+    let shared_pairs = (0..PAIRS)
+        .map(|key| {
+            (
+                EtfTerm::SmallInteger(u8::try_from(key).unwrap()),
+                EtfTerm::SmallInteger(u8::try_from(key + 100).unwrap()),
+            )
+        })
+        .collect::<Vec<_>>();
+    let key_map = EtfTerm::Map(shared_pairs.clone());
+    let mut outer_pairs = shared_pairs[..PAIRS - 1].to_vec();
+    outer_pairs.push((key_map, EtfTerm::Integer(777)));
+    // K and M have the same cardinality and a common key prefix. Comparing
+    // the candidate K with query M must descend into both maps. The outer
+    // membership cursor for M remains physical while M also needs key order.
+    let literal = EtfTerm::Tuple(vec![EtfTerm::Integer(-1), EtfTerm::Map(outer_pairs)]);
+
+    for area in [false, true] {
+        let qualification = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        if area {
+            qualification.enable_literal_area_admission_for_test();
+        }
+        let capability = qualification.lexical_semantic_capability();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let tuple = owner
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                Box::new([]),
+                prepare_module_literal_batch(&qualification, &[0], &domain.lease),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap()
+            .exported_roots[0];
+        let mut map = owner
+            .with_owner_term_ref(tuple, |term| term.tuple_element_word(1).unwrap().unwrap())
+            .unwrap();
+        let source = LiveRegionSemanticSource::new(&owner, map).unwrap();
+        let SemanticValue::Object(object) = source.root_value().unwrap() else {
+            panic!("the fixture is a map")
+        };
+        let (root, count) = source.direct_hamt_root(object).unwrap().unwrap();
+        assert_eq!(count, PAIRS);
+        assert_eq!(matches!(root, DirectHamtNodeRef::LiteralArea { .. }), area);
+        let pairs = resident_map_pairs(&owner, map);
+        let mut key = pairs
+            .iter()
+            .find_map(|(key, _)| {
+                owner
+                    .with_owner_term_ref(*key, |term| {
+                        matches!(
+                            term.class().unwrap(),
+                            LexicalTermClass::Map { pairs: PAIRS }
+                        )
+                        .then_some(*key)
+                    })
+                    .unwrap()
+            })
+            .unwrap();
+        drop(source);
+
+        let scalar_keys = pairs
+            .iter()
+            .filter_map(|(key, _)| match key.decode().unwrap() {
+                DecodedExecutionWord::Small(value) => Some(value),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            scalar_keys.windows(2).any(|keys| keys[0] > keys[1]),
+            "physical order differs from canonical key order"
+        );
+        for purpose in [
+            PreparedLexicalSemanticPurpose::MapMembership,
+            PreparedLexicalSemanticPurpose::GetMapElements,
+        ] {
+            let (query, expected) = if purpose == PreparedLexicalSemanticPurpose::MapMembership {
+                (map, None)
+            } else {
+                (key, Some(777))
+            };
+            let mut roots = vec![map, query, key];
+            let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+            let mut collected = false;
+            let mut overlapping_facets = false;
+            let mut complete = false;
+            for _ in 0..100_000 {
+                let progress = owner
+                    .start_or_resume_map_update_semantic_pair(
+                        &domain.lease,
+                        1_403,
+                        &mut workspace,
+                        PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                        &capability,
+                        purpose,
+                        PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                        Some(0),
+                        None,
+                        PreparedLexicalSemanticOperandRef::Resident(roots[1]),
+                        Some(1),
+                        None,
+                        1,
+                    )
+                    .unwrap();
+                let both = workspace
+                    .map_schedules
+                    .iter()
+                    .filter_map(PreparedMapUpdateResidentMapScheduleIn::direct)
+                    .any(|schedule| {
+                        schedule.parent_role == 0
+                            && schedule.physical.is_some()
+                            && schedule.canonical.is_some()
+                    });
+                overlapping_facets |= both;
+                if !collected && (both || expected.is_some()) && matches!(progress,
+                    PreparedMapUpdateCandidateSemanticProgress::Pending { .. }
+                        | PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot { .. }) {
+                    owner.compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots).unwrap();
+                    owner.refresh_lexical_map_update_candidate_semantics_after_collection(
+                        &domain.lease, &capability, 1_403, &mut workspace, &roots, &[],
+                    ).unwrap();
+                    collected = true;
+                }
+                match progress {
+                    PreparedMapUpdateCandidateSemanticProgress::Pending { .. } => {}
+                    PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity { .. } => {
+                        workspace.try_reserve_pending_pair_capacity().unwrap()
+                    }
+                    PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity { .. } => {
+                        workspace.try_reserve_pending_binding_capacity().unwrap()
+                    }
+                    PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
+                        ..
+                    } => workspace
+                        .try_reserve_pending_resident_identity_capacity()
+                        .unwrap(),
+                    PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                        ..
+                    } => {
+                        let unchanged = owner_projection_state(&owner);
+                        let repeated = owner
+                            .start_or_resume_map_update_semantic_pair(
+                                &domain.lease,
+                                1_403,
+                                &mut workspace,
+                                PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                                &capability,
+                                purpose,
+                                PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                                Some(0),
+                                None,
+                                PreparedLexicalSemanticOperandRef::Resident(roots[1]),
+                                Some(1),
+                                None,
+                                1,
+                            )
+                            .unwrap();
+                        assert!(matches!(repeated, PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity { .. }));
+                        assert_eq!(owner_projection_state(&owner), unchanged);
+                        workspace
+                            .try_reserve_pending_hybrid_schedule_capacity()
+                            .unwrap();
+                    }
+                    PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                        need,
+                        ..
+                    } => {
+                        let mut child = ExecutionWord::nil();
+                        owner
+                            .fulfill_map_update_resident_semantic_root(
+                                &domain.lease,
+                                roots[need.source_role()],
+                                1_403,
+                                need.source_role(),
+                                &need,
+                                &mut child,
+                            )
+                            .unwrap();
+                        let role = roots.len();
+                        roots.push(child);
+                        workspace.bind_resident_semantic_root(&need, role).unwrap();
+                    }
+                    PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
+                        duplicate_role,
+                        ..
+                    } => {
+                        assert_eq!(duplicate_role + 1, roots.len());
+                        roots.pop();
+                    }
+                    PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
+                        selected,
+                        ..
+                    } => {
+                        assert_eq!(selected.is_some(), expected.is_some());
+                        if let Some(value) = expected {
+                            let selection = owner
+                                .finish_map_update_get_map_elements_selection(
+                                    &domain.lease,
+                                    1_403,
+                                    &mut workspace,
+                                    PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                                    &capability,
+                                    PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                                    Some(0),
+                                    None,
+                                )
+                                .unwrap();
+                            let Ok(Ok(words)) = owner
+                                .try_install_resident_get_map_elements_selection(
+                                    &domain.lease,
+                                    selection,
+                                )
+                            else {
+                                panic!("the selected value installs under its original owner")
+                            };
+                            assert_eq!(words.as_ref(), &[ExecutionWord::small(value).unwrap()]);
+                        }
+                        complete = true;
+                        break;
+                    }
+                    other => panic!("map alias query returned {other:?}"),
+                }
+            }
+            assert!(complete, "the original bounded query terminates");
+            assert!(collected, "the actual query crosses a collection");
+            if expected.is_none() {
+                assert!(
+                    overlapping_facets,
+                    "M is both an outer physical cursor and a nested canonical operand"
+                );
+            }
+            map = roots[0];
+            key = roots[2];
+            workspace.clear();
+            assert!(workspace.is_clear());
+        }
+        owner.close();
+    }
 }

@@ -5973,6 +5973,8 @@ fn custody_hybrid_schedule(parent_role: usize) -> PreparedMapUpdateHybridSchedul
             logical_len: 0,
         },
         entries: Vec::new(),
+        permutation: Vec::new(),
+        order_phase: ResidentMapSchedulePhase::Ready,
         state: PreparedMapUpdateHybridScheduleState::ReadyOrdered,
         mode: PreparedMapUpdateHybridScheduleMode::Ordered,
         bindings: PersistentSemanticPlanBindingSession::new(),
@@ -6001,8 +6003,10 @@ fn custody_candidate_workspace(
         schedule.order_semantic.hash_returned = Some(72 + index as u64);
         schedule.order_semantic.get_map_elements =
             Some(custody_selection(owner, lease, word, qualification));
-        workspace.hybrid_schedules.push(schedule);
-        workspace.hybrid_schedule_indices.insert(11 + index, index);
+        workspace
+            .map_schedules
+            .push(PreparedMapUpdateResidentMapScheduleIn::Hybrid(schedule));
+        workspace.map_schedule_indices.insert(11 + index, index);
     }
     workspace
 }
@@ -6025,16 +6029,29 @@ fn assert_restored_candidate_workspace(
     assert_eq!(workspace.receipt_update_generation, Some(3));
     assert_eq!(workspace.candidate, Some(7));
     assert_eq!(workspace.semantic.hash_returned, Some(71));
-    assert_eq!(workspace.hybrid_schedules.len(), 1);
-    assert_eq!(workspace.hybrid_schedules[0].parent_role, 11);
-    assert_eq!(workspace.hybrid_schedule_indices.get(&11), Some(&0));
     assert_eq!(
-        workspace.hybrid_schedules[0].order_semantic.hash_returned,
+        workspace
+            .map_schedules
+            .iter()
+            .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
+            .count(),
+        1
+    );
+    assert_eq!(workspace.map_schedules[0].hybrid().unwrap().parent_role, 11);
+    assert_eq!(workspace.map_schedule_indices.get(&11), Some(&0));
+    assert_eq!(
+        workspace.map_schedules[0]
+            .hybrid()
+            .unwrap()
+            .order_semantic
+            .hash_returned,
         Some(72)
     );
     for selection in [
         workspace.semantic.get_map_elements.as_ref().unwrap(),
-        workspace.hybrid_schedules[0]
+        workspace.map_schedules[0]
+            .hybrid()
+            .unwrap()
             .order_semantic
             .get_map_elements
             .as_ref()
@@ -6329,7 +6346,7 @@ fn candidate_storage_buffers<D: PinCustody>(
             .iter()
             .map(|values| values.0.as_ptr().cast())
             .collect(),
-        storage.hybrid_schedules.as_ptr().cast(),
+        storage.map_schedules.as_ptr().cast(),
     )
 }
 
@@ -6339,11 +6356,12 @@ fn candidate_workspace_buffers(
     (
         selection_values_pointer(&workspace.semantic),
         workspace
-            .hybrid_schedules
+            .map_schedules
             .iter()
+            .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
             .map(|schedule| selection_values_pointer(&schedule.order_semantic))
             .collect(),
-        workspace.hybrid_schedules.as_ptr().cast(),
+        workspace.map_schedules.as_ptr().cast(),
     )
 }
 
@@ -6645,12 +6663,17 @@ fn try_finish_map_update_semantic_pair_for_test(
             calls <= 4_096,
             "map-update semantic pair did not remain bounded"
         );
-        if workspace.hybrid_schedules.iter().any(|schedule| {
-            matches!(
-                schedule.requester,
-                PreparedMapUpdateSemanticTaskTarget::HybridOrder(_)
-            )
-        }) && let Some(observed) = saw_nested_requester.as_deref_mut()
+        if workspace
+            .map_schedules
+            .iter()
+            .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
+            .any(|schedule| {
+                matches!(
+                    schedule.requester,
+                    PreparedMapUpdateSemanticTaskTarget::HybridOrder(_)
+                )
+            })
+            && let Some(observed) = saw_nested_requester.as_deref_mut()
         {
             *observed = true;
         }
@@ -6825,31 +6848,28 @@ fn finish_resident_snapshot_entry_for_test(
             .unwrap()
         {
             PreparedResidentMapSnapshotProgress::Pending { work_charged }
-                if !workspace.direct_hamt_snapshot.is_empty() =>
+                if !workspace.direct_snapshots_for_test().next().is_none() =>
             {
                 assert!((1..=64).contains(&work_charged));
                 let sorting_comparison =
                     workspace
-                        .direct_hamt_snapshot
+                        .direct_snapshots_for_test()
                         .last()
                         .is_some_and(|snapshot| {
                             snapshot.order == PreparedResidentMapSnapshotOrder::ExactKey
                                 && matches!(
                                     &snapshot.phase,
-                                    PreparedMapUpdateDirectHamtSnapshotPhase::Sort(sort)
+                                    ResidentMapSchedulePhase::Sort(sort)
                                         if sort.compare.is_some()
                                 )
                         });
                 if !*collected_pending_need && sorting_comparison {
                     let sort_progress = workspace
-                        .direct_hamt_snapshot
+                        .direct_snapshots_for_test()
                         .last()
                         .and_then(|snapshot| match &snapshot.phase {
-                            PreparedMapUpdateDirectHamtSnapshotPhase::Sort(sort) => Some((
-                                matches!(
-                                    sort.phase,
-                                    PreparedMapUpdateDirectHamtHeapSortPhase::Extract
-                                ),
+                            ResidentMapSchedulePhase::Sort(sort) => Some((
+                                matches!(sort.phase, ResidentMapHeapSortPhase::Extract),
                                 sort.next_parent,
                                 sort.end,
                                 sort.sift
@@ -6860,8 +6880,9 @@ fn finish_resident_snapshot_entry_for_test(
                         })
                         .expect("ExactKey comparison retains its heap-sort continuation");
                     let states = workspace
-                        .hybrid_schedules
+                        .map_schedules
                         .iter()
+                        .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
                         .map(|schedule| (schedule.state, schedule.entries.clone()))
                         .collect::<Vec<_>>();
                     let pair_tasks = workspace.semantic.pair_tasks.clone();
@@ -6883,21 +6904,19 @@ fn finish_resident_snapshot_entry_for_test(
                     assert_eq!(workspace.semantic.scalar_cursor, scalar_cursor);
                     assert_eq!(
                         workspace
-                            .hybrid_schedules
+                            .map_schedules
                             .iter()
+                            .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
                             .map(|schedule| (schedule.state, schedule.entries.clone()))
                             .collect::<Vec<_>>(),
                         states
                     );
                     let refreshed_sort_progress = workspace
-                        .direct_hamt_snapshot
+                        .direct_snapshots_for_test()
                         .last()
                         .and_then(|snapshot| match &snapshot.phase {
-                            PreparedMapUpdateDirectHamtSnapshotPhase::Sort(sort) => Some((
-                                matches!(
-                                    sort.phase,
-                                    PreparedMapUpdateDirectHamtHeapSortPhase::Extract
-                                ),
+                            ResidentMapSchedulePhase::Sort(sort) => Some((
+                                matches!(sort.phase, ResidentMapHeapSortPhase::Extract),
                                 sort.next_parent,
                                 sort.end,
                                 sort.sift
@@ -6913,7 +6932,7 @@ fn finish_resident_snapshot_entry_for_test(
             }
             PreparedResidentMapSnapshotProgress::Pending { work_charged: 1 } => {}
             PreparedResidentMapSnapshotProgress::NeedPairCapacity { work_charged, .. }
-                if !workspace.direct_hamt_snapshot.is_empty() =>
+                if !workspace.direct_snapshots_for_test().next().is_none() =>
             {
                 assert!(work_charged <= 64);
                 workspace.try_reserve_pending_pair_capacity().unwrap()
@@ -6922,7 +6941,7 @@ fn finish_resident_snapshot_entry_for_test(
                 work_charged: 0, ..
             } => workspace.try_reserve_pending_pair_capacity().unwrap(),
             PreparedResidentMapSnapshotProgress::NeedBindingCapacity { work_charged, .. }
-                if !workspace.direct_hamt_snapshot.is_empty() =>
+                if !workspace.direct_snapshots_for_test().next().is_none() =>
             {
                 assert!(work_charged <= 64);
                 workspace.try_reserve_pending_binding_capacity().unwrap()
@@ -6931,7 +6950,7 @@ fn finish_resident_snapshot_entry_for_test(
                 work_charged: 0, ..
             } => workspace.try_reserve_pending_binding_capacity().unwrap(),
             PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity { work_charged }
-                if !workspace.direct_hamt_snapshot.is_empty() =>
+                if !workspace.direct_snapshots_for_test().next().is_none() =>
             {
                 assert!(work_charged <= 64);
                 workspace
@@ -6944,7 +6963,7 @@ fn finish_resident_snapshot_entry_for_test(
                 .try_reserve_pending_resident_identity_capacity()
                 .unwrap(),
             PreparedResidentMapSnapshotProgress::NeedScheduleCapacity { work_charged }
-                if !workspace.direct_hamt_snapshot.is_empty() =>
+                if !workspace.direct_snapshots_for_test().next().is_none() =>
             {
                 assert!(work_charged <= 64);
                 workspace
@@ -6984,8 +7003,9 @@ fn finish_resident_snapshot_entry_for_test(
                         ))
                 {
                     let states = workspace
-                        .hybrid_schedules
+                        .map_schedules
                         .iter()
+                        .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
                         .map(|schedule| (schedule.state, schedule.entries.clone()))
                         .collect::<Vec<_>>();
                     let pair_tasks = workspace.semantic.pair_tasks.clone();
@@ -7031,8 +7051,9 @@ fn finish_resident_snapshot_entry_for_test(
                     assert_eq!(workspace.semantic.scalar_cursor, scalar_cursor);
                     assert_eq!(
                         workspace
-                            .hybrid_schedules
+                            .map_schedules
                             .iter()
+                            .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
                             .map(|schedule| (schedule.state, schedule.entries.clone()))
                             .collect::<Vec<_>>(),
                         states

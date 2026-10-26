@@ -118,6 +118,34 @@ impl PreparedLexicalSemanticWorkspace {
         Some((object, index))
     }
 
+    // Membership's outer candidate has physical order. A nested map with
+    // the same role still compares canonically once that candidate expands.
+    pub(super) fn is_physical_map_child(
+        &self,
+        task: PreparedMapUpdateResidentSemanticTaskSide,
+        role: usize,
+        field: usize,
+    ) -> bool {
+        if task == PreparedMapUpdateResidentSemanticTaskSide::HashValue {
+            return self.operation.as_ref().is_some_and(|operation| {
+                operation.purpose == PreparedLexicalSemanticPurpose::ExactHash
+            });
+        }
+        if task != PreparedMapUpdateResidentSemanticTaskSide::PairLeft {
+            return false;
+        }
+        let Some(membership) = self.map_membership else {
+            return false;
+        };
+        membership.map == PreparedLexicalSemanticObjectLocus::RootedResident(role)
+            && membership.next_candidate == field
+            && matches!(self.pair_tasks.last(), Some(PreparedLexicalSemanticPairTask::Values {
+                left: PreparedLexicalSemanticValueLocus::Child { object, index },
+                right: PreparedLexicalSemanticValueLocus::Root,
+                relation: PreparedLexicalSemanticRelation::ExactEquality,
+            }) if *object == membership.map && *index == membership.next_candidate)
+    }
+
     pub(super) fn pending_rooted_resident_children(
         &self,
     ) -> [Option<(PreparedMapUpdateResidentSemanticTaskSide, usize, usize)>; 3] {
@@ -752,7 +780,7 @@ pub(super) fn compare_flat_lookup_immediate_word(
         owner,
         source: LiveRegionSemanticStorage::Borrowed(source),
         root: map_word,
-        direct_hamt_pair_cache: std::cell::RefCell::new(HashMap::new()),
+
         wire_identity: std::cell::OnceCell::from(Ok(wire_identity.clone())),
     };
     let Ok(DecodedExecutionWord::External(reference)) = map_word.decode() else {
@@ -2362,8 +2390,8 @@ impl RegionSetOwner {
         operand: PreparedLexicalSemanticOperandRef<'source>,
         canonical_role: Option<usize>,
         identities: &'source HashMap<LiveSemanticObject, usize>,
-        hybrid_schedules: &'source [PreparedMapUpdateHybridSchedule],
-        hybrid_schedule_indices: &'source HashMap<usize, usize>,
+        map_schedules: &'source [PreparedMapUpdateResidentMapSchedule],
+        map_schedule_indices: &'source HashMap<usize, usize>,
         open_source: Option<&'source LiveB5Source<'source>>,
         wire_identity: &mut Option<(erly_symbols::Atom, u32)>,
     ) -> Result<PreparedLexicalSemanticSource<'source>, PersistentMapRejection> {
@@ -2390,8 +2418,8 @@ impl RegionSetOwner {
                             roots,
                             role,
                             identities,
-                            hybrid_schedules,
-                            hybrid_schedule_indices,
+                            map_schedules,
+                            map_schedule_indices,
                         )
                     }
                     None => RootedLiveRegionSemanticSource::new(
@@ -2399,8 +2427,8 @@ impl RegionSetOwner {
                         roots,
                         role,
                         identities,
-                        hybrid_schedules,
-                        hybrid_schedule_indices,
+                        map_schedules,
+                        map_schedule_indices,
                     ),
                 }
                 .map(PreparedLexicalSemanticSource::RootedResident)

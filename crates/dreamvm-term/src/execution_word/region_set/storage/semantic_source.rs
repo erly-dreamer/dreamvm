@@ -191,7 +191,7 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             owner,
             source: LiveRegionSemanticStorage::Owned(source),
             root,
-            direct_hamt_pair_cache: std::cell::RefCell::new(HashMap::new()),
+
             wire_identity: std::cell::OnceCell::new(),
         })
     }
@@ -205,7 +205,7 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             owner,
             source: LiveRegionSemanticStorage::Borrowed(source),
             root,
-            direct_hamt_pair_cache: std::cell::RefCell::new(HashMap::new()),
+
             wire_identity: std::cell::OnceCell::new(),
         })
     }
@@ -283,80 +283,23 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
         root: DirectHamtNodeRef,
         pair_index: usize,
     ) -> Result<[ExecutionWord; 2], PersistentMapRejection> {
-        if let Some(pair) = self
-            .direct_hamt_pair_cache
-            .borrow()
-            .get(&root)
-            .and_then(|pairs| pairs.get(pair_index))
-            .copied()
-        {
-            return Ok(pair);
+        let DirectMapAllocationKind::HamtHead { map_size, .. } = node_kind(root) else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        if pair_index >= map_size {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
-
-        if !self.direct_hamt_pair_cache.borrow().contains_key(&root) {
-            let map_size = match root {
-                DirectHamtNodeRef::Process { space, start, kind } => {
-                    let view = DirectMapAllocationView::at(&self.source, space, start)
-                        .map_err(map_direct_hamt_semantic_rejection)?
-                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                    if view.kind() != kind || view.is_private() {
-                        return Err(PersistentMapRejection::InvalidFragmentProjection);
-                    }
-                    let DirectMapAllocationKind::HamtHead { map_size, .. } = view.kind() else {
-                        return Err(PersistentMapRejection::InvalidFragmentProjection);
-                    };
-                    map_size
-                }
-                DirectHamtNodeRef::LiteralArea {
-                    reference,
-                    generation,
-                    kind,
-                } => {
-                    let location = RelocationWordLocation::Root(reference.word_offset() as usize);
-                    let (slot, _) = self
-                        .source
-                        .literal_area_binding(reference, location)
-                        .map_err(map_direct_hamt_semantic_rejection)?;
-                    if slot.generation != generation {
-                        return Err(PersistentMapRejection::InvalidFragmentProjection);
-                    }
-                    let DirectMapAllocationKind::HamtHead { map_size, .. } = kind else {
-                        return Err(PersistentMapRejection::InvalidFragmentProjection);
-                    };
-                    map_size
-                }
-            };
-            let mut pairs = Vec::new();
-            pairs
-                .try_reserve_exact(map_size)
-                .map_err(|_| PersistentMapRejection::Storage {
-                    stage: "direct HAMT indexed semantic fields",
-                })?;
-            let mut cursor = DirectHamtPairCursor::new(map_size);
-            while let Some(pair) = cursor
+        let mut cursor = DirectHamtPairCursor::new(map_size);
+        for index in 0..=pair_index {
+            let pair = cursor
                 .next_pair(&self.source, root)
                 .map_err(map_direct_hamt_semantic_rejection)?
-            {
-                pairs.push(pair);
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            if index == pair_index {
+                return Ok(pair);
             }
-            if pairs.len() != map_size {
-                return Err(PersistentMapRejection::InvalidFragmentProjection);
-            }
-            let mut cache = self.direct_hamt_pair_cache.borrow_mut();
-            cache
-                .try_reserve(1)
-                .map_err(|_| PersistentMapRejection::Storage {
-                    stage: "direct HAMT indexed semantic fields",
-                })?;
-            cache.entry(root).or_insert(pairs);
         }
-
-        self.direct_hamt_pair_cache
-            .borrow()
-            .get(&root)
-            .and_then(|pairs| pairs.get(pair_index))
-            .copied()
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+        Err(PersistentMapRejection::InvalidFragmentProjection)
     }
 
     pub(super) fn direct_hamt_root(
@@ -2113,6 +2056,56 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
         }
     }
 
+    fn visit_map_pairs<'source, Visit>(
+        &'source self,
+        object: Self::Object,
+        pair_count: usize,
+        visit: &mut Visit,
+    ) -> Result<bool, PersistentMapRejection>
+    where
+        Visit: FnMut(
+            usize,
+            SemanticValue<'source, Self::Object>,
+            SemanticValue<'source, Self::Object>,
+        ) -> Result<bool, PersistentMapRejection>,
+    {
+        if let Some((root, map_size)) = self.direct_hamt_root(object)? {
+            if map_size != pair_count {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+            let mut cursor = DirectHamtPairCursor::new(pair_count);
+            let mut pair = 0usize;
+            while let Some([key, value]) = cursor
+                .next_pair(&self.source, root)
+                .map_err(map_direct_hamt_semantic_rejection)?
+            {
+                if !visit(pair, self.word_value(key)?, self.word_value(value)?)? {
+                    return Ok(false);
+                }
+                pair = pair
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+            }
+            if pair != pair_count {
+                return Err(PersistentMapRejection::InvalidFragmentProjection);
+            }
+            return Ok(true);
+        }
+        for pair in 0..pair_count {
+            let value_index = pair
+                .checked_add(pair_count)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            if !visit(
+                pair,
+                self.object_field_value(object, pair)?,
+                self.object_field_value(object, value_index)?,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn resident_map_hash_node(
         &self,
         object: Self::Object,
@@ -2453,6 +2446,163 @@ impl<'source> ExactMapKeySemanticSource for SocketMessageSource<'source> {
         }
     }
 
+    fn visit_map_pairs<'borrow, Visit>(
+        &'borrow self,
+        object: Self::Object,
+        pair_count: usize,
+        visit: &mut Visit,
+    ) -> Result<bool, PersistentMapRejection>
+    where
+        Visit: FnMut(
+            usize,
+            SemanticValue<'borrow, Self::Object>,
+            SemanticValue<'borrow, Self::Object>,
+        ) -> Result<bool, PersistentMapRejection>,
+    {
+        match object {
+            SocketMessageObject::Live(LiveSemanticObject::Resident(
+                LiveResidentSemanticObject::Descriptor(reference),
+            )) if reference.kind == DescriptorRecordKind::HamtMap => {
+                let descriptor = self
+                    .live
+                    .owner
+                    .project_hamt_descriptor(reference)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                if descriptor.logical_len()? != pair_count {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                let base_count = descriptor.store.len();
+                let mut pair = 0usize;
+                let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
+                for _ in 0..base_count {
+                    let PersistentMapSnapshotBorrowedSelection::Selected {
+                        key,
+                        value,
+                        next_checkpoint,
+                        ..
+                    } = descriptor.store.representation_snapshot_borrowed_entry(
+                        checkpoint,
+                        PersistentMapSnapshotDirection::Forward,
+                    )?
+                    else {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    };
+                    if !visit(
+                        pair,
+                        self.persistent_value(key)?,
+                        self.persistent_value(value)?,
+                    )? {
+                        return Ok(false);
+                    }
+                    pair = pair
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    checkpoint = next_checkpoint;
+                }
+                if !matches!(
+                    descriptor.store.representation_snapshot_borrowed_entry(
+                        checkpoint,
+                        PersistentMapSnapshotDirection::Forward,
+                    )?,
+                    PersistentMapSnapshotBorrowedSelection::End { .. }
+                ) {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                for entry in descriptor.origins.entries() {
+                    if !visit(
+                        pair,
+                        self.origin_value(descriptor, *entry.key(), ResidentMapOriginRole::Key)?,
+                        self.origin_value(
+                            descriptor,
+                            *entry.value(),
+                            ResidentMapOriginRole::Value,
+                        )?,
+                    )? {
+                        return Ok(false);
+                    }
+                    pair = pair
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                }
+                if pair != pair_count {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                Ok(true)
+            }
+            SocketMessageObject::Live(object) => {
+                self.live
+                    .visit_map_pairs(object, pair_count, &mut |pair, key, value| {
+                        let wrap = |value| match value {
+                            SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                            SemanticValue::Object(object) => {
+                                SemanticValue::Object(SocketMessageObject::Live(object))
+                            }
+                        };
+                        visit(pair, wrap(key), wrap(value))
+                    })
+            }
+            SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) => {
+                if store.len() != pair_count {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
+                for pair in 0..pair_count {
+                    let PersistentMapSnapshotBorrowedSelection::Selected {
+                        key,
+                        value,
+                        next_checkpoint,
+                        ..
+                    } = store.representation_snapshot_borrowed_entry(
+                        checkpoint,
+                        PersistentMapSnapshotDirection::Forward,
+                    )?
+                    else {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    };
+                    if !visit(
+                        pair,
+                        self.persistent_value(key)?,
+                        self.persistent_value(value)?,
+                    )? {
+                        return Ok(false);
+                    }
+                    checkpoint = next_checkpoint;
+                }
+                if !matches!(
+                    store.representation_snapshot_borrowed_entry(
+                        checkpoint,
+                        PersistentMapSnapshotDirection::Forward,
+                    )?,
+                    PersistentMapSnapshotBorrowedSelection::End { .. }
+                ) {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                Ok(true)
+            }
+            SocketMessageObject::Persistent(object) => {
+                for pair in 0..pair_count {
+                    let value_index = pair
+                        .checked_add(pair_count)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    let wrap = |value| match value {
+                        SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                        SemanticValue::Object(object) => {
+                            SemanticValue::Object(SocketMessageObject::Persistent(object))
+                        }
+                    };
+                    if !visit(
+                        pair,
+                        wrap(socket_persistent_field(object, pair)?),
+                        wrap(socket_persistent_field(object, value_index)?),
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
     fn object_field_magic_resource(
         &self,
         object: Self::Object,
@@ -2473,8 +2623,8 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         roots: PreparedMapUpdateResidentRootSet<'source>,
         root_role: usize,
         identities: &'source HashMap<LiveSemanticObject, usize>,
-        hybrid_schedules: &'source [PreparedMapUpdateHybridSchedule],
-        hybrid_schedule_indices: &'source HashMap<usize, usize>,
+        map_schedules: &'source [PreparedMapUpdateResidentMapSchedule],
+        map_schedule_indices: &'source HashMap<usize, usize>,
     ) -> Result<Self, PersistentMapRejection> {
         let word = roots
             .word(root_role)
@@ -2484,8 +2634,8 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
             roots,
             root_role,
             identities,
-            hybrid_schedules,
-            hybrid_schedule_indices,
+            map_schedules,
+            map_schedule_indices,
         })
     }
 
@@ -2495,8 +2645,8 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         roots: PreparedMapUpdateResidentRootSet<'source>,
         root_role: usize,
         identities: &'source HashMap<LiveSemanticObject, usize>,
-        hybrid_schedules: &'source [PreparedMapUpdateHybridSchedule],
-        hybrid_schedule_indices: &'source HashMap<usize, usize>,
+        map_schedules: &'source [PreparedMapUpdateResidentMapSchedule],
+        map_schedule_indices: &'source HashMap<usize, usize>,
     ) -> Result<Self, PersistentMapRejection> {
         let (source, wire_identity) = opened;
         let word = roots
@@ -2507,14 +2657,14 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                 owner,
                 source: LiveRegionSemanticStorage::Borrowed(source),
                 root: word,
-                direct_hamt_pair_cache: std::cell::RefCell::new(HashMap::new()),
+
                 wire_identity: std::cell::OnceCell::from(Ok(wire_identity.clone())),
             },
             roots,
             root_role,
             identities,
-            hybrid_schedules,
-            hybrid_schedule_indices,
+            map_schedules,
+            map_schedule_indices,
         })
     }
 
@@ -2587,9 +2737,10 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
             .map_update_hamt_descriptor(word)
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
         let schedule = self
-            .hybrid_schedule_indices
+            .map_schedule_indices
             .get(&role)
-            .and_then(|index| self.hybrid_schedules.get(*index))
+            .and_then(|index| self.map_schedules.get(*index))
+            .and_then(PreparedMapUpdateResidentMapScheduleIn::hybrid)
             .filter(|schedule| {
                 schedule.parent_role == role
                     && schedule.version.matches(descriptor)
@@ -2690,6 +2841,34 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         locus: PreparedLexicalSemanticValueLocus,
     ) -> Result<SemanticValue<'_, PreparedLexicalSemanticObjectLocus>, PersistentMapRejection> {
         match locus {
+            PreparedLexicalSemanticValueLocus::DirectHamtScalar {
+                parent_role,
+                pair_count,
+                checkpoint,
+                side,
+            } => {
+                let object = self.live_root_object(parent_role)?;
+                let (root, count) = self
+                    .source
+                    .direct_hamt_root(object)?
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                if count != pair_count {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                let pair = checkpoint
+                    .pair(&self.source.source, root, count)
+                    .map_err(map_direct_hamt_semantic_rejection)?;
+                let word = pair[match side {
+                    PreparedMapUpdateHybridEntrySide::Key => 0,
+                    PreparedMapUpdateHybridEntrySide::Value => 1,
+                }];
+                match self.source.word_value(word)? {
+                    SemanticValue::Scalar(scalar) => Ok(SemanticValue::Scalar(scalar)),
+                    SemanticValue::Object(_) => {
+                        Err(PersistentMapRejection::InvalidFragmentProjection)
+                    }
+                }
+            }
             PreparedLexicalSemanticValueLocus::Root => self.wrap_root_value(self.root_role),
             PreparedLexicalSemanticValueLocus::RootedRole(role) => self.wrap_root_value(role),
             PreparedLexicalSemanticValueLocus::HybridBaseRoot {
@@ -2880,9 +3059,10 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                     .project_hamt_descriptor(reference)
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
                 let schedule = self
-                    .hybrid_schedule_indices
+                    .map_schedule_indices
                     .get(&role)
-                    .and_then(|index| self.hybrid_schedules.get(*index))
+                    .and_then(|index| self.map_schedules.get(*index))
+                    .and_then(PreparedMapUpdateResidentMapScheduleIn::hybrid)
                     .filter(|schedule| {
                         schedule.parent_role == role
                             && schedule.version.matches(descriptor)
@@ -2978,6 +3158,37 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                 };
                 if observed_pair_count != pair_count || pair >= pair_count {
                     return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                if let Some((root, observed)) = self
+                    .source
+                    .direct_hamt_root(LiveSemanticObject::Resident(object))?
+                {
+                    if observed != pair_count {
+                        return Err(PersistentMapRejection::InvalidFragmentProjection);
+                    }
+                    let schedule = self
+                        .map_schedule_indices
+                        .get(&role)
+                        .and_then(|index| self.map_schedules.get(*index))
+                        .and_then(PreparedMapUpdateResidentMapScheduleIn::direct)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    let entry = schedule
+                        .physical
+                        .as_ref()
+                        .filter(|snapshot| snapshot.representation_position == Some(pair))
+                        .and_then(|snapshot| snapshot.representation_entry)
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    let word = entry
+                        .checkpoint
+                        .pair(&self.source.source, root, pair_count)
+                        .map_err(map_direct_hamt_semantic_rejection)?[1];
+                    let pin = self
+                        .source
+                        .owner
+                        .with_owner_term_ref(word, |term| term.pin())
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                    return Ok(PreparedGetMapElementsValueSelection::Resident(pin));
                 }
                 let value_field = pair_count
                     .checked_add(pair)

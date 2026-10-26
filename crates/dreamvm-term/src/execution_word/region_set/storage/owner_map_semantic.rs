@@ -811,8 +811,8 @@ impl RegionSetOwner {
                             roots,
                             role,
                             &workspace.resident_identities,
-                            &workspace.hybrid_schedules,
-                            &workspace.hybrid_schedule_indices,
+                            &workspace.map_schedules,
+                            &workspace.map_schedule_indices,
                         )
                         .map(PreparedLexicalSemanticSource::RootedResident)
                     } else {
@@ -840,8 +840,8 @@ impl RegionSetOwner {
                         roots,
                         role,
                         &workspace.resident_identities,
-                        &workspace.hybrid_schedules,
-                        &workspace.hybrid_schedule_indices,
+                        &workspace.map_schedules,
+                        &workspace.map_schedule_indices,
                     )
                     .map(PreparedLexicalSemanticSource::RootedResident)
                 } else {
@@ -1264,8 +1264,8 @@ impl RegionSetOwner {
                 roots,
                 canonical_root,
                 &workspace.resident_identities,
-                &workspace.hybrid_schedules,
-                &workspace.hybrid_schedule_indices,
+                &workspace.map_schedules,
+                &workspace.map_schedule_indices,
             ) {
                 Ok(source) => PreparedLexicalSemanticSource::RootedResident(source),
                 Err(rejection) => {
@@ -1726,15 +1726,6 @@ impl RegionSetOwner {
                         fail(rejection, work_charged)
                     });
             }
-            if !workspace.direct_hamt_snapshot.is_empty()
-                || workspace.pending_direct_hamt_snapshot.is_some()
-            {
-                workspace.clear();
-                return Err(fail(
-                    PreparedMapUpdateSemanticPlanRejection::SourceChanged,
-                    work_charged,
-                ));
-            }
 
             let schedule_budget = work_budget.saturating_sub(work_charged).clamp(1, 64);
             match workspace.step_hybrid_schedule_with_open_source(
@@ -1866,9 +1857,10 @@ impl RegionSetOwner {
                 }
             }
 
-            let schedule_index = workspace.hybrid_schedule_indices.get(&source_role).copied();
+            let schedule_index = workspace.map_schedule_indices.get(&source_role).copied();
             let selected = schedule_index
-                .and_then(|index| workspace.hybrid_schedules.get(index))
+                .and_then(|index| workspace.map_schedules.get(index))
+                .and_then(PreparedMapUpdateResidentMapScheduleIn::hybrid)
                 .filter(|schedule| {
                     schedule.parent_role == source_role
                         && schedule.requester == PreparedMapUpdateSemanticTaskTarget::Snapshot
@@ -1904,6 +1896,16 @@ impl RegionSetOwner {
             let pair = match direction {
                 RegionSetPersistentMapSnapshotDirection::Forward => position,
                 RegionSetPersistentMapSnapshotDirection::Reverse => pair_count - position - 1,
+            };
+            let pair = if order == PreparedResidentMapSnapshotOrder::ExactKey {
+                *schedule.permutation.get(pair).ok_or_else(|| {
+                    fail(
+                        PreparedMapUpdateSemanticPlanRejection::Candidate,
+                        work_charged,
+                    )
+                })?
+            } else {
+                pair
             };
             let entry = schedule.entries.get(pair).copied().ok_or_else(|| {
                 fail(
@@ -3173,8 +3175,8 @@ impl RegionSetOwner {
                         left,
                         canonical_left,
                         &workspace.resident_identities,
-                        &workspace.hybrid_schedules,
-                        &workspace.hybrid_schedule_indices,
+                        &workspace.map_schedules,
+                        &workspace.map_schedule_indices,
                         open_source.as_ref(),
                         wire_identity,
                     )
@@ -3184,8 +3186,8 @@ impl RegionSetOwner {
                         right,
                         canonical_right,
                         &workspace.resident_identities,
-                        &workspace.hybrid_schedules,
-                        &workspace.hybrid_schedule_indices,
+                        &workspace.map_schedules,
+                        &workspace.map_schedule_indices,
                         open_source.as_ref(),
                         wire_identity,
                     )
@@ -3433,8 +3435,8 @@ impl RegionSetOwner {
                         left,
                         canonical_left,
                         &workspace.resident_identities,
-                        &workspace.hybrid_schedules,
-                        &workspace.hybrid_schedule_indices,
+                        &workspace.map_schedules,
+                        &workspace.map_schedule_indices,
                         open_source.as_ref(),
                         wire_identity,
                     )?,
@@ -3443,8 +3445,8 @@ impl RegionSetOwner {
                         right,
                         canonical_right,
                         &workspace.resident_identities,
-                        &workspace.hybrid_schedules,
-                        &workspace.hybrid_schedule_indices,
+                        &workspace.map_schedules,
+                        &workspace.map_schedule_indices,
                         open_source.as_ref(),
                         wire_identity,
                     )?,
@@ -4033,8 +4035,8 @@ impl RegionSetOwner {
                 map,
                 canonical_role,
                 &workspace.resident_identities,
-                &workspace.hybrid_schedules,
-                &workspace.hybrid_schedule_indices,
+                &workspace.map_schedules,
+                &workspace.map_schedule_indices,
                 None,
                 &mut None,
             )
@@ -4543,6 +4545,7 @@ impl RegionSetOwner {
                 parent_role,
                 field,
                 loader_order,
+                map_checkpoint,
                 ..
             } => {
                 if *parent_role != source_role {
@@ -4561,7 +4564,21 @@ impl RegionSetOwner {
                 else {
                     return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                 };
-                if *loader_order {
+                if let Some((count, checkpoint)) = map_checkpoint {
+                    let Some((root, observed)) = semantic
+                        .direct_hamt_root(LiveSemanticObject::Resident(parent))
+                        .map_err(map_map_update_plan_rejection)?
+                    else {
+                        return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                    };
+                    if observed != *count || *field >= count.saturating_mul(2) {
+                        return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                    }
+                    let pair = checkpoint
+                        .pair(&semantic.source, root, observed)
+                        .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+                    Ok(pair[usize::from(*field >= *count)])
+                } else if *loader_order {
                     semantic.resident_loader_field_word(parent, *field)
                 } else {
                     semantic.resident_field_word(parent, *field)

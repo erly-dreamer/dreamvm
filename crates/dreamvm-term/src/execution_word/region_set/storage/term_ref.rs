@@ -2216,23 +2216,22 @@ impl<'owner> RegionSetTermRef<'owner> {
             }
             return Ok(None);
         }
-        for index in 0..pair_count {
-            if matches!(source.object_field_value(map, index).map_err(map_live_semantic_rejection)?,
-                SemanticValue::Scalar(SemanticScalar::Atom(candidate)) if candidate == key.as_str())
-            {
-                return lexical_visit_projected_list(
-                    &source,
-                    source
-                        .object_field_value(map, pair_count + index)
-                        .map_err(map_live_semantic_rejection)?,
-                    tuple_limit,
-                    &mut visit,
-                )
-                .map(Some)
-                .map_err(map_live_semantic_rejection);
-            }
-        }
-        Ok(None)
+        let mut selected = None;
+        source
+            .visit_map_pairs(map, pair_count, &mut |_index, candidate, value| {
+                if matches!(candidate, SemanticValue::Scalar(SemanticScalar::Atom(candidate)) if candidate == key.as_str()) {
+                    selected = Some(value);
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+            .map_err(map_live_semantic_rejection)?;
+        let Some(value) = selected else {
+            return Ok(None);
+        };
+        lexical_visit_projected_list(&source, value, tuple_limit, &mut visit)
+            .map(Some)
+            .map_err(map_live_semantic_rejection)
     }
 
     /// Copy one named map value's iodata into initialized bytes.
@@ -2338,20 +2337,20 @@ impl<'owner> RegionSetTermRef<'owner> {
             }
             return Ok(None);
         }
-        for index in 0..pair_count {
-            if matches!(source.object_field_value(map, index).map_err(map_live_semantic_rejection)?,
-                SemanticValue::Scalar(SemanticScalar::Atom(candidate)) if candidate == key.as_str())
-            {
-                return lexical_project_iodata(
-                    &source,
-                    source
-                        .object_field_value(map, pair_count + index)
-                        .map_err(map_live_semantic_rejection)?,
-                )
-                .map_err(map_live_semantic_rejection);
-            }
-        }
-        Ok(None)
+        let mut selected = None;
+        source
+            .visit_map_pairs(map, pair_count, &mut |_index, candidate, value| {
+                if matches!(candidate, SemanticValue::Scalar(SemanticScalar::Atom(candidate)) if candidate == key.as_str()) {
+                    selected = Some(value);
+                    return Ok(false);
+                }
+                Ok(true)
+            })
+            .map_err(map_live_semantic_rejection)?;
+        let Some(value) = selected else {
+            return Ok(None);
+        };
+        lexical_project_iodata(&source, value).map_err(map_live_semantic_rejection)
     }
 
     /// Project the optional address of a socket send message into host facts.
@@ -6577,15 +6576,17 @@ impl<'owner> RegionSetTermRef<'owner> {
                     limit: candidate_limit,
                 });
             }
-            for index in 0..pair_count {
-                let value = socket
-                    .object_field_value(map, index)
-                    .map_err(map_live_semantic_rejection)?;
-                if let Some(binary) = matched(value) {
-                    return Ok(Some((None, binary)));
-                }
-            }
-            Ok(None)
+            let mut selected = None;
+            socket
+                .visit_map_pairs(map, pair_count, &mut |_index, value, _| {
+                    if let Some(binary) = matched(value) {
+                        selected = Some((None, binary));
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })
+                .map_err(map_live_semantic_rejection)?;
+            Ok(selected)
         };
         let Some((left_stored, left)) = find(left)? else {
             return Ok(None);

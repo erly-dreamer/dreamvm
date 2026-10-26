@@ -493,6 +493,8 @@ impl<C: PinCustody> PreparedMapUpdateHybridScheduleIn<C> {
             requester,
             version,
             entries,
+            permutation,
+            order_phase,
             state,
             mode,
             bindings,
@@ -504,10 +506,33 @@ impl<C: PinCustody> PreparedMapUpdateHybridScheduleIn<C> {
             requester,
             version,
             entries,
+            permutation,
+            order_phase,
             state,
             mode,
             bindings,
             order_semantic,
+        }
+    }
+}
+
+impl<C: PinCustody> PreparedMapUpdateResidentMapScheduleIn<C> {
+    fn into_custody(
+        self,
+        storage: PreparedLexicalSemanticWorkspaceStorage<C::Other>,
+    ) -> PreparedMapUpdateResidentMapScheduleIn<C::Other> {
+        match self {
+            Self::Hybrid(schedule) => {
+                PreparedMapUpdateResidentMapScheduleIn::Hybrid(schedule.into_custody(storage))
+            }
+            Self::Direct(schedule) => PreparedMapUpdateResidentMapScheduleIn::Direct(
+                PreparedMapUpdateDirectHamtScheduleIn {
+                    parent_role: schedule.parent_role,
+                    physical: schedule.physical,
+                    canonical: schedule.canonical,
+                    order_semantic: schedule.order_semantic.into_custody(storage),
+                },
+            ),
         }
     }
 }
@@ -520,8 +545,8 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
     ) -> Result<(), RegionSetSemanticWorkspaceTransferRejection> {
         validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
         self.semantic.validate_custody(owner, lease)?;
-        for schedule in &self.hybrid_schedules {
-            schedule.order_semantic.validate_custody(owner, lease)?;
+        for schedule in &self.map_schedules {
+            schedule.order_semantic().validate_custody(owner, lease)?;
         }
         Ok(())
     }
@@ -542,20 +567,24 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
         validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
         let semantic = self.semantic.custody_storage::<D>(owner, lease)?;
         let mut hybrid_semantics = Vec::new();
-        let mut hybrid_schedules = Vec::new();
+        let mut map_schedules = Vec::new();
         hybrid_semantics
-            .try_reserve_exact(self.hybrid_schedules.len())
+            .try_reserve_exact(self.map_schedules.len())
             .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-        hybrid_schedules
-            .try_reserve_exact(self.hybrid_schedules.capacity())
+        map_schedules
+            .try_reserve_exact(self.map_schedules.capacity())
             .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
-        for schedule in &self.hybrid_schedules {
-            hybrid_semantics.push(schedule.order_semantic.custody_storage::<D>(owner, lease)?);
+        for schedule in &self.map_schedules {
+            hybrid_semantics.push(
+                schedule
+                    .order_semantic()
+                    .custody_storage::<D>(owner, lease)?,
+            );
         }
         Ok(PreparedMapUpdateCandidateSemanticWorkspaceStorage {
             semantic,
             hybrid_semantics,
-            hybrid_schedules,
+            map_schedules,
         })
     }
 
@@ -566,11 +595,11 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
         let PreparedMapUpdateCandidateSemanticWorkspaceStorage {
             semantic: semantic_storage,
             hybrid_semantics,
-            hybrid_schedules: mut schedules,
+            map_schedules: mut schedules,
         } = storage;
-        assert_eq!(hybrid_semantics.len(), self.hybrid_schedules.len());
+        assert_eq!(hybrid_semantics.len(), self.map_schedules.len());
         assert!(schedules.is_empty());
-        assert!(schedules.capacity() >= self.hybrid_schedules.len());
+        assert!(schedules.capacity() >= self.map_schedules.len());
         let Self {
             receipt_update_generation,
             routed_lookup,
@@ -593,11 +622,10 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
             resident_roles,
             pending_resident_identity_capacity,
             flat_snapshot_entry,
-            direct_hamt_snapshot,
             pending_direct_hamt_snapshot,
-            hybrid_schedules,
+            map_schedules,
             cancellation_bindings,
-            hybrid_schedule_indices,
+            map_schedule_indices,
             pending_hybrid_schedule,
             pending_binding_parent_role,
             pending_binding_task_target,
@@ -607,10 +635,10 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
             semantic,
         } = self;
         let semantic = semantic.into_custody(semantic_storage);
-        for (schedule, values) in hybrid_schedules.into_iter().zip(hybrid_semantics) {
+        for (schedule, values) in map_schedules.into_iter().zip(hybrid_semantics) {
             schedules.push(schedule.into_custody(values));
         }
-        let hybrid_schedules = schedules;
+        let map_schedules = schedules;
         PreparedMapUpdateCandidateSemanticWorkspaceIn {
             receipt_update_generation,
             routed_lookup,
@@ -633,11 +661,10 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
             resident_roles,
             pending_resident_identity_capacity,
             flat_snapshot_entry,
-            direct_hamt_snapshot,
             pending_direct_hamt_snapshot,
-            hybrid_schedules,
+            map_schedules,
             cancellation_bindings,
-            hybrid_schedule_indices,
+            map_schedule_indices,
             pending_hybrid_schedule,
             pending_binding_parent_role,
             pending_binding_task_target,

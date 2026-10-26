@@ -212,10 +212,11 @@ lexical comparator orders those keys. Each selected key or value is requalified
 from the current public map root, so collection can move the owner between
 steps without retaining HAMT coordinates or private links. Literal-area roots
 use their actual word offset; private HAMT links never become public map roots.
-The active cursor occupies a reusable `Vec` with at most one entry. Capacity is
-reserved fallibly before activation. A source-free request retains its parent
+Fallibly admitted per-role schedule entries hold cursor and comparator state,
+keeping generic semantic tasks small. A source-free request retains its parent
 role, pair count, initial position, order and direction across retries and
-collection. Clearing the cursor retains its capacity for reuse.
+collection. Clearing drops schedule contents and inner ordering buffers while
+retaining the outer table capacity.
 
 Flat replacement and removal receipts retain canonical membership ordinals.
 The stopped writer resolves the selected source key to its physical slot
@@ -570,6 +571,23 @@ update values and offending keys through one owner-qualified import and
 postlease retirement boundary. Receive match-spec `MapLookup` also awaits its
 source-boundary cut; the call-trace consumer already retains its found value
 before returning a boolean to ETS.
+
+Resumable resident-map operations retain one source-role schedule table.
+Direct and literal-area HAMTs keep a source-free physical cursor and its
+current leaf checkpoint; canonical comparison lazily admits a checkpoint/key
+index and sorts only its permutation. Hybrid schedules preserve their physical
+Store/overlay entries and use the same bounded heap sort for canonical order.
+Each active schedule owns its comparator, so comparing a map-valued key can
+schedule another map without borrowing the outer comparator again. Physical
+and canonical facets coexist when a lookup queries its own outer map.
+The actual membership candidate task selects physical order; a role alone does
+not select order. Scalar tasks and pending root needs retain the same selected
+checkpoint, and GetMapElements keeps its physical checkpoint through value
+selection after comparison. Collection refresh requalifies the original
+inventoried source role and publication receipt before projecting checkpoints.
+No full-pair cache lives in a freshly opened semantic source. Synchronous full
+map consumers use checked visitation; the bounded resource/buffer magic-field
+probe retains its existing indexed projection.
 
 Physical scaling work and unused preparation machinery belong to
 [term preparation and ownership](../plans/term-preparation-and-ownership.md).

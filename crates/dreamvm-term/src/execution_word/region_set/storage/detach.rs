@@ -285,8 +285,11 @@ impl RegionSetFragmentDetachSession {
                 PersistentSemanticPlanBindingSession::new(),
             ));
             hybrid_bindings = core::mem::take(&mut workspace.cancellation_bindings);
-            for mut schedule in workspace.hybrid_schedules {
-                assert!(schedule.order_semantic.get_map_elements.is_none());
+            for mut schedule in workspace.map_schedules {
+                assert!(schedule.order_semantic().get_map_elements.is_none());
+                let Some(schedule) = schedule.hybrid_mut() else {
+                    continue;
+                };
                 assert!(hybrid_bindings.len() < hybrid_bindings.capacity());
                 hybrid_bindings.push(core::mem::replace(
                     &mut schedule.bindings,

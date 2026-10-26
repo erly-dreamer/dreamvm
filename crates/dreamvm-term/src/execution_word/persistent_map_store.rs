@@ -2414,6 +2414,38 @@ pub(super) trait ExactMapKeySemanticSource {
         index: usize,
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection>;
 
+    /// Visit the map's physical entries without building an indexed pair
+    /// cache. The callback returns `true` to continue and `false` to stop;
+    /// this method returns whether the complete map was visited. Resident
+    /// HAMT sources override this with their typed pair cursor.
+    fn visit_map_pairs<'source, Visit>(
+        &'source self,
+        object: Self::Object,
+        pair_count: usize,
+        visit: &mut Visit,
+    ) -> Result<bool, PersistentMapRejection>
+    where
+        Visit: FnMut(
+            usize,
+            SemanticValue<'source, Self::Object>,
+            SemanticValue<'source, Self::Object>,
+        ) -> Result<bool, PersistentMapRejection>,
+    {
+        for pair in 0..pair_count {
+            let value_index = pair
+                .checked_add(pair_count)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            if !visit(
+                pair,
+                self.object_field_value(object, pair)?,
+                self.object_field_value(object, value_index)?,
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Borrow an original Store HAMT when this source has one for the map.
     /// Other source adapters retain their existing flat semantic projection.
     fn map_hash_node(
@@ -2564,6 +2596,22 @@ where
         index: usize,
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
         Source::object_field_value(self, object, index)
+    }
+
+    fn visit_map_pairs<'source, Visit>(
+        &'source self,
+        object: Self::Object,
+        pair_count: usize,
+        visit: &mut Visit,
+    ) -> Result<bool, PersistentMapRejection>
+    where
+        Visit: FnMut(
+            usize,
+            SemanticValue<'source, Self::Object>,
+            SemanticValue<'source, Self::Object>,
+        ) -> Result<bool, PersistentMapRejection>,
+    {
+        Source::visit_map_pairs(*self, object, pair_count, visit)
     }
 
     fn map_hash_node(
@@ -5430,6 +5478,7 @@ enum HashMemo {
 
 enum HashTask<Object> {
     Object(Object),
+    Digest(u64),
     Field {
         object: Object,
         index: usize,
@@ -5659,12 +5708,19 @@ where
                 });
                 match object_header {
                     SemanticObjectHeader::Map { pair_count, .. } => {
-                        for index in (0..pair_count).rev() {
-                            scratch.tasks.push(HashTask::Field {
-                                object,
-                                index: pair_count + index,
-                            });
-                            scratch.tasks.push(HashTask::Field { object, index });
+                        if !source.visit_map_pairs(object, pair_count, &mut |_, key, value| {
+                            for value in [value, key] {
+                                let task = match value {
+                                    SemanticValue::Scalar(scalar) => {
+                                        HashTask::Digest(hash_scalar(routing, &scalar, &mut work)?)
+                                    }
+                                    SemanticValue::Object(object) => HashTask::Object(object),
+                                };
+                                scratch.tasks.push(task);
+                            }
+                            Ok(true)
+                        })? {
+                            return Err(PersistentMapRejection::InvalidFragmentProjection);
                         }
                     }
                     _ => scratch.tasks.extend(
@@ -5673,6 +5729,10 @@ where
                             .map(|index| HashTask::Field { object, index }),
                     ),
                 }
+            }
+            HashTask::Digest(digest) => {
+                scratch.reserve_digests(1)?;
+                scratch.digests.push(digest);
             }
             HashTask::Field { object, index } => match source.object_field_value(object, index)? {
                 SemanticValue::Scalar(scalar) => {
@@ -11266,12 +11326,25 @@ impl PersistentSemanticWorkspace {
                     });
                     match object_header {
                         SemanticObjectHeader::Map { pair_count, .. } => {
-                            for index in (0..pair_count).rev() {
-                                tasks.push(HashTask::Field {
-                                    object,
-                                    index: pair_count + index,
-                                });
-                                tasks.push(HashTask::Field { object, index });
+                            if !source.visit_map_pairs(
+                                object,
+                                pair_count,
+                                &mut |_, key, value| {
+                                    for value in [value, key] {
+                                        let task = match value {
+                                            SemanticValue::Scalar(scalar) => HashTask::Digest(
+                                                hash_scalar(routing, &scalar, &mut work)?,
+                                            ),
+                                            SemanticValue::Object(object) => {
+                                                HashTask::Object(object)
+                                            }
+                                        };
+                                        tasks.push(task);
+                                    }
+                                    Ok(true)
+                                },
+                            )? {
+                                return Err(PersistentMapRejection::InvalidFragmentProjection);
                             }
                         }
                         _ => {
@@ -11288,6 +11361,16 @@ impl PersistentSemanticWorkspace {
                         .field_visits
                         .checked_add(usize_u64(arity)?)
                         .ok_or(PersistentMapRejection::CounterOverflow)?;
+                }
+                HashTask::Digest(digest) => {
+                    Self::reserve_vec(
+                        digests,
+                        1,
+                        allow_growth,
+                        "prepared semantic hash digests",
+                        None,
+                    )?;
+                    digests.push(digest);
                 }
                 HashTask::Field { object, index } => {
                     match source.object_field_value(object, index)? {

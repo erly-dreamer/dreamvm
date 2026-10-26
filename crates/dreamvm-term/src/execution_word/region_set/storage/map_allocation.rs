@@ -419,7 +419,7 @@ pub(super) struct DirectHamtPairCursor {
 ///
 /// Bitmap ordinals fit in one byte. The last ordinal may select a member of a
 /// full-hash collision tuple, so it keeps the map's native index width.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct DirectHamtLeafCheckpoint {
     path: [u8; 17],
     depth: u8,
