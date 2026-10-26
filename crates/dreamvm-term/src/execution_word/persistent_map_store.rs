@@ -3727,7 +3727,13 @@ where
             .maps
             .get(map)
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        Ok((resolved.shape() == FragmentObjectShape::HamtMap).then_some(resolved))
+        let order = self
+            .plan
+            .order(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        Ok((resolved.shape() == FragmentObjectShape::HamtMap
+            && order.pair_count > PERSISTENT_FLAT_MAP_LIMIT)
+            .then_some(resolved))
     }
 
     fn new(
@@ -4565,7 +4571,13 @@ impl<'source> PreparedSemanticSource<'source> {
             .maps
             .get(map)
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        Ok((resolved.shape() == FragmentObjectShape::HamtMap).then_some((owner, resolved)))
+        let order = self
+            .fragment_plan(owner)?
+            .order(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        Ok((resolved.shape() == FragmentObjectShape::HamtMap
+            && order.pair_count > PERSISTENT_FLAT_MAP_LIMIT)
+            .then_some((owner, resolved)))
     }
 
     fn fragment_edge(

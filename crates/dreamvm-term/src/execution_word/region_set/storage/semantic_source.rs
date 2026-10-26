@@ -2461,13 +2461,15 @@ impl<'source> ExactMapKeySemanticSource for SocketMessageSource<'source> {
             SocketMessageObject::Persistent(SocketPersistentObject::Fragment {
                 root,
                 resolved,
-            }) if resolved.shape() == FragmentObjectShape::HamtMap => Ok(Some(fragment_hash_node(
-                object,
-                socket_persistent_fragment_backing(root)?,
-                resolved,
-                [0; 16],
-                0,
-            )?)),
+            }) if resolved.shape() == FragmentObjectShape::HamtMap => {
+                let backing = socket_persistent_fragment_backing(root)?;
+                if backing.structural_map_projection(resolved)?.pair_count() <= 32 {
+                    return Ok(None);
+                }
+                Ok(Some(fragment_hash_node(
+                    object, backing, resolved, [0; 16], 0,
+                )?))
+            }
             SocketMessageObject::Persistent(_) => Ok(None),
         }
     }
