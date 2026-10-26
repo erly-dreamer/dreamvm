@@ -7187,7 +7187,6 @@ impl ResidentStore {
     }
 
     /// Earliest absolute retry deadline retained by the owner-exit index.
-    #[cfg(any(feature = "beam", test))]
     pub(crate) fn pending_owner_exit_earliest_deadline(&self) -> Option<u64> {
         self.pending_owner_exit
             .order
