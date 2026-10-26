@@ -56,8 +56,46 @@ impl PreparedLexicalSemanticRelation {
 }
 
 impl PreparedLexicalSemanticWorkspace {
+    fn current_hash_resident_entry(
+        &self,
+    ) -> Option<(
+        ResidentMapHashNode<PreparedLexicalSemanticObjectLocus>,
+        usize,
+        OtpHashEntryRole,
+    )> {
+        let entry = |location: &OtpHashValueLocation<_, _>| match location {
+            OtpHashValueLocation::ResidentEntry { node, index, role }
+                if matches!(
+                    node.object(),
+                    PreparedLexicalSemanticObjectLocus::RootedResident(_)
+                ) =>
+            {
+                Some((*node, *index, *role))
+            }
+            _ => None,
+        };
+        match self.hash_tasks.last()? {
+            OtpHashTask::RootValue(location) | OtpHashTask::Value(location) => entry(location),
+            OtpHashTask::ConsPair { head, tail, .. } => entry(head).or_else(|| entry(tail)),
+            _ => None,
+        }
+    }
+
     fn pending_hash_locus(&self) -> Option<PreparedLexicalSemanticValueLocus> {
         let task = self.hash_tasks.last()?;
+        if let Some((node, index, role)) = self.current_hash_resident_entry() {
+            let admission = self.hash_entry_admission.filter(|admission| {
+                admission.node == node && admission.index == index && admission.role == role
+            })?;
+            let field = match role {
+                OtpHashEntryRole::Key => admission.ordinal,
+                OtpHashEntryRole::Value => admission.ordinal.checked_add(admission.pair_count)?,
+            };
+            return Some(PreparedLexicalSemanticValueLocus::Child {
+                object: node.object(),
+                index: field,
+            });
+        }
         let source = |location: &OtpHashValueLocation<_, _>| match location {
             OtpHashValueLocation::Source(locus) => Some(*locus),
             _ => None,
@@ -105,6 +143,43 @@ impl PreparedLexicalSemanticWorkspace {
         }
     }
 
+    pub(super) fn pending_hash_resident_entry(
+        &self,
+    ) -> Option<(
+        ResidentMapHashNode<PreparedLexicalSemanticObjectLocus>,
+        usize,
+        OtpHashEntryRole,
+    )> {
+        let (node, index, role) = self.current_hash_resident_entry()?;
+        if self.hash_entry_admission.is_some_and(|admission| {
+            admission.node == node && admission.index == index && admission.role == role
+        }) {
+            return None;
+        }
+        Some((node, index, role))
+    }
+
+    pub(super) fn admit_hash_resident_entry(
+        &mut self,
+        node: ResidentMapHashNode<PreparedLexicalSemanticObjectLocus>,
+        index: usize,
+        role: OtpHashEntryRole,
+        ordinal: usize,
+        pair_count: usize,
+    ) -> bool {
+        if self.current_hash_resident_entry() != Some((node, index, role)) {
+            return false;
+        }
+        self.hash_entry_admission = Some(PreparedLexicalHashEntryAdmission {
+            node,
+            index,
+            ordinal,
+            pair_count,
+            role,
+        });
+        true
+    }
+
     /// Create empty reusable scratch without allocating.
     pub fn new() -> Self {
         Self {
@@ -117,6 +192,7 @@ impl PreparedLexicalSemanticWorkspace {
             hash_tasks: Vec::new(),
             hash_seen: HashMap::new(),
             hash_stream: OtpHashStream::default(),
+            hash_entry_admission: None,
             scalar_cursor: None,
             pending_pair_capacity: None,
             pending_hash_capacity: None,
@@ -133,6 +209,7 @@ impl PreparedLexicalSemanticWorkspace {
         self.hash_tasks.clear();
         self.hash_seen.clear();
         self.hash_stream = OtpHashStream::default();
+        self.hash_entry_admission = None;
         self.scalar_cursor = None;
         self.pending_pair_capacity = None;
         self.pending_hash_capacity = None;
@@ -147,6 +224,7 @@ impl PreparedLexicalSemanticWorkspace {
             && self.pair_seen.is_empty()
             && self.hash_tasks.is_empty()
             && self.hash_seen.is_empty()
+            && self.hash_entry_admission.is_none()
             && self.scalar_cursor.is_none()
             && self.pending_pair_capacity.is_none()
             && self.pending_hash_capacity.is_none()
@@ -297,6 +375,44 @@ impl PreparedLexicalSemanticWorkspace {
         replacement: PreparedLexicalSemanticValueLocus,
     ) -> bool {
         if task == PreparedMapUpdateResidentSemanticTaskSide::HashValue {
+            if let Some(admission) = self.hash_entry_admission
+                && admission.node.object()
+                    == PreparedLexicalSemanticObjectLocus::RootedResident(parent_role)
+                && Some(field)
+                    == match admission.role {
+                        OtpHashEntryRole::Key => Some(admission.ordinal),
+                        OtpHashEntryRole::Value => {
+                            admission.ordinal.checked_add(admission.pair_count)
+                        }
+                    }
+            {
+                let replace_entry = |location: &mut OtpHashValueLocation<_, _>| {
+                    if matches!(location, OtpHashValueLocation::ResidentEntry {
+                        node, index, role,
+                    } if *node == admission.node
+                        && *index == admission.index
+                        && *role == admission.role)
+                    {
+                        *location = OtpHashValueLocation::Source(replacement);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let rebound = match self.hash_tasks.last_mut() {
+                    Some(OtpHashTask::RootValue(location) | OtpHashTask::Value(location)) => {
+                        replace_entry(location)
+                    }
+                    Some(OtpHashTask::ConsPair { head, tail, .. }) => {
+                        replace_entry(head) || replace_entry(tail)
+                    }
+                    _ => false,
+                };
+                if rebound {
+                    self.hash_entry_admission = None;
+                }
+                return rebound;
+            }
             let expected = PreparedLexicalSemanticValueLocus::Child {
                 object: PreparedLexicalSemanticObjectLocus::RootedResident(parent_role),
                 index: field,
@@ -1416,6 +1532,25 @@ impl ExactMapKeySemanticSource for PreparedLexicalSemanticSource<'_> {
                 }
             }
             (Self::RootedResident(source), _) => source.resident_map_hash_child(node, index),
+            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+        }
+    }
+
+    fn resident_map_hash_child_kind(
+        &self,
+        node: ResidentMapHashNode<Self::Object>,
+        index: usize,
+    ) -> Result<ResidentMapHashChildKind<Self::Object>, PersistentMapRejection> {
+        match (self, node.object()) {
+            (Self::RootedResident(source), _) => source.resident_map_hash_child_kind(node, index),
+            (Self::Resident(source), PreparedLexicalSemanticObjectLocus::Resident(object)) => Ok(
+                match source.resident_map_hash_child(node.map_object(|_| object), index)? {
+                    ResidentMapHashChild::Node(child) => ResidentMapHashChildKind::Node(
+                        child.map_object(PreparedLexicalSemanticObjectLocus::Resident),
+                    ),
+                    ResidentMapHashChild::Entry { .. } => ResidentMapHashChildKind::Entry,
+                },
+            ),
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }

@@ -2478,6 +2478,17 @@ pub(super) trait ExactMapKeySemanticSource {
         Err(PersistentMapRejection::InvalidFragmentProjection)
     }
 
+    fn resident_map_hash_child_kind(
+        &self,
+        node: ResidentMapHashNode<Self::Object>,
+        index: usize,
+    ) -> Result<ResidentMapHashChildKind<Self::Object>, PersistentMapRejection> {
+        Ok(match self.resident_map_hash_child(node, index)? {
+            ResidentMapHashChild::Node(child) => ResidentMapHashChildKind::Node(child),
+            ResidentMapHashChild::Entry { .. } => ResidentMapHashChildKind::Entry,
+        })
+    }
+
     fn map_hash_entry_value<'borrow>(
         &'borrow self,
         _root: &'borrow PersistentRoot,
@@ -2517,8 +2528,7 @@ pub(super) trait ExactMapKeySemanticSource {
 /// A synchronous source-qualified position in one resident Hamt. The path is
 /// rederived from the original public map object at every child read; it never
 /// retains private words or a process coordinate across a yielding operation.
-#[derive(Clone, Copy)]
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ResidentMapHashNode<Object> {
     object: Object,
     path: [u8; 16],
@@ -2584,6 +2594,13 @@ pub(super) enum ResidentMapHashChild<'source, Object> {
         key: SemanticValue<'source, Object>,
         value: SemanticValue<'source, Object>,
     },
+}
+
+/// A HAMT edge shape inspected before a deferred entry value needs its
+/// source role. This carries no child value across a lexical yield.
+pub(super) enum ResidentMapHashChildKind<Object> {
+    Node(ResidentMapHashNode<Object>),
+    Entry,
 }
 
 impl<Source> ExactMapKeySemanticSource for &Source
@@ -2660,6 +2677,14 @@ where
         index: usize,
     ) -> Result<ResidentMapHashChild<'borrow, Self::Object>, PersistentMapRejection> {
         Source::resident_map_hash_child(self, node, index)
+    }
+
+    fn resident_map_hash_child_kind(
+        &self,
+        node: ResidentMapHashNode<Self::Object>,
+        index: usize,
+    ) -> Result<ResidentMapHashChildKind<Self::Object>, PersistentMapRejection> {
+        Source::resident_map_hash_child_kind(self, node, index)
     }
 
     fn map_hash_entry_value<'borrow>(
@@ -9192,6 +9217,30 @@ impl PersistentSemanticForest {
     ) -> Result<SemanticValue<'_, PreparedSemanticObject>, PersistentMapRejection> {
         self.source_for(index)?
             .object_field_value_borrowed(object, field)
+    }
+
+    pub(super) fn map_hash_node_at(
+        &self,
+        root: usize,
+        object: PreparedSemanticObject,
+    ) -> Result<Option<OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>>, PersistentMapRejection>
+    {
+        let source = self.source_for(root)?;
+        Ok(source
+            .borrowed_map_store(object)?
+            .and_then(PersistentMapStore::semantic_hash_root_node))
+    }
+
+    pub(super) fn map_hash_entry_at(
+        &self,
+        root: usize,
+        object: PreparedSemanticObject,
+        path: OtpMapHashPath,
+        index: usize,
+        role: OtpHashEntryRole,
+    ) -> Result<SemanticValue<'_, PreparedSemanticObject>, PersistentMapRejection> {
+        self.source_for(root)?
+            .map_hash_entry_at_borrowed(object, path, index, role)
     }
 
     pub(super) fn object_loader_field_value_at(

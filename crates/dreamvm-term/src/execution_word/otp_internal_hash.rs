@@ -23,10 +23,10 @@ use super::fragment_lifecycle::{
 };
 use super::persistent_map::PersistentRoot;
 use super::persistent_map_store::{
-    ExactMapKeySemanticSource, PersistentMapRejection, ResidentMapHashChild, ResidentMapHashNode,
-    SemanticBinary, SemanticCanonicalIdentity, SemanticLocalIdentity, SemanticObjectHeader,
-    SemanticScalar, SemanticValue, SemanticWorkspaceBudget, reserve_semantic_table_with_budget,
-    reserve_semantic_vec_with_budget,
+    ExactMapKeySemanticSource, PersistentMapRejection, ResidentMapHashChild,
+    ResidentMapHashChildKind, ResidentMapHashNode, SemanticBinary, SemanticCanonicalIdentity,
+    SemanticLocalIdentity, SemanticObjectHeader, SemanticScalar, SemanticValue,
+    SemanticWorkspaceBudget, reserve_semantic_table_with_budget, reserve_semantic_vec_with_budget,
 };
 
 /// A checked route into one immutable Store's actual HAMT. The map object
@@ -73,8 +73,7 @@ impl OtpMapHashPath {
     }
 }
 
-#[derive(Clone, Copy)]
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OtpHashEntryRole {
     Key,
     Value,
@@ -858,14 +857,14 @@ where
     if next >= node.child_count() {
         return Ok(());
     }
-    match (node.tag(), source.resident_map_hash_child(node, next)?) {
-        (OtpHamtHashNodeTag::Collision { .. }, ResidentMapHashChild::Entry { .. }) => {
+    match (node.tag(), source.resident_map_hash_child_kind(node, next)?) {
+        (OtpHamtHashNodeTag::Collision { .. }, ResidentMapHashChildKind::Entry) => {
             if next + 1 < node.child_count() {
                 stream.hasher.mix_alpha(IHASH_TYPE_ARRAY_ELEMENT);
             }
             tasks.push(OtpHashTask::ResidentCollisionEntry { node, index: next });
         }
-        (_, ResidentMapHashChild::Entry { .. }) => {
+        (_, ResidentMapHashChildKind::Entry) => {
             otp_stream_push_location(
                 source,
                 root_override,
@@ -883,7 +882,7 @@ where
                 otp_resident_entry_location(node, next, OtpHashEntryRole::Key),
             )?;
         }
-        (_, ResidentMapHashChild::Node(child)) => tasks.push(OtpHashTask::ResidentChild {
+        (_, ResidentMapHashChildKind::Node(child)) => tasks.push(OtpHashTask::ResidentChild {
             node: child,
             next: 0,
         }),
@@ -1916,6 +1915,19 @@ pub(crate) fn otp_mix_non_immediate_scalar(
         }
         _ => Err(PersistentMapRejection::InvalidFragmentProjection),
     }
+}
+
+/// Hash a scalar under the same OTP state used by the resumable term stream.
+/// The caller owns any work or byte admission for variable-width scalars.
+pub(crate) fn otp_internal_hash_scalar(
+    scalar: &SemanticScalar<'_>,
+) -> Result<u64, PersistentMapRejection> {
+    if is_immediate_scalar(scalar) {
+        return Ok(otp_ihash_mix64(otp_immediate_word(scalar)?));
+    }
+    let mut hasher = OtpInternalHasher::new(0);
+    otp_mix_non_immediate_scalar(&mut hasher, scalar)?;
+    Ok(hasher.finish())
 }
 
 #[cfg(test)]

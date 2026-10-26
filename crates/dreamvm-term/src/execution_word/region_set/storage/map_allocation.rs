@@ -427,6 +427,12 @@ pub(super) struct DirectHamtLeafCheckpoint {
 }
 
 impl DirectHamtLeafCheckpoint {
+    pub(super) fn matches_hash_entry(self, path: [u8; 16], depth: u8, index: usize) -> bool {
+        self.depth == depth
+            && self.leaf_ordinal == index
+            && self.path[..usize::from(depth)] == path[..usize::from(depth)]
+    }
+
     pub(super) fn with_member(self, member: usize) -> Self {
         Self {
             leaf_ordinal: member,

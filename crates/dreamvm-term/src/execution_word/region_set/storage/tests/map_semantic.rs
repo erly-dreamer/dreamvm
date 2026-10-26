@@ -2994,12 +2994,14 @@ fn map_update_rooted_hash_streams_one_hybrid_overlay_transactionally() {
             value_role: None,
         }
     ));
+    // OTP pushes the value before the key, so the retained bank admits
+    // the value role first while preserving both exact overlay children.
     assert!(matches!(
         schedule.entries[1],
         PreparedMapUpdateHybridScheduleEntry {
             checkpoint: PreparedMapUpdateHybridEntryCheckpoint::Overlay(_),
-            key_role: Some(1),
-            value_role: Some(2),
+            key_role: Some(2),
+            value_role: Some(1),
         }
     ));
     owner

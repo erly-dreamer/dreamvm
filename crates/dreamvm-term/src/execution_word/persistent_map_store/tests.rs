@@ -23,6 +23,44 @@ use super::super::{
 };
 use super::*;
 
+#[test]
+fn nested_store_hash_order_matches_published_forest() {
+    let domains = TestDomains::new();
+    let store = Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(2), small(20)), (small(1), small(10))],
+        )
+        .unwrap(),
+    );
+    let root = PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(
+        Arc::clone(&store),
+    ));
+    let mut ordinary = PersistentSemanticWorkspace::default();
+    ordinary.prepare_nested_maps(&[&root], None).unwrap();
+    let ordinary_order = ordinary.nested_order_indices.clone();
+    let budget = SemanticWorkspaceBudget::new(usize::MAX);
+    let mut budgeted = PersistentSemanticWorkspace::default();
+    budgeted
+        .prepare_nested_maps(&[&root], Some(&budget))
+        .unwrap();
+    assert_eq!(ordinary_order, budgeted.nested_order_indices);
+
+    let forest = PersistentSemanticForest::from_store(store).unwrap();
+    let SemanticValue::Object(object) = forest.root_value_at(0).unwrap() else {
+        panic!("published nested map root");
+    };
+    let fields = (0..4)
+        .map(
+            |index| match forest.object_field_value_at(0, object, index).unwrap() {
+                SemanticValue::Scalar(SemanticScalar::Small(value)) => value.value(),
+                _ => panic!("small published map field"),
+            },
+        )
+        .collect::<Vec<_>>();
+    assert_eq!(fields, vec![1, 2, 10, 20], "order={ordinary_order:?}");
+}
+
 enum IndependentNode {
     Small(i64),
     BigInt(NumBigInt),

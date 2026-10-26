@@ -236,7 +236,9 @@ use super::super::fragment_lifecycle::{
 };
 #[cfg(test)]
 use super::super::otp_internal_hash::OtpHashValueLocation;
-use super::super::otp_internal_hash::{OtpHashStream, OtpHashTask, OtpHashVisit};
+use super::super::otp_internal_hash::{
+    OtpHashEntryRole, OtpHashStream, OtpHashTask, OtpHashVisit, otp_internal_hash_scalar,
+};
 use super::super::otp_internal_hash_source;
 use super::super::persistent_map::{
     PersistentMapPairRoot, PersistentRoot, PersistentTermValueSource, PortableImmediate,
@@ -252,19 +254,19 @@ use super::super::persistent_map_store::{
     PersistentMapSnapshotSelection, PersistentMapStore, PersistentMapUpdateQueryRoute,
     PersistentNestedStoreEdge, PersistentSemanticForest, PersistentSemanticPlan,
     PersistentSemanticPlanBindingSession, PreparedSemanticObject, PreparedSemanticOperation,
-    ReachableSemanticBindingFamily, ReachableSemanticBindingNeed, SemanticBinary,
-    SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality, SemanticLocalIdentity,
-    SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
-    SocketPersistentObject, compare_scalars, hash_scalar, lexical_atom_map_scalar,
-    lexical_binary_bit_len, lexical_bounded_map_field, lexical_bounded_persistent_root,
-    lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument,
-    lexical_is_tagged_tuple, lexical_otp_utf_sizing_role, lexical_project_iodata,
-    lexical_project_persistent_iodata, lexical_socket_address, lexical_socket_controls,
-    lexical_socket_iov_prefix, lexical_visit_persistent_list, lexical_visit_projected_list,
-    scalar_equal_with, scalar_rank, semantic_compare_prepared_operation,
-    semantic_container_copy_words, semantic_hash_prepared_operation,
-    semantic_scalar_flat_copy_words, socket_persistent_field, socket_persistent_header,
-    socket_persistent_native_field, socket_persistent_root_value,
+    ReachableSemanticBindingFamily, ReachableSemanticBindingNeed, ResidentMapHashChild,
+    ResidentMapHashChildKind, ResidentMapHashNode, SemanticBinary, SemanticBinarySource,
+    SemanticCanonicalIdentity, SemanticEquality, SemanticLocalIdentity, SemanticObjectHeader,
+    SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork, SocketPersistentObject,
+    compare_scalars, hash_scalar, lexical_atom_map_scalar, lexical_binary_bit_len,
+    lexical_bounded_map_field, lexical_bounded_persistent_root, lexical_callable_arity,
+    lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument, lexical_is_tagged_tuple,
+    lexical_otp_utf_sizing_role, lexical_project_iodata, lexical_project_persistent_iodata,
+    lexical_socket_address, lexical_socket_controls, lexical_socket_iov_prefix,
+    lexical_visit_persistent_list, lexical_visit_projected_list, scalar_equal_with, scalar_rank,
+    semantic_compare_prepared_operation, semantic_container_copy_words,
+    semantic_hash_prepared_operation, semantic_scalar_flat_copy_words, socket_persistent_field,
+    socket_persistent_header, socket_persistent_native_field, socket_persistent_root_value,
 };
 #[cfg(test)]
 use super::super::persistent_map_store::{
@@ -4630,6 +4632,7 @@ pub struct PreparedLexicalSemanticWorkspaceIn<C: PinCustody> {
         Vec<OtpHashTask<PreparedLexicalSemanticObjectLocus, PreparedLexicalSemanticValueLocus>>,
     hash_seen: HashMap<PreparedLexicalSemanticObjectLocus, OtpHashVisit>,
     hash_stream: OtpHashStream,
+    hash_entry_admission: Option<PreparedLexicalHashEntryAdmission>,
     scalar_cursor: Option<PreparedLexicalSemanticScalarCursor>,
     pending_pair_capacity: Option<(usize, usize)>,
     pending_hash_capacity: Option<(usize, usize)>,
@@ -6054,6 +6057,17 @@ type PreparedHybridBaseChild = (
     PreparedSemanticObject,
     usize,
 );
+
+/// Current physical HAMT leaf admitted by the existing representation
+/// snapshot. The node route and ordinal are source-free across collection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreparedLexicalHashEntryAdmission {
+    node: ResidentMapHashNode<PreparedLexicalSemanticObjectLocus>,
+    index: usize,
+    ordinal: usize,
+    pair_count: usize,
+    role: OtpHashEntryRole,
+}
 
 /// One lexical item lent by a bounded resident-list walk.
 #[doc(hidden)]

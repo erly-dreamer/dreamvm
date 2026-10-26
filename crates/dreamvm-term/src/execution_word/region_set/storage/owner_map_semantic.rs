@@ -1066,16 +1066,15 @@ impl RegionSetOwner {
                         work_charged: 1,
                     }
                 })?;
-                let hash = hash_scalar(&FixedMapKeyState, &scalar, &mut SemanticWork::default())
-                    .map_err(|rejection| {
-                        workspace.clear();
-                        PreparedMapUpdateCandidateSemanticFailure {
-                            rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
-                                map_lexical_semantic_rejection(rejection),
-                            ),
-                            work_charged: 1,
-                        }
-                    })?;
+                let hash = otp_internal_hash_scalar(&scalar).map_err(|rejection| {
+                    workspace.clear();
+                    PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                            map_lexical_semantic_rejection(rejection),
+                        ),
+                        work_charged: 1,
+                    }
+                })?;
                 return Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyHash {
                     work_charged: 1,
                     hash,
