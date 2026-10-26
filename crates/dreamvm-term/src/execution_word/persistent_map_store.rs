@@ -4246,9 +4246,9 @@ where
     }
 }
 
-enum FragmentSemanticValidationTask<'source> {
-    Value(SemanticValue<'source, FragmentPlanObject>),
-    Finish(FragmentPlanObject),
+enum SemanticValidationTask<'source, Object> {
+    Value(SemanticValue<'source, Object>),
+    Finish(Object),
 }
 
 fn validate_fragment_semantic_roots<'source, Owner>(
@@ -4258,6 +4258,29 @@ fn validate_fragment_semantic_roots<'source, Owner>(
 ) -> Result<SemanticWork, PersistentMapRejection>
 where
     Owner: FragmentSemanticOwner,
+{
+    validate_semantic_values(
+        source,
+        roots
+            .iter()
+            .copied()
+            .map(|root| source.value_for_root(FragmentPlanRoot::Object(root))),
+        budget,
+    )
+}
+
+/// Validate each source-qualified object once. A value check does not need to
+/// replay every shared occurrence through the routing mixer.
+fn validate_semantic_values<'source, Source>(
+    source: &'source Source,
+    roots: impl ExactSizeIterator
+    + DoubleEndedIterator<
+        Item = Result<SemanticValue<'source, Source::Object>, PersistentMapRejection>,
+    >,
+    budget: Option<&SemanticWorkspaceBudget>,
+) -> Result<SemanticWork, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
 {
     let mut validation_scratch = budget.map(SemanticWorkspaceBudget::scratch);
     let mut tasks = Vec::new();
@@ -4275,27 +4298,25 @@ where
             "Fragment map semantic validation tasks",
         )?,
     }
-    for &root in roots.iter().rev() {
-        tasks.push(FragmentSemanticValidationTask::Value(
-            source.value_for_root(FragmentPlanRoot::Object(root))?,
-        ));
+    for root in roots.rev() {
+        tasks.push(SemanticValidationTask::Value(root?));
     }
-    let mut seen = SemanticTable::<FragmentPlanObject, EqualityVisit>::default();
+    let mut seen = SemanticTable::<Source::Object, EqualityVisit>::default();
     let mut task_peak = tasks.len();
     let mut seen_peak = 0_usize;
     let mut work = SemanticWork::default();
     while let Some(task) = tasks.pop() {
         match task {
-            FragmentSemanticValidationTask::Finish(object) => {
+            SemanticValidationTask::Finish(object) => {
                 seen.insert(object, EqualityVisit::Done);
             }
-            FragmentSemanticValidationTask::Value(SemanticValue::Scalar(_)) => {
+            SemanticValidationTask::Value(SemanticValue::Scalar(_)) => {
                 work.exact_comparisons = work
                     .exact_comparisons
                     .checked_add(1)
                     .ok_or(PersistentMapRejection::CounterOverflow)?;
             }
-            FragmentSemanticValidationTask::Value(SemanticValue::Object(object)) => {
+            SemanticValidationTask::Value(SemanticValue::Object(object)) => {
                 work.exact_comparisons = work
                     .exact_comparisons
                     .checked_add(1)
@@ -4340,9 +4361,9 @@ where
                         "Fragment map semantic validation tasks",
                     )?,
                 }
-                tasks.push(FragmentSemanticValidationTask::Finish(object));
+                tasks.push(SemanticValidationTask::Finish(object));
                 for index in (0..field_count).rev() {
-                    tasks.push(FragmentSemanticValidationTask::Value(
+                    tasks.push(SemanticValidationTask::Value(
                         source.object_field_value(object, index)?,
                     ));
                 }
@@ -4365,11 +4386,11 @@ where
     work.equality_seen_capacity = usize_u64(seen.capacity())?;
     work.scratch_peak_known_payload_bytes = payload_bytes(
         tasks.capacity(),
-        size_of::<FragmentSemanticValidationTask<'_>>(),
+        size_of::<SemanticValidationTask<'_, Source::Object>>(),
     )?
     .checked_add(payload_bytes(
         seen.capacity(),
-        size_of::<(FragmentPlanObject, EqualityVisit)>(),
+        size_of::<(Source::Object, EqualityVisit)>(),
     )?)
     .ok_or(PersistentMapRejection::CounterOverflow)?;
     work.hash_table_bucket_layout_unavailable = true;
@@ -9534,17 +9555,12 @@ impl PersistentSemanticWorkspace {
             let source = prepared.prepared_source(root)?;
             let value = source.root_value()?;
             // The joined Binary view already qualifies the immutable owner,
-            // manifest and visible window. A value needs no routing digest.
+            // manifest and visible window. Other values need a bounded graph
+            // validation, not a routing digest that repeats shared DAG arms.
             let work = match value {
                 SemanticValue::Scalar(SemanticScalar::Binary(_)) => SemanticWork::default(),
                 value => {
-                    exact_semantic_value_hash_using_budget(
-                        &FixedMapKeyState,
-                        &source,
-                        value,
-                        budget,
-                    )?
-                    .1
+                    validate_semantic_values(&source, core::iter::once(Ok(value)), Some(budget))?
                 }
             };
             prepared.record(work)?;

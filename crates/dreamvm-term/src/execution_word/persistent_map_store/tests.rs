@@ -7215,7 +7215,11 @@ fn semantic_scratch_reports_deep_and_dag_capacity_without_rss_claims() {
     let routing = FixedMapKeyState;
     let (_, hash_work) = semantic_hash(&routing, &deep_left).unwrap();
     assert_eq!(hash_work.object_visits, 2_048);
-    assert!(hash_work.task_peak_len >= 2_048);
+    assert!(hash_work.task_peak_len > 0);
+    assert!(
+        hash_work.task_peak_len < 2_048,
+        "cons tails stream through a bounded task stack"
+    );
     assert!(hash_work.memo_peak_len >= 2_048);
     assert!(hash_work.task_capacity >= hash_work.task_peak_len);
     assert!(hash_work.memo_capacity >= hash_work.memo_peak_len);
@@ -10866,22 +10870,29 @@ fn point_binary_validation_retains_preparation_budgets_and_fallback_work() {
             1024,
             MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
         ] {
-            let mut hashed = PersistentSemanticWorkspace::default();
-            let expected = hashed
-                .hash_root_with_operation_limit(&FixedMapKeyState, root, limit)
-                .map(|_| ());
             let mut validated = PersistentSemanticWorkspace::default();
-            let observed = validated.validate_point_value(root, limit);
-            assert_eq!(
-                observed, expected,
-                "the preparation refusal is unchanged at {limit}"
-            );
-            if observed.is_ok() {
-                let mut expected_work = hashed.work();
-                if std::ptr::eq(root, &inline) || std::ptr::eq(root, &leased) {
-                    expected_work.mixer_finishes -= 1;
+            match validated.validate_point_value(root, limit) {
+                Ok(()) => {
+                    let work = validated.work();
+                    assert_eq!(work.mixer_finishes, 0, "value validation does not hash");
+                    assert!(work.equality_stack_capacity >= work.equality_stack_peak_len);
+                    assert!(work.equality_seen_capacity >= work.equality_seen_peak_len);
+                    assert!(work.scratch_peak_known_payload_bytes <= limit as u64);
+                    if std::ptr::eq(root, &compound) {
+                        assert!(work.object_visits >= 1);
+                        assert!(work.field_visits >= 6);
+                    }
                 }
-                assert_eq!(validated.work(), expected_work);
+                Err(PersistentMapRejection::SemanticWorkspaceLimit {
+                    required_known_payload_bytes,
+                    configured_known_payload_bytes,
+                    ..
+                }) => {
+                    assert_eq!(configured_known_payload_bytes, limit);
+                    assert!(required_known_payload_bytes > limit);
+                    assert_ne!(limit, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES);
+                }
+                Err(other) => panic!("valid value validation rejected: {other:?}"),
             }
         }
     }
