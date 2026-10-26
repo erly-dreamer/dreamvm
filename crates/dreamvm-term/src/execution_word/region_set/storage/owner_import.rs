@@ -3704,7 +3704,11 @@ impl RegionSetOwner {
                             .map_err(map_fragment_build_rejection)?,
                     )),
                     ColdDescriptorSlot {
-                        generation: DescriptorSlotGeneration::INITIAL,
+                        generation: source
+                            .core
+                            .cold
+                            .get(record_plan.index)
+                            .map_or(DescriptorSlotGeneration::INITIAL, |slot| slot.generation),
                         age: HeapObjectAge::Fresh,
                         placement: HeapObjectPlacement::Heap,
                     },

@@ -413,9 +413,11 @@ checked field roles distinguish public values from private HAMT links. One
 source-qualified copy cohort imports the matching edges, and its new Fragment extent is
 prepared and attached to the same Message carrier before the owner swap. The
 carrier receipt keeps each appended hfrag boundary and exact cold-slot
-generation, including reused lower slot indices. GC-need charges those
-components in order and stops at the first matching component. Combined
-mailbox, collector-adapter and runtime qualification remains required before
+generation. Tail preparation reads the admitted generation from a reused
+slot before minting that receipt; only fresh slots use the initial generation.
+GC-need charges those components in order and stops at the first matching
+component. Combined mailbox, collector-adapter and runtime qualification remains
+required before
 this selected area release is accepted as complete.
 An unread Fragment with a retained cold HAMT token can still reference an
 older resident MapOrigin. The typed allocation walk follows that token without

@@ -2012,7 +2012,11 @@ impl RegionSetOwner {
                 };
                 next_record_index += 1;
                 let slot = ColdDescriptorSlot {
-                    generation: DescriptorSlotGeneration::INITIAL,
+                    generation: source
+                        .core
+                        .cold
+                        .get(typed_plan.index)
+                        .map_or(DescriptorSlotGeneration::INITIAL, |slot| slot.generation),
                     age: HeapObjectAge::Fresh,
                     placement: HeapObjectPlacement::Heap,
                 };
@@ -2480,7 +2484,11 @@ impl RegionSetOwner {
             index: slot_index,
         };
         let slot = ColdDescriptorSlot {
-            generation: DescriptorSlotGeneration::INITIAL,
+            generation: source
+                .core
+                .cold
+                .get(slot_index)
+                .map_or(DescriptorSlotGeneration::INITIAL, |slot| slot.generation),
             age: HeapObjectAge::Fresh,
             placement: HeapObjectPlacement::Heap,
         };

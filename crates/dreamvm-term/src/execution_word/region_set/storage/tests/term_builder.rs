@@ -214,6 +214,121 @@ fn four_word_owner(domain: &Domain) -> RegionSetOwner {
 }
 
 #[test]
+fn incoming_fragment_receipt_uses_reused_cold_generation_through_collection() {
+    let domain = Domain::new();
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(2, 128, DirectStartShape::Cons),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: vec![Some(float(1.0))].into_boxed_slice(),
+            hamt_descriptors: Box::new([]),
+            descriptor_capacity: 2,
+        },
+    )
+    .unwrap();
+    let retained = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+        .unwrap();
+    let collected = owner
+        .collect_stopped_for(
+            &domain.lease,
+            Box::new([retained]),
+            B5CollectionMode::Minor,
+            None,
+        )
+        .unwrap_or_else(|failure| panic!("vacate the garbage cold slot: {:?}", failure.rejection));
+    let mut owner = collected.owner;
+    let retained = collected.roots[0];
+    let reused_generation = owner.live_header().unwrap().cold[0].generation;
+    assert_ne!(reused_generation, DescriptorSlotGeneration::INITIAL);
+    assert_eq!(owner.live_header().unwrap().free_cold_slots.len(), 1);
+
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let value = builder.float(4.5)?;
+        builder.select_result(value)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap()
+    .with_incoming_message_allocation(None);
+    let commit = match owner.try_install_prepared_term_tail_build(
+        &domain.lease,
+        &[retained],
+        plan,
+        RegionSetFragmentInstallVHeapBase::default(),
+    ) {
+        Ok(Ok(commit)) => commit,
+        Ok(Err(_)) => panic!("the incoming float must fit the vacant cold slot"),
+        Err((_, rejection)) => panic!("incoming Fragment tail refused: {rejection:?}"),
+    };
+    assert!(commit.rewritten_existing_roots.is_none());
+    let retained = commit
+        .rewritten_existing_roots
+        .as_ref()
+        .map_or(retained, |roots| roots[0]);
+    let mut roots = [retained, commit.exported_root];
+    let mut spans = vec![
+        commit
+            .fragment_span
+            .expect("the incoming float has a Fragment receipt"),
+    ]
+    .into_boxed_slice();
+    let placements = [
+        RegionSetHeapRootPlacement::Ordinary,
+        RegionSetHeapRootPlacement::OffHeap,
+    ];
+
+    for kind in [
+        RegionSetCollectionKind::Minor,
+        RegionSetCollectionKind::Full,
+    ] {
+        let source = LiveB5Source::open(&owner).unwrap();
+        assert_eq!(source.descriptor.cold_len, 1);
+        assert_eq!(spans[0].cold_loci(), &[(0, reused_generation)]);
+        let (slot, plan, _) = source.record_pointer(0).unwrap();
+        assert_eq!(slot.generation, reused_generation);
+        assert_eq!(slot.placement, HeapObjectPlacement::Fragment);
+        assert_eq!(plan.kind, DescriptorRecordKind::ResidentFloat);
+        let mut cold_count = 0;
+        literal_area_scan::visit_fragment_allocations(
+            &source,
+            &spans[0],
+            |error| error,
+            |allocation| {
+                if matches!(
+                    allocation,
+                    literal_area_scan::FragmentAllocation::Cold { .. }
+                ) {
+                    cold_count += 1;
+                }
+                Ok::<_, B5RelocationRejection>(())
+            },
+        )
+        .unwrap();
+        assert_eq!(cold_count, 1);
+        let collection = owner
+            .compact_stopped_roots_with_admitted_layout_and_fragments(
+                &domain.lease,
+                kind,
+                &mut roots,
+                Some(RegionSetCollectionRootSelection::Placements(&placements)),
+                &spans,
+                |_| true,
+                |_| 0,
+            )
+            .unwrap()
+            .unwrap();
+        spans = collection.retained_fragment_spans;
+    }
+    owner.close();
+}
+
+#[test]
 fn fragment_span_append_keeps_hfrag_boundaries_when_cold_slots_reuse_lower_indices() {
     let domain = Domain::new();
     let owner = four_word_owner(&domain);
