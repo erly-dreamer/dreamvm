@@ -581,8 +581,8 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
             .as_ref()
             .and_then(|pid| self.devices.iter().position(|device| device == pid))
         {
-            // Finish the retained device first, then still inspect every other
-            // tracked device once before allowing this pass to go idle.
+            // Resume the retained selection first. After dispatch, the next
+            // scan starts with its successor.
             self.devices.rotate_left(index);
         }
         self.devices.retain(|pid| {
