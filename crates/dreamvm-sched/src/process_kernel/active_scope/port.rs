@@ -304,13 +304,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let source = task
             .interp
             .prepare_direct_port_argument_detach(request, data_argument)?;
-        self.with_running_root_inventory(
+        let mut detach_retirement = None;
+        let built = self.with_running_root_inventory(
             task,
             x_extent,
             y_extent,
             root_plan,
             |term_lease, inventory| {
-                let source = source.detach(heap_scope, term_lease)?;
+                let source = source.detach(heap_scope, term_lease, &mut detach_retirement)?;
                 let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     dreamvm_port::decode_owned_port_iodata(source)
                 }));
@@ -437,8 +438,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     control_effect,
                 })
             },
-        )
-        .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
+        );
+        if let Some(cancellation) = detach_retirement.take() {
+            task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+            );
+        }
+        built.map_err(|_| ResidentStatelessBifFailure::RootInventory)?
     }
 
     /// Build a private inet control reply that requires no host effect.
@@ -498,15 +504,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .prepare_direct_port_argument_detach(request, argument)
             })
             .transpose()?;
-        self.with_running_root_inventory(
+        let mut detach_retirement = None;
+        let decoded = self.with_running_root_inventory(
             task,
             x_extent,
             y_extent,
             root_plan,
             |term_lease, _inventory| {
-                let data_source = data_source.detach(heap_scope, term_lease)?;
+                let data_source =
+                    data_source.detach(heap_scope, term_lease, &mut detach_retirement)?;
                 let options_source = options_source
-                    .map(|source| source.detach(heap_scope, term_lease))
+                    .map(|source| source.detach(heap_scope, term_lease, &mut detach_retirement))
                     .transpose()?;
 
                 let decode = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -533,8 +541,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
             },
-        )
-        .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
+        );
+        if let Some(cancellation) = detach_retirement.take() {
+            task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+            );
+        }
+        decoded.map_err(|_| ResidentStatelessBifFailure::RootInventory)?
     }
 
     /// Decode one private port-command argument under the running inventory.
@@ -565,13 +578,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let source = task
             .interp
             .prepare_direct_port_argument_detach(request, argument)?;
-        self.with_running_root_inventory(
+        let mut detach_retirement = None;
+        let decoded = self.with_running_root_inventory(
             task,
             x_extent,
             y_extent,
             root_plan,
             |term_lease, _inventory| {
-                let source = source.detach(heap_scope, term_lease)?;
+                let source = source.detach(heap_scope, term_lease, &mut detach_retirement)?;
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(source))) {
                     Ok(Err(ResidentPortCallError::SystemLimit)) => {
                         Err(ResidentStatelessBifFailure::TerminalInstall)
@@ -583,8 +597,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
             },
-        )
-        .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
+        );
+        if let Some(cancellation) = detach_retirement.take() {
+            task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+            );
+        }
+        decoded.map_err(|_| ResidentStatelessBifFailure::RootInventory)?
     }
 
     fn finish_running_selected_port_error(
@@ -606,6 +625,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Assemble a launch map into the same VM's immutable cache ownership.
     pub(crate) fn build_config_fd_launch_map(
         &self,
+        task: &mut crate::Task,
         owned: &mut Option<Vec<OwnedTerm>>,
         plan: &mut Option<PreparedTermBuildPlan>,
     ) -> Result<(OwnedTerm, bool), dreamvm_interp::ResidentStatelessBifFailure> {
@@ -625,7 +645,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
             )?;
         let atoms = self.context.state.arc_atom_table();
-        heap.with_term_scope(|mut scope| {
+        let mut detach_retirement = None;
+        let built = heap.with_term_scope(|mut scope| {
             let installer = scope.prepare_guarded_owned_term_term_build(lease, owned, plan,
                 |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
                 |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)))
@@ -637,7 +658,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         dreamvm_term::TermBuildPlanPreparationRejection::Allocation)) => Failure::HolderAllocation,
                     _ => Failure::TerminalInstall,
                 })?;
-            match installer.build_owned() {
+            match installer.build_owned(&mut detach_retirement) {
                 Ok((value, _, _, retired)) => Ok((value, retired)),
                 Err(Build::Install { owned: retained, plan: recipe, failure }) => {
                     *owned = Some(retained);
@@ -651,7 +672,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 Err(Build::Detach { .. } | Build::Publication { .. }) => Err(Failure::TerminalInstall),
             }
-        })
+        });
+        if let Some(cancellation) = detach_retirement.take() {
+            task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+            );
+        }
+        built
     }
 
     #[cfg(feature = "beam")]
@@ -2474,88 +2501,94 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     pending_request.as_ref(),
                     options_argument,
                 )?;
-                let terminal = self
-                    .with_running_root_inventory(
-                        task,
-                        x_extent,
-                        y_extent,
-                        root_plan,
-                        |term_lease, inventory| {
-                            let options = options.detach(heap_scope, term_lease)?;
-                            let name = name.detach(heap_scope, term_lease)?;
-                            let target =
-                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    dreamvm_port::decode_owned_port_open(name, options)
-                                })) {
-                                    Ok(Ok(target)) => target,
-                                    Ok(Err(error)) => return Ok(Err(error)),
-                                    Err(payload) => {
-                                        crate::host_attachment::retire_panic_contained(payload);
-                                        return Err(ResidentStatelessBifFailure::TerminalInstall);
-                                    }
-                                };
-                            let prepared_open =
-                                match port_table.prepare_selected_port_open(target, owner) {
-                                    Ok(prepared) => prepared,
-                                    Err(error) => return Ok(Err(error)),
-                                };
-                            let result_port = prepared_open.port().clone();
-                            let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
-                                if !roots.is_empty() {
-                                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                                }
-                                let value = builder.port(result_port)?;
-                                builder.select_result(value)
-                            })
-                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                            let mut retained_zero_roots = None;
-                            let prepared = heap_scope.prepare_term_build_with_pins(
-                                term_lease,
-                                plan,
-                                Vec::new(),
-                                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                                |admission| {
-                                    let inventory = inventory.admit(admission)?;
-                                    let (roots, zero_roots) =
-                                        inventory.into_process_region_install_parts();
-                                    retained_zero_roots = Some(zero_roots);
-                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
-                                        roots,
-                                    )
-                                },
-                            );
-                            let prepared = match prepared {
-                                Ok(prepared) => prepared,
-                                Err(PreparationFailure::Inventory(_)) => {
-                                    return Err(ResidentStatelessBifFailure::RootInventory);
-                                }
-                                Err(
-                                    PreparationFailure::TermDomain(_)
-                                    | PreparationFailure::Pins(_)
-                                    | PreparationFailure::Plan(_)
-                                    | PreparationFailure::RootScratchAllocationFailure,
-                                ) => {
+                let mut detach_retirement = None;
+                let terminal = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let options =
+                            options.detach(heap_scope, term_lease, &mut detach_retirement)?;
+                        let name = name.detach(heap_scope, term_lease, &mut detach_retirement)?;
+                        let target =
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                dreamvm_port::decode_owned_port_open(name, options)
+                            })) {
+                                Ok(Ok(target)) => target,
+                                Ok(Err(error)) => return Ok(Err(error)),
+                                Err(payload) => {
+                                    crate::host_attachment::retire_panic_contained(payload);
                                     return Err(ResidentStatelessBifFailure::TerminalInstall);
                                 }
                             };
-                            let retained_zero_roots = retained_zero_roots
-                                .expect("selected port open admits its complete running inventory");
-                            let commit = prepared
-                                .build()
-                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                            let (built, _objects, _words, retirement_incident) =
-                                commit.into_parts();
-                            drop(retained_zero_roots);
-                            Ok(Ok((
-                                prepared_open,
-                                RunningResidentStatelessBuild {
-                                    built,
-                                    retirement_incident,
-                                },
-                            )))
-                        },
-                    )
-                    .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+                        let prepared_open =
+                            match port_table.prepare_selected_port_open(target, owner) {
+                                Ok(prepared) => prepared,
+                                Err(error) => return Ok(Err(error)),
+                            };
+                        let result_port = prepared_open.port().clone();
+                        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+                            if !roots.is_empty() {
+                                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                            }
+                            let value = builder.port(result_port)?;
+                            builder.select_result(value)
+                        })
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        let mut retained_zero_roots = None;
+                        let prepared = heap_scope.prepare_term_build_with_pins(
+                            term_lease,
+                            plan,
+                            Vec::new(),
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                            },
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(PreparationFailure::Inventory(_)) => {
+                                return Err(ResidentStatelessBifFailure::RootInventory);
+                            }
+                            Err(
+                                PreparationFailure::TermDomain(_)
+                                | PreparationFailure::Pins(_)
+                                | PreparationFailure::Plan(_)
+                                | PreparationFailure::RootScratchAllocationFailure,
+                            ) => {
+                                return Err(ResidentStatelessBifFailure::TerminalInstall);
+                            }
+                        };
+                        let retained_zero_roots = retained_zero_roots
+                            .expect("selected port open admits its complete running inventory");
+                        let commit = prepared
+                            .build()
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                        drop(retained_zero_roots);
+                        Ok(Ok((
+                            prepared_open,
+                            RunningResidentStatelessBuild {
+                                built,
+                                retirement_incident,
+                            },
+                        )))
+                    },
+                );
+                if let Some(cancellation) = detach_retirement.take() {
+                    task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                            cancellation,
+                        ),
+                    );
+                }
+                let terminal =
+                    terminal.map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
                 let (mut prepared_open, built) = match terminal {
                     Ok(open) => open,
                     Err(error) => {

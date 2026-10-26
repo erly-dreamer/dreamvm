@@ -3722,6 +3722,10 @@ impl LocalFragmentBuilding {
     }
 
     /// Seal without retiring a backing when the VM closes at publication.
+    #[allow(
+        clippy::result_large_err,
+        reason = "publication refusal must return the original thread-bound builder for outside-loan retirement"
+    )]
     pub(super) fn seal_recoverable(
         self,
     ) -> Result<SealedUniqueFragment, (Self, FragmentBuildRejection)> {
@@ -4312,6 +4316,11 @@ impl fmt::Debug for OwnedTermCohort {
 
 impl OwnedTermCohortPreparation {
     /// Admit one role against the cohort's single-backing law.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MultipleFragmentBackings` when the next role belongs to a
+    /// different Fragment or persistent-map owner.
     pub fn advance_one(&mut self) -> Result<bool, OwnedTermCohortRejection> {
         if self.cursor == self.terms.len() {
             return Ok(true);
@@ -4368,6 +4377,12 @@ impl OwnedTermCohortPreparation {
     #[must_use]
     pub fn len(&self) -> usize {
         self.terms.len()
+    }
+
+    /// Whether this preparation contains no owned roles.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty()
     }
 
     /// Number of roles already checked against the single-backing law.
@@ -5828,6 +5843,11 @@ impl OwnedTermRootGroupPreparation {
     ///
     /// The exact vector capacity and shared Fragment authority were admitted
     /// when the preparation was created. This step performs no allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a root-publication rejection if the next declared root cannot
+    /// be resolved or its accounting cannot be recorded.
     pub fn advance_one(&mut self) -> Result<bool, SharedRootPublicationRejection> {
         if self.cursor < self.root_count {
             let index = self.cursor;
@@ -6298,6 +6318,11 @@ impl SealedUniqueFragment {
     ///
     /// Returns a publication rejection when the unique backing cannot be
     /// shared or its complete exported-root cohort cannot be retained.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the synchronous drain cannot finish a fully advanced
+    /// root publication.
     pub fn into_owned_roots(self) -> Result<OwnedTermRootGroup, OwnedTermPublicationRejection> {
         let mut preparation = self.prepare_owned_roots()?;
         while !preparation

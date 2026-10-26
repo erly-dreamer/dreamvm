@@ -1164,6 +1164,7 @@ pub(crate) struct PendingSelectedOwnerExitClaim<'store> {
     pub(crate) retry: Option<PreparedPendingResident>,
     pub(crate) post_close: Option<SelectedOwnerExitPostClose>,
     pub(crate) post_prepared: Option<PreparedSelectedResidentTerminal>,
+    pub(crate) detach_retirement: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     #[cfg(feature = "beam")]
     pub(crate) native_apply_ack: Option<dreamvm_node_substrate::ProcessApplyAck>,
 }
@@ -1483,6 +1484,7 @@ pub(crate) fn prepare_selected_owner_exit_close_on_lease(
     preselection_status: Option<ExitStatusReason>,
     trace_lifecycle: &mut Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     post_close: &mut Option<SelectedOwnerExitPostClose>,
+    detach_retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
 ) -> Result<(), ArmedSelectedResidentTerminalPrepareFailure> {
     assert!(!halted, "owner-exit preparation does not replace halt");
     #[cfg(feature = "beam")]
@@ -1519,7 +1521,6 @@ pub(crate) fn prepare_selected_owner_exit_close_on_lease(
         "one selected preparation arms one process close"
     );
     let mut closing = Some(lease.prepare_closing_resident());
-    let mut detach_retirement = None;
     let owner_exit = lease.with_exact_resident(|resident, mut heap_scope| {
         let mut context = ResidentCallbackContext {
             state,
@@ -1546,7 +1547,7 @@ pub(crate) fn prepare_selected_owner_exit_close_on_lease(
                         term_lease,
                         &roots,
                         &destination_arities,
-                        &mut detach_retirement,
+                        detach_retirement,
                     )?)
                 };
                 let system_task_ids = if system_task_roots.is_empty() {
@@ -1557,7 +1558,7 @@ pub(crate) fn prepare_selected_owner_exit_close_on_lease(
                             .detach_owned_term_cohort(
                                 term_lease,
                                 &system_task_roots,
-                                &mut detach_retirement,
+                                detach_retirement,
                             )
                             .result
                             .map_err(dreamvm_gc::ProcessOwnedTermFanoutDetachFailure::Detach)?,
@@ -1579,11 +1580,6 @@ pub(crate) fn prepare_selected_owner_exit_close_on_lease(
             },
         )
     });
-    if let Some(cancellation) = detach_retirement
-        && let Err(payload) = cancellation.retire()
-    {
-        crate::host_attachment::retire_panic_contained(payload);
-    }
     match owner_exit {
         Ok(true) => Ok(()),
         Ok(false) => unreachable!("an exact selected terminal remains resident"),
@@ -1736,6 +1732,7 @@ impl PendingSelectedOwnerExitClaim<'_> {
             .prepare_closing_disposition(&prepared.closing, prepared.prepared.cleanup.owner_exit());
         prepared.retain_retry(retry, prepared.retry_attempt());
         lease.finish_parked_closing(closing);
+        retire_owner_exit_detach(self.detach_retirement.take());
         prepared
     }
 
@@ -1778,6 +1775,7 @@ impl PendingSelectedOwnerExitClaim<'_> {
             .take()
             .expect("deferred work retains its reserved retry index");
         lease.finish_parked_closing(closing);
+        retire_owner_exit_detach(self.detach_retirement.take());
     }
 
     pub(crate) fn repark_override(mut self, attempt: u8, retry_not_before_ms: u64) {
@@ -1836,6 +1834,7 @@ impl PendingSelectedOwnerExitClaim<'_> {
             .prepare_closing_disposition(&prepared.closing, prepared.prepared.cleanup.owner_exit());
         prepared.retain_retry(retry, attempt);
         lease.finish_parked_closing(closing);
+        retire_owner_exit_detach(self.detach_retirement.take());
         (prepared, attempt)
     }
 
@@ -1870,6 +1869,7 @@ impl PendingSelectedOwnerExitClaim<'_> {
             .prepare_closing_disposition(&prepared.closing, prepared.prepared.cleanup.owner_exit());
         prepared.retain_retry(retry, attempt);
         lease.finish_parked_closing(closing);
+        retire_owner_exit_detach(self.detach_retirement.take());
         prepared
     }
 }
@@ -1879,6 +1879,7 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
         #[cfg(feature = "beam")]
         let _terminal_ack = TerminalApplyAckRetirement(self.native_apply_ack.take());
         let Some(mut lease) = self.lease.take() else {
+            retire_owner_exit_detach(self.detach_retirement.take());
             return;
         };
         if self.post_prepared.is_none()
@@ -1952,6 +1953,7 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
             drop(self.pending.take());
             let _ = self.reason.take();
             lease.finish_parked_closing(closing);
+            retire_owner_exit_detach(self.detach_retirement.take());
             return;
         }
         if let Some(mut prepared) = self.post_prepared.take() {
@@ -1972,6 +1974,7 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
             drop(self.pending.take());
             let _ = self.reason.take();
             lease.finish_parked_closing(closing);
+            retire_owner_exit_detach(self.detach_retirement.take());
             return;
         }
         let (restored, closing) = if let Some(work) = self.work.take() {
@@ -2092,6 +2095,7 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
         } else {
             lease.finish_parked();
         }
+        retire_owner_exit_detach(self.detach_retirement.take());
     }
 }
 
@@ -2133,6 +2137,7 @@ pub(crate) fn arm_pending_owner_exit_claim(
         retry: Some(retry),
         post_close: None,
         post_prepared: None,
+        detach_retirement: None,
         #[cfg(feature = "beam")]
         native_apply_ack: None,
     };
@@ -2272,6 +2277,16 @@ pub(crate) fn arm_pending_owner_exit_claim(
         }
     }
     claim
+}
+
+pub(crate) fn retire_owner_exit_detach(
+    cancellation: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+) {
+    if let Some(cancellation) = cancellation
+        && let Err(payload) = cancellation.retire()
+    {
+        crate::host_attachment::retire_panic_contained(payload);
+    }
 }
 
 #[cfg(feature = "beam")]
@@ -2607,7 +2622,12 @@ pub(crate) fn advance_claimed_selected_owner_exit(
             })
         );
     {
-        let (lease, work, post_close) = (&mut claim.lease, &mut claim.work, &mut claim.post_close);
+        let (lease, work, post_close, detach_retirement) = (
+            &mut claim.lease,
+            &mut claim.work,
+            &mut claim.post_close,
+            &mut claim.detach_retirement,
+        );
         let lease = lease
             .as_mut()
             .expect("an armed selected claim retains its withdrawn resident");
@@ -2682,6 +2702,7 @@ pub(crate) fn advance_claimed_selected_owner_exit(
                     status,
                     &mut cleanup.trace_lifecycle,
                     post_close,
+                    detach_retirement,
                 )
             }
             ClaimedSelectedOwnerExitWork::LivePanic { selected, .. } if containment => {
@@ -2733,6 +2754,7 @@ pub(crate) fn advance_claimed_selected_owner_exit(
                     None,
                     &mut cleanup.trace_lifecycle,
                     post_close,
+                    detach_retirement,
                 )
             }
             ClaimedSelectedOwnerExitWork::LivePanic {
@@ -2792,6 +2814,7 @@ pub(crate) fn advance_claimed_selected_owner_exit(
                     }),
                     &mut cleanup.trace_lifecycle,
                     post_close,
+                    detach_retirement,
                 )
             }
             ClaimedSelectedOwnerExitWork::LivePanic {

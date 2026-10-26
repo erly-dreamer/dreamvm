@@ -275,11 +275,9 @@ pub(crate) fn prepare_selected_receive_trace_batch(
         return SelectedReceiveTracePreparation::Pending;
     }
     if holder.message_source.is_none() {
-        let source = match process.detach_selected_receive_trace_message(
-            heap_scope,
-            term_lease,
-            retirement,
-        ) {
+        let source = match process
+            .detach_selected_receive_trace_message(heap_scope, term_lease, retirement)
+        {
             Ok(Some(source)) => source,
             Ok(None) => unreachable!("one observed receive holder remains installed"),
             Err(dreamvm_gc::ProcessOwnedTermDetachFailure::Cohort(

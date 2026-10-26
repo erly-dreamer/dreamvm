@@ -696,7 +696,14 @@ impl PendingMessageTraceEvaluation {
             }
             if primitive.continuation.is_some() {
                 return primitive
-                    .resume_yielding(bank, scope, lease, atoms, &mut self.trace_action, retirement)
+                    .resume_yielding(
+                        bank,
+                        scope,
+                        lease,
+                        atoms,
+                        &mut self.trace_action,
+                        retirement,
+                    )
                     .map(|work| Step::Pending {
                         work,
                         allocation_retry: primitive.allocation_retry,

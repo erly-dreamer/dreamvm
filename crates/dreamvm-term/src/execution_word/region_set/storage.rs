@@ -21166,6 +21166,11 @@ impl RegionSetFragmentDetachPublication {
     }
 
     /// Publish one immutable root capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns a publication rejection if sharing, root resolution, or
+    /// publication accounting fails. The partial preparation retains custody.
     pub fn advance_owned_root_publication(
         &mut self,
     ) -> Result<bool, OwnedTermPublicationRejection> {
@@ -21213,6 +21218,11 @@ impl RegionSetFragmentDetachPublication {
     }
 
     /// Requalify one writable source carrier before the atomic pin tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns a detach rejection if the retained source relation no longer
+    /// resolves to the expected writable binary carrier.
     pub fn advance_writable_carrier_preparation(
         &mut self,
         owner: &RegionSetOwner,
@@ -22210,15 +22220,10 @@ fn seal_region_set_detach_borrowed_source(
 ) -> Result<RegionSetFragmentDetachCommit, RegionSetFragmentDetachRejection> {
     let vm = publication.vm();
     let mut preparation = RegionSetDetachOutputPreparation::new(traversal, root_count, faults);
-    loop {
-        match preparation
-            .advance(source_view, &root_at, &vm, usize::MAX)
-            .result?
-        {
-            RegionSetDetachOutputProgress::Pending => {}
-            RegionSetDetachOutputProgress::Ready => break,
-        }
-    }
+    while let RegionSetDetachOutputProgress::Pending = preparation
+        .advance(source_view, &root_at, &vm, usize::MAX)
+        .result?
+    {}
     let detach_output::RegionSetDetachPreparedPayload {
         traversal,
         segments,

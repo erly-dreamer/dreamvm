@@ -1742,11 +1742,7 @@ fn io_reply_classifier_distinguishes_positive_integer_before_detach() {
                 .retire()
                 .expect("message detach cancellation retires after owner use");
         }
-        let selected = detached
-            .result
-            .unwrap()
-            .into_selected_reply()
-            .unwrap();
+        let selected = detached.result.unwrap().into_selected_reply().unwrap();
         source.close();
         let (_, detached, positive_integer, _) = selected;
         drop(detached);

@@ -105,6 +105,10 @@ pub struct ResidentNativeMailboxDetachSession {
 }
 
 impl ResidentNativeMailboxDetachSession {
+    pub(crate) fn is_ref_scan_candidate(&self) -> bool {
+        matches!(&self.candidate, ResidentNativeMailboxCandidate::Refs(..))
+    }
+
     /// Visit every duplicated candidate root retained across scheduler turns.
     pub fn visit_roots_mut<'roots>(&'roots mut self, visit: impl FnMut(&'roots mut ExecutionWord)) {
         self.detach.visit_roots_mut(visit);
@@ -2292,8 +2296,8 @@ impl ProcessTermContext<'_> {
         }
         let result = process.with_prepared_resident_seq_trace_for_send(|token| {
             let labels = if let Some(token) = token {
-                let labels = self
-                    .detach_owned_term_cohort(lease, &[token.label, token.label], retirement);
+                let labels =
+                    self.detach_owned_term_cohort(lease, &[token.label, token.label], retirement);
                 work_performed = labels.work_performed;
                 match labels.result {
                     Ok(labels) => Some(labels),

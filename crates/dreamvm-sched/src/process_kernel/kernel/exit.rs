@@ -2336,6 +2336,7 @@ impl ProcessKernel {
         );
         let mut exit_traces = Vec::new();
         let mut post_close = None;
+        let mut detach_retirement = None;
         let prepared = prepare_selected_owner_exit_close_on_lease(
             state,
             &mut lease,
@@ -2349,9 +2350,11 @@ impl ProcessKernel {
             None,
             &mut selected.prepared.cleanup.trace_lifecycle,
             &mut post_close,
+            &mut detach_retirement,
         );
         if let Err(failure) = prepared {
             lease.finish_parked();
+            super::owner_exit::retire_owner_exit_detach(detach_retirement.take());
             return Err(failure.attach(selected, preselection_replacement));
         }
         debug_assert!(exit_traces.is_empty(), "native-only has no exit tracer");
@@ -2419,6 +2422,7 @@ impl ProcessKernel {
             // that fence owns the parked close, not the initial prepare retry.
             let _ = terminal.retry.take();
             park_deferred_selected_owner_exit_on_lease(lease, terminal);
+            super::owner_exit::retire_owner_exit_detach(detach_retirement.take());
             // The complete close now owns the callback's reason and terminal
             // authority. Release its rootless FIFO head so the callback's
             // ordered reply and completion fence can enter behind it.
@@ -2440,6 +2444,7 @@ impl ProcessKernel {
         let closing = lease
             .prepare_closing_disposition(&terminal.closing, terminal.prepared.cleanup.owner_exit());
         lease.finish_parked_closing(closing);
+        super::owner_exit::retire_owner_exit_detach(detach_retirement.take());
         Ok(Some(terminal))
     }
 

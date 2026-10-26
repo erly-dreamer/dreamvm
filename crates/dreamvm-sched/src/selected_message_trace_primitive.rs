@@ -19,8 +19,7 @@ pub(crate) struct MessageTracePrimitiveDestination<'a, 'heap> {
     pub(crate) observed_work: &'a mut usize,
     pub(crate) allocation_retry: &'a mut bool,
     pub(crate) trace_action: &'a mut super::selected_message_trace::MessageTraceAction,
-    pub(crate) retirement:
-        &'a mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+    pub(crate) retirement: &'a mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
 }
 
 impl MessageTracePrimitiveDestination<'_, '_> {

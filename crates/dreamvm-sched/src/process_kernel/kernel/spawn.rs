@@ -1481,9 +1481,12 @@ impl ProcessKernel {
             let result = lease
                 .with_rust_host_gc_scope(key, |process, mut heap, _store| {
                     match process.native_process_dictionary() {
-                        Some(dictionary) => {
-                            detach(dictionary, &mut heap, state.term_domain_lease(), &mut retirement)
-                        }
+                        Some(dictionary) => detach(
+                            dictionary,
+                            &mut heap,
+                            state.term_domain_lease(),
+                            &mut retirement,
+                        ),
                         None => Ok(OwnedTerm::portable_nil()),
                     }
                 })

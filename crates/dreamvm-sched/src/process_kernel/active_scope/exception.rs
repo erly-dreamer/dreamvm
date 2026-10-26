@@ -1118,21 +1118,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     } else {
                         None
                     };
-                    let caught_exception_value =
-                        if !request.is_uncaught() && request.has_exception_from_marks() {
-                            Some(
-                                heap_scope
-                                    .detach_owned_term(
-                                        term_lease,
-                                        outputs[0],
-                                        &mut detach_retirement,
-                                    )
-                                    .result
-                                    .map_err(|_| ResidentExceptionUnwindFailure::TerminalDetach)?,
-                            )
-                        } else {
-                            None
-                        };
+                    let caught_exception_value = if !request.is_uncaught()
+                        && request.has_exception_from_marks()
+                    {
+                        Some(
+                            heap_scope
+                                .detach_owned_term(term_lease, outputs[0], &mut detach_retirement)
+                                .result
+                                .map_err(|_| ResidentExceptionUnwindFailure::TerminalDetach)?,
+                        )
+                    } else {
+                        None
+                    };
                     drop(retained_zero_roots);
                     Ok::<_, ResidentExceptionUnwindFailure>((
                         outputs,
@@ -1147,9 +1144,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         if let Some(cancellation) = detach_retirement {
             task.interp.retain_resident_code_mutation_retirement(
-                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
-                    cancellation,
-                ),
+                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(cancellation),
             );
         }
         match transaction {

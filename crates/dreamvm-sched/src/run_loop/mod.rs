@@ -531,7 +531,7 @@ impl ReservedBeamProcess<'_> {
             let arguments = if argument_count == 0 || has_literal_area_admissions {
                 None
             } else {
-                resident
+                let prepared = resident
                     .as_mut()
                     .expect("the unpublished entry retains its seat")
                     .with_private_beam_arguments(|mut scope, task| {
@@ -552,15 +552,22 @@ impl ReservedBeamProcess<'_> {
                                     .map_err(|_| DirectSpawnError::SystemLimit)
                             })
                             .expect("the original entry prefix remains reserved");
-                        if let Some(cancellation) = detach_retirement.take() {
-                            task.interp.retain_resident_code_mutation_retirement(
-                                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
-                                    cancellation,
-                                ),
-                            );
-                        }
                         arguments
-                    })?
+                    });
+                match prepared {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        // Roll the private body back before retiring its failed
+                        // detach owners, and only after the heap callback ended.
+                        drop(resident.take());
+                        if let Some(cancellation) = detach_retirement.take()
+                            && let Err(incident) = cancellation.retire()
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        return Err(error);
+                    }
+                }
             };
             let mut retired = false;
             let published = publication.try_publish_if_with_claim(
@@ -582,6 +589,18 @@ impl ReservedBeamProcess<'_> {
                     true
                 },
                 &mut |claim| {
+                    if let Some(cancellation) = detach_retirement.take() {
+                        resident
+                            .as_mut()
+                            .expect("a successful publication still owns its private seat")
+                            .with_private_beam_arguments(|_, task| {
+                                task.interp.retain_resident_code_mutation_retirement(
+                                    dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
+                                        cancellation,
+                                    ),
+                                );
+                            });
+                    }
                     let _ = resident
                         .take()
                         .expect("the ready entry commits once")

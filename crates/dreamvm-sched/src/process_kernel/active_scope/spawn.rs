@@ -1013,15 +1013,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let parent_seq_trace =
             if let Some(token) = self.process().prepare_selected_seq_trace_spawn() {
                 let mut detach_retirement = None;
-                let label = self
-                    .process()
-                    .detach_selected_seq_trace_spawn_label(
-                        &token,
-                        heap_scope,
-                        self.context.state.term_domain_lease(),
-                        &mut detach_retirement,
-                    )
-                    ;
+                let label = self.process().detach_selected_seq_trace_spawn_label(
+                    &token,
+                    heap_scope,
+                    self.context.state.term_domain_lease(),
+                    &mut detach_retirement,
+                );
                 if let Some(cancellation) = detach_retirement {
                     task.interp.retain_resident_code_mutation_retirement(
                         dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
@@ -1728,14 +1725,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else if let Some(prepared) = parent_token.as_ref() {
             let lease = self.context.state.term_domain_lease();
             let mut detach_retirement = None;
-            let label = self
-                .process()
-                .detach_selected_seq_trace_spawn_label(
-                    prepared,
-                    heap_scope,
-                    lease,
-                    &mut detach_retirement,
-                );
+            let label = self.process().detach_selected_seq_trace_spawn_label(
+                prepared,
+                heap_scope,
+                lease,
+                &mut detach_retirement,
+            );
             if let Some(cancellation) = detach_retirement {
                 task.interp.retain_resident_code_mutation_retirement(
                     dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(

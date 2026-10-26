@@ -98,6 +98,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             task.parked_apply_task(),
         );
         let atom_table = self.context.state.arc_atom_table();
+        let mut detach_retirement = None;
         let attempt = self.with_running_root_inventory(
             task,
             x_extent,
@@ -129,7 +130,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 let retained_zero_roots = retained_zero_roots
                     .expect("a prepared native encoding admitted every running root");
-                let result = match installer.build_owned() {
+                let result = match installer.build_owned(&mut detach_retirement) {
                     Ok((source, _objects, _words, retirement_incident)) => {
                         RunningNativeEncodeBuild::Ready {
                             source,
@@ -160,6 +161,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 result
             },
         );
+        if let Some(cancellation) = detach_retirement.take() {
+            task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+            );
+        }
         match attempt {
             Ok(attempt) => attempt,
             Err(_) => RunningNativeEncodeBuild::fatal(&mut owned, &mut plan),
@@ -1703,33 +1709,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
             }
             let sources = match sources {
-                Ok(Ok(step)) => {
-                    match step.result {
-                        Ok(sources) => sources,
-                        Err(dreamvm_process::ResidentSendSourcePreparationFailure::Storage)
-                        | Err(dreamvm_process::ResidentSendSourcePreparationFailure::Detach(_)) => {
-                            return Err(RunningResidentSendSettlement::Retry(
-                                PendingResidentSend::RuntimeDebuggerPreparing {
-                                    request,
-                                    destination,
-                                    trace_target,
-                                    seq_trace_receiver,
-                                    operation,
-                                    routes,
-                                    ordinary,
-                                },
-                            ));
-                        }
-                        Err(_) => {
-                            let failure = task
-                                .interp
-                                .abort_runtime_debugger_send(&request)
-                                .err()
-                                .unwrap_or(Failure::Detach);
-                            return Err(RunningResidentSendSettlement::Fatal(failure));
-                        }
+                Ok(Ok(step)) => match step.result {
+                    Ok(sources) => sources,
+                    Err(dreamvm_process::ResidentSendSourcePreparationFailure::Storage)
+                    | Err(dreamvm_process::ResidentSendSourcePreparationFailure::Detach(_)) => {
+                        return Err(RunningResidentSendSettlement::Retry(
+                            PendingResidentSend::RuntimeDebuggerPreparing {
+                                request,
+                                destination,
+                                trace_target,
+                                seq_trace_receiver,
+                                operation,
+                                routes,
+                                ordinary,
+                            },
+                        ));
                     }
-                }
+                    Err(_) => {
+                        let failure = task
+                            .interp
+                            .abort_runtime_debugger_send(&request)
+                            .err()
+                            .unwrap_or(Failure::Detach);
+                        return Err(RunningResidentSendSettlement::Fatal(failure));
+                    }
+                },
                 Ok(Err(crate::root_inventory::RunningResidentSendPreparationFailure::Request(
                     failure,
                 ))) => return Err(RunningResidentSendSettlement::Fatal(failure)),

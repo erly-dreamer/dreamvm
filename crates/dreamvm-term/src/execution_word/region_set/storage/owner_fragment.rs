@@ -1574,12 +1574,11 @@ impl RegionSetOwner {
             let (fragment, report) = if compound_root_count == 0 {
                 (None, None)
             } else {
-                let detached =
-                    self.detach_fragment_root_batch(
-                        lease,
-                        &compound_roots[..compound_root_count],
-                        retirement,
-                    );
+                let detached = self.detach_fragment_root_batch(
+                    lease,
+                    &compound_roots[..compound_root_count],
+                    retirement,
+                );
                 work_performed = detached.work_performed;
                 let detached = detached.result?;
                 (Some(detached.fragment), Some(detached.report))

@@ -277,13 +277,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             task.interp.clear_resident_introspect_source();
             return Ok(Some(SelectedIntrospectCompletion::new(reply, source)));
         };
-        let (detached, retirement_incident) = build_selected_introspect_result(
+        let mut detach_retirement = None;
+        let result = build_selected_introspect_result(
             heap_scope,
             self.context.state.term_domain_lease(),
             self.context.state.atom_table(),
             plan,
             pins,
-        )?;
+            &mut detach_retirement,
+        );
+        if let Some(cancellation) = detach_retirement.take() {
+            task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+            );
+        }
+        let (detached, retirement_incident) = result?;
         let request = self.process_mut().rare_mut().pending_introspect.remove(0);
         let keep_source = request.reply.is_process_info_message();
         let completion = SelectedIntrospectCompletion::from_result(request, detached);
@@ -4235,9 +4243,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
         if let Some(cancellation) = detach_retirement {
             task.interp.retain_resident_code_mutation_retirement(
-                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
-                    cancellation,
-                ),
+                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(cancellation),
             );
         }
         let request_ids = request_ids.map_err(|_| ())?;

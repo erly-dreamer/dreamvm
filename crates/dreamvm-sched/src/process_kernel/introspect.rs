@@ -1065,6 +1065,7 @@ pub(crate) fn build_selected_introspect_result(
     atoms: &AtomTable,
     plan: PreparedTermBuildPlan,
     pins: Vec<dreamvm_term::RegionSetPinnedTerm>,
+    retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
 ) -> Result<(dreamvm_term::DetachedTerm, bool), SelectedIntrospectTargetBuildFailure> {
     use dreamvm_gc::{
         ProcessDetachedReplyBuildFailure as Failure, ProcessDetachedTermDetachFailure,
@@ -1072,9 +1073,13 @@ pub(crate) fn build_selected_introspect_result(
     };
     use dreamvm_term::{RegionSetDetachedTermDetachRejection, RegionSetFragmentDetachRejection};
     scope
-        .build_detached_reply_with_pins(lease, plan, pins, |atom: erly_symbols::Atom| {
-            atoms.intern(atom.as_str())
-        })
+        .build_detached_reply_with_pins(
+            lease,
+            plan,
+            pins,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+            retirement,
+        )
         .map_err(|failure| {
             // Original target roots retain every imported user owner here.
             // The private plan creates only closed introspection metadata.

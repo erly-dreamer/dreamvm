@@ -4392,6 +4392,7 @@ impl ProcessKernel {
         let term_lease = state.term_domain_lease();
         let atom_table = state.atom_table();
         let state_roots = state.gc_root_authorities();
+        let mut detach_retirement = None;
         let built = lease.with_native_selected_action_gc_scope(
             |process, mut heap_scope, store_roots, _action| {
                 let mut retained_zero_roots = None;
@@ -4432,7 +4433,7 @@ impl ProcessKernel {
                 };
                 let zero = retained_zero_roots
                     .expect("a native timer build admits the complete resident inventory");
-                let result = match installer.build_owned() {
+                let result = match installer.build_owned(&mut detach_retirement) {
                     Ok((source, _objects, _words, retirement_incident)) => {
                         RunningNativeEncodeBuild::Ready {
                             source,
@@ -4466,6 +4467,12 @@ impl ProcessKernel {
             },
         );
         lease.finish_parked();
+        if let Some(cancellation) = detach_retirement.take()
+            && let Err(incident) = cancellation.retire()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+            return RunningNativeEncodeBuild::Fatal(None);
+        }
         match built {
             Ok(RunningNativeEncodeBuild::Fatal(source)) => {
                 if let Some(incident) =

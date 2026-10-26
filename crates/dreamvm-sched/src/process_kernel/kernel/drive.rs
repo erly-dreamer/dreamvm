@@ -556,6 +556,7 @@ impl ProcessKernel {
                 retry: Some(retry),
                 post_close: None,
                 post_prepared: None,
+                detach_retirement: None,
                 #[cfg(feature = "beam")]
                 native_apply_ack: None,
             };

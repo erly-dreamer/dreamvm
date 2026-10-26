@@ -2338,7 +2338,8 @@ impl<'a> ChildAdmission<'a> {
         let reserved = reserved.as_mut().ok_or(())?;
         let mut owned = Some(owned);
         let mut plan = Some(plan);
-        reserved.with_initial_term_scope(|mut scope| {
+        let mut detach_retirement = None;
+        let built = reserved.with_initial_term_scope(|mut scope| {
             let installer = scope
                 .prepare_guarded_owned_term_term_build(
                     term_lease,
@@ -2350,7 +2351,7 @@ impl<'a> ChildAdmission<'a> {
                     },
                 )
                 .map_err(|_| ())?;
-            match installer.build_owned() {
+            match installer.build_owned(&mut detach_retirement) {
                 Ok((reason, _objects, _words, retirement_incident)) => {
                     if retirement_incident {
                         return Err(());
@@ -2370,7 +2371,14 @@ impl<'a> ChildAdmission<'a> {
                     | ProcessRecoverableOwnedTermBuildFailure::Publication { .. },
                 ) => Err(()),
             }
-        })
+        });
+        if let Some(cancellation) = detach_retirement.take()
+            && let Err(incident) = cancellation.retire()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+            return Err(());
+        }
+        built
     }
 
     fn publish_pending(

@@ -3,8 +3,8 @@
 use core::convert::Infallible;
 
 use dreamvm_gc::{
-    ProcessHeap, ProcessOwnedTermCohortDetachCancellation,
-    ProcessOwnedTermCohortDetachFailure, ProcessOwnedTermDetachFailure, ProcessTermScope, Rootset,
+    ProcessHeap, ProcessOwnedTermCohortDetachCancellation, ProcessOwnedTermCohortDetachFailure,
+    ProcessOwnedTermDetachFailure, ProcessTermScope, Rootset,
 };
 use dreamvm_term::{
     AtomIndex, ExecutionWord, PreparedTermBuildPlan, SchedulerTermLease, TermBuildRootMap,
@@ -92,8 +92,8 @@ fn process_detach_preserves_exit_sentinel_as_portable_atom() {
     let owned = with_detach_scope(&mut heap, |mut scope, retirement| {
         scope.detach_owned_term(&lease, word, retirement)
     })
-        .result
-        .unwrap();
+    .result
+    .unwrap();
 
     assert_eq!(owned.as_portable_atom(), Some(kill.atom()));
     heap.with_term_scope(|mut scope| {
@@ -115,8 +115,8 @@ fn process_detach_copies_one_compound_backing_and_preserves_aliases() {
     let owned = with_detach_scope(&mut source, |mut scope, retirement| {
         scope.detach_owned_term(&lease, word, retirement)
     })
-        .result
-        .unwrap();
+    .result
+    .unwrap();
     assert_aliased_compound(&mut source, word);
 
     let mut destination = ProcessHeap::new_in_term_domain(&lease).unwrap();
@@ -150,8 +150,8 @@ fn compound_detach_domain_rejection_rolls_back_source_and_can_retry() {
     let failure = with_detach_scope(&mut source, |mut scope, retirement| {
         scope.detach_owned_term(&foreign_lease, word, retirement)
     })
-        .result
-        .unwrap_err();
+    .result
+    .unwrap_err();
     assert!(matches!(
         failure,
         ProcessOwnedTermDetachFailure::Cohort(ProcessOwnedTermCohortDetachFailure::Fragment(_))
@@ -162,8 +162,8 @@ fn compound_detach_domain_rejection_rolls_back_source_and_can_retry() {
     let owned = with_detach_scope(&mut source, |mut scope, retirement| {
         scope.detach_owned_term(&lease, word, retirement)
     })
-        .result
-        .unwrap();
+    .result
+    .unwrap();
     drop(owned);
     assert_aliased_compound(&mut source, word);
 }
@@ -177,13 +177,13 @@ fn process_detach_empty_tuple_preserves_single_and_cohort_shape() {
     let single = with_detach_scope(&mut heap, |mut scope, retirement| {
         scope.detach_owned_term(&lease, root, retirement)
     })
-        .result
-        .unwrap();
+    .result
+    .unwrap();
     let cohort = with_detach_scope(&mut heap, |mut scope, retirement| {
         scope.detach_owned_term_cohort(&lease, &[root, root], retirement)
     })
-        .result
-        .unwrap();
+    .result
+    .unwrap();
     for owned in std::iter::once(single).chain(cohort.into_terms()) {
         let mut shape = dreamvm_term::OwnedTermExactCompareWorkspace::for_container_shape(
             owned,

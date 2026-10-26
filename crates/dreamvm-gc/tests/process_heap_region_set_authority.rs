@@ -2211,16 +2211,10 @@ fn detached_selected_fragment_root_installs_only_the_reply_body() {
             })
             .unwrap();
         let batch = with_detach_scope(&mut source, |mut scope, retirement| {
-            scope.detach_message_root_batch(
-                &lease,
-                roots[0],
-                Some(roots[1]),
-                &io_reply,
-                retirement,
-            )
+            scope.detach_message_root_batch(&lease, roots[0], Some(roots[1]), &io_reply, retirement)
         })
-            .result
-            .unwrap();
+        .result
+        .unwrap();
         batch
             .io_reply_as()
             .expect("the exact local io reply is classified")
@@ -2423,9 +2417,9 @@ fn detached_mailbox_cohort_installs_inline_and_mixed_roles_atomically() {
             retirement,
         )
     })
-        .result
-        .unwrap()
-        .into_mailbox();
+    .result
+    .unwrap()
+    .into_mailbox();
     assert_eq!(
         fragment_domain.lifecycle_snapshot(),
         lifecycle_before_inline
@@ -2479,21 +2473,15 @@ fn detached_mailbox_cohort_installs_inline_and_mixed_roles_atomically() {
             .unwrap();
         let inline = source.with_term_scope(|scope| scope.small(73).unwrap());
         let batch = with_detach_scope(&mut source, |mut scope, retirement| {
-                let (payload, label) = if compound_payload {
-                    (roots[0], inline)
-                } else {
-                    (inline, roots[1])
-                };
-                scope.detach_message_root_batch(
-                    &lease,
-                    payload,
-                    Some(label),
-                    &io_reply,
-                    retirement,
-                )
-            })
-            .result
-            .unwrap();
+            let (payload, label) = if compound_payload {
+                (roots[0], inline)
+            } else {
+                (inline, roots[1])
+            };
+            scope.detach_message_root_batch(&lease, payload, Some(label), &io_reply, retirement)
+        })
+        .result
+        .unwrap();
         source
             .collect_with_region_root_inventory(
                 &lease,
@@ -2612,8 +2600,8 @@ fn detached_io_reply_inline_atom_preserves_exact_registry_identity() {
     let detached = with_detach_scope(&mut source, |mut scope, retirement| {
         scope.detach_message_root_batch(&lease, payload, None, &io_reply, retirement)
     })
-        .result
-        .unwrap();
+    .result
+    .unwrap();
     detached
         .io_reply_as()
         .expect("the same-VM Internal ReplyAs is classified")

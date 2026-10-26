@@ -3172,7 +3172,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         task.interp.charge_init_config_fd_work(work_charged);
                         let mut owned = Some(values);
                         let mut recipe = Some(plan);
-                        match self.build_config_fd_launch_map(&mut owned, &mut recipe) {
+                        match self.build_config_fd_launch_map(task, &mut owned, &mut recipe) {
                             Ok((map, retired)) => {
                                 report_running_resident_stateless_build_retirement(
                                     retired,

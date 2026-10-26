@@ -200,8 +200,8 @@ fn owned_reason_roles_and_exit_envelope_commit_as_one_recipient_transaction() {
     let owned = with_detach_scope(&mut source, |mut scope, retirement| {
         scope.detach_owned_term(&lease, source_word, retirement)
     })
-        .result
-        .unwrap();
+    .result
+    .unwrap();
 
     let mut destination = ProcessHeap::new_in_term_domain(&lease).unwrap();
     destination.with_term_scope(|mut scope| scope.set_min_bin_vheap_size(50_000));
@@ -305,8 +305,8 @@ fn foreign_owned_reason_rejects_with_roots_and_all_vheap_policy_unchanged() {
     let owned = with_detach_scope(&mut source, |mut scope, retirement| {
         scope.detach_owned_term(&source_lease, source_word, retirement)
     })
-        .result
-        .unwrap();
+    .result
+    .unwrap();
 
     let destination_vm = VmIdentityDomain::new();
     let sender = destination_vm.mint_pid(137, 19).unwrap();

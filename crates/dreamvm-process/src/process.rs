@@ -7810,10 +7810,7 @@ impl Process {
         self.take_resident_native_mailbox_detach(request)
             .ok()
             .map(|session| {
-                if matches!(
-                    session.candidate,
-                    crate::resident_ops::mailbox::ResidentNativeMailboxCandidate::Refs(..)
-                ) {
+                if session.is_ref_scan_candidate() {
                     self.clear_selected_native_ref_scan();
                 }
                 session.into_cancellation()
@@ -16697,8 +16694,7 @@ mod migration_tests {
         });
         let mut detach_retirement = None;
         let detached = admission.heap.with_term_scope(|mut scope| {
-            scope
-                .detach_owned_term(lease, resident_value, &mut detach_retirement)
+            scope.detach_owned_term(lease, resident_value, &mut detach_retirement)
         });
         if let Some(cancellation) = detach_retirement.take() {
             cancellation

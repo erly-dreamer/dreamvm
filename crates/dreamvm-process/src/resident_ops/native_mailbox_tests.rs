@@ -2698,9 +2698,11 @@ fn selected_native_receive_detach_rejection_preserves_both_message_lanes() {
                 .label,
             prior_label
         );
-        assert!(process
-            .rare_opt()
-            .is_none_or(|rare| rare.selected_native_ref_cursor.is_none()));
+        assert!(
+            process
+                .rare_opt()
+                .is_none_or(|rare| rare.selected_native_ref_cursor.is_none())
+        );
         assert!(process.resident_native_mailbox_detach_request().is_none());
 
         let (_, trace) = take(&mut process, &mut heap, &table)

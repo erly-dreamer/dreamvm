@@ -3548,6 +3548,7 @@ impl<'roots> RustHostRootInventory<'roots> {
         atom_table: &dreamvm_atom_table::AtomTable,
         owned: Vec<dreamvm_term::OwnedTerm>,
         plan: dreamvm_term::PreparedTermBuildPlan,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> RustHostOwnedBuildOutcome {
         use dreamvm_gc::{
             ProcessRecoverableOwnedTermBuildFailure,
@@ -3600,7 +3601,7 @@ impl<'roots> RustHostRootInventory<'roots> {
         };
         let retained_zero_roots =
             retained_zero_roots.expect("a prepared RustHost encoding admitted every process root");
-        let outcome = match installer.build_owned() {
+        let outcome = match installer.build_owned(retirement) {
             Ok((source, _objects, _words, retirement_incident)) => {
                 RustHostOwnedBuildOutcome::Ready {
                     source,

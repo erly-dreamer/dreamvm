@@ -119,6 +119,7 @@ fn finish_probe_snapshot(
     mut snapshot: dreamvm_process::SelectedProcessInfoSnapshot,
     execution: dreamvm_interp::SelectedIntrospectExecutionSnapshot,
     mut pins: Vec<dreamvm_term::RegionSetPinnedTerm>,
+    retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
 ) -> Result<ProcessInfoProbeSnapshot, SelectedIntrospectTargetBuildFailure> {
     complete_selected_introspect_snapshot(&mut snapshot, heap, &parsed, port_table, state)
         .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
@@ -146,6 +147,7 @@ fn finish_probe_snapshot(
         state.atom_table(),
         plan,
         pins,
+        retirement,
     )?;
     Ok(ProcessInfoProbeSnapshot {
         detached,
@@ -237,7 +239,21 @@ impl ProcessKernel {
         process_bifs: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: Option<&dreamvm_port::PortTable>,
     ) {
-        let result = self.read_process_info_probe(&request, process_bifs, port_table);
+        let mut detach_retirement = None;
+        let result = self.read_process_info_probe(
+            &request,
+            process_bifs,
+            port_table,
+            &mut detach_retirement,
+        );
+        let result = if let Some(cancellation) = detach_retirement.take() {
+            match cancellation.retire() {
+                Ok(()) => result,
+                Err(incident) => Err(SelectedIntrospectTargetBuildFailure::Contained(incident)),
+            }
+        } else {
+            result
+        };
         // Promotion and all rejected result retirement follow the target loan.
         let result = match result {
             Ok(Some(snapshot)) => {
@@ -346,6 +362,7 @@ impl ProcessKernel {
         request: &ProcessInfoProbeRequest,
         process_bifs: &dreamvm_bif_erlang::ProcessBifTable,
         port_table: Option<&dreamvm_port::PortTable>,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> Result<Option<ProcessInfoProbeSnapshot>, SelectedIntrospectTargetBuildFailure> {
         let pid = &request.target;
         if !self.home_is_local(pid)
@@ -360,7 +377,7 @@ impl ProcessKernel {
             .resident_execution_kind(pid)
             .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
         if kind == Some(ResidentExecutionKind::RustHost) {
-            return self.read_rust_host_process_info_probe(request, port_table);
+            return self.read_rust_host_process_info_probe(request, port_table, retirement);
         }
         let (state, residents, absence) = self
             .split_resident_gc_owner(pid)
@@ -390,7 +407,7 @@ impl ProcessKernel {
                     // These fields need no heap census, interpreter roots or
                     // pending-birth source. This projection never collects.
                     finish_probe_snapshot(resident.process_mut(), &mut heap_scope, state, port_table,
-                        parsed, snapshot, execution, Vec::new())
+                        parsed, snapshot, execution, Vec::new(), retirement)
                 }))
             }
             ResidentExecutionKind::Beam => lease.with_active_beam(|scope| {
@@ -426,7 +443,10 @@ impl ProcessKernel {
                     state.spawn_defaults().get().backtrace_depth,
                     snapshot.status == dreamvm_process::SelectedProcessInfoStatus::Suspended,
                 ).map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
-                finish_probe_snapshot(resident.process_mut(), &mut heap_scope, state, port_table, parsed, snapshot, execution, pins)
+                finish_probe_snapshot(
+                    resident.process_mut(), &mut heap_scope, state, port_table, parsed,
+                    snapshot, execution, pins, retirement,
+                )
             }).map_err(|_| SelectedIntrospectTargetBuildFailure::Retry),
             ResidentExecutionKind::Taskless => lease.with_taskless_gc_scope(|process, mut heap_scope, store_roots| {
                 let parsed = probe_parsed(request)?;
@@ -449,7 +469,10 @@ impl ProcessKernel {
                     } else { selected_process_info_heap_observation(&heap_scope, &parsed) };
                 let snapshot = process.selected_process_info_snapshot_fields_at(heap_observation, &process.status, selected_process_info_fields(&parsed));
                 let execution = taskless_probe_execution(parsed.keys.len())?;
-                finish_probe_snapshot(process, &mut heap_scope, state, port_table, parsed, snapshot, execution, Vec::new())
+                finish_probe_snapshot(
+                    process, &mut heap_scope, state, port_table, parsed, snapshot,
+                    execution, Vec::new(), retirement,
+                )
             }).map_err(|_| SelectedIntrospectTargetBuildFailure::Retry),
             _ => {
                 lease.restore_origin().map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
@@ -466,6 +489,7 @@ impl ProcessKernel {
         &mut self,
         request: &ProcessInfoProbeRequest,
         port_table: Option<&dreamvm_port::PortTable>,
+        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     ) -> Result<Option<ProcessInfoProbeSnapshot>, SelectedIntrospectTargetBuildFailure> {
         let pid = &request.target;
         let (directory, key) = self
@@ -524,7 +548,10 @@ impl ProcessKernel {
             let snapshot = process.selected_process_info_snapshot_fields_at(observation, &process.status, selected_process_info_fields(&parsed));
             // Dictionary and label requests always force the ordinary signal.
             let execution = taskless_probe_execution(parsed.keys.len())?;
-            finish_probe_snapshot(process, &mut heap_scope, state, port_table, parsed, snapshot, execution, Vec::new())
+            finish_probe_snapshot(
+                process, &mut heap_scope, state, port_table, parsed, snapshot,
+                execution, Vec::new(), retirement,
+            )
         });
         lease
             .restore_origin()

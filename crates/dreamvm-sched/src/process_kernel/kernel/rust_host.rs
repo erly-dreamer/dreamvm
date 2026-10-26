@@ -298,6 +298,7 @@ impl ProcessKernel {
         let atom_table = state_owner.atom_table();
         let term_lease = state_owner.term_domain_lease();
         let mut detach_started = false;
+        let mut detach_retirement = None;
         let prepared = lease.with_gc_scope(key, |process, mut heap_scope, mut store| {
             let start = match source_state {
                 EitherRustHostSource::Build {
@@ -319,6 +320,7 @@ impl ProcessKernel {
                         atom_table,
                         owned,
                         plan,
+                        &mut detach_retirement,
                     ) {
                         RustHostOwnedBuildOutcome::Ready {
                             source,
@@ -490,6 +492,15 @@ impl ProcessKernel {
             }
         });
         lease.finish();
+        if let Some(cancellation) = detach_retirement.take()
+            && let Err(incident) = cancellation.retire()
+        {
+            return RustHostSendSourceSettlement::Fatal {
+                failure: Failure::Detach,
+                retirement_incident: true,
+                incident: Some(incident),
+            };
+        }
         match prepared {
             Ok(RustHostSourceBuildPass::SystemLimit) => RustHostSendSourceSettlement::SystemLimit,
             Ok(RustHostSourceBuildPass::Ready(pending)) => {
@@ -566,6 +577,7 @@ impl ProcessKernel {
         };
         let atom_table = state_owner.atom_table();
         let term_lease = state_owner.term_domain_lease();
+        let mut detach_retirement = None;
         let prepared = lease.with_rust_host_gc_scope(key, |process, mut heap_scope, mut store| {
             let root_plan = RootCountPlan::rust_host(process);
             let authorities = RustHostResidentRootAuthorities {
@@ -574,7 +586,14 @@ impl ProcessKernel {
             };
             let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
             let inventory = RustHostRootInventory::new(scope, root_plan);
-            match inventory.build_owned_plan(&mut heap_scope, term_lease, atom_table, owned, plan) {
+            match inventory.build_owned_plan(
+                &mut heap_scope,
+                term_lease,
+                atom_table,
+                owned,
+                plan,
+                &mut detach_retirement,
+            ) {
                 RustHostOwnedBuildOutcome::Ready {
                     source,
                     retirement_incident,
@@ -604,6 +623,12 @@ impl ProcessKernel {
             }
         });
         lease.finish_parked();
+        if let Some(cancellation) = detach_retirement.take()
+            && let Err(incident) = cancellation.retire()
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+            return RustHostExitSourceBuildPass::Fatal;
+        }
         prepared.unwrap_or(RustHostExitSourceBuildPass::Fatal)
     }
 
@@ -2622,6 +2647,7 @@ impl ProcessKernel {
                 return Err(SelectedIntrospectTargetBuildFailure::Retry);
             }
         }
+        let mut detach_retirement = None;
         let transaction = lease.with_rust_host_gc_scope(key,
                 |process,
                  mut heap_scope,
@@ -2744,7 +2770,12 @@ impl ProcessKernel {
                     }
                     .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
                     let (detached, retirement_incident) = build_selected_introspect_result(
-                        &mut heap_scope, term_lease, atom_table, build_plan, pins,
+                        &mut heap_scope,
+                        term_lease,
+                        atom_table,
+                        build_plan,
+                        pins,
+                        &mut detach_retirement,
                     )?;
                     let request = process.rare_mut().pending_introspect.remove(0);
                     let keep_source = request.reply.is_process_info_message();
@@ -2756,6 +2787,11 @@ impl ProcessKernel {
                 },
             );
         let restored = lease.restore_origin();
+        if let Some(cancellation) = detach_retirement.take()
+            && let Err(incident) = cancellation.retire()
+        {
+            return Err(SelectedIntrospectTargetBuildFailure::Contained(incident));
+        }
         let transaction = match transaction {
             Ok(transaction) => transaction,
             Err(_) => {

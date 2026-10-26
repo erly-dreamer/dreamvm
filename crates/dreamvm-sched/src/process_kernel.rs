@@ -857,187 +857,188 @@ fn service_selected_message_trace_evaluation(
     use crate::selected_message_trace::{MessageTraceHeapBuild, MessageTraceServiceStep as Step};
     use dreamvm_interp::selected_trace_expression::Failure;
     let dump = std::mem::take(&mut evaluation.process_dump);
-    let outcome = (|| match evaluation.service(process, heap, lease, atoms, kind, &dump, retirement)? {
-        Step::Pending {
-            work,
-            allocation_retry,
-        } => Ok(Step::Pending {
-            work,
-            allocation_retry,
-        }),
-        Step::Import { index, source, .. } => {
-            let built = match memory(process, heap, MessageTraceHeapBuild::Argument(source)) {
-                Ok((built, false)) => built,
-                Err(
-                    dreamvm_interp::ResidentStatelessBifFailure::RootInventory
-                    | dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation,
-                ) => {
-                    return Ok(Step::Pending {
-                        work: 1,
-                        allocation_retry: true,
-                    });
-                }
-                _ => return Err((Failure::Resource, 1)),
-            };
-            evaluation
-                .primitive
-                .as_mut()
-                .ok_or((Failure::Semantic, 1))?
-                .install_argument(process, index, built)
-                .map_err(|failure| (failure, 1))?;
-            Ok(Step::Pending {
-                work: 1,
-                allocation_retry: false,
-            })
-        }
-        Step::Invoke => {
-            let primitive = evaluation
-                .primitive
-                .as_mut()
-                .ok_or((Failure::Semantic, 0))?;
-            if primitive.opcode == dreamvm_ets::SelectedTraceCallOpcode::Silent {
-                use dreamvm_bif_erlang::trace::SelectedSilentTraceFailure as SilentFailure;
-                let (vm, session_id, generation) = session.ok_or((Failure::Semantic, 0))?;
-                if primitive.invoked {
-                    return Err((Failure::Semantic, 0));
-                }
-                let bank = process
-                    .selected_message_trace_roots_mut(&primitive.roots)
-                    .map_err(|_| (Failure::Semantic, 0))?;
-                let word = *bank.arguments.first().ok_or((Failure::Semantic, 0))?;
-                let value = heap
-                    .with_term_ref(word, |term| term.as_atom())
-                    .map_err(|_| (Failure::Resource, 0))?
-                    .map_err(|_| (Failure::Resource, 0))?
-                    .and_then(|atom| match atom.as_str() {
-                        "true" => Some(true),
-                        "false" => Some(false),
-                        _ => None,
-                    });
-                let true_result =
-                    dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("true"));
-                let Some(value) = value else {
-                    primitive.invoked = true;
-                    primitive.ready = Some(Ok(true_result));
-                    return Ok(Step::Pending {
-                        work: 0,
-                        allocation_retry: false,
-                    });
-                };
-                let pid = process.pid.clone();
-                let applied = dreamvm_bif_erlang::trace::apply_selected_silent(
-                    vm,
-                    session_id,
-                    generation,
-                    &pid,
-                    value,
-                    |aggregate| -> Result<(), Failure> {
-                        let publish = || {
-                            primitive.invoked = true;
-                            primitive.ready = Some(Ok(true_result));
-                        };
-                        if let Some(aggregate) = aggregate {
-                            process
-                                .with_selected_tracee_aggregate(aggregate, publish)
-                                .ok_or(Failure::Resource)?;
-                        } else {
-                            publish();
-                        }
-                        Ok(())
-                    },
-                );
-                return match applied {
-                    Ok(((), aggregate)) => Ok(Step::Pending {
-                        work: usize::from(aggregate.is_some()),
-                        allocation_retry: false,
-                    }),
-                    Err(SilentFailure::Storage) => Ok(Step::Pending {
-                        work: 0,
-                        allocation_retry: true,
-                    }),
-                    Err(SilentFailure::Generation | SilentFailure::Publication) => {
-                        Err((Failure::Resource, 0))
-                    }
-                    Err(SilentFailure::Caller(failure)) => Err((failure, 0)),
-                };
-            }
-            use dreamvm_bif_erlang::trace::SelectedMatchTraceAction as Action;
-            use dreamvm_ets::SelectedTraceCallOpcode as Opcode;
-            let action = match primitive.opcode {
-                Opcode::EnableTrace => Some(Action::Enable),
-                Opcode::EnableTraceFor => Some(Action::EnableFor),
-                Opcode::DisableTrace => Some(Action::Disable),
-                Opcode::DisableTraceFor => Some(Action::DisableFor),
-                Opcode::Trace => Some(Action::Trace),
-                Opcode::TraceFor => Some(Action::TraceFor),
-                _ => None,
-            };
-            if let Some(action) = action {
-                if primitive.invoked {
-                    return Err((Failure::Semantic, 0));
-                }
-                let (vm, session_id, generation) = session.ok_or((Failure::Semantic, 0))?;
-                let caller = process.pid.clone();
-                let bank = process
-                    .selected_message_trace_roots_mut(&primitive.roots)
-                    .map_err(|_| (Failure::Semantic, 0))?;
-                let start = dreamvm_interp::start_selected_trace_action(
-                    &bank.arguments,
-                    heap,
-                    vm,
-                    (session_id, generation),
-                    &caller,
-                    action,
-                );
-                match start {
-                    Ok(start) => {
-                        primitive.invoked = true;
-                        primitive.start = Some(start.into_transfer());
-                    }
+    let outcome =
+        (|| match evaluation.service(process, heap, lease, atoms, kind, &dump, retirement)? {
+            Step::Pending {
+                work,
+                allocation_retry,
+            } => Ok(Step::Pending {
+                work,
+                allocation_retry,
+            }),
+            Step::Import { index, source, .. } => {
+                let built = match memory(process, heap, MessageTraceHeapBuild::Argument(source)) {
+                    Ok((built, false)) => built,
                     Err(
-                        dreamvm_bif_traits::ExceptionSpec::SystemLimit
-                        | dreamvm_bif_traits::ExceptionSpec::RustPanic,
-                    ) => return Err((Failure::Resource, 0)),
-                    Err(_) => {
+                        dreamvm_interp::ResidentStatelessBifFailure::RootInventory
+                        | dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation,
+                    ) => {
+                        return Ok(Step::Pending {
+                            work: 1,
+                            allocation_retry: true,
+                        });
+                    }
+                    _ => return Err((Failure::Resource, 1)),
+                };
+                evaluation
+                    .primitive
+                    .as_mut()
+                    .ok_or((Failure::Semantic, 1))?
+                    .install_argument(process, index, built)
+                    .map_err(|failure| (failure, 1))?;
+                Ok(Step::Pending {
+                    work: 1,
+                    allocation_retry: false,
+                })
+            }
+            Step::Invoke => {
+                let primitive = evaluation
+                    .primitive
+                    .as_mut()
+                    .ok_or((Failure::Semantic, 0))?;
+                if primitive.opcode == dreamvm_ets::SelectedTraceCallOpcode::Silent {
+                    use dreamvm_bif_erlang::trace::SelectedSilentTraceFailure as SilentFailure;
+                    let (vm, session_id, generation) = session.ok_or((Failure::Semantic, 0))?;
+                    if primitive.invoked {
+                        return Err((Failure::Semantic, 0));
+                    }
+                    let bank = process
+                        .selected_message_trace_roots_mut(&primitive.roots)
+                        .map_err(|_| (Failure::Semantic, 0))?;
+                    let word = *bank.arguments.first().ok_or((Failure::Semantic, 0))?;
+                    let value = heap
+                        .with_term_ref(word, |term| term.as_atom())
+                        .map_err(|_| (Failure::Resource, 0))?
+                        .map_err(|_| (Failure::Resource, 0))?
+                        .and_then(|atom| match atom.as_str() {
+                            "true" => Some(true),
+                            "false" => Some(false),
+                            _ => None,
+                        });
+                    let true_result =
+                        dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("true"));
+                    let Some(value) = value else {
                         primitive.invoked = true;
-                        primitive.ready = Some(Err(()));
+                        primitive.ready = Some(Ok(true_result));
+                        return Ok(Step::Pending {
+                            work: 0,
+                            allocation_retry: false,
+                        });
+                    };
+                    let pid = process.pid.clone();
+                    let applied = dreamvm_bif_erlang::trace::apply_selected_silent(
+                        vm,
+                        session_id,
+                        generation,
+                        &pid,
+                        value,
+                        |aggregate| -> Result<(), Failure> {
+                            let publish = || {
+                                primitive.invoked = true;
+                                primitive.ready = Some(Ok(true_result));
+                            };
+                            if let Some(aggregate) = aggregate {
+                                process
+                                    .with_selected_tracee_aggregate(aggregate, publish)
+                                    .ok_or(Failure::Resource)?;
+                            } else {
+                                publish();
+                            }
+                            Ok(())
+                        },
+                    );
+                    return match applied {
+                        Ok(((), aggregate)) => Ok(Step::Pending {
+                            work: usize::from(aggregate.is_some()),
+                            allocation_retry: false,
+                        }),
+                        Err(SilentFailure::Storage) => Ok(Step::Pending {
+                            work: 0,
+                            allocation_retry: true,
+                        }),
+                        Err(SilentFailure::Generation | SilentFailure::Publication) => {
+                            Err((Failure::Resource, 0))
+                        }
+                        Err(SilentFailure::Caller(failure)) => Err((failure, 0)),
+                    };
+                }
+                use dreamvm_bif_erlang::trace::SelectedMatchTraceAction as Action;
+                use dreamvm_ets::SelectedTraceCallOpcode as Opcode;
+                let action = match primitive.opcode {
+                    Opcode::EnableTrace => Some(Action::Enable),
+                    Opcode::EnableTraceFor => Some(Action::EnableFor),
+                    Opcode::DisableTrace => Some(Action::Disable),
+                    Opcode::DisableTraceFor => Some(Action::DisableFor),
+                    Opcode::Trace => Some(Action::Trace),
+                    Opcode::TraceFor => Some(Action::TraceFor),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    if primitive.invoked {
+                        return Err((Failure::Semantic, 0));
+                    }
+                    let (vm, session_id, generation) = session.ok_or((Failure::Semantic, 0))?;
+                    let caller = process.pid.clone();
+                    let bank = process
+                        .selected_message_trace_roots_mut(&primitive.roots)
+                        .map_err(|_| (Failure::Semantic, 0))?;
+                    let start = dreamvm_interp::start_selected_trace_action(
+                        &bank.arguments,
+                        heap,
+                        vm,
+                        (session_id, generation),
+                        &caller,
+                        action,
+                    );
+                    match start {
+                        Ok(start) => {
+                            primitive.invoked = true;
+                            primitive.start = Some(start.into_transfer());
+                        }
+                        Err(
+                            dreamvm_bif_traits::ExceptionSpec::SystemLimit
+                            | dreamvm_bif_traits::ExceptionSpec::RustPanic,
+                        ) => return Err((Failure::Resource, 0)),
+                        Err(_) => {
+                            primitive.invoked = true;
+                            primitive.ready = Some(Err(()));
+                        }
+                    }
+                    return Ok(Step::Pending {
+                        work: 0,
+                        allocation_retry: false,
+                    });
+                }
+                let mut calls = 0;
+                let outcome = {
+                    let _caught = dreamvm_resources::CaughtDispatch::new();
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        primitive.invoke_and_settle(
+                            process,
+                            heap,
+                            bifs,
+                            &mut calls,
+                            |process, heap, plan, pins| {
+                                memory(process, heap, MessageTraceHeapBuild::Result { plan, pins })
+                            },
+                        )
+                    }))
+                };
+                let work = calls.unsigned_abs() as usize;
+                match outcome {
+                    Ok(Ok(())) => Ok(Step::Pending {
+                        work,
+                        allocation_retry: false,
+                    }),
+                    Ok(Err(_)) => Err((Failure::Resource, work)),
+                    Err(payload) => {
+                        crate::host_attachment::retire_panic_contained(payload);
+                        Err((Failure::Resource, work))
                     }
                 }
-                return Ok(Step::Pending {
-                    work: 0,
-                    allocation_retry: false,
-                });
             }
-            let mut calls = 0;
-            let outcome = {
-                let _caught = dreamvm_resources::CaughtDispatch::new();
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    primitive.invoke_and_settle(
-                        process,
-                        heap,
-                        bifs,
-                        &mut calls,
-                        |process, heap, plan, pins| {
-                            memory(process, heap, MessageTraceHeapBuild::Result { plan, pins })
-                        },
-                    )
-                }))
-            };
-            let work = calls.unsigned_abs() as usize;
-            match outcome {
-                Ok(Ok(())) => Ok(Step::Pending {
-                    work,
-                    allocation_retry: false,
-                }),
-                Ok(Err(_)) => Err((Failure::Resource, work)),
-                Err(payload) => {
-                    crate::host_attachment::retire_panic_contained(payload);
-                    Err((Failure::Resource, work))
-                }
-            }
-        }
-        ready @ Step::Ready { .. } => Ok(ready),
-    })();
+            ready @ Step::Ready { .. } => Ok(ready),
+        })();
     evaluation.process_dump = dump;
     if let Err((_, work)) = &outcome
         && let Err(failure) = evaluation.retire_primitive_roots(process)
@@ -2396,9 +2397,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         );
         if let Some(cancellation) = detach_retirement {
             task.interp.retain_resident_code_mutation_retirement(
-                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
-                    cancellation,
-                ),
+                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(cancellation),
             );
         }
         let work = match &outcome {

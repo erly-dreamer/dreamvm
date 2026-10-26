@@ -368,7 +368,10 @@ fn failed_detach_pin_keeps_publication_and_cohort_for_deferred_retirement() {
         source_identity.owner_generation(),
         source_identity_after.owner_generation()
     );
-    assert_eq!(source_identity.scope_epoch(), source_identity_after.scope_epoch());
+    assert_eq!(
+        source_identity.scope_epoch(),
+        source_identity_after.scope_epoch()
+    );
     assert_eq!(
         lease.fragment_lifecycle_snapshot().live_registrations,
         live_registrations + 1,
@@ -413,10 +416,10 @@ fn bare_float_off_heap_incoming_message_reports_fragment_words() {
             .publish_into(&mut float_word);
     });
 
-    let owned_float = crate::heap::with_term_scope_retiring_detach(
-        &mut source_heap,
-        |mut scope, retirement| scope.detach_owned_term(&lease, float_word, retirement),
-    )
+    let owned_float =
+        crate::heap::with_term_scope_retiring_detach(&mut source_heap, |mut scope, retirement| {
+            scope.detach_owned_term(&lease, float_word, retirement)
+        })
         .result
         .unwrap();
 

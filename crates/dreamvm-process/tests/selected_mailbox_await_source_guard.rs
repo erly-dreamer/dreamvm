@@ -57,7 +57,7 @@ fn selected_terminal_prepares_receive_trace_once_and_snapshots_no_authority() {
 
     let ops = process_source("resident_ops.rs");
     let prepare = rust_source::item(&ops, "pub fn prepare_selected_mailbox_await_receive_trace(");
-    assert!(prepare.contains("detach_owned_term_cohort(lease, &[message, label])"));
+    assert!(prepare.contains("detach_owned_term_cohort(lease, &[message, label], retirement)"));
     assert!(prepare.contains("mark_selected_mailbox_await_receive_trace_prepared"));
     assert!(prepare.contains("OwnedSeqTraceToken::new(label, metadata)"));
 

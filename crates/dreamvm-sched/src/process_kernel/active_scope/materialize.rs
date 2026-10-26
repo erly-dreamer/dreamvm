@@ -321,9 +321,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         );
         if let Some(cancellation) = detach_retirement {
             task.interp.retain_resident_code_mutation_retirement(
-                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(
-                    cancellation,
-                ),
+                dreamvm_interp::ResidentCodeMutationRetirement::DetachCancellation(cancellation),
             );
         }
         result.map_err(|_| RunningOwnedTermBuildFailure::RootInventory)?

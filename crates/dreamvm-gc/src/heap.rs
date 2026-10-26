@@ -1107,21 +1107,21 @@ impl ProcessHeap {
             .map_err(OffVmOwnedTermBuildFailure::RootMap)?;
         let mut detach_retirement = None;
         let result = heap.with_term_scope(|mut scope| {
-                scope
-                    .prepare_term_build(lease, plan, root_map, resolve_atom, |_admission| {
-                        Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0))
-                    })
-                    .map_err(OffVmOwnedTermBuildFailure::Preparation)?
-                    .build_detached(&mut detach_retirement)
-                    .map_err(|failure| match failure {
-                        ProcessDetachedTermBuildFailure::Build(failure) => {
-                            OffVmOwnedTermBuildFailure::Build(failure)
-                        }
-                        ProcessDetachedTermBuildFailure::Detach(failure) => {
-                            OffVmOwnedTermBuildFailure::Detach(failure)
-                        }
-                    })
-            });
+            scope
+                .prepare_term_build(lease, plan, root_map, resolve_atom, |_admission| {
+                    Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0))
+                })
+                .map_err(OffVmOwnedTermBuildFailure::Preparation)?
+                .build_detached(&mut detach_retirement)
+                .map_err(|failure| match failure {
+                    ProcessDetachedTermBuildFailure::Build(failure) => {
+                        OffVmOwnedTermBuildFailure::Build(failure)
+                    }
+                    ProcessDetachedTermBuildFailure::Detach(failure) => {
+                        OffVmOwnedTermBuildFailure::Detach(failure)
+                    }
+                })
+        });
         if let Some(cancellation) = detach_retirement
             && let Err(payload) = cancellation.retire()
         {

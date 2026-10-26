@@ -1798,13 +1798,19 @@ impl ProcessKernel {
         lease
             .restore_origin()
             .expect("taskless system-task preparation restores resident membership");
-        if let Some(cancellation) = detach_retirement {
+        if let Some(cancellation) = detach_retirement.take() {
             if let Err(payload) = cancellation.retire() {
                 return SelectedSystemTaskService::Contained(payload);
             }
         }
         let Ok(Some((mut pending_gc, mut pending_code, mut internal_modules, deliveries))) =
             prepared_replies
+        else {
+            return SelectedSystemTaskService::Retry;
+        };
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .expect("taskless system-task completion reacquires coherent authority")
         else {
             return SelectedSystemTaskService::Retry;
         };
@@ -1985,6 +1991,7 @@ impl ProcessKernel {
         let atom_table = state.atom_table();
         let registered_name = state.registered_name(pid);
         let local_node = state.local_node();
+        let mut detach_retirement = None;
         let source_preparation =
             lease.with_taskless_gc_scope(|process, mut heap_scope, store_roots| {
                 let Some(request) = process
@@ -2199,6 +2206,7 @@ impl ProcessKernel {
                     .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
                     let (detached, retirement_incident) = build_selected_introspect_result(
                         &mut heap_scope, term_lease, atom_table, build_plan, pins,
+                        &mut detach_retirement,
                     )?;
                     let request = process.rare_mut().pending_introspect.remove(0);
                     let keep_source = request.reply.is_process_info_message();
@@ -2210,6 +2218,11 @@ impl ProcessKernel {
                 },
             );
         let restored = lease.restore_origin();
+        if let Some(cancellation) = detach_retirement.take()
+            && let Err(incident) = cancellation.retire()
+        {
+            return Err(SelectedIntrospectTargetBuildFailure::Contained(incident));
+        }
         let transaction = match transaction {
             Ok(transaction) => transaction,
             Err(_) => {
@@ -2278,6 +2291,7 @@ impl ProcessKernel {
         let atom_table = state.atom_table();
         let registered_name = state.registered_name(pid);
         let local_node = state.local_node();
+        let mut detach_retirement = None;
         let transaction = lease
             .with_active_beam(
                 |scope| -> Result<_, SelectedIntrospectTargetBuildFailure> {
@@ -2492,6 +2506,7 @@ impl ProcessKernel {
                     .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
                     let (detached, retirement_incident) = build_selected_introspect_result(
                         &mut heap_scope, term_lease, atom_table, build_plan, pins,
+                        &mut detach_retirement,
                     )?;
                     let request = resident
                         .process_mut()
@@ -2508,6 +2523,11 @@ impl ProcessKernel {
             )
             .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
         let restored = lease.restore_origin();
+        if let Some(cancellation) = detach_retirement.take()
+            && let Err(incident) = cancellation.retire()
+        {
+            return Err(SelectedIntrospectTargetBuildFailure::Contained(incident));
+        }
         let completion = match transaction {
             Ok(Some(completion)) => Some(completion),
             Ok(None) => None,

@@ -103,8 +103,8 @@ fn literal_copy_keeps_zero_binary_credit_until_full_collection() {
     let value = crate::heap::with_term_scope_retiring_detach(&mut seed, |mut scope, retirement| {
         scope.detach_owned_term(&lease, original, retirement)
     })
-        .result
-        .unwrap();
+    .result
+    .unwrap();
     drop(seed);
     let publication = dreamvm_term::ResidentPersistentTermStoreVersion::new(
         _domain.fragment_publication_domain(),
@@ -589,13 +589,14 @@ fn message_fragment_observation_stays_coherent_through_minor_and_full() {
     let mut receiver = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let mut messages = Vec::with_capacity(2);
     for _ in 0..2 {
-        let cohort = crate::heap::with_term_scope_retiring_detach(&mut sender, |mut scope, retirement| {
-            scope
-                .detach_message_root_batch(&lease, payload, None, &tag, retirement)
-                .result
-                .unwrap()
-                .into_mailbox()
-        });
+        let cohort =
+            crate::heap::with_term_scope_retiring_detach(&mut sender, |mut scope, retirement| {
+                scope
+                    .detach_message_root_batch(&lease, payload, None, &tag, retirement)
+                    .result
+                    .unwrap()
+                    .into_mailbox()
+            });
         let mut result = receiver.with_term_scope(|scope| scope.nil());
         receiver.with_term_scope(|mut scope| {
             scope
@@ -679,13 +680,14 @@ fn incoming_mailbox_fragment_waits_for_the_original_collection() {
     let mut receiver = ProcessHeap::new_in_term_domain(&lease).unwrap();
     let mut messages = Vec::with_capacity(2);
     for _ in 0..2 {
-        let cohort = crate::heap::with_term_scope_retiring_detach(&mut sender, |mut scope, retirement| {
-            scope
-                .detach_message_root_batch(&lease, payload, None, &tag, retirement)
-                .result
-                .unwrap()
-                .into_mailbox()
-        });
+        let cohort =
+            crate::heap::with_term_scope_retiring_detach(&mut sender, |mut scope, retirement| {
+                scope
+                    .detach_message_root_batch(&lease, payload, None, &tag, retirement)
+                    .result
+                    .unwrap()
+                    .into_mailbox()
+            });
         let mut result = receiver.with_term_scope(|scope| scope.nil());
         receiver.with_term_scope(|mut scope| {
             scope
@@ -1010,13 +1012,16 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
             let mut sender = ProcessHeap::new_in_term_domain(&lease).unwrap();
             let payload = build(&mut sender, &lease, plan);
             let tag = AtomIndex::pack(erly_symbols::Atom::known("io_reply"), 0, 0);
-            let cohort = crate::heap::with_term_scope_retiring_detach(&mut sender, |mut scope, retirement| {
-                scope
-                    .detach_message_root_batch(&lease, payload, None, &tag, retirement)
-                    .result
-                    .unwrap()
-                    .into_mailbox()
-            });
+            let cohort = crate::heap::with_term_scope_retiring_detach(
+                &mut sender,
+                |mut scope, retirement| {
+                    scope
+                        .detach_message_root_batch(&lease, payload, None, &tag, retirement)
+                        .result
+                        .unwrap()
+                        .into_mailbox()
+                },
+            );
             let mut result = heap.with_term_scope(|scope| scope.nil());
             heap.with_term_scope(|mut scope| {
                 scope
@@ -1146,9 +1151,10 @@ fn queued_fragment_custody_refreshes_after_collection_without_payload_reachabili
         })
         .unwrap(),
     );
-    let owned = crate::heap::with_term_scope_retiring_detach(&mut sender, |mut scope, retirement| {
-        scope.detach_owned_term(&lease, original, retirement)
-    })
+    let owned =
+        crate::heap::with_term_scope_retiring_detach(&mut sender, |mut scope, retirement| {
+            scope.detach_owned_term(&lease, original, retirement)
+        })
         .result
         .unwrap();
     let prepared = dreamvm_term::OwnedTerm::prepare_same_vm_process_import_batch(

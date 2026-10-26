@@ -8,8 +8,8 @@ use std::sync::{
 
 use dreamvm_gc::{
     ProcessHeap, ProcessOwnedTermCohortDetachCancellation, ProcessOwnedTermCohortDetachFailure,
-    ProcessOwnedTermFanoutDetachFailure, ProcessTermScope,
-    ReplacementOwnerExitFanoutRejection, Rootset, fanout_replacement_owner_exit_reason,
+    ProcessOwnedTermFanoutDetachFailure, ProcessTermScope, ReplacementOwnerExitFanoutRejection,
+    Rootset, fanout_replacement_owner_exit_reason,
 };
 use dreamvm_term::{
     AtomIndex, ErasedResource, ExecutionWord, PreparedTermBuildPlan, ResourceRef,
@@ -181,8 +181,8 @@ fn mixed_detach_preserves_portable_roles_and_compound_aliases() {
     let cohort = with_detach_scope(&mut source, |mut scope, retirement| {
         scope.detach_owned_term_cohort(&lease, &roots, retirement)
     })
-        .result
-        .unwrap();
+    .result
+    .unwrap();
     assert_eq!(cohort.len(), roots.len());
     source.with_term_scope(|mut scope| {
         scope
@@ -240,8 +240,8 @@ fn empty_detach_rejects_without_touching_the_heap() {
     let rejection = with_detach_scope(&mut heap, |mut scope, retirement| {
         scope.detach_owned_term_cohort(&lease, &[], retirement)
     })
-        .result
-        .unwrap_err();
+    .result
+    .unwrap_err();
     assert!(matches!(
         rejection,
         ProcessOwnedTermCohortDetachFailure::Empty
@@ -270,7 +270,7 @@ fn fanout_detaches_once_into_exact_destination_prefixes() {
     let fanout = with_detach_scope(&mut source, |mut scope, retirement| {
         scope.detach_owned_term_fanout(&lease, &roots, &arities, retirement)
     })
-        .unwrap();
+    .unwrap();
     source.with_term_scope(|mut scope| {
         scope
             .with_term_ref(compound, |term| {
@@ -315,7 +315,7 @@ fn fanout_prefixes_retire_a_shared_resource_after_the_last_destination() {
         let fanout = with_detach_scope(&mut source, |mut scope, retirement| {
             scope.detach_owned_term_fanout(&lease, &[resource, resource], &arities, retirement)
         })
-            .unwrap();
+        .unwrap();
         drop(source);
         assert_eq!(drops.load(Ordering::Relaxed), 0);
         for (index, cohort) in fanout.into_cohorts().enumerate() {
@@ -383,7 +383,7 @@ fn reason_only_final_fanout_retains_the_shared_manifest_until_final_drop() {
         let fanout = with_detach_scope(&mut source, |mut scope, retirement| {
             scope.detach_owned_term_fanout(&lease, &roots, &arities, retirement)
         })
-            .unwrap();
+        .unwrap();
         drop(source);
         for (index, cohort) in fanout.into_cohorts().enumerate() {
             assert_eq!(cohort.len(), arities[index].get());
@@ -509,7 +509,7 @@ fn fanout_workload(
     let check = with_detach_scope(source, |mut scope, retirement| {
         scope.detach_owned_term_fanout(lease, &roots, &arities, retirement)
     })
-        .unwrap();
+    .unwrap();
     for (cohort, arity) in check.into_cohorts().zip(&arities) {
         assert_eq!(cohort.len(), arity.get());
         let mut roles = cohort.into_terms();
@@ -543,7 +543,7 @@ fn fanout_workload(
         let fanout = with_detach_scope(source, |mut scope, retirement| {
             scope.detach_owned_term_fanout(lease, &roots, &arities, retirement)
         })
-            .unwrap();
+        .unwrap();
         let cohorts = fanout.into_cohorts();
         digest += cohorts.len();
         drop(std::hint::black_box(cohorts));
@@ -638,8 +638,8 @@ fn replacement_fanout_preserves_compound_aliases_for_one_and_many_destinations()
     let reason = with_detach_scope(&mut source, |mut scope, retirement| {
         scope.detach_owned_term(&lease, word, retirement)
     })
-        .result
-        .unwrap();
+    .result
+    .unwrap();
     drop(source);
 
     let arities = [NonZeroUsize::new(1).unwrap(); 3];
@@ -684,8 +684,8 @@ fn replacement_fanout_shares_one_resource_owner_and_drops_it_once() {
     let reason = with_detach_scope(&mut source, |mut scope, retirement| {
         scope.detach_owned_term(&lease, word, retirement)
     })
-        .result
-        .unwrap();
+    .result
+    .unwrap();
     drop(source);
     assert_eq!(drops.load(Ordering::Relaxed), 0);
 
