@@ -316,6 +316,7 @@ impl YieldingResumeDestination for MessageTracePrimitiveDestination<'_, '_> {
         let owned = self
             .scope
             .detach_owned_term_cohort(self.lease, &words)
+            .result
             .map_err(|_| Failure::Build)?
             .into_exact_terms();
         if owned.len() != roots.len() {

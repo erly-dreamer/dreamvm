@@ -1763,6 +1763,7 @@ impl FragmentLocalPreparationSession {
             manifest_retained_binary_bytes,
         } = self.accounting;
         let admission_open = self
+            .domain
             .0
             .admission_open
             .lock()

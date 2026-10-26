@@ -541,6 +541,7 @@ impl ReservedBeamProcess<'_> {
                             .with_selected_spawn_argument_slots(argument_count, |words| {
                                 scope
                                     .detach_owned_term_cohort(lease, words)
+                                        .result
                                     .map(Some)
                                     .map_err(|_| DirectSpawnError::SystemLimit)
                             })
@@ -2017,6 +2018,7 @@ impl SelectedNativeCrashReportEncode {
                     ) {
                         ancestors = heap
                             .detach_owned_term(active.native_term_lease(), value)
+                            .result
                             .map_err(|_| ())?;
                     }
                 }

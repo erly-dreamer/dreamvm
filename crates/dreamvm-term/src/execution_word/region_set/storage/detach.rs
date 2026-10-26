@@ -201,7 +201,7 @@ impl RegionSetFragmentDetachSession {
     #[must_use]
     pub fn into_cancellation(self) -> RegionSetFragmentDetachCancellation {
         drop(self);
-        RegionSetFragmentDetachCancellation
+        RegionSetFragmentDetachCancellation {}
     }
 
     /// Visit every root retained by the suspended transaction.
@@ -220,12 +220,11 @@ impl RegionSetFragmentDetachSession {
             }
         }
         if let Some(output) = &mut self.output {
-            for batch in 0..2 {
-                if let Some(nodes) = output.source_node_batch_mut(batch) {
-                    for node in nodes {
-                        if let Some(word) = node.selection.resident_word_mut() {
-                            visit(word);
-                        }
+            let (traversal_nodes, literal_nodes) = output.source_node_batches_mut();
+            for nodes in [traversal_nodes, literal_nodes].into_iter().flatten() {
+                for node in nodes {
+                    if let Some(word) = node.selection.resident_word_mut() {
+                        visit(word);
                     }
                 }
             }
@@ -923,47 +922,6 @@ pub(super) fn refresh_detach_node_after_collection(
     node.selection = selection;
     node.coordinate = coordinate;
     Ok(coordinate)
-}
-
-pub(super) fn refresh_detach_source_selection(
-    source: &LiveB5Source<'_>,
-    roots: &[ExecutionWord],
-    nodes: &mut [RegionSetDetachSourceRelationNode],
-    ordinal: usize,
-) -> Result<(RegionSetDetachSelection, RelocationWordLocation), RegionSetFragmentDetachRejection> {
-    let path = nodes
-        .get(ordinal)
-        .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-        .path;
-    match path {
-        RegionSetDetachSourcePath::Root(root) => Ok((
-            RegionSetDetachSelection::Resident(
-                *roots
-                    .get(root)
-                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
-            ),
-            RelocationWordLocation::Root(root),
-        )),
-        RegionSetDetachSourcePath::Field { parent, index } => {
-            let parent = *nodes
-                .get(parent)
-                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            let temporary = RegionSetDetachNode {
-                selection: parent.selection,
-                source_path: parent.path,
-                coordinate: parent.coordinate,
-                shape: parent.shape,
-                source_span: 0,
-                field_count: parent.field_count,
-                fragment_span: 0,
-                offset: WordOffset::new(0)
-                    .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?,
-                binary: parent.binary,
-                manifest: None,
-            };
-            RegionSetDetachSource::Resident(source).field(&temporary, index)
-        }
-    }
 }
 
 pub(super) fn detach_region_set_root_batch(

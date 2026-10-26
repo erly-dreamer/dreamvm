@@ -2427,7 +2427,8 @@ impl ProcessTermContext<'_> {
                     trace,
                 ))
             })
-            .map_err(|_| ResidentReceiveRemovalPreparationFailure::StaleCandidate)?;
+            .map_err(|_| ResidentReceiveRemovalPreparationFailure::StaleCandidate)
+            .and_then(core::convert::identity);
         ResidentDetachStep {
             work_performed,
             result,
@@ -2512,7 +2513,7 @@ pub(super) fn take_native_mailbox_message_owned_from(
     lease: &SchedulerTermLease,
     mode: NativeMailboxTakeMode<'_>,
 ) -> ResidentNativeMailboxTakeOutcome<Option<NativeMailboxTaken>> {
-    let mut work_performed = 0;
+    let mut work_performed = 0usize;
     let result = (|| -> Result<Option<NativeMailboxTaken>, ResidentNativeMailboxTakeFailure> {
         let request = match process.resident_native_mailbox_detach_request() {
             Some(request) => {

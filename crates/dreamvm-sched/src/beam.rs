@@ -6928,7 +6928,7 @@ impl Scheduler {
                     &erly_symbols::Atom::known("kernel"),
                     &erly_symbols::Atom::known("dist_auto_connect"),
                 ]);
-                let row = scope.detach_owned_term(lease, row_word).unwrap();
+                let row = scope.detach_owned_term(lease, row_word).result.unwrap();
                 let path = OwnedTermRolePath::root().tuple_field(0).unwrap();
                 let key = row
                     .clone()

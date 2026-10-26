@@ -1553,6 +1553,7 @@ pub(crate) fn prepare_selected_owner_exit_close_on_lease(
                     Some(
                         heap_scope
                             .detach_owned_term_cohort(term_lease, &system_task_roots)
+                            .result
                             .map_err(dreamvm_gc::ProcessOwnedTermFanoutDetachFailure::Detach)?,
                     )
                 };

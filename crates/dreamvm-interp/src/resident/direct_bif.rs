@@ -531,6 +531,7 @@ impl ProcessImpl {
         let tuple = self.direct_process_bif_argument_word(call, argument)?;
         scope
             .detach_owned_tuple_element(lease, tuple, element)
+            .result
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 
@@ -560,6 +561,7 @@ impl ProcessImpl {
         }
         scope
             .detach_owned_tuple_element(lease, option, 1)
+            .result
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 
@@ -585,6 +587,7 @@ impl ProcessImpl {
         }
         scope
             .detach_owned_tuple_element(lease, option, 1)
+            .result
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 
@@ -600,6 +603,7 @@ impl ProcessImpl {
         let word = self.direct_process_bif_argument_word(call, argument)?;
         scope
             .detach_owned_term(lease, word)
+            .result
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 
@@ -717,7 +721,7 @@ impl ProcessImpl {
         if call.detach.is_some() || call.source.is_some() || holder.arguments.len() != 1 {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        match scope.start_owned_term_cohort_detach(lease, &holder.arguments) {
+        match scope.start_owned_term_cohort_detach(lease, holder.arguments.to_vec()) {
             Ok(detach) => {
                 call.detach = Some(detach);
                 Ok(Ok(()))
@@ -806,7 +810,7 @@ impl ProcessImpl {
         if holder.detach.is_some() || holder.source.is_some() {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        let detach = match heap_scope.start_owned_term_cohort_detach(lease, &[holder.root]) {
+        let detach = match heap_scope.start_owned_term_cohort_detach(lease, vec![holder.root]) {
             Ok(detach) => detach,
             Err(failure) => return Ok(Err(failure)),
         };

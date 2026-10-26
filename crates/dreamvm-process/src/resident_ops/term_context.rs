@@ -1295,7 +1295,7 @@ impl<'scope> ProcessTermContext<'scope> {
         &self,
         lease: &SchedulerTermLease,
         session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    ) -> Result<usize, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+    ) -> dreamvm_gc::ProcessOwnedTermCohortDetachStep<usize> {
         self.refresh_owned_term_cohort_detach_after_collection(lease, session)
     }
 

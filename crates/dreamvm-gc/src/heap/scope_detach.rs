@@ -799,7 +799,7 @@ impl ProcessTermScope<'_> {
 
     fn start_owned_term_cohort_detach_inner(
         &mut self,
-        lease: &SchedulerTermLease,
+        _lease: &SchedulerTermLease,
         roots: Vec<ExecutionWord>,
         copy_literals: bool,
     ) -> Result<ProcessOwnedTermCohortDetachSession, ProcessOwnedTermCohortDetachFailure> {
@@ -807,13 +807,6 @@ impl ProcessTermScope<'_> {
             return Err(ProcessOwnedTermCohortDetachFailure::Empty);
         }
         let root_count = roots.len();
-        lease
-            .validate_region_set_detach_open()
-            .map_err(|rejection| {
-                ProcessOwnedTermCohortDetachFailure::Fragment(
-                    RegionSetFragmentDetachRejection::TermDomain(rejection),
-                )
-            })?;
         let mut roles = Vec::new();
         roles
             .try_reserve_exact(root_count)
@@ -855,7 +848,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         session: &mut ProcessOwnedTermCohortDetachSession,
     ) -> ProcessOwnedTermCohortDetachStep {
-        let mut work_performed = 0;
+        let mut work_performed = 0usize;
         let result = (|| {
             let root_count = session.roots.len();
             if session.root_cursor < root_count && session.compound_roots.capacity() < root_count {
@@ -1131,7 +1124,7 @@ impl ProcessTermScope<'_> {
             work_performed: step.work_performed,
             result: step
                 .result
-                .map(|()| step.work_performed)
+                .map(|_| step.work_performed)
                 .map_err(ProcessOwnedTermCohortDetachFailure::Fragment),
         }
     }
@@ -1143,7 +1136,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         session: ProcessOwnedTermCohortDetachSession,
     ) -> ProcessOwnedTermCohortDetachStep<OwnedTermCohort> {
-        let mut work_performed = 0;
+        let mut work_performed = 0usize;
         let ProcessOwnedTermCohortDetachSession {
             detach,
             publication,

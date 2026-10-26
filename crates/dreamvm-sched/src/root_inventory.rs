@@ -4281,7 +4281,7 @@ impl<'roots> RunningRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         request: &dreamvm_interp::ResidentReceiveRemovalRequest,
         identity_domain: &dreamvm_term::VmIdentityDomain,
-    ) -> Result<dreamvm_process::ResidentDetachStep<
+    ) -> dreamvm_process::ResidentDetachStep<
         (
             dreamvm_process::PreparedResidentReceiveRemoval,
             Option<(dreamvm_term::OwnedTerm, dreamvm_process::OwnedSeqTraceToken)>,
@@ -4311,8 +4311,7 @@ impl<'roots> RunningRootInventory<'roots> {
             "a selected receive terminal retains its complete running root plan"
         );
 
-        let step = interp
-            .with_resident_receive_removal_source(request, |candidate| {
+        let step = match interp.with_resident_receive_removal_source(request, |candidate| {
                 assert_eq!(
                     candidate.generation(),
                     request.generation(),
@@ -4324,8 +4323,15 @@ impl<'roots> RunningRootInventory<'roots> {
                     candidate,
                     identity_domain,
                 )
-            })
-            .map_err(RunningResidentReceivePreparationFailure::Candidate)?;
+            }) {
+            Ok(step) => step,
+            Err(failure) => {
+                return dreamvm_process::ResidentDetachStep {
+                    work_performed: 0,
+                    result: Err(RunningResidentReceivePreparationFailure::Candidate(failure)),
+                };
+            }
+        };
         let result = dreamvm_process::ResidentDetachStep {
             work_performed: step.work_performed,
             result: step

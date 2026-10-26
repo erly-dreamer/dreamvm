@@ -5390,7 +5390,7 @@ impl ProcessImpl {
                 self.x_regs[1]
             }
         };
-        let detach = match heap_scope.start_owned_term_cohort_detach(lease, &[word]) {
+        let detach = match heap_scope.start_owned_term_cohort_detach(lease, vec![word]) {
             Ok(detach) => detach,
             Err(failure) => return Ok(Err(failure)),
         };

@@ -391,7 +391,7 @@ pub use resident_ops::{
 pub use resident_ops::{
     PreparedResidentFiberReceiveRemoval, PreparedResidentFiberReceiveRemovalTransfer,
     PreparedResidentReceiveRemoval, PreparedResidentReceiveRemovalInverse,
-    PreparedResidentReceiveRemovalTransfer, ResidentFiberReceiveMatchKind,
+    PreparedResidentReceiveRemovalTransfer, ResidentDetachStep, ResidentFiberReceiveMatchKind,
     ResidentFiberReceivePreparation, ResidentFiberReceivePreparationFailure,
     ResidentFiberReceiveSelection, ResidentMailboxAwaitPreparation,
     ResidentMailboxAwaitPreparationFailure, ResidentMailboxAwaitProjectionFailure,
@@ -400,7 +400,7 @@ pub use resident_ops::{
     ResidentSendSeqTraceEffect, ResidentSendSourceDetachProgress, ResidentSendSourceDetachRequest,
     ResidentSendSourceDetachSession, ResidentSendSourceDetachSessionOwnerRestoreStorage,
     ResidentSendSourceDetachSessionOwnerTransferStorage, ResidentSendSourceDetachSessionTransfer,
-    ResidentSendSourcePreparationFailure, ResidentSendSources,
+    ResidentSendSourceDetachStep, ResidentSendSourcePreparationFailure, ResidentSendSources,
 };
 
 #[doc(hidden)]

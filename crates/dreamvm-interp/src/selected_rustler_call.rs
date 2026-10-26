@@ -221,7 +221,7 @@ impl ProcessImpl {
         for index in 0..call.argument_count {
             roots.push(self.direct_process_bif_argument_word(call, index)?);
         }
-        match scope.start_owned_term_cohort_detach(lease, &roots) {
+        match scope.start_owned_term_cohort_detach(lease, roots) {
             Ok(session) => {
                 self.resident_rustler_call_mut(call)?.stage =
                     ResidentRustlerCallStage::Detaching(session);

@@ -301,6 +301,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 built.publish_into(&mut output);
                 let detached = heap_scope
                     .detach_owned_term(term_lease, output)
+                    .result
                     .map_err(|_| RunningOwnedTermBuildFailure::Detach)?;
                 drop(retained_zero_roots);
                 Ok(detached)

@@ -1367,7 +1367,7 @@ impl PendingMessageTracePrimitive {
             Err(_) => return Err((Failure::Publication, work)),
         };
         match progress {
-            Progress::Pending => Ok(work),
+            Progress::Pending => {}
             Progress::Ready => {
                 let detach = bank
                     .detach

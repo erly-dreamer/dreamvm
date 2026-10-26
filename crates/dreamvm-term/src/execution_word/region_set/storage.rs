@@ -122,9 +122,8 @@ use collection::{
     trace_b5_reachability_charging_descriptor_suffix,
 };
 use detach::{
-    detach_binary_mode, detach_direct_plan, detach_private_map_plan, detach_region_set_root_batch,
-    detach_vec_payload_bytes, encode_detached_execution_word_with_occurrence,
-    next_detach_manifest_id, refresh_detach_node_after_collection, refresh_detach_source_selection,
+    detach_binary_mode, detach_direct_plan, detach_private_map_plan, detach_vec_payload_bytes,
+    next_detach_manifest_id, refresh_detach_node_after_collection,
     refresh_detach_traversal_after_collection, reserve_detach_vec, trace_region_set_detach_cohort,
     validate_detach_binary_lease_key,
 };
@@ -222,8 +221,8 @@ use super::super::fragment_lifecycle::{
     FragmentHeapCopyTransferRejection, FragmentHeapCopyTransit, FragmentLocalPreparationSession,
     ImmutableLiteralSourceOrigin, IncomingOwnedMessageCopy, LiteralAreaBorrowPreparationRejection,
     LiteralAreaCopySelection, LocalFragmentManifest, ModuleLiteralSourceQualification, OwnedTerm,
-    OwnedTermImportBatchPreparationRejection, OwnedTermPublicationRejection, OwnedTermRootGroup,
-    OwnedTermRootGroupPreparation, PreparedOwnedTerm, PreparedOwnedTermCohort,
+    OwnedTermImportBatchPreparationRejection, OwnedTermIter, OwnedTermPublicationRejection,
+    OwnedTermRootGroup, OwnedTermRootGroupPreparation, PreparedOwnedTerm, PreparedOwnedTermCohort,
     PreparedOwnedTermImportBatch, PreparedOwnedTermImportRole, PreparedOwnedTermStorage,
     PreparedSharedModuleLiteralImport, PreparedSharedOwnedTermImport,
     RegionSetDetachBinaryManifestEntry, ResidentLiteralArea, ResidentLiteralAreaAdmission,
@@ -279,13 +278,11 @@ use super::super::structural_fragment::RegionSetDetachStructuralFault;
 use super::super::structural_fragment::{
     FRAGMENT_EXTERNAL_IDENTITY_MARKER, FRAGMENT_FUN_METADATA_WORDS,
     FragmentBackingPreparationProgress, FragmentBackingPreparationSession,
-    FragmentBackingPreparationStep, FragmentBackingRejection, FragmentBigIntSign,
-    FragmentManifestCursor, FragmentManifestProgress, FragmentManifestProjection,
-    FragmentObjectShape, FragmentObjectStart, FragmentProjectionRejection, FragmentProofParts,
-    FragmentRootLocation, FragmentRootShape, FragmentStorageSealCandidate,
-    FragmentStorageSealProgress, FragmentStorageSealSession, FragmentStorageSealSessionStorage,
-    FunCarrier, ResolvedFragmentRoot, StructuralFragmentSealRejection,
-    StructuralFragmentSealReport, StructuralFragmentSegment, ValidatedFragmentStorageProof,
+    FragmentBackingRejection, FragmentBigIntSign, FragmentObjectShape, FragmentObjectStart,
+    FragmentProjectionRejection, FragmentProofParts, FragmentRootLocation, FragmentRootShape,
+    FragmentStorageSealCandidate, FragmentStorageSealProgress, FragmentStorageSealSession,
+    FragmentStorageSealSessionStorage, FunCarrier, ResolvedFragmentRoot,
+    StructuralFragmentSealRejection, StructuralFragmentSealReport, StructuralFragmentSegment,
 };
 #[cfg(test)]
 use super::super::term_domain::FragmentHeapCopyBindingRejection;
@@ -13667,7 +13664,7 @@ impl RegionSetOwner {
         &mut self,
         slots: &[usize],
     ) -> RegionSetFragmentDetachStep<()> {
-        let mut work_performed = 0;
+        let mut work_performed = 0usize;
         let result = (|| {
             if slots.is_empty() {
                 return Ok(());
@@ -21070,7 +21067,7 @@ pub struct RegionSetFragmentDetachStep<T = RegionSetFragmentDetachProgress> {
 }
 
 /// Why the immutable root publication phase could not start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum RegionSetFragmentDetachPreparationFailure {
     /// Sealing or carrier-relation preparation rejected before publication.
@@ -21302,7 +21299,7 @@ impl RegionSetFragmentDetachPublication {
         owner: &RegionSetOwner,
         lease: &SchedulerTermLease,
     ) -> RegionSetFragmentDetachStep {
-        let mut work_performed = 0;
+        let mut work_performed = 0usize;
         let result = (|| {
             let observed = owner
                 .root_scan_identity(lease)
@@ -21310,8 +21307,12 @@ impl RegionSetFragmentDetachPublication {
             if self.refresh_identity.is_none() && self.identity.same_publication(&observed) {
                 return Ok(RegionSetFragmentDetachProgress::Ready);
             }
-            if self.refresh_identity != Some(observed) {
-                self.refresh_identity = Some(observed);
+            if self
+                .refresh_identity
+                .as_ref()
+                .is_none_or(|refresh| !refresh.same_publication(&observed))
+            {
+                self.refresh_identity = Some(observed.clone());
                 self.refresh_cursor = 0;
                 self.active_slots.clear();
                 self.active_carrier_cursor = 0;
@@ -21880,7 +21881,7 @@ fn advance_region_set_detach_traversal(
                         .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
                     let slot_index = usize::try_from(reference.owner_slot() - 1)
                         .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-                    let (slot, record_plan, record) = source
+                    let (slot, record_plan, _record) = source
                         .record_pointer(slot_index)
                         .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
                     let descriptor = detach_descriptor_plan(

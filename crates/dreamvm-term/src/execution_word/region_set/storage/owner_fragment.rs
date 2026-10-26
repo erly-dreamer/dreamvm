@@ -742,7 +742,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         session: &mut RegionSetFragmentDetachSession,
     ) -> RegionSetFragmentDetachStep {
-        let mut work_performed = 0;
+        let mut work_performed = 0usize;
         let result = (|| {
             lease
                 .validate_region_set_detach_open()
@@ -1124,7 +1124,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         session: &mut RegionSetFragmentDetachSession,
     ) -> RegionSetFragmentDetachStep {
-        let mut work_performed = 0;
+        let mut work_performed = 0usize;
         let result = (|| {
             let observed = self
                 .root_scan_identity(lease)
@@ -1154,7 +1154,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         session: RegionSetFragmentDetachSession,
     ) -> RegionSetFragmentDetachStep<RegionSetFragmentDetachCommit> {
-        let mut work_performed = 0;
+        let mut work_performed = 0usize;
         let result = (|| {
             if session.completion != RegionSetFragmentDetachCompletion::UniqueFragment {
                 return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
@@ -1208,7 +1208,7 @@ impl RegionSetOwner {
     #[doc(hidden)]
     pub fn prepare_fragment_root_batch_detach_publication(
         &self,
-        lease: &SchedulerTermLease,
+        _lease: &SchedulerTermLease,
         mut session: RegionSetFragmentDetachSession,
     ) -> Result<RegionSetFragmentDetachPublication, RegionSetFragmentDetachPreparationFailure> {
         if session.completion != RegionSetFragmentDetachCompletion::OwnedRootGroup {
@@ -1231,7 +1231,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         publication: RegionSetFragmentDetachPublication,
     ) -> RegionSetFragmentDetachStep<()> {
-        let mut work_performed = 0;
+        let mut work_performed = 0usize;
         let result = (|| {
             if publication.root_preparation.is_some()
                 || publication.root_group.is_some()
@@ -1430,7 +1430,7 @@ impl RegionSetOwner {
         live_label: Option<ExecutionWord>,
         io_reply_tag: &AtomIndex,
     ) -> RegionSetFragmentDetachStep<RegionSetDetachedMessageCommit> {
-        let mut work_performed = 0;
+        let mut work_performed = 0usize;
         let result = (|| {
             lease
                 .validate_region_set_detach_open()

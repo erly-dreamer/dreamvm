@@ -152,6 +152,20 @@ impl RegionSetDetachOutputPreparation {
         }
     }
 
+    pub(super) fn source_node_batches_mut<'nodes>(
+        &'nodes mut self,
+    ) -> (
+        Option<&'nodes mut [RegionSetDetachNode]>,
+        Option<&'nodes mut [RegionSetDetachNode]>,
+    ) {
+        let traversal = self
+            .traversal
+            .as_mut()
+            .map(|traversal| &mut *traversal.nodes);
+        let literal_copy = self.literal_copy.as_mut().map(|copy| &mut *copy.nodes);
+        (traversal, literal_copy)
+    }
+
     pub(super) fn source_index_mut(
         &mut self,
         batch: usize,

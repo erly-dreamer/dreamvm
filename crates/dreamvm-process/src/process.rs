@@ -7489,7 +7489,9 @@ impl Process {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<dreamvm_term::OwnedTerm, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
-        let cohort = scope.detach_owned_term_cohort(lease, &[prepared.token.fanout_parts().0])?;
+        let cohort = scope
+            .detach_owned_term_cohort(lease, &[prepared.token.fanout_parts().0])
+            .result?;
         Ok(cohort
             .into_terms()
             .next()
@@ -7550,7 +7552,9 @@ impl Process {
         message: ExecutionWord,
     ) -> Result<dreamvm_term::OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>
     {
-        scope.detach_owned_term_cohort(lease, &[message, prepared.token.fanout_parts().0])
+        scope
+            .detach_owned_term_cohort(lease, &[message, prepared.token.fanout_parts().0])
+            .result
     }
 
     /// Commit the admitted print serial through the canonical send-token state.
@@ -9916,6 +9920,7 @@ impl Process {
                 scope.detach_owned_term(lease, word)
             })
             .expect("a pending receive trace retains its exact published mailbox entry")
+            .result
             .map(Some)
     }
 

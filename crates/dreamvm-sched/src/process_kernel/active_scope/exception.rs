@@ -1110,6 +1110,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     term_lease,
                                     &[outputs[0], outputs[1], outputs[3]],
                                 )
+                                .result
                                 .map_err(|_| ResidentExceptionUnwindFailure::TerminalDetach)?,
                         )
                     } else {
@@ -1120,6 +1121,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Some(
                                 heap_scope
                                     .detach_owned_term(term_lease, outputs[0])
+                                    .result
                                     .map_err(|_| ResidentExceptionUnwindFailure::TerminalDetach)?,
                             )
                         } else {

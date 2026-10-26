@@ -1443,6 +1443,7 @@ impl ProcessKernel {
                             | dreamvm_term::LexicalTermClass::ListCell
                     ) {
                         heap.detach_owned_term(term_lease, value)
+                            .result
                             .map_err(|_| Error::StartupMetadata)
                     } else {
                         Ok(OwnedTerm::portable_nil())

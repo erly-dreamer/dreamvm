@@ -4,7 +4,9 @@ use std::any::Any;
 use std::panic::AssertUnwindSafe;
 
 use dreamvm_process::ResidentOps;
-use dreamvm_process::{OwnedSeqTraceToken, ResidentNativeMailboxTakeFailure};
+use dreamvm_process::{
+    OwnedSeqTraceToken, ResidentNativeMailboxTakeFailure, ResidentNativeMailboxTakeOutcome,
+};
 use dreamvm_resources::Resource;
 use dreamvm_resources::RustPanicMessage;
 use dreamvm_term::OwnedTerm;

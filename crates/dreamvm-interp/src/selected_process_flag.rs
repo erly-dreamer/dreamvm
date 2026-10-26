@@ -199,7 +199,7 @@ impl super::ProcessImpl {
             .resident_stateless_bif_mut()
             .as_mut()
             .expect("the target remains admitted");
-        match scope.start_owned_term_cohort_detach(lease, &holder.arguments[1..3]) {
+        match scope.start_owned_term_cohort_detach(lease, holder.arguments[1..3].to_vec()) {
             Ok(detach) => {
                 holder
                     .remote_flag

@@ -456,6 +456,7 @@ impl PreparedResidentPortArgumentDetach {
     ) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
         scope
             .detach_owned_term(lease, self.word)
+            .result
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 
@@ -484,6 +485,7 @@ impl PreparedResidentPortArgumentDetach {
         }
         scope
             .detach_owned_term(lease, word)
+            .result
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 }
@@ -692,7 +694,7 @@ impl ProcessImpl {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
         let word = self.direct_port_argument_word(request, argument)?;
-        let detach = match heap_scope.start_owned_term_cohort_detach(lease, &[word]) {
+        let detach = match heap_scope.start_owned_term_cohort_detach(lease, vec![word]) {
             Ok(detach) => detach,
             Err(failure) => return Ok(Err(failure)),
         };

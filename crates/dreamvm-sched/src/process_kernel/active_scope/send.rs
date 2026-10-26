@@ -708,7 +708,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         authored_trace_target,
                     )
                 }
-                .map_err(Failure::Source)?;
+                .map_err(|failure| Failure::Source {
+                    failure,
+                    work_performed: 0,
+                })?;
                 interp
                     .install_selected_send_detach(request, detach)
                     .map_err(Failure::Request)?;

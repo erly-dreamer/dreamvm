@@ -1474,7 +1474,7 @@ impl ProcessImpl {
                 Some(SelectedCallTraceSource::AwaitingDetach(root)) => *root,
                 _ => return Err(SelectedMatchSpecSourceFailure::StaleRequest),
             };
-            let detach = match heap_scope.start_owned_term_cohort_detach(lease, &[root]) {
+            let detach = match heap_scope.start_owned_term_cohort_detach(lease, vec![root]) {
                 Ok(detach) => detach,
                 Err(failure) => return Ok(Err(failure)),
             };
@@ -1500,7 +1500,7 @@ impl ProcessImpl {
                 .first()
                 .ok_or(SelectedMatchSpecSourceFailure::SourceUnavailable)?,
         ];
-        let detach = match heap_scope.start_owned_term_cohort_detach(lease, &sources) {
+        let detach = match heap_scope.start_owned_term_cohort_detach(lease, Vec::from(sources)) {
             Ok(detach) => detach,
             Err(failure) => return Ok(Err(failure)),
         };

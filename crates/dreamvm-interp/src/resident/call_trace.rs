@@ -701,9 +701,10 @@ impl ProcessImpl {
             .as_ref()
             .map(|(_, word)| *word);
         let sources = [source, state.unwrap_or(self.nil_word)];
-        let detach = match heap_scope
-            .start_owned_term_cohort_detach(lease, &sources[..if state.is_some() { 2 } else { 1 }])
-        {
+        let detach = match heap_scope.start_owned_term_cohort_detach(
+            lease,
+            sources[..if state.is_some() { 2 } else { 1 }].to_vec(),
+        ) {
             Ok(detach) => detach,
             Err(failure) => return Ok(Err(failure)),
         };
@@ -1799,7 +1800,7 @@ impl ProcessImpl {
         let Some(SelectedCallTraceSource::AwaitingDetach(root)) = source.as_ref() else {
             return Err(SelectedCallTraceEmissionFailure::StaleRequest);
         };
-        let detach = match scope.start_owned_term_cohort_detach(lease, &[*root]) {
+        let detach = match scope.start_owned_term_cohort_detach(lease, vec![*root]) {
             Ok(detach) => detach,
             Err(failure) => return Ok(Err(failure)),
         };

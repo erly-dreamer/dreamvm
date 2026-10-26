@@ -173,7 +173,7 @@ impl ProcessImpl {
             .resident_stateless_bif_mut()
             .as_mut()
             .expect("the target remains admitted");
-        match scope.start_owned_term_cohort_detach(lease, &holder.arguments) {
+        match scope.start_owned_term_cohort_detach(lease, holder.arguments.to_vec()) {
             Ok(detach) => {
                 holder
                     .code_atomic_load

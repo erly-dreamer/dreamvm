@@ -253,6 +253,7 @@ impl ProcessTermScope<'_> {
             Vec::new()
         } else {
             self.detach_owned_term_cohort(lease, &roots)
+                .result
                 .map_err(Failure::Sources)?
                 .into_exact_terms()
         };
@@ -274,13 +275,13 @@ impl ProcessTermScope<'_> {
             let (mut built, _objects, _words, incident) = commit.into_parts();
             literal_area_admissions = built.take_literal_area_admission_custody();
             built.publish_into(&mut result);
-            let detached =
-                destination
-                    .detach_term(lease, result)
-                    .map_err(|failure| Failure::Detach {
-                        failure,
-                        retirement_incident: incident,
-                    })?;
+            let detached = destination
+                .detach_term(lease, result)
+                .result
+                .map_err(|failure| Failure::Detach {
+                    failure,
+                    retirement_incident: incident,
+                })?;
             Ok((detached, incident))
         });
         drop(reply_heap);
@@ -3151,6 +3152,7 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
             .region
             .owner_mut()
             .detach_term(lease, commit.exported_root)
+            .result
             .map_err(ProcessDetachedTermBuildFailure::Detach)?;
         Ok((
             detached,
@@ -3544,6 +3546,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             .region
             .owner_mut()
             .detach_term(lease, exported_root)
+            .result
             .map_err(|failure| ProcessRecoverableOwnedTermBuildFailure::Detach {
                 failure,
                 retirement_incident,
