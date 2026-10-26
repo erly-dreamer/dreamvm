@@ -3946,8 +3946,7 @@ pub struct PreparedTermBuildPlan {
     root: usize,
     local_root_count: usize,
     node_placements: BuildBox<TermBuildNodePlacement>,
-    direct_starts: BuildBox<DirectStartShape>,
-    direct_private_starts: BuildBox<usize>,
+    direct_starts: BuildBox<PlannedDirectStart>,
     direct_words: usize,
     allocation_words: usize,
     cold_descriptors: usize,
@@ -3970,8 +3969,7 @@ pub struct PreparedTermBuildPlanTransfer {
     root: usize,
     local_root_count: usize,
     node_placements: BuildBox<TermBuildNodePlacement>,
-    direct_starts: BuildBox<DirectStartShape>,
-    direct_private_starts: BuildBox<usize>,
+    direct_starts: BuildBox<PlannedDirectStart>,
     direct_words: usize,
     allocation_words: usize,
     cold_descriptors: usize,
@@ -4012,8 +4010,7 @@ pub struct PreparedTermBuild {
     nodes: BuildVec<TermBuildNode>,
     root: usize,
     node_placements: BuildBox<TermBuildNodePlacement>,
-    direct_starts: BuildBox<DirectStartShape>,
-    direct_private_starts: BuildBox<usize>,
+    direct_starts: BuildBox<PlannedDirectStart>,
     direct_words: usize,
     allocation_words: usize,
     cold_descriptors: usize,
@@ -4033,8 +4030,7 @@ pub struct PreparedTermBuildTransfer {
     nodes: BuildVec<TermBuildNode>,
     root: usize,
     node_placements: BuildBox<TermBuildNodePlacement>,
-    direct_starts: BuildBox<DirectStartShape>,
-    direct_private_starts: BuildBox<usize>,
+    direct_starts: BuildBox<PlannedDirectStart>,
     direct_words: usize,
     allocation_words: usize,
     cold_descriptors: usize,
@@ -4054,7 +4050,6 @@ impl PreparedTermBuildTransfer {
             root,
             node_placements,
             direct_starts,
-            direct_private_starts,
             direct_words,
             allocation_words,
             cold_descriptors,
@@ -4069,7 +4064,6 @@ impl PreparedTermBuildTransfer {
             root,
             node_placements,
             direct_starts,
-            direct_private_starts,
             direct_words,
             allocation_words,
             cold_descriptors,
@@ -10487,8 +10481,41 @@ struct QualifiedBinaryMatchSource<'loan, 'owner> {
     cursor: Option<(u64, u64)>,
 }
 
+// Planned starts use the existing metadata bits, retaining one byte per word
+// and the original width of move-only build carriers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlannedDirectStart(u8);
+
+impl PlannedDirectStart {
+    fn public(shape: DirectStartShape) -> Self {
+        Self(DirectStartMetadata::heap(shape).bits())
+    }
+    fn private(shape: DirectStartShape) -> Self {
+        Self(DirectStartMetadata::private_map_allocation(shape, HeapObjectPlacement::Heap).bits())
+    }
+    fn metadata(self, placement: HeapObjectPlacement) -> DirectStartMetadata {
+        let mut metadata = DirectStartMetadata::from_bits(self.0)
+            .expect("a private plan emits checked start metadata");
+        if matches!(
+            metadata.shape,
+            DirectStartShape::Boxed | DirectStartShape::Cons
+        ) {
+            metadata.placement = placement;
+        }
+        metadata
+    }
+    fn shape(self) -> DirectStartShape {
+        self.metadata(HeapObjectPlacement::Heap).shape
+    }
+    fn is_private(self) -> bool {
+        self.metadata(HeapObjectPlacement::Heap)
+            .private_map_allocation
+    }
+}
+
 enum PreparedTermTailStarts<'plan> {
     Borrowed(&'plan [DirectStartShape]),
+    Planned(&'plan [PlannedDirectStart]),
     Fragment {
         shapes: &'plan [DirectStartShape],
         private_map_starts: &'plan [usize],
@@ -10500,6 +10527,7 @@ impl PreparedTermTailStarts<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Borrowed(starts) => starts.len(),
+            Self::Planned(starts) => starts.len(),
             Self::Fragment { shapes, .. } => shapes.len(),
             Self::Owned(starts) => starts.len(),
         }
@@ -10510,6 +10538,7 @@ impl PreparedTermTailStarts<'_> {
     fn metadata_at(&self, index: usize, placement: HeapObjectPlacement) -> DirectStartMetadata {
         match self {
             Self::Borrowed(starts) => DirectStartMetadata::allocated(starts[index], placement),
+            Self::Planned(starts) => starts[index].metadata(placement),
             Self::Fragment {
                 shapes,
                 private_map_starts,
@@ -12852,15 +12881,18 @@ impl RegionSetOwner {
                 RegionSetWritableAppendRejection::Build(RegionSetTermBuildRejection::Allocation),
             ));
         }
-        starts.extend([
-            DirectStartShape::Boxed,
-            DirectStartShape::Interior,
-            DirectStartShape::Interior,
-            DirectStartShape::Interior,
-            DirectStartShape::Interior,
-            DirectStartShape::Interior,
-            DirectStartShape::Interior,
-        ]);
+        starts.extend(
+            [
+                DirectStartShape::Boxed,
+                DirectStartShape::Interior,
+                DirectStartShape::Interior,
+                DirectStartShape::Interior,
+                DirectStartShape::Interior,
+                DirectStartShape::Interior,
+                DirectStartShape::Interior,
+            ]
+            .map(PlannedDirectStart::public),
+        );
         let direct_starts = match finish_exact_build_box(starts, 7) {
             Ok(starts) => starts,
             Err(_) => {
@@ -12901,7 +12933,6 @@ impl RegionSetOwner {
             root: 0,
             node_placements: BuildVec::new_in(allocator.clone()).into_boxed_slice(),
             direct_starts,
-            direct_private_starts: BuildVec::new_in(allocator).into_boxed_slice(),
             direct_words: 7,
             allocation_words: 0,
             cold_descriptors: 0,
@@ -19990,20 +20021,7 @@ fn initialize_term_build_starts(
                 plan.direct_starts
                     .get(index - source.descriptor.young_len)
                     .copied()
-                    .map(|shape| {
-                        if plan
-                            .direct_private_starts
-                            .binary_search(&(index - source.descriptor.young_len))
-                            .is_ok()
-                        {
-                            DirectStartMetadata::private_map_allocation(
-                                shape,
-                                draft.new_object_placement,
-                            )
-                        } else {
-                            DirectStartMetadata::allocated(shape, draft.new_object_placement)
-                        }
-                    })
+                    .map(|start| start.metadata(draft.new_object_placement))
                     .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?
             } else {
                 DirectStartMetadata::heap(DirectStartShape::Vacant)
@@ -20545,12 +20563,11 @@ fn initialize_multi_fragment_starts(
     draft: &mut B5Draft,
     source: &LiveB5Source<'_>,
     plans: &[FragmentCopyPlan],
-    additional_starts: (&[DirectStartShape], &[usize]),
+    additional_starts: &[PlannedDirectStart],
     young_capacity: usize,
     young_len: usize,
     copy_faults: &FragmentHeapCopyFaultSelector,
 ) -> Result<(), FragmentHeapCopyRejection> {
-    let (additional_starts, additional_private_starts) = additional_starts;
     let first_imported_byte = source.descriptor.young_len / STARTS_PER_BYTE;
     let imported_end_byte = young_len
         .checked_add(STARTS_PER_BYTE - 1)
@@ -20573,13 +20590,7 @@ fn initialize_multi_fragment_starts(
             additional_starts
                 .iter()
                 .copied()
-                .enumerate()
-                .map(|(offset, shape)| {
-                    (
-                        shape,
-                        additional_private_starts.binary_search(&offset).is_ok(),
-                    )
-                }),
+                .map(|start| (start.shape(), start.is_private())),
         );
     for byte_index in 0..draft.core().young.starts.len() {
         let packed = pack_start_byte(byte_index, |index| {

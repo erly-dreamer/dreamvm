@@ -892,7 +892,6 @@ fn expand_message_graph(
     let mut nodes: BuildVec<TermBuildNode> = BuildVec::new_in(allocator.clone());
     let mut placements = BuildVec::new_in(allocator.clone());
     let mut starts = BuildVec::new_in(allocator.clone());
-    let mut private_starts = BuildVec::new_in(allocator.clone());
     let mut outputs = BuildVec::new_in(allocator.clone());
     let mut work: BuildVec<(ExecutionWord, usize, bool)> = BuildVec::new_in(allocator.clone());
     // A literal-origin graph keeps its shared literal aliasing on the detached
@@ -1238,22 +1237,24 @@ fn expand_message_graph(
             starts
                 .try_reserve(route.physical_words())
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            starts.resize(base + route.physical_words(), DirectStartShape::Interior);
-            private_starts
-                .try_reserve(route.starts().len() - 1)
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            starts.resize(
+                base + route.physical_words(),
+                PlannedDirectStart::public(DirectStartShape::Interior),
+            );
             for start in route.starts() {
                 let offset = base
                     .checked_add(start.offset)
                     .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                starts[offset] = if start.shape == FragmentObjectShape::Cons {
+                let shape = if start.shape == FragmentObjectShape::Cons {
                     DirectStartShape::Cons
                 } else {
                     DirectStartShape::Boxed
                 };
-                if start.private {
-                    private_starts.push(offset);
-                }
+                starts[offset] = if start.private {
+                    PlannedDirectStart::private(shape)
+                } else {
+                    PlannedDirectStart::public(shape)
+                };
             }
         } else {
             for (shape, words) in node.selected_seal_direct_shapes()? {
@@ -1263,8 +1264,11 @@ fn expand_message_graph(
                 starts
                     .try_reserve(words)
                     .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                starts.push(shape);
-                starts.extend(core::iter::repeat_n(DirectStartShape::Interior, words - 1));
+                starts.push(PlannedDirectStart::public(shape));
+                starts.extend(core::iter::repeat_n(
+                    PlannedDirectStart::public(DirectStartShape::Interior),
+                    words - 1,
+                ));
             }
         }
         reserve_one(&mut nodes)?;
@@ -1291,7 +1295,6 @@ fn expand_message_graph(
         root,
         node_placements: finish_message_array(placements)?,
         direct_starts: finish_message_array(starts)?,
-        direct_private_starts: finish_message_array(private_starts)?,
         direct_words,
         allocation_words,
         cold_descriptors,
@@ -1780,8 +1783,11 @@ impl RegionSetOwner {
                 starts
                     .try_reserve(words)
                     .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                starts.push(shape);
-                starts.extend(core::iter::repeat_n(DirectStartShape::Interior, words - 1));
+                starts.push(PlannedDirectStart::public(shape));
+                starts.extend(core::iter::repeat_n(
+                    PlannedDirectStart::public(DirectStartShape::Interior),
+                    words - 1,
+                ));
             }
             nodes.push(prepared);
         }
@@ -1815,7 +1821,6 @@ impl RegionSetOwner {
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
             direct_starts: finish_exact_build_box(starts, start_count)
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
-            direct_private_starts: BuildVec::new_in(capture_allocator()).into_boxed_slice(),
             direct_words,
             allocation_words,
             cold_descriptors,

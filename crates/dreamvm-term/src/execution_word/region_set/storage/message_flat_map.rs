@@ -15,19 +15,40 @@ pub(super) fn expand_flat_map(
     reuse_literal: bool,
 ) -> Result<Option<TermBuildNode>, RegionSetTermBuildRejection> {
     let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
+    let LexicalTermClass::Map { pairs: pair_count } = reader
+        .with_term_ref(word, |term| term.class())
+        .map_err(|_| invalid())?
+        .map_err(|_| invalid())?
+    else {
+        return Ok(None);
+    };
+    let expected_children = pair_count
+        .checked_mul(2)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let large = pair_count > PERSISTENT_FLAT_MAP_LIMIT;
     let mut children = BuildVec::new_in(allocator.clone());
+    children
+        .try_reserve_exact(expected_children)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
     let mut entries = Vec::new();
+    if large {
+        entries
+            .try_reserve_exact(pair_count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    }
     let mut visit_error = None;
-    let pair_count = reader
+    let observed_pair_count = reader
         .with_term_ref(word, |term| {
-            let large = matches!(term.class(), Ok(LexicalTermClass::Map { pairs }) if pairs > PERSISTENT_FLAT_MAP_LIMIT);
             term.visit_map_entries(|key, value| {
                 let pair = (|| {
                     if large {
-                        entries.try_reserve(1).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        entries
+                            .try_reserve(1)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                         entries.push(DirectHamtBuildEntry {
                             hash: MapKeyHash64::from_raw(key.exact_hash().map_err(|_| invalid())?),
-                            key: ExecutionWord::nil(), value: ExecutionWord::nil(),
+                            key: ExecutionWord::nil(),
+                            value: ExecutionWord::nil(),
                         });
                     }
                     let key = super::direct_copy::push_message_copy_child(
@@ -42,9 +63,6 @@ pub(super) fn expand_flat_map(
                         values,
                         work,
                     )?;
-                    children
-                        .try_reserve(2)
-                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                     children.extend([key, value]);
                     Ok::<_, RegionSetTermBuildRejection>(())
                 })();
@@ -62,13 +80,7 @@ pub(super) fn expand_flat_map(
     if let Some(error) = visit_error {
         return Err(error);
     }
-    let Some(pair_count) = pair_count else {
-        return Ok(None);
-    };
-    let expected_children = pair_count
-        .checked_mul(2)
-        .ok_or(RegionSetTermBuildRejection::Capacity)?;
-    if children.len() != expected_children {
+    if observed_pair_count != Some(pair_count) || children.len() != expected_children {
         return Err(invalid());
     }
     let children = finish_exact_build_box(children, expected_children)

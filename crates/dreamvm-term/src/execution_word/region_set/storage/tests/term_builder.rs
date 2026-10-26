@@ -4543,7 +4543,10 @@ fn lexical_peer_message_copy_routes_large_flat_map_placement() {
         2 + 4 + 2 * 33,
         "HAMT routes change the map shell"
     );
-    let physical_words = 2 + 4 + 2 * 33;
+    let physical_words = LiveB5Source::open_region_set_detach(&sender)
+        .unwrap()
+        .descriptor
+        .young_len;
     let mut undersized = FreshDirectInput::empty();
     undersized.capacity = 16;
     let mut undersized_receiver = RegionSetOwner::build(
@@ -5098,7 +5101,7 @@ fn canonical_large_map_build_hashes_nested_keys_through_its_output_routes() {
             .count(),
         2
     );
-    assert!(!plan.direct_private_starts.is_empty());
+    assert!(plan.direct_starts.iter().any(|start| start.is_private()));
     let plan = plan
         .prepare_same_vm_process_term_build(
             |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
@@ -5257,5 +5260,5 @@ fn selected_large_map_build_yields_inside_hashes_and_route_placement() {
         panic!("a map has a node");
     };
     assert!(matches!(plan.nodes[map], TermBuildNode::HamtMap { .. }));
-    assert!(!plan.direct_private_starts.is_empty());
+    assert!(plan.direct_starts.iter().any(|start| start.is_private()));
 }

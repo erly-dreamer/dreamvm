@@ -59,7 +59,8 @@ use super::fragment_lifecycle::{
     OwnedTermPublicationRejection, OwnedTermStorage, RootResolutionRejection,
 };
 use super::hamt_layout::{
-    HamtLayoutRejection, HamtRouteHashChild, HamtRouteLayout, build_hamt_route_layout,
+    HamtLayoutRejection, HamtRouteHashChild, HamtRouteLayout, HamtRouteLeaf, HamtRouteNode,
+    HamtRouteStart, build_hamt_route_layout_with_bound,
 };
 use super::otp_internal_hash::{
     OtpHashEntryRole, OtpHashReport, OtpHashTask, OtpHashVisit, OtpMapHashPath, is_immediate_value,
@@ -2930,6 +2931,60 @@ struct PreparedFragmentMapRoute {
     layout: Arc<HamtRouteLayout>,
 }
 
+fn route_node_payload(node: &HamtRouteNode) -> Result<(u64, u64), PersistentMapRejection> {
+    let (bytes, allocations) = match node {
+        HamtRouteNode::Leaf { .. } => return Ok((0, 0)),
+        HamtRouteNode::Bitmap { children, .. } => {
+            let mut bytes = payload_bytes(children.capacity(), size_of::<HamtRouteNode>())?;
+            let mut allocations = u64::from(children.capacity() != 0);
+            for child in children {
+                let (child_bytes, child_allocations) = route_node_payload(child)?;
+                bytes = bytes
+                    .checked_add(child_bytes)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                allocations = allocations
+                    .checked_add(child_allocations)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+            }
+            (bytes, allocations)
+        }
+        HamtRouteNode::Collision { pairs, .. } => (
+            payload_bytes(pairs.capacity(), size_of::<HamtRouteLeaf>())?,
+            u64::from(pairs.capacity() != 0),
+        ),
+    };
+    Ok((bytes, allocations))
+}
+
+fn route_layout_payload(layout: &HamtRouteLayout) -> Result<(u64, u64), PersistentMapRejection> {
+    let mut bytes = usize_u64(size_of::<HamtRouteLayout>())?
+        .checked_add(payload_bytes(
+            layout.children.capacity(),
+            size_of::<HamtRouteNode>(),
+        )?)
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    bytes = bytes
+        .checked_add(payload_bytes(
+            layout.starts.capacity(),
+            size_of::<HamtRouteStart>(),
+        )?)
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    let mut allocations = 1_u64
+        .checked_add(u64::from(layout.children.capacity() != 0))
+        .and_then(|count| count.checked_add(u64::from(layout.starts.capacity() != 0)))
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
+    for child in &layout.children {
+        let (child_bytes, child_allocations) = route_node_payload(child)?;
+        bytes = bytes
+            .checked_add(child_bytes)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        allocations = allocations
+            .checked_add(child_allocations)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+    }
+    Ok((bytes, allocations))
+}
+
 /// Canonical pair routing prepared from one sealed module-literal Flat map.
 /// Pair ordinals name the physical key/value positions in that scratch map.
 pub(super) struct ModuleLiteralFragmentMapBuildPlan {
@@ -3107,6 +3162,15 @@ impl CanonicalFragmentMapSchedule {
                 stage: "prepared Fragment map route slots",
             })?;
         self.route_layouts.resize_with(self.maps.len(), || None);
+        let base_bytes = self.report.retained_known_payload_bytes;
+        let mut route_bytes = payload_bytes(
+            self.route_layouts.capacity(),
+            size_of::<Option<Arc<PreparedFragmentMapRoute>>>(),
+        )?;
+        let mut route_allocations = u64::from(self.route_layouts.capacity() != 0);
+        let mut route_peak = base_bytes
+            .checked_add(route_bytes)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
         for position in 0..self.postorder.len() {
             let map = self.postorder[position];
             let object = *self
@@ -3133,6 +3197,7 @@ impl CanonicalFragmentMapSchedule {
                     stage: "prepared Fragment map route hashes",
                 }
             })?;
+            let hash_bytes = payload_bytes(hashes.capacity(), size_of::<u64>())?;
             for physical in 0..order.pair_count {
                 let key = projection
                     .pair(physical)
@@ -3144,7 +3209,14 @@ impl CanonicalFragmentMapSchedule {
                     opaque_maps,
                     FragmentPlanRoot::Word(key),
                 )?;
-                hashes.push(exact_semantic_hash(&FixedMapKeyState, &source)?.0);
+                let (hash, work) = exact_semantic_hash(&FixedMapKeyState, &source)?;
+                hashes.push(hash);
+                let key_peak = base_bytes
+                    .checked_add(route_bytes)
+                    .and_then(|bytes| bytes.checked_add(hash_bytes))
+                    .and_then(|bytes| bytes.checked_add(work.scratch_peak_known_payload_bytes))
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                route_peak = route_peak.max(key_peak);
             }
             let end = order
                 .order_start
@@ -3154,21 +3226,66 @@ impl CanonicalFragmentMapSchedule {
                 .pair_indices
                 .get(order.order_start..end)
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-            let layout =
-                build_hamt_route_layout(&hashes, semantic_order).map_err(|error| match error {
-                    HamtLayoutRejection::Allocation => PersistentMapRejection::Storage {
-                        stage: "prepared Fragment HAMT route",
-                    },
-                    HamtLayoutRejection::Capacity => PersistentMapRejection::CounterOverflow,
-                    HamtLayoutRejection::InvalidInput => {
-                        PersistentMapRejection::InvalidFragmentProjection
+            let (layout, constructor_bound) =
+                build_hamt_route_layout_with_bound(&hashes, semantic_order).map_err(|error| {
+                    match error {
+                        HamtLayoutRejection::Allocation => PersistentMapRejection::Storage {
+                            stage: "prepared Fragment HAMT route",
+                        },
+                        HamtLayoutRejection::Capacity => PersistentMapRejection::CounterOverflow,
+                        HamtLayoutRejection::InvalidInput => {
+                            PersistentMapRejection::InvalidFragmentProjection
+                        }
                     }
                 })?;
+            // The constructor bound includes every temporary and output Vec
+            // capacity it requested, even when an earlier buffer was freed.
+            // Prior routes and this map's hash vector are still live here.
+            let constructor_peak = base_bytes
+                .checked_add(route_bytes)
+                .and_then(|bytes| bytes.checked_add(hash_bytes))
+                .and_then(|bytes| bytes.checked_add(constructor_bound))
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            route_peak = route_peak.max(constructor_peak);
+            let (layout_bytes, layout_allocations) = route_layout_payload(&layout)?;
+            let prepared_bytes = usize_u64(size_of::<PreparedFragmentMapRoute>())?
+                .checked_add(hash_bytes)
+                .and_then(|bytes| bytes.checked_add(layout_bytes))
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
             self.route_layouts[map] = Some(Arc::new(PreparedFragmentMapRoute {
                 pair_hashes: hashes,
                 layout: Arc::new(layout),
             }));
+            route_bytes = route_bytes
+                .checked_add(prepared_bytes)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            route_allocations = route_allocations
+                .checked_add(1 + u64::from(hash_bytes != 0))
+                .and_then(|count| count.checked_add(layout_allocations))
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            route_peak = route_peak.max(
+                base_bytes
+                    .checked_add(route_bytes)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            );
         }
+        // The route slots and their layouts remain live while module-literal
+        // lineage compacts the schedule. Count each constructed route once;
+        // writer plans only clone its Arc and do not own another layout.
+        self.report.retained_known_payload_bytes = self
+            .report
+            .retained_known_payload_bytes
+            .checked_add(route_bytes)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        self.report.retained_known_allocations = self
+            .report
+            .retained_known_allocations
+            .checked_add(route_allocations)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        self.report.simultaneous_peak_known_payload_bytes = self
+            .report
+            .simultaneous_peak_known_payload_bytes
+            .max(route_peak);
         Ok(())
     }
 
@@ -17711,9 +17828,9 @@ fn build_unreported_canonical_fragment_map_schedule(
     for &map in plan.postorder.iter() {
         let order = plan.orders[map];
         let object = plan.maps[map];
-        if !owner.uses_loader_flat_map_order(object)?
-            && !(object.shape() == FragmentObjectShape::HamtMap
-                && order.pair_count <= PERSISTENT_FLAT_MAP_LIMIT)
+        if !(owner.uses_loader_flat_map_order(object)?
+            || (object.shape() == FragmentObjectShape::HamtMap
+                && order.pair_count <= PERSISTENT_FLAT_MAP_LIMIT))
         {
             let source =
                 &plan.pair_indices[order.order_start..order.order_start + order.pair_count];
@@ -17957,6 +18074,7 @@ pub(super) fn prepare_module_literal_fragment_map_schedule(
         &roots,
         FragmentMapValidationPolicy::CopyMapKeys,
     )?;
+    drop(roots);
     schedule.prepare_route_layouts(source, &[])?;
     Ok(schedule)
 }

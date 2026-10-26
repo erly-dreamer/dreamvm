@@ -1230,10 +1230,7 @@ impl RegionSetOwner {
             young_end,
             cold_end,
             words,
-            starts: PreparedTermTailStarts::Fragment {
-                shapes: &plan.direct_starts,
-                private_map_starts: &plan.direct_private_starts,
-            },
+            starts: PreparedTermTailStarts::Planned(&plan.direct_starts),
             records,
         });
         let cohort_outputs = plan.cohort_outputs.take().and_then(|outputs| outputs.words);
@@ -2216,10 +2213,11 @@ impl RegionSetOwner {
                 }]
             )
             || plan.direct_starts.len() != words
-            || plan.direct_starts.first() != Some(&DirectStartShape::Boxed)
+            || plan.direct_starts.first().map(|start| start.shape())
+                != Some(DirectStartShape::Boxed)
             || plan.direct_starts[1..]
                 .iter()
-                .any(|shape| *shape != DirectStartShape::Interior)
+                .any(|start| start.shape() != DirectStartShape::Interior)
         {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }

@@ -3113,12 +3113,13 @@ impl RegionSetOwner {
                         .checked_add(1)
                         .ok_or(FragmentHeapCopyRejection::Capacity)?
                 || plan.direct_starts.len() != plan.direct_words
-                || plan.direct_starts.first() != Some(&DirectStartShape::Boxed)
+                || plan.direct_starts.first().map(|start| start.shape())
+                    != Some(DirectStartShape::Boxed)
                 || plan
                     .direct_starts
                     .iter()
                     .skip(1)
-                    .any(|shape| *shape != DirectStartShape::Interior)
+                    .any(|start| start.shape() != DirectStartShape::Interior)
                 || !matches!(
                     plan.node_placements.as_ref(),
                     [TermBuildNodePlacement::Direct {
@@ -3327,7 +3328,7 @@ impl RegionSetOwner {
                 .try_reserve_exact(added_words)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             starts.extend_from_slice(&literal_starts);
-            starts.extend_from_slice(&plan.direct_starts);
+            starts.extend(plan.direct_starts.iter().map(|start| start.shape()));
             let starts = finish_exact_box(starts, added_words)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             let identity = self
@@ -3778,12 +3779,13 @@ impl RegionSetOwner {
                     .checked_add(1)
                     .ok_or(FragmentHeapCopyRejection::Capacity)?
             || plan.direct_starts.len() != plan.direct_words
-            || plan.direct_starts.first() != Some(&DirectStartShape::Boxed)
+            || plan.direct_starts.first().map(|start| start.shape())
+                != Some(DirectStartShape::Boxed)
             || plan
                 .direct_starts
                 .iter()
                 .skip(1)
-                .any(|shape| *shape != DirectStartShape::Interior)
+                .any(|start| start.shape() != DirectStartShape::Interior)
             || plan.active_writable_alias.is_some()
             || !matches!(
                 plan.node_placements.as_ref(),
@@ -3948,7 +3950,7 @@ impl RegionSetOwner {
             young_end,
             cold_end: descriptor.cold_len,
             words,
-            starts: PreparedTermTailStarts::Borrowed(&plan.direct_starts),
+            starts: PreparedTermTailStarts::Planned(&plan.direct_starts),
             records: BuildVec::new_in(capture_allocator()),
         };
         self.commit_prepared_term_tail(tail);

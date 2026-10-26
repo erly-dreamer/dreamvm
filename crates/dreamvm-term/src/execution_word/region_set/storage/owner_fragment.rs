@@ -3908,17 +3908,24 @@ impl RegionSetOwner {
                     .try_reserve_exact(plan.direct_starts.len())
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                 let additional_base = starts.len();
-                starts.extend_from_slice(&plan.direct_starts);
+                starts.extend(plan.direct_starts.iter().map(|start| start.shape()));
                 let mut private_map_starts = private_map_starts.into_vec();
                 private_map_starts
-                    .try_reserve_exact(plan.direct_private_starts.len())
+                    .try_reserve_exact(
+                        plan.direct_starts
+                            .iter()
+                            .filter(|start| start.is_private())
+                            .count(),
+                    )
                     .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                for offset in plan.direct_private_starts.iter().copied() {
-                    private_map_starts.push(
-                        additional_base
-                            .checked_add(offset)
-                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                    );
+                for (offset, start) in plan.direct_starts.iter().enumerate() {
+                    if start.is_private() {
+                        private_map_starts.push(
+                            additional_base
+                                .checked_add(offset)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                        );
+                    }
                 }
                 let private_count = private_map_starts.len();
                 let private_map_starts = finish_exact_box(private_map_starts, private_count)
@@ -4319,8 +4326,7 @@ impl RegionSetOwner {
         let fragment_descriptor_end = first_descriptor;
         let mut imported_snapshot_roots = None;
         let mut imported_source_roots = None;
-        let mut additional_private_starts: &[usize] = &[];
-        let additional_starts: &[DirectStartShape] = match output_plan {
+        let additional_starts: &[PlannedDirectStart] = match output_plan {
             MultiFragmentOutputPlan::ExportSelectedRoots { .. } => &[],
             MultiFragmentOutputPlan::ImportedTermBuild { roles, plan } => {
                 let mut literal_roots = Vec::new();
@@ -4380,7 +4386,6 @@ impl RegionSetOwner {
                     .ok_or(FragmentHeapCopyRejection::Capacity)?;
                 exported_roots.push(exported_root);
                 imported_source_roots = Some(literal_roots);
-                additional_private_starts = &plan.direct_private_starts;
                 &plan.direct_starts
             }
             MultiFragmentOutputPlan::PersistentMapSnapshot(plan) => {
@@ -4454,11 +4459,11 @@ impl RegionSetOwner {
                         imported_snapshot_roots = Some(([key, value], 2));
                         exported_roots.push(result_word);
                         &[
-                            DirectStartShape::Boxed,
-                            DirectStartShape::Interior,
-                            DirectStartShape::Interior,
-                            DirectStartShape::Cons,
-                            DirectStartShape::Interior,
+                            PlannedDirectStart::public(DirectStartShape::Boxed),
+                            PlannedDirectStart::public(DirectStartShape::Interior),
+                            PlannedDirectStart::public(DirectStartShape::Interior),
+                            PlannedDirectStart::public(DirectStartShape::Cons),
+                            PlannedDirectStart::public(DirectStartShape::Interior),
                         ]
                     }
                     PersistentMapSnapshotBuildRole::Root(root) => {
@@ -4506,7 +4511,10 @@ impl RegionSetOwner {
                             .ok_or(FragmentHeapCopyRejection::Capacity)?;
                         imported_snapshot_roots = Some(([root, ExecutionWord::nil()], 1));
                         exported_roots.push(result_word);
-                        &[DirectStartShape::Cons, DirectStartShape::Interior]
+                        &[
+                            PlannedDirectStart::public(DirectStartShape::Cons),
+                            PlannedDirectStart::public(DirectStartShape::Interior),
+                        ]
                     }
                 }
             }
@@ -4563,7 +4571,7 @@ impl RegionSetOwner {
             &mut draft,
             &source,
             &plans,
-            (additional_starts, additional_private_starts),
+            additional_starts,
             descriptor.young_capacity,
             descriptor.young_len,
             copy_faults,
