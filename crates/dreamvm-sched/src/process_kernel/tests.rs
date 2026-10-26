@@ -2775,6 +2775,7 @@ fn terminal_cleanup_refusal_retains_inputs_until_once_only_close() {
         selected,
         LivePanicOwnerExitPayload::Owned {
             reason: Some(reason),
+            containment: false,
         },
         0,
         0,

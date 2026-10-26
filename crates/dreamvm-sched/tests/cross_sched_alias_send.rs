@@ -274,7 +274,7 @@ fn alias_send_from_sibling_reaches_owner_mailbox() {
             }
             Ok(None) => panic!("the routed alias reply is absent"),
             Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
             )) => continue,
             Err(error) => panic!("exact alias mailbox observation failed: {error:?}"),
         }

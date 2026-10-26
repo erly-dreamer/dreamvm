@@ -1201,6 +1201,10 @@ fn advance_selected_send_trace_filter(
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the required retirement sink keeps detach owners with the caller across its active heap loan"
+)]
 fn advance_selected_receive_trace_filters(
     process: &mut dreamvm_process::Process,
     heap: &mut dreamvm_gc::ProcessTermScope<'_>,

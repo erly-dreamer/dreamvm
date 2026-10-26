@@ -1107,7 +1107,7 @@ fn take_trace_messages(scheduler: &mut Scheduler, tracer: &Pid) -> Vec<Term> {
             }
             Ok(None) => return messages,
             Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
             )) => {}
             Err(failure) => panic!("tracer mailbox take failed: {failure:?}"),
         }

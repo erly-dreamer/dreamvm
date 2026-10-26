@@ -130,7 +130,7 @@ fn take_profiles(sched: &mut Scheduler, profiler: &dreamvm_term::Pid) -> Vec<Ter
             Ok(Some(message)) => messages.push(dreamvm_etf::owned_to_etf(message).unwrap()),
             Ok(None) => return messages,
             Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
             )) => {}
             Err(error) => panic!("profile mailbox take failed: {error:?}"),
         }

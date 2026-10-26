@@ -8488,7 +8488,7 @@ mod tests {
                     }
                     Ok(None)
                     | Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                     )) => {}
                     Err(error) => panic!("original connect trace observation failed: {error:?}"),
                 }
@@ -8673,7 +8673,7 @@ mod tests {
                 }
                 Ok(None) => {}
                 Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                 )) => {}
                 Err(error) => panic!("original flat command observation failed: {error:?}"),
             }
@@ -8801,7 +8801,7 @@ mod tests {
                     }
                     Ok(None) => {}
                     Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                     )) => {}
                     Err(error) => panic!("original OS callback observation failed: {error:?}"),
                 }
@@ -8874,7 +8874,7 @@ mod tests {
                     break;
                 }
                 Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                 )) => {}
                 Err(error) => panic!("original input observation failed: {error:?}"),
             }
@@ -8910,9 +8910,7 @@ mod tests {
                         }
                         Err(
                             crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending {
-                                    ..
-                                },
+                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                             ),
                         ) => {}
                         Err(error) => panic!("original start observation failed: {error:?}"),
@@ -9289,9 +9287,7 @@ mod tests {
                         Ok(value) => return value,
                         Err(
                             crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending {
-                                    ..
-                                },
+                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                             ),
                         ) => {}
                         Err(error) => panic!("original TCP trace observation failed: {error:?}"),
@@ -11267,9 +11263,7 @@ mod tests {
                             }
                             Err(
                                 crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending {
-                                        ..
-                                    },
+                                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                                 ),
                             ) => {}
                             Err(error) => panic!("running trace observation failed: {error:?}"),
@@ -12746,7 +12740,7 @@ mod tests {
                     break;
                 }
                 Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                 )) => {}
                 Err(failure) => panic!("timer mailbox detach failed: {failure:?}"),
             }
@@ -17456,7 +17450,7 @@ mod tests {
                 match sched.test_take_mailbox_message(&tracer) {
                     Ok(message) => return message,
                     Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                     )) => {}
                     Err(failure) => panic!("trace mailbox observation refused: {failure:?}"),
                 }
@@ -17549,7 +17543,7 @@ mod tests {
                 match sched.test_take_mailbox_message(&tracer) {
                     Ok(message) => return message,
                     Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                     )) => {}
                     Err(failure) => panic!("trace mailbox observation refused: {failure:?}"),
                 }
@@ -17647,7 +17641,7 @@ mod tests {
                 }
                 Ok(None) => break,
                 Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                 )) => {}
                 Err(failure) => panic!("original channel trace observation refused: {failure:?}"),
             }
@@ -19001,9 +18995,7 @@ mod tests {
                         Ok(message) => message,
                         Err(
                             crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending {
-                                    ..
-                                },
+                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                             ),
                         ) => continue,
                         Err(failure) => panic!("port mailbox detach failed: {failure:?}"),

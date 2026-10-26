@@ -587,13 +587,15 @@ impl ProcessKernel {
                     .expect("active containment retains its selected terminal")
                     .replace_reason(ExitReason::SystemLimit);
                 *containment = true;
-                advance = advance_claimed_selected_owner_exit(
-                    state,
-                    host_attachments,
-                    fibers,
-                    &mut claim,
-                    true,
-                );
+                if claim.detach_retirement.is_none() {
+                    advance = advance_claimed_selected_owner_exit(
+                        state,
+                        host_attachments,
+                        fibers,
+                        &mut claim,
+                        true,
+                    );
+                }
             }
             return match advance {
                 ClaimedSelectedOwnerExitAdvance::Prepared

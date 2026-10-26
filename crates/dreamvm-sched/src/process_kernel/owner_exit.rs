@@ -1013,8 +1013,30 @@ impl PendingSelectedResidentTerminal {
 }
 
 pub(crate) enum LivePanicOwnerExitPayload {
-    Rootless(RustPanicMessage),
-    Owned { reason: Option<OwnedTerm> },
+    Rootless {
+        message: RustPanicMessage,
+        containment: bool,
+    },
+    Owned {
+        reason: Option<OwnedTerm>,
+        containment: bool,
+    },
+}
+
+impl LivePanicOwnerExitPayload {
+    pub(crate) fn containment(&self) -> bool {
+        match self {
+            Self::Rootless { containment, .. } | Self::Owned { containment, .. } => *containment,
+        }
+    }
+
+    pub(crate) fn require_containment(&mut self) {
+        match self {
+            Self::Rootless { containment, .. } | Self::Owned { containment, .. } => {
+                *containment = true;
+            }
+        }
+    }
 }
 
 /// Exact owner of one deferred terminal-producer panic replacement.
@@ -1070,7 +1092,10 @@ pub(crate) fn build_live_panic_reason(
         Ok(bytes) => bytes,
         Err(_) => {
             return Err((
-                LivePanicOwnerExitPayload::Rootless(message),
+                LivePanicOwnerExitPayload::Rootless {
+                    message,
+                    containment: false,
+                },
                 SelectedOwnerExitPrepareDisposition::Retry,
             ));
         }
@@ -1095,7 +1120,13 @@ pub(crate) fn build_live_panic_reason(
                     SelectedOwnerExitPrepareDisposition::Invariant
                 }
             };
-            Err((LivePanicOwnerExitPayload::Rootless(message), disposition))
+            Err((
+                LivePanicOwnerExitPayload::Rootless {
+                    message,
+                    containment: false,
+                },
+                disposition,
+            ))
         }
     }
 }
@@ -2759,7 +2790,7 @@ pub(crate) fn advance_claimed_selected_owner_exit(
             }
             ClaimedSelectedOwnerExitWork::LivePanic {
                 selected,
-                payload: LivePanicOwnerExitPayload::Owned { reason },
+                payload: LivePanicOwnerExitPayload::Owned { reason, .. },
                 ..
             } => {
                 let selected = selected
@@ -2818,7 +2849,7 @@ pub(crate) fn advance_claimed_selected_owner_exit(
                 )
             }
             ClaimedSelectedOwnerExitWork::LivePanic {
-                payload: LivePanicOwnerExitPayload::Rootless(_),
+                payload: LivePanicOwnerExitPayload::Rootless { .. },
                 ..
             } => unreachable!("live panic fanout follows direct owned reason build"),
             ClaimedSelectedOwnerExitWork::DeferredOverride { .. }
@@ -6305,8 +6336,10 @@ pub(crate) fn finish_prepared_resident_close(
     );
     if let Some(payload) = cleanup.live_panic_retirement.take() {
         let incident = match payload {
-            LivePanicOwnerExitPayload::Rootless(message) => retire_selected_send_values(message),
-            LivePanicOwnerExitPayload::Owned { reason } => retire_selected_send_values(reason),
+            LivePanicOwnerExitPayload::Rootless { message, .. } => {
+                retire_selected_send_values(message)
+            }
+            LivePanicOwnerExitPayload::Owned { reason, .. } => retire_selected_send_values(reason),
         };
         retain_first_panic(incident.map_or(Ok(()), Err), &mut first);
     }

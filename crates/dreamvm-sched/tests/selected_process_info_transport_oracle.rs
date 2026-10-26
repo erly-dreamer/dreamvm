@@ -966,6 +966,7 @@ impl Value {
         Self::Tuple(fields)
     }
 
+    #[cfg(feature = "test-observability")]
     fn list(values: Vec<Self>) -> Self {
         values.into_iter().rev().fold(Self::Nil, |tail, head| {
             Self::Cons(Box::new(head), Box::new(tail))

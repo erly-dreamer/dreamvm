@@ -1798,10 +1798,10 @@ impl ProcessKernel {
         lease
             .restore_origin()
             .expect("taskless system-task preparation restores resident membership");
-        if let Some(cancellation) = detach_retirement.take() {
-            if let Err(payload) = cancellation.retire() {
-                return SelectedSystemTaskService::Contained(payload);
-            }
+        if let Some(cancellation) = detach_retirement.take()
+            && let Err(payload) = cancellation.retire()
+        {
+            return SelectedSystemTaskService::Contained(payload);
         }
         let Ok(Some((mut pending_gc, mut pending_code, mut internal_modules, deliveries))) =
             prepared_replies
@@ -2663,10 +2663,10 @@ impl ProcessKernel {
         lease
             .restore_origin()
             .expect("parked completed GC restores exact resident membership");
-        if let Some(cancellation) = detach_retirement {
-            if let Err(payload) = cancellation.retire() {
-                return Ok(SelectedSystemTaskService::Contained(payload));
-            }
+        if let Some(cancellation) = detach_retirement
+            && let Err(payload) = cancellation.retire()
+        {
+            return Ok(SelectedSystemTaskService::Contained(payload));
         }
         let Some(deliveries) = prepared_replies else {
             return Ok(SelectedSystemTaskService::Retry);
@@ -3984,13 +3984,13 @@ impl ProcessKernel {
         lease
             .restore_origin()
             .expect("parked code-check completion restores resident membership");
-        if let Some(cancellation) = detach_retirement {
-            if let Err(payload) = cancellation.retire() {
-                return Ok(Some(SelectedSystemCodeCheckCompletion {
-                    reductions: 0,
-                    publication_incident: Some(payload),
-                }));
-            }
+        if let Some(cancellation) = detach_retirement
+            && let Err(payload) = cancellation.retire()
+        {
+            return Ok(Some(SelectedSystemCodeCheckCompletion {
+                reductions: 0,
+                publication_incident: Some(payload),
+            }));
         }
         let Some((reductions, deliveries, internal, internal_results)) = prepared else {
             return Ok(None);

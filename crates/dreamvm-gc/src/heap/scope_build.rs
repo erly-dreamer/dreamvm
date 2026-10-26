@@ -3125,6 +3125,10 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
     /// A `Build` rejection is source-conserving and retryable. A `Detach`
     /// rejection happens after the resident owner swap and therefore requires
     /// fatal containment by the scheduler; no detached result was published.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the supplied cancellation slot already owns another detach.
     pub fn build_detached(
         self,
         retirement: &mut Option<ProcessOwnedTermCohortDetachCancellation>,
@@ -3512,6 +3516,10 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
     ///
     /// Returns `Install` with the exact retry recipe before publication, or a
     /// postcommit `Detach`/`Publication` failure requiring fatal containment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the supplied cancellation slot already owns another detach.
     #[allow(
         clippy::result_large_err,
         reason = "precommit rejection retains the exact move-only roles and plan without allocating"

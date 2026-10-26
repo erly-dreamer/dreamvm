@@ -251,6 +251,10 @@ pub(crate) enum SelectedReceiveTracePreparation {
 /// BEAM, taskless, and RustHost residents without lending a heap word beyond
 /// the scope or publishing a trace before the complete cohort is admitted.
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the required retirement sink returns detach custody to the outer resident loan owner"
+)]
 pub(crate) fn prepare_selected_receive_trace_batch(
     state: &ProcessState,
     process: &mut dreamvm_process::Process,
@@ -1685,7 +1689,6 @@ pub(crate) fn install_native_selected_resident_inbox_publication<'roots, 'owner>
             unreachable!("the selected system task fallback separates before installation")
         }
     };
-    drop(process_cell);
     let retained_zero_roots = retained_zero_roots.take();
     let postcommit = match installed {
         Ok(postcommit) => postcommit,

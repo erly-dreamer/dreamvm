@@ -54,6 +54,13 @@ struct SubtractProbe {
 }
 
 #[derive(Debug)]
+#[cfg_attr(
+    not(feature = "test-observability"),
+    allow(
+        dead_code,
+        reason = "the low-budget receipt fields are asserted by feature-gated continuation controls"
+    )
+)]
 struct SubtractResume {
     before: i32,
     after: i32,

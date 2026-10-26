@@ -492,7 +492,7 @@ fn watched_reply_applies_seq_trace_receive_semantics() {
             Ok(Some(value)) => events.push(dreamvm_etf::owned_to_etf(value).unwrap()),
             Ok(None) => break,
             Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
             )) => {}
             Err(error) => panic!("trace detach failed: {error:?}"),
         }

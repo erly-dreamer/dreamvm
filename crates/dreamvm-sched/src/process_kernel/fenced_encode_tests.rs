@@ -656,7 +656,7 @@ fn real_fenced_encoder_defers_owned_arrival_and_gc_but_processes_following_kill(
                 Ok(Some(down)) => break down,
                 Ok(None)
                 | Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                 )) => {}
                 Err(error) => panic!("fenced kill monitor: {error:?}"),
             }

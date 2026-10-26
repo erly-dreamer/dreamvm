@@ -503,24 +503,23 @@ impl ProcessImpl {
     > {
         let message = self.direct_process_bif_argument_word(call, argument)?;
         let mut retirement = None;
-        let cohort =
-            match process.detach_selected_seq_trace_print_roles(
-                prepared,
-                scope,
-                lease,
-                message,
-                &mut retirement,
-            ) {
-                Ok(cohort) => cohort,
-                Err(rejection) => {
-                    if let Some(cancellation) = retirement {
-                        self.retain_resident_code_mutation_retirement(
-                            ResidentCodeMutationRetirement::DetachCancellation(cancellation),
-                        );
-                    }
-                    return Ok(Err(rejection));
+        let cohort = match process.detach_selected_seq_trace_print_roles(
+            prepared,
+            scope,
+            lease,
+            message,
+            &mut retirement,
+        ) {
+            Ok(cohort) => cohort,
+            Err(rejection) => {
+                if let Some(cancellation) = retirement {
+                    self.retain_resident_code_mutation_retirement(
+                        ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+                    );
                 }
-            };
+                return Ok(Err(rejection));
+            }
+        };
         let mut roles = cohort.into_terms();
         let message = roles
             .next()

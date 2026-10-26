@@ -195,7 +195,7 @@ fn messages(sched: &mut Scheduler, pid: &DreamPid) -> Vec<OwnedTerm> {
             Ok(Some(message)) => messages.push(message),
             Ok(None) => return messages,
             Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
             )) => {}
             Err(error) => panic!("selected mailbox projection failed: {error:?}"),
         }

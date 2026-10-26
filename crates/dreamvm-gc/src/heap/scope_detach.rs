@@ -576,6 +576,10 @@ impl ProcessTermScope<'_> {
     ///
     /// Returns the exact term-domain, source-root, allocation, representation,
     /// structural, or Fragment publication rejection.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the supplied cancellation slot already owns another detach.
     pub fn detach_message_root_batch(
         &mut self,
         lease: &SchedulerTermLease,
@@ -620,6 +624,10 @@ impl ProcessTermScope<'_> {
     /// Returns a typed source, projection, portable-immediate, Fragment,
     /// publication, or exact-cardinality failure. Every failure leaves the
     /// source heap and source value valid.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the supplied cancellation slot already owns another detach.
     pub fn detach_owned_term(
         &mut self,
         lease: &SchedulerTermLease,
@@ -707,6 +715,10 @@ impl ProcessTermScope<'_> {
     ///
     /// Returns a typed detach rejection if the lease, source, or immutable
     /// destination preparation cannot be admitted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the supplied cancellation slot already owns another detach.
     pub fn detach_term(
         &mut self,
         lease: &SchedulerTermLease,
@@ -745,6 +757,10 @@ impl ProcessTermScope<'_> {
     /// Returns a typed projection, tuple-shape, or immutable-detach failure.
     /// Every failure leaves the tuple and its child rooted in the source
     /// process.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the supplied cancellation slot already owns another detach.
     pub fn detach_owned_tuple_element(
         &mut self,
         lease: &SchedulerTermLease,
@@ -1233,6 +1249,10 @@ impl ProcessTermScope<'_> {
     /// Returns the exact empty, scratch, source, projection, portable,
     /// Fragment, publication, cardinality, or final-cohort rejection. Every
     /// failure leaves the source heap and every source value valid.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the supplied cancellation slot already owns another detach.
     pub fn detach_owned_term_cohort(
         &mut self,
         lease: &SchedulerTermLease,
@@ -1300,7 +1320,7 @@ impl ProcessTermScope<'_> {
         destination_arities: &[core::num::NonZeroUsize],
         retirement: &mut Option<ProcessOwnedTermCohortDetachCancellation>,
     ) -> Result<OwnedTermFanout, ProcessOwnedTermFanoutDetachFailure> {
-        let result = (|| {
+        (|| {
             if roots.is_empty() {
                 return Err(ProcessOwnedTermFanoutDetachFailure::EmptySources);
             }
@@ -1378,8 +1398,7 @@ impl ProcessTermScope<'_> {
             Ok(OwnedTermFanout {
                 cohorts: cohorts.into_boxed_slice(),
             })
-        })();
-        result
+        })()
     }
 }
 

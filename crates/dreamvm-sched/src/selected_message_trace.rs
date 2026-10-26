@@ -629,6 +629,10 @@ impl PendingMessageTraceEvaluation {
     /// Advance one original evaluator or primitive stage. Heap growth stays
     /// with the actual caller, which supplies its complete inventory for the
     /// returned import or the immediate invocation terminal.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the retirement sink preserves detach ownership until the caller releases its process and heap loans"
+    )]
     pub(crate) fn service(
         &mut self,
         process: &mut dreamvm_process::Process,

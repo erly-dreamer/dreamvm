@@ -291,7 +291,7 @@ fn delivered_messages(scheduler: &mut Scheduler, receiver: &DreamPid) -> Vec<Ter
             Ok(Some(value)) => messages.push(dreamvm_etf::owned_to_etf(value).unwrap()),
             Ok(None) => return messages,
             Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
             )) => {}
             Err(error) => panic!("selected mailbox take failed: {error:?}"),
         }

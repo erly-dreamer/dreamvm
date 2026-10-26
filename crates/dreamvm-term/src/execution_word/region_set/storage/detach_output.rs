@@ -152,11 +152,11 @@ impl RegionSetDetachOutputPreparation {
         }
     }
 
-    pub(super) fn source_node_batches_mut<'nodes>(
-        &'nodes mut self,
+    pub(super) fn source_node_batches_mut(
+        &mut self,
     ) -> (
-        Option<&'nodes mut [RegionSetDetachNode]>,
-        Option<&'nodes mut [RegionSetDetachNode]>,
+        Option<&mut [RegionSetDetachNode]>,
+        Option<&mut [RegionSetDetachNode]>,
     ) {
         let traversal = self
             .traversal

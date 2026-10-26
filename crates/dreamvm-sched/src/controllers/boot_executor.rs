@@ -1637,9 +1637,7 @@ mod tests {
                         Ok(None) => None,
                         Err(
                             crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending {
-                                    ..
-                                },
+                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                             ),
                         ) => None,
                         Err(error) => panic!("directive observation failed: {error:?}"),

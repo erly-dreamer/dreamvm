@@ -693,11 +693,8 @@ mod tests {
                 )
                 .unwrap();
             let mut retirement = None;
-            let detached = heap.detach_fragment_root_batch(
-                &lease,
-                &[built.exported_root],
-                &mut retirement,
-            );
+            let detached =
+                heap.detach_fragment_root_batch(&lease, &[built.exported_root], &mut retirement);
             if let Some(cancellation) = retirement.take() {
                 cancellation
                     .retire()

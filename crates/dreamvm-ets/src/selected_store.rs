@@ -879,11 +879,7 @@ mod tests {
                 .retire()
                 .expect("ETS fixture cancellation retires after owner drop");
         }
-        let object = detached
-            .result
-            .unwrap()
-            .into_owned()
-            .unwrap();
+        let object = detached.result.unwrap().into_owned().unwrap();
         let insert = table
             .snapshot()
             .query(23)

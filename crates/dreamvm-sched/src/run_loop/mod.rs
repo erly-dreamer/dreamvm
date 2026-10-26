@@ -538,7 +538,7 @@ impl ReservedBeamProcess<'_> {
                         if !scope.has_persistent_literal_origins() {
                             return Ok(None);
                         }
-                        let arguments = task
+                        task
                             .interp
                             .with_selected_spawn_argument_slots(argument_count, |words| {
                                 scope
@@ -551,8 +551,7 @@ impl ReservedBeamProcess<'_> {
                                     .map(Some)
                                     .map_err(|_| DirectSpawnError::SystemLimit)
                             })
-                            .expect("the original entry prefix remains reserved");
-                        arguments
+                            .expect("the original entry prefix remains reserved")
                     });
                 match prepared {
                     Ok(arguments) => arguments,
@@ -14294,7 +14293,7 @@ mod suspended_signal_service_tests {
             match sched.test_take_mailbox_message(pid) {
                 Ok(message) => return message,
                 Err(crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
-                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                 )) => {}
                 Err(failure) => panic!("exact mailbox observation failed: {failure:?}"),
             }

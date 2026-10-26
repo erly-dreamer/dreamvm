@@ -3591,7 +3591,7 @@ impl ProcessKernel {
                     dreamvm_error::ResumeContextTerminal::Failed
                     | dreamvm_error::ResumeContextTerminal::Continued
                     | dreamvm_error::ResumeContextTerminal::Unattempted => {
-                        drop(destination.reason.take());
+                        let _ = destination.reason.take();
                         drop(std::mem::take(&mut destination.literal_area_admissions));
                         (
                             ExitReason::SystemLimit,

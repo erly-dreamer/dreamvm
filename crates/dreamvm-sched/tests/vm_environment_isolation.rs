@@ -50,7 +50,7 @@ async fn read_child_output(
                     Ok(Some(message)) => message,
                     Ok(None) => break,
                     Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                     )) => continue,
                     Err(failure) => panic!("child output detach failed: {failure:?}"),
                 };

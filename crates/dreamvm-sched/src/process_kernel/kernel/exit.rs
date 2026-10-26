@@ -872,7 +872,10 @@ impl ProcessKernel {
                 let (selected, reason) = failure.into_terminal_and_preselection_replacement();
                 self.park_live_panic_selection(
                     selected,
-                    LivePanicOwnerExitPayload::Owned { reason },
+                    LivePanicOwnerExitPayload::Owned {
+                        reason,
+                        containment: false,
+                    },
                     0,
                     disposition,
                 )
@@ -1156,6 +1159,7 @@ impl ProcessKernel {
                     selected,
                     LivePanicOwnerExitPayload::Owned {
                         reason: replacement,
+                        containment: false,
                     },
                     0,
                     disposition,
@@ -1659,6 +1663,7 @@ impl ProcessKernel {
         let payload = match build_live_panic_reason(self.state.term_domain_lease(), message) {
             Ok(reason) => LivePanicOwnerExitPayload::Owned {
                 reason: Some(reason),
+                containment: false,
             },
             Err((payload, disposition)) => {
                 return self.park_live_panic_selection(selected, payload, 0, disposition);
@@ -1712,6 +1717,7 @@ impl ProcessKernel {
                     selected,
                     LivePanicOwnerExitPayload::Owned {
                         reason: replacement,
+                        containment: false,
                     },
                     0,
                     disposition,
@@ -1728,6 +1734,7 @@ impl ProcessKernel {
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
         let LivePanicOwnerExitPayload::Owned {
             reason: Some(reason),
+            containment,
         } = payload
         else {
             unreachable!("live panic preparation starts with an owned exact reason")
@@ -1744,6 +1751,7 @@ impl ProcessKernel {
                     selected,
                     LivePanicOwnerExitPayload::Owned {
                         reason: Some(replacement),
+                        containment,
                     },
                     attempt,
                     disposition,
@@ -2209,6 +2217,7 @@ impl ProcessKernel {
                 selected,
                 LivePanicOwnerExitPayload::Owned {
                     reason: Some(reason),
+                    containment: false,
                 },
                 0,
                 now_ms,
@@ -2354,7 +2363,7 @@ impl ProcessKernel {
         );
         if let Err(failure) = prepared {
             lease.finish_parked();
-            super::owner_exit::retire_owner_exit_detach(detach_retirement.take());
+            crate::process_kernel::owner_exit::retire_owner_exit_detach(detach_retirement.take());
             return Err(failure.attach(selected, preselection_replacement));
         }
         debug_assert!(exit_traces.is_empty(), "native-only has no exit tracer");
@@ -2422,7 +2431,7 @@ impl ProcessKernel {
             // that fence owns the parked close, not the initial prepare retry.
             let _ = terminal.retry.take();
             park_deferred_selected_owner_exit_on_lease(lease, terminal);
-            super::owner_exit::retire_owner_exit_detach(detach_retirement.take());
+            crate::process_kernel::owner_exit::retire_owner_exit_detach(detach_retirement.take());
             // The complete close now owns the callback's reason and terminal
             // authority. Release its rootless FIFO head so the callback's
             // ordered reply and completion fence can enter behind it.
@@ -2444,7 +2453,7 @@ impl ProcessKernel {
         let closing = lease
             .prepare_closing_disposition(&terminal.closing, terminal.prepared.cleanup.owner_exit());
         lease.finish_parked_closing(closing);
-        super::owner_exit::retire_owner_exit_detach(detach_retirement.take());
+        crate::process_kernel::owner_exit::retire_owner_exit_detach(detach_retirement.take());
         Ok(Some(terminal))
     }
 
@@ -3199,7 +3208,20 @@ impl ProcessKernel {
         {
             selected.prepared.selected_prefix_drained = true;
         }
-        let mut containment = prefix_fatal.is_some() || overflow_retirement_incident;
+        let mut containment = prefix_fatal.is_some()
+            || overflow_retirement_incident
+            || matches!(
+                claim.work.as_ref(),
+                Some(ClaimedSelectedOwnerExitWork::Prepare {
+                    containment: true,
+                    ..
+                })
+            )
+            || matches!(
+                claim.work.as_ref(),
+                Some(ClaimedSelectedOwnerExitWork::LivePanic { payload, .. })
+                    if payload.containment()
+            );
         if let Some((reason, incident)) = prefix_fatal {
             match claim
                 .work
@@ -3243,16 +3265,20 @@ impl ProcessKernel {
                 .expect("an armed live panic retains its pending purpose")
             {
                 ClaimedSelectedOwnerExitWork::LivePanic {
-                    payload: LivePanicOwnerExitPayload::Rootless(message),
+                    payload:
+                        LivePanicOwnerExitPayload::Rootless {
+                            message,
+                            containment,
+                        },
                     ..
-                } => Some(message.clone()),
+                } => Some((message.clone(), *containment)),
                 ClaimedSelectedOwnerExitWork::LivePanic {
                     payload: LivePanicOwnerExitPayload::Owned { .. },
                     ..
                 } => None,
                 _ => unreachable!("live panic classification retains its exact purpose"),
             };
-            if let Some(message) = rootless_message {
+            if let Some((message, payload_containment)) = rootless_message {
                 match build_live_panic_reason(self.state.term_domain_lease(), message) {
                     Ok(reason) => {
                         let ClaimedSelectedOwnerExitWork::LivePanic { payload, .. } = claim
@@ -3264,6 +3290,7 @@ impl ProcessKernel {
                         };
                         *payload = LivePanicOwnerExitPayload::Owned {
                             reason: Some(reason),
+                            containment: payload_containment,
                         };
                     }
                     Err((_payload, SelectedOwnerExitPrepareDisposition::Retry)) => {
@@ -3283,10 +3310,24 @@ impl ProcessKernel {
                     }
                     Err((_, SelectedOwnerExitPrepareDisposition::Capacity))
                     | Err((_, SelectedOwnerExitPrepareDisposition::Invariant)) => {
+                        if let Some(ClaimedSelectedOwnerExitWork::LivePanic {
+                            payload,
+                            selected: Some(selected),
+                            ..
+                        }) = claim.work.as_mut()
+                        {
+                            payload.require_containment();
+                            selected.replace_reason(ExitReason::SystemLimit);
+                        }
                         containment = true;
                     }
                 }
             }
+            containment |= matches!(
+                claim.work.as_ref(),
+                Some(ClaimedSelectedOwnerExitWork::LivePanic { payload, .. })
+                    if payload.containment()
+            );
         }
 
         if matches!(
@@ -3351,36 +3392,52 @@ impl ProcessKernel {
                         SelectedOwnerExitPrepareDisposition::Capacity
                             | SelectedOwnerExitPrepareDisposition::Invariant
                     ) {
-                        let work = claim
+                        match claim
                             .work
                             .as_mut()
-                            .expect("containment retains its selected seed");
-                        let selected = match work {
-                            ClaimedSelectedOwnerExitWork::Prepare { selected, .. }
-                            | ClaimedSelectedOwnerExitWork::LivePanic { selected, .. } => selected,
+                            .expect("containment retains its selected seed")
+                        {
+                            ClaimedSelectedOwnerExitWork::Prepare {
+                                selected,
+                                containment,
+                                ..
+                            } => {
+                                *containment = true;
+                                selected
+                                    .as_mut()
+                                    .expect("containment retains its exact selected terminal")
+                                    .replace_reason(ExitReason::SystemLimit);
+                            }
+                            ClaimedSelectedOwnerExitWork::LivePanic {
+                                selected, payload, ..
+                            } => {
+                                payload.require_containment();
+                                selected
+                                    .as_mut()
+                                    .expect("containment retains its exact selected terminal")
+                                    .replace_reason(ExitReason::SystemLimit);
+                            }
                             _ => unreachable!("containment retains selected work"),
-                        };
-                        selected
-                            .as_mut()
-                            .expect("containment retains its exact selected terminal")
-                            .replace_reason(ExitReason::SystemLimit);
-                        match advance_claimed_selected_owner_exit(
-                            &mut self.state,
-                            &mut self.host_attachments,
-                            &mut self.fibers,
-                            &mut claim,
-                            true,
-                        ) {
-                            ClaimedSelectedOwnerExitAdvance::Prepared
-                            | ClaimedSelectedOwnerExitAdvance::Contained => {
-                                return Some(PendingSelectedOwnerExitDrive::Contained(
-                                    claim.commit_prepared(),
-                                ));
+                        }
+                        if claim.detach_retirement.is_none() {
+                            match advance_claimed_selected_owner_exit(
+                                &mut self.state,
+                                &mut self.host_attachments,
+                                &mut self.fibers,
+                                &mut claim,
+                                true,
+                            ) {
+                                ClaimedSelectedOwnerExitAdvance::Prepared
+                                | ClaimedSelectedOwnerExitAdvance::Contained => {
+                                    return Some(PendingSelectedOwnerExitDrive::Contained(
+                                        claim.commit_prepared(),
+                                    ));
+                                }
+                                ClaimedSelectedOwnerExitAdvance::Deferred => {
+                                    unreachable!("forced containment cannot defer")
+                                }
+                                ClaimedSelectedOwnerExitAdvance::Rejected(_) => {}
                             }
-                            ClaimedSelectedOwnerExitAdvance::Deferred => {
-                                unreachable!("forced containment cannot defer")
-                            }
-                            ClaimedSelectedOwnerExitAdvance::Rejected(_) => {}
                         }
                     }
                     let next_attempt = attempt.saturating_add(1);
@@ -3493,7 +3550,19 @@ impl ProcessKernel {
             }
         };
         let mut claim = claim_due_pending_owner_exit_from_store(&mut self.residents, now_ms)?;
-        let mut prefix_containment = prefix_fatal.is_some();
+        let mut prefix_containment = prefix_fatal.is_some()
+            || matches!(
+                claim.work.as_ref(),
+                Some(ClaimedSelectedOwnerExitWork::Prepare {
+                    containment: true,
+                    ..
+                })
+            )
+            || matches!(
+                claim.work.as_ref(),
+                Some(ClaimedSelectedOwnerExitWork::LivePanic { payload, .. })
+                    if payload.containment()
+            );
         if let Some((reason, incident)) = prefix_fatal {
             let selected = match claim.work.as_mut() {
                 Some(ClaimedSelectedOwnerExitWork::Prepare {
@@ -3547,11 +3616,16 @@ impl ProcessKernel {
             }
         }
         if let Some(ClaimedSelectedOwnerExitWork::LivePanic {
-            payload: LivePanicOwnerExitPayload::Rootless(message),
+            payload:
+                LivePanicOwnerExitPayload::Rootless {
+                    message,
+                    containment,
+                },
             ..
         }) = claim.work.as_ref()
         {
             let message = message.clone();
+            let payload_containment = *containment;
             match build_live_panic_reason(self.state.term_domain_lease(), message) {
                 Ok(reason) => {
                     let Some(ClaimedSelectedOwnerExitWork::LivePanic { payload, .. }) =
@@ -3561,17 +3635,20 @@ impl ProcessKernel {
                     };
                     *payload = LivePanicOwnerExitPayload::Owned {
                         reason: Some(reason),
+                        containment: payload_containment,
                     };
                 }
                 Err((_, disposition)) => {
                     if disposition != SelectedOwnerExitPrepareDisposition::Retry {
                         let Some(ClaimedSelectedOwnerExitWork::LivePanic {
                             selected: Some(selected),
+                            payload,
                             ..
                         }) = claim.work.as_mut()
                         else {
                             unreachable!("the live panic retains its selected terminal")
                         };
+                        payload.require_containment();
                         selected.replace_reason(ExitReason::SystemLimit);
                     }
                     let Some(ClaimedSelectedOwnerExitWork::LivePanic { attempt, .. }) =
@@ -3587,6 +3664,11 @@ impl ProcessKernel {
                 }
             }
         }
+        prefix_containment |= matches!(
+            claim.work.as_ref(),
+            Some(ClaimedSelectedOwnerExitWork::LivePanic { payload, .. })
+                if payload.containment()
+        );
         if matches!(
             claim.work.as_ref(),
             Some(
@@ -3629,37 +3711,52 @@ impl ProcessKernel {
                         _ => unreachable!("rejected native fanout retains selected work"),
                     };
                     if disposition != SelectedOwnerExitPrepareDisposition::Retry {
-                        let Some(
+                        match claim
+                            .work
+                            .as_mut()
+                            .expect("native containment retains selected work")
+                        {
                             ClaimedSelectedOwnerExitWork::Prepare {
-                                selected: Some(selected),
+                                selected,
+                                containment,
                                 ..
+                            } => {
+                                *containment = true;
+                                selected
+                                    .as_mut()
+                                    .expect("native containment retains its selected terminal")
+                                    .replace_reason(ExitReason::SystemLimit);
                             }
-                            | ClaimedSelectedOwnerExitWork::LivePanic {
-                                selected: Some(selected),
-                                ..
-                            },
-                        ) = claim.work.as_mut()
-                        else {
-                            unreachable!("native containment retains its selected terminal")
-                        };
-                        selected.replace_reason(ExitReason::SystemLimit);
-                        match advance_claimed_selected_owner_exit(
-                            &mut self.state,
-                            &mut self.host_attachments,
-                            &mut self.fibers,
-                            &mut claim,
-                            true,
-                        ) {
-                            ClaimedSelectedOwnerExitAdvance::Prepared
-                            | ClaimedSelectedOwnerExitAdvance::Contained => {
-                                return Some(PendingSelectedOwnerExitDrive::Contained(
-                                    claim.commit_prepared(),
-                                ));
+                            ClaimedSelectedOwnerExitWork::LivePanic {
+                                selected, payload, ..
+                            } => {
+                                payload.require_containment();
+                                selected
+                                    .as_mut()
+                                    .expect("native containment retains its selected terminal")
+                                    .replace_reason(ExitReason::SystemLimit);
                             }
-                            ClaimedSelectedOwnerExitAdvance::Deferred => {
-                                unreachable!("native containment cannot defer")
+                            _ => unreachable!("native containment retains selected work"),
+                        }
+                        if claim.detach_retirement.is_none() {
+                            match advance_claimed_selected_owner_exit(
+                                &mut self.state,
+                                &mut self.host_attachments,
+                                &mut self.fibers,
+                                &mut claim,
+                                true,
+                            ) {
+                                ClaimedSelectedOwnerExitAdvance::Prepared
+                                | ClaimedSelectedOwnerExitAdvance::Contained => {
+                                    return Some(PendingSelectedOwnerExitDrive::Contained(
+                                        claim.commit_prepared(),
+                                    ));
+                                }
+                                ClaimedSelectedOwnerExitAdvance::Deferred => {
+                                    unreachable!("native containment cannot defer")
+                                }
+                                ClaimedSelectedOwnerExitAdvance::Rejected(_) => {}
                             }
-                            ClaimedSelectedOwnerExitAdvance::Rejected(_) => {}
                         }
                     }
                     let next_attempt = attempt.saturating_add(1);

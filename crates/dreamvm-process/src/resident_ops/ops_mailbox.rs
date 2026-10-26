@@ -126,9 +126,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             return;
         }
         let cancellation = self.write_process(pid, |process| {
-            let Some(process) = process else {
-                return None;
-            };
+            let process = process?;
             let cancellation = process
                 .resident_native_mailbox_detach_request()
                 .and_then(|request| process.cancel_resident_native_mailbox_detach(request));

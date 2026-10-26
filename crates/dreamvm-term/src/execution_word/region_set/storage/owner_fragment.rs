@@ -19,11 +19,11 @@ fn start_output_refresh(
     observed: RegionRootScanIdentity,
 ) -> Result<RegionSetDetachOutputRefresh, RegionSetFragmentDetachRejection> {
     let mut preferences = [Vec::new(), Vec::new()];
-    for batch in 0..2 {
+    for (batch, preference) in preferences.iter_mut().enumerate() {
         let count = output
             .source_node_batch(batch)
             .map_or(0, |nodes| nodes.len());
-        preferences[batch]
+        preference
             .try_reserve_exact(count)
             .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
     }

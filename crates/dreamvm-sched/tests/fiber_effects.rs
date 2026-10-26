@@ -258,7 +258,7 @@ fn take_message(sched: &mut Scheduler, pid: &DreamPid) -> Option<dreamvm_term::O
     match sched.test_take_mailbox_message(pid) {
         Ok(message) => message,
         Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-            dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
         )) => None,
         Err(error) => panic!("selected mailbox take failed: {error:?}"),
     }
@@ -272,7 +272,7 @@ fn take_events(sched: &mut Scheduler, pid: &DreamPid) -> Vec<erly_etf::Term> {
                 .push(dreamvm_etf::owned_to_etf(message).expect("project selected mailbox event")),
             Ok(None) => return events,
             Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
             )) => {}
             Err(error) => panic!("selected mailbox event failed: {error:?}"),
         }

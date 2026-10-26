@@ -190,7 +190,7 @@ fn take_message(scheduler: &mut Scheduler, owner: &dreamvm_term::Pid) -> Option<
         match scheduler.test_take_mailbox_message(owner) {
             Ok(message) => return message,
             Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
             )) => {}
             Err(error) => panic!("mailbox detach failed: {error:?}"),
         }

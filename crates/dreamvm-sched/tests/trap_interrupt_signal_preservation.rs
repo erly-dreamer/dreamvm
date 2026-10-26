@@ -315,7 +315,7 @@ fn take_observed_message(sched: &mut Scheduler, pid: &Pid) -> Option<dreamvm_ter
     match sched.test_take_mailbox_message(pid) {
         Ok(message) => message,
         Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-            dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+            dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
         )) => None,
         Err(failure) => panic!("mailbox observation failed: {failure:?}"),
     }

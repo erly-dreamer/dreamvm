@@ -236,7 +236,7 @@ fn take_messages_until(
             Ok(Some(message)) => messages.push(project_delivery(message)),
             Ok(None) => return messages,
             Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
             )) => {
                 assert!(
                     std::time::Instant::now() < deadline,

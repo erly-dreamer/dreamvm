@@ -61,7 +61,7 @@ impl ProcessKernel {
             .take_mailbox_message_with_disposition(pid, true);
             match result {
                 Err(SelectedFileDeviceMailboxTakeFailure::Source(
-                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. },
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
                 )) if attempt < 63 => {}
                 result => return result.map(|message| message.map(|(term, _)| term)),
             }
