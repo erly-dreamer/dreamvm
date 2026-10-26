@@ -1115,13 +1115,17 @@ mod tests {
                 Atom::known("device_message"),
             )
             .expect("device message admitted");
-        let (received_pid, _) = runtime
+        let (received_pid, received) = runtime
             .block_on(async {
                 tokio::time::timeout(Duration::from_millis(500), device_msg_rx.recv()).await
             })
             .expect("bounded device detach completes before idle backstop")
             .expect("device message delivered");
         assert_eq!(received_pid, device_pid);
+        assert_eq!(
+            owned_to_etf(received).expect("device source projects"),
+            erly_etf::Term::Atom(Atom::known("device_message"))
+        );
         drop(vm);
         drop(lifecycle_tx);
     }

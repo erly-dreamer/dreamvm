@@ -386,8 +386,9 @@ fn fiber_receive_timeout_does_not_wait_for_the_idle_backstop() {
             refs_tx.send(()).expect("test observes the selective receive deadline");
             fiber.sleep(RECEIVE_TIMEOUT);
             slept_tx.send(()).expect("test observes the sleep deadline");
+            let self_pid = fiber.self_pid();
             fiber
-                .send_after(fiber.self_pid(), RECEIVE_TIMEOUT, atom("timer_message"))
+                .send_after(self_pid, RECEIVE_TIMEOUT, atom("timer_message"))
                 .expect("self timer is armed");
             assert!(matches!(
                 fiber.recv::<Atom>(),
