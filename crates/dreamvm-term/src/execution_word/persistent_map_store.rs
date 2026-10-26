@@ -59,8 +59,8 @@ use super::fragment_lifecycle::{
     OwnedTermPublicationRejection, OwnedTermStorage, RootResolutionRejection,
 };
 use super::otp_internal_hash::{
-    OtpHashEntryRole, OtpHashReport, OtpHashTask, OtpHashVisit, OtpMapHashPath,
-    otp_internal_hash_with_workspace,
+    OtpHashEntryRole, OtpHashReport, OtpHashTask, OtpHashVisit, OtpMapHashPath, is_immediate_value,
+    otp_immediate_value_word, otp_internal_hash_with_workspace,
 };
 use super::persistent_map::{
     PersistentFragmentSemanticEdge, PersistentFragmentSemanticWeakEdge, PersistentMapPairRoot,
@@ -2469,6 +2469,31 @@ pub(super) trait ExactMapKeySemanticSource {
             ResidentMapHashChild::Node(child) => ResidentMapHashChildKind::Node(child),
             ResidentMapHashChild::Entry { .. } => ResidentMapHashChildKind::Entry,
         })
+    }
+
+    /// Classify an entry prefix before its deferred value task is admitted.
+    /// Rooted sources inspect the underlying child without requiring a
+    /// compound child's canonical role at this earlier source position.
+    fn resident_map_hash_entry_immediate_word(
+        &self,
+        node: ResidentMapHashNode<Self::Object>,
+        index: usize,
+        role: OtpHashEntryRole,
+    ) -> Result<Option<u64>, PersistentMapRejection> {
+        let ResidentMapHashChild::Entry { key, value } =
+            self.resident_map_hash_child(node, index)?
+        else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let selected = match role {
+            OtpHashEntryRole::Key => &key,
+            OtpHashEntryRole::Value => &value,
+        };
+        if is_immediate_value(selected) {
+            Ok(Some(otp_immediate_value_word(selected)?))
+        } else {
+            Ok(None)
+        }
     }
 
     fn map_hash_entry_value<'borrow>(

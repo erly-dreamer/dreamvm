@@ -1590,6 +1590,27 @@ impl ExactMapKeySemanticSource for PreparedLexicalSemanticSource<'_> {
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }
+
+    fn resident_map_hash_entry_immediate_word(
+        &self,
+        node: ResidentMapHashNode<Self::Object>,
+        index: usize,
+        role: OtpHashEntryRole,
+    ) -> Result<Option<u64>, PersistentMapRejection> {
+        match (self, node.object()) {
+            (Self::RootedResident(source), _) => {
+                source.resident_map_hash_entry_immediate_word(node, index, role)
+            }
+            (Self::Resident(source), PreparedLexicalSemanticObjectLocus::Resident(object)) => {
+                source.resident_map_hash_entry_immediate_word(
+                    node.map_object(|_| object),
+                    index,
+                    role,
+                )
+            }
+            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+        }
+    }
 }
 
 struct PreparedLexicalOtpPositions;

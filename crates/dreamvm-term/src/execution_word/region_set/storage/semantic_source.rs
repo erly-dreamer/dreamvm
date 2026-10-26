@@ -5,7 +5,9 @@
 use super::map_allocation::{direct_hamt_child, direct_hamt_leaf_pair, node_kind};
 use super::*;
 use crate::execution_word::fragment_lifecycle::JoinedFragmentLocalMagicIdentityRejection;
-use crate::execution_word::otp_internal_hash::{OtpHashEntryRole, OtpMapHashPath};
+use crate::execution_word::otp_internal_hash::{
+    OtpHashEntryRole, OtpMapHashPath, is_immediate_value, otp_immediate_value_word,
+};
 use crate::execution_word::persistent_map_store::{
     FragmentHashChild, ResidentMapHashChild, ResidentMapHashNode, fragment_hash_child,
     fragment_hash_node,
@@ -3080,6 +3082,33 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                 ResidentMapHashChild::Entry { .. } => ResidentMapHashChildKind::Entry,
             },
         )
+    }
+
+    pub(super) fn resident_map_hash_entry_immediate_word(
+        &self,
+        node: ResidentMapHashNode<PreparedLexicalSemanticObjectLocus>,
+        index: usize,
+        side: OtpHashEntryRole,
+    ) -> Result<Option<u64>, PersistentMapRejection> {
+        let PreparedLexicalSemanticObjectLocus::RootedResident(role) = node.object() else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let live = self.live_root_object(role)?;
+        let ResidentMapHashChild::Entry { key, value } = self
+            .source
+            .resident_map_hash_child(node.map_object(|_| live), index)?
+        else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let selected = match side {
+            OtpHashEntryRole::Key => &key,
+            OtpHashEntryRole::Value => &value,
+        };
+        if is_immediate_value(selected) {
+            Ok(Some(otp_immediate_value_word(selected)?))
+        } else {
+            Ok(None)
+        }
     }
 
     pub(super) fn value(

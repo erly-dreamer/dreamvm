@@ -1878,6 +1878,26 @@ fn rooted_hash_admits_cons_tail_and_peeks_compound_string_head() {
 }
 
 #[test]
+fn rooted_hash_admits_a_fresh_compound_value_in_a_direct_hamt() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let bytes: Arc<[u8]> = Arc::from([0xa5_u8]);
+    let (owner, map) = point_validation_direct(&domain, &fragments, "compound", &bytes, 1);
+    let source = LiveRegionSemanticSource::new(&owner, map).unwrap();
+    let SemanticValue::Object(object) = source.root_value().unwrap() else {
+        panic!("the promoted map has an object root")
+    };
+    assert!(source.direct_hamt_root(object).unwrap().is_some());
+    drop(source);
+
+    let expected = owner
+        .with_owner_term_ref(map, |term| term.exact_hash().unwrap())
+        .unwrap();
+    assert_eq!(rooted_hash_for_detach_test(&owner, &domain, map), expected);
+    owner.close();
+}
+
+#[test]
 fn detached_head_reuses_resident_literal_after_graft_discovery() {
     for child_first in [false, true] {
         let domain = Domain::new();

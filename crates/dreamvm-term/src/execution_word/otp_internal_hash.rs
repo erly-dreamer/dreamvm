@@ -658,13 +658,18 @@ where
     Resolver: OtpHashPositionResolver<Source>,
     Tasks: OtpTaskBuffer<OtpHashTask<Source::Object, Resolver::Position>>,
 {
-    let immediate = otp_with_value_at(source, root_override, resolver, &location, |value| {
-        if is_immediate_value(value) {
-            Ok(Some(otp_immediate_value_word(value)?))
-        } else {
-            Ok(None)
+    let immediate = match location {
+        OtpHashValueLocation::ResidentEntry { node, index, role } => {
+            source.resident_map_hash_entry_immediate_word(node, index, role)?
         }
-    })?;
+        _ => otp_with_value_at(source, root_override, resolver, &location, |value| {
+            if is_immediate_value(value) {
+                Ok(Some(otp_immediate_value_word(value)?))
+            } else {
+                Ok(None)
+            }
+        })?,
+    };
     if let Some(word) = immediate {
         stream.hasher.mix_immediate(word);
     } else {
