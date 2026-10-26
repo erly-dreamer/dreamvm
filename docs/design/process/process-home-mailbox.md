@@ -5,10 +5,10 @@ Status: Selected by the
 The owner-mediated receive endpoint is active for native process homes and
 serialized services. Physical alternatives need their own consumer evidence.
 
-This document incorporates the useful one-mailbox design from the external
-ProcessHome draft. Current ArrivalIngress, bounded native detachment, and the
-same-pid apply consumer replace its obsolete producer and sequencing
-assumptions. Implementation history remains in source history.
+ArrivalIngress, resumable native receive-detach sessions and same-pid apply
+share the resident mailbox owner. Direct graph discovery and final copy/sealing
+remain synchronous; see the [GC scope](../../crates/dreamvm-gc.md) for the
+current work-budget boundary.
 
 ## Outcome
 
@@ -221,7 +221,7 @@ contract. Remove forwarding or pending-message accounting only when its actual
 consumer has been replaced. TaskBridge and PendingMessageTracker still have
 runtime consumers; their names alone do not establish duplicate unread state.
 
-Use current ingress, candidates, bounded detach, roots, trace and lifecycle
+Use current ingress, candidates, detach sessions, roots, trace and lifecycle
 fixtures. Focus new validation on lost wake, commit/cancel/close order, tracing,
 mode transitions, and unresponsive body cleanup. Broader qualification belongs
 at integrated acceptance. The public process-home reference describes the

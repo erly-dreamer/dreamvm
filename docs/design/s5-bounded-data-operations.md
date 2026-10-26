@@ -12,15 +12,23 @@ the [S2](s2-slot-scoped-storage-access.md) storage contract
 
 The draft's starting point is historical. Synchronous relations, fenced ETF
 encoding, safe independent RegionSet buffers, the physical Old-preserving
-Minor path and selected iterator improvements are integrated; they are not
-new implementation stages. Literal areas, complete semantic-stock family
-coverage and a later young-only Minor remain unfinished. The raw
-coallocated kernel is retired. Read the current [Term scope](../crates/dreamvm-term.md)
-and [recovery plan](../plans/otp-performance-gap-closure.md) before using dated
+Minor path, module literal areas and their same-VM carrier and release paths,
+and selected iterator improvements are integrated; they are not new
+implementation stages. Eligible persistent-map bindings also have
+binding-owned literal areas, and point imports admit them. A `Fun` or
+`NativeRecord` anywhere in a persistent binding keeps that complete binding on
+the copied path. Complete persistent-value lifecycle and accounting, full
+semantic-stock family coverage, removal of legacy literal-origin metadata, and
+a later young-only Minor remain unfinished. The raw coallocated kernel is
+retired. Read the current [Term scope](../crates/dreamvm-term.md) and
+[recovery plan](../plans/otp-performance-gap-closure.md) before using dated
 profiles or physical sketches below. Proposed formats still need reconciliation
 with current consumers; this document does not select a new representation.
 
 ## Outcome
+
+These are target contracts. The current boundary and remaining work are
+separated in the opening status and section 9.
 
 Relations, codecs, short scans, collection and literals cost what OTP's do,
 with OTP's observable results:
@@ -53,9 +61,11 @@ with OTP's observable results:
    excludes it; local messages and spawn arguments share it; purge copies
    referenced literals into their holders before the area is released.
 
-Targets, 2026-10-18 attribution, instructions:u per op unless noted:
+Historical targets from the 2026-10-18 attribution, instructions:u per op
+unless noted. The measured tip values are historical and do not describe the
+current product:
 
-| Row or probe | Historical | Tip | S5 target |
+| Row or probe | Historical | Historical tip | S5 target |
 | --- | ---: | ---: | ---: |
 | ETF iteration | 26.0M | 398.6M | 25M to 40M; law-gated, see section 10 |
 | ETF reductions, 500 iterations | 5.55M | 618.8M | OTP's 4.02M exactly |
@@ -244,11 +254,6 @@ the binary search family at its loop factor (`erl_bif_binary.c:1470-1535`).
   `ResidentFlatMap` descriptors, so a flat map and a HAMT map of the same size
   and contents can meet in one relation. OTP never sees that pair. Part A
   handles it explicitly.
-- **File fence.** The plan names `dreamvm-sched` `process_kernel/kernel/yielding.rs`;
-  the file is `crates/dreamvm-sched/src/process_kernel/yielding.rs`.
-- **`dreamvm-gc` scope and sizing.** Collection geometry uses the current
-  segment mutation guard and heap policy split; it has no pending mechanical
-  prerequisite from the former S2 commit sequence.
 
 ## 2. Invariants
 
@@ -265,10 +270,10 @@ the binary search family at its loop factor (`erl_bif_binary.c:1470-1535`).
 | G1 | No old object references a young object, outside enumerated mutation points. | Immutable construction (R4); mutation points in section 3.4.5. | To prove per point | Part D, property test 8.4 |
 | G2 | `young_survivor_words` is OTP's `HIGH_WATER`. | Promotion boundary (`collection.rs:1150-1167`); post-collection value (`:1316-1319`); OTP `minor_collection` uses `high_water - mature` (`erl_gc.c:1371-1397`). | Yes | Nothing |
 | G3 | Heap sizes, GC counts and GC reductions are policy arithmetic, independent of physical capacity. | `process_info` reads `young_limit`/`old_limit`, not B5 capacity (`process.rs:1518-1530`). | Yes, but not OTP's arithmetic | Part D geometry |
-| G4 | Collection sees every root. | `gc_root_authorities` destructures `ProcessImpl` (S4 N3); stopped collection consumes the complete root inventory (ADR 0049). | Yes | S4 commit 4 for native records |
-| L1 | A literal area is immutable for its whole lifetime and owned by its activation. | `ActivatedModuleLiteralCohort` is `Arc`-backed and VM-qualified (`module_literal.rs:165-200`); single segment (`FRAGMENT_SEGMENT`, `:55`). | Yes | Nothing |
-| L2 | Repeated fetches of one literal are physically identical, before and after collection. | ADR 0049 literal identity; `map_ops_test` uses pinned OTP's `erts_debug:same/2`. | Yes, via origin metadata | Part E keeps it by sharing |
-| L3 | Every holder of a literal edge is a process owner or a same-VM carrier whose commit is ordered with release. | [Persistent-term release contracts](../crates/dreamvm-persistent-term.md#global-value-lifetime): the commit predicate runs under the ingress mutex or owner-local loan. | No holders yet | Part E |
+| G4 | Collection sees every root. | `gc_root_authorities` destructures `ProcessImpl`; stopped collection consumes the complete root inventory (ADR 0049). | Yes | Native frame roots use the S4 root-inventory interface |
+| L1 | A literal area is immutable for its lifetime and owned by its activation or persistent binding. | `ActivatedModuleLiteralCohort` is `Arc`-backed and VM-qualified (`module_literal.rs:165-200`); persistent-map areas retain their binding source. | Yes | Nothing |
+| L2 | Repeated fetches of one literal are physically identical, before and after collection. | ADR 0049 literal identity; `map_ops_test` uses pinned OTP's `erts_debug:same/2`. | Module areas preserve identity; eligible map bindings retain source identity | Part E qualifies persistent lifecycle and release |
+| L3 | Every literal edge has an explicit owner whose publication is ordered with release: a process, same-VM carrier, or persistent-term binding. | Module area slots, carrier manifests and release epochs use the process owner; eligible persistent-map values have binding-owned source slots. | Partly: persistent replacement, erase, release and accounting remain to qualify | Part E |
 | P1 | OTP inline prefixes are pure functions of the input and `ERTS_BIF_REDS_LEFT`. | Section 1.5 citations. | No: DREAM always yields | Part C |
 
 ## 3. Design
@@ -963,20 +968,18 @@ unreachable Old garbage and therefore removes Old relocation from the commit,
 not the O(old) traversal or Old semantic and binary-lease charges. Full and
 Hibernate retain their replacement collection paths.
 
-The unread literal producer also exposes a concrete old-to-young edge: a
-Fragment Hamt can qualify an older resident MapOrigin and graft its retired
-literal child to a zero-free Message copy that remains Fragment. A focused
-regression records this reachable Old MapOrigin case. Physical Old-buffer
-preservation may retain the current conservative Old trace; the committed
-occupancy stock does not imply that this trace or the full replacement Minor
-has been removed.
+The old unread MapOrigin regression manually ages a legacy cold record. It
+proves that the private graft writer can change that constructed record, not
+that current admitted producers create an Old-to-Young edge. The current
+production audit finds no cold process HAMT birth; remove the unreachable
+families and audit actual direct-field, NativeRecord, Fun and MatchContext
+Message/Fragment writers before choosing a barrier.
 
-The current Inbox range remains exact for ordinary-versus-exclusive
-reachability and admission, but it is not passed into the collection plan as
-an unread placement partition. Minor advances every retained cold slot from
-its source age and changes Fragment placement to Heap for direct and cold
-survivors. The S5 unread-suffix rule is therefore still a collection target,
-not a property delivered by the O(1) stock or the current root-range query.
+The candidate now passes per-entry committed placement and selected carrier
+receipts to collection. Requested on-heap incorporation and effective admission
+during queue conversion remain distinct. Retained off-heap cohorts keep their
+Fragment placement; ordinary on-heap and matched cohorts follow incorporation.
+These consumers have focused controls; they do not establish young-only Minor.
 
 The retired coallocation made young growth change Old's physical offset.
 Independent buffers remove that constraint, and the physical Minor commit now
@@ -1228,18 +1231,19 @@ Every place DREAM could write a reference into an existing object:
 | `update_record`, `setelement` | No: both copy | `dispatch/records.rs:755-761` |
 | Destructive tuple update the compiler emits on fresh tuples | Not emitted by DREAM's lowering; OTP's JIT restricts its in-place form to tuples above the high-water mark | `erl_gc.c:578-582` |
 | Flat-map merge reuses map2 and adopts map1's literal keys tuple | No young keys edge is allowed: admit and age the complete literal source cohort with the existing target before changing its keys word, preserving map2's identity | OTP 29.0.5 `erl_map.c::flatmap_merge` mutates `mp2->keys` when map1 has literal keys and map2 wins; abandoned process keys remain occupied until their next collecting generation |
-| HAMT point update | Must not: a new map version shares original off-path nodes and owns the changed path | The current Store/overlay union still needs the complete logical-root cut of 3.4.6; property 8.4 must exercise the replacement |
-| Unread retired-literal graft through a Fragment Hamt into a resident MapOrigin | Yes: the Hamt token can name an Old MapOrigin; the walk follows it without an age check and writes the zero-free Message copy into its child | `storage.rs::visit_unread_descriptor_fields`, `storage.rs::graft_unread_descriptor_field`, `storage/unread_literals.rs`; a focused regression retains the Old MapOrigin while the new child stays Fragment |
+| HAMT point update | Must not: a new map version shares original off-path nodes and owns the changed path | Selected Direct/Area writers preserve typed private links; property 8.4 qualifies age and shared interiors |
+| Legacy Fragment Hamt/MapOrigin graft | A manually aged test record permits the write; no admitted cold-HAMT birth is identified | Delete unreachable cold-map families; this fixture alone does not require a runtime barrier |
+| Admitted unread direct-field, NativeRecord, Fun and MatchContext grafts | Requires a producer/age audit before Old traversal is removed | Follow actual Message/Fragment publication, conversion and release in `storage/unread_literals.rs`; preserve the copy purpose and committed prefix on refusal |
 | Process dictionary, mailbox, exception, apply, trace, yielding slab, deferred builders, native frame records | Roots, not heap objects | G4 |
 | Literal areas | Immutable (L1) | |
 
 Any later mutation point must either keep its target young or be listed here
 with a remembered-set entry in the same change; property 8.4 runs every
 mutation-point operation followed by a forced minor and a fresh-copy check.
-The unread graft is the current exception to a no-old-to-young rule. Physical
-Old preservation can retain the existing conservative Old trace, but a
-young-only Minor requires a narrow placement/rewrite rule or a pre-mutation
-barrier for this actual writer.
+Physical Old preservation retains the conservative trace today. Young-only
+Minor needs an audit of actual admitted writers; a synthetic legacy edge does
+not select a remembered set. Close a demonstrated edge at its producer or use
+a narrowly qualified field rule.
 
 #### 3.4.6 The OTP geometry model
 
@@ -1261,13 +1265,11 @@ struct OtpHeapGeometry {
 ```
 
 The inputs must cover every actually occupied OTP-charged allocation, with
-its original sharing, generation and Heap/Fragment placement. The current
-`heap_word_observation` delegates to `semantic_heap_observation`, which walks
-both direct generations and the cold directory. It counts direct objects,
-normalized bignums, floats, identities, Flat maps and owned BinRefs, excluding
-literal origins. `reachable_cold_heap_words` has the same partial cold family
-set. Neither is a complete bounded geometry source; the narrower type comment
-on `RegionSetHeapWordObservation` is also stale.
+its original sharing, generation and Heap/Fragment placement. The current ordinary observation reads committed selected-family stock in
+O(1), with a separate census for root-filtered and replacement observations.
+Resident direct map allocations have semantic extents; cold Hamt/Store backing
+and other uncovered cold families still need complete sharing-aware accounting.
+Do not restore a whole-heap walk in the ordinary stock consumer.
 
 | Geometry input | Current size/ownership evidence and required coverage |
 | --- | --- |
@@ -1323,154 +1325,29 @@ Every producer and consumer must satisfy the following transaction contract:
   reference. Whole-owner transfer carries stocks and young indices unchanged;
   close discards them only with that owner's terminal retirement.
 
-Shared maps use one logical HAMT root in the existing private `otp_hamt.rs`
-kernel. Process-owned paths retain original literal subtree handles; owned
-entries refer to the actual resident origin pair. A pruned Store plus overlay
-cannot supply this authority: it has two physical container trees where OTP
-shares one original tree and creates one changed path. Summing both trees or
-marking the whole pruned Store literal gives the wrong occupancy.
+The selected resident authority is the safe heap-owned Flat/HAMT graph,
+not a new age/custody extension to the Arc Store kernel. Process space and the
+mature boundary supply age; retained Old storage keeps original shared nodes
+alive without per-node age atomics or an Old Arc-owner chain. Literal Areas
+keep their actual immutable source and co-aged binding. Detached/table Store
+ownership remains separate.
 
-Every owned head, bitmap, collision, Entry and collision-rope node has shallow
-owner-qualified `Fresh`/`Survivor`/`Old` metadata. Mutations occur only under
-exclusive owner access; an atomic age field is needed only to retain the
-existing `Arc` Send/Sync properties. New construction/import is Fresh,
-ordinary Minor survivors advance normally, exclusive unread nodes remain
-Fresh, Full survivors are Survivor, and literal copies into Old initialize
-Old. Existing shared nodes retain their age. Original immutable literal Store
-nodes remain unstamped and zero-charge. A birth-clock cutoff alone is
-insufficient: post-Major literal copies enter Old while older ordinary nodes
-remain Young. Zero-charge rope branches need the same Old stopping rule as
-charged nodes, because one branch can hide arbitrarily many old entries.
+Typed allocation coordinates distinguish public values from private HAMT
+heads, bitmap containers, collision tuples and leaf links. Collection skips
+raw controls and preserves kinds during forwarding. Ordinary cohort transfer
+uses one source-allocation memo across roots; Message copy keeps its
+occurrence-expanded purpose. These selected format consumers are implemented
+in the candidate. Complete their semantic accounting and lifecycle checks,
+then delete the unreachable process HamtDescriptor/MapOrigin family.
 
-The proposed collection trace needs an actual mixed-node workspace.
-Today's `B5Reachability` marks only direct objects and cold slots; the
-`origin_allocations` set visits complete overlay `physical_events`, which
-expose identities/borrowed entries, not age-qualified owning node handles.
-`initialize_relocated_descriptors` then creates a separate topology rewrite
-memo. None supplies the proposed Young-only node discovery or Arc extraction.
-Replace those collector map-walk states with one fallible workspace owned by
-`PreparedB5CollectionTrace` and consumed by `finish_stopped_collection_trace`.
-Its pending work contains execution words or typed mixed-map edges, and it
-retains the direct/young-slot mark and forwarding work for the same trace.
-
-The proposed private kernel API is
-`project_collection_edge(source_loan, edge, mode)`. For Minor it returns
-`Old`, `Literal(anchor)` or a borrowed Young-node view, checking owner, kind
-and Fresh/Survivor/Old metadata before any child/body projection. Old stops
-there; a literal edge keeps its complete cohort through the anchor without
-entering source nodes. Only the Young view exposes indexed children
-through `child(index)` and an opaque `original_handle()` cloned from the
-actual head, bitmap, collision, Entry or rope `Arc`. A collision exposes its
-rope root, and each rope view exposes at most its fixed fanout. No pointer
-identity reconstructs an Arc, `physical_events` walk or whole-Store census
-supplies this interface. Full/release use the same API to expose the source
-bodies their copy purpose permits, including qualified original literal nodes.
-
-One collection-local map memo indexes qualified owner/kind/Arc identity to a
-visit/forwarding row holding that exact original handle, placement, planned
-age and output handle. Minor inserts only reached Young nodes. Reserve the
-row/index/pending capacity fallibly before recording a first visit; reuses
-return its existing row and do not descend again. Every map root and graft
-feeds this same memo. Young Entry fields enqueue their qualified origin-pair
-words into the same word work, with one semantic pair charge. Drain ordinary
-roots first, then extend the same state with unread roots, so shared nodes
-retain ordinary placement. Workspace growth depends on admitted roots and
-discovered Young work, never Old population. It is empty at trace creation
-and is not a retained address registry or a second topology.
-
-`finish_stopped_collection_trace` revalidates the original owner/epoch and
-quiescent-root contract, then uses these rows for node forwarding, age changes
-and promotion selection. Its map-edge work dispatches through the proposed
-projection; word work keeps the same direct/young-slot forwarding state.
-Minor preserves stable origin slots and can reuse original node Arcs. Each
-row nevertheless records the actual output handle, including a new Arc if
-forwarding rewrites the node. Full/release use destination handles in the
-same memo with their allowed complete traversal and the source keys of
-3.5.1. The current `rewrite_hamt_*` functions allocate distinct destination
-Arcs; source handles cannot retain those results. Do not restart map discovery
-or create a second rewrite memo. Deferred traces retain only owned handles
-and planning state, never borrowed node views; refusal leaves source metadata
-unchanged. Candidate output handles are cleared under contained cleanup
-before returning the source visit rows and deferred trace for retry.
-
-The stable boxed core retains one private Old-node custody chain. Every
-published Old owned node has its own exact owning handle in that chain,
-including heads, Entries and zero-charge rope nodes. This invariant applies
-to every first-Old producer: Minor promotion and copies placed directly into
-Old, including post-Major literal copy/release. Immutable original literal
-Arcs do not provide custody for newly owned destination nodes.
-
-After forwarding fills the visit rows, fallible chunk preparation clones each
-actual Old output handle once. Minor selects only its newly Old outputs;
-unchanged Old edges already have custody in the carried chain and stop before
-children. If a rewritten Young node has a new Old result Arc, select that
-result, not the row's original handle. The same memo preserves output sharing;
-no chain lookup, second discovery or registry performs this selection. The
-existing safe BuildVec/exact-box primitives and
-`allocator_api2::Box::try_new_in` prepare initialized members and the unlinked
-chunk header with the process allocation origin. An empty selection needs no
-chunk. Minor prepends it in O(1) with root/age publication, before any source
-topology retires. Previous chunks are never traversed, grown, copied or
-replaced during Minor. Refusal retires only candidate outputs/chunks through
-contained cleanup, leaving source roots, ages, custody and stocks unchanged.
-The workspace retires after commit or request abandonment, not as hidden work
-in a later Minor. Custody is neither roots nor a lookup index and consumes no
-packed slots; a private cold record per node would reduce admitted map limits.
-
-This custody closes the case where a fresh head is the sole parent of a
-promoted interior: a later young-head drop cannot become that Old node's last
-owner. Every Old owned node kind has its own retained handle, so dropping a
-young rope cannot cascade through an Old rope. Old origin slots retain their
-existing cold-owner custody. Semantic occupancy still follows actual node
-allocation and collection, never chunk membership or Rust last-drop events.
-Physical accounting includes the chain and its allocator attribution without
-an Old census. It needs fresh density evidence, including auxiliary rope
-retention; zero semantic charge does not imply zero retained bytes.
-
-The chain lives inside the same core moved by every owner transaction.
-Current `storage.rs`, `owner_import.rs`, `owner_fragment.rs` and
-`owner_term_build.rs` repeatedly withdraw and restore only `.handle`; those
-paths must move the complete owner (3.4.7). Ordinary growth, refusal and
-transfer carry the chain unchanged when they preserve node identities. A
-complete replacement prepares its destination chain from all actual Old
-result handles in the allowed full traversal. Ordinary Full/Hibernate results
-are Survivor and need an empty chain; subsequent literal copying into Old
-prepares new custody even when its parent remains Survivor. Literal release
-publishes that replacement chain with destination roots, ages and stocks
-before detaching source custody for retirement. No copied destination may
-rely on the source chain. Refused Full, Hibernate or release preserves source
-roots, ages, chain and any pending request. Terminal owner replacement/exit
-has no live destination and detaches all custody only after loans end.
-
-Successful replacement detaches the source chain in O(1). Its iterative
-contained drain takes each next link and advances its member cursor before
-destruction, after source loans end. It reuses the kernel's consuming visitor
-and the existing contained retirement policy; recursive linked-box Drop is
-insufficient. Source topology, chunks and visit rows retire before release
-acknowledgement. The current full-directory retirement prevalidation cannot
-be used by Minor. Young-directory reclamation separately visits dead young
-slots and retires their payloads; it is not survivor-only graph work.
-
-Each literal handle in an owned node carries its receiver-qualified area
-cohort anchor. Young marking keeps/ages the complete cohort without entering
-literal payloads, establishing Old node implies Old cohort. Holder lookup
-therefore sees areas retained by chunks. Release results contain no anchor
-for the released area; other surviving literal edges retain their own aged
-cohorts. Draining source custody after loans leaves no hidden released-area
-owner at acknowledgement.
-Point publication and carrier commit retain the release-epoch gate. Full and
-literal release share one qualified topology/root forwarding authority across
-direct literal roots, grafted subtrees and all reachable map versions (3.5.1).
-
-All actual `HamtDescriptor::fresh`/`activated` producers, point updates,
-copy/import, semantic/physical readers and detach must consume this root.
-Cross-owner copies create destination-owned paths, origin slots and anchors.
-Same-VM carriers rewrite owned paths/fields into closed carrier payloads while
-retaining original literal handles and their area. They neither flatten
-untouched literal subtrees nor retain sender words/anchors. Public egress and
-persistent-put copy purposes instead copy literals through the same memo.
-Store-backed carrier manifests and staged release consume that mixed topology;
-contained retirement covers every original and owned edge.
+Young-only Minor must stop at bounded Old coordinates before payload projection,
+retain committed Old stock and inspect only roots, Young allocations and any
+actually required field patches. A Fresh root may share independently matured
+interiors. Retaining whole previous versions, an Old-root-only descriptor test,
+a second accounting trie or a new per-node Arc-age authority does not close
+that boundary. The [term scope](../crates/dreamvm-term.md) describes the selected
+physical owner; the [performance plan](../plans/otp-performance-gap-closure.md)
+owns the remaining semantic and collector cut.
 
 One routing producer starts from `otp_internal_hash`, replacing current
 `MapKeyHasher64` routes and sizing's separate OTP rehash together. Literal and
@@ -1496,20 +1373,18 @@ projection, sharing and exact transitions for local identities. Startup-table
 mirroring and canonical erly identity forks are unnecessary. Literals remain
 zero-charge.
 
-Flat maps own an actual keys-tuple execution word and their values. Today's
-interleaved descriptor has no keys owner: replacing-update receipts assume
-shared keys while the census charges a fresh tuple, and equal `FlatMapKeys`
-sequences do not establish allocation identity. Original resident/Fragment
-producers create or reference the real tuple before publication. Replacement
+Selected Flat maps own an actual keys-tuple execution word and their values.
+Resident/Fragment producers create or reference the real tuple before
+publication; equal key sequences alone do not establish allocation identity. Replacement
 shares it; insertion/removal creates a new tuple. Tuple marking, forwarding,
 copy, order/hash, ETF, detach and literal release consume this same authority.
 The literal-key merge mutation retains the target map identity (3.4.5).
 
-These representation choices are proposed; implementation acceptance requires
-the complete producer/consumer conversion, source identity, resource, fault,
-density and bounded-work evidence. The current partial census and two-tree
-map owner cannot supply complete geometry. The cut introduces no identity
-namespace, address registry or accounting graph.
+The selected safe representation is in the candidate. Acceptance still needs
+complete source identity, resource, fault, density, bounded-work and semantic
+geometry qualification. The remaining partial cold-family census cannot supply
+that geometry. The cut adds no identity namespace, address registry or second
+accounting graph.
 
 Once that complete input authority exists, subtract exclusive off-heap unread
 occupancy through its actual root/placement contract; Part E supplies zero
@@ -1529,7 +1404,7 @@ literal-area occupancy. The arithmetic transitions follow pinned OTP's
   (`:219-234`), with `adjust_size` the words moved by a shrink or grow, which
   DREAM computes from the model even though its physical move differs.
 
-The physical collector follows the model's decision. An admitted Minor
+The target physical collector follows the model's decision. An admitted Minor
 prepares independent new young storage regardless of the existing young
 capacity. It creates old storage only when the model creates an old block;
 the bound in 3.4.1 covers all later admitted promotions into that same block.
@@ -1537,17 +1412,18 @@ Full and Hibernate prepare a replacement graph under the same safe owner.
 Physical capacity cannot force Full or a fabricated allocation refusal, and
 never feeds an observable number.
 
-`process_info` reads the model: `heap_size` is `heap_sz`; `total_heap_size`
+`process_info` will read the model: `heap_size` is `heap_sz`; `total_heap_size`
 is `heap_sz + old_heap_sz + mbuf_sz` (`erl_bif_info.c:2021-2043`);
 `garbage_collection_info` is the eleven-item list of
 `erts_process_gc_info` (`erl_gc.c:3619-3690`); `minor_gcs` is `gen_gcs`.
 `statistics(garbage_collection)` counts completed collections as today.
 Trace `gc_minor_*`/`gc_major_*` info lists read the same model.
 
-This closes the `gcm` mismatch (1.3) and the open max-heap row's "failed Minor
-falls through to a refused Full" case in the
-[parity register](../reference/otp-parity-gaps.md), because escalation is now
-OTP's predicate.
+This is the target transition, not current parity status. The `gcm` mismatch
+and the max-heap row's "failed Minor falls through to a refused Full" case
+remain open until complete semantic-stock producers and consumers use the
+model and pinned-OTP differentials qualify it. The
+[parity register](../reference/otp-parity-gaps.md) remains authoritative.
 
 #### 3.4.7 What is deleted
 
@@ -1582,9 +1458,8 @@ publication swaps in `storage/collection.rs`, draft publication and terminal
 retirement. Existing refusal/root/resource lifecycle coverage plus an unwind
 case must prove owner restoration or terminal state and contained single
 retirement. This is the current ownership boundary, not a precursor Box for
-the later physical layout. Any remaining transaction refactor consumes the current safe boxed core
-through this same boundary. The node-retention chain still needs its complete
-semantic and mixed-map ownership prerequisites.
+the later physical layout. Any remaining transaction refactor consumes the
+current safe boxed core through this same boundary.
 
 The integrated physical cut covered constructors, append/build/import writers,
 lexical readers, segments, stopped relocation, root holders, collectors,
@@ -1611,255 +1486,144 @@ provenance proof is not current authority.
 
 ### 3.5 Part E: literal areas
 
+Module literal areas, same-VM carriers and purge release are integrated.
+Eligible persistent-map bindings already use binding-owned areas, and point
+imports admit those areas. `Fun` and `NativeRecord` still make the complete
+persistent binding copy-only. The remaining persistent work is full lifecycle
+and accounting qualification, retirement of the legacy literal-origin
+authority, and the collector cut described below. This section keeps the
+semantic contract and oracle, not a proposal to build module-area plumbing
+again.
+
 #### 3.5.1 Representation
 
-A literal area retains the original immutable source, not a normalized copy.
-For modules it wraps `ActivatedModuleLiteralCohort`, including its retained
-Fragment roots, HAMT cohort and `PersistentSemanticForest`. For persistent
-values it retains the original binding's Fragment and the same semantic
-forest preparation used for nested maps. The area also owns the single release
-state (3.5.6); the binding's existing publication cell becomes that state,
-not a second eligibility authority.
+The selected `ResidentLiteralArea` retains its immutable node-format Fragment,
+source publication and original root/object coordinates. Module activation
+and eligible persistent bindings prepare this format once. Persistent writes
+copy inherited literals into the new binding source as `copy_literals=1`
+requires; reads retain that exact published source. Store remains the table or
+detached control owner, not a second resident node representation.
 
-The physical coordinate is not a single area offset. `ResolvedFragmentRoot`
-contains a 28-bit segment and 33-bit offset. Production
-`ValidatedFragmentStorageProof::into_fragment_backing` admits the full segment
-domain, with dense segment IDs and checked extents. The current module
-planner emits exactly one segment, for both ETF and zero-environment local-fun inputs.
-The historical `compact_coordinate` and its smaller ceilings are test-only.
-Nor does `PersistentSemanticForest` supply a replacement dense object ID:
-`PreparedSemanticObject` retains full Fragment coordinates or Store ordinals,
-while physical boxed numerics, binaries and identities project as semantic
-scalars without any object ID. Its census is not a bounded physical-start
-index. No payload graph or per-object index is built to fit 33 bits.
+A process Area slot retains the source. External slot-plus-offset words select
+its exact public Boxed or Cons starts, including extracted subobjects at
+nonzero offsets. Typed private coordinates serve HAMT containers and leaves;
+they never become public roots. Source manifests retain actual binaries,
+resources and callable owners. Physical addressing, exact-start metadata and
+source extent checks remain owner-qualified; no global address registry or
+per-object proxy is added.
 
-A process therefore owns one cold slot cohort for an area. Each slot of the
-new `ResidentLiteralArea` descriptor kind selects an original source:
+An Area map's identity is its actual source/object locus. Distinct heads remain
+distinct; shared interiors, leaf objects and Flat keys tuples preserve their
+original aliases. Equality of payloads, arbitrary joined Stores or reconstructed
+rows cannot manufacture source identity. Copy/Full/release use one transient
+allocation memo across the complete cohort. Store-only detached roots keep
+their own actual ownership until the destination's canonical import prepares
+the selected physical graph.
 
-| Slot selection | External offset and shape | Original authority |
-| --- | --- | --- |
-| One exact Fragment backing and segment | Original 33-bit word offset, Boxed or Cons | The retained backing's exact-start metadata |
-| One original Store root with no qualified physical origin | Zero, Boxed | The retained `PersistentNestedStoreEdge` and existing forest's Store binding |
+Admission claims are source-qualified, move-only and deduplicated across the
+complete import cohort. Keep them through real holder/mailbox publication or
+private PID visibility, and through rollback on refusal. A claim acquired while
+Live permits late publication after admission closes. Retirement waits for
+claims to publish or withdraw before capturing targets. Co-aging a binding for
+an Old-target literal-key merge must precede the field write; it is not an
+extra per-descendant root inventory.
 
-The external execution word keeps its existing 28-bit slot and 33-bit offset.
-A physical Fragment map retains its original locus even when its fields are
-read through a joined Store. A Store-only root gains no invented Fragment
-locus. For module HAMTs, the activation's Store state and
-`ModuleLiteralMapLineage::large_map(state_index)` prove the original physical
-locus. Both public map roles and nested Store projections use that same
-Fragment slot and offset. `prepare_module_literal_hamt_stores` constructs
-nested map roots from those same states in lineage postorder; this rule covers
-maps reached through map fields as well as tuples and lists. Generic Store
-identity alone does not prove that two physical map descriptors are one
-original object. The existing forest's map override selects semantic reads;
-it must not collapse distinct physical loci for word identity.
+Module origin qualification uses a weak link to the exact Area to avoid a
+cycle through its own stamped backing. Ordinary detach preserves that source
+and locus; a fresh persistent binding strips inherited origins. A source that
+cannot acquire new admission takes its purpose-correct owning copy. No shared
+source or Arc count alone grants permission after closure.
 
-Original node binding has two concrete source proofs. For modules,
-`prepare_module_literal_hamt_stores` reads each original structural pair and
-`module_literal_persistent_root` resolves its exact Local child in the same
-backing. A nested HAMT selects the postorder Store for that child's lineage
-state; `large_map` supplies the inverse physical locus. Reject-duplicate bulk
-construction and `SourceBackedRows::commit` clone those exact roots, not equal
-reconstructed values. For generic Fragments, opaque-map capture obtains a
-Store only from a validated `PersistentMap` manifest lease. The marker/lease
-payload contains no competing inline child fields; `persistent_map_owner`
-checks the original segment,
-lease offset, kind and VM before returning its actual Store. Ordinary raw
-Fragment pairs do not receive such an override. A semantic Store supplied by
-some other route is not sufficient original-source evidence.
+Shallow collection admission checks occupancy, kind, exact start and applicable
+generation before deciding whether to stop at an Old or literal boundary.
+Ordinary readers retain full payload checks. Legal roots and complete rewrite
+prevent stale ordinary words; arbitrary historical inert bits do not acquire
+a promise of generation rejection. Reject vacant/wrong-kind slots and invalid
+source offsets without mutation. Physical reserve, public root validation and
+all fallible output preparation precede publication.
 
-The identity law follows these proofs. A literal map head is qualified by the
-area/binding and its original Fragment locus, or its original Store-only seat
-when no physical inverse exists. Proven module projections canonicalize to
-the same head. An interior node is qualified by that area/binding, node kind
-and original immutable `Arc`, without adding the enclosing map's locus.
-Thus distinct physical heads stay distinct even when a joined Store supplies
-both reads, while genuinely shared interior nodes remain shared. This rule
-applies only to original-source Stores established by the above producers.
-An Entry's immutable `PersistentRoot` fields must project their original
-Fragment loci or Store seats before semantic scalarization; neither equal
-payloads nor a shared arbitrary semantic Entry merges Fragment children.
-Distinct persistent bindings retain distinct area qualification even if Rust
-backing is shared, matching their `copy_literals=1` purpose. Within one binding,
-same-backing roles retain the existing `same_shared_import_binding` law.
-
-Raw maps admitted by a new persistent binding need the same original producer
-cut before area publication. Generalize the existing module postorder Store
-preparation to the complete retained forest, using its original map schedules
-and exact child selections. Existing joined Stores retain their original
-nodes; each raw large map obtains its sole routing topology once, with the
-existing `fragment_map_store_overrides` binding its original locus. Nested
-maps used as keys are prepared before the containing route is hashed. All
-semantic, physical and point readers then use that topology and its exact
-original payload projection. This is activation/put work, never a fetch or
-point-update rebuild. It copies no child graph and reseals no Fragment merely
-to obtain offsets. The area owns the immutable Store/Fragment cohort; newly
-prepared Store entries retain original Fragment children and lower postorder
-Stores, never the enclosing area. Inserting that Store into the same Fragment's
-manifest would form an ownership cycle and is not this representation. The
-existing discovery/closure authority must supply this complete postorder;
-a second retained graph or independent map registry is not introduced.
-
-Full and release use these qualified head and interior keys in the existing
-transient topology rewrite memo, shared across all reachable versions. A
-direct literal map and a process map grafting its original subtrees must reach
-the same interior memo entries. Nested payload roots use the same canonical
-root forwarding authority as tuple/list roots. Every literal handle in a
-process-owned node retains a visitable receiver-qualified cohort anchor;
-young marking ages that cohort with the node before an old parent can stop.
-Point publication and carrier commit check the area release epoch before
-creating the edge. These are actual root/edge owners, not extra process roots
-per source descendant. The new typed kernel, producer conversion and shared
-rewrite consumers remain unaccepted until identity, fault, retirement and
-bounded-work evidence qualify this whole cut.
-
-The source cohort must close over original ownership, not only a selected
-value. Structural sealing rejects `UnreachableObject`: every physical object
-is reached from the complete original `ValidatedFragmentRootTable` retained
-in `SealedFragmentBacking::root_group`. For this literal-area producer, borrow
-all those original root locations for each retained backing before preparing
-its map schedule. The existing
-`register_fragment_root_with_schedule_roots` accepts that root set; opaque-map
-capture then finds every joined Store, and `prepare_nested_maps` recursively
-registers its original key/value roots using existing owner deduplication.
-Each newly found backing receives the same complete-root treatment before
-its schedule is cached. No extra manifest walker, per-object roots or second
-discovery index is needed. Today's selected-root/pair shortcut does not imply
-this closure; a purpose-bound borrow of the retained root table and this
-complete-root producer call are required. Public roles and the selected
-persistent value remain the outputs; extra discovery roots do not become
-process roots. This preparation belongs to activation/put, never Minor.
-
-Admission reserves a contiguous ordinary cold-slot block for the area's
-complete source cohort before publishing any literal word. Its order comes
-from the existing forest's retained Fragment sources and their dense segment
-directories, followed by Store-only roots in the existing Store order.
-Qualified module Store roots select their proven physical loci instead of
-additional slots. Checked source-directory lengths determine block
-positions; no second graph, global registry or per-object coordinate map is
-retained. The descriptor records retain the area's `Arc`, selected source
-and block base/count. Admission needs a narrow read of the existing
-`PackedFragmentStartIndex`: its None/Reserved/Boxed/Cons entries and sealed
-extent validate a word without reading object words. The current
-`resolve_location` reaches `exact_boxed_shape_and_span` and reads a boxed
-header, so Minor cannot reuse that full resolver for old seats. Ordinary
-object/child readers retain the full original projection. No new index or
-validity-bearing root certificate is needed. A cross-segment or cross-Store
-child composes its word from that block and its original coordinate without
-allocation. Same-segment children keep the source slot. All arithmetic
-checks the actual external-slot bound; source-count admission and its
-density cost are real resource requirements. The ordinary typed capacity
-failure occurs before publication; a partial block or a different collection
-kind cannot bypass the external-slot limit.
-
-Shallow admission validates the current slot's occupancy and kind, then the
-original source's exact start, offset and Boxed/Cons shape. Atoms retain
-activation's runtime indexes. Ordinary external words contain no slot generation. Existing
-binary windows and map-overlay tokens carry an expected generation separately
-and compare it; complete canonical roots and their rewrite/retirement lifecycle
-prevent legal stale ordinary words. Arbitrary historical inert word bits are
-not promised rejection after a slot is reused. A vacant or wrong-kind current
-slot and an invalid source offset are still rejected.
-
-This is a narrowed immutable attachment under ADR 0049. General mailbox
-attachment and public values remain outside slice 5c's closed boundary.
+These producer/reader/admission mechanisms are in the candidate. Remaining
+semantic accounting, Flat merge co-aging, complete release qualification and
+weak-origin deletion stay open.
 
 #### 3.5.2 Use
 
-The interpreter resolves a literal operand through the current activation's
-original role. `ProcessImpl` keeps a four-entry hint of `(activation, block)`
-pairs, invalidated when Full or Hibernate renumbers slots. A hit selects the
-role's source slot and original offset. A miss searches occupied literal
-cohorts in both ages before admitting a complete new block. An evicted hint
-must never duplicate an existing old cohort. The cold directory is the sole
-process placement authority; the hint owns no literal or validity proof.
+Literal operands and extracted children retain their actual Area source and
+public object offset. Existing source qualification and import admission reuse
+that binding; repeated reads do not reconstruct a Store or import a proxy for
+each object. A child read remains under its qualified Area and typed allocation
+view. Private HAMT links do not escape as process values.
 
-Admission prepares the entire block, source qualifications, checked block
-geometry, capacity and retirement storage before the ordinary owner commit.
-Refusal leaves slots, roots, ages and publication unchanged. No lexical reader
-installs a missing child slot. The cut replaces literal operands, map-value projections and
-same-owner builders/importers together: all return these canonical words,
-including a full-source binary selected for `term_to_iovec` output. Original
-Fragment fields and Store `PersistentRoot` roles must be projected before
-semantic scalarization discards their physical locus; semantic value equality
-cannot reconstruct it afterward. Fragment child projection uses the original
-`FragmentStorageWord` and resolved local reference. Store child projection
-uses the original key/value `PersistentRoot` selected by the existing
-`PreparedSemanticSource::nested_root` order/checkpoint lookup, then handles
-Inline, Fragment and NestedMap as above. This needs a purpose-bound lexical
-projection beside the current semantic reader; cloning a semantic scalar or
-calling a map import that replaces a physical map with its Store loses the
-coordinate before the caller can compose the canonical word.
-`try_reuse_activated_module_literals`, the stateless-BIF literal install and
-`ActivatedModuleLiteralTermRef` as an operand projection are deleted.
+Prepare source claims, cold-slot capacity and output custody before holder or
+PID publication. Refusal leaves source, roots, ages and publication unchanged.
+Requalify the actual moved binding after collection. A lexical reader never
+installs a missing child slot or invents source identity from a scalar value.
+The original weak module origin avoids a backedge to its own stamped Area.
 
 #### 3.5.3 Collection and accounting
 
-Collection keeps a literal slot cohort as one placement unit. Reaching any
-seat keeps every seat needed by future source projection, without entering
-area payloads. Minor marks/promotes the young cohort together through the
-existing young-slot index; a kept old cohort needs only the bounded shallow
-qualification of reached words. No old sibling census or area walk occurs.
-Full and Hibernate compact retained blocks together and rewrite all words
-through the complete inventory; a dead block retires as a whole. A partially
-kept block could leave a later cross-source child pointing at a vacant slot
-and is forbidden.
+Collection retains each reached Area binding without traversing its immutable
+payload. Young bindings age through the existing cold-slot index; an Old
+binding stays retained without a payload walk in the later young-only consumer.
+Full/Hibernate rewrite actual binding coordinates under complete roots and
+retire unreferenced sources through the original contained owner.
 
-These rules extend the existing cold-slot mark/placement consumer, not a
-parallel collector. Source-slot metadata work for a kept young block counts as
-live young cold work, including seats not directly named by a supplied root.
-`heap_word_observation` counts no semantic words for the block or its area, so
-`heap_size`, `total_heap_size` and max-heap totals exclude literals. Physical
-slot records, retained source metadata and backing allocations keep their
-actual allocation attribution and require fresh density evidence. Repeated
-fetches and projections of one original locus compare as equal words before
-and after collection.
+Area bodies and literal object words contribute zero process semantic heap
+occupancy. Binding metadata and backing storage retain truthful physical
+allocation attribution and require density qualification. Same-source object
+identity survives admission and moving collection. Flat merge's Old-target
+literal-key graft must co-age the complete binding before publishing its field;
+that producer remains unfinished.
 
-The complete module and persistent-value producer/carrier/release cut deletes
-`B5Header::literal_origins`, `ResidentLiteralOrigin` and the origin rewrite in
-collection (ADR 0049 amendment). Removing the module path alone does not
-retire the persistent-value metadata consumer.
+The remaining producer/carrier/release cut must delete weak
+`B5Header::literal_origins`, `ResidentLiteralOrigin` and whole-origin rewrite
+paths after every consumer uses Area bindings or purpose-correct copied
+storage. Module and eligible persistent-map Areas already exist. Their focused
+controls do not establish the full lifecycle/accounting or young-only result.
 
 #### 3.5.4 Carriers
 
 Literal sharing follows OTP site by site:
 
-| Carrier | OTP | DREAM under S5 |
+| Carrier | OTP | Current DREAM behavior |
 | --- | --- | --- |
-| Local message, alias message, `enif_send` | shares (`erl_message.c:771`, `erl_proc_sig_queue.c:2171`, `erl_nif.c:971`) | Fragment external manifest retains the area and exact original source coordinate; the receiver admits or reuses its complete slot cohort |
+| Local message and alias message | shares (`erl_message.c:771`, `erl_proc_sig_queue.c:2171`) | Canonical Fragment transport retains qualified Area provenance; destination publication admits or reuses the source binding |
+| Rustler `enif_send` | shares (`erl_nif.c:971`) | The current shim document does not retain an Area locus; qualify its literal identity and heap-size behavior independently (section 6) |
 | Same-owner direct copy (S3) | shares | the copy maps the source cohort to the receiver's cohort, retaining each original coordinate |
 | Spawn arguments | shares (`erl_process.c:12546-12638`) | literal entries in the pending intent's Fragment |
 | ETS insert | copies (`db_store_term`, `erl_db_util.c:3559-3600`) | copies |
-| `persistent_term:put` | copies into its own literal area | copies into its own area (3.5.7) |
-| Distribution, `term_to_binary`, `OwnedTerm` egress, Rust host replies, timers' stored messages | encode or detach | copy; `OwnedTerm` never names an area |
+| `persistent_term:put` | copies into its own literal area | Eligible map bindings use their own area; a `Fun` or `NativeRecord` keeps the complete binding on the copied path (3.5.7) |
+| Distribution and `term_to_binary` | portable encoding | Encode values without exporting process or Area addresses |
+| Ordinary `OwnedTerm` egress and Rust host replies | detached ownership | Preserve qualified provenance; destination import admits the Area while permitted or performs the purpose-correct copy |
+| Timers' stored messages | detached timer payload | The timer owner retains its immutable OwnedTerm; actual arm/delivery purpose and destination admission govern copying |
 
-A manifest entry carries a full qualified Fragment locus or Store-only root,
-not a sender slot or a compressed area offset. Module Store roots canonicalize
-through the same lineage rule as operand and child reads. Imports use the
-existing exact-source cohort transaction, including aliases shared with other
-roles; a per-field import would lose that identity.
+A carrier retains the actual qualified Area source and original public object
+locus. It never treats sender slots or equal Store contents as destination
+authority. Imports use the existing exact-source cohort transaction, preserving
+aliases across roles; per-field reconstruction would lose that identity.
 
-A carried process map may also own changed paths above original literal
-subtrees. Its typed Store payload retains those original node handles and
-their area, while its copied fields have carrier ownership (3.4.6). These are
-literal holders inside the existing map manifest, even without a top-level
-literal word. Import establishes receiver anchors; staged release copies the
-same original nodes before dropping the area. A sender word or process-local
-anchor is never the carrier's source identity.
+A carried process map uses the canonical node-format Fragment, preserving
+actual shared heads, interiors and Flat keys tuples across its root cohort.
+Qualified literal edges retain their exact Area source and original public
+object locus. Destination admission maps those sources to its own Area slots;
+ordinary copied nodes use destination process coordinates. Source-free carrier
+publication never retains sender words or a private per-edge proxy.
 
-A literal entry is created only after checking the area's release epoch under
-the receiver's ingress mutex or owner-local loan, the commit point the
-[persistent-term release contract](../crates/dreamvm-persistent-term.md#global-value-lifetime)
-already identifies. After release starts, the same commit copies the literal
-instead, which is OTP's `INITIALIZE_LITERAL_PURGE_AREA` behavior in
-`size_object_litopt`.
+A source-qualified claim acquired while the Area is Live permits its holder
+publication after admission closes. Retain that claim through the actual
+receiver append or private PID visibility, then release it. Retirement waits
+for earlier claims to publish or withdraw before capturing targets. New or
+unclaimed admissions after closure use the purpose-correct copy, as described
+by the [persistent-term release contract](../crates/dreamvm-persistent-term.md#global-value-lifetime).
 
 #### 3.5.5 Holders
 
 The complete set of places a literal edge can live (D4): process heaps and
 every root category G4 lists; same-VM carriers in a receiver's ingress or
-lane; pending spawn intents. Every other detachment copies. That set is what
-release must reach.
+lane; pending spawn intents. Detached owners can retain qualified provenance,
+but cannot admit new Area references after closure without an existing claim.
+Release must cover every admitted holder; retained physical backing alone does
+not grant future borrowing.
 
 #### 3.5.6 Release on purge
 
@@ -1868,8 +1632,9 @@ old generation goes away. Its literal area then releases as OTP's collector
 does (`beam_bif_load.c:1465-1520`), driven by the orchestrator instead of an
 Erlang collector process:
 
-1. The area's release epoch is set. From now on every carrier commit copies
-   its literals (3.5.4).
+1. The area's admission closes. Earlier claims may finish publication or
+   withdraw; retirement waits for them before capturing targets. Carriers
+   without a qualifying held claim copy instead (3.5.4).
 2. Every process receives a copy-literals system task, iterated over all
    processes as OTP's `erlang:processes_iterator` does. A process that holds
    no cohort for the area answers at once.
@@ -1886,9 +1651,9 @@ Erlang collector process:
    copies into the message's fragment (`erl_proc_sig_queue.c:8185-8263`).
 4. A fenced process saves the task until its fence lifts (F3). An exiting
    process answers after its heap is gone.
-5. When every process has answered, the orchestrator drops its own `Arc`. The
-   area frees when the last `Arc` drops, which by then is immediate; a missed
-   holder keeps the memory alive rather than dangling.
+5. After every captured target completes, the orchestrator drops its release
+   custody. Detached sources may retain backing, but cannot reopen admission.
+   Final Area destruction follows the original contained retirement path.
 
 `code:purge/1` returns once the release is queued, as OTP's does; the copying
 is asynchronous in both. `erts_internal:wait_release_literal_area_switch/1`
@@ -1898,83 +1663,42 @@ it; the parity register records that DREAM does not run
 
 #### 3.5.7 Persistent terms
 
-OTP stores each persistent-term value in its own literal area and returns it
-without copying. The selected producer is the existing detached key/value
-write cohort, not a second copy at `get`. `copy_literals=1` still copies
-inherited module/global literal occurrences as OTP requires. Before a new
-binding publishes, the original detached roles and retained Fragment/Store
-ownership closure are qualified through the same semantic-forest preparation
-(3.5.1). The selected value role remains distinct from copied key roles. New
-binding provenance supersedes inherited origins. This keeps multi-segment
-and manifest-joined maps in their original storage rather than resealing
-them into a new graph to obtain offsets.
+Eligible persistent-map bindings already have binding-owned literal areas.
+Their shared-size preparation counts original shared objects and Store/HAMT
+allocations, and point imports can admit the area's source slots. If a binding
+contains a `Fun` or `NativeRecord`, the current eligibility check selects the
+copied path for the entire binding; it does not publish a partially borrowed
+area. This is per-binding eligibility, not a claim that all persistent-term
+families use literal areas.
 
-`PersistentTermValueSource` becomes the binding's area owner; equal puts keep
-that owner. Point lookup and snapshot value roles return the same qualified
-area root, while snapshot keys and result containers retain copy purpose.
-Store-only nested maps keep their existing Store root identity, physical maps
-keep their original locus, and module-qualified map aliases use the verified
-inverse lineage in 3.5.1. The writer/import cut must preserve these selections
-through the original multi-role cohort before publication; reconstructing a
-fresh Fragment for each nested map is not that proof. No generic Store cache
-or backing-equality shortcut establishes `erts_debug:same/2`.
+The remaining contract is to qualify the complete persistent-term producer,
+replacement and erase lifecycle, same-VM carriers and release ordering, and
+heap-stock accounting against the original binding and its shared map graph.
+Keep point lookup and snapshot value roles on the binding's area root; copied
+keys and result containers keep copy purpose. Store-only nested maps retain
+their Store root identity, physical maps retain their original locus, and
+module-qualified aliases use the verified inverse lineage in 3.5.1. Do not use
+a generic Store cache or backing equality as evidence for
+`erts_debug:same/2`.
 
-Replacement and erase retain the current prepared release queue and one-way
-publication transition. The release service uses the same area epoch and
-literal-copy consumer as purge, including staged unread copies, ordinary Major,
-complete writable roots, request-generation ordering and fenced deferral.
-No binding family may continue installing weak resident literal origins after
-this cut: supported area families use source slots, and any deliberately
-copied family has ordinary charged storage and no origin exemption. The current
-eligibility whitelist and `literal_area_words` census do not themselves prove
-this complete cut. Alias, release and accounting tests must cover every family
-before weak origins are deleted and a later young-only Minor can follow.
-
-The producer edits `dreamvm-persistent-term`, which the boot track owns, so it
-lands after that track's bounded detach and is coordinated with it (section 9).
-This source design establishes coordinate capacity and required consumers; the
-new block admission, projection, collection and release implementation still
-need their own property, fault, identity, resource and pinned-OTP proof.
+Before deleting weak resident literal origins, every producer, carrier,
+release path and accounting owner must use the qualified area slots or the
+ordinary copied path. Preserve alias, release and accounting differentials for
+both eligible and copy-only bindings. The eligibility check and shared-size
+census alone do not qualify the complete lifecycle or establish readiness for
+young-only Minor.
 
 ## 4. Types
 
-```rust
-// dreamvm-term
-pub(crate) struct RelationStack {
-    frames: Vec<RelationFrame>,           // 16 bytes each
-    keys: Vec<(ExecutionWord, ExecutionWord)>,
-}
+Use the existing owners: RegionSetOwner for process storage and typed map
+allocations, ResidentLiteralArea for immutable literal backing, ProcessHeap
+for collection policy and the interpreter's concrete purpose holders for
+resumable work. Scheduler inventory joins their actual roots. The selected
+codec movement fence qualifies its exact heap and continuation until raw reads
+end, then ordinary result installation may collect.
 
-#[derive(Clone, Copy)]
-enum RelationFrame {
-    Pair(ExecutionWord, ExecutionWord),
-    TermArray { left: ExecutionWord, right: ExecutionWord, next: u32, len: u32 },
-    Op(CmpOp),                             // erts_cmp_compound operation words
-}
-
-pub(crate) struct LiteralArea {
-    source: LiteralAreaSource,            // original activation or binding sources
-    vm: VmIdentityDomain,
-    release: AtomicU64,                   // 0 while live, else the release epoch
-}
-
-// dreamvm-gc
-pub struct FenceToken {
-    serial: NonZeroU64,
-    publication: RegionRootScanIdentity,  // weak identity, not a heap owner
-}
-
-// dreamvm-sched, beside EffectWorkspace
-pub(crate) struct MinorScratch {
-    queue: Vec<u32>,
-    // Young forwarding and update-plan storage, never process backing.
-}
-```
-
-`RelationStack` and `MinorScratch` are scheduler-owned and lent for one
-operation. The exact heap/holder join mints and explicitly releases the fence
-claim. The first encode consumer is read-only; later claimed writers require
-their own consumer and take that qualified claim by reference.
+Keep active scratch with its real operation and preadmit it fallibly. Extend current types where a remaining consumer needs state, preserving one
+owner for each boundary.
 
 ## 5. Failure modes
 
@@ -2017,22 +1741,27 @@ section S5:
   applies BEAM parks first. Fiber bootstrap scopes take the scheduler lease as
   S2 already requires.
 - **Typed mailboxes: adapt.** `ctx.recv::<T>()` decodes through the native
-  detach session, which now meets literal words in resident mail. The session
-  copies literal objects into the detached value it produces; `Decode`
-  implementations see ordinary values.
-- **Embedding API and SDK: unchanged contract.** `OwnedTerm` ingress copies
-  into the receiver heap and egress copies out; neither names a literal area.
+  detach session, which preserves qualified literal provenance in its owned
+  result. Typed decoding retains those canonical owners. Direct discovery and
+  final copy/sealing still need the session budget completion described in the
+  [GC scope](../crates/dreamvm-gc.md).
+- **Embedding API and SDK: unchanged contract.** Ordinary `OwnedTerm`
+  detachment retains qualified source provenance. Destination import admits
+  the original Area while allowed, otherwise it makes the purpose-correct
+  owning copy. Persistent writes select `copy_literals=1` separately.
   `TermRef::exact_equal_bounded` disappears from the hidden BIF-author surface;
   the surface inventory is regenerated.
 - **`rust/2` doubles and virtual time: unchanged.** No BIF table or clock
   change. Helper ordinal 10 is resolved per VM like every S4 helper.
-- **`dreamvm:spawn_native`: unchanged.** Native spawn arguments are decoded
-  into Rust values; literal objects are copied by the detach.
+- **`dreamvm:spawn_native`: unchanged.** Native spawn arguments use the same
+  qualified detach and typed-decode owners. Rust field lifetime cannot reopen
+  retired Area admission.
 - **Rustler NIF shim: adapt.** `Env::send` of an argument term that contains a
   literal copies it today and keeps copying; OTP shares it, so a receiver's
-  heap size can exceed OTP's for that one case. Recorded in the parity
-  register rather than widened, since terms built by the shim are documents
-  without literal words.
+  heap size can differ. The shim uses a semantic NifCallTermDocument without
+  an Area-locus carrier; qualify this boundary with a pinned differential before
+  claiming literal-identity or heap-size parity. It does not inherit ordinary
+  OwnedTerm provenance merely because its input came from BEAM.
 - **Distribution: unchanged.** The router encodes detached values through
   `dreamvm_etf`, not the BIF continuation, and literal words never cross a
   node.
@@ -2203,17 +1932,16 @@ growth, post-peak shrink and repeated Minor with the same nonempty old block.
 Assert unchanged old allocations and zero old object-word and cold-child
 visits across preparation, commit and accounting. Count shallow start and
 slot-metadata checks separately, bounded by roots and young fields. Separately
-count young-index reclamation, prepared Old-result Arc retention and contained
-young retirement. Previous chunk links and members stay untouched by Minor;
-only the core's chain head changes in O(1). Retain a mature interior with only
-a fresh head, then kill that head. After Major, release a literal map beneath
-a Survivor parent, verify custody holds the actual copied Old node Arcs, then
-kill the parent and run Minor. No Old body or rope branch may be entered by
-young retirement. Exercise the same law when Minor forwarding creates a new
-Old result Arc. Cover zero-charge old ropes, Full/Hibernate replacement and
-refusal, owner transfer, literal release and exit. Refuse destination-chunk
-allocation and contain destructor panic; source roots/ages/chain survive
-refusal and release acknowledges only after source custody drains.
+count Young-index reclamation and contained Young retirement. Keep shared
+interiors independently of their former root: let R0 survive, publish Fresh R1
+sharing interiors, remove R0, mature the interiors, then remove R1's last edge.
+Minor must retain occupied Old storage without reading or recursively retiring
+those allocations. After Major, release a literal map beneath a Survivor parent
+into Old, remove that parent and run Minor. Verify the same law across Full,
+Hibernate, owner transfer, literal release and exit. Refuse destination
+preparation and contain destructor panic; roots, ages, source custody and
+publication stay unchanged. Release acknowledges only after actual source/heap
+completion. No new Old Arc-owner chain is part of the selected implementation.
 Reject interior, vacant and wrong-kind old roots without mutation. Reject mismatched
 expected generations on binary-window and overlay coordinates that actually
 carry them; ordinary external root words carry no generation. Include
@@ -2251,184 +1979,49 @@ arguments contain a literal; typed `call` and `reply` with literal payloads
 across schedulers; `Node::with_process` returning a literal; the Rustler
 stock-NIF differential.
 
-## 9. Commit plan and file fence
+## 9. Current boundary and remaining work
 
-Ordered. Nothing ships before the program ends, so each commit goes to its end
-state with no inactive precursor or selector; intermediate commits may be red
-and say so in the body. Commits 3, 6, 10, 13 and 16 run workspace nextest. The S5
-series ends with one `just preflight`.
+The [performance plan](../plans/otp-performance-gap-closure.md) owns current
+sequencing and integration. This design retains the semantic contracts and
+oracles; the dated commit sequence and file fence have been removed.
 
-**S5a: relations, fences, codecs, prefixes** (uses the qualified S2 segment
-and S3 effect workspace)
+Integrated cuts include synchronous relations, fenced ETF encoding, safe
+independent RegionSet buffers, physical Old-preserving Minor, module literal
+areas with same-VM carriers and purge release, and eligible persistent-map
+binding areas with point-import admission. A `Fun` or `NativeRecord` keeps its
+whole persistent binding on the copy path.
 
-1. **test(runtime): count bounded data work.** 8.1 counters and laws at
-   today's values; 8.2 fixtures with their current verdicts. Files: new
-   `crates/dreamvm-sched/tests/bounded_data_laws.rs`, fixture sources and
-   `.beam` files, term, gc and sched test-observability counters. Parallel with
-   S1 to S4.
-2. **perf(dreamvm-term): decide relations in one pass over the segment.**
-   `relation.rs`, `RelationStack`, the kernel for every relation and the key
-   hash; property 8.3 (relations). Files: term `storage/relation.rs` (new),
-   `storage/inline_exact.rs`, `persistent_map_store/semantic_kernel.rs`.
-3. **refactor(runtime)!: cut every relation over to the kernel.** Section 3.1.6
-   deletions; `RelationStack` lent from the S3 workspace; `TermRef` API.
-   Laws: zero yielding slices, admissions, seen-set inserts and reductions per
-   relation. Files: bif-erlang `cmp.rs`, `term_printer.rs`, `stdlib.rs`
-   relation callers; bif-maps `next.rs`, `from_list.rs`; bif-lists
-   `search.rs` comparisons; bif-traits `selected.rs`; error `yielding.rs`;
-   sched `process_kernel/yielding.rs` (semantic pair access only),
-   `selected_message_trace_primitive.rs`; process `yielding_roots.rs`
-   (`ResidentYieldingSemanticPair`); interp `resident/lexical.rs`,
-   `resident/yielding.rs`; term `owner_map_semantic.rs` key compares,
-   `lexical_semantic.rs` relation purposes. After S3 commit 6
-   (`EffectWorkspace`).
-4. **feat(runtime): join the encode consumer to movement exclusion.**
-   Coupled with step 5 as one production candidate, not an inactive fence
-   precursor. Exact heap/holder claims, refusal at every mover, deferred GC
-   seats and system tasks, detached/deferred signal-message publication,
-   receiver-copy refusal, explicit cancellation and postlease retirement;
-   property 8.3 (fence). Files: gc `heap.rs` (policy field), `heap/collection.rs`,
-   `heap/scope_install.rs`, `heap/scope_build.rs` moving fallbacks; sched
-   `run_loop/mod.rs` GC seat range (`:6829-6880`) and yielding arm
-   (`:7390-7449`), `process_kernel/yielding.rs`, `process_kernel/kernel/signals.rs`
-   message fold, `active_scope/resident_bif.rs`, `active_scope/system.rs`,
-   `process_kernel/owner_exit.rs`; process original signal/arrival and
-   deferred-builder consumers; interp `resident/yielding.rs` and its existing
-   owner-transfer custody. Gate both direct publication and the heap-copy
-   fallback in `process_kernel/send.rs`. Reuse the current GC policy split
-   and preserve the native run-loop yield contract.
-5. **perf(dreamvm-bif-erlang): encode under the fence with raw frames.**
-   Actual-budget first slice, raw encode frames, iovec owned-range handoff,
-   synchronous `external_size`; 3.2.4 deletions. Reuse the current yielding
-   wrapper and context rather than adding a general continuation framework.
-   Files: bif-erlang `term_to_binary.rs`; error `yielding.rs`; sched
-   `process_kernel/yielding.rs` and `active_scope/resident_bif.rs`; term
-   qualified immutable child/map/bignum projections. Complete together with
-   step 4 and the existing reduction-accounting authority.
-6. **perf(runtime): decode into one claimed tail.** Claim, fill, publish;
-   `binary_to_term`, `binary_to_list`, `bitstring_to_list`. Files: term
-   `storage/owner_term_build.rs` (claim writer beside fitting appends),
-   `storage.rs` (claim publish, by range in the append section with S2's
-   agreement); etf `selected_decode.rs` (fill order); bif-erlang
-   `term_to_binary.rs`, `stdlib.rs`.
-7. **perf(dreamvm-bif-erlang): search binaries inline and build parts once.**
-   `binary:match`, `matches`, `split`, `replace`; 3.2.6 deletions. Files:
-   bif-erlang `binary_mod.rs`; sched `process_kernel/yielding.rs`
-   (`prepend_binary_part` deleted).
-8. **perf(runtime): walk short lists and iolists inline.** Part C table;
-   `NativeCall::remaining_reductions`; fenced `++`, `--` and iolist family.
-   Files: bif-traits `selected.rs`; bif-erlang `stdlib.rs`; bif-lists
-   `search.rs`, `construction.rs`, `sequence.rs`.
-9. **feat(runtime): relate compound words from native code.** Helper ordinal
-   10. Files: as S4 commit 5's helper module, by range. After S4 commit 5.
+Remaining outcomes are:
 
-**S5b: safe physical owner and OTP heap geometry** (uses the current S2 scope)
+- Complete canonical map topology and hashing against pinned OTP, including
+  shared map and cold-family semantic stock across constructors, imports,
+  updates, collection and retirement. The current selected-family census does
+  not establish complete geometry or sharing-aware HAMT stock.
+- Replace physical direct-survivor words as the GC reduction input with the
+  selected semantic OTP quantities, including the collection-specific resize
+  term. Preserve the separate hibernate charge and pinned-OTP reduction
+  oracle.
+- Complete persistent-value replacement, erase, carrier, release and
+  accounting ownership for area-eligible bindings and the whole-binding copy
+  path. Keep source identity and sharing through point imports and snapshots.
+- Retire `literal_origins`, `ResidentLiteralOrigin` and their rewrite paths only
+  after every remaining producer and release consumer uses area slots or
+  ordinary copied storage. Eligibility and area census alone are not a complete
+  lifecycle proof.
+- Bring Direct detachment's graph walk, copy and final allocation preparation
+  under its charged session; preserve source refresh, refusal custody and
+  charges through success and failure.
+- Cut Minor traversal over to young-only only after every Old-to-Young writer,
+  literal-release edge, binary-vheap escalation rule, unread suffix and queue
+  conversion is covered. Preserve Old roots through current legal writers, then
+  require zero Old object-word and cold-child visits, bounded shallow checks,
+  property and fault coverage, Miri, and pinned-OTP differentials.
 
-The safe independent-buffer owner is integrated. It retains replacement
-collection and weak literal origins; remaining work completes the literal,
-semantic geometry and preserving-Minor consumers below.
-
-11. **refactor(dreamvm-gc)!: one OTP heap geometry model.** `OtpHeapGeometry`,
-    every transition of 3.4.6, `gc_cost` with `adjust_size`, `process_info` and
-    trace readers; 3.4.7 sizing deletions. Production cutover requires the
-    complete term ownership, routing and committed-stock producers of 3.4.6,
-    including shared map nodes/keys and copy/collection retirement. It lands
-    before physical preservation, coupled with or after the required literal
-    cuts below; no partial census supplies its inputs. Properties 8.2 items
-    1 to 3 lock geometry independently of physical capacity. Files: term
-    `otp_hamt.rs`, `persistent_map_store.rs`, `fragment_copy.rs`,
-    `region_set/storage.rs` and its `owner_*`, `direct_copy.rs` and
-    `collection.rs` children, plus the literal producers below; gc
-    `heap.rs`, `heap/sizing.rs`, `heap/collection.rs`, `stats.rs`; process
-    `process.rs` observation; sched `run_loop/mod.rs` minor/major selection
-    and trace info (by range), `process_kernel/introspect.rs`.
-
-**S5c: literal areas** (after S3 commit 7, S4 commit 6)
-
-The older diagram orders preserving collection before literals. This series
-The complete literal producer, carrier, persistent-value and release cut
-remains part of a later young-only collector: it removes literal-origin
-traversal and closes one set of Old-to-Young edges. The physical
-Old-preserving Minor path already counts literal-excluded direct words in its
-Old reserve, independently of semantic heap charges. The current release
-consumer still uses a completed Major followed by replacement relocation.
-
-12. **feat(runtime)!: name module literals through literal-area slots.**
-    `LiteralArea`, `ResidentLiteralArea`, projection, the operand cache,
-    complete source-block admission/placement, collection retention, accounting
-    exclusion; deletes module-origin production,
-    `try_reuse_activated_module_literals` and the literal-operand install.
-    Persistent-value weak origins remain until their complete cut in step 15.
-    Files: term `region_set/storage.rs` (descriptor
-    kind, header), `storage/owner_import.rs`, `storage/term_ref.rs`,
-    `storage/collection.rs` (skip rule), `term_domain/module_literal.rs`; gc
-    `heap/scope_install.rs`; interp `resident/lexical.rs` operand resolution,
-    `lib.rs` `ProcessImpl` cache; code-server `activated_module.rs` (literal
-    offsets, by range after S4 commit 6).
-13. **feat(runtime): share literals in same-VM carriers.** Manifest literal
-    entries, receiver slot mapping, S3 direct-copy mapping, spawn intents,
-    release-epoch check at commit; copies at ETS, distribution, `OwnedTerm`
-    and host egress. Files: term `fragment_copy.rs`, `owner_fragment.rs`,
-    `storage/direct_copy.rs` (after S3 commit 7); process `table.rs` spawn
-    intent (by range after S1 commit 3); ets and host-runtime egress adapters.
-14. **feat(runtime): copy literals before releasing an area.** Release epoch,
-    copy-literals system task, literal GC, staged-carrier copy, fenced
-    deferral, orchestrator integration. Files: interp `lib.rs` purge
-    orchestrator, `intercept/service_intercepts.rs`; sched
-    `process_kernel/` system task arm; gc `heap/collection.rs`
-    (literal GC); term `fragment_copy.rs`.
-15. **feat(dreamvm-persistent-term): store values as literal areas.** 3.5.7.
-    Coordinated with the boot track, which owns the crate; lands after its
-    bounded detach. Delete the remaining `literal_origins`,
-    `ResidentLiteralOrigin` and origin rewrite authority when the last
-    immutable producer and release consumer have switched.
-
-**S5d: young-only minor traversal** (after S4 commit 4 and complete S5c)
-
-16. **perf(runtime)!: stop Minor traversal at the retained Old boundary.**
-    The physical path already preserves Old storage, cold slot ordinals and
-    generations, with conservative Old tracing as an explicit intermediate
-    boundary. This cut removes that traversal only after closing every
-    Old-to-Young writer, literal-release edge, binary-vheap escalation rule,
-    unread suffix and actual queue-mode conversion; it also completes 3.4.7
-    deletions, property 8.4 and Miri 8.6. Final laws: zero old object-word
-    and cold-child visits, bounded shallow coordinate checks, and stable Old
-    storage through independent Young growth. The Old MapOrigin unread-graft
-    regression must retain its Old origin and Fragment child until its writer
-    is corrected or barriered. Files: term collector; gc
-    `heap/collection.rs`; scheduler queue-mode conversion and root-range
-    consumers, including native homes; slot traversal scratch. Qualify this
-    young-only candidate after complete S5c and semantic stocks.
-17. **docs: accept ADR 0063.** ADR statuses (0041, 0049, 0058, 0061 status
-    lines; decisions README); scope docs for `dreamvm-term`, `dreamvm-gc`,
-    `dreamvm-interp`, `dreamvm-sched`, `dreamvm-bif-erlang`,
-    `dreamvm-persistent-term`; parity register rows closed or narrowed
-    (literal heap sizes, persistent-term identity, max-heap failed Minor,
-    `gcm` geometry) and the `Env::send` literal row added; perf run record
-    with section 10 measured.
-
-**Fence against S1.** S5 edits no lease, peer, acquisition, close, migration
-or binding code. Commit 13's spawn-intent change in `dreamvm-process`
-`table.rs` follows S1 commit 3 and edits by range.
-
-**S2 interfaces.** Bounded data operations use the existing segment, qualified
-child projection and fitting append writer. Moving or collecting writes retain
-the current complete-root transaction. Keep the selected collector and scope
-interfaces coherent when changing physical storage; no historical commit
-sequence defines a prerequisite or a separate owner.
-
-**Fence against S3.** S5 uses `EffectWorkspace` for `RelationStack` (after S3
-commit 6) and gates both direct delivery and its heap-copy fallback after the
-S3 send cut. Commit 12 edits `direct_copy.rs` after S3 commit 7.
-
-**Fence against S4.** S5 edits no native stack code. The minor collector walks
-native frame records through the root inventory API of S4 commit 4. Commit 9
-appends one helper after S4 commit 5. Commit 11 edits `activated_module.rs`
-after S4 commit 6. Commit 4 follows S4 commit 3 in the run loop.
-
-**Fence against the reduction lane.** Encode uses the actual remaining call
-budget and charges completed work through the existing continuation owner.
-Synchronous `external_size` has no traversal debit, as pinned OTP specifies.
+The old MapOrigin regression manually aged a legacy record and does not prove
+a production Old-to-Young edge. Remove unreachable cold-map paths and audit
+actual direct-field, NativeRecord, Fun and MatchContext graft producers before
+choosing a narrow barrier. Do not infer young-only completion from preserved
+Old buffers, current root-range queries or partial committed stocks.
 
 ## 10. Expected gain
 
@@ -2475,48 +2068,7 @@ coherent original pre-C1/C3 basket on its recorded inputs and metrics.
   separate parity item.
 - **Map construction and update settlement.** Not a relation. The kernel is
   available to it; its design needs its own measured consumer and owner.
-- **Converting `maps:merge`, `phash2`, persistent-term and ETS traps now.** They
-  are fenced in OTP and can use this protocol, but no attributed row needs
-  them; each converts with its own consumer.
-
-## Literal areas cut plan
-
-Cut order for ADR 0063 "Literals live in literal areas". Each step carries a
-counter-law test on a real `.beam` fixture and an OTP differential.
-
-1. **LiteralArea type.** Wrap the activated cohort's immutable Fragment and
-   HAMT stores in one `Arc`. Add the source-qualified slot cohort and complete
-   block admission/placement rule (3.5.1 to 3.5.3). Retain weak origin metadata
-   only for producers not yet converted; delete it after the complete
-   persistent-value and release cut, before a later young-only Minor. Measure
-   actual owner and slot sizes and retain the `erts_debug:same/2` identity
-   differential (L2). Owners: `dreamvm-term` storage and
-   `module_literal.rs`; the loader's activation call site.
-2. **External literal words.** A literal operand becomes an external word
-   (source slot plus original offset) instead of
-   `try_reuse_activated_module_literals` copying. Collection keeps the complete
-   cohort and never enters the area payloads. Measure: the
-   20,000-entry literal case, `total_heap_size` 514,837 to 233, forced GC 128M
-   to under 20K instructions, plus a literal-operand microbench A/B. Owners:
-   `dreamvm-term` read paths (eq, hash, ETF as copy sites), `dreamvm-gc` slot
-   skip, `dreamvm-interp` operand fetch. The largest cut.
-3. **Message and spawn sharing.** Literals travel by manifest entry in local
-   and alias sends, `enif_send`-style sends and spawn arguments; they are
-   copied into ETS, persistent terms, ETF, distribution, `OwnedTerm` egress
-   and host replies. The release epoch is checked at the carrier commit.
-   Measure: word-count differential for a literal-bearing send; ring and gs
-   A/B. Owners: `dreamvm-process` inbox and carriers; the ETS, persistent-term
-   and ETF copy-out sites.
-4. **Purge release.** Release epoch plus a copy-literals task to every holder
-   (major collection, one source-qualified forwarding table, drop the complete
-   cohort), wired to
-   `erts_internal:wait_release_literal_area_switch` and the literal area
-   collector. A missed holder costs memory and never reads freed storage.
-   Measure: purge differential against OTP. Owners: `dreamvm-sched` task
-   fan-out, code server and loader; persistent-term values reuse the same
-   kind and follow this step.
-5. **Register.** Close the literal and persistent-term heap-size rows of the
-   parity register.
-
-Fun ownership and copy-purpose accounting must qualify before complete-family
-literal borrowing is admitted.
+- **Converting `maps:merge`, `phash2`, persistent-term operations beyond the
+  binding-owned map-area path, and ETS traps now.** They are fenced in OTP and
+  can use this protocol, but no attributed row needs them; each converts with
+  its own consumer.

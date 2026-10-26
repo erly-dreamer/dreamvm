@@ -429,16 +429,14 @@ GC-need charges those components in order and stops at the first matching
 component. Combined mailbox, collector-adapter and runtime qualification remains
 required before
 this selected area release is accepted as complete.
-An unread Fragment with a retained cold HAMT token can still reference an
-older resident MapOrigin. The typed allocation walk follows that token without
-filtering by age, then may
-rewrite the old origin's child to the new Fragment copy. Minor currently keeps
-and traces old MapOrigin records implicitly; this edge means physical Old
-preservation can retain that conservative trace, while a young-only Minor
-needs a producer-specific placement or rewrite rule at this graft boundary.
-The ordinary retired-literal path keeps its Major-then-Old relocation purpose;
-this unread Message graft has its separate Fragment placement and must not be
-folded into a generic Young import.
+The legacy Fragment Hamt/MapOrigin graft test manually ages a record; it does
+not establish an admitted production Old-to-Young edge. The current producer
+audit finds no cold process HAMT birth. Remove those unreachable families and
+audit real direct-field, NativeRecord, Fun and MatchContext grafts before
+removing conservative Old traversal. A barrier needs an actual admitted writer,
+not just a private signature. Resident retired-literal relocation retains its
+Major-then-Old purpose; unread Message copies keep separate Fragment placement
+and their successful prefix on refusal.
 Resource and MagicRef original-area census counts each shell once, independent
 of payload identity and retained bytes; this leaf admission does not complete
 the persistent literal-area carrier/release cut. Exported-fun area admission
@@ -581,13 +579,13 @@ Minor cannot reclaim an occupied Old map merely because it is unreachable. Nonmo
 admitted reachable descriptors; existing resident aliases preserve their
 baseline. Borrowed literal leases and per-generation charges remain separate.
 
-`RegionSetTermRef::visit_map_entries` still omits immutable Store population.
-Record options/updates and SCTP address decoding consume this incomplete
-surface. A complete replacement must preserve ordering and retain arbitrary
-update values and offending keys through one owner-qualified import and
-postlease retirement boundary. Receive match-spec `MapLookup` also awaits its
-source-boundary cut; the call-trace consumer already retains its found value
-before returning a boolean to ETS.
+`RegionSetTermRef::visit_map_entries` visits direct and literal-area maps and
+immutable Store-backed HAMT entries. Record options/updates and SCTP address
+decoding use this surface. Preserve source-qualified ordering, arbitrary update
+values and offending keys through their owner-import and postlease retirement
+boundaries. Receive match-spec `MapLookup` still awaits its separate
+source-boundary cut; the call-trace consumer retains its found value before
+returning a boolean to ETS.
 
 Resumable resident-map operations retain one source-role schedule table.
 Direct and literal-area HAMTs keep a source-free physical cursor and its

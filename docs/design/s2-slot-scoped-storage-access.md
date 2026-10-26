@@ -237,29 +237,23 @@ put_list(H, T, D) and put_tuple2(D, Elements):
   2-key map row (135K vs 3.1K) is the generic map settlement holder, which is
   S3 and S5 work.
 
-### 4.5 Literals: S5, not S2
+### 4.5 Literal ownership after S2
 
-An OTP-style literal area (words point into a qualified immutable range that
-GC skips and heap accounting excludes) needs four things S2 does not have:
+S2 supplies the access law for foreign-provenance words: qualify each source
+range when opening the segment, then retain the checked source for the scope.
+Module literal areas now use that law through `ResidentLiteralArea` slots;
+collection retains the area without tracing its payload, same-VM carriers map
+the area into receiver slots, and purge release copies live literals before
+the source is dropped. These producers and consumers are integrated.
 
-- a new cold descriptor kind holding the activated literal Fragment;
-- collection that traces the slot but never copies the range;
-- a purge protocol that copies referenced literals into every process before
-  the area is released (OTP's literal area collector,
-  `erts/emulator/beam/beam_bif_load.c:1465-1540`);
-- an ADR 0049 change from the literal-origin vector to a skip range.
-
-That is collector, purge and lifecycle work, and it belongs with S5's
-preserving minor GC. S2 supplies the access law it needs: foreign-provenance
-words are qualified per range at segment open, not per use. On the basket the
-literal cost is under 0.1%.
-
-**Flagged divergence.** Tip counts copied literals in `total_heap_size`
-(233 to 514,837 words for a 20,000-entry literal, data.md S8a). OTP keeps
-literals outside the process heap (`erts_is_literal` tests throughout
-`erts/emulator/beam/erl_gc.c`). `process_info(_, heap_size | total_heap_size)`
-therefore differs from OTP for any process holding a large literal. It is
-BEAM-observable and should be recorded in the parity register now. S5 fixes it.
+Persistent-map bindings also have binding-owned literal areas when every
+object in the binding is eligible. Point imports can admit those areas. A
+`Fun` or `NativeRecord` anywhere in the binding keeps the complete binding on
+the copied path. The remaining work is to complete persistent-value lifecycle
+and accounting, remove the legacy weak literal-origin authority after all of
+its producers have moved, and qualify the later young-only Minor. The old S8a
+heap-size measurement records pre-area behavior; it is not a current product
+claim.
 
 ## 5. The obligations word (dreamvm-interp, then runtime)
 
@@ -328,10 +322,11 @@ debit, and signal-fetch boundary do not move.
   validation is required when a holder word enters a segment; children
   projected from a qualified object are range-checked, with exact start as a
   debug assertion;
-- that ADR 0049's audited module hosts the segment with no new unsafe block,
-  and that its Miri, property and fault obligations extend to it;
-- that the literal area is deferred to S5, and the flagged heap-size
-  divergence.
+- that the selected safe initialized-buffer owner supplies the segment, with
+  its applicable property, fault and Miri coverage and no new unsafe scope;
+- that the segment's source-range qualification law also serves the integrated
+  module and eligible persistent-map literal areas; persistent-value lifecycle
+  and accounting remain in the S5 continuation.
 
 The selected segment uses safe initialized buffers and typed cold records.
 Its scoped reads and fitting appends reuse that owner without new unsafe code.
@@ -452,8 +447,7 @@ integrated. Use the [working loop](../process/loop.md) for coherent batches and
 focused checks. Immutable BIF row facts, current-process target selection and
 scoped tuple reads serve their actual dispatch and interpreter consumers. The
 [performance plan](../plans/otp-performance-gap-closure.md) owns remaining
-execution costs; reopening an old commit sequence does not define their
-implementation boundaries.
+execution costs.
 
 ## 11. Expected gain
 

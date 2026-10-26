@@ -1,7 +1,8 @@
 # S1: the run lease is the custody proof
 
 Status: design for [ADR 0059](../decisions/0059-run-lease-custody-proof.md)
-(Proposed). Date: 2026-10-18.
+(Proposed). Claim-backed custody is integrated; ADR acceptance remains open.
+Date: 2026-10-18.
 
 ## Outcome
 
@@ -12,12 +13,13 @@ does not consult the PID directory. The directory remains the authority for
 what other threads can observe and do: cross-owner routing, staging,
 lifecycle publication, and movement.
 
-The proof becomes structural. A move-only `ResidentGenerationClaim`, minted by
-the directory when a generation is first seated, lives inside the resident
-body. Every directory lifecycle transition of that generation (close, halt
-close, owner transfer) consumes or mutably borrows the claim. Whoever holds
-the body therefore holds the only key to the directory row, and the
-scheduler-local mirror of that row cannot go stale behind the holder's back.
+The selected proof is structural. A move-only `ResidentGenerationClaim`,
+minted by the directory when a generation is first seated, lives inside the
+resident body. Every directory lifecycle transition of that generation
+(close, halt close, owner transfer) consumes or mutably borrows the claim.
+Whoever holds the body therefore holds the only key to the directory row, and
+the scheduler-local mirror of that row cannot go stale behind the holder's
+back.
 
 Measured on the 2026-10-18 attribution run (OTP 29.0.1 fixtures, both
 binaries, instructions:u):

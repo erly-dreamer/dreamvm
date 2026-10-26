@@ -302,6 +302,17 @@ root count and mutable visitor join the scheduler inventory, and its
 postcollection refresh rebinds lower publication receipts before the next
 step. Only the final step publishes the complete ordered `OwnedTermCohort`.
 
+Complete Direct detachment is not yet bounded by that session. Start eagerly
+traces the Direct graph, and finish copies and seals it; only Hybrid semantic
+materialization currently advances charged work. A Direct result can therefore
+report zero work despite traversing and copying its graph. The correction must
+bring those phases and final allocation preparation under the same session,
+preserve source refresh and refusal custody, and carry charges through every
+successful and failed consumer. Steps must bound fields or raw words; treating
+a wide tuple, BigInt, NativeRecord or collision container as one work unit
+does not bound its scheduler turn. A positive-work control must use a real Direct
+producer rather than the retired cold-HAMT construction path.
+
 A callback-complete selected counters result uses the rootless recovering
 builder. Complete-inventory refusal returns the unchanged portable plan for
 same-IP settlement retry. Exact-domain, plan, root-scratch, and later build
@@ -561,12 +572,15 @@ from the complete reachable census. The retired tuple/binary owning control
 preserves zero credit after copy and Minor, then credits the retained payload
 after Full. The existing rootless target service owns the ordinary Major and
 subsequent literal relocation under one accepted request.
-Map and native-containing persistent bindings keep ordinary copied imports.
-Their complete global identity and accounting remain unqualified in the
-[persistent-term scope](dreamvm-persistent-term.md); no partial area estimate
-admits their literal relocation. Ordinary opaque map Store payloads retain
-an enclosing descriptor census, which does not establish the age or identity
-of binary shells shared by different map versions.
+Eligible persistent bindings retain a complete source-qualified key/value
+literal area, including supported FlatMap and HAMT graphs. Point lookup keeps
+the same value source, and process imports may admit its area while the binding
+remains published. A Fun or NativeRecord anywhere in either root makes the
+whole binding copy-only. Separately, process-owned opaque map Store payloads
+retain an enclosing descriptor census; it does not identify the age or identity
+of binary shells shared across map versions. The
+[persistent-term scope](dreamvm-persistent-term.md) owns binding eligibility
+and lifetime.
 Minor collection retains old direct and cold objects through their original
 children until a full collection can reclaim them. It escalates to a
 major collection when old space is full or `max_minor_gcs` has been reached.

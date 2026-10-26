@@ -23,30 +23,12 @@ calls, and the measured iterator and preparation improvements. Their current
 contracts live in the owning scopes and decisions. Do not reimplement them
 from the historical starting points in the S1 to S5 designs.
 
-The [October 24 refresh](../perf/runs/runtime-cost-refresh-2026-10-24.md)
-remains the latest complete seventeen-command CPU basket. Every row in that
-frozen product remained above the historical reference, from mutual recursion
-at 1.09x to long append at 13.13x. A later focused comparison measured the
-published reader-bound forwarding cut on the original 5M and 200M append
-inputs: CPU is 61.6% and 88.2% lower than its published parent, but remains
-3.14x and 1.55x the pre-C1/C3 reconstruction. The focused run does not refresh
-the full basket. See the
-[dated forwarding comparison](../perf/runs/reader-bound-forwarding-2026-10-24.md)
-for identities, ranges and limits. This recurrent host-return cut is already
-integrated; do not reimplement it. Continue against the remaining recurring
-costs, and do not claim full recovery without a matched original basket.
-Repeated gen_server, short-append and ETF CPU increases in the full refresh
-still need attribution. Lower instruction counts do not establish lower CPU
-cost. Earlier instruction projections remain design hypotheses, not current
-costs or completion estimates.
-
-The selected [private native-child body](../perf/runs/native-child-body-2026-10-25.md)
-removes repeated public-entry setup through the existing binding and reader
-loan. The original external-call workload uses 24.3% less CPU and 31.0% fewer
-instructions than its parent, but remains 2.42x historical CPU. Append and ring
-controls are near flat; gen_server repeats a 1.4% to 1.7% CPU increase with
-unchanged instructions. Keep that attribution open and do not claim a general
-native or message-loop recovery.
+The latest complete basket and focused comparisons are recorded in
+[performance status](../perf/status.md) and their dated runs. They qualify
+only their frozen sources. The current map/literal integration candidate
+still needs the matched original basket; focused improvements do not
+establish complete recovery. Repeated gen_server and ETF CPU regressions
+need attribution even where instructions decrease.
 
 The borrowed runtime identity-owner optimization was evaluated and removed.
 Its message-loop instruction savings came with a reproducible external-call
@@ -86,12 +68,11 @@ and narrow trace/alias regressions. A fetch change cannot expose a MONITOR not
 yet published. Native monitor acknowledgement has its own contract. Preserve
 both rather than applying one timing rule to every home.
 
-The retained CPU refresh is complete. Select the next implementation boundary
-from those measurements and current source. Focused accounting,
-monitor-publication, native handoff and reduction checks pass; final release
-checks in both repositories remain open. The current-owner allocation cache,
-retained logical allowance and pressure-replay contracts live in their owning
-crate scopes and reduction design.
+Select remaining work from current source and matched measurements. Integrated
+correctness and release qualification remain open; existing accounting,
+monitor-publication and handoff controls qualify only their affected paths.
+The current-owner allocation cache, retained logical allowance and
+pressure-replay contracts live in their crate scopes and reduction design.
 
 The [interop plan](first-class-rust-beam-interop.md) owns retained-source typed
 decode and monitored native requests in parallel. SDK decoding does not own the
@@ -179,15 +160,20 @@ paths; integrated workspace nextest and release qualification remain open.
 [S5](../design/s5-bounded-data-operations.md) and proposed
 [ADR 0063](../decisions/0063-bounded-data-operations.md) retain these outcomes:
 
-- Complete the Store-backed `RegionSetTermRef::visit_map_entries` consumer and
-  remaining map/list semantic consumers. Finish decode claim/fill/publish,
+- Finish the remaining map/list semantic consumers and decode claim/fill/publish,
   binary part construction and inline short scans at the actual remaining
   reduction budget. Equality and order BIFs use synchronous paths; ETF uses its
   selected movement fence and accounting owner.
-- Complete S5c for persistent values through the persistent-term producer,
-  carrier mapping, accounting exclusion and purge/release. Persistent-term writes
-  still copy flat values into the global binding; module-literal Areas do not
-  close this path.
+- Complete S5c lifecycle and removal of the remaining weak `literal_origins`
+  authority across immutable producers, carriers and release. Eligible
+  persistent bindings already copy inherited literals once into a binding-owned
+  Area and preserve that source on lookup. Supported maps participate; a Fun
+  or NativeRecord makes the binding copy-only. Module-literal Areas are a
+  separate producer and do not close this binding-specific acceptance.
+- Bound Direct detach discovery, copy, validation and sealing in the existing
+  session, preserving physical work on every consumer outcome. Keep that work
+  separate from OTP reductions and complete selected send's actual semantic
+  copy debit through its original sender/receiver transaction.
 - Delete cold process HAMT and MapOrigin producer families that no admitted
   production birth can reach. Keep the detached/table `PersistentMapStore`
   and immutable literal Areas, and move useful semantic coverage to Direct or

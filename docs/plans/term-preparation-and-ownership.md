@@ -48,11 +48,10 @@ rustdoc, guides or references if an accepted change alters a user contract.
 ## Map, literal and snapshot preparation
 
 The joined map/literal candidate now has Direct, Area and Store/Hybrid
-readers through one rooted schedule. `RegionSetTermRef::visit_map_entries`
-still lacks complete Store-backed enumeration; finish that real consumer under
-the [performance plan](otp-performance-gap-closure.md#remaining-data-operation-work).
-The source-level optimization candidates below remain separate from that
-consumer-completion work.
+readers through one rooted schedule, including Store-backed
+`RegionSetTermRef::visit_map_entries`. Remaining semantic/accounting consumers
+belong to the [performance plan](otp-performance-gap-closure.md#remaining-data-operation-work).
+The source-level optimization candidates below remain separate from that work.
 
 | Priority | Current evidence and consumer | Candidate and deciding workload |
 | --- | --- | --- |

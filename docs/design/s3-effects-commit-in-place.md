@@ -27,13 +27,11 @@ refs). A self-send with an on-heap queue copies nothing, as on OTP. The scratch
 that each effect allocates today comes from a per-scheduler workspace that is
 filled once and reused.
 
-The VM allocation-origin index is replaced by placement for the jemalloc
-backend: every VM origin allocates from its own jemalloc arena, a chunk map
-filled by that arena's extent hook names the origin of any pointer, and
-`dealloc`'s `Layout` gives the exact size. No lock, hash table or reference
-count is touched per allocation. Any other backend keeps exact accounting
-through a slim index, so `erlang:memory` stays exact for every embedder that
-installs the provider.
+The selected allocation-origin provider uses jemalloc placement on opted-in
+scheduler threads and the exact slim index on other threads/backends.
+Arena-owned blocks freed elsewhere use the original arena's no-cache path.
+The [allocator scope](../crates/dreamvm-alloc.md) owns current routing,
+accounting and teardown. A whole-VM index-free allocator is not selected.
 
 Three by-value holders that every slot, effect or spawn moves today stop
 moving: the 728-byte `InterpError`, the 6,784-byte `PendingResidentSend`, and
@@ -205,20 +203,20 @@ Self-send: OTP enqueues a self-sent message into the sender's own signal queue
 | Effect | Today | Under S3 |
 | --- | --- | --- |
 | `send` / `erlang:send/3` to a same-owner pid, message with pid or ref | Fragment detach + import via settlement | Direct copy (2.5), direct or lane |
-| Same as above, tail `erlang:send/2,3` (`call_ext_only`) | settlement, to consume the return continuation | Inline, then the interpreter's ordinary return; commit C9b |
+| Same as above, tail `erlang:send/2,3` (`call_ext_only`) | settlement, to consume the return continuation | Inline, then the interpreter's ordinary return |
 | Self-send, on-heap queue | settlement, Fragment detach + import | Install the existing word into S's mailbox; zero words copied (OTP `erl_message.c:824-826`) |
 | Self-send, `message_queue_data = off_heap` | same | One copy with `Fragment` placement (OTP `:834-861`) |
 | Same-owner alias send | settlement, alias signal, receiver drain slot | Quiet R: resolve, apply the alias fold (2.4), deliver; otherwise append the alias signal, as today, but inline |
 | `erlang:monitor/2,3` on a same-owner pid, options `alias` and `priority` | `ProcessBifSettlementReady`, `PreparedResidentSignalDelivery` | The same prepare and commit (`active_scope/process_bif.rs:3126-3215`, `:4145-4175`) from the effect callback; quiet R gets its monitor-in entry now |
 | `erlang:demonitor/1,2`, options `flush` and `info` | same | Same, inline; `flush` still traps to `erts_internal:flush_monitor_messages/3` (`interp lib.rs:17682-17712`), which is ordinary interpreted code |
 
-Kept on settlement, with a counter, in this series:
+Current settlement and fallback envelope, counted by effect kind:
 
 - cross-owner targets (staging needs a detached Fragment; ADR 0043 lanes);
 - registered-name and port targets;
-- messages whose graph holds a literal origin (literal aliasing needs the
-  Fragment literal sidecar until S5's literal area) or a family the direct
-  copier does not yet support (2.5);
+- messages whose graph still uses the legacy `literal_origins` source, or a
+  family the direct copier does not yet support (2.5). `ResidentLiteralArea`
+  graphs use the existing slot mapping in the direct copier;
 - `monitor/3` with `{tag, T}` (it detaches the tag through the root
   inventory, `process_bif.rs:3133-3160`);
 - links and unlinks (they emit `getting_linked` and `getting_unlinked` procs
@@ -254,21 +252,17 @@ fragment). Sharing is not preserved, which matches OTP's default build:
 `SHCOPY_SEND` is defined only under `SHCOPY` (`erts/emulator/beam/global.h:1046-1049`),
 which is off by default.
 
-S3 widens it in two steps:
+The current direct-copy consumer admits identity records and selected payload
+families through one purpose-specific builder. Each admitted family needs its
+own pinned-OTP differential; unsupported families retain the existing
+fallback.
 
-1. **Identity records.** The message purpose admits `Pid` and `Ref` nodes
-   (C7a). Each occurrence materializes its own cold descriptor in R, through
-   the descriptor writer the ordinary purpose already uses. Placement keeps
-   OTP's flat size, so `process_info(_, [heap_size, total_heap_size])` after a
-   receive is unchanged. This covers every basket message.
-2. **Payload families.** Floats, bignums, heap and refc binaries, flatmaps and
-   hashmaps, and funs follow in C7b, each with its own differential. Until a
-   family lands, a message holding it takes today's detached path. That is
-   the same authority with a narrower envelope, not a second path.
-
-Literal-origin graphs stay on the detached path (`direct_copy.rs:568-606`). OTP
-keeps literals shared across a send; DREAM's Fragment sidecar is what keeps
-`erts_debug:same/2` aliasing exact today. S5's literal area removes this case.
+`ResidentLiteralArea` graphs are mapped through receiver slots by the direct
+copier. Only graphs represented by the remaining legacy `literal_origins`
+metadata stay on the detached path (`direct_copy.rs:897-902`); removing that
+compatibility source depends on completing its remaining producers and
+release/accounting consumers. The literal-area path preserves the source
+identity needed for `erts_debug:same/2` across a same-VM copy.
 
 ### 2.6 The per-scheduler effect workspace
 
@@ -359,10 +353,9 @@ table build, the M8a idiom.
   already boxed Task, and the variant is a token. The remaining large variants
   get the same treatment. A `const` assertion fixes
   `size_of::<InterpError>() <= 64`.
-- **`ProcessImpl` holders.** The 11 inline settlement holders are folded into
-  one `PendingHolder` enum for those proven mutually exclusive (C3a proves it
-  with a debug assertion across the corpus before C3b folds). Target:
-  `ProcessImpl` at most 9 KiB, `Task` at most 10 KiB.
+- **`ProcessImpl` holders.** Fold inline settlement holders into one
+  `PendingHolder` enum only after corpus assertions establish mutual
+  exclusion. Target: `ProcessImpl` at most 9 KiB, `Task` at most 10 KiB.
 - **`PendingResidentSend`.** Lives in the Task's materialization slot, which
   already exists (`task.pending_resident_materialization`); the settlement
   helpers take `&mut`.
@@ -371,95 +364,26 @@ table build, the M8a idiom.
 
 ### 2.9 Allocation origin from placement
 
-Verified against the vendored jemalloc 5.3.0 (`tikv-jemalloc-sys 0.6.1`) and
-a feasibility probe (section 7.3).
+The current provider is implemented in `dreamvm-alloc`. Opted-in scheduler
+threads allocate VM-origin blocks from explicit jemalloc arenas and per-origin
+tcaches. The chunk map identifies those blocks at free time. Threads without
+an opted-in cache table use the ordinary backend and slim exact address index;
+they do not allocate every scoped block through `MALLOCX_TCACHE_NONE`.
+Arena-owned blocks freed on such threads do use that no-cache deallocation.
+Other allocator backends retain the slim index.
 
-**What the deep-dive sketch got wrong.**
+Keep exact source attribution, retained account lifetime, resize/refusal and
+cross-thread/TLS-teardown behavior. The allocator scope owns those current
+contracts and origin recycling. Any broader placement or cache change requires
+current complete-consumer measurements, including native Thread/Async homes,
+and must preserve the no-accounting embedder case. Reopening it is not a
+prerequisite for the current effect or resident-footprint work.
 
-- There is no cheap public "arena of pointer". `arenas.lookup` takes the
-  global `ctl_mtx` (`jemalloc/src/ctl.c:3152`), which is worse than today's
-  sharded index.
-- `MALLOCX_ARENA(a)` alone does not place the block in arena `a`. A tcache hit
-  returns any cached block of the size class, whatever arena filled it
-  (`include/jemalloc/internal/tcache_inlines.h:51-52`). The probe misattributed
-  2.15M of 3.2M observations this way.
-- The flags path is not "a few tens of instructions". Any nonzero flag takes
-  `imalloc`'s general path and `sdallocx_default` (`src/jemalloc.c:3400-3425`,
-  `:3934-3943`): about 190 instructions per pair more than the fast path.
-
-**What works.**
-
-- `tikv_jemallocator::Jemalloc` cannot express arena or tcache flags: it calls
-  `malloc` and `sdallocx(.., 0)` (the fast path) or `mallocx` with alignment
-  only. The provider therefore calls `tikv-jemalloc-sys` (`mallocx`, `rallocx`,
-  `sdallocx`, `mallctl`, `mallctlbymib`, `extent_hooks_t`) directly.
-
-- One explicit arena per VM origin (VM x category), created with
-  `arenas.create` and a per-origin `extent_hooks_t`.
-- The hook's `alloc` calls the default hook with the size rounded up to a
-  2 MiB multiple and 2 MiB alignment, and records every covered 2 MiB chunk in
-  a chunk map (one `AtomicU16` per chunk, 2^27 entries for a 48-bit address
-  space, reserved `MAP_NORESERVE`, populated lazily by the kernel). The hook
-  refuses a non-null `new_addr`; with retain on, growth always passes `NULL`
-  (`src/extent.c:672`) and expansion never calls the hook (`src/extent.c:106-113`).
-- `dalloc = NULL` makes jemalloc retain every extent instead of unmapping it
-  (`include/jemalloc/internal/ehooks.h:126-132`). A chunk therefore never
-  leaves its arena, and the map never needs clearing.
-- An explicit arena bypasses the huge-allocation arena
-  (`include/jemalloc/internal/arena_inlines_b.h:22-23`).
-- Scheduler and dirty-scheduler threads get one explicit tcache per origin
-  they allocate in (`tcache.create`; its storage comes from jemalloc's own
-  arena 0, `src/tcache.c:754-767`, never through the global allocator). Their
-  VM allocations pass `MALLOCX_ARENA | MALLOCX_TCACHE`; their VM frees pass the
-  origin's tcache. A tcache then only ever holds its own origin's blocks.
-- Every other thread that allocates or frees under a VM scope (admitted Thread
-  homes, Tokio workers driving Async homes, embedder threads) passes
-  `MALLOCX_ARENA | MALLOCX_TCACHE_NONE`. That is exact, and it bounds the
-  explicit-tcache count by the scheduler set rather than by the Thread-home
-  pool or the Tokio worker count. The density qualification at the
-  Thread-home pool bound measures its cost.
-- **Origin recycling.** Dropping a VM's accounting flushes its tcaches and
-  retires each origin. A retired origin whose live bytes reach zero returns its
-  arena to a free pool, and the next `VmAccounting::new` reuses it with a fresh
-  origin id in the chunk map's origin table. Reuse is exact: `dalloc = NULL`
-  keeps every chunk in its arena, and no block of the old origin is live, so
-  no later free can name it. An origin that still has live blocks (a value
-  leaked across threads past VM drop) stays retired until they are freed.
-- Origin of a freed pointer: one load, `chunk_map[addr >> 21]`. Size:
-  `layout.size()`. Charge and release: the existing striped `Account`, held by
-  a static origin table so no reference count moves.
-
-**Limits.**
-
-- `MALLOCX_ARENA_LIMIT` is 4095 (`include/jemalloc/internal/jemalloc_internal_types.h:50`),
-  shared with the automatic arenas (4 per CPU plus arena 0: 129 on the
-  32-thread development host). Six origins per VM leaves room for about 660
-  simultaneously live VMs here, about 510 on a 256-thread host. Recycling
-  (above) makes this a bound on live VMs plus retired origins that still hold
-  live blocks, not on VMs created over the process lifetime, so long-lived
-  embedders that restart VMs and multi-VM test processes do not run out.
-  Arenas are reused rather than destroyed: `arena.<i>.destroy` discards extant
-  blocks and needs every tcache flushed first. Exhaustion makes
-  `VmAccounting::new` return `AccountingError::OriginsExhausted`; that VM
-  reports `erlang:memory` as `notsup`.
-- Explicit tcaches are limited to 4093 (`jemalloc_internal_types.h:53`). When
-  `tcache.create` fails, or `opt.tcache` is off, that thread and origin use
-  `MALLOCX_TCACHE_NONE`: exact, slower.
-- Explicit tcaches take no part in tcache GC. Each is flushed when its
-  scheduler parks and destroyed in a TLS destructor. A free after that
-  destructor uses `MALLOCX_TCACHE_NONE`, decided from a destructor-free
-  thread-local flag. The flush cadence is reversible policy.
-- **Generic backends.** `Allocator<A>` keeps one public type and its
-  activation contract (`from_allocator`, `observe_global`), which the crate
-  scope documents for embedders. The origin structure is chosen by the backend
-  type at compile time: `Allocator<Jemalloc>` uses the arenas above; any other
-  `GlobalAlloc` (`System`, mimalloc, an embedder's own) uses an exact sharded
-  index in the slim form the probe measured (one address hash, one shard lock,
-  no `Arc` clone; +196 instructions per pair). It keeps the shared lock, so it
-  is the slower path under contention, but `erlang:memory` stays exact. The
-  current index (`index.rs`) is deleted in both cases. An embedder that installs
-  no provider reports `notsup`, as today.
-- Miri cannot execute jemalloc. Section 7.4 states what Miri covers.
+The feasibility work established two useful limits: `MALLOCX_ARENA` alone
+cannot isolate an origin when a tcache returns another arena's block, and
+`arenas.lookup` takes a global control lock. Preserve those constraints when
+considering a new routing choice; historical microprobe ratios do not qualify
+a current whole-VM allocator change.
 
 ## 3. Invariants
 
@@ -470,14 +394,14 @@ a feasibility probe (section 7.3).
 | E3 | The quiet predicate admits direct application only with nothing pending at R. | `send.rs:642-651`; `Process::has_pending_signals` (`process.rs:10485`); `with_empty_owner_local_arrival_frontier` asserts the frontier stays empty through publication (`process.rs:5303-5316`). | Yes |
 | E4 | A missed effect is applied or lane-appended before the dispatcher resumes. | Settlement runs in the slot loop before `continue` (`run_loop/mod.rs:8616-8660`, `:9041-9055`). | Yes |
 | E5 | Alias liveness and monitor-in state at R change only through R. | Alias reservation at R's own monitor call (`process_bif.rs:3176-3190`); reply consumption in R's fold (`signals.rs:1784`); monitor-in entries applied by R's drain or, under S3, by S under E2/E3. | Yes |
-| E6 | Self-send needs no copy for an on-heap queue. | OTP `erl_message.c:824-826`. DREAM's on-heap placement is a fit test on R's young heap (`scope_read.rs:694-716`); for R = S the word is already there. | OTP side yes. DREAM side needs C9 to show that an inbox root may name an existing owner word (today every root is a fresh copy); if it may not, self-send copies once and loses only the zero-copy row |
+| E6 | Self-send needs no copy for an on-heap queue. | OTP `erl_message.c:824-826`. DREAM's on-heap placement is a fit test on R's young heap (`scope_read.rs:694-716`); for R = S the word is already there. | Yes: the current owner-local path installs the existing word |
 | E7 | Monitor and demonitor signals emit no trace event at the target. | Procs tracing covers spawn, exit, link, unlink, getting_linked, getting_unlinked, register and unregister; links are kept off the envelope (2.3). | Yes |
 | E8 | Prevalidate-then-commit holds per effect. | Fallible steps: workspace capacity, alias seat (`process_bif.rs:3176`), inbox slot (`prepare_owner_local_direct_message`, `send.rs:654`), copy plan and capacity (`direct_copy.rs:446-620`). The publication tail allocates nothing (`send.rs:690-697`). ADR 0043, "Every consuming disposition prevalidates ...". | Yes |
 | E9 | At most one containment is consumed per slot. | `PublishedStop` ends the slot and `retained.is_some()` misses later sends (`send.rs:409`, `:451-455`, `run_loop/mod.rs:7793`). | Yes |
-| E10 | Binding a containment for the current resident does not allocate. | `prepare_insert` reserves one entry in `order` and `members` (`resident_store.rs:3002-3013`). C6 keeps the OwnerExit index's capacity at the live-resident bound at seat time (`prepare_live_resident_bound`, `:3015`), so the reservation is a membership test. | Needs C6 |
+| E10 | Binding a containment for the current resident does not allocate. | `prepare_insert` reserves one entry in `order` and `members` (`resident_store.rs:3002-3013`). The OwnerExit index capacity is bounded by live residents at seat time (`prepare_live_resident_bound`, `:3015`), so the reservation is a membership test. | Yes |
 | E11 | Attachments change only through settlement or slot boundaries, never inside one dispatcher run. | Host and fiber attachment changes are process BIF effects (`NativeSpawn`, `LocalSpawn`, fiber relationships) that settle in the slot loop. The containment is released at every return to that loop (2.6). | Yes |
 | A1 | A block's origin never changes after allocation. | Chunks never leave their arena (`ehooks.h:126-132` with `dalloc = NULL`); `rallocx` with the origin's flags moves within the arena. | Yes |
-| A2 | VM blocks never enter an automatic tcache, and host blocks never enter an explicit one. | VM frees always pass their origin's tcache or `TCACHE_NONE`; host frees pass flags 0. Probe: 0 misattributions in 1.6M cross-thread frees with rallocx growth. | Yes, by construction |
+| A2 | Placement-tracked VM blocks stay in their origin's explicit tcache; indexed fallback blocks use ordinary backend caches. | The chunk map selects arena deallocation, including `TCACHE_NONE` outside opted-in threads; the slim index retains fallback origins. | Yes |
 | A3 | The size released equals the size charged. | Rust passes `dealloc` the allocation's own `Layout`; `realloc` charges `new_size - old.size()` on the same origin. | Yes |
 | A4 | The provider never allocates through itself and never unwinds. | Hook storage is static; the chunk map is one `mmap`; tcache metadata is jemalloc-internal. Hooks are `extern "C"` and use checked arithmetic returning `NULL`. | Yes |
 | A5 | Frees work during and after TLS teardown and after VM drop. | Chunk map and origin table are static; the stripe index is a destructor-free `Cell` (`account.rs:372-375`); the torn-down flag is destructor-free. An origin is recycled only once its live bytes are zero, so no later free names a reused origin. | Yes |
@@ -496,8 +420,8 @@ a feasibility probe (section 7.3).
 | Trace or seq_trace becomes active mid-slot | It arrives as an epoch or signal and is seen by the next gate; the envelope gates are evaluated per effect. |
 | Node rename mid-slot | Pid and ref descriptors copy wire identity per identity-bearing operation (S2 J7). |
 | GC between two effects | Views end before `owner_mut`; the copy loan is lexical. The workspace holds no term word. |
-| Origin arenas exhausted | `VmAccounting::new` errors; `erlang:memory` is `notsup` for that VM. |
-| Explicit tcache unavailable | `MALLOCX_TCACHE_NONE` for that thread and origin; exact. |
+| Origin slots exhausted | `VmAccounting::try_new` returns `OriginsExhausted`; `new` falls back to an account that refuses snapshots, so `erlang:memory` reports `notsup`. |
+| Explicit tcache unavailable | An opted-in table can fall back to arena allocation with `TCACHE_NONE`; a thread with no table uses the backend and slim index. Both retain exact origin accounting. |
 | Extent hook gets `new_addr != NULL` | Hook returns `NULL`; jemalloc moves the block instead of expanding in place. |
 | Address above the chunk map's range | Hook refuses; free-side lookup treats it as host (one bounds compare). |
 
@@ -510,24 +434,23 @@ a feasibility probe (section 7.3).
 - that a reservation retained by the scheduler's workspace satisfies ADR
   0043's prevalidation, when checked before the first visible mutation;
 - single-copy same-owner delivery through the direct copier, with the Fragment
-  path kept for cross-owner, literal and not-yet-supported families (an ADR
-  0051 clarification, not a change of its installation choice);
-- the ADR 0052 amendment: placement-derived origin through recycled
-  per-origin jemalloc arenas, explicit tcaches for scheduler and dirty threads
-  only, a slim exact index for generic backends, the deleted current index, the
-  Miri boundary, and the explicit reopening of the "allocator arenas"
-  sentence;
+  path kept for cross-owner, legacy literal-origin and not-yet-supported
+  families (an ADR 0051 clarification, not a change of its installation
+  choice);
+- the selected ADR 0052 provider: placement-derived origin on opted-in
+  scheduler threads, a slim exact index on other threads/backends, origin
+  recycling and the existing unsafe audit boundary;
 - a size budget for hot-path stop and holder types.
 
 ## 6. Not pursued
 
-- **A slimmer index for jemalloc.** Measured at +196 instructions per pair
+- **An index on the opted-in scheduler fast path.** Measured at +196 instructions per pair
   over the plain backend, against +221 for arenas: no instruction win for
   arenas. But the index keeps a shared lock and a table that scales with the
   live set; under 8 threads it used 2.9 times its single-thread CPU, the arena
   path 1.13 times. Arenas win on cycles and contention for the jemalloc
-  backend; the slim index remains only for generic backends, which have no
-  arena API.
+  backend's opted-in scheduler path. The slim index remains for other threads
+  and for backends without an arena API.
 - **A Rust-side per-thread front cache** over the explicit arenas, to recover
   jemalloc's fast path. It would be a second tcache with its own flush and
   teardown protocol. Not before the arena cut is measured in the VM.
@@ -537,7 +460,8 @@ a feasibility probe (section 7.3).
 - **Pid-embedding alias references** (OTP's alias refs carry the owner pid and
   need no table). It removes the alias table's `RwLock` read per alias send,
   but it is an `erly-symbols` identity change (ADR 0004). Recorded as a
-  follow-on candidate with the alias-table read count from C1 as its trigger.
+  follow-on candidate with the alias-table read count from the historical
+  attribution as its trigger.
 - **Cross-owner effects inline.** They need an inline Fragment detach and
   ingress staging. The second copy at the receiver is ADR 0051's deferred
   Slice 5c attachment question, not S3's.
@@ -549,7 +473,7 @@ a feasibility probe (section 7.3).
 
 Each item names what a broken in-place commit would look like.
 
-### 7.1 Counters and laws (C1, test-observability)
+### 7.1 Counters and laws (test-observability)
 
 Per-thread counts of: `Requested` and `SettlementReady` stops by kind;
 settlement iterations; Fragment detaches per same-owner send; direct versus
@@ -589,8 +513,9 @@ regression.
 
 ### 7.3 Allocator
 
-- **Placement oracle.** A test-observability check that every live tracked
-  block's chunk origin equals its charged origin, run after each step of a
+- **Placement oracle.** A test-observability check that every live placement-tracked
+  block's chunk origin equals its charged origin, while indexed fallback
+  blocks retain their recorded origin, run after each step of a
   property model: allocate, zero-allocate, grow, shrink and free across 4
   threads and 3 VMs, cross-thread frees, frees after VM drop, frees during TLS
   teardown. This is the probe's oracle (section 2.9) moved into the crate.
@@ -601,20 +526,21 @@ regression.
   sequentially and with overlap; a leaked cross-thread block keeps its origin
   retired until freed, and its free is charged to the original origin.
 - **Threads.** A Thread home and a Tokio worker allocate and free under a VM
-  scope through `MALLOCX_TCACHE_NONE`; the placement oracle holds and no
-  explicit tcache is created for them.
+  scope through the ordinary backend and slim index without an explicit
+  tcache. Cross-thread frees of arena-owned blocks use `MALLOCX_TCACHE_NONE`;
+  origin conservation holds across both routes.
 - **Exhaustion.** Origin exhaustion yields the typed error; tcache exhaustion
   and `opt.tcache:false` (through the prefixed `MALLOC_CONF`) stay exact.
 - **jemalloc debug build.** The property suite also runs with
   `tikv-jemalloc-sys/debug` (jemalloc's internal assertions) in CI.
 - **Feasibility probe (done, not decision-bearing).** C harness linked against
   the tip's `libjemalloc.a`, and a Rust probe over the real `dreamvm-alloc`,
-  both outside the repo (paths in the commit body of C5). Instructions per
+  both outside the repo. Instructions per
   alloc/free pair over plain jemalloc: current provider +349, current host
   free path +137, slim index +196, origin arenas +221. Cycles: +205, +58, +136,
   +73. Eight threads: slim index 9.2 s CPU for 3.2 s of single-thread work,
   arenas 2.45 s for 2.16 s. The decision-bearing comparison is ADR 0052's
-  matched run on committed C5 source.
+  matched run of the selected provider.
 
 ### 7.4 Miri
 
@@ -643,124 +569,26 @@ integer timeouts, including a timeout racing a reply; `gen:reply` to a dead
 alias; `erlang:send/3` with `noconnect` and `priority`; self-send with
 `message_queue_data` on and off heap followed by `process_info(self(),
 [heap_size, total_heap_size, message_queue_len])`; messages holding pids, refs,
-nested tuples of refs, and (C7b) each payload family, with
+nested tuples of refs, and each currently admitted payload family, with
 `erts_debug:flat_size/1` on both sides; monitor of self, of a dead same-owner
 pid, of a registered name; demonitor `[flush, info]` after DOWN; send and
 receive tracing on both ends (settlement path, identical trace output);
 seq_trace through a gen_server call.
 
-## 8. Commit plan and file fence
+## 8. Current boundary
 
-Ordered and compilable. Each commit runs its crates' tests and
-`cargo xtask check-layers`. C5, C7a, C9 and C10 also run workspace nextest.
-The S3 series ends with one `just preflight` after S1 and S2 have landed.
+Eligible dispatcher consumers for peer and self sends, alias replies, and
+same-owner monitor/demonitor effects are integrated. The direct copier maps
+supported `ResidentLiteralArea` values through receiver slots. Legacy
+`literal_origins` values and unsupported payload families still use their
+existing detached or settlement paths.
 
-1. **test(runtime): count in-place and settled effects.** 7.1 counters and
-   laws at today's bounds; `effect_script.erl` fixture and the script
-   differential harness. Files: new `crates/dreamvm-sched/tests/inline_effect_laws.rs`,
-   new `crates/dreamvm-sched/tests/effect_script_differential.rs`, fixture
-   sources and `.beam` files (`git add -f`), interp and sched
-   test-observability counters. Parallel with S1 and S2.
-2. **perf(dreamvm-interp): keep a process-BIF completion in the process.** 2.8
-   first bullet and the size assertion. Files: interp `error.rs`, `lib.rs` at
-   `:17898`, `:17919`, `:18121`; sched `run_loop/mod.rs:9041` arm. Parallel
-   with S1 and S2 (disjoint from S2's `run_slot` range `:9835-10120` and S1's
-   six call sites).
-3. **refactor(dreamvm-interp): hold one pending settlement at a time.** C3a: a
-   debug assertion that at most one of the 11 holders is `Some` at every stop,
-   run over the corpus. C3b: fold the exclusive ones into `PendingHolder`;
-   `Task` size assertion. Files: interp `lib.rs` (`ProcessImpl` fields and
-   setters) and the interp modules that assign them.
-4. **perf(dreamvm-alloc): derive allocation origin from placement.** 2.9 and
-   ADR 0061's ADR 0052 section. Files: `crates/dreamvm-alloc/**` (provider
-   split into `provider/` modules for the arena backend, chunk map, origin
-   table; `index.rs` deleted), `crates/dreamvm-alloc/Cargo.toml`
-   (`tikv-jemalloc-sys`), `crates/dreamvm-cli/src/lib.rs:56-75`,
-   `crates/dreamvm-cli/src/daemon_cmd.rs:1024-1028` (observe before
-   `VmAccounting::new`; builds without a provider report `notsup`), the
-   generic-backend slim index, origin recycling, dev-dependencies
-   and global allocators in `crates/dreamvm/tests/memory_query_parity.rs` and
-   `crates/dreamvm-term/tests/fragment_origin_custody.rs`. Disjoint from S1,
-   S2 and S4; may land first. Commit the probe paths and numbers in the body.
-5. **perf(dreamvm-sched): pass a pending send by reference and box the task
-   once.** 2.8 last two bullets. Files: sched `task.rs`,
-   `process_kernel/active_scope/send.rs` (helper signatures),
-   `resident_store.rs:8787` (`PendingBeamIntentClaim::commit` only). After S1
-   commit 6, because S1 owns `resident_store.rs`.
-6. **perf(dreamvm-sched): reserve effect scratch per scheduler.** 2.6:
-   `EffectWorkspace`, containment per dispatcher run, cleanup and arrival
-   spares, OwnerExit index capacity bound (E10). Files: sched
-   `process_kernel/send.rs`, `process_kernel/process_bif.rs`,
-   `process_kernel/owner_exit.rs` (cleanup-owner reuse only),
-   `run_loop/mod.rs:7440-7530` and `:7793`, `resident_store.rs:2990-3050`
-   (pending index). After S1 commit 5 (`owner_exit.rs`,
-   `resident_store.rs`).
-7. **perf(dreamvm-term, dreamvm-gc): copy messages with identity records once,
-   from reusable scratch.** C7a: message purpose admits `Pid` and `Ref`;
-   `MessageCopyScratch`; the borrowed plan view; the writer takes the view.
-   Files: term `storage/direct_copy.rs`, `storage/owner_term_build.rs`
-   (`finish_prepared_term_tail_stage` signature only); gc
-   `heap/scope_build.rs` (`with_prepared_resident_message_copy`, using
-   `owner_mut()`). Use the current S2 scope and fitting append
-   interfaces. C7b completes the required payload families together.
-8. **refactor(runtime): lend the dispatcher one effect interface.** 2.7 trait,
-   replacing the fitting-send closure. Files: process
-   `resident_ops/backend.rs`, `resident_ops/ops_mailbox.rs`,
-   `resident_ops.rs` (re-exports); sched `run_loop/mod.rs:7486-7503`,
-   `process_kernel/send.rs`; interp `lib.rs:19940-19975`. After S1 commit 7
-   (S1 owns the three process files).
-9. **perf(runtime): send to self and to same-owner aliases in the
-   dispatcher.** 2.3 rows 3 to 5 and 2.4: interp target arms in
-   `finish_or_request_selected_send`; `fold_alias_message` extracted from
-   `kernel/signals.rs:1718-1790` and called from both sites; process inbox
-   self-message install; sched `process_kernel.rs:2201-2287` folded into the
-   effect implementation. C9b: tail `erlang:send/2,3`. C9c: the native-host
-   send path (`drive_rust_host_selected_send`,
-   `process_kernel/kernel/rust_host.rs:1696`) uses the same `DispatcherEffects`
-   implementation, so a Rust host replying to a same-owner BEAM caller
-   (`ctx.reply`, typed service replies) takes the same direct application.
-10. **perf(runtime): monitor and demonitor in the dispatcher.** 2.3 rows 6 and
-    7: monitor and demonitor prepare and commit moved onto
-    `ResidentCallbackContext` (`active_scope/process_bif.rs:3126-3290`,
-    `:4145-4202`); interp effect branch in
-    `dispatch_direct_process_bif_retaining_call`; entry kinds for the
-    `demonitor/2` and `process_flag/3` checks (`lib.rs:17620-17628`,
-    `:17716-17726`).
-11. **perf(dreamvm-interp): keep stateless-BIF arguments inline.** The request's
-    argument vector (`resident/stateless_prepare.rs:184-186`) becomes inline
-    storage of at most three words. Use the current S2 append boundary.
-    Keep this only if 7.1's malloc counters show it at or above 5 percent of the residual per-op
-    mallocs on any basket row.
-12. **docs: accept ADR 0061.** ADR status; ADR 0043, 0051 and 0052 status
-    lines; decisions README; `docs/crates/dreamvm-alloc.md`,
-    `dreamvm-sched.md`, `dreamvm-interp.md`, `dreamvm-term.md`;
-    `docs/design/runtime-operation-costs.md` (workspace row); the
-    `erlang:memory` support note (exact with any installed provider,
-    `notsup` without one) in the user reference;
-    a perf run record with the rows below measured.
-
-**Fence against S1.** S3 does not edit S1's lease, peer, acquisition, close or
-migration code. Its touches of S1-owned files are: `resident_store.rs`
-pending index (`:2990-3050`) and `PendingBeamIntentClaim::commit` (`:8787`),
-after S1 commit 6; `owner_exit.rs` cleanup-owner construction (`:46-130`,
-`:5509-5527`), after S1 commit 5; `resident_ops/backend.rs`,
-`ops_mailbox.rs` and `resident_ops.rs`, after S1 commit 7. S3 relies on S1's
-claim-backed peer borrow but not on its deletion of proofs: S3 is correct with
-or without S1.
-
-**S2 interfaces.** Fitting effect consumers use the existing typed heap
-lender, segment mutation guard and append operations. Moving publication keeps
-its complete-root fallback. Reuse those interfaces when changing payload
-families; no parallel heap lender or per-instruction action callback returns.
-
-**Fence against S4.** S3 does not edit `selected_native_entry.rs`,
-`execution_word_invocation.rs`, `dreamvm-jit-cranelift`, native statepoint or
-link-cell code, or the slot loop's yield and handoff path. In
-`run_loop/mod.rs`, S3 edits only the effect callback construction
-(`:7440-7530`), the containment finish (`:7793`) and the settlement arms it
-retires (`:8616`, `:9041`). A native-loop BIF that wants the inline effects
-reaches them through the same `DispatcherEffects` interface S4 can lend to
-its helper table.
+The S1 run lease and S2 typed segment remain the ownership authorities. Native
+execution uses the same dispatcher effect interface when it needs these
+consumers. The [performance plan](../plans/otp-performance-gap-closure.md)
+owns remaining transaction, payload, workspace and integrated qualification
+work. Historical cut labels and old file ranges do not define current
+prerequisites or implementation boundaries.
 
 ## 9. Expected gain
 

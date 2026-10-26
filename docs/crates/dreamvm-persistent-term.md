@@ -27,7 +27,9 @@ each key/value destructor independently, including during hostile cleanup.
 
 Writes use one ordered key/value cohort, allowing sharing within the actual
 stored pair. The BEAM write owner selects OTP's `copy_literals=1` before
-bounded detachment. For the supported complete graphs below, the same
+starting its detach session. Direct graph discovery and final copying/sealing
+still run synchronously without a scheduler work budget. For the supported
+complete graphs below, the same
 traversal preserves runtime aliases but copies each module or global literal
 occurrence flat, including its binary headers.
 New binding provenance supersedes inherited origins. Equal puts retain the
@@ -175,7 +177,7 @@ migration feature or alternate callback and Store implementation.
 The interpreter owns the resident request holder and complete process root
 inventory. It detaches only the key for `get/1`, `get/2`, and `erase/1`, leaving
 the `get/2` default in the caller heap. Writes detach key and value together.
-A request remains retained across bounded detach, lookup, snapshot,
+A request remains retained across detach-session progress, lookup, snapshot,
 measurement, and result import until the original call instruction consumes
 its terminal. No table mutation begins until the source cohort and result
 target are prepared; process result publication after Store commit is

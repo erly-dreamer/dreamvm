@@ -1,13 +1,17 @@
 # Performance status
 
-Performance remains incomplete until DREAM approaches its pre-C1/C3 benchmark
-numbers across the original workload basket. Ownership correctness, local
+Performance recovery remains incomplete until every original row meets its
+recorded metric on the retained workload and input. Ownership correctness, local
 component improvements, and beating a slower OTP row do not establish that
 recovery. The [historical baseline](runs/pre-c1-c3-baseline-summary.md) preserves
 original measurements and source/build settings. The coherent August 2 product,
 including retained counter lowering, is the recovery reference; do not select
 per-row minima from incompatible products. Current pinned OTP separately owns
 semantic correctness and provides the contemporary performance comparator.
+
+The measurements below qualify their frozen sources. They do not measure the
+newer unpublished map/literal integration candidate. Its test-profile reader
+timings are correctness/performance diagnostics, not an ordinary-release refresh.
 
 ## Latest focused comparison
 

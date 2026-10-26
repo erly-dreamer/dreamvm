@@ -106,6 +106,35 @@ allocation, acknowledgement, or generic host dispatch. A direct receive
 capability is admissible only if it still fences causally prior signals,
 close, trace, and source ownership. It cannot borrow mutable resident state.
 
+### Selected send copy accounting
+
+Selected send still needs its semantic copy-debit consumer. Keep that debit
+separate from physical detach progress, the instruction/base charge and
+virtual SEND cost. Bounded physical copying does not itself define OTP
+reductions.
+
+For ordinary local pid/name delivery, pinned OTP 29.0.5
+`erl_message.c::erts_send_message` uses occurrence-expanded
+`size_object_litopt(payload)` words and charges
+`msize > 64 ? min(msize / 64, 4000) : 0`. Qualified literals contribute no
+copied payload words. Untraced on-heap self-send needs no payload copy.
+The separate sequence token does not enter this ordinary payload fee.
+
+Alias/priority alternate handling in
+`erl_proc_sig_queue.c::erts_proc_sig_send_altact_msg` uses the actual accepted envelope,
+alias, token and fragment extent. Its copy extent includes three envelope
+words, payload literal-optimized size, any alias/token cells and their copied
+sizes, plus the two extra words for an actual fragment when on-heap delivery
+was requested. Preserve each committing branch, including dead-target lookup
+before copy versus an inactive alias discarded after copying.
+
+Retain one semantic receipt on the original selected send. The receiver's
+actual accepted copy/placement decision must reach that owner before it settles
+the fee; sender ingress publication alone does not establish the final extent.
+Deduplicated detach size, physical buffers and guessed route fit cannot replace
+this quantity. Refusal/retry preserves the phase and never bills a committed
+copy twice. The receiver's later incorporation/GC costs remain separate.
+
 ## Design decisions must reach consumers
 
 Every material interface or layout change names an existing consumer and the

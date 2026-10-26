@@ -75,9 +75,12 @@ no separately loaded OTP erlang module. Fun-entry errors retain the real
 bridge frame; accepted callees eliminate it through ordinary tail-call rules.
 
 The [ProcessHome mailbox design](../design/process/process-home-mailbox.md)
-contains the repo-owned replacement for the external draft. Reuse current
-bounded detachment and root consumers. Physical heap, mailbox, and operation
-choices are revisable through actual consumers and measurements;
+contains the repo-owned replacement for the external draft. Reuse the current
+receive-detach sessions and complete-root consumers. Standalone Direct
+RegionSet detachment still discovers the whole graph before the session can
+yield, then copies and seals it synchronously. Those phases have no scheduler
+work budget; see the [GC scope](../crates/dreamvm-gc.md). Physical heap,
+mailbox and operation choices are revisable through actual consumers and measurements;
 [ADR 0058](../decisions/0058-deliver-interop-and-performance-together.md)
 records this planning direction without granting a new unsafe exception.
 

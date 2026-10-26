@@ -28,7 +28,7 @@ original owner, and a returned Rust value grants no ambient heap authority.
 
 | Priority | Useful result | Smallest coherent change | Larger change justified only by a consumer |
 | --- | --- | --- | --- |
-| First | Typed dynamic calls and protocol envelopes retain values, native handles, and actionable failures | One bounded pull decoder handles nested resources, opaque terms, Store edges, and source-preserving failures | Typed argument cohorts remain an API refinement, not a second decoder or owner |
+| Implemented | Typed protocol envelopes retain values, native handles, and actionable failures | The bounded pull decoder handles nested resources, opaque terms, Store edges, and source-preserving failures | Typed argument cohorts remain an optional API refinement |
 | Next | Service logic can express sequential work under its original pid and state | Keep existing actions and deferred replies | Add a lending serialized async adapter only if a real consumer needs to remove nested continuation logic |
 | Alongside captured funs | Ordinary Rust functions are easy to expose and discover from BEAM | Optional typed `#[bif]` adapter and an opt-in real module companion | Native callable/provider integration with the existing generation owner |
 | Consumer-driven | Embedding, selection, and child completion need less lifecycle glue | Checked retained-operation idioms, explicit birth monitor receipt, optional body-and-stop helper | Broader build-plan extraction only when CLI and Rust embedding share a real producer |
@@ -352,64 +352,29 @@ where an explicit direct-erlc helper could help. Extract a broader shared
 producer only when both CLI and Cargo consumers use it; do not add a second
 dependency solver, toolchain discovery policy, or runtime compiler requirement.
 
-## Shared implementation slices and migration
+## Remaining consumer-driven proposals
 
-Typed heterogeneous calls on already-supported scalar, list, and map values
-can ship first: migrate the checked `Enum.join/2` call and remove manual decode
-loops using the existing codec driver. Qualify outer-cohort arity and single
-tuple/list arguments, caught/uncaught behavior, retained results on decode
-failure, and cooperative versus synchronous driving. This small adapter does
-not depend on the larger nested-role change.
+Retained-source decoding, nested opaque/native values, exact failed sources
+and monitored same-pid service requests are implemented. Their codec migration
+and request-convergence steps are complete. The two checked examples still
+manually advance OwnedDecodeSession; use `drive` where it preserves their error
+context.
 
-For compositional values, make one `Job` protocol round trip through a real
-typed service and a dynamic BEAM function, retaining its opaque body and nested
-resource. Extend
-the exact-source role selector and derives together. Cover tuples, lists,
-small and large maps, persistent-map backing edges, legal key positions,
-duplicate aliases, and nested funs once those exist. Prove capacity refusal
-returns original owners, retries do not duplicate roles, foreign-VM inputs are
-qualified, and keeping one field has a defined backing/resource lifetime.
-Include wrong resource types and drop behavior after the envelope retires.
-Source-free documents remain their own explicit conversion; they are not the
-mandatory intermediate for an owned opaque leaf.
+Remaining additions are optional and need checked consumers:
 
-Extend those same typed eval/apply and result helpers to the newly composable
-values; the nested-value consumer must not open a second codec route. Preserve
-non-`Send` borrowed inputs where already supported and typed decode failure
-retaining the exact effect result without replay. Improve structured error
-phase/path information in these consumers rather than inventing a new error
-hierarchy for every API. Rust diagnostics can become richer without changing
-OTP or Rustler exception reason shapes.
+- Typed eval/apply argument cohorts and compositional result helpers, preserving
+  one outer argument cohort and distinct apply, isolated eval and service call.
+- A lending serialized async service handler that reduces application glue
+  while retaining the original state, pid, cancellation and reply owner.
+- Typed BIF authoring and a real BEAM module companion using the canonical
+  provider, with discovery, generation, error and no-replayed-body controls.
+- Compiler-friendly future bounds or an owned adapter for external SDK users.
+- Lifecycle helpers such as a birth-time exit receipt or run-and-stop wrapper.
 
-Qualify one serialized service handler across BEAM and service-request waits,
-alongside a responsive deferred reply control. Prove original pid, state,
-mailbox order, init readiness, cancellation, caller timeout, and VM shutdown.
-For direct service-request convergence, compare native-only and BEAM Async,
-Thread, and Fiber homes through the same monitored transaction and independent
-OTP protocol controls. Include self-call refusal, registry versus reply timeout
-phases, no late reply mail, caller exit, reply-wait abandonment, and accepted
-server work continuing after requester timeout. Preserve explicit raw OTP-call behavior. A new async
-adapter must demonstrate less application glue than the existing action form;
-do not replace working synchronous handlers or consuming-state APIs merely to
-make every signature look alike.
-
-Typed native authoring should prove one small synchronous function, one
-owned blocking/dirty consumer, and the callback reentry consumer described
-below. Decode before invoking user code and retain the exact outcome through
-post-body installation retries; never rerun the body or fall back to BEAM after
-an encoding refusal. A module companion must pass actual OTP discovery,
-reflection, badarg/badarity/undef, and generation/load-refusal cases, preserving
-real wrapper frames rather than blanket synthetic-frame suppression. Use one
-provider declaration and canonical BIF registration.
-
-Select lifecycle additions by a checked consumer: default compiler recursion
-budget in an external crate, a fast monitored child, a retained call surviving a
-warning timer, or returned body error followed by graceful VM stop. No new
-public type is needed when a clear example solves the problem. Every accepted
-slice updates the matching imports, terms/codec, process-home, native-function,
-or embedding public learning path and rustdoc. Break and simplify pre-1.0 APIs
-where justified, migrate their real consumers in the same cut, and delete
-retired adapters instead of retaining parallel execution or value authorities.
+Each accepted API needs an external SDK consumer and relevant real BEAM
+behavior, plus current public guidance, examples, reference and rustdoc.
+Preserve non-Send borrowed inputs where supported and retain exact failed
+results without replay. Captured-fun contracts and acceptance remain below.
 
 ## Captured Rust funs: developer experience
 
@@ -923,35 +888,7 @@ custody; do not turn all callbacks into a global test registry or use the
 unimplemented `rust/2` design as the foundation. `stub_server` remains the
 simple answer when the code already calls a gen_server protocol.
 
-## Recommendation and decisions to discuss
-
-Ship small typed call adapters and result recovery on the existing supported
-codec while completing nested value composition for the service, native
-function, and fun consumers that need it. Generic opaque/resource/fun claims
-depend on that complete composition, not on a top-level success. Use real multi-step service
-logic to decide the lending async adapter and direct request convergence; do
-not redesign every process home to make a shared signature possible. Native
-typed authoring and real module presence can share the fun invocation work.
-Keep lifecycle and assembly helpers conditional on the concrete examples above.
-
-Deliver the typed owned shared fun on an ordinary BEAM wrapper, preferably
-using the existing canonical native-allocation/MagicRef owner with a narrow
-callback consumer. Specify the invocation-frame contract before asynchronous
-reentry so the first simple constructor does not lock in a synchronous-only
-ABI. Implement the complete shared and process-aware workflows before adding
-the optional state, executor, or transport modes.
-
-The cross-cutting choices are how a decoder admits nested source roles across
-backings, how result errors return their exact source, and which serialized
-async service consumer justifies the new context. Keep operational error enums
-distinct while sharing exception data and useful context. Exact suffix or
-descriptor spelling should follow the checked consumers, not lead the design.
-
-The fun-specific decisions are the public error vocabulary for closed,
-busy and consumed callbacks; the private wrapper loading/purge policy; the
-minimal native resource-registration generalization; and whether the first
-transport consumer needs weak local recovery, an address, or a recipe.
-Exact constructor spelling and wrapper layout remain reversible.
+## Scope limits
 
 Universal closure serialization, automatic collection of opaque Rust cycles,
 preempting arbitrary Rust, transparent cross-node same-pid execution, dynamic
