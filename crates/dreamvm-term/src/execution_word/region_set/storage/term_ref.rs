@@ -2423,7 +2423,8 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// Tuple fields are retained only when every element is a small integer
     /// and the arity fits `tuple_small_limit`. All other values become `Other`.
     /// External HAMT maps reuse a loan-backed reference's checked geometry
-    /// and validate the selected map and children. Standalone external HAMT
+    /// and validate the selected map and children. Direct and literal-area
+    /// HAMT maps share the checked root cursor. Standalone external HAMT
     /// references validate the full descriptor directory before projection.
     /// Other map forms retain their semantic-source traversal.
     /// No word, Fragment root, or owner reference leaves this call.
@@ -2564,20 +2565,13 @@ impl<'owner> RegionSetTermRef<'owner> {
         pairs
             .try_reserve_exact(pair_count)
             .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
-        if let LiveSemanticObject::Resident(LiveResidentSemanticObject::Direct { space, start }) =
-            map
-            && let Some(view) = DirectMapAllocationView::at(&source.source, space, start)
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-            && let DirectMapAllocationKind::HamtHead { map_size, .. } = view.kind()
+        if let Some((root, observed_count)) = source
+            .direct_hamt_root(map)
+            .map_err(map_live_semantic_rejection)?
         {
-            if view.is_private() || map_size != pair_count {
+            if observed_count != pair_count {
                 return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
             }
-            let root = DirectHamtNodeRef::Process {
-                space,
-                start,
-                kind: view.kind(),
-            };
             let mut cursor = DirectHamtPairCursor::new(pair_count);
             while let Some([key, value]) = cursor
                 .next_pair(&source.source, root)

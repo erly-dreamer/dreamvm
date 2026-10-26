@@ -334,3 +334,100 @@ fn detaching_multiple_active_writers_pins_each_epoch_and_keeps_windows_readable(
     drop(commit);
     owner.close();
 }
+
+#[test]
+fn literal_area_hamt_bounded_map_pairs_use_rooted_cursor() {
+    const PAIR_COUNT: usize = 40;
+
+    let domain = Domain::new();
+    let map = EtfTerm::Map(
+        (0..PAIR_COUNT)
+            .map(|key| {
+                (
+                    EtfTerm::SmallInteger(u8::try_from(key).unwrap()),
+                    EtfTerm::SmallInteger(u8::try_from(key + 100).unwrap()),
+                )
+            })
+            .collect(),
+    );
+    let literal = EtfTerm::Tuple(vec![
+        EtfTerm::SmallInteger(253),
+        map,
+        EtfTerm::SmallInteger(254),
+    ]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    cohort.enable_literal_area_admission_for_test();
+
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let tuple = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    let map = owner
+        .with_owner_term_ref(tuple, |term| {
+            term.tuple_element_word(1)
+                .unwrap()
+                .expect("the tuple contains the selected map")
+        })
+        .unwrap();
+    let DecodedExecutionWord::External(reference) = map.decode().unwrap() else {
+        panic!("the nested map keeps its literal-area binding");
+    };
+    assert!(reference.word_offset() > 0);
+
+    let source = LiveRegionSemanticSource::new(&owner, map).unwrap();
+    let SemanticValue::Object(object) = source.root_value().unwrap() else {
+        panic!("the selected literal is a map");
+    };
+    let (root, observed_count) = source.direct_hamt_root(object).unwrap().unwrap();
+    assert!(matches!(root, DirectHamtNodeRef::LiteralArea { .. }));
+    assert_eq!(observed_count, PAIR_COUNT);
+
+    let before = owner_projection_state(&owner);
+    let limited = owner
+        .with_owner_term_ref(map, |term| term.bounded_map_pairs(PAIR_COUNT - 1, 0))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        limited,
+        RegionSetBoundedMapProjection::Limit {
+            pair_count: PAIR_COUNT
+        }
+    ));
+    assert_eq!(owner_projection_state(&owner), before);
+
+    let RegionSetBoundedMapProjection::Pairs(mut pairs) = owner
+        .with_owner_term_ref(map, |term| term.bounded_map_pairs(PAIR_COUNT, 0))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("the pair limit admits the complete map");
+    };
+    pairs.sort_by_key(|(key, _)| match key {
+        LexicalBoundedMapField::Small(key) => *key,
+        _ => panic!("the fixture uses small integer keys"),
+    });
+    let expected = (0..PAIR_COUNT)
+        .map(|key| {
+            (
+                LexicalBoundedMapField::Small(i64::try_from(key).unwrap()),
+                LexicalBoundedMapField::Small(i64::try_from(key + 100).unwrap()),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(pairs, expected);
+    assert_eq!(owner_projection_state(&owner), before);
+    owner.close();
+}
