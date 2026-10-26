@@ -204,6 +204,8 @@ pub(crate) use owner_exit::finish_prepared_resident_terminal_with_test_claim;
 pub(crate) use owner_exit::park_deferred_selected_owner_exit_on_lease;
 #[cfg(not(feature = "beam"))]
 pub(crate) use owner_exit::pending_work_overflow_plan;
+#[cfg(feature = "beam")]
+pub(crate) use owner_exit::prepare_active_resident_terminal;
 #[cfg(not(feature = "beam"))]
 pub(crate) use owner_exit::prepare_selected_owner_exit_close_on_lease;
 #[cfg(all(test, feature = "beam"))]
@@ -218,8 +220,8 @@ pub(crate) use owner_exit::{
     apply_body_terminal_pending_reservations, apply_terminal_owner_pending_reservations,
     build_pending_work_overflow_reason, claim_selected_pending_owner_exit_from_store,
     install_pending_birth_terminal_token, into_resident_body_terminal_transfer,
-    prepare_active_resident_terminal, prepare_active_resident_terminal_record,
-    prepare_active_resident_terminal_with_cleanup, prepare_resident_body_terminal_transfer,
+    prepare_active_resident_terminal_record, prepare_active_resident_terminal_with_cleanup,
+    prepare_active_resident_terminal_with_spare, prepare_resident_body_terminal_transfer,
     release_selected_ets_fixations_for_teardown, retain_beam_terminal_detached_roots,
     snapshot_selected_exit_trace, wait_selected_cleanup_admission,
 };

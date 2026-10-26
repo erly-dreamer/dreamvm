@@ -410,6 +410,29 @@ impl std::ops::DerefMut for PreparedResidentTerminalCleanupOwner {
 }
 
 impl PreparedResidentTerminalCleanup {
+    #[cfg(feature = "beam")]
+    fn is_empty_except_record(&self) -> bool {
+        self.classic_exit.is_empty()
+            && self.trace_lifecycle.is_none()
+            && self.record.is_some()
+            && self.halted_reason_retirement.is_none()
+            && self.close_state.is_none()
+            && self.owner_exit.is_none()
+            && self.live_panic_retirement.is_none()
+            && self.birth_plan_retirement.is_none()
+            && self.ets_fixation_exit.is_empty()
+            && self.native_apply_ack.is_none()
+            && self.native_apply_incident.is_none()
+            && self.active_reason_replacement.is_none()
+            && self.active_reason_retirement.is_none()
+            && self.active_status_replacement.is_none()
+            && self.exit_traces.is_empty()
+            && self.nif_init_retirement.is_none()
+            && self.ets_clear_retirement.is_none()
+            && self.trace_callback_retirement.is_none()
+            && self.active_completion.is_none()
+    }
+
     pub(crate) fn owner_exit(&self) -> &dreamvm_process::PreparedSelectedOwnerExit {
         self.owner_exit
             .as_ref()
@@ -3263,6 +3286,16 @@ impl PreparedPortOwnerExitPending {
 
 #[cfg(feature = "beam")]
 impl PreparedClassicPortExitProgress {
+    fn is_empty(&self) -> bool {
+        self.ports.is_none()
+            && self.next == 0
+            && !self.links_complete
+            && self.monitor_next == 0
+            && !self.pending_monitor
+            && self.awaiting.is_none()
+            && self.pending.is_none()
+    }
+
     fn advance_cursor(&mut self) {
         if self.pending_monitor {
             self.monitor_next += 1;
@@ -5503,6 +5536,20 @@ pub(crate) fn prepare_active_resident_terminal(
 }
 
 #[cfg(feature = "beam")]
+pub(crate) fn prepare_active_resident_terminal_with_spare(
+    resident: &ActiveBeamResidentScope<'_>,
+    hosts: &HostAttachmentStore,
+    fibers: &NativeFiberRegistry,
+    cleanup_spare: &mut Option<PreparedResidentTerminalCleanupOwner>,
+) -> Result<PreparedResidentTerminal, ResidentTerminalPrepareError> {
+    let record = prepare_active_resident_terminal_record(resident, hosts, fibers)?;
+    let cleanup = cleanup_spare
+        .take()
+        .ok_or(ResidentTerminalPrepareError::CleanupAllocation)?;
+    Ok(PreparedResidentTerminal::with_record(cleanup, record))
+}
+
+#[cfg(feature = "beam")]
 pub(crate) fn prepare_active_resident_terminal_with_cleanup(
     resident: &ActiveBeamResidentScope<'_>,
     hosts: &HostAttachmentStore,
@@ -5660,6 +5707,21 @@ impl PreparedResidentTerminal {
         assert!(cleanup.record.is_none());
         cleanup.record = Some(record);
         Self { cleanup }
+    }
+
+    /// Reclaim the unchanged cleanup box from a clean dispatcher receipt.
+    /// Callers may use this only for `DispatcherEffectContainment::Prepared`,
+    /// before settlement can change the resident's attachments.
+    #[cfg(feature = "beam")]
+    pub(crate) fn into_dispatcher_cleanup_spare(mut self) -> PreparedResidentTerminalCleanupOwner {
+        assert!(self.cleanup.is_empty_except_record());
+        drop(
+            self.cleanup
+                .record
+                .take()
+                .expect("a clean dispatcher receipt retains its terminal record"),
+        );
+        self.cleanup
     }
 
     pub(crate) fn into_halt(mut self) -> SelectedResidentHalt {

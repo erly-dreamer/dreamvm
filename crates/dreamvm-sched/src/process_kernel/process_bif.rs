@@ -150,6 +150,14 @@ pub(crate) struct PreparedRunningProcessBifContainment {
     pub(crate) terminal: PreparedResidentTerminal,
 }
 
+#[cfg(feature = "beam")]
+impl PreparedRunningProcessBifContainment {
+    pub(crate) fn into_dispatcher_cleanup_spare(self) -> PreparedResidentTerminalCleanupOwner {
+        let Self { retry: _, terminal } = self;
+        terminal.into_dispatcher_cleanup_spare()
+    }
+}
+
 /// Sole Dispatcher-local cleanup receipt, prepared or required by a completed terminal.
 #[cfg(feature = "beam")]
 pub(crate) enum DispatcherEffectContainment {

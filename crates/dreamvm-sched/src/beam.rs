@@ -1302,6 +1302,8 @@ type PlacementHomeResolver = Box<dyn Fn(&DreamPid) -> Option<usize> + Send + Syn
 struct SlotContextCache {
     init_args_generation: u64,
     init_args: Arc<dreamvm_interp::InitArgs>,
+    #[cfg(feature = "beam")]
+    cleanup_spare: Option<crate::process_kernel::PreparedResidentTerminalCleanupOwner>,
 }
 
 impl SlotContextCache {
@@ -1318,6 +1320,23 @@ impl SlotContextCache {
         Self {
             init_args_generation,
             init_args,
+            #[cfg(feature = "beam")]
+            cleanup_spare: None,
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn cleanup_spare(
+        &mut self,
+    ) -> &mut Option<crate::process_kernel::PreparedResidentTerminalCleanupOwner> {
+        &mut self.cleanup_spare
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn refill_cleanup_spare(&mut self) {
+        if self.cleanup_spare.is_none() {
+            self.cleanup_spare = crate::process_kernel::PreparedResidentTerminalCleanupOwner::try_new()
+                .ok();
         }
     }
 
@@ -1359,11 +1378,12 @@ pub struct Scheduler {
     /// acknowledgement.
     native_resource_domain: Arc<dreamvm_resources::NativeResourceDomain>,
     _native_resource_scheduler: dreamvm_resources::NativeResourceSchedulerLease,
-    /// Per-scheduler cache for slot-local context snapshots.
+    /// Per-scheduler context snapshots and preadmitted effect cleanup.
     ///
-    /// The authoritative state remains in `Environment`; this only avoids
-    /// taking read locks for immutable snapshots that did not change since this
-    /// scheduler last built a `ProcessBifCtx`.
+    /// The authoritative state remains in `Environment`; cached snapshots
+    /// avoid read locks when they have not changed since this scheduler last
+    /// built a `ProcessBifCtx`.
+    /// It also retains a reusable empty terminal-cleanup owner when admitted.
     slot_context_cache: SlotContextCache,
     /// Task-less process used when a runtime-owned operation needs a local pid.
     ///

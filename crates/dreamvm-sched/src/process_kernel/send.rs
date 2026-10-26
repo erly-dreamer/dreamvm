@@ -344,6 +344,34 @@ pub(crate) fn prepare_send_postpublication_containment(
     hosts: &mut HostAttachmentStore,
     fibers: &mut NativeFiberRegistry,
 ) -> Result<PreparedRunningProcessBifContainment, dreamvm_interp::ResidentStatelessBifFailure> {
+    prepare_send_postpublication_containment_inner(context, sender, hosts, fibers, None)
+}
+
+#[cfg(feature = "beam")]
+fn prepare_send_postpublication_containment_with_spare(
+    context: &mut ResidentCallbackContext<'_, '_>,
+    sender: &DreamPid,
+    hosts: &mut HostAttachmentStore,
+    fibers: &mut NativeFiberRegistry,
+    cleanup_spare: &mut Option<PreparedResidentTerminalCleanupOwner>,
+) -> Result<PreparedRunningProcessBifContainment, dreamvm_interp::ResidentStatelessBifFailure> {
+    prepare_send_postpublication_containment_inner(
+        context,
+        sender,
+        hosts,
+        fibers,
+        Some(cleanup_spare),
+    )
+}
+
+#[cfg(feature = "beam")]
+fn prepare_send_postpublication_containment_inner(
+    context: &mut ResidentCallbackContext<'_, '_>,
+    sender: &DreamPid,
+    hosts: &mut HostAttachmentStore,
+    fibers: &mut NativeFiberRegistry,
+    cleanup_spare: Option<&mut Option<PreparedResidentTerminalCleanupOwner>>,
+) -> Result<PreparedRunningProcessBifContainment, dreamvm_interp::ResidentStatelessBifFailure> {
     fn seat_failure(rejection: ResidentSeatError) -> dreamvm_interp::ResidentStatelessBifFailure {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         match rejection {
@@ -364,14 +392,18 @@ pub(crate) fn prepare_send_postpublication_containment(
         let ResidentAccess::Current(resident) = &mut context.residents else {
             return Err(dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall);
         };
-        prepare_active_resident_terminal(resident, hosts, fibers).map_err(|rejection| {
-            match rejection {
-                ResidentTerminalPrepareError::CleanupAllocation => {
-                    dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation
-                }
-                ResidentTerminalPrepareError::Resident(rejection) => seat_failure(rejection),
-                _ => dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall,
+        let prepared = match cleanup_spare {
+            Some(spare) => {
+                prepare_active_resident_terminal_with_spare(resident, hosts, fibers, spare)
             }
+            None => prepare_active_resident_terminal(resident, hosts, fibers),
+        };
+        prepared.map_err(|rejection| match rejection {
+            ResidentTerminalPrepareError::CleanupAllocation => {
+                dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation
+            }
+            ResidentTerminalPrepareError::Resident(rejection) => seat_failure(rejection),
+            _ => dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall,
         })?
     };
     Ok(PreparedRunningProcessBifContainment { retry, terminal })
@@ -392,6 +424,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
     hosts: &mut HostAttachmentStore,
     fibers: &mut NativeFiberRegistry,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    cleanup_spare: &mut Option<PreparedResidentTerminalCleanupOwner>,
     retained: &mut Option<DispatcherEffectContainment>,
 ) -> dreamvm_process::FittingOwnerLocalEffectResult {
     use dreamvm_process::FittingOwnerLocalEffectResult as Outcome;
@@ -459,9 +492,14 @@ pub(crate) fn try_dispatcher_owner_local_send(
     // owner-exit membership. Reuse its prepared terminal only until dispatch
     // returns, where the slot driver retires clean preparation before settling
     // any outcome that can change those authorities.
-    let Some(containment) =
-        prepare_dispatcher_effect_containment(context, sender, hosts, fibers, retained)
-    else {
+    let Some(containment) = prepare_dispatcher_effect_containment(
+        context,
+        sender,
+        hosts,
+        fibers,
+        cleanup_spare,
+        retained,
+    ) else {
         return Outcome::Miss;
     };
     let outcome = if let Some(alias) = alias {
@@ -515,11 +553,18 @@ fn prepare_dispatcher_effect_containment<'receipt>(
     sender: &DreamPid,
     hosts: &mut HostAttachmentStore,
     fibers: &mut NativeFiberRegistry,
+    cleanup_spare: &mut Option<PreparedResidentTerminalCleanupOwner>,
     retained: &'receipt mut Option<DispatcherEffectContainment>,
 ) -> Option<&'receipt mut PreparedRunningProcessBifContainment> {
     if retained.is_none() {
-        let receipt =
-            prepare_send_postpublication_containment(context, sender, hosts, fibers).ok()?;
+        let receipt = prepare_send_postpublication_containment_with_spare(
+            context,
+            sender,
+            hosts,
+            fibers,
+            cleanup_spare,
+        )
+        .ok()?;
         *retained = Some(DispatcherEffectContainment::Prepared(receipt));
         #[cfg(feature = "test-observability")]
         crate::effect_counters::record_fitting_effect_containment_preparation();
@@ -540,6 +585,7 @@ pub(crate) fn try_dispatcher_owner_local_effect(
     hosts: &mut HostAttachmentStore,
     fibers: &mut NativeFiberRegistry,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    cleanup_spare: &mut Option<PreparedResidentTerminalCleanupOwner>,
     retained: &mut Option<DispatcherEffectContainment>,
 ) -> dreamvm_process::FittingOwnerLocalEffectResult {
     match effect {
@@ -548,11 +594,30 @@ pub(crate) fn try_dispatcher_owner_local_effect(
             message,
             priority,
         } => try_dispatcher_owner_local_send(
-            context, source, sender, target, message, priority, hosts, fibers, vm, retained,
+            context,
+            source,
+            sender,
+            target,
+            message,
+            priority,
+            hosts,
+            fibers,
+            vm,
+            cleanup_spare,
+            retained,
         ),
         dreamvm_process::FittingOwnerLocalEffect::Relationship { effect, install } => {
             try_dispatcher_relationship(
-                context, source, sender, effect, install, hosts, fibers, vm, retained,
+                context,
+                source,
+                sender,
+                effect,
+                install,
+                hosts,
+                fibers,
+                vm,
+                cleanup_spare,
+                retained,
             )
         }
     }
@@ -565,6 +630,7 @@ pub(crate) struct SelectedFittingEffects<'a> {
     hosts: &'a mut HostAttachmentStore,
     fibers: &'a mut NativeFiberRegistry,
     vm: Option<&'a dreamvm_bif_erlang::VmRegistries>,
+    cleanup_spare: &'a mut Option<PreparedResidentTerminalCleanupOwner>,
     retained: &'a mut Option<DispatcherEffectContainment>,
     pending: Option<NativeSelectedPendingWork<'a>>,
 }
@@ -607,6 +673,7 @@ impl<'a> SelectedFittingEffects<'a> {
         hosts: &'a mut HostAttachmentStore,
         fibers: &'a mut NativeFiberRegistry,
         vm: Option<&'a dreamvm_bif_erlang::VmRegistries>,
+        cleanup_spare: &'a mut Option<PreparedResidentTerminalCleanupOwner>,
         retained: &'a mut Option<DispatcherEffectContainment>,
         pending: Option<NativeSelectedPendingWork<'a>>,
     ) -> Self {
@@ -614,6 +681,7 @@ impl<'a> SelectedFittingEffects<'a> {
             hosts,
             fibers,
             vm,
+            cleanup_spare,
             retained,
             pending,
         }
@@ -640,6 +708,7 @@ impl<'context, 'store>
             self.hosts,
             self.fibers,
             self.vm,
+            self.cleanup_spare,
             self.retained,
         )
     }
@@ -664,6 +733,7 @@ fn try_dispatcher_relationship(
     hosts: &mut HostAttachmentStore,
     fibers: &mut NativeFiberRegistry,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    cleanup_spare: &mut Option<PreparedResidentTerminalCleanupOwner>,
     retained: &mut Option<DispatcherEffectContainment>,
 ) -> dreamvm_process::FittingOwnerLocalEffectResult {
     use dreamvm_process::{
@@ -786,9 +856,14 @@ fn try_dispatcher_relationship(
         }
         _ => unreachable!("the fitting envelope selects a monitor relationship"),
     };
-    let Some(containment) =
-        prepare_dispatcher_effect_containment(context, sender, hosts, fibers, retained)
-    else {
+    let Some(containment) = prepare_dispatcher_effect_containment(
+        context,
+        sender,
+        hosts,
+        fibers,
+        cleanup_spare,
+        retained,
+    ) else {
         return Outcome::Miss;
     };
     // The receipt contains no relationship snapshot: the exit cohort is empty

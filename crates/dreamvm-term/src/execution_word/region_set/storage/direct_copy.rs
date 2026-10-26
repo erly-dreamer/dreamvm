@@ -2086,15 +2086,48 @@ impl RegionSetOwner {
         })
     }
 
+    /// Reserve the cold metadata vectors before copying an incoming message.
+    fn reserve_message_cold_capacity(
+        &mut self,
+        cold_len: usize,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        let core = self
+            .core
+            .as_deref_mut()
+            .expect("a live RegionSet owner retains one core");
+        let cold_capacity = Self::term_build_cold_capacity(core.descriptor, cold_len)?;
+        if cold_capacity <= core.descriptor.cold_capacity {
+            return Ok(());
+        }
+        let descriptor = CanonicalDescriptor {
+            cold_capacity,
+            ..core.descriptor
+        };
+        validate_canonical_descriptor_for_build(descriptor)
+            .map_err(map_term_build_build_rejection)?;
+
+        let cold_additional = cold_capacity.saturating_sub(core.cold.len());
+        core.cold
+            .try_reserve_exact(cold_additional)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let young_additional = cold_capacity.saturating_sub(core.young_cold_slots.len());
+        core.young_cold_slots
+            .try_reserve_exact(young_additional)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let free_additional = cold_capacity.saturating_sub(core.free_cold_slots.len());
+        core.free_cold_slots
+            .try_reserve_exact(free_additional)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        core.descriptor.cold_capacity = cold_capacity;
+        Ok(())
+    }
+
     /// Copy one incoming message in a single walk of its source graph.
     ///
     /// A message keeps no sharing: every occurrence of a child becomes its own
-    /// destination object, as in OTP's default copy. The walk therefore needs no
-    /// coordinate index and no intermediate aliasing plan. It expands the graph
-    /// straight into the destination plan, stops at the first family it does not
-    /// write directly, and stops when the vacant tail or the vacant descriptor
-    /// directory cannot take the next object. Unsupported and oversize graphs
-    /// leave both owners unchanged and take the detached delivery path.
+    /// destination object, as in OTP's default copy. Unsupported or oversized
+    /// graphs retain detached delivery; cold capacity is admitted before any
+    /// copied message is published.
     #[allow(clippy::too_many_arguments)]
     fn with_prepared_message_copy<R>(
         &mut self,
@@ -2106,18 +2139,6 @@ impl RegionSetOwner {
         allocation: Option<RegionSetIncomingMessageAllocation>,
         callback: impl for<'loan> FnOnce(Option<RegionSetGraphCopyCommitLoan<'loan>>) -> R,
     ) -> Result<R, RegionSetTermBuildRejection> {
-        let target = LiveB5Source::open_region_set_detach(self)
-            .map_err(map_term_build_relocation_rejection)?;
-        let reader = RegionSetTermReadLoan {
-            owner: source_owner,
-            geometry: None,
-            source: std::cell::OnceCell::from(source),
-            _thread_bound: PhantomData,
-        };
-        let source = reader
-            .source
-            .get()
-            .expect("the graph source is already open");
         // The copied-word observer is exact for any graph, and refuses an
         // expansion that overflows its counter before any destination write.
         let flat_words = || -> Result<usize, RegionSetTermBuildRejection> {
@@ -2150,24 +2171,41 @@ impl RegionSetOwner {
             }
             Ok(words)
         };
-        let mut existing_roots = BuildVec::new_in(capture_allocator());
-        let mut plan = match expand_message_graph(
-            source,
-            &reader,
-            roots,
-            target.descriptor.young_capacity - target.descriptor.young_len,
-            target.descriptor.cold_capacity - target.descriptor.cold_len,
-            false,
-            &mut existing_roots,
-        )? {
-            MessageExpansion::Ready(plan) => plan,
-            MessageExpansion::Overflow => {
-                flat_words()?;
-                return Ok(callback(None));
-            }
-            MessageExpansion::Unsupported => {
-                return Ok(callback(None));
-            }
+        let (mut plan, existing_roots, target_descriptor) = {
+            let target = LiveB5Source::open_region_set_detach(self)
+                .map_err(map_term_build_relocation_rejection)?;
+            let target_descriptor = target.descriptor;
+            let reader = RegionSetTermReadLoan {
+                owner: source_owner,
+                geometry: None,
+                source: std::cell::OnceCell::from(source),
+                _thread_bound: PhantomData,
+            };
+            let source = reader
+                .source
+                .get()
+                .expect("the graph source is already open");
+            let mut existing_roots = BuildVec::new_in(capture_allocator());
+            let plan = match expand_message_graph(
+                source,
+                &reader,
+                roots,
+                target_descriptor.young_capacity - target_descriptor.young_len,
+                (MAX_EXECUTION_EXTERNAL_OWNER_SLOT as usize)
+                    .saturating_sub(target_descriptor.cold_len),
+                false,
+                &mut existing_roots,
+            )? {
+                MessageExpansion::Ready(plan) => plan,
+                MessageExpansion::Overflow => {
+                    flat_words()?;
+                    return Ok(callback(None));
+                }
+                MessageExpansion::Unsupported => {
+                    return Ok(callback(None));
+                }
+            };
+            (plan, existing_roots, target_descriptor)
         };
         // Expansion visits every copied occurrence. Its allocation receipt is
         // the copied size except for a large flat descriptor: OTP copies that
@@ -2180,6 +2218,13 @@ impl RegionSetOwner {
         } else {
             plan.allocation_words
         };
+        let cold_len = target_descriptor
+            .cold_len
+            .checked_add(plan.cold_descriptors)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        self.reserve_message_cold_capacity(cold_len)?;
+        let target = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_term_build_relocation_rejection)?;
         // An off-heap queue never receives its message on the heap.
         let placement = allocation.map_or(HeapObjectPlacement::Fragment, |allocation| {
             allocation.placement(Some(words))

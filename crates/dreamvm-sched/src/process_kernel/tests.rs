@@ -2903,10 +2903,12 @@ fn selected_receive_trace_settles_before_first_terminal_and_retires_callback() {
 fn selected_host_reply_fatal_closes_before_callback_and_releases_cutoff() {
     fn quiet_has_retained_work(kernel: &mut ProcessKernel) -> bool {
         let mut retained = None;
+        let mut cleanup_spare = None;
         let effects = SelectedFittingEffects::new(
             &mut kernel.host_attachments,
             &mut kernel.fibers,
             None,
+            &mut cleanup_spare,
             &mut retained,
             Some(NativeSelectedPendingWork {
                 relationship: Some(&kernel.pending_selected_host_relationship),
@@ -13035,6 +13037,7 @@ fn tagged_demonitor_declines_before_result_and_retires_resource_after_source_loa
                 panic!("a tagged demonitor must retain its original result for owning settlement");
             };
             let mut receipt = None;
+            let mut cleanup_spare = None;
             source_lent.store(true, Ordering::SeqCst);
             let outcome = try_dispatcher_owner_local_effect(
                 &mut context,
@@ -13047,6 +13050,7 @@ fn tagged_demonitor_declines_before_result_and_retires_resource_after_source_loa
                 &mut kernel.host_attachments,
                 &mut kernel.fibers,
                 None,
+                &mut cleanup_spare,
                 &mut receipt,
             );
             assert_eq!(

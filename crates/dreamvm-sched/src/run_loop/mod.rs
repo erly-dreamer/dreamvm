@@ -8295,6 +8295,8 @@ impl Scheduler {
                             other => (None, other),
                         };
                         let pre_iteration_fcalls = task.interp.fcalls;
+                        #[cfg(feature = "beam")]
+                        slot.slot_context_cache.refill_cleanup_spare();
                         let mut fitting_send_containment = None;
                         let (
                             iteration_result,
@@ -8372,7 +8374,12 @@ impl Scheduler {
                                         let (resident_context, hosts, fibers, send_vm, pending, slot_requests) =
                                             active_kernel.fitting_send_callback_parts();
                                         let mut fitting_effect = crate::process_kernel::SelectedFittingEffects::new(
-                                            hosts, fibers, send_vm, &mut fitting_send_containment, pending,
+                                            hosts,
+                                            fibers,
+                                            send_vm,
+                                            slot.slot_context_cache.cleanup_spare(),
+                                            &mut fitting_send_containment,
+                                            pending,
                                         );
                                         let mut resident_backend = dreamvm_process::ResidentCallbackBackend::with_fitting_effects(
                                             resident_context, &crate::process_kernel::ResidentCallbackContext::CALLBACKS, &mut fitting_effect,
@@ -8733,23 +8740,37 @@ impl Scheduler {
                         // Retire clean preparation before owning settlement can
                         // change attachments. A completed terminal's typed refusal
                         // or panic consumes the same receipt without replay.
-                        if let Some(
-                            crate::process_kernel::DispatcherEffectContainment::TerminalRequired(
-                                containment,
-                            ),
-                        ) = fitting_send_containment.take()
-                        {
-                            let completion = PendingActiveBeamCompletion::new(
-                                erl_pid.clone(),
-                                OwnedTerm::portable_small(0).expect("zero is a portable small"),
-                                PostBeamSlotEffect::None,
-                            );
-                            active_kernel.contain_running_process_bif_postpublication(
-                                task,
-                                &mut heap_scope,
-                                containment,
-                                completion,
-                            );
+                        match fitting_send_containment.take() {
+                            Some(
+                                crate::process_kernel::DispatcherEffectContainment::TerminalRequired(
+                                    containment,
+                                ),
+                            ) => {
+                                let completion = PendingActiveBeamCompletion::new(
+                                    erl_pid.clone(),
+                                    OwnedTerm::portable_small(0)
+                                        .expect("zero is a portable small"),
+                                    PostBeamSlotEffect::None,
+                                );
+                                active_kernel.contain_running_process_bif_postpublication(
+                                    task,
+                                    &mut heap_scope,
+                                    containment,
+                                    completion,
+                                );
+                            }
+                            Some(
+                                crate::process_kernel::DispatcherEffectContainment::Prepared(
+                                    containment,
+                                ),
+                            ) => {
+                                let cleanup_spare =
+                                    containment.into_dispatcher_cleanup_spare();
+                                let spare = slot.slot_context_cache.cleanup_spare();
+                                assert!(spare.is_none());
+                                *spare = Some(cleanup_spare);
+                            }
+                            None => {}
                         }
 
                         if let Some((result, native_elapsed, slot_steps)) =
