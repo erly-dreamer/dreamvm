@@ -462,6 +462,19 @@ impl FileDeviceDriver {
         }
     }
 
+    /// Continue the bounded scan after the device whose message was dispatched.
+    fn continue_after_dispatch(&mut self, pid: &DreamPid) {
+        if let Some(index) = self.devices.iter().position(|device| device == pid) {
+            let next = (index + 1) % self.devices.len();
+            self.devices.rotate_left(next);
+        }
+        self.pending_selected_message = self
+            .devices
+            .first()
+            .cloned()
+            .map(PendingSelectedFileDeviceMessage::Receiving);
+    }
+
     /// Drain any pending births/deaths into the tracked device set, creating a
     /// mailbox slot for each new device pid.
     fn apply_lifecycle(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) {
@@ -525,7 +538,6 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
     fn drive(&mut self, context: &mut FileDeviceServiceContext<'_, '_>) -> u32 {
         self.apply_lifecycle(context);
 
-        let mut messages = 0u32;
         if let Some(PendingSelectedFileDeviceMessage::Settling(pending)) =
             self.pending_selected_message.as_mut()
         {
@@ -541,14 +553,14 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
                 .take()
                 .expect("a settled device callback retains its exact owner");
             let pid = pending.pid.clone();
-            if self.device_msg_tx.send((pid, message)).is_err() {
+            if self.device_msg_tx.send((pid.clone(), message)).is_err() {
                 self.closed = true;
             }
             self.pending_selected_message = None;
-            messages = 1;
-            if self.closed {
-                return messages;
+            if !self.closed {
+                self.continue_after_dispatch(&pid);
             }
+            return 1;
         }
 
         #[derive(Copy, Clone, PartialEq, Eq)]
@@ -557,7 +569,9 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
             Discard,
         }
 
+        let mut messages = 0u32;
         let mut action = None;
+        let mut dispatched = None;
         let selected = match self.pending_selected_message.take() {
             Some(PendingSelectedFileDeviceMessage::Receiving(pid)) => Some(pid),
             None => None,
@@ -587,7 +601,7 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
             if !resident {
                 return false;
             }
-            loop {
+            {
                 let taken = match context.take_mailbox_message(pid) {
                     Ok(taken) => taken,
                     Err(error) => {
@@ -604,7 +618,7 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
                     }
                 };
                 let Some((message, token)) = taken else {
-                    break;
+                    return true;
                 };
                 messages = messages.saturating_add(1);
                 if let Some(token) = token {
@@ -629,9 +643,14 @@ impl FileDeviceServiceDriver for FileDeviceDriver {
                     action = Some(SuffixAction::Discard);
                     return false;
                 }
+                dispatched = Some(pid.clone());
+                action = Some(SuffixAction::Keep);
+                true
             }
-            true
         });
+        if let Some(pid) = dispatched {
+            self.continue_after_dispatch(&pid);
+        }
         messages
     }
 
@@ -1216,11 +1235,15 @@ mod tests {
             Scheduler::new(AtomTable::default(), BifTable::new()).expect("test VM clock");
         let first = scheduler.test_admit_resident(SpawnOpts::default());
         let second = scheduler.test_admit_resident(SpawnOpts::default());
-        for (pid, value) in [(&first, "first_1"), (&first, "first_2"), (&second, "second_1")] {
-            assert!(scheduler.test_deliver_owned_message(
-                pid,
-                OwnedTerm::portable_atom(Atom::known(value)),
-            ));
+        for (pid, value) in [
+            (&first, "first_1"),
+            (&first, "first_2"),
+            (&second, "second_1"),
+        ] {
+            assert!(
+                scheduler
+                    .test_deliver_owned_message(pid, OwnedTerm::portable_atom(Atom::known(value)),)
+            );
         }
         for _ in 0..128 {
             let _ = scheduler.run_one();
@@ -1230,12 +1253,19 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(scheduler.test_with_resident(&first, |p| p.inbox.message_len()), Some(2));
-        assert_eq!(scheduler.test_with_resident(&second, |p| p.inbox.message_len()), Some(1));
+        assert_eq!(
+            scheduler.test_with_resident(&first, |p| p.inbox.message_len()),
+            Some(2)
+        );
+        assert_eq!(
+            scheduler.test_with_resident(&second, |p| p.inbox.message_len()),
+            Some(1)
+        );
 
         let (_lifecycle_tx, lifecycle_rx) = std_channel();
         let (device_msg_tx, mut device_msg_rx) = tokio_unbounded_channel();
-        let mut driver = FileDeviceDriver::new(lifecycle_rx, device_msg_tx, test_reaper(&scheduler));
+        let mut driver =
+            FileDeviceDriver::new(lifecycle_rx, device_msg_tx, test_reaper(&scheduler));
         driver.devices.extend([first.clone(), second.clone()]);
         scheduler.install_file_device_service(Box::new(driver));
         let mut delivered = Vec::new();
@@ -1248,11 +1278,14 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(delivered, vec![
-            (first.clone(), erly_etf::Term::Atom(Atom::known("first_1"))),
-            (second, erly_etf::Term::Atom(Atom::known("second_1"))),
-            (first, erly_etf::Term::Atom(Atom::known("first_2"))),
-        ]);
+        assert_eq!(
+            delivered,
+            vec![
+                (first.clone(), erly_etf::Term::Atom(Atom::known("first_1"))),
+                (second, erly_etf::Term::Atom(Atom::known("second_1"))),
+                (first, erly_etf::Term::Atom(Atom::known("first_2"))),
+            ]
+        );
     }
 
     #[test]
