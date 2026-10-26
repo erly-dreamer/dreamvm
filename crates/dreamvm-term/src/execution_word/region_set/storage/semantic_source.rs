@@ -2899,6 +2899,51 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         }
     }
 
+    pub(super) fn resident_map_hash_node(
+        &self,
+        object: PreparedLexicalSemanticObjectLocus,
+    ) -> Result<
+        Option<ResidentMapHashNode<PreparedLexicalSemanticObjectLocus>>,
+        PersistentMapRejection,
+    > {
+        let PreparedLexicalSemanticObjectLocus::RootedResident(role) = object else {
+            return Ok(None);
+        };
+        let live = self.live_root_object(role)?;
+        Ok(self
+            .source
+            .resident_map_hash_node(live)?
+            .map(|node| node.map_object(|_| object)))
+    }
+
+    pub(super) fn resident_map_hash_child<'borrow>(
+        &'borrow self,
+        node: ResidentMapHashNode<PreparedLexicalSemanticObjectLocus>,
+        index: usize,
+    ) -> Result<
+        ResidentMapHashChild<'borrow, PreparedLexicalSemanticObjectLocus>,
+        PersistentMapRejection,
+    > {
+        let PreparedLexicalSemanticObjectLocus::RootedResident(role) = node.object() else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let live = self.live_root_object(role)?;
+        match self
+            .source
+            .resident_map_hash_child(node.map_object(|_| live), index)?
+        {
+            ResidentMapHashChild::Node(child) => {
+                Ok(ResidentMapHashChild::Node(child.map_object(|_| {
+                    PreparedLexicalSemanticObjectLocus::RootedResident(role)
+                })))
+            }
+            ResidentMapHashChild::Entry { key, value } => Ok(ResidentMapHashChild::Entry {
+                key: self.wrap_child_value(role, key)?,
+                value: self.wrap_child_value(role, value)?,
+            }),
+        }
+    }
+
     pub(super) fn value(
         &self,
         locus: PreparedLexicalSemanticValueLocus,

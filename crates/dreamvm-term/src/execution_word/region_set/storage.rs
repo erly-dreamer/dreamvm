@@ -127,8 +127,6 @@ use detach::{
     refresh_detach_traversal_after_collection, reserve_detach_vec, trace_region_set_detach_cohort,
     validate_detach_binary_lease_key,
 };
-#[cfg(test)]
-use lexical_semantic::validate_lexical_hash_object_arity;
 use lexical_semantic::{
     compare_flat_lookup_immediate_tuple, compare_flat_lookup_immediate_word,
     compare_flat_point_immediate_tuple_order, find_flat_lookup_immediate_key,
@@ -236,6 +234,9 @@ use super::super::fragment_lifecycle::{
     arm_fragment_heap_copy_rejection_panic_for_test, arm_fragment_heap_copy_retire_panic_for_test,
     arm_fragment_heap_copy_transfer_panic_for_test,
 };
+#[cfg(test)]
+use super::super::otp_internal_hash::OtpHashValueLocation;
+use super::super::otp_internal_hash::{OtpHashStream, OtpHashTask, OtpHashVisit};
 use super::super::otp_internal_hash_source;
 use super::super::persistent_map::{
     PersistentMapPairRoot, PersistentRoot, PersistentTermValueSource, PortableImmediate,
@@ -310,8 +311,7 @@ use super::super::{
 use crate::otp_hamt::{
     Entry as OtpHamtEntry, MapKeyHash64, MapKeyHasher64, OtpHamtAllocationIdentity,
     OtpHamtConsumingVisitor, OtpHamtCursorCheckpoint, OtpHamtError, OtpHamtMap,
-    OtpHamtPhysicalEvent, OtpHamtQueryRoute, OtpHamtTopologyRewriteMemo, lexical_atom_hasher,
-    lexical_tuple_hasher,
+    OtpHamtPhysicalEvent, OtpHamtQueryRoute, OtpHamtTopologyRewriteMemo, lexical_tuple_hasher,
 };
 
 const START_BITS: usize = 4;
@@ -4626,9 +4626,10 @@ pub struct PreparedLexicalSemanticWorkspaceIn<C: PinCustody> {
         ),
         PreparedLexicalSemanticPairVisit,
     >,
-    hash_tasks: Vec<PreparedLexicalSemanticHashTask>,
-    hash_seen: HashMap<PreparedLexicalSemanticObjectLocus, PreparedLexicalSemanticHashVisit>,
-    hash_returned: Option<u64>,
+    hash_tasks:
+        Vec<OtpHashTask<PreparedLexicalSemanticObjectLocus, PreparedLexicalSemanticValueLocus>>,
+    hash_seen: HashMap<PreparedLexicalSemanticObjectLocus, OtpHashVisit>,
+    hash_stream: OtpHashStream,
     scalar_cursor: Option<PreparedLexicalSemanticScalarCursor>,
     pending_pair_capacity: Option<(usize, usize)>,
     pending_hash_capacity: Option<(usize, usize)>,
@@ -6019,45 +6020,9 @@ enum PreparedLexicalSemanticRelation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PreparedLexicalSemanticHashTask {
-    Value(PreparedLexicalSemanticValueLocus),
-    Object {
-        object: PreparedLexicalSemanticObjectLocus,
-        header: PreparedLexicalSemanticHashHeader,
-        arity: usize,
-        next: usize,
-        state: PreparedLexicalSemanticObjectHashState,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PreparedLexicalSemanticObjectHashState {
-    Linear((u64, u64)),
-    Map {
-        unordered: u64,
-        pending_key: Option<u64>,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PreparedLexicalSemanticHashHeader {
-    Fun(u64),
-    Tuple,
-    NativeRecord(u64),
-    Cons,
-    Map(usize),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreparedLexicalSemanticPairVisit {
     Active,
     Done,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PreparedLexicalSemanticHashVisit {
-    Active,
-    Done(u64),
 }
 
 /// A variable-width scalar operation resumed from one exact semantic locus.
@@ -6073,23 +6038,12 @@ enum PreparedLexicalSemanticScalarCursor {
         offset: u64,
         relation: PreparedLexicalSemanticRelation,
     },
-    Hash {
-        value: PreparedLexicalSemanticValueLocus,
-        offset: u64,
-        state: (u64, u64),
-    },
     HeaderPair {
         left: PreparedLexicalSemanticObjectLocus,
         right: PreparedLexicalSemanticObjectLocus,
         field: usize,
         offset: u64,
         relation: PreparedLexicalSemanticRelation,
-    },
-    HeaderHash {
-        object: PreparedLexicalSemanticObjectLocus,
-        field: usize,
-        offset: u64,
-        state: (u64, u64),
     },
 }
 
@@ -16450,15 +16404,6 @@ enum PreparedLexicalNamePairStep {
 enum PreparedLexicalNameOrderStep {
     Pending { next_offset: u64 },
     Done(Ordering),
-}
-
-enum PreparedLexicalHashStep<T> {
-    Pending {
-        field: usize,
-        next_offset: u64,
-        state: (u64, u64),
-    },
-    Done(T),
 }
 
 fn validate_growth_capacity(

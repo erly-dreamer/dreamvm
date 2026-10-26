@@ -414,6 +414,15 @@ fn term_build_recipe_transfer_preserves_storage_and_qualified_root_roles() {
     owner.close();
 }
 
+fn assert_hash_root_role(workspace: &PreparedLexicalSemanticWorkspace, role: usize) {
+    assert!(matches!(
+        workspace.hash_tasks.last(),
+        Some(OtpHashTask::RootValue(OtpHashValueLocation::Source(
+            PreparedLexicalSemanticValueLocus::RootedRole(actual)
+        ))) if *actual == role
+    ));
+}
+
 #[test]
 fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
     let domain = Domain::new();
@@ -428,7 +437,11 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
         )),
         purpose: PreparedLexicalSemanticPurpose::ExactHash,
     });
-    operation_only.hash_returned = Some(991);
+    operation_only
+        .hash_tasks
+        .push(OtpHashTask::RootValue(OtpHashValueLocation::Source(
+            PreparedLexicalSemanticValueLocus::RootedRole(991),
+        )));
     let (rejection, operation_only) =
         match withdraw_semantic_workspace(operation_only, &sibling, &domain.lease) {
             Err(failure) => failure,
@@ -440,7 +453,7 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
             RegionRootValidationRejection::OwnerGenerationMismatch { .. }
         )
     ));
-    assert_eq!(operation_only.hash_returned, Some(991));
+    assert_hash_root_role(&operation_only, 991);
     let operation_transfer = withdraw_semantic_workspace(operation_only, &owner, &domain.lease)
         .unwrap_or_else(|(rejection, _)| panic!("operation transfer retry: {rejection:?}"));
     let (rejection, operation_transfer) =
@@ -456,7 +469,7 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
     ));
     let operation_only = rejoin_semantic_workspace(operation_transfer, &owner, &domain.lease)
         .unwrap_or_else(|(rejection, _)| panic!("operation restore retry: {rejection:?}"));
-    assert_eq!(operation_only.hash_returned, Some(991));
+    assert_hash_root_role(&operation_only, 991);
     assert!(operation_only.get_map_elements.is_none());
     let PreparedLexicalSemanticQualification::Activated(actual_qualification) =
         &operation_only.operation.as_ref().unwrap().qualification
@@ -472,7 +485,11 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
     let qualification = ModuleLiteralSourceQualification::new();
     let mut workspace = PreparedLexicalSemanticWorkspace::new();
     workspace.instruction_barrier = Some((19, PreparedLexicalSemanticPurpose::GetMapElements));
-    workspace.hash_returned = Some(71);
+    workspace
+        .hash_tasks
+        .push(OtpHashTask::RootValue(OtpHashValueLocation::Source(
+            PreparedLexicalSemanticValueLocus::RootedRole(71),
+        )));
     workspace.get_map_elements = Some(PreparedGetMapElementsSelectionState {
         expected: 2,
         identity: Some(owner.root_scan_identity(&domain.lease).unwrap()),
@@ -507,7 +524,7 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
         workspace.get_map_elements.as_ref().unwrap().values.as_ptr(),
         inverse_values
     );
-    assert_eq!(workspace.hash_returned, Some(71));
+    assert_hash_root_role(&workspace, 71);
     let transfer = withdraw_semantic_workspace(workspace, &owner, &domain.lease)
         .unwrap_or_else(|(rejection, _)| panic!("semantic transfer after rollback: {rejection:?}"));
     sibling.close();
@@ -519,7 +536,7 @@ fn semantic_workspace_transfer_preserves_selection_and_foreign_refusal() {
             workspace.instruction_barrier,
             Some((19, PreparedLexicalSemanticPurpose::GetMapElements))
         );
-        assert_eq!(workspace.hash_returned, Some(71));
+        assert_hash_root_role(&workspace, 71);
         let selection = workspace.get_map_elements.unwrap();
         assert_eq!(selection.expected, 2);
         assert!(Arc::ptr_eq(

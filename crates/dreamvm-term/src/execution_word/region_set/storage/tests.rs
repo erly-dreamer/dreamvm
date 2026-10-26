@@ -6013,12 +6013,22 @@ fn custody_candidate_workspace(
     workspace.receipt_update_generation = Some(3);
     workspace.candidate = Some(7);
     workspace.resident_publication = Some(owner.root_scan_identity(lease).unwrap());
-    workspace.semantic.hash_returned = Some(71);
+    workspace
+        .semantic
+        .hash_tasks
+        .push(OtpHashTask::RootValue(OtpHashValueLocation::Source(
+            PreparedLexicalSemanticValueLocus::Root,
+        )));
     workspace.semantic.get_map_elements =
         Some(custody_selection(owner, lease, word, qualification));
     for index in 0..hybrid_schedules {
         let mut schedule = custody_hybrid_schedule(11 + index);
-        schedule.order_semantic.hash_returned = Some(72 + index as u64);
+        schedule
+            .order_semantic
+            .hash_tasks
+            .push(OtpHashTask::RootValue(OtpHashValueLocation::Source(
+                PreparedLexicalSemanticValueLocus::RootedRole(index),
+            )));
         schedule.order_semantic.get_map_elements =
             Some(custody_selection(owner, lease, word, qualification));
         workspace
@@ -6046,7 +6056,12 @@ fn assert_restored_candidate_workspace(
 ) {
     assert_eq!(workspace.receipt_update_generation, Some(3));
     assert_eq!(workspace.candidate, Some(7));
-    assert_eq!(workspace.semantic.hash_returned, Some(71));
+    assert!(matches!(
+        workspace.semantic.hash_tasks.last(),
+        Some(OtpHashTask::RootValue(OtpHashValueLocation::Source(
+            PreparedLexicalSemanticValueLocus::Root
+        )))
+    ));
     assert_eq!(
         workspace
             .map_schedules
@@ -6057,14 +6072,17 @@ fn assert_restored_candidate_workspace(
     );
     assert_eq!(workspace.map_schedules[0].hybrid().unwrap().parent_role, 11);
     assert_eq!(workspace.map_schedule_indices.get(&11), Some(&0));
-    assert_eq!(
+    assert!(matches!(
         workspace.map_schedules[0]
             .hybrid()
             .unwrap()
             .order_semantic
-            .hash_returned,
-        Some(72)
-    );
+            .hash_tasks
+            .last(),
+        Some(OtpHashTask::RootValue(OtpHashValueLocation::Source(
+            PreparedLexicalSemanticValueLocus::RootedRole(0)
+        )))
+    ));
     for selection in [
         workspace.semantic.get_map_elements.as_ref().unwrap(),
         workspace.map_schedules[0]

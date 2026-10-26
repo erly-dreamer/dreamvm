@@ -1526,6 +1526,7 @@ impl<K, V> Clone for OtpHamtHashNode<'_, K, V> {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum OtpHamtHashNodeTag {
     HeadBitmap { size: usize },
     HeadArray16 { size: usize },

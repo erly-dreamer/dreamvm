@@ -3,6 +3,11 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::execution_word::otp_internal_hash::{
+    OtpHashEntryRole, OtpHashPositionResolver, OtpHashStep, OtpHashValueLocation, OtpMapHashPath,
+    otp_hash_step,
+};
+use crate::execution_word::persistent_map_store::{ResidentMapHashChild, ResidentMapHashNode};
 
 impl<'roots> PreparedMapUpdateResidentRootSet<'roots> {
     #[must_use]
@@ -51,6 +56,55 @@ impl PreparedLexicalSemanticRelation {
 }
 
 impl PreparedLexicalSemanticWorkspace {
+    fn pending_hash_locus(&self) -> Option<PreparedLexicalSemanticValueLocus> {
+        let task = self.hash_tasks.last()?;
+        let source = |location: &OtpHashValueLocation<_, _>| match location {
+            OtpHashValueLocation::Source(locus) => Some(*locus),
+            _ => None,
+        };
+        match task {
+            OtpHashTask::RootValue(location) | OtpHashTask::Value(location) => source(location),
+            OtpHashTask::Fields {
+                object,
+                next,
+                count,
+                map_pairs,
+                override_position,
+            } if next < count => {
+                if let Some(locus) = override_position {
+                    return Some(*locus);
+                }
+                let index = match map_pairs {
+                    Some(pairs) if next.is_multiple_of(2) => pairs.checked_add(*next / 2)?,
+                    Some(_) => *next / 2,
+                    None => *next,
+                };
+                Some(PreparedLexicalSemanticValueLocus::Child {
+                    object: *object,
+                    index,
+                })
+            }
+            OtpHashTask::ConsPair { head, tail, .. } => {
+                [head, tail].into_iter().filter_map(source).find(|locus| {
+                    matches!(
+                        locus,
+                        PreparedLexicalSemanticValueLocus::Child {
+                            object: PreparedLexicalSemanticObjectLocus::RootedResident(_)
+                                | PreparedLexicalSemanticObjectLocus::HybridBase { .. },
+                            ..
+                        }
+                    )
+                })
+            }
+            OtpHashTask::StringScan { current_tail, .. } => source(current_tail),
+            OtpHashTask::StringRelease { release_tail, .. } => source(release_tail),
+            OtpHashTask::BigIntChunk { value, .. } | OtpHashTask::BinaryChunk { value, .. } => {
+                source(value)
+            }
+            _ => None,
+        }
+    }
+
     /// Create empty reusable scratch without allocating.
     pub fn new() -> Self {
         Self {
@@ -62,7 +116,7 @@ impl PreparedLexicalSemanticWorkspace {
             pair_seen: HashMap::new(),
             hash_tasks: Vec::new(),
             hash_seen: HashMap::new(),
-            hash_returned: None,
+            hash_stream: OtpHashStream::default(),
             scalar_cursor: None,
             pending_pair_capacity: None,
             pending_hash_capacity: None,
@@ -78,7 +132,7 @@ impl PreparedLexicalSemanticWorkspace {
         self.pair_seen.clear();
         self.hash_tasks.clear();
         self.hash_seen.clear();
-        self.hash_returned = None;
+        self.hash_stream = OtpHashStream::default();
         self.scalar_cursor = None;
         self.pending_pair_capacity = None;
         self.pending_hash_capacity = None;
@@ -93,7 +147,6 @@ impl PreparedLexicalSemanticWorkspace {
             && self.pair_seen.is_empty()
             && self.hash_tasks.is_empty()
             && self.hash_seen.is_empty()
-            && self.hash_returned.is_none()
             && self.scalar_cursor.is_none()
             && self.pending_pair_capacity.is_none()
             && self.pending_hash_capacity.is_none()
@@ -156,12 +209,10 @@ impl PreparedLexicalSemanticWorkspace {
             ],
             _ => [None, None],
         };
-        let hash = match self.hash_tasks.last() {
-            Some(PreparedLexicalSemanticHashTask::Value(locus)) => {
-                Some((PreparedMapUpdateResidentSemanticTaskSide::HashValue, locus))
-            }
-            _ => None,
-        };
+        let hash_locus = self.pending_hash_locus();
+        let hash = hash_locus
+            .as_ref()
+            .map(|locus| (PreparedMapUpdateResidentSemanticTaskSide::HashValue, locus));
         [pair[0], pair[1], hash].map(|candidate| {
             let (task, locus) = candidate?;
             let PreparedLexicalSemanticValueLocus::Child {
@@ -188,10 +239,24 @@ impl PreparedLexicalSemanticWorkspace {
                 PreparedLexicalSemanticPairTask::Values { right, .. } => right,
                 _ => return None,
             },
-            PreparedMapUpdateResidentSemanticTaskSide::HashValue => match self.hash_tasks.last()? {
-                PreparedLexicalSemanticHashTask::Value(locus) => locus,
-                _ => return None,
-            },
+            PreparedMapUpdateResidentSemanticTaskSide::HashValue => {
+                return self.pending_hash_locus().and_then(|locus| {
+                    let PreparedLexicalSemanticValueLocus::Child {
+                        object:
+                            PreparedLexicalSemanticObjectLocus::HybridBase {
+                                role,
+                                pair,
+                                side,
+                                object,
+                            },
+                        index,
+                    } = locus
+                    else {
+                        return None;
+                    };
+                    Some((role, pair, side, object, index))
+                });
+            }
         };
         let PreparedLexicalSemanticValueLocus::Child {
             object:
@@ -231,6 +296,54 @@ impl PreparedLexicalSemanticWorkspace {
         field: usize,
         replacement: PreparedLexicalSemanticValueLocus,
     ) -> bool {
+        if task == PreparedMapUpdateResidentSemanticTaskSide::HashValue {
+            let expected = PreparedLexicalSemanticValueLocus::Child {
+                object: PreparedLexicalSemanticObjectLocus::RootedResident(parent_role),
+                index: field,
+            };
+            let replace = |location: &mut OtpHashValueLocation<_, _>| {
+                if matches!(location, OtpHashValueLocation::Source(locus) if *locus == expected) {
+                    *location = OtpHashValueLocation::Source(replacement);
+                    true
+                } else {
+                    false
+                }
+            };
+            return match self.hash_tasks.last_mut() {
+                Some(OtpHashTask::RootValue(location) | OtpHashTask::Value(location)) => {
+                    replace(location)
+                }
+                Some(OtpHashTask::Fields {
+                    object,
+                    next,
+                    count,
+                    map_pairs,
+                    override_position,
+                }) if *object
+                    == PreparedLexicalSemanticObjectLocus::RootedResident(parent_role)
+                    && *next < *count =>
+                {
+                    let index = match map_pairs {
+                        Some(pairs) if next.is_multiple_of(2) => pairs.checked_add(*next / 2),
+                        Some(_) => Some(*next / 2),
+                        None => Some(*next),
+                    };
+                    if index != Some(field) || override_position.is_some() {
+                        false
+                    } else {
+                        *override_position = Some(replacement);
+                        true
+                    }
+                }
+                Some(OtpHashTask::ConsPair { head, tail, .. }) => replace(head) || replace(tail),
+                Some(OtpHashTask::StringScan { current_tail, .. }) => replace(current_tail),
+                Some(OtpHashTask::StringRelease { release_tail, .. }) => replace(release_tail),
+                Some(
+                    OtpHashTask::BigIntChunk { value, .. } | OtpHashTask::BinaryChunk { value, .. },
+                ) => replace(value),
+                _ => false,
+            };
+        }
         let target = match task {
             PreparedMapUpdateResidentSemanticTaskSide::PairLeft
             | PreparedMapUpdateResidentSemanticTaskSide::PairRight => {
@@ -245,14 +358,7 @@ impl PreparedLexicalSemanticWorkspace {
                     PreparedMapUpdateResidentSemanticTaskSide::HashValue => unreachable!(),
                 }
             }
-            PreparedMapUpdateResidentSemanticTaskSide::HashValue => {
-                let Some(PreparedLexicalSemanticHashTask::Value(locus)) =
-                    self.hash_tasks.last_mut()
-                else {
-                    return false;
-                };
-                locus
-            }
+            PreparedMapUpdateResidentSemanticTaskSide::HashValue => unreachable!("handled above"),
         };
         if *target
             != (PreparedLexicalSemanticValueLocus::Child {
@@ -277,13 +383,14 @@ impl PreparedLexicalSemanticWorkspace {
                 }
             }
         }
-        if let Some(PreparedLexicalSemanticHashTask::Value(locus)) = self.hash_tasks.last_mut()
-            && *locus == PreparedLexicalSemanticValueLocus::RootedRole(from)
-        {
-            *locus = PreparedLexicalSemanticValueLocus::RootedRole(to);
-            return true;
+        let mut replaced = false;
+        for task in &mut self.hash_tasks {
+            replaced |= task.replace_source_position(
+                PreparedLexicalSemanticValueLocus::RootedRole(from),
+                PreparedLexicalSemanticValueLocus::RootedRole(to),
+            );
         }
-        false
+        replaced
     }
 
     /// Grow pair scratch after the lexical source read has ended.
@@ -1229,313 +1336,111 @@ impl ExactMapKeySemanticSource for PreparedLexicalSemanticSource<'_> {
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
         self.value(PreparedLexicalSemanticValueLocus::Child { object, index })
     }
-}
 
-fn resume_lexical_hash_name(
-    name: &str,
-    offset: u64,
-    state: (u64, u64),
-) -> Result<PreparedLexicalHashStep<(u64, u64)>, PersistentMapRejection> {
-    let offset = usize::try_from(offset).map_err(|_| PersistentMapRejection::CounterOverflow)?;
-    if offset > name.len() {
-        return Err(PersistentMapRejection::InvalidFragmentProjection);
-    }
-    let mut hasher = MapKeyHasher64::from_checkpoint(state);
-    let end = offset
-        .checked_add(64)
-        .ok_or(PersistentMapRejection::CounterOverflow)?
-        .min(name.len());
-    hasher.write(&name.as_bytes()[offset..end]);
-    if end == name.len() {
-        hasher.write_u8(0xff);
-        Ok(PreparedLexicalHashStep::Done(hasher.checkpoint()))
-    } else {
-        Ok(PreparedLexicalHashStep::Pending {
-            field: 0,
-            next_offset: u64::try_from(end).map_err(|_| PersistentMapRejection::CounterOverflow)?,
-            state: hasher.checkpoint(),
-        })
-    }
-}
-
-fn resume_lexical_scalar_hash(
-    source: &PreparedLexicalSemanticSource<'_>,
-    value: PreparedLexicalSemanticValueLocus,
-    offset: u64,
-    state: (u64, u64),
-) -> Result<PreparedLexicalHashStep<u64>, PersistentMapRejection> {
-    let SemanticValue::Scalar(scalar) = source.value(value)? else {
-        return Err(PersistentMapRejection::InvalidFragmentProjection);
-    };
-    let mut hasher = MapKeyHasher64::from_checkpoint(state);
-    match scalar {
-        SemanticScalar::Atom(name) => match resume_lexical_hash_name(name, offset, state)? {
-            PreparedLexicalHashStep::Pending {
-                next_offset, state, ..
-            } => Ok(PreparedLexicalHashStep::Pending {
-                field: 0,
-                next_offset,
-                state,
-            }),
-            PreparedLexicalHashStep::Done(state) => Ok(PreparedLexicalHashStep::Done(
-                MapKeyHasher64::from_checkpoint(state).finish(),
-            )),
-        },
-        SemanticScalar::BigInt(value) => {
-            let index =
-                usize::try_from(offset).map_err(|_| PersistentMapRejection::CounterOverflow)?;
-            let limb = value
-                .limb(index)
-                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-            limb.hash(&mut hasher);
-            let next = index
-                .checked_add(1)
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
-            if next == value.limb_count() {
-                Ok(PreparedLexicalHashStep::Done(hasher.finish()))
-            } else {
-                Ok(PreparedLexicalHashStep::Pending {
-                    field: 0,
-                    next_offset: u64::try_from(next)
-                        .map_err(|_| PersistentMapRejection::CounterOverflow)?,
-                    state: hasher.checkpoint(),
-                })
+    fn map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<
+        Option<crate::otp_hamt::OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>>,
+        PersistentMapRejection,
+    > {
+        match (self, object) {
+            (Self::Activated(source), PreparedLexicalSemanticObjectLocus::Activated(object)) => {
+                source.map_hash_node(object)
             }
+            (Self::Candidate(source), PreparedLexicalSemanticObjectLocus::Candidate(object)) => {
+                source.map_hash_node(object)
+            }
+            _ => Ok(None),
         }
-        SemanticScalar::Binary(binary) => {
-            let (chunk, width) = binary
-                .chunk_bits(offset)
-                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-            chunk.hash(&mut hasher);
-            width.hash(&mut hasher);
-            let next = offset
-                .checked_add(u64::from(width))
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
-            if next == binary.bit_len() {
-                Ok(PreparedLexicalHashStep::Done(hasher.finish()))
-            } else {
-                Ok(PreparedLexicalHashStep::Pending {
-                    field: 0,
-                    next_offset: next,
-                    state: hasher.checkpoint(),
-                })
+    }
+
+    fn map_hash_entry_at(
+        &self,
+        map: Self::Object,
+        path: OtpMapHashPath,
+        index: usize,
+        role: OtpHashEntryRole,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        match (self, map) {
+            (Self::Activated(source), PreparedLexicalSemanticObjectLocus::Activated(object)) => {
+                source
+                    .map_hash_entry_at(object, path, index, role)
+                    .map(Self::wrap_activated_value)
             }
+            (Self::Candidate(source), PreparedLexicalSemanticObjectLocus::Candidate(object)) => {
+                source
+                    .map_hash_entry_at(object, path, index, role)
+                    .map(Self::wrap_candidate_value)
+            }
+            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
-        _ => Err(PersistentMapRejection::InvalidFragmentProjection),
     }
-}
 
-fn resume_lexical_header_hash(
-    source: &PreparedLexicalSemanticSource<'_>,
-    object: PreparedLexicalSemanticObjectLocus,
-    field: usize,
-    offset: u64,
-    state: (u64, u64),
-) -> Result<PreparedLexicalHashStep<PreparedLexicalSemanticHashHeader>, PersistentMapRejection> {
-    let header = source.object_header(object)?;
-    let resume_name = |name: &str, next_field: usize| {
-        Ok(match resume_lexical_hash_name(name, offset, state)? {
-            PreparedLexicalHashStep::Pending {
-                next_offset, state, ..
-            } => PreparedLexicalHashStep::Pending {
-                field,
-                next_offset,
-                state,
-            },
-            PreparedLexicalHashStep::Done(state) => PreparedLexicalHashStep::Pending {
-                field: next_field,
-                next_offset: 0,
-                state,
-            },
-        })
-    };
-    match header {
-        SemanticObjectHeader::FunLocal {
-            module,
-            index,
-            old_uniq,
-            env_count,
-            ..
-        } => match field {
-            0 => resume_name(module, 1),
-            _ => {
-                let mut hasher = MapKeyHasher64::from_checkpoint(state);
-                index.hash(&mut hasher);
-                old_uniq.hash(&mut hasher);
-                env_count.hash(&mut hasher);
-                Ok(PreparedLexicalHashStep::Done(
-                    PreparedLexicalSemanticHashHeader::Fun(hasher.finish()),
-                ))
+    fn resident_map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<Option<ResidentMapHashNode<Self::Object>>, PersistentMapRejection> {
+        match (self, object) {
+            (Self::Resident(source), PreparedLexicalSemanticObjectLocus::Resident(object)) => {
+                Ok(source
+                    .resident_map_hash_node(object)?
+                    .map(|node| node.map_object(PreparedLexicalSemanticObjectLocus::Resident)))
             }
-        },
-        SemanticObjectHeader::FunExternal {
-            module,
-            function,
-            arity,
-        } => match field {
-            0 => resume_name(module, 1),
-            1 => resume_name(function, 2),
-            _ => {
-                let mut hasher = MapKeyHasher64::from_checkpoint(state);
-                arity.hash(&mut hasher);
-                Ok(PreparedLexicalHashStep::Done(
-                    PreparedLexicalSemanticHashHeader::Fun(hasher.finish()),
-                ))
-            }
-        },
-        SemanticObjectHeader::Tuple { .. } => Ok(PreparedLexicalHashStep::Done(
-            PreparedLexicalSemanticHashHeader::Tuple,
-        )),
-        SemanticObjectHeader::Cons => Ok(PreparedLexicalHashStep::Done(
-            PreparedLexicalSemanticHashHeader::Cons,
-        )),
-        SemanticObjectHeader::Map { pair_count, .. } => Ok(PreparedLexicalHashStep::Done(
-            PreparedLexicalSemanticHashHeader::Map(pair_count),
-        )),
-        SemanticObjectHeader::NativeRecord {
-            module,
-            name,
-            is_exported,
-            field_count,
-        } => match field {
-            0 => resume_name(module, 1),
-            1 => resume_name(name, 2),
-            2 => {
-                let mut hasher = MapKeyHasher64::from_checkpoint(state);
-                is_exported.hash(&mut hasher);
-                field_count.hash(&mut hasher);
-                Ok(PreparedLexicalHashStep::Pending {
-                    field: 3,
-                    next_offset: 0,
-                    state: hasher.checkpoint(),
-                })
-            }
-            field if field < field_count.saturating_add(3) => resume_name(
-                source.native_record_field_name(object, field - 3)?,
-                field
-                    .checked_add(1)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?,
-            ),
-            _ => Ok(PreparedLexicalHashStep::Done(
-                PreparedLexicalSemanticHashHeader::NativeRecord(
-                    MapKeyHasher64::from_checkpoint(state).finish(),
-                ),
-            )),
-        },
-    }
-}
-
-fn lexical_header_hash_initial_state(header: SemanticObjectHeader<'_>) -> (u64, u64) {
-    let mut hasher = MapKeyHasher64::new();
-    match header {
-        SemanticObjectHeader::FunLocal { .. } => 0_u8.hash(&mut hasher),
-        SemanticObjectHeader::FunExternal { .. } => 1_u8.hash(&mut hasher),
-        SemanticObjectHeader::Tuple { .. }
-        | SemanticObjectHeader::Cons
-        | SemanticObjectHeader::Map { .. }
-        | SemanticObjectHeader::NativeRecord { .. } => {}
-    }
-    hasher.checkpoint()
-}
-
-fn lexical_object_hash_state(
-    header: PreparedLexicalSemanticHashHeader,
-    arity: usize,
-) -> PreparedLexicalSemanticObjectHashState {
-    match header {
-        PreparedLexicalSemanticHashHeader::Map(_) => PreparedLexicalSemanticObjectHashState::Map {
-            unordered: 0,
-            pending_key: None,
-        },
-        PreparedLexicalSemanticHashHeader::Tuple => {
-            PreparedLexicalSemanticObjectHashState::Linear(lexical_tuple_hasher(arity).checkpoint())
+            (Self::RootedResident(source), object) => source.resident_map_hash_node(object),
+            _ => Ok(None),
         }
-        _ => {
-            let mut hasher = MapKeyHasher64::new();
-            match header {
-                PreparedLexicalSemanticHashHeader::Fun(metadata) => {
-                    8_u8.hash(&mut hasher);
-                    metadata.hash(&mut hasher);
+    }
+
+    fn resident_map_hash_child<'borrow>(
+        &'borrow self,
+        node: ResidentMapHashNode<Self::Object>,
+        index: usize,
+    ) -> Result<ResidentMapHashChild<'borrow, Self::Object>, PersistentMapRejection> {
+        match (self, node.object()) {
+            (Self::Resident(source), PreparedLexicalSemanticObjectLocus::Resident(object)) => {
+                let wrap = |value| match value {
+                    SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                    SemanticValue::Object(object) => {
+                        SemanticValue::Object(PreparedLexicalSemanticObjectLocus::Resident(object))
+                    }
+                };
+                match source.resident_map_hash_child(node.map_object(|_| object), index)? {
+                    ResidentMapHashChild::Node(child) => Ok(ResidentMapHashChild::Node(
+                        child.map_object(PreparedLexicalSemanticObjectLocus::Resident),
+                    )),
+                    ResidentMapHashChild::Entry { key, value } => Ok(ResidentMapHashChild::Entry {
+                        key: wrap(key),
+                        value: wrap(value),
+                    }),
                 }
-                PreparedLexicalSemanticHashHeader::NativeRecord(metadata) => {
-                    7_u8.hash(&mut hasher);
-                    metadata.hash(&mut hasher);
-                    arity.hash(&mut hasher);
-                }
-                PreparedLexicalSemanticHashHeader::Cons => {
-                    6_u8.hash(&mut hasher);
-                    arity.hash(&mut hasher);
-                }
-                PreparedLexicalSemanticHashHeader::Map(_)
-                | PreparedLexicalSemanticHashHeader::Tuple => unreachable!(),
             }
-            PreparedLexicalSemanticObjectHashState::Linear(hasher.checkpoint())
+            (Self::RootedResident(source), _) => source.resident_map_hash_child(node, index),
+            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }
 }
 
-pub(super) fn validate_lexical_hash_object_arity(
-    header: PreparedLexicalSemanticHashHeader,
-    arity: usize,
-) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
-    if let PreparedLexicalSemanticHashHeader::Map(pair_count) = header
-        && pair_count.checked_mul(2) != Some(arity)
+struct PreparedLexicalOtpPositions;
+
+impl OtpHashPositionResolver<PreparedLexicalSemanticSource<'_>> for PreparedLexicalOtpPositions {
+    type Position = PreparedLexicalSemanticValueLocus;
+
+    fn value<'source>(
+        &self,
+        source: &'source PreparedLexicalSemanticSource<'_>,
+        position: Self::Position,
+    ) -> Result<SemanticValue<'source, PreparedLexicalSemanticObjectLocus>, PersistentMapRejection>
     {
-        return Err(PreparedLexicalSemanticWorkspaceRejection::OwnerStorageMalformed);
+        source.value(position)
     }
-    Ok(())
-}
 
-fn feed_lexical_object_hash(state: &mut PreparedLexicalSemanticObjectHashState, digest: u64) {
-    match state {
-        PreparedLexicalSemanticObjectHashState::Linear(checkpoint) => {
-            let mut hasher = MapKeyHasher64::from_checkpoint(*checkpoint);
-            digest.hash(&mut hasher);
-            *checkpoint = hasher.checkpoint();
-        }
-        PreparedLexicalSemanticObjectHashState::Map {
-            unordered,
-            pending_key,
-        } => {
-            if let Some(key) = pending_key.take() {
-                let mut pair = MapKeyHasher64::new();
-                11_u8.hash(&mut pair);
-                key.hash(&mut pair);
-                digest.hash(&mut pair);
-                *unordered ^= pair.finish();
-            } else {
-                *pending_key = Some(digest);
-            }
-        }
-    }
-}
-
-fn finish_lexical_object_hash(
-    header: PreparedLexicalSemanticHashHeader,
-    state: PreparedLexicalSemanticObjectHashState,
-) -> Result<u64, PersistentMapRejection> {
-    match (header, state) {
-        (
-            PreparedLexicalSemanticHashHeader::Map(pair_count),
-            PreparedLexicalSemanticObjectHashState::Map {
-                unordered,
-                pending_key: None,
-            },
-        ) => {
-            let mut hasher = MapKeyHasher64::new();
-            10_u8.hash(&mut hasher);
-            pair_count.hash(&mut hasher);
-            unordered.hash(&mut hasher);
-            Ok(hasher.finish())
-        }
-        (
-            PreparedLexicalSemanticHashHeader::Fun(_)
-            | PreparedLexicalSemanticHashHeader::Tuple
-            | PreparedLexicalSemanticHashHeader::NativeRecord(_)
-            | PreparedLexicalSemanticHashHeader::Cons,
-            PreparedLexicalSemanticObjectHashState::Linear(checkpoint),
-        ) => Ok(MapKeyHasher64::from_checkpoint(checkpoint).finish()),
-        _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+    fn field(
+        &self,
+        object: PreparedLexicalSemanticObjectLocus,
+        index: usize,
+    ) -> OtpHashValueLocation<PreparedLexicalSemanticObjectLocus, Self::Position> {
+        OtpHashValueLocation::Source(PreparedLexicalSemanticValueLocus::Child { object, index })
     }
 }
 
@@ -2564,298 +2469,52 @@ impl RegionSetOwner {
                     )),
                     purpose: PreparedLexicalSemanticPurpose::ExactHash,
                 });
+                workspace.hash_stream = OtpHashStream::default();
                 workspace
                     .hash_tasks
-                    .push(PreparedLexicalSemanticHashTask::Value(
+                    .push(OtpHashTask::RootValue(OtpHashValueLocation::Source(
                         PreparedLexicalSemanticValueLocus::Root,
-                    ));
+                    )));
             }
 
             let mut work_charged = 0;
             while work_charged < work_budget {
-                if let Some(cursor) = workspace.scalar_cursor {
-                    match cursor {
-                        PreparedLexicalSemanticScalarCursor::Hash {
-                            value,
-                            offset,
-                            state,
-                        } => {
-                            failure_work_charged = work_charged + 1;
-                            match resume_lexical_scalar_hash(&source, value, offset, state)
-                                .map_err(map_lexical_semantic_rejection)?
-                            {
-                                PreparedLexicalHashStep::Pending {
-                                    next_offset, state, ..
-                                } => {
-                                    workspace.scalar_cursor =
-                                        Some(PreparedLexicalSemanticScalarCursor::Hash {
-                                            value,
-                                            offset: next_offset,
-                                            state,
-                                        });
-                                }
-                                PreparedLexicalHashStep::Done(digest) => {
-                                    workspace.scalar_cursor = None;
-                                    workspace.hash_tasks.pop();
-                                    workspace.hash_returned = Some(digest);
-                                }
-                            }
-                        }
-                        PreparedLexicalSemanticScalarCursor::HeaderHash {
-                            object,
-                            field,
-                            offset,
-                            state,
-                        } => {
-                            failure_work_charged = work_charged + 1;
-                            match resume_lexical_header_hash(&source, object, field, offset, state)
-                                .map_err(map_lexical_semantic_rejection)?
-                            {
-                                PreparedLexicalHashStep::Pending {
-                                    field,
-                                    next_offset,
-                                    state,
-                                } => {
-                                    workspace.scalar_cursor =
-                                        Some(PreparedLexicalSemanticScalarCursor::HeaderHash {
-                                            object,
-                                            field,
-                                            offset: next_offset,
-                                            state,
-                                        });
-                                }
-                                PreparedLexicalHashStep::Done(header) => {
-                                    let arity = source
-                                        .object_header(object)
-                                        .map_err(map_lexical_semantic_rejection)?
-                                        .value_count();
-                                    validate_lexical_hash_object_arity(header, arity)?;
-                                    workspace
-                                        .hash_seen
-                                        .insert(object, PreparedLexicalSemanticHashVisit::Active);
-                                    let task = workspace.hash_tasks.last_mut().ok_or(
-                                        PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
-                                    )?;
-                                    *task = PreparedLexicalSemanticHashTask::Object {
-                                        object,
-                                        header,
-                                        arity,
-                                        next: 0,
-                                        state: lexical_object_hash_state(header, arity),
-                                    };
-                                    workspace.scalar_cursor = None;
-                                }
-                            }
-                        }
-                        _ => {
-                            workspace.clear();
-                            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
-                        }
+                failure_work_charged = work_charged + 1;
+                match otp_hash_step(
+                    &source,
+                    None,
+                    &PreparedLexicalOtpPositions,
+                    &mut workspace.hash_stream,
+                    &mut workspace.hash_tasks,
+                    &mut workspace.hash_seen,
+                    false,
+                    None,
+                )
+                .map_err(map_lexical_semantic_rejection)?
+                {
+                    OtpHashStep::Pending => {
+                        work_charged += 1;
                     }
-                    work_charged += 1;
-                    failure_work_charged = work_charged;
-                    continue;
-                }
-
-                let Some(task) = workspace.hash_tasks.last().copied() else {
-                    let digest = workspace
-                        .hash_returned
-                        .take()
-                        .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
-                    workspace.clear();
-                    return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
-                        work_charged,
-                        result: PreparedLexicalSemanticResult::Hash(digest),
-                    });
-                };
-                match task {
-                    PreparedLexicalSemanticHashTask::Value(value) => {
-                        failure_work_charged = work_charged + 1;
-                        match source
-                            .value(value)
-                            .map_err(map_lexical_semantic_rejection)?
-                        {
-                            SemanticValue::Scalar(scalar) => match scalar {
-                                SemanticScalar::Atom(_) => {
-                                    let hasher = lexical_atom_hasher();
-                                    workspace.scalar_cursor =
-                                        Some(PreparedLexicalSemanticScalarCursor::Hash {
-                                            value,
-                                            offset: 0,
-                                            state: hasher.checkpoint(),
-                                        });
-                                }
-                                SemanticScalar::BigInt(big) => {
-                                    let mut hasher = MapKeyHasher64::new();
-                                    1_u8.hash(&mut hasher);
-                                    big.negative().hash(&mut hasher);
-                                    big.limb_count().hash(&mut hasher);
-                                    if big.limb_count() == 0 {
-                                        workspace.hash_tasks.pop();
-                                        workspace.hash_returned = Some(hasher.finish());
-                                    } else {
-                                        workspace.scalar_cursor =
-                                            Some(PreparedLexicalSemanticScalarCursor::Hash {
-                                                value,
-                                                offset: 0,
-                                                state: hasher.checkpoint(),
-                                            });
-                                    }
-                                }
-                                SemanticScalar::Binary(binary) => {
-                                    let mut hasher = MapKeyHasher64::new();
-                                    9_u8.hash(&mut hasher);
-                                    binary.bit_len().hash(&mut hasher);
-                                    if binary.bit_len() == 0 {
-                                        workspace.hash_tasks.pop();
-                                        workspace.hash_returned = Some(hasher.finish());
-                                    } else {
-                                        workspace.scalar_cursor =
-                                            Some(PreparedLexicalSemanticScalarCursor::Hash {
-                                                value,
-                                                offset: 0,
-                                                state: hasher.checkpoint(),
-                                            });
-                                    }
-                                }
-                                scalar => {
-                                    let digest = hash_scalar(
-                                        &FixedMapKeyState,
-                                        &scalar,
-                                        &mut SemanticWork::default(),
-                                    )
-                                    .map_err(map_lexical_semantic_rejection)?;
-                                    workspace.hash_tasks.pop();
-                                    workspace.hash_returned = Some(digest);
-                                }
-                            },
-                            SemanticValue::Object(object) => {
-                                match workspace.hash_seen.get(&object).copied() {
-                                    Some(PreparedLexicalSemanticHashVisit::Active) => {
-                                        workspace.clear();
-                                        return Err(
-                                            PreparedLexicalSemanticWorkspaceRejection::CyclicSemanticSource,
-                                        );
-                                    }
-                                    Some(PreparedLexicalSemanticHashVisit::Done(digest)) => {
-                                        workspace.hash_tasks.pop();
-                                        workspace.hash_returned = Some(digest);
-                                    }
-                                    None => {
-                                        let required_seen =
-                                            workspace.hash_seen.len().checked_add(1).ok_or(
-                                                PreparedLexicalSemanticWorkspaceRejection::Capacity,
-                                            )?;
-                                        if required_seen > workspace.hash_seen.capacity() {
-                                            workspace.pending_hash_capacity =
-                                                Some((workspace.hash_tasks.len(), required_seen));
-                                            return Ok(
-                                                PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
-                                                    work_charged,
-                                                    required_tasks: workspace.hash_tasks.len(),
-                                                    required_seen,
-                                                },
-                                            );
-                                        }
-                                        let header = source
-                                            .object_header(object)
-                                            .map_err(map_lexical_semantic_rejection)?;
-                                        workspace.scalar_cursor =
-                                            Some(PreparedLexicalSemanticScalarCursor::HeaderHash {
-                                                object,
-                                                field: 0,
-                                                offset: 0,
-                                                state: lexical_header_hash_initial_state(header),
-                                            });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    PreparedLexicalSemanticHashTask::Object {
-                        object,
-                        header,
-                        arity,
-                        next,
-                        mut state,
+                    OtpHashStep::NeedCapacity {
+                        required_tasks,
+                        required_seen,
                     } => {
-                        if let Some(digest) = workspace.hash_returned.take() {
-                            failure_work_charged = work_charged + 1;
-                            feed_lexical_object_hash(&mut state, digest);
-                            let task = workspace.hash_tasks.last_mut().expect("task is present");
-                            *task = PreparedLexicalSemanticHashTask::Object {
-                                object,
-                                header,
-                                arity,
-                                next,
-                                state,
-                            };
-                        } else if next < arity {
-                            let required_tasks = workspace
-                                .hash_tasks
-                                .len()
-                                .checked_add(1)
-                                .ok_or(PreparedLexicalSemanticWorkspaceRejection::Capacity)?;
-                            if required_tasks > workspace.hash_tasks.capacity() {
-                                workspace.pending_hash_capacity =
-                                    Some((required_tasks, workspace.hash_seen.len()));
-                                return Ok(
-                                    PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
-                                        work_charged,
-                                        required_tasks,
-                                        required_seen: workspace.hash_seen.len(),
-                                    },
-                                );
-                            }
-                            failure_work_charged = work_charged + 1;
-                            let field = match header {
-                                PreparedLexicalSemanticHashHeader::Map(pair_count) => {
-                                    if next % 2 == 0 {
-                                        next / 2
-                                    } else {
-                                        pair_count.checked_add(next / 2).ok_or(
-                                            PreparedLexicalSemanticWorkspaceRejection::Capacity,
-                                        )?
-                                    }
-                                }
-                                _ => next,
-                            };
-                            let task = workspace.hash_tasks.last_mut().expect("task is present");
-                            *task = PreparedLexicalSemanticHashTask::Object {
-                                object,
-                                header,
-                                arity,
-                                next: next
-                                    .checked_add(1)
-                                    .ok_or(PreparedLexicalSemanticWorkspaceRejection::Capacity)?,
-                                state,
-                            };
-                            workspace
-                                .hash_tasks
-                                .push(PreparedLexicalSemanticHashTask::Value(
-                                    PreparedLexicalSemanticValueLocus::Child {
-                                        object,
-                                        index: field,
-                                    },
-                                ));
-                        } else {
-                            failure_work_charged = work_charged + 1;
-                            let digest = finish_lexical_object_hash(header, state)
-                                .map_err(map_lexical_semantic_rejection)?;
-                            workspace.hash_tasks.pop();
-                            let Some(visit) = workspace.hash_seen.get_mut(&object) else {
-                                workspace.clear();
-                                return Err(
-                                    PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
-                                );
-                            };
-                            *visit = PreparedLexicalSemanticHashVisit::Done(digest);
-                            workspace.hash_returned = Some(digest);
-                        }
+                        workspace.pending_hash_capacity = Some((required_tasks, required_seen));
+                        return Ok(PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                            work_charged,
+                            required_tasks,
+                            required_seen,
+                        });
+                    }
+                    OtpHashStep::Done { hash, .. } => {
+                        work_charged += 1;
+                        workspace.clear();
+                        return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
+                            work_charged,
+                            result: PreparedLexicalSemanticResult::Hash(hash),
+                        });
                     }
                 }
-                work_charged += 1;
-                failure_work_charged = work_charged;
             }
             Ok(PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged })
         })();
@@ -3350,13 +3009,6 @@ impl RegionSetOwner {
                             continue;
                         }
                     }
-                }
-                Some(
-                    PreparedLexicalSemanticScalarCursor::Hash { .. }
-                    | PreparedLexicalSemanticScalarCursor::HeaderHash { .. },
-                ) => {
-                    workspace.clear();
-                    return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
                 }
                 None => {
                     let Some(task) = workspace.pair_tasks.last().copied() else {

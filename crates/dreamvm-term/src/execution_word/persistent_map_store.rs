@@ -2518,6 +2518,7 @@ pub(super) trait ExactMapKeySemanticSource {
 /// rederived from the original public map object at every child read; it never
 /// retains private words or a process coordinate across a yielding operation.
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) struct ResidentMapHashNode<Object> {
     object: Object,
     path: [u8; 16],
@@ -4508,6 +4509,30 @@ impl<'source> PreparedSemanticSource<'source> {
         }
     }
 
+    pub(super) fn map_hash_entry_at_borrowed(
+        &self,
+        map: PreparedSemanticObject,
+        path: OtpMapHashPath,
+        index: usize,
+        role: OtpHashEntryRole,
+    ) -> Result<SemanticValue<'source, PreparedSemanticObject>, PersistentMapRejection> {
+        let store = self
+            .borrowed_map_store(map)?
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let node = path.resolve(
+            store
+                .semantic_hash_root_node()
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+        )?;
+        let Some(crate::otp_hamt::OtpHamtHashChild::Entry(entry)) = node.child(index) else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        self.persistent_root_value(match role {
+            OtpHashEntryRole::Key => entry.key(),
+            OtpHashEntryRole::Value => entry.value(),
+        })
+    }
+
     pub(super) fn root_value_borrowed(
         &self,
     ) -> Result<SemanticValue<'source, PreparedSemanticObject>, PersistentMapRejection> {
@@ -4850,6 +4875,15 @@ impl<'source> ExactMapKeySemanticSource for PreparedSemanticSource<'source> {
                 )))
             }
         }
+    }
+    fn map_hash_entry_at(
+        &self,
+        map: Self::Object,
+        path: OtpMapHashPath,
+        index: usize,
+        role: OtpHashEntryRole,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        self.map_hash_entry_at_borrowed(map, path, index, role)
     }
 }
 
@@ -9217,6 +9251,28 @@ impl ExactMapKeySemanticSource for PersistentSemanticForestRoot<'_> {
         self.forest
             .source_for(self.root)?
             .object_field_value_borrowed(object, index)
+    }
+
+    fn map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<Option<OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>>, PersistentMapRejection>
+    {
+        Ok(self
+            .borrowed_map_store(object)?
+            .and_then(PersistentMapStore::semantic_hash_root_node))
+    }
+
+    fn map_hash_entry_at(
+        &self,
+        map: Self::Object,
+        path: OtpMapHashPath,
+        index: usize,
+        role: OtpHashEntryRole,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        self.forest
+            .source_for(self.root)?
+            .map_hash_entry_at_borrowed(map, path, index, role)
     }
 }
 

@@ -418,8 +418,8 @@ fn map_update_rooted_hash_rejects_role_switch_before_resuming_work() {
         PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged: 1 }
     ));
     assert!(matches!(
-        scalar.semantic.scalar_cursor,
-        Some(PreparedLexicalSemanticScalarCursor::Hash { .. })
+        scalar.semantic.hash_tasks.last(),
+        Some(OtpHashTask::BigIntChunk { .. })
     ));
     assert!(matches!(
         owner.start_or_resume_map_update_rooted_hash(
@@ -457,7 +457,7 @@ fn map_update_rooted_hash_rejects_role_switch_before_resuming_work() {
             PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged: 1 } => {
                 if matches!(
                     object.semantic.hash_tasks.last(),
-                    Some(PreparedLexicalSemanticHashTask::Object { .. })
+                    Some(OtpHashTask::Fields { .. })
                 ) {
                     break;
                 }
@@ -2909,7 +2909,7 @@ fn map_update_rooted_hash_streams_one_hybrid_overlay_transactionally() {
                 if field_needs == 0 {
                     let hash_tasks = workspace.semantic.hash_tasks.clone();
                     let hash_seen = workspace.semantic.hash_seen.clone();
-                    let hash_returned = workspace.semantic.hash_returned;
+                    let hash_stream = workspace.semantic.hash_stream.clone();
                     let scalar_cursor = workspace.semantic.scalar_cursor;
                     let schedule_state = workspace.map_schedules[0].hybrid().unwrap().state;
                     let schedule_entries =
@@ -2941,7 +2941,7 @@ fn map_update_rooted_hash_streams_one_hybrid_overlay_transactionally() {
                         .unwrap();
                     assert_eq!(workspace.semantic.hash_tasks, hash_tasks);
                     assert_eq!(workspace.semantic.hash_seen, hash_seen);
-                    assert_eq!(workspace.semantic.hash_returned, hash_returned);
+                    assert_eq!(workspace.semantic.hash_stream, hash_stream);
                     assert_eq!(workspace.semantic.scalar_cursor, scalar_cursor);
                     assert_eq!(
                         workspace.map_schedules[0].hybrid().unwrap().state,
@@ -3399,12 +3399,6 @@ fn fixed_ac_tab_atom_key_hash_matches_activated_lexical_hash() {
 
 #[test]
 fn operand_local_exact_hash_matches_store_stream_and_repeats_capacity_need() {
-    assert_eq!(
-        validate_lexical_hash_object_arity(PreparedLexicalSemanticHashHeader::Map(2), 3,),
-        Err(PreparedLexicalSemanticWorkspaceRejection::OwnerStorageMalformed),
-        "a malformed map field count must never enter pair folding"
-    );
-
     fn finish_resident(
         owner: &RegionSetOwner,
         capability: &crate::ActivatedModuleLiteralSemanticCapability<'_>,

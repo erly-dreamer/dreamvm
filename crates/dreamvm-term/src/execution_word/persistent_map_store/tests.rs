@@ -4322,7 +4322,7 @@ fn nested_workspace_latch_and_peak_accounting_are_exact() {
     assert_eq!(clear_semantic_reserve_fault(), (true, 0));
     assert_eq!(empty.nested_stores.capacity(), 0);
     assert_eq!(empty.prepared_hash_tasks.capacity(), 0);
-    assert_eq!(empty.prepared_hash_digests.capacity(), 0);
+    assert_eq!(empty.prepared_hash_visits.capacity(), 0);
     assert_eq!(empty.prepared_pair_tasks.capacity(), 0);
     assert_eq!(empty.prepared_pair_seen.capacity(), 0);
 
@@ -5747,12 +5747,18 @@ fn shared_semantic_kernel_budget_is_typed_lexical_and_reentrant() {
     }
 
     let outer = PreparedSemanticOperation::with_limit((), 4 * 1024);
-    let mut outer_scratch = SemanticHashScratch::<usize>::new(outer.budget.scratch());
-    outer_scratch.reserve_tasks(1, true).unwrap();
+    let mut outer_scratch = outer.budget.scratch();
+    let mut outer_tasks: Vec<OtpHashTask<usize>> = Vec::new();
+    outer_scratch
+        .reserve_vec(&mut outer_tasks, 1, true, "outer hash task")
+        .unwrap();
 
     let inner = PreparedSemanticOperation::with_limit((), 4 * 1024);
-    let mut inner_scratch = SemanticHashScratch::<usize>::new(inner.budget.scratch());
-    inner_scratch.reserve_tasks(1, true).unwrap();
+    let mut inner_scratch = inner.budget.scratch();
+    let mut inner_tasks: Vec<OtpHashTask<usize>> = Vec::new();
+    inner_scratch
+        .reserve_vec(&mut inner_tasks, 1, true, "inner hash task")
+        .unwrap();
     drop(inner_scratch);
     assert_eq!(inner.budget.live_known_payload_bytes.get(), 0);
     assert!(inner.budget.peak_known_payload_bytes.get() > 0);
@@ -5845,8 +5851,11 @@ fn store_semantic_operation_budget_covers_preparation_planners_and_retry() {
     );
 
     let outer = PreparedSemanticOperation::with_limit((), 4096);
-    let mut outer_scratch = SemanticHashScratch::<usize>::new(outer.budget.scratch());
-    outer_scratch.reserve_tasks(1, true).unwrap();
+    let mut outer_scratch = outer.budget.scratch();
+    let mut outer_tasks: Vec<OtpHashTask<usize>> = Vec::new();
+    outer_scratch
+        .reserve_vec(&mut outer_tasks, 1, true, "outer hash task")
+        .unwrap();
     let outer_live = outer.budget.live_known_payload_bytes.get();
     workspace
         .hash_root_with_operation_limit(

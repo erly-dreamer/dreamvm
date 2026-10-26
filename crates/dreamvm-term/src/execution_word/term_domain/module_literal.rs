@@ -32,6 +32,7 @@ use super::super::fragment_lifecycle::{
 use super::super::hamt_layout::{
     HamtLayoutRejection, HamtRouteLayout, HamtRouteNode, build_hamt_route_layout,
 };
+use super::super::otp_internal_hash::{OtpHashEntryRole, OtpMapHashPath};
 use super::super::persistent_map::{PersistentRoot, PortableImmediate};
 use super::super::persistent_map_store::{
     CanonicalFragmentMapSchedule, CanonicalSmall, ExactMapKeySemanticSource,
@@ -1316,6 +1317,32 @@ impl ExactMapKeySemanticSource for ActivatedModuleLiteralTermRef<'_> {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
         source.object_field_value(object, index)
+    }
+
+    fn map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<
+        Option<crate::otp_hamt::OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>>,
+        PersistentMapRejection,
+    > {
+        let ActivatedModuleLiteralTermSource::Forest(source) = &self.source else {
+            return Ok(None);
+        };
+        source.map_hash_node(object)
+    }
+
+    fn map_hash_entry_at(
+        &self,
+        map: Self::Object,
+        path: OtpMapHashPath,
+        index: usize,
+        role: OtpHashEntryRole,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        let ActivatedModuleLiteralTermSource::Forest(source) = &self.source else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        source.map_hash_entry_at(map, path, index, role)
     }
 }
 
