@@ -783,8 +783,9 @@ impl HamtFragmentDomain {
         self.sealed_structural_map(FragmentObjectShape::HamtMap, pairs, 2)
     }
 
-    fn sealed_flat_map_with_hamt_key(
+    fn sealed_flat_map_with_map_key(
         &self,
+        shape: FragmentObjectShape,
         inner: &[(i64, i64)],
         outer: &[(i64, i64)],
     ) -> (SealedUniqueFragment, Weak<()>) {
@@ -828,6 +829,24 @@ impl HamtFragmentDomain {
             })
             .collect::<Vec<_>>();
 
+        let inner_offset = if shape == FragmentObjectShape::FlatMap {
+            words.clear();
+            starts.clear();
+            starts.push(proof.fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple));
+            words.push(proof.fragment_header(ObjectKind::Tuple, inner.len() as u64).unwrap());
+            words.extend(inner.iter().map(|(key, _)| proof.fragment_small(*key).unwrap()));
+            let offset = words.len();
+            starts.push(proof.fragment_object_start(WordOffset::new(offset as u64).unwrap(), FragmentObjectShape::FlatMap));
+            words.push(proof.fragment_header(ObjectKind::FlatMap, inner.len() as u64 + 2).unwrap());
+            words.push(FragmentStorageWord::from_region_set_scalar(inner.len() as u64));
+            words.push(proof.fragment_local(FragmentReferenceKind::Boxed, segment, WordOffset::new(0).unwrap()));
+            words.extend(inner.iter().map(|(_, value)| proof.fragment_small(*value).unwrap()));
+            offset
+        } else {
+            assert_eq!(shape, FragmentObjectShape::HamtMap);
+            layout.head_offset
+        };
+
         let pair_count = outer.len() + 1;
         let keys_offset = words.len();
         starts.push(proof.fragment_object_start(
@@ -847,7 +866,7 @@ impl HamtFragmentDomain {
         words.push(proof.fragment_local(
             FragmentReferenceKind::Boxed,
             segment,
-            WordOffset::new(layout.head_offset as u64).unwrap(),
+            WordOffset::new(inner_offset as u64).unwrap(),
         ));
         let root_offset = words.len();
         starts.push(proof.fragment_object_start(

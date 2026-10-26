@@ -1354,12 +1354,15 @@ One routing producer starts from `otp_internal_hash`, replacing current
 detached Store construction, resident builders, point probes, inline equality
 and bounded lexical sessions use the same digest and stored Entry routes.
 Relocation retains routes; cross-VM decoding uses destination identities.
-Every builder publishes Flat maps through the pinned small-map limit and HAMTs
-above it, including today's large Flat-descriptor cases. Equal map-valued keys
-must hash alike. The helper's current generic Map branch emits Flat markers;
-it must instead project actual HAMT head/node/collision order in the same
-state. This is a concrete key-family conversion, not a function-call swap or
-an accounting trie. Portable `phash` algorithms keep their specified purposes.
+Native and constructed map builders publish Flat maps through the pinned
+small-map limit and HAMTs above it. Child routes precede parent key hashes.
+Selected construction advances the existing hash stream and shared route
+constructor under its work budget; synchronous construction drains the same
+route constructor. Message and Fragment copy writers consume those actual
+routes, and Direct point removal crossing the limit uses the existing Flat
+writer. Equal map-valued keys hash alike through the same continuous typed
+head, node and collision stream. Portable `phash` algorithms keep their
+specified purposes.
 
 Exact occupancy and transitions follow this runtime's actual canonical graph,
 using pinned OTP node extents and GC arithmetic. OTP hashes tagged atom table

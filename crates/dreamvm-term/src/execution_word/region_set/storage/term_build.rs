@@ -1895,7 +1895,7 @@ impl<'build> TermBuilder<'build> {
         self.push_value(TermBuildValue::Node(node))
     }
 
-    /// Stage one canonical flat map from arbitrary built key-value pairs.
+    /// Stage one canonical map from arbitrary built key-value pairs.
     ///
     /// Keys are ordered by the same exact semantic kernel as resident and
     /// persistent maps. Exact duplicates collapse with the last input value
@@ -2177,8 +2177,10 @@ impl<'build> TermBuilder<'build> {
     /// The caller must have compared the key roots under this destination's
     /// exact BEAM term order, removed duplicates with the last source value
     /// winning, and retained the complete root cohort through installation.
-    /// This narrow constructor performs no owner-free key comparison; it only
-    /// seals the already verified order into the enclosing atomic build.
+    /// This narrow small-map constructor performs no owner-free key comparison;
+    /// it seals the already verified order into the enclosing atomic build.
+    /// Larger maps use the destination's ordered HAMT installer, which retains
+    /// its owner-qualified key hashes.
     ///
     /// # Errors
     ///
@@ -2188,33 +2190,11 @@ impl<'build> TermBuilder<'build> {
         &mut self,
         pairs: &[(BuiltTerm<'build>, BuiltTerm<'build>)],
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        self.canonical_map_from_destination_ordered_roots_with_hashes(pairs, &[])
-    }
-
-    /// Stage destination-ordered pairs with their owner-qualified key hashes.
-    ///
-    /// Maps above the FlatMap limit require one hash per key, computed by the
-    /// same destination that ordered and retained these roots. Smaller maps
-    /// require an empty hash slice. All route preparation precedes publication.
-    ///
-    /// # Errors
-    /// Returns a shape, allocation or capacity rejection without publishing.
-    #[doc(hidden)]
-    pub fn canonical_map_from_destination_ordered_roots_with_hashes(
-        &mut self,
-        pairs: &[(BuiltTerm<'build>, BuiltTerm<'build>)],
-        hashes: &[u64],
-    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        let route = if pairs.len() > PERSISTENT_FLAT_MAP_LIMIT {
-            if hashes.len() != pairs.len() { return Err(RegionSetTermBuildRejection::InvalidBuiltTerm); }
-            let mut entries = Vec::new();
-            entries.try_reserve_exact(hashes.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            entries.extend(hashes.iter().map(|hash| DirectHamtBuildEntry { hash: MapKeyHash64::from_raw(*hash), key: ExecutionWord::nil(), value: ExecutionWord::nil() }));
-            Some(prepare_direct_hamt_route(&entries).map_err(map_term_build_relocation_rejection)?)
-        } else {
-            if !hashes.is_empty() { return Err(RegionSetTermBuildRejection::InvalidBuiltTerm); }
-            None
-        };
+        // Larger owner-qualified root maps use the destination's existing
+        // ordered HAMT installer, which retains key hashes and their owner.
+        if pairs.len() > PERSISTENT_FLAT_MAP_LIMIT {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
         let child_count = pairs
             .len()
             .checked_mul(2)
@@ -2239,14 +2219,11 @@ impl<'build> TermBuilder<'build> {
             .try_reserve(1)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let node = self.nodes.len();
-        self.nodes.push(match route {
-            Some(route) => TermBuildNode::HamtMap { children, route },
-            None => TermBuildNode::FlatMap { pair_count: pairs.len(), children },
-        });
+        self.nodes.push(TermBuildNode::FlatMap { pair_count: pairs.len(), children });
         self.push_value(TermBuildValue::Node(node))
     }
 
-    /// Stage one canonical flat map with strictly ordered canonical atom keys.
+    /// Stage one canonical map with strictly ordered canonical atom keys.
     ///
     /// This bounded constructor admits the atom-keyed map family needed by
     /// resident native results. Keys must be unique and already follow the

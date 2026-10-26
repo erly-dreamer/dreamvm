@@ -3673,7 +3673,8 @@ fn fragment_heap_copy_hashes_nested_raw_hamt_key_through_its_typed_nodes() {
         .map_update_hash_for_test(&outer_root)
         .unwrap();
 
-    let (fragment, probe) = fragments.sealed_flat_map_with_hamt_key(&inner, &outer);
+    for shape in [FragmentObjectShape::FlatMap, FragmentObjectShape::HamtMap] {
+    let (fragment, probe) = fragments.sealed_flat_map_with_map_key(shape, &inner, &outer);
     let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let transit = owner
         .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
@@ -3709,6 +3710,7 @@ fn fragment_heap_copy_hashes_nested_raw_hamt_key_through_its_typed_nodes() {
     assert_eq!(nested_hash, Some(expected_inner_hash));
     assert_eq!(copied_hash, expected_hash);
     success.owner.close();
+    }
 }
 
 #[test]
@@ -3747,17 +3749,7 @@ fn fragment_heap_copy_rebuilds_and_retires_ten_thousand_nested_structural_maps()
         let view = DirectMapAllocationView::at(&source, space, start)
             .unwrap()
             .expect("the nested map root is a checked direct allocation");
-        match shape {
-            FragmentObjectShape::FlatMap => assert_eq!(
-                view.kind(),
-                DirectMapAllocationKind::FlatMap { pair_count: 1 }
-            ),
-            FragmentObjectShape::HamtMap => assert!(matches!(
-                view.kind(),
-                DirectMapAllocationKind::HamtHead { map_size: 1, .. }
-            )),
-            _ => unreachable!("the structural-map cohort is exhaustive"),
-        }
+        assert_eq!(view.kind(), DirectMapAllocationKind::FlatMap { pair_count: 1 });
         assert!(!view.is_private());
 
         let descriptor = LiveB5Source::open(&success.owner).unwrap().descriptor;

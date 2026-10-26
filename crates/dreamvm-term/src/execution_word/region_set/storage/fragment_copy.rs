@@ -50,8 +50,7 @@ use crate::execution_word::persistent_map_store::{
     ModuleLiteralMapLineage, ModuleLiteralMapRepresentation, PERSISTENT_FLAT_MAP_LIMIT,
     PersistentMapRejection, PersistentMapStore, PersistentNestedStoreIdentity,
     build_module_literal_hamt_store, module_literal_fragment_persistent_root,
-    module_literal_nested_persistent_root, prepare_fragment_copy_map_route,
-    validate_fragment_copy_map_keys,
+    module_literal_nested_persistent_root, PreparedFragmentCopyMapRoutes,
 };
 use crate::execution_word::structural_fragment::{
     FragmentBigIntSign, FragmentNumericProjection, FragmentObjectShape,
@@ -2075,7 +2074,8 @@ impl FragmentCopyPlan {
                 && !source.has_joined_persistent_map(root).map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
                 && source.storage().structural_map_projection(root).map_err(FragmentHeapCopyRejection::Projection)?.pair_count() <= PERSISTENT_FLAT_MAP_LIMIT
             {
-                let prepared = prepare_fragment_copy_map_route(source, root)
+                let prepared = map_routes.as_ref().ok_or(FragmentHeapCopyRejection::InvalidReference)?
+                    .map_route(source, root)
                     .map_err(FragmentHeapCopyRejection::MapSemantics)?;
                 let source_index = earlier_layouts.map_or(0, |(_, layouts)| layouts.len());
                 let mut rows = Vec::new();
@@ -2190,7 +2190,8 @@ impl FragmentCopyPlan {
                         .map_err(FragmentHeapCopyRejection::Projection)?;
                     let pair_count = projection.pair_count();
                     if pair_count > PERSISTENT_FLAT_MAP_LIMIT {
-                        let prepared = prepare_fragment_copy_map_route(source, root)
+                        let prepared = map_routes.as_ref().ok_or(FragmentHeapCopyRejection::InvalidReference)?
+                            .map_route(source, root)
                             .map_err(FragmentHeapCopyRejection::MapSemantics)?;
                         if prepared.rows.len() != pair_count {
                             return Err(FragmentHeapCopyRejection::InvalidReference);
@@ -4110,10 +4111,8 @@ impl FragmentCopyPlan {
                 validation_roots.push(root);
             }
             if !validation_roots.is_empty() {
-                *map_routes = Some(
-                    PreparedFragmentCopyMapRoutes::prepare(source, &validation_roots)
-                        .map_err(FragmentHeapCopyRejection::MapSemantics)?,
-                );
+                *map_routes = Some(PreparedFragmentCopyMapRoutes::prepare(source, &validation_roots)
+                    .map_err(FragmentHeapCopyRejection::MapSemantics)?);
             }
         }
 

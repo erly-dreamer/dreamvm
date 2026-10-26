@@ -3545,3 +3545,60 @@ fn stopped_direct_hamt_growth_retries_and_preserves_process_and_literal_subtrees
         }
     }
 }
+
+#[test]
+fn direct_map_remove_downgrades_33_to_flat_32_and_preserves_refused_source() {
+    let domain = Domain::new();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut pairs = Vec::new();
+        for key in 0..33 { pairs.push((builder.small(key)?, builder.small(key * 2)?)); }
+        let map = builder.canonical_map(&pairs, CanonicalMapBuildBudget::new(64, 4096, usize::MAX, 1 << 20))?;
+        builder.select_result(map)
+    }).unwrap().prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    ).unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let source = owner.install_prepared_term_build(&domain.lease, Box::new([]),
+        RegionSetFragmentInstallVHeapBase::default(), plan).unwrap().exported_root;
+    let key = ExecutionWord::small(16).unwrap();
+    let hash = persistent_store(&domain).map_update_hash_for_test(&persistent_small(16)).unwrap();
+    let candidate = {
+        let live = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        let (root, size) = owner.map_update_direct_hamt_shape(source).unwrap().unwrap();
+        assert_eq!(size, 33);
+        let route = direct_hamt_point_route_from_node(&live, root, MapKeyHash64::from_raw(hash)).unwrap();
+        (0..route.candidate_count()).find(|candidate| route.candidate_key(&live, *candidate).unwrap() == key).unwrap()
+    };
+    let receipt = owner.prepare_map_remove_point_receipt(&domain.lease, 1700, 1, source, 2, key,
+        hash, PreparedMapUpdatePointRoute::DirectHamtRemove { candidate, pair_count: 33 }).unwrap();
+    let before = owner_projection_state(&owner);
+    let failure = match owner.install_prepared_map_update_point_with_fault(&domain.lease, 1700,
+        vec![source, source, key].into_boxed_slice(), receipt, RelocationFaultPoint::BeforeSwap) {
+        Err(failure) => failure, Ok(_) => panic!("the prepublication fault must refuse"),
+    };
+    assert_eq!(owner_projection_state(&owner), before);
+    assert_eq!(failure.existing_roots.as_ref(), &[source, source, key]);
+    let commit = owner.install_prepared_map_update_point(&domain.lease, 1700,
+        failure.existing_roots, failure.receipt).unwrap();
+    let RegionSetMapUpdatePointCommit::Changed { rewritten_existing_roots: roots, .. } = commit else { panic!("a present removal changes the map"); };
+    assert_eq!(owner.map_update_direct_hamt_shape(roots[0]).unwrap().unwrap().1, 33);
+    {
+        let live = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        let DecodedExecutionWord::Direct(reference) = roots[1].decode().unwrap() else { panic!("a direct Flat output retains a direct word"); };
+        let (space, start, _) = live.direct_coordinate(reference, RelocationWordLocation::Root(0)).unwrap();
+        assert_eq!(DirectMapAllocationView::at(&live, space, start).unwrap().unwrap().kind(),
+            DirectMapAllocationKind::FlatMap { pair_count: 32 });
+    }
+    let expected = PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(Arc::new(
+        PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), (0..33).filter(|key| *key != 16)
+            .map(|key| (persistent_small(key), persistent_small(key * 2))).collect()).unwrap(),
+    )));
+    let expected_hash = persistent_store(&domain).map_update_hash_for_test(&expected).unwrap();
+    assert_eq!(owner.with_owner_term_ref(roots[1], |term| term.exact_hash().unwrap()).unwrap(), expected_hash);
+    let detached = owner.detach_fragment_root_batch(&domain.lease, &[roots[1]]).unwrap();
+    let actual = PersistentRoot::from_fragment_group(detached.fragment.into_shared().unwrap().publish_roots().unwrap(), 0).unwrap();
+    let table = PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), vec![(expected, persistent_small(77))]).unwrap();
+    assert_eq!(table.lookup_root(&actual).unwrap().unwrap().as_inline().unwrap().as_small(), Some(77));
+    owner.close();
+}

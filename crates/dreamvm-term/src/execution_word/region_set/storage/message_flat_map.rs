@@ -16,11 +16,20 @@ pub(super) fn expand_flat_map(
 ) -> Result<Option<TermBuildNode>, RegionSetTermBuildRejection> {
     let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
     let mut children = BuildVec::new_in(allocator.clone());
+    let mut entries = Vec::new();
     let mut visit_error = None;
     let pair_count = reader
         .with_term_ref(word, |term| {
+            let large = matches!(term.class(), Ok(LexicalTermClass::Map { pairs }) if pairs > PERSISTENT_FLAT_MAP_LIMIT);
             term.visit_map_entries(|key, value| {
                 let pair = (|| {
+                    if large {
+                        entries.try_reserve(1).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        entries.push(DirectHamtBuildEntry {
+                            hash: MapKeyHash64::from_raw(key.exact_hash().map_err(|_| invalid())?),
+                            key: ExecutionWord::nil(), value: ExecutionWord::nil(),
+                        });
+                    }
                     let key = super::direct_copy::push_message_copy_child(
                         key.execution_word(),
                         reuse_literal,
@@ -62,9 +71,13 @@ pub(super) fn expand_flat_map(
     if children.len() != expected_children {
         return Err(invalid());
     }
-    Ok(Some(TermBuildNode::FlatMap {
-        pair_count,
-        children: finish_exact_build_box(children, expected_children)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+    let children = finish_exact_build_box(children, expected_children)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    Ok(Some(if pair_count > PERSISTENT_FLAT_MAP_LIMIT {
+        if entries.len() != pair_count { return Err(invalid()); }
+        let route = prepare_direct_hamt_route(&entries).map_err(map_term_build_relocation_rejection)?;
+        TermBuildNode::HamtMap { children, route }
+    } else {
+        TermBuildNode::FlatMap { pair_count, children }
     }))
 }

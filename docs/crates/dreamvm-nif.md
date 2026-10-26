@@ -34,7 +34,9 @@ to read a process heap outside its destination scope.
 - `ConvError` reports a typed expected/observed shape mismatch without a
   public kind or nested path API. `Bytes` is a BEAM binary and `Vec<T>` is a
   proper list. Native `ByteList` and `IoData` wrappers are not implemented.
-- Generic `HashMap<K, V, S>` values use the canonical map builder. Decoding
+- Generic `HashMap<K, V, S>` values use the canonical map builder. Small maps
+  publish Flat storage; larger maps publish a HAMT whose key routes also apply
+  when the result is nested inside another map key. Decoding
   retains partial keys, values, and output across bounded child steps and
   fallible storage admission. Derived named structs scan atom keys once in
   input order and skip unknown values without decoding their descendants.

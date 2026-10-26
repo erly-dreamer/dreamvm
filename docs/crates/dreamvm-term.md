@@ -92,8 +92,13 @@ accounting and source retirement.
 Prepared plans and resumable workspaces retain exact sources, local root
 ordinals, charged progress, immutable backing and allocation origins through
 retry. Selected ETF build sessions also retain partial construction and map
-ordering across bounded advances; exact duplicate keys select the last input
-value. A session allocation rejection discards partial construction while the
+ordering, per-key hash events and shared route placement across bounded
+advances; exact duplicate keys select the last input value. Maps above the
+small-map limit retain their actual output HAMT route before any parent key
+hash or destination sizing. Fitting and replacement writers retain its public
+head and private start roles. Direct removal crossing the small-map boundary
+uses the existing Flat writer and leaves the original map usable. A session
+allocation rejection discards partial construction while the
 codec retains its original retry recipe. Builders do not publish values by
 themselves.
 

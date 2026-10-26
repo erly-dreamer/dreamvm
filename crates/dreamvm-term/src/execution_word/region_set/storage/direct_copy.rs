@@ -260,6 +260,8 @@ pub(super) fn push_message_copy_child(
 
 fn expand_direct_map(
     source: &LiveB5Source<'_>,
+    reader: &RegionSetTermReadLoan<'_>,
+    word: ExecutionWord,
     space: DirectSpace,
     start: usize,
     reuse_literal: bool,
@@ -282,6 +284,9 @@ fn expand_direct_map(
         | DirectMapAllocationKind::Leaf
         | DirectMapAllocationKind::Collision { .. } => return Ok(None),
     };
+    if pair_count > PERSISTENT_FLAT_MAP_LIMIT {
+        return super::message_flat_map::expand_flat_map(reader, word, allocator, values, work, reuse_literal);
+    }
     let child_count = pair_count
         .checked_mul(2)
         .ok_or(RegionSetTermBuildRejection::Capacity)?;
@@ -892,6 +897,7 @@ fn expand_message_graph(
     let mut nodes: BuildVec<TermBuildNode> = BuildVec::new_in(allocator.clone());
     let mut placements = BuildVec::new_in(allocator.clone());
     let mut starts = BuildVec::new_in(allocator.clone());
+    let mut private_starts = BuildVec::new_in(allocator.clone());
     let mut outputs = BuildVec::new_in(allocator.clone());
     let mut work: BuildVec<(ExecutionWord, usize, bool)> = BuildVec::new_in(allocator.clone());
     // A literal-origin graph keeps its shared literal aliasing on the detached
@@ -955,6 +961,8 @@ fn expand_message_graph(
                     }
                     let Some(node) = expand_direct_map(
                         source,
+                        reader,
+                        word,
                         space,
                         index,
                         reuse_literal,
@@ -1218,6 +1226,17 @@ fn expand_message_graph(
         allocation_words = allocation_words
             .checked_add(node.allocation_words()?)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if let TermBuildNode::HamtMap { route, .. } = &node {
+            let base = starts.len();
+            starts.try_reserve(route.physical_words()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            starts.resize(base + route.physical_words(), DirectStartShape::Interior);
+            private_starts.try_reserve(route.starts().len() - 1).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for start in route.starts() {
+                let offset = base.checked_add(start.offset).ok_or(RegionSetTermBuildRejection::Capacity)?;
+                starts[offset] = if start.shape == FragmentObjectShape::Cons { DirectStartShape::Cons } else { DirectStartShape::Boxed };
+                if start.private { private_starts.push(offset); }
+            }
+        } else {
         for (shape, words) in node.selected_seal_direct_shapes()? {
             if words == 0 {
                 continue;
@@ -1227,6 +1246,7 @@ fn expand_message_graph(
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
             starts.push(shape);
             starts.extend(core::iter::repeat_n(DirectStartShape::Interior, words - 1));
+        }
         }
         reserve_one(&mut nodes)?;
         reserve_one(&mut placements)?;
@@ -1252,7 +1272,7 @@ fn expand_message_graph(
         root,
         node_placements: finish_message_array(placements)?,
         direct_starts: finish_message_array(starts)?,
-        direct_private_starts: BuildVec::new_in(allocator.clone()).into_boxed_slice(),
+        direct_private_starts: finish_message_array(private_starts)?,
         direct_words,
         allocation_words,
         cold_descriptors,
@@ -2209,17 +2229,7 @@ impl RegionSetOwner {
             };
             (plan, existing_roots, target_descriptor)
         };
-        // Expansion visits every copied occurrence. Its allocation receipt is
-        // the copied size except for a large flat descriptor: OTP copies that
-        // map under canonical HAMT routes, which only the borrowed observer
-        // can count from the original key graph.
-        let words = if plan.nodes.iter().any(
-            |node| matches!(node, TermBuildNode::FlatMap { pair_count, .. } if *pair_count > 32),
-        ) {
-            flat_words()?
-        } else {
-            plan.allocation_words
-        };
+        let words = plan.allocation_words;
         let cold_len = target_descriptor
             .cold_len
             .checked_add(plan.cold_descriptors)
