@@ -5,6 +5,7 @@
 use super::map_allocation::{direct_hamt_child, direct_hamt_leaf_pair, node_kind};
 use super::*;
 use crate::execution_word::fragment_lifecycle::JoinedFragmentLocalMagicIdentityRejection;
+use crate::execution_word::otp_internal_hash::{OtpHashEntryRole, OtpMapHashPath};
 use crate::execution_word::persistent_map_store::{ResidentMapHashChild, ResidentMapHashNode};
 use crate::execution_word::structural_fragment::FragmentNumericProjection;
 use crate::otp_hamt::OtpHamtHashNodeTag;
@@ -2332,6 +2333,49 @@ impl<'source> ExactMapKeySemanticSource for SocketMessageSource<'source> {
                 socket_persistent_native_field(object, index)
             }
         }
+    }
+
+    fn map_hash_node(
+        &self,
+        object: Self::Object,
+    ) -> Result<
+        Option<crate::otp_hamt::OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>>,
+        PersistentMapRejection,
+    > {
+        let SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) = object else {
+            return Ok(None);
+        };
+        Ok(store.semantic_hash_root_node())
+    }
+
+    fn map_hash_entry_at(
+        &self,
+        map: Self::Object,
+        path: OtpMapHashPath,
+        index: usize,
+        role: OtpHashEntryRole,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        let SocketMessageObject::Persistent(SocketPersistentObject::Map(store)) = map else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let node = path.resolve(
+            store
+                .semantic_hash_root_node()
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+        )?;
+        let Some(crate::otp_hamt::OtpHamtHashChild::Entry(entry)) = node.child(index) else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        let root = match role {
+            OtpHashEntryRole::Key => entry.key(),
+            OtpHashEntryRole::Value => entry.value(),
+        };
+        Ok(match socket_persistent_root_value(root)? {
+            SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+            SemanticValue::Object(object) => {
+                SemanticValue::Object(SocketMessageObject::Persistent(object))
+            }
+        })
     }
 
     fn resident_map_hash_node(

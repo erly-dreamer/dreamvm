@@ -58,6 +58,10 @@ use super::fragment_lifecycle::{
     LocalFragmentBuilding, ModuleLiteralInternalRootRejection, OwnedTerm,
     OwnedTermPublicationRejection, OwnedTermStorage, RootResolutionRejection,
 };
+use super::otp_internal_hash::{
+    OtpHashEntryRole, OtpHashReport, OtpHashTask, OtpHashVisit, OtpMapHashPath,
+    otp_internal_hash_with_workspace,
+};
 use super::persistent_map::{
     PersistentFragmentSemanticEdge, PersistentFragmentSemanticWeakEdge, PersistentMapPairRoot,
     PersistentRoot, PersistentRootProjection, PortableImmediate,
@@ -365,7 +369,7 @@ where
     Ok(())
 }
 
-fn reserve_semantic_vec_with_budget<T>(
+pub(super) fn reserve_semantic_vec_with_budget<T>(
     values: &mut Vec<T>,
     additional: usize,
     exact: bool,
@@ -378,7 +382,7 @@ fn reserve_semantic_vec_with_budget<T>(
     }
 }
 
-fn reserve_semantic_table_with_budget<K, V, S>(
+pub(super) fn reserve_semantic_table_with_budget<K, V, S>(
     table: &mut HashMap<K, V, S>,
     additional: usize,
     stage: &'static str,
@@ -2479,6 +2483,26 @@ pub(super) trait ExactMapKeySemanticSource {
         _root: &'borrow PersistentRoot,
     ) -> Result<SemanticValue<'borrow, Self::Object>, PersistentMapRejection> {
         Err(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    fn map_hash_entry_at(
+        &self,
+        map: Self::Object,
+        path: OtpMapHashPath,
+        index: usize,
+        role: OtpHashEntryRole,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        let root = self
+            .map_hash_node(map)?
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let node = path.resolve(root)?;
+        let Some(crate::otp_hamt::OtpHamtHashChild::Entry(entry)) = node.child(index) else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        self.map_hash_entry_value(match role {
+            OtpHashEntryRole::Key => entry.key(),
+            OtpHashEntryRole::Value => entry.value(),
+        })
     }
 
     fn object_field_magic_resource(
@@ -5470,99 +5494,21 @@ pub(super) fn hash_scalar(
     Ok(hasher.finish())
 }
 
-#[derive(Clone, Copy)]
-enum HashMemo {
-    Visiting,
-    Done(u64),
-}
-
-enum HashTask<Object> {
-    Object(Object),
-    Digest(u64),
-    Field {
-        object: Object,
-        index: usize,
-    },
-    Finish {
-        object: Object,
-        header: SemanticHashHeader,
-        arity: usize,
-    },
-}
-
-struct SemanticHashScratch<'budget, Object> {
-    tasks: Vec<HashTask<Object>>,
-    digests: Vec<u64>,
-    memo: HashMap<Object, HashMemo>,
-    budget: SemanticWorkspaceScratchBudget<'budget>,
-}
-
-impl<'budget, Object> SemanticHashScratch<'budget, Object>
-where
-    Object: Copy + Eq + Hash,
-{
-    fn new(budget: SemanticWorkspaceScratchBudget<'budget>) -> Self {
-        Self {
-            tasks: Vec::new(),
-            digests: Vec::new(),
-            memo: HashMap::new(),
-            budget,
-        }
-    }
-
-    fn reserve_tasks(
-        &mut self,
-        additional: usize,
-        exact: bool,
-    ) -> Result<(), PersistentMapRejection> {
-        self.budget.reserve_vec(
-            &mut self.tasks,
-            additional,
-            exact,
-            "exact semantic hash tasks",
-        )
-    }
-
-    fn reserve_digests(&mut self, additional: usize) -> Result<(), PersistentMapRejection> {
-        self.budget.reserve_vec(
-            &mut self.digests,
-            additional,
-            true,
-            "exact semantic hash digests",
-        )
-    }
-
-    fn reserve_memo(&mut self, additional: usize) -> Result<(), PersistentMapRejection> {
-        self.budget
-            .reserve_table(&mut self.memo, additional, "exact semantic hash memo")
-    }
-}
-
-fn record_hash_scratch<Object>(
-    work: &mut SemanticWork,
-    tasks: &Vec<HashTask<Object>>,
-    task_peak_len: usize,
-    digests: &Vec<u64>,
-    digest_peak_len: usize,
-    memo: &HashMap<Object, HashMemo>,
-    memo_peak_len: usize,
-) -> Result<(), PersistentMapRejection> {
-    work.task_peak_len = usize_u64(task_peak_len)?;
-    work.task_capacity = usize_u64(tasks.capacity())?;
-    work.digest_peak_len = usize_u64(digest_peak_len)?;
-    work.digest_capacity = usize_u64(digests.capacity())?;
-    work.memo_peak_len = usize_u64(memo_peak_len)?;
-    work.memo_capacity = usize_u64(memo.capacity())?;
-    let task_bytes = payload_bytes(tasks.capacity(), size_of::<HashTask<Object>>())?;
-    let digest_bytes = payload_bytes(digests.capacity(), size_of::<u64>())?;
-    let memo_bytes = payload_bytes(memo.capacity(), size_of::<(Object, HashMemo)>())?;
-    work.scratch_peak_known_payload_bytes = task_bytes
-        .checked_add(digest_bytes)
-        .and_then(|bytes| bytes.checked_add(memo_bytes))
-        .ok_or(PersistentMapRejection::CounterOverflow)?;
-    work.hash_table_bucket_layout_unavailable = true;
-    work.allocator_header_bytes_unavailable = true;
-    Ok(())
+fn otp_hash_work(report: OtpHashReport) -> Result<SemanticWork, PersistentMapRejection> {
+    Ok(SemanticWork {
+        object_visits: usize_u64(report.unique_objects)?,
+        field_visits: report.field_visits,
+        mixer_finishes: 1,
+        maximum_object_arity: usize_u64(report.maximum_object_arity)?,
+        task_peak_len: usize_u64(report.task_peak_len)?,
+        task_capacity: usize_u64(report.task_capacity)?,
+        memo_peak_len: usize_u64(report.unique_objects)?,
+        memo_capacity: usize_u64(report.visit_capacity)?,
+        scratch_peak_known_payload_bytes: usize_u64(report.known_payload_bytes)?,
+        hash_table_bucket_layout_unavailable: true,
+        allocator_header_bytes_unavailable: true,
+        ..SemanticWork::default()
+    })
 }
 
 enum EqualityTask<'left, 'right, LeftObject, RightObject> {
@@ -5642,7 +5588,7 @@ where
 }
 
 pub(in crate::execution_word) fn exact_semantic_value_hash_using_budget<'source, Source>(
-    routing: &FixedMapKeyState,
+    _routing: &FixedMapKeyState,
     source: &'source Source,
     root: SemanticValue<'source, Source::Object>,
     budget: &SemanticWorkspaceBudget,
@@ -5650,142 +5596,18 @@ pub(in crate::execution_word) fn exact_semantic_value_hash_using_budget<'source,
 where
     Source: ExactMapKeySemanticSource,
 {
-    let mut work = SemanticWork::default();
-    let SemanticValue::Object(root) = root else {
-        let SemanticValue::Scalar(scalar) = root else {
-            unreachable!()
-        };
-        return Ok((hash_scalar(routing, &scalar, &mut work)?, work));
-    };
-    let mut scratch = SemanticHashScratch::<Source::Object>::new(budget.scratch());
-    scratch.reserve_tasks(1, true)?;
-    scratch.tasks.push(HashTask::Object(root));
-    let mut task_peak_len = scratch.tasks.len();
-    let mut digest_peak_len = 0;
-    let mut memo_peak_len = 0;
-
-    while let Some(task) = scratch.tasks.pop() {
-        match task {
-            HashTask::Object(object) => {
-                match scratch.memo.get(&object).copied() {
-                    Some(HashMemo::Visiting) => {
-                        return Err(PersistentMapRejection::CyclicFragmentGraph);
-                    }
-                    Some(HashMemo::Done(digest)) => {
-                        scratch.reserve_digests(1)?;
-                        scratch.digests.push(digest);
-                        continue;
-                    }
-                    None => {}
-                }
-                scratch.reserve_memo(1)?;
-                scratch.memo.insert(object, HashMemo::Visiting);
-                let object_header = source.object_header(object)?;
-                let arity = object_header.value_count();
-                work.maximum_object_arity = work.maximum_object_arity.max(usize_u64(arity)?);
-                let header = hash_object_header(routing, source, object, object_header, &mut work)?;
-                work.object_visits = work
-                    .object_visits
-                    .checked_add(1)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?;
-                work.field_visits = work
-                    .field_visits
-                    .checked_add(
-                        u64::try_from(arity)
-                            .map_err(|_| PersistentMapRejection::CounterOverflow)?,
-                    )
-                    .ok_or(PersistentMapRejection::CounterOverflow)?;
-                scratch.reserve_tasks(
-                    arity
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?,
-                    false,
-                )?;
-                scratch.tasks.push(HashTask::Finish {
-                    object,
-                    header,
-                    arity,
-                });
-                match object_header {
-                    SemanticObjectHeader::Map { pair_count, .. } => {
-                        if !source.visit_map_pairs(object, pair_count, &mut |_, key, value| {
-                            for value in [value, key] {
-                                let task = match value {
-                                    SemanticValue::Scalar(scalar) => {
-                                        HashTask::Digest(hash_scalar(routing, &scalar, &mut work)?)
-                                    }
-                                    SemanticValue::Object(object) => HashTask::Object(object),
-                                };
-                                scratch.tasks.push(task);
-                            }
-                            Ok(true)
-                        })? {
-                            return Err(PersistentMapRejection::InvalidFragmentProjection);
-                        }
-                    }
-                    _ => scratch.tasks.extend(
-                        (0..arity)
-                            .rev()
-                            .map(|index| HashTask::Field { object, index }),
-                    ),
-                }
-            }
-            HashTask::Digest(digest) => {
-                scratch.reserve_digests(1)?;
-                scratch.digests.push(digest);
-            }
-            HashTask::Field { object, index } => match source.object_field_value(object, index)? {
-                SemanticValue::Scalar(scalar) => {
-                    scratch.reserve_digests(1)?;
-                    scratch
-                        .digests
-                        .push(hash_scalar(routing, &scalar, &mut work)?);
-                }
-                SemanticValue::Object(object) => {
-                    scratch.reserve_tasks(1, true)?;
-                    scratch.tasks.push(HashTask::Object(object));
-                }
-            },
-            HashTask::Finish {
-                object,
-                header,
-                arity,
-            } => {
-                let first = scratch
-                    .digests
-                    .len()
-                    .checked_sub(arity)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                let digest = finish_semantic_object_hash(
-                    routing,
-                    header,
-                    &scratch.digests[first..],
-                    &mut work,
-                )?;
-                scratch.digests.truncate(first);
-                scratch.memo.insert(object, HashMemo::Done(digest));
-                scratch.reserve_digests(1)?;
-                scratch.digests.push(digest);
-            }
-        }
-        task_peak_len = task_peak_len.max(scratch.tasks.len());
-        digest_peak_len = digest_peak_len.max(scratch.digests.len());
-        memo_peak_len = memo_peak_len.max(scratch.memo.len());
-    }
-
-    if scratch.digests.len() != 1 {
-        return Err(PersistentMapRejection::InvalidFragmentProjection);
-    }
-    record_hash_scratch(
-        &mut work,
-        &scratch.tasks,
-        task_peak_len,
-        &scratch.digests,
-        digest_peak_len,
-        &scratch.memo,
-        memo_peak_len,
+    let _scratch_charge = budget.scratch();
+    let mut tasks = Vec::new();
+    let mut visited = HashMap::new();
+    let (hash, report) = otp_internal_hash_with_workspace(
+        source,
+        root,
+        &mut tasks,
+        &mut visited,
+        true,
+        Some(budget),
     )?;
-    Ok((scratch.digests[0], work))
+    Ok((hash, otp_hash_work(report)?))
 }
 
 pub(in crate::execution_word) fn semantic_hash_prepared_operation<Source>(
@@ -7358,9 +7180,8 @@ fn checked_fragment_schedule_report_totals(
 }
 
 struct PersistentSemanticWorkspace {
-    prepared_hash_tasks: Vec<HashTask<PreparedSemanticObject>>,
-    prepared_hash_digests: Vec<u64>,
-    prepared_hash_memo: SemanticTable<PreparedSemanticObject, HashMemo>,
+    prepared_hash_tasks: Vec<OtpHashTask<PreparedSemanticObject>>,
+    prepared_hash_visits: SemanticTable<PreparedSemanticObject, OtpHashVisit>,
     prepared_pair_tasks: Vec<PreparedPairTask>,
     prepared_pair_seen:
         SemanticTable<(PreparedSemanticObject, PreparedSemanticObject), EqualityVisit>,
@@ -7428,8 +7249,7 @@ impl Default for PersistentSemanticWorkspace {
     fn default() -> Self {
         Self {
             prepared_hash_tasks: Vec::new(),
-            prepared_hash_digests: Vec::new(),
-            prepared_hash_memo: SemanticTable::default(),
+            prepared_hash_visits: SemanticTable::default(),
             prepared_pair_tasks: Vec::new(),
             prepared_pair_seen: SemanticTable::default(),
             fragment_edges: Vec::new(),
@@ -10083,12 +9903,11 @@ impl PersistentSemanticWorkspace {
         for (capacity, element_bytes) in [
             (
                 self.prepared_hash_tasks.capacity(),
-                size_of::<HashTask<PreparedSemanticObject>>(),
+                size_of::<OtpHashTask<PreparedSemanticObject>>(),
             ),
-            (self.prepared_hash_digests.capacity(), size_of::<u64>()),
             (
-                self.prepared_hash_memo.capacity(),
-                size_of::<(PreparedSemanticObject, HashMemo)>(),
+                self.prepared_hash_visits.capacity(),
+                size_of::<(PreparedSemanticObject, OtpHashVisit)>(),
             ),
             (
                 self.prepared_pair_tasks.capacity(),
@@ -10316,8 +10135,7 @@ impl PersistentSemanticWorkspace {
         configured_known_payload_bytes: usize,
     ) -> Result<(), PersistentMapRejection> {
         if !self.prepared_hash_tasks.is_empty()
-            || !self.prepared_hash_digests.is_empty()
-            || !self.prepared_hash_memo.is_empty()
+            || !self.prepared_hash_visits.is_empty()
             || !self.prepared_pair_tasks.is_empty()
             || !self.prepared_pair_seen.is_empty()
             || !self.fragment_edges.is_empty()
@@ -11216,209 +11034,20 @@ impl PersistentSemanticWorkspace {
     }
 
     fn run_prepared_hash(
-        routing: &FixedMapKeyState,
         source: &PreparedSemanticSource<'_>,
-        tasks: &mut Vec<HashTask<PreparedSemanticObject>>,
-        digests: &mut Vec<u64>,
-        memo: &mut SemanticTable<PreparedSemanticObject, HashMemo>,
+        tasks: &mut Vec<OtpHashTask<PreparedSemanticObject>>,
+        visited: &mut SemanticTable<PreparedSemanticObject, OtpHashVisit>,
         allow_growth: bool,
     ) -> Result<(u64, SemanticWork), PersistentMapRejection> {
-        tasks.clear();
-        digests.clear();
-        memo.clear();
-        let root = source.root_value()?;
-        let SemanticValue::Object(root) = root else {
-            let SemanticValue::Scalar(scalar) = root else {
-                unreachable!()
-            };
-            let mut work = SemanticWork::default();
-            return Ok((hash_scalar(routing, &scalar, &mut work)?, work));
-        };
-        Self::reserve_vec(tasks, 1, allow_growth, "prepared semantic hash tasks", None)?;
-        tasks.push(HashTask::Object(root));
-        let mut work = SemanticWork::default();
-        let mut task_peak = 1_usize;
-        let mut digest_peak = 0_usize;
-        let mut memo_peak = 0_usize;
-        while let Some(task) = tasks.pop() {
-            match task {
-                HashTask::Object(object) => {
-                    match memo.get(&object).copied() {
-                        Some(HashMemo::Visiting) => {
-                            return Err(match object {
-                                PreparedSemanticObject::Map(SemanticMapLocation::Store(_)) => {
-                                    PersistentMapRejection::CyclicNestedMapGraph
-                                }
-                                _ => PersistentMapRejection::CyclicFragmentGraph,
-                            });
-                        }
-                        Some(HashMemo::Done(digest)) => {
-                            Self::reserve_vec(
-                                digests,
-                                1,
-                                allow_growth,
-                                "prepared semantic hash digests",
-                                None,
-                            )?;
-                            digests.push(digest);
-                            continue;
-                        }
-                        None => {}
-                    }
-                    Self::reserve_table(
-                        memo,
-                        1,
-                        allow_growth,
-                        "prepared semantic hash memo",
-                        None,
-                    )?;
-                    memo.insert(object, HashMemo::Visiting);
-                    let object_header = source.object_header(object)?;
-                    let arity = object_header.value_count();
-                    work.maximum_object_arity = work.maximum_object_arity.max(usize_u64(arity)?);
-                    let header =
-                        hash_object_header(routing, source, object, object_header, &mut work)?;
-                    Self::reserve_vec(
-                        tasks,
-                        arity
-                            .checked_add(1)
-                            .ok_or(PersistentMapRejection::CounterOverflow)?,
-                        allow_growth,
-                        "prepared semantic hash tasks",
-                        None,
-                    )?;
-                    tasks.push(HashTask::Finish {
-                        object,
-                        header,
-                        arity,
-                    });
-                    match object_header {
-                        SemanticObjectHeader::Map { pair_count, .. } => {
-                            if !source.visit_map_pairs(
-                                object,
-                                pair_count,
-                                &mut |_, key, value| {
-                                    for value in [value, key] {
-                                        let task = match value {
-                                            SemanticValue::Scalar(scalar) => HashTask::Digest(
-                                                hash_scalar(routing, &scalar, &mut work)?,
-                                            ),
-                                            SemanticValue::Object(object) => {
-                                                HashTask::Object(object)
-                                            }
-                                        };
-                                        tasks.push(task);
-                                    }
-                                    Ok(true)
-                                },
-                            )? {
-                                return Err(PersistentMapRejection::InvalidFragmentProjection);
-                            }
-                        }
-                        _ => {
-                            for index in (0..arity).rev() {
-                                tasks.push(HashTask::Field { object, index });
-                            }
-                        }
-                    }
-                    work.object_visits = work
-                        .object_visits
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    work.field_visits = work
-                        .field_visits
-                        .checked_add(usize_u64(arity)?)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                }
-                HashTask::Digest(digest) => {
-                    Self::reserve_vec(
-                        digests,
-                        1,
-                        allow_growth,
-                        "prepared semantic hash digests",
-                        None,
-                    )?;
-                    digests.push(digest);
-                }
-                HashTask::Field { object, index } => {
-                    match source.object_field_value(object, index)? {
-                        SemanticValue::Scalar(scalar) => {
-                            let digest = hash_scalar(routing, &scalar, &mut work)?;
-                            Self::reserve_vec(
-                                digests,
-                                1,
-                                allow_growth,
-                                "prepared semantic hash digests",
-                                None,
-                            )?;
-                            digests.push(digest);
-                        }
-                        SemanticValue::Object(object) => {
-                            Self::reserve_vec(
-                                tasks,
-                                1,
-                                allow_growth,
-                                "prepared semantic hash tasks",
-                                None,
-                            )?;
-                            tasks.push(HashTask::Object(object));
-                        }
-                    }
-                }
-                HashTask::Finish {
-                    object,
-                    header,
-                    arity,
-                } => {
-                    let first = digests
-                        .len()
-                        .checked_sub(arity)
-                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                    let digest =
-                        finish_semantic_object_hash(routing, header, &digests[first..], &mut work)?;
-                    digests.truncate(first);
-                    Self::reserve_vec(
-                        digests,
-                        1,
-                        allow_growth,
-                        "prepared semantic hash digests",
-                        None,
-                    )?;
-                    digests.push(digest);
-                    memo.insert(object, HashMemo::Done(digest));
-                }
-            }
-            task_peak = task_peak.max(tasks.len());
-            digest_peak = digest_peak.max(digests.len());
-            memo_peak = memo_peak.max(memo.len());
-        }
-        if digests.len() != 1 {
-            return Err(PersistentMapRejection::InvalidFragmentProjection);
-        }
-        work.task_peak_len = usize_u64(task_peak)?;
-        work.task_capacity = usize_u64(tasks.capacity())?;
-        work.digest_peak_len = usize_u64(digest_peak)?;
-        work.digest_capacity = usize_u64(digests.capacity())?;
-        work.memo_peak_len = usize_u64(memo_peak)?;
-        work.memo_capacity = usize_u64(memo.capacity())?;
-        work.scratch_peak_known_payload_bytes = payload_bytes(
-            tasks.capacity(),
-            size_of::<HashTask<PreparedSemanticObject>>(),
-        )?
-        .checked_add(payload_bytes(digests.capacity(), size_of::<u64>())?)
-        .and_then(|bytes| {
-            bytes.checked_add(
-                payload_bytes(
-                    memo.capacity(),
-                    size_of::<(PreparedSemanticObject, HashMemo)>(),
-                )
-                .ok()?,
-            )
-        })
-        .ok_or(PersistentMapRejection::CounterOverflow)?;
-        work.hash_table_bucket_layout_unavailable = true;
-        work.allocator_header_bytes_unavailable = true;
-        Ok((digests[0], work))
+        let (hash, report) = otp_internal_hash_with_workspace(
+            source,
+            source.root_value()?,
+            tasks,
+            visited,
+            allow_growth,
+            None,
+        )?;
+        Ok((hash, otp_hash_work(report)?))
     }
 
     fn run_prepared_compare(
@@ -11604,30 +11233,20 @@ impl PersistentSemanticWorkspace {
 
     fn hash_root_inner(
         &mut self,
-        routing: &FixedMapKeyState,
+        _routing: &FixedMapKeyState,
         root: &PersistentRoot,
     ) -> Result<(u64, SemanticRootSignature), PersistentMapRejection> {
         self.prepare_nested_maps(&[root], None)?;
         let mut tasks = std::mem::take(&mut self.prepared_hash_tasks);
-        let mut digests = std::mem::take(&mut self.prepared_hash_digests);
-        let mut memo = std::mem::take(&mut self.prepared_hash_memo);
+        let mut visited = std::mem::take(&mut self.prepared_hash_visits);
         let result = (|| {
             let source = self.prepared_source(root)?;
-            Self::run_prepared_hash(
-                routing,
-                &source,
-                &mut tasks,
-                &mut digests,
-                &mut memo,
-                self.allow_growth,
-            )
+            Self::run_prepared_hash(&source, &mut tasks, &mut visited, self.allow_growth)
         })();
         tasks.clear();
-        digests.clear();
-        memo.clear();
+        visited.clear();
         self.prepared_hash_tasks = tasks;
-        self.prepared_hash_digests = digests;
-        self.prepared_hash_memo = memo;
+        self.prepared_hash_visits = visited;
         let (hash, work) = result?;
         let signature = SemanticRootSignature {
             object_count: usize::try_from(work.memo_peak_len)
@@ -18349,6 +17968,14 @@ const _: () = {
 };
 
 impl PersistentMapStore {
+    pub(in crate::execution_word) fn semantic_hash_root_node(
+        &self,
+    ) -> Option<OtpHamtHashNode<'_, PersistentRoot, PersistentRoot>> {
+        (self.map.len() > PERSISTENT_FLAT_MAP_LIMIT)
+            .then(|| self.map.hash_root_node())
+            .flatten()
+    }
+
     /// Count the copied shell of this map plus the pairs of `additional`:
     /// OTP's flat head and keys tuple up to 32 pairs, trie nodes beyond.
     pub(super) fn flat_copy_hamt_words(
