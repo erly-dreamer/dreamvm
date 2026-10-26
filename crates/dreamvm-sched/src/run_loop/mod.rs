@@ -6265,11 +6265,11 @@ impl Scheduler {
                     // The shared notice turns on the feature drains when an
                     // off-thread producer actually publishes. A one-shot call
                     // and an empty run queue still drain unconditionally.
-                    if !outer_drive_loop
+                    let drive_native_services = !outer_drive_loop
                         || self.kernel.runnable_resident_count() == 0
                         || external_work
-                        || self.selected_native_continuation_pending()
-                    {
+                        || self.selected_native_continuation_pending();
+                    if drive_native_services {
                         // Module preparation is off-thread. Apply its typed
                         // completions before dequeue so staging, hooks,
                         // publication, and wakeups remain scheduler-owned. The
@@ -6347,6 +6347,13 @@ impl Scheduler {
                         if self.kernel.has_pending_trap_candidates() {
                             self.resume_completed_traps(&mut selected_trap_retry_exclusions);
                         }
+                    }
+
+                    // File devices are taskless residents. Their accepted
+                    // arrivals become mailbox messages during the Service
+                    // drain above, so the device consumer must run afterward.
+                    if drive_native_services {
+                        self.drive_file_devices();
                     }
 
                     if !self.io.has_active_trace_delivered_participants()

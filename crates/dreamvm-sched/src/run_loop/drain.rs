@@ -4358,10 +4358,13 @@ impl Scheduler {
         if self.kernel.native_drivers_are_empty() {
             return;
         }
-        let ledger = &mut self.drive_ledger;
         self.kernel
             .advance_selected_rust_host_operations(Some(&mut self.io.port_table));
+    }
 
+    /// Drive device mailboxes after their staged arrivals have been folded.
+    pub(super) fn drive_file_devices(&mut self) {
+        let ledger = &mut self.drive_ledger;
         let _service_progressed =
             self.kernel
                 .drive_file_device_service_with(|kind, messages, elapsed| {
@@ -4378,6 +4381,7 @@ impl Scheduler {
     pub fn drive_rust_hosts_for_bench(&mut self) {
         self.drive_rust_hosts();
         self.drain_pending_resident_services();
+        self.drive_file_devices();
     }
 
     fn finish_claimed_owner_child_close(

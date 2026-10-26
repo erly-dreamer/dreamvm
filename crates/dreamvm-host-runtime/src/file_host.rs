@@ -1105,7 +1105,9 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("device reservation");
         assert!(vm.quiesce(), "wake the scheduler for device publication");
-        let (_device, lifecycle_tx) = worker.join().expect("device publication completes");
+        let ((published_pid, _mailbox), lifecycle_tx) =
+            worker.join().expect("device publication completes");
+        assert_eq!(published_pid, device_pid.to_erly());
         park_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("scheduler parks after publication");
