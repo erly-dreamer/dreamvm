@@ -6348,25 +6348,33 @@ fn detach_progress_marker(session: &RegionSetFragmentDetachSession) -> (usize, u
 }
 
 fn portable_hash_fixture(domain: &Domain) -> (RegionSetOwner, ExecutionWord) {
-    let owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
-                ResidentMapOriginDescriptor::new([
-                    ExecutionWord::small(8).unwrap(),
-                    ExecutionWord::small(80).unwrap(),
-                ]),
-            ))]
-            .into_boxed_slice(),
-            hamt_descriptors: vec![hybrid_hamt_descriptor_for_origin(domain, 1, 1)]
-                .into_boxed_slice(),
-            descriptor_capacity: 2,
-        },
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let first_key = builder.small(1)?;
+        let first_value = builder.small(10)?;
+        let second_key = builder.small(8)?;
+        let second_value = builder.small(80)?;
+        let map = builder.canonical_map(
+            &[(first_key, first_value), (second_key, second_value)],
+            CanonicalMapBuildBudget::new(2, 8, 1_000_000, 1 << 20),
+        )?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
     )
     .unwrap();
-    (owner, external_word(2))
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let result = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    (owner, result.exported_root)
 }
 
 /// Advance a portable-hash session until `done`, returning the hash if it
