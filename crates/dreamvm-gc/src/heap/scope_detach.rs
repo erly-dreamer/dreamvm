@@ -2,6 +2,16 @@
 
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    static REJECT_COHORT_CORE_ADMISSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn reject_next_cohort_core_admission() {
+    REJECT_COHORT_CORE_ADMISSION.with(|reject| reject.set(true));
+}
+
 /// Why one process-owned execution value could not become an immutable owner.
 #[derive(Debug)]
 #[doc(hidden)]
@@ -858,6 +868,10 @@ impl ProcessTermScope<'_> {
         }
         let outputs = OwnedTermCohort::reserve_exact_storage(root_count)
             .map_err(ProcessOwnedTermCohortDetachFailure::Cohort)?;
+        #[cfg(test)]
+        if REJECT_COHORT_CORE_ADMISSION.with(|reject| reject.replace(false)) {
+            return Err(ProcessOwnedTermCohortDetachFailure::Scratch);
+        }
         let mut storage = Vec::new();
         storage.try_reserve_exact(1).map_err(|_| ProcessOwnedTermCohortDetachFailure::Scratch)?;
         if storage.capacity() != 1 {

@@ -355,3 +355,19 @@ fn portable_hash_session_custody_storage_must_match_the_converted_source() {
     drop(midway);
     owner.close();
 }
+
+#[test]
+fn detach_core_admission_refusal_preserves_source_for_retry() {
+    let domain = Domain::new();
+    let (owner, root) = direct_detach_fixture(&domain);
+    let before = owner_projection_state(&owner);
+    owner_fragment::reject_next_detach_core_admission();
+    assert!(matches!(
+        owner.start_fragment_root_batch_detach(&domain.lease, vec![root]),
+        Err(RegionSetFragmentDetachRejection::AllocationFailure)
+    ));
+    assert_eq!(owner_projection_state(&owner), before);
+    let session = owner.start_fragment_root_batch_detach(&domain.lease, vec![root]).unwrap();
+    session.into_cancellation().retire().unwrap();
+    owner.close();
+}

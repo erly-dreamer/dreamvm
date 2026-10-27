@@ -5,6 +5,16 @@
 use super::fragment_copy::PreparedCopiedMapGraph;
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    static REJECT_DETACH_CORE_ADMISSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn reject_next_detach_core_admission() {
+    REJECT_DETACH_CORE_ADMISSION.with(|reject| reject.set(true));
+}
+
 fn take_output_carrier_entries(
     output: &mut RegionSetDetachOutputPreparation,
     batch: usize,
@@ -677,6 +687,10 @@ impl RegionSetOwner {
         let identity = self
             .root_scan_identity(lease)
             .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
+        #[cfg(test)]
+        if REJECT_DETACH_CORE_ADMISSION.with(|reject| reject.replace(false)) {
+            return Err(RegionSetFragmentDetachRejection::AllocationFailure);
+        }
         let traversal =
             new_region_set_detach_traversal(capture_allocator(), roots.len(), copy_literals);
         let core = ControlBox::try_new_in([RegionSetFragmentDetachCore {

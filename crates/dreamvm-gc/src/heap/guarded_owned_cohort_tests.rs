@@ -492,3 +492,23 @@ fn bare_float_off_heap_incoming_message_reports_fragment_words() {
         commit.report.imported_allocation_words
     );
 }
+
+#[test]
+fn cohort_core_admission_refusal_preserves_source_for_retry() {
+    let vm = VmIdentityDomain::new();
+    let runtime = VmIdentityRuntimeOwner::new(vm);
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let root = heap.with_term_scope(|scope| scope.small(17).unwrap());
+    let cancellation = heap.with_term_scope(|mut scope| {
+        scope_detach::reject_next_cohort_core_admission();
+        assert!(matches!(
+            scope.start_owned_term_cohort_detach(&lease, vec![root]),
+            Err(ProcessOwnedTermCohortDetachFailure::Scratch)
+        ));
+        scope.with_term_ref(root, |term| assert_eq!(term.as_small(), Some(17))).unwrap();
+        let session = scope.start_owned_term_cohort_detach(&lease, vec![root]).unwrap();
+        session.into_cancellation()
+    });
+    cancellation.retire().unwrap();
+}
