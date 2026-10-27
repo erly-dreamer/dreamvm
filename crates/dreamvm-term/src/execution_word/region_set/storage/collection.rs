@@ -432,7 +432,6 @@ impl RegionSetOwner {
             match record {
                 ColdRecord::Fun(value) => value.children.slots[patch.child] = patch.word,
                 ColdRecord::FlatMap(value) => value.children.slots[patch.child] = patch.word,
-                ColdRecord::MapOrigin(value) => value.children[patch.child] = patch.word,
                 ColdRecord::MatchContext(value) => {
                     debug_assert_eq!(patch.child, 0);
                     value.source = patch.word;
@@ -1893,23 +1892,6 @@ impl RegionSetOwner {
                         rewrite_child(child, word)?;
                     }
                 }
-                DescriptorRecordKind::HamtMap => {
-                    let descriptor = record.hamt();
-                    descriptor
-                        .validate_vm(source.marker())
-                        .map_err(DescriptorPayloadRejection::HamtMap)?;
-                    // Minor retains every cold slot at its original ordinal
-                    // and generation, so resident-origin tokens keep naming
-                    // the same map-origin records. The overlay itself remains
-                    // the original immutable Arc.
-                    binary_generation =
-                        Some(collection.relocated_binary_generation(index, slot.age));
-                }
-                DescriptorRecordKind::ResidentMapOrigin => {
-                    for (child, word) in record.map_origin().children.iter().copied().enumerate() {
-                        rewrite_child(child, word)?;
-                    }
-                }
                 DescriptorRecordKind::ResidentBinaryLease => {
                     record.binary_lease().validate_process_ownership()?;
                     binary_generation =
@@ -2376,10 +2358,6 @@ fn extend_cold_collection_roots(
         let Some(root) = source.cold_collection_root(index, age, placement)? else {
             continue;
         };
-        let one_based_slot = NonZeroU32::new(
-            u32::try_from(index + 1).map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?,
-        )
-        .expect("an admitted cold index has a nonzero slot");
         match root {
             ImplicitOldColdRoot::Word(word) => extend_b5_reachability(
                 source,
@@ -2400,27 +2378,7 @@ fn extend_cold_collection_roots(
             ImplicitOldColdRoot::LiteralArea => {
                 reachability.descriptors[index] = 1;
             }
-            ImplicitOldColdRoot::MapOrigin(children) => {
-                reachability.descriptors[index] = 1;
-                extend_b5_reachability(
-                    source,
-                    reachability,
-                    pending,
-                    cursor,
-                    origins,
-                    traversal_bound,
-                    children.into_iter().enumerate().map(|(child_index, word)| {
-                        (
-                            word,
-                            RelocationWordLocation::DescriptorChild {
-                                one_based_slot,
-                                index: child_index,
-                            },
-                        )
-                    }),
-                    lease_totals.as_deref_mut(),
-                )?;
-            }
+
         }
     }
     Ok(())
@@ -5975,37 +5933,13 @@ impl core::fmt::Debug for B5HeapObservationWorkspace {
     }
 }
 
-/// Prepare exact occupancy tracing storage for a candidate owner. Hamt
-/// allocation identities are counted without scratch so the later trace can
-/// reuse its complete set capacity after publication.
+/// Prepare exact occupancy tracing storage for a candidate owner.
 pub(super) fn prepare_heap_observation_workspace(
     owner: &RegionSetOwner,
 ) -> Result<B5HeapObservationWorkspace, B5RelocationRejection> {
     let source = LiveB5Source::open_detach_in(owner, None)?;
     let root_bound = source.literal_origins.len();
     let mut trace = new_b5_reachability_trace(&source, root_bound)?;
-    let mut allocation_bound = 0usize;
-    for index in 0..source.descriptor.cold_len {
-        let (_, plan, record) = source.record_pointer(index)?;
-        if plan.kind != DescriptorRecordKind::HamtMap {
-            continue;
-        }
-        let descriptor = record.hamt();
-        descriptor
-            .validate_vm(source.marker())
-            .map_err(DescriptorPayloadRejection::HamtMap)?;
-        for event in descriptor.origins.map.physical_events() {
-            if event.allocation_identity().is_some() {
-                allocation_bound = allocation_bound
-                    .checked_add(1)
-                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-            }
-        }
-    }
-    trace
-        .2
-        .try_reserve(allocation_bound)
-        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
     trace.0.binary_charge_descriptor_start = source.descriptor.cold_len;
     Ok(B5HeapObservationWorkspace { trace, root_bound })
 }

@@ -17153,7 +17153,6 @@ fn initialize_relocated_descriptors(
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<(), B5RelocationRejection> {
-    let mut origin_rewrite_memo = OtpHamtTopologyRewriteMemo::default();
     for source_index in 0..source.descriptor.cold_len {
         let destination_index = match collection {
             Some(collection) => {
@@ -17217,53 +17216,6 @@ fn initialize_relocated_descriptors(
                 destination_plan,
                 ColdRecord::LiteralArea(source_area.clone()),
             )?;
-            faults.check(RelocationFaultPoint::AfterDescriptorRecord(
-                destination_index + 1,
-            ))?;
-            initialize_relocated_descriptor_slot(
-                draft,
-                destination_index,
-                destination_generation,
-                destination_age,
-                destination_placement,
-                destination_plan,
-                faults,
-            )?;
-            continue;
-        }
-        if source_plan.kind == DescriptorRecordKind::HamtMap {
-            // SAFETY: the validated source plan selects this complete detached
-            // store edge for the duration of the source borrow.
-            let source_descriptor = source_record.hamt();
-            source_descriptor
-                .validate_vm(source.marker())
-                .map_err(DescriptorPayloadRejection::HamtMap)?;
-            let origins = match collection {
-                None => Arc::clone(&source_descriptor.origins),
-                Some(collection) => Arc::new(rewrite_resident_map_origin_overlay(
-                    source,
-                    source_descriptor,
-                    collection,
-                    &mut origin_rewrite_memo,
-                )?),
-            };
-            let record = HamtDescriptor::relocated(
-                Arc::clone(&source_descriptor.store),
-                source_descriptor.semantic.retain_for_relocation(),
-                origins,
-                collection.map_or(source_descriptor.generation, |collection| {
-                    collection.relocated_binary_generation(source_index, source_slot.age)
-                }),
-            );
-            faults.check(RelocationFaultPoint::AfterDescriptorPayloadClone(
-                destination_index + 1,
-            ))?;
-
-            let destination_plan = draft.plan.records[destination_index];
-            // the replacement plan reserves this exact detached record
-            // and the initialized prefix excludes it so far.
-            write_hamt_descriptor_record(draft.core_mut(), destination_plan, record)
-                .expect("the private draft reserves the checked HAMT extent");
             faults.check(RelocationFaultPoint::AfterDescriptorRecord(
                 destination_index + 1,
             ))?;
@@ -17406,42 +17358,6 @@ fn initialize_relocated_descriptors(
                     order: source_descriptor.order,
                 })
             }
-            DescriptorRecordKind::HamtMap => {
-                unreachable!("the detached HAMT record takes the separate typed path")
-            }
-            DescriptorRecordKind::ResidentMapOrigin => {
-                // SAFETY: the validated source plan selects this private
-                // process-local origin record for the source borrow.
-                let source_descriptor = source_record.map_origin();
-                let mut children = source_descriptor.children;
-                for (index, word) in children.iter_mut().enumerate() {
-                    let location = RelocationWordLocation::DescriptorChild {
-                        one_based_slot,
-                        index,
-                    };
-                    *word = match collection {
-                        Some(collection) => source.rewrite_collected_execution_word(
-                            *word,
-                            location,
-                            draft.core(),
-                            collection,
-                            work,
-                        )?,
-                        None => {
-                            source.rewrite_execution_word(*word, location, draft.core(), work)?
-                        }
-                    };
-                    work.interior_words_rewritten = work
-                        .interior_words_rewritten
-                        .checked_add(1)
-                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
-                    faults.check(RelocationFaultPoint::AfterDescriptorChildRewrite {
-                        one_based_slot: one_based_slot.get() as usize,
-                        completed: index + 1,
-                    })?;
-                }
-                ResidentDescriptorInput::MapOrigin(ResidentMapOriginDescriptor::new(children))
-            }
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: the validated source plan selects this complete
                 // concrete lease for the source borrow.
@@ -17551,102 +17467,6 @@ fn initialize_relocated_descriptors(
     }
     draft.core_mut().rebuild_young_cold_slots();
     Ok(())
-}
-
-fn rewrite_resident_map_origin_overlay(
-    source: &LiveB5Source<'_>,
-    enclosing: &HamtDescriptor,
-    collection: &B5CollectionPlan,
-    memo: &mut OtpHamtTopologyRewriteMemo<ResidentMapOriginToken, ResidentMapOriginToken>,
-) -> Result<ResidentMapOriginOverlay, B5RelocationRejection> {
-    let map = enclosing
-        .origins
-        .map
-        .rewrite_shared_topology(memo, &mut |key, value| {
-            Ok((
-                rewrite_resident_map_origin_token(
-                    source,
-                    enclosing,
-                    key,
-                    ResidentMapOriginRole::Key,
-                    collection,
-                )?,
-                rewrite_resident_map_origin_token(
-                    source,
-                    enclosing,
-                    value,
-                    ResidentMapOriginRole::Value,
-                    collection,
-                )?,
-            ))
-        })
-        .map_err(map_origin_topology_rewrite_error)?;
-    Ok(ResidentMapOriginOverlay {
-        map,
-        lineage: enclosing.origins.lineage.as_ref().map(Arc::clone),
-    })
-}
-
-fn map_origin_topology_rewrite_error(
-    rejection: OtpHamtError<B5RelocationRejection>,
-) -> B5RelocationRejection {
-    match rejection {
-        OtpHamtError::Semantic(rejection) => rejection,
-        OtpHamtError::Storage(_) => B5RelocationRejection::TraversalAllocationFailure,
-        OtpHamtError::SemanticContract(message) | OtpHamtError::Invariant(message) => {
-            B5RelocationRejection::PersistentMap(PersistentMapRejection::InvalidHamtInvariant {
-                message,
-            })
-        }
-        OtpHamtError::DuplicateKey | OtpHamtError::MissingKey => {
-            B5RelocationRejection::PersistentMap(PersistentMapRejection::InvalidHamtInvariant {
-                message: "topology rewrite changed resident HAMT membership",
-            })
-        }
-    }
-}
-
-fn rewrite_resident_map_origin_token(
-    source: &LiveB5Source<'_>,
-    enclosing: &HamtDescriptor,
-    token: &ResidentMapOriginToken,
-    role: ResidentMapOriginRole,
-    collection: &B5CollectionPlan,
-) -> Result<ResidentMapOriginToken, B5RelocationRejection> {
-    let location = RelocationWordLocation::Root(0);
-    let qualified = source.qualify_resident_map_origin(enclosing, *token, role, location)?;
-    let destination_index = collection
-        .cold
-        .destination_by_source_slot
-        .get(qualified.source_index)
-        .copied()
-        .filter(|index| *index != COLLECTION_UNMAPPED)
-        .ok_or(
-            B5RelocationRejection::ReachableDescriptorMissingFromCollection {
-                source_slot: qualified.source_index,
-            },
-        )?;
-    let destination_generation = *collection
-        .cold
-        .destination_generations
-        .get(destination_index)
-        .ok_or(
-            B5RelocationRejection::ReachableDescriptorMissingFromCollection {
-                source_slot: qualified.source_index,
-            },
-        )?;
-    let one_based = u32::try_from(
-        destination_index
-            .checked_add(1)
-            .ok_or(B5ProjectionRejection::SlotOutOfBounds)?,
-    )
-    .map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?;
-    let word = ExecutionWord::external(ExternalKind::Boxed, one_based, qualified.offset)
-        .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?;
-    Ok(ResidentMapOriginToken {
-        word,
-        generation: destination_generation,
-    })
 }
 
 fn initialize_relocated_descriptor_slot(
