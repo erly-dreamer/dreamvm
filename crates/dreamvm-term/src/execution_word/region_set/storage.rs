@@ -5325,6 +5325,10 @@ pub struct PreparedResidentScalarSnapshotBatch {
     limit: usize,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the source-free cursor stays inline rather than allocating for each bounded prefix"
+)]
 enum PreparedResidentScalarSnapshotSource {
     Overlay(Box<[PreparedMapUpdateResidentSemanticRootNeed]>),
     Direct {

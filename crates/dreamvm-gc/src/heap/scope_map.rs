@@ -1384,7 +1384,8 @@ impl ProcessTermScope<'_> {
     }
 
     /// Append a scalar snapshot prefix before complete inventory admission.
-    /// A capacity or compound-first miss retains the original batch.
+    /// A capacity miss retains the original batch; a compound front selects
+    /// the unchanged ordinary field terminal without complete admission.
     ///
     /// # Errors
     /// Rejects stale pins, source qualification, allocation, or build failure.
@@ -1397,12 +1398,7 @@ impl ProcessTermScope<'_> {
         batch: dreamvm_term::PreparedResidentScalarSnapshotBatch,
     ) -> Result<
         Result<
-            Option<(
-                ProcessBuiltTerm,
-                usize,
-                bool,
-                dreamvm_term::PreparedResidentScalarSnapshotBatch,
-            )>,
+            Option<ProcessRegionScalarSnapshotBatchCommit>,
             dreamvm_term::PreparedResidentScalarSnapshotBatch,
         >,
         ProcessRegionResidentMapSnapshotFailure<core::convert::Infallible>,
@@ -1479,12 +1475,7 @@ impl ProcessTermScope<'_> {
             InventoryError,
         >,
     ) -> Result<
-        Option<(
-            ProcessBuiltTerm,
-            usize,
-            bool,
-            dreamvm_term::PreparedResidentScalarSnapshotBatch,
-        )>,
+        Option<ProcessRegionScalarSnapshotBatchCommit>,
         ProcessRegionResidentMapSnapshotFailure<InventoryError>,
     > {
         let identity = self
@@ -1671,6 +1662,16 @@ pub enum ProcessRegionPersistentMapPairFailure<InventoryError, ResolveError> {
     /// The purpose-bound RegionSet transaction rejected before publication.
     Install(RegionSetPersistentMapPairFailure<ResolveError>),
 }
+
+/// Built accumulator, committed association count, continuation flag and cursor.
+/// Both the fitting and moving snapshot terminals return this same publication.
+#[doc(hidden)]
+pub type ProcessRegionScalarSnapshotBatchCommit = (
+    ProcessBuiltTerm,
+    usize,
+    bool,
+    dreamvm_term::PreparedResidentScalarSnapshotBatch,
+);
 
 /// Failure before a resident map snapshot cons becomes publishable.
 #[doc(hidden)]

@@ -10722,7 +10722,15 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                         for key in 0..40 {
                             pairs.push((builder.small(key)?, shared));
                         }
-                        let map = builder.map(&pairs)?;
+                        let map = builder.canonical_map(
+                            &pairs,
+                            CanonicalMapBuildBudget::new(
+                                40,
+                                64,
+                                1_000_000,
+                                MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+                            ),
+                        )?;
                         builder.select_result(map)
                     })
                     .unwrap()
@@ -10956,11 +10964,15 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                             .unwrap()
                             .representation_entry
                             .unwrap();
-                        workspace.direct_schedule_mut(0).unwrap().selected =
-                            Some(PreparedMapUpdateDirectHamtSelectedEntry {
-                                pair_count,
-                                entry: physical_entry,
-                            });
+                        let PreparedMapUpdateResidentMapScheduleIn::Direct(schedule) =
+                            &mut workspace.map_schedules[0]
+                        else {
+                            panic!("the original snapshot uses a Direct schedule");
+                        };
+                        schedule.selected = Some(PreparedMapUpdateDirectHamtSelectedEntry {
+                            pair_count,
+                            entry: physical_entry,
+                        });
                         assert!(!workspace.can_retire_snapshot_root(
                             0,
                             position,
@@ -10969,7 +10981,12 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                             entry,
                             roots.len() - 1
                         ));
-                        workspace.direct_schedule_mut(0).unwrap().selected = None;
+                        let PreparedMapUpdateResidentMapScheduleIn::Direct(schedule) =
+                            &mut workspace.map_schedules[0]
+                        else {
+                            unreachable!();
+                        };
+                        schedule.selected = None;
                     }
                     let item = match role {
                         RegionSetPersistentMapSnapshotRole::Key => entry.key_role().unwrap(),

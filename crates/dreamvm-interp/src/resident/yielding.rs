@@ -126,6 +126,10 @@ pub struct YieldingMapSnapshotBatchResultPartition<'slot> {
 }
 
 impl YieldingMapSnapshotBatchResultPartition<'_> {
+    /// Publish the built accumulator and its exact committed cursor once.
+    ///
+    /// # Panics
+    /// Panics if the internal cursor has already been consumed.
     pub fn publish(mut self, result: dreamvm_gc::ProcessBuiltTerm) {
         let mut result = result;
         let literal_area_admissions = result.take_literal_area_admission_custody();

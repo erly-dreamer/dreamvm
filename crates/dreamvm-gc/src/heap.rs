@@ -122,6 +122,7 @@ pub use scope_map::{
     PreparedProcessRegionMapUpdatePoint, ProcessRegionMapUpdatePointFailure,
     ProcessRegionMapUpdateSemanticRootFailure, ProcessRegionPersistentMapPairFailure,
     ProcessRegionPersistentMapSnapshotStep, ProcessRegionResidentMapSnapshotFailure,
+    ProcessRegionScalarSnapshotBatchCommit,
 };
 mod scope_read;
 pub use scope_read::{
