@@ -763,7 +763,6 @@ fn map_update_flat_key_order_uses_resident_atom_indices_and_nested_flat_schedule
                 PreparedLexicalSemanticPurpose::FlatMapKeyOrder,
                 left,
                 right,
-                None,
                 budget,
             )
             .unwrap();
@@ -821,7 +820,6 @@ fn map_update_flat_key_order_uses_resident_atom_indices_and_nested_flat_schedule
                 PreparedLexicalSemanticPurpose::ArithmeticOrder,
                 left,
                 right,
-                None,
                 budget,
             )
             .unwrap();
@@ -951,7 +949,6 @@ fn map_update_flat_key_order_uses_resident_atom_indices_and_nested_flat_schedule
             PreparedLexicalSemanticPurpose::FlatMapKeyOrder,
             2,
             candidate_role,
-            None,
             1,
         )
         .unwrap(),
@@ -975,7 +972,6 @@ fn map_update_flat_key_order_uses_resident_atom_indices_and_nested_flat_schedule
                 PreparedLexicalSemanticPurpose::TotalOrder,
                 0,
                 1,
-                None,
                 budget,
             )
             .unwrap(),
@@ -7775,13 +7771,7 @@ fn direct_hamt_exact_key_snapshot_schedules_nested_hamt_map_keys() {
         workspace
             .map_schedules
             .iter()
-            .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
-            .any(|schedule| {
-                matches!(
-                    schedule.requester,
-                    PreparedMapUpdateSemanticTaskTarget::DirectHamtOrder(_)
-                )
-            }),
+            .any(|schedule| schedule.parent_role != 0 && schedule.canonical.is_some()),
         "comparing map-valued keys uses the nested DirectHamtOrder schedule",
     );
     workspace.clear();

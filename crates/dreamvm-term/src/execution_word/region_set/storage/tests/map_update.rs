@@ -1899,7 +1899,6 @@ fn map_update_resident_semantic_root_survives_compaction_without_replay() {
                         purpose,
                         0,
                         1,
-                        None,
                         1,
                     )
                     .unwrap(),
@@ -1936,7 +1935,6 @@ fn map_update_resident_semantic_root_survives_compaction_without_replay() {
                 purpose,
                 0,
                 1,
-                None,
                 1,
             )
             .unwrap(),

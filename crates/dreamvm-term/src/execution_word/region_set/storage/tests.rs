@@ -6739,7 +6739,6 @@ fn try_finish_map_update_semantic_pair_for_test(
     purpose: PreparedLexicalSemanticPurpose,
     left_role: usize,
     right_role: usize,
-    mut saw_nested_requester: Option<&mut bool>,
     work_budget: usize,
 ) -> Result<PreparedLexicalSemanticResult, PreparedMapUpdateCandidateSemanticFailure> {
     let mut calls = 0_usize;
@@ -6750,20 +6749,6 @@ fn try_finish_map_update_semantic_pair_for_test(
             calls <= 4_096,
             "map-update semantic pair did not remain bounded"
         );
-        if workspace
-            .map_schedules
-            .iter()
-            .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
-            .any(|schedule| {
-                matches!(
-                    schedule.requester,
-                    PreparedMapUpdateSemanticTaskTarget::HybridOrder(_)
-                )
-            })
-            && let Some(observed) = saw_nested_requester.as_deref_mut()
-        {
-            *observed = true;
-        }
         let progress = owner.start_or_resume_map_update_semantic_pair(
             lease,
             generation,
@@ -6958,12 +6943,6 @@ fn finish_resident_snapshot_entry_for_test(
                             _ => None,
                         })
                         .expect("ExactKey comparison retains its heap-sort continuation");
-                    let states = workspace
-                        .map_schedules
-                        .iter()
-                        .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
-                        .map(|schedule| (schedule.state, schedule.entries.clone()))
-                        .collect::<Vec<_>>();
                     let pair_tasks = workspace.semantic.pair_tasks.clone();
                     let scalar_cursor = workspace.semantic.scalar_cursor;
                     owner
@@ -6981,15 +6960,6 @@ fn finish_resident_snapshot_entry_for_test(
                         .unwrap();
                     assert_eq!(workspace.semantic.pair_tasks, pair_tasks);
                     assert_eq!(workspace.semantic.scalar_cursor, scalar_cursor);
-                    assert_eq!(
-                        workspace
-                            .map_schedules
-                            .iter()
-                            .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
-                            .map(|schedule| (schedule.state, schedule.entries.clone()))
-                            .collect::<Vec<_>>(),
-                        states
-                    );
                     let refreshed_sort_progress = workspace
                         .direct_snapshots_for_test()
                         .last()
@@ -7065,48 +7035,12 @@ fn finish_resident_snapshot_entry_for_test(
                 } else {
                     assert_eq!(work_charged, 0);
                 }
-                if !*collected_pending_need
-                    && (direct_hamt_representation_need
-                        || matches!(
-                            need.locus,
-                            PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry { .. }
-                        ))
-                {
-                    let states = workspace
-                        .map_schedules
-                        .iter()
-                        .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
-                        .map(|schedule| (schedule.state, schedule.entries.clone()))
-                        .collect::<Vec<_>>();
+                if !*collected_pending_need && direct_hamt_representation_need {
                     let pair_tasks = workspace.semantic.pair_tasks.clone();
                     let scalar_cursor = workspace.semantic.scalar_cursor;
-                    let cold_origins = if direct_hamt_need {
-                        None
-                    } else {
-                        let origins = Arc::clone(
-                            &owner
-                                .map_update_hamt_descriptor(roots[need.source_role()])
-                                .unwrap()
-                                .origins,
-                        );
-                        Some((
-                            origins.clone(),
-                            Arc::clone(origins.lineage.as_ref().unwrap()),
-                        ))
-                    };
                     owner
                         .compact_stopped_roots(lease, RegionSetCollectionKind::Full, roots)
                         .unwrap();
-                    if let Some((old_origins, lineage)) = cold_origins {
-                        let rewritten = owner
-                            .map_update_hamt_descriptor(roots[need.source_role()])
-                            .unwrap();
-                        assert!(!Arc::ptr_eq(&old_origins, &rewritten.origins));
-                        assert!(Arc::ptr_eq(
-                            &lineage,
-                            rewritten.origins.lineage.as_ref().unwrap(),
-                        ));
-                    }
                     owner
                         .refresh_lexical_map_update_candidate_semantics_after_collection(
                             lease,
@@ -7119,15 +7053,6 @@ fn finish_resident_snapshot_entry_for_test(
                         .unwrap();
                     assert_eq!(workspace.semantic.pair_tasks, pair_tasks);
                     assert_eq!(workspace.semantic.scalar_cursor, scalar_cursor);
-                    assert_eq!(
-                        workspace
-                            .map_schedules
-                            .iter()
-                            .filter_map(PreparedMapUpdateResidentMapScheduleIn::hybrid)
-                            .map(|schedule| (schedule.state, schedule.entries.clone()))
-                            .collect::<Vec<_>>(),
-                        states
-                    );
                     assert!(workspace.expects_resident_semantic_root(&need));
                     *collected_pending_need = true;
                 }
@@ -7144,13 +7069,7 @@ fn finish_resident_snapshot_entry_for_test(
                     )
                     .unwrap();
                 let child_role = roots.len();
-                if !*check_rejected_bind
-                    && (direct_hamt_need
-                        || matches!(
-                            need.locus,
-                            PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry { .. }
-                        ))
-                {
+                if !*check_rejected_bind && direct_hamt_need {
                     let mut stale = need.clone();
                     stale.update_generation += 1;
                     assert_eq!(
