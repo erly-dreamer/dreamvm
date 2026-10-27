@@ -3387,6 +3387,30 @@ fn selected_owner_exit_retires_folded_and_queued_introspection_once() {
 
 #[cfg(feature = "beam")]
 #[test]
+fn taskless_system_gc_enforces_original_max_heap_limit() {
+    let mut kernel = claimed_kernel();
+    let requester = kernel.spawn_resident(SpawnOpts::default());
+    let target = kernel.spawn_resident(SpawnOpts::default());
+    kernel
+        .with_resident_mut(&target, |process| {
+            process.flags.max_heap_size = Some(dreamvm_gc::INITIAL_HEAP_SIZE);
+            process.flags.max_heap_size_kill = true;
+            process.flags.max_heap_size_error_logger = false;
+        })
+        .expect("the original taskless target is present");
+    stage_taskless_test_gc(&mut kernel, &requester, &target, 70);
+    assert!(matches!(
+        kernel.complete_taskless_selected_system_tasks(&target),
+        SelectedSystemTaskService::Completed
+    ));
+    assert!(
+        !kernel.contains_resident(&target),
+        "the max-heap terminal retires the original target"
+    );
+}
+
+#[cfg(feature = "beam")]
+#[test]
 fn selected_service_retry_redrives_taskless_reply_exactly_once() {
     let mut kernel = claimed_kernel();
     let requester = kernel.spawn_resident(SpawnOpts::default());

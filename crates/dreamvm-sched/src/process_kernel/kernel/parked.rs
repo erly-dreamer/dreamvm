@@ -1720,6 +1720,7 @@ impl ProcessKernel {
             .as_ref()
             .map(|vm| Arc::clone(&vm.runtime_metrics));
         let gc_reductions = Cell::new(0_u64);
+        let max_heap_killed = Cell::new(false);
         let Ok((state, residents, absence)) = self.split_resident_gc_owner(pid) else {
             return SelectedSystemTaskService::Retry;
         };
@@ -1840,9 +1841,11 @@ impl ProcessKernel {
                     min_heap_size,
                     capacity: dreamvm_gc::ProcessRegionCollectionCapacity::default(),
                     max_heap: dreamvm_gc::ProcessRegionMaxHeapPolicy {
-                        limit: None,
-                        kill: false,
-                        include_shared_binaries: false,
+                        limit: process.flags.max_heap_size,
+                        kill: process.flags.max_heap_size_kill,
+                        include_shared_binaries: process
+                            .flags
+                            .max_heap_size_include_shared_binaries,
                         off_heap_mailbox: message_queue_data_off_heap,
                         check_minor_before_full: false,
                     },
@@ -1886,6 +1889,24 @@ impl ProcessKernel {
                             break commit;
                         }
                         Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Deferred(deferred)) => {
+                            if deferred.admission.total_words > deferred.admission.limit {
+                                if process.flags.max_heap_size_error_logger {
+                                    tracing::error!(
+                                        total_heap_words = deferred.admission.total_words,
+                                        limit_words = deferred.admission.limit,
+                                        kill = deferred.admission.kill,
+                                        "max_heap_size limit reached"
+                                    );
+                                }
+                                if deferred.admission.kill {
+                                    process.transition_to_exiting(
+                                        dreamvm_process::ExitStatusReason { is_normal: false },
+                                    );
+                                    process.pending_trap = None;
+                                    max_heap_killed.set(true);
+                                    return None;
+                                }
+                            }
                             phase = dreamvm_gc::ProcessRegionCollectionAdmission::Resume(deferred);
                         }
                         Err(_) => {
@@ -1920,6 +1941,10 @@ impl ProcessKernel {
         lease
             .restore_origin()
             .expect("taskless system-task completion restores resident membership");
+        if max_heap_killed.get() {
+            self.exit_process(pid, ExitReason::Killed);
+            return SelectedSystemTaskService::Completed;
+        }
         let Ok(Some((stats, deliveries, internal, retirement_incident, gc_count))) = prepared
         else {
             return SelectedSystemTaskService::Retry;
