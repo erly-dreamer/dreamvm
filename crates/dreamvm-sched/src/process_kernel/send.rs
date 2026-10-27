@@ -147,6 +147,20 @@ pub(super) fn selected_local_copy_debit(words: usize) -> u32 {
 }
 
 #[cfg(feature = "beam")]
+pub(super) fn reserve_selected_signal_copy_envelope(
+    incoming: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
+    alias: Option<&DreamRef>,
+    priority: bool,
+) -> Option<dreamvm_term::RegionSetIncomingMessageAllocation> {
+    if alias.is_none() && !priority {
+        return incoming;
+    }
+    let alias_words = alias.map_or(0, |reference| 1 + reference.beam_heap_words() as usize);
+    let reserved = 5usize.saturating_add(alias_words);
+    incoming.map(|allocation| allocation.with_reserved_copy_words(reserved))
+}
+
+#[cfg(feature = "beam")]
 pub(super) fn selected_message_copy_debit(
     words: usize,
     alias: Option<&DreamRef>,
@@ -1018,7 +1032,10 @@ pub(crate) fn commit_owner_local_alias_copy(
                         return (false, false);
                     };
                     let off_heap = peer.effective_message_queue_data_off_heap();
-                    let incoming = target.incoming_message_allocation(!off_heap, stack_words);
+                    let incoming = reserve_selected_signal_copy_envelope(
+                        target.incoming_message_allocation(!off_heap, stack_words),
+                        Some(alias), priority,
+                    );
                     let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
                         off_heap,
                     );
@@ -1240,7 +1257,10 @@ pub(crate) fn commit_owner_local_send_copy(
                     return (false, false);
                 };
                 let off_heap = peer.effective_message_queue_data_off_heap();
-                let incoming = target.incoming_message_allocation(!off_heap, stack_words);
+                let incoming = reserve_selected_signal_copy_envelope(
+                    target.incoming_message_allocation(!off_heap, stack_words),
+                    None, priority,
+                );
                 let placeholder = target.nil();
                 let direct = peer.with_empty_owner_local_arrival_frontier(|peer| {
                     match try_commit_owner_local_direct_message(

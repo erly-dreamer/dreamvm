@@ -811,7 +811,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return false;
                         };
                         let off_heap = peer.effective_message_queue_data_off_heap();
-                        let incoming = target.incoming_message_allocation(!off_heap, stack_words);
+                        let incoming = crate::process_kernel::send::reserve_selected_signal_copy_envelope(
+                            target.incoming_message_allocation(!off_heap, stack_words),
+                            None, priority,
+                        );
                         let Some((locator, batch)) = peer.inbox.prepare_same_owner_arrival(
                             target.nil(),
                             priority,
