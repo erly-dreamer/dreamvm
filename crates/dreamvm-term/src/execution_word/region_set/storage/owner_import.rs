@@ -2537,6 +2537,7 @@ impl RegionSetOwner {
             None,
             None,
             false,
+            None,
         )
     }
 
@@ -2558,6 +2559,7 @@ impl RegionSetOwner {
             None,
             None,
             false,
+            None,
         )
     }
 
@@ -2574,6 +2576,29 @@ impl RegionSetOwner {
         prepared: PreparedOwnedTermTermBuild,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<RegionSetImportedTermBuildCommit, RegionSetFragmentInstallFailure> {
+        self.install_prepared_same_vm_owned_term_term_build_with_flat_merge_refresh(
+            lease,
+            existing_roots,
+            prepared,
+            binary_vheap_base,
+            None,
+        )
+    }
+
+    /// Preserve an interrupted Flat merge through this actual fused import
+    /// and enclosing-build publication.
+    ///
+    /// # Errors
+    /// Rejects changed original sources or import/build refusal before commit.
+    #[doc(hidden)]
+    pub fn install_prepared_same_vm_owned_term_term_build_with_flat_merge_refresh(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        prepared: PreparedOwnedTermTermBuild,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
+    ) -> Result<RegionSetImportedTermBuildCommit, RegionSetFragmentInstallFailure> {
         self.install_prepared_imported_term_build_inner(
             lease,
             existing_roots,
@@ -2583,10 +2608,15 @@ impl RegionSetOwner {
             None,
             None,
             false,
+            flat_merge,
         )
     }
 
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original commit retains independent root, reservation, event and merge loans"
+    )]
     pub fn install_prepared_message_owned_term_term_build(
         &mut self,
         lease: &SchedulerTermLease,
@@ -2595,6 +2625,7 @@ impl RegionSetOwner {
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         reserve_fragment_slot: &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
         ref_events: Option<&mut dyn FnMut([u32; 3])>,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<RegionSetImportedTermBuildCommit, RegionSetFragmentInstallFailure> {
         self.install_prepared_imported_term_build_inner(
             lease,
@@ -2605,6 +2636,7 @@ impl RegionSetOwner {
             Some(reserve_fragment_slot),
             ref_events,
             false,
+            flat_merge,
         )
     }
 
@@ -2618,6 +2650,7 @@ impl RegionSetOwner {
         prepared: PreparedOwnedTermTermBuild,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         ref_events: &mut dyn FnMut([u32; 3]),
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<RegionSetImportedTermBuildCommit, RegionSetFragmentInstallFailure> {
         self.install_prepared_imported_term_build_inner(
             lease,
@@ -2628,6 +2661,7 @@ impl RegionSetOwner {
             None,
             Some(ref_events),
             true,
+            flat_merge,
         )
     }
 
@@ -2649,6 +2683,7 @@ impl RegionSetOwner {
             None,
             None,
             false,
+            None,
         )
     }
 
@@ -2670,6 +2705,7 @@ impl RegionSetOwner {
         reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
         ref_events: Option<&mut dyn FnMut([u32; 3])>,
         first_tuple_child: bool,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<RegionSetImportedTermBuildCommit, RegionSetFragmentInstallFailure> {
         fn reject_sources(
             sources: Box<[PreparedImportedTermBuildSource]>,
@@ -2692,6 +2728,18 @@ impl RegionSetOwner {
             mut shared,
             plan,
         } = prepared;
+        if let Some(refresh) = &flat_merge {
+            let valid = self
+                .root_scan_identity(lease)
+                .ok()
+                .is_some_and(|identity| refresh.validate(self, &identity, &existing_roots).is_ok());
+            if !valid {
+                return Err(reject_sources(
+                    shared,
+                    FragmentHeapCopyRejection::Destination,
+                ));
+            }
+        }
         if reserve_fragment_slot.is_some() && !plan.message_purpose.is_message()
             || first_tuple_child && plan.message_purpose.is_message()
         {
@@ -2840,6 +2888,9 @@ impl RegionSetOwner {
                 &faults,
             ) {
                 Ok(Some(commit)) => {
+                    if let Some(refresh) = flat_merge {
+                        refresh.refresh(self, lease, &existing_roots);
+                    }
                     return Ok(RegionSetImportedTermBuildCommit {
                         cohort_outputs: None,
                         rewritten_existing_roots: existing_roots,
@@ -2896,6 +2947,9 @@ impl RegionSetOwner {
                     } else {
                         0
                     };
+                    if let Some(refresh) = flat_merge {
+                        refresh.refresh(&success.owner, lease, &success.existing_roots);
+                    }
                     let result = Ok(RegionSetImportedTermBuildCommit {
                         cohort_outputs: success.cohort_outputs,
                         rewritten_existing_roots: success.existing_roots,
@@ -4014,6 +4068,7 @@ impl RegionSetOwner {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -4039,12 +4094,17 @@ impl RegionSetOwner {
             Some(&mut reserve_fragment_slot),
             None,
             None,
+            None,
         )
     }
 
     /// Import an ordered owned-term cohort and report local reference values
     /// visited by the same semantic Fragment discovery traversal.
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original commit retains independent root, reservation, event and merge loans"
+    )]
     pub fn install_prepared_same_vm_owned_term_import_batch_with_fragment_slot_and_ref_events(
         &mut self,
         lease: &SchedulerTermLease,
@@ -4052,7 +4112,8 @@ impl RegionSetOwner {
         prepared: PreparedOwnedTermImportBatch,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         mut reserve_fragment_slot: impl FnMut() -> Result<(), RegionSetTermBuildRejection>,
-        ref_event: &mut dyn FnMut([u32; 3]),
+        ref_event: Option<&mut dyn FnMut([u32; 3])>,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<RegionSetOwnedTermCohortInstallCommit, RegionSetFragmentInstallFailure> {
         self.install_prepared_same_vm_owned_term_import_batch_inner(
             lease,
@@ -4062,7 +4123,8 @@ impl RegionSetOwner {
             OwnedTermImportBatchFaultSelector::default(),
             Some(&mut reserve_fragment_slot),
             None,
-            Some(ref_event),
+            ref_event,
+            flat_merge,
         )
     }
 
@@ -4090,6 +4152,7 @@ impl RegionSetOwner {
             None,
             Some(&mut prepare_span),
             None,
+            None,
         )
     }
 
@@ -4108,6 +4171,7 @@ impl RegionSetOwner {
             prepared,
             binary_vheap_base,
             OwnedTermImportBatchFaultSelector::selected(fault),
+            None,
             None,
             None,
             None,
@@ -4132,6 +4196,7 @@ impl RegionSetOwner {
         reserve_fragment_slot: Option<&mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>>,
         prepare_fragment_span: Option<&mut RegionSetFragmentSpanPreparer<'_>>,
         ref_events: Option<&mut dyn FnMut([u32; 3])>,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<RegionSetOwnedTermCohortInstallCommit, RegionSetFragmentInstallFailure> {
         fn reject_pretransit_sources(
             shared: Box<[PreparedSharedOwnedTermImport]>,
@@ -4149,6 +4214,19 @@ impl RegionSetOwner {
             }
         }
 
+        if let Some(refresh) = &flat_merge {
+            let valid = self
+                .root_scan_identity(lease)
+                .ok()
+                .is_some_and(|identity| refresh.validate(self, &identity, &existing_roots).is_ok());
+            if !valid {
+                let (_, shared) = prepared.into_import_parts();
+                return Err(reject_pretransit_sources(
+                    shared,
+                    FragmentHeapCopyRejection::Destination,
+                ));
+            }
+        }
         let prepared = match prepared.materialize_store_sources(lease) {
             Ok(prepared) => prepared,
             Err((prepared, rejection)) => {
@@ -4373,6 +4451,9 @@ impl RegionSetOwner {
                             }
                             *output = success.exported_roots[preceding];
                         }
+                    }
+                    if let Some(refresh) = flat_merge {
+                        refresh.refresh(&success.owner, lease, &success.existing_roots);
                     }
                     let result = Ok(RegionSetOwnedTermCohortInstallCommit {
                         rewritten_existing_roots: Some(success.existing_roots),

@@ -2436,6 +2436,26 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         Ok(object)
     }
 
+    fn canonical_root_object(
+        &self,
+        role: usize,
+    ) -> Result<LiveSemanticObject, PersistentMapRejection> {
+        let object = self.live_root_object(role)?;
+        if self.identities.get(&object) != Some(&role) {
+            return Err(PersistentMapRejection::SemanticPlanSourceChanged);
+        }
+        Ok(object)
+    }
+
+    fn canonical_root_word(&self, role: usize) -> Result<ExecutionWord, PersistentMapRejection> {
+        // Cached object loci carry canonical roles. Logical seed roots may
+        // alias them, but cannot grant a cached role a different object.
+        self.canonical_root_object(role)?;
+        self.roots
+            .word(role)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
     fn canonical_role(&self, object: LiveSemanticObject) -> Result<usize, PersistentMapRejection> {
         self.identities
             .get(&object)
@@ -2483,7 +2503,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         let PreparedLexicalSemanticObjectLocus::RootedResident(role) = object else {
             return Ok(None);
         };
-        let live = self.live_root_object(role)?;
+        let live = self.canonical_root_object(role)?;
         Ok(self
             .source
             .resident_map_hash_node(live)?
@@ -2501,7 +2521,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         let PreparedLexicalSemanticObjectLocus::RootedResident(role) = node.object() else {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
-        let live = self.live_root_object(role)?;
+        let live = self.canonical_root_object(role)?;
         match self
             .source
             .resident_map_hash_child(node.map_object(|_| live), index)?
@@ -2527,7 +2547,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         let PreparedLexicalSemanticObjectLocus::RootedResident(role) = node.object() else {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
-        let live = self.live_root_object(role)?;
+        let live = self.canonical_root_object(role)?;
         Ok(
             match self
                 .source
@@ -2550,7 +2570,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         let PreparedLexicalSemanticObjectLocus::RootedResident(role) = node.object() else {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
-        let live = self.live_root_object(role)?;
+        let live = self.canonical_root_object(role)?;
         let ResidentMapHashChild::Entry { key, value } = self
             .source
             .resident_map_hash_child(node.map_object(|_| live), index)?
@@ -2579,7 +2599,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                 checkpoint,
                 side,
             } => {
-                let object = self.live_root_object(parent_role)?;
+                let object = self.canonical_root_object(parent_role)?;
                 let (root, count) = self
                     .source
                     .direct_hamt_root(object)?
@@ -2603,14 +2623,17 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
             }
             PreparedLexicalSemanticValueLocus::Root => self.wrap_root_value(self.root_role),
             PreparedLexicalSemanticValueLocus::RootedRole(role) => self.wrap_root_value(role),
+            PreparedLexicalSemanticValueLocus::RootedObject(role) => {
+                self.canonical_root_object(role)?;
+                Ok(SemanticValue::Object(
+                    PreparedLexicalSemanticObjectLocus::RootedResident(role),
+                ))
+            }
             PreparedLexicalSemanticValueLocus::Child {
                 object: PreparedLexicalSemanticObjectLocus::RootedResident(role),
                 index,
             } => {
-                let word = self
-                    .roots
-                    .word(role)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let word = self.canonical_root_word(role)?;
                 self.wrap_child_value(role, self.source.rooted_object_field_value(word, index)?)
             }
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
@@ -2622,10 +2645,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         role: usize,
         index: usize,
     ) -> Result<Option<u8>, PersistentMapRejection> {
-        let word = self
-            .roots
-            .word(role)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let word = self.canonical_root_word(role)?;
         Ok(match self.source.rooted_object_field_value(word, index)? {
             SemanticValue::Scalar(SemanticScalar::Small(small))
                 if (0..=255).contains(&small.value()) =>
@@ -2645,10 +2665,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                 object: PreparedLexicalSemanticObjectLocus::RootedResident(role),
                 index,
             } => {
-                let word = self
-                    .roots
-                    .word(role)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let word = self.canonical_root_word(role)?;
                 self.wrap_child_value(
                     role,
                     self.source.rooted_object_loader_field_value(word, index)?,
@@ -2664,7 +2681,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
     ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
         match object {
             PreparedLexicalSemanticObjectLocus::RootedResident(role) => {
-                self.source.object_header(self.live_root_object(role)?)
+                self.source.object_header(self.canonical_root_object(role)?)
             }
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
@@ -2678,7 +2695,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         match object {
             PreparedLexicalSemanticObjectLocus::RootedResident(role) => self
                 .source
-                .native_record_field_name(self.live_root_object(role)?, index),
+                .native_record_field_name(self.canonical_root_object(role)?, index),
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }
@@ -2692,7 +2709,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         let PreparedLexicalSemanticObjectLocus::RootedResident(role) = map else {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
-        match self.live_root_object(role)? {
+        match self.canonical_root_object(role)? {
             LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(reference))
                 if reference.kind == DescriptorRecordKind::ResidentFlatMap =>
             {

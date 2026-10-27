@@ -1118,30 +1118,20 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
             output_slots,
         } = self;
         let base = inner.heap.policy.region_set_binary_vheap_base();
-        let commit =
-            if let Some(ref_events) = ref_events {
-                inner.heap.region.owner_mut()
-                .install_prepared_same_vm_owned_term_import_batch_with_fragment_slot_and_ref_events(
-                    inner.lease,
-                    inner.root_words,
-                    prepared,
-                    base,
-                    reserve_fragment_slot,
-                    ref_events,
-                )?
-            } else {
-                inner
-                    .heap
-                    .region
-                    .owner_mut()
-                    .install_prepared_same_vm_owned_term_import_batch_with_fragment_slot(
-                        inner.lease,
-                        inner.root_words,
-                        prepared,
-                        base,
-                        reserve_fragment_slot,
-                    )?
-            };
+        let flat_merge = inner.roots.take_flat_merge_refresh();
+        let commit = inner
+            .heap
+            .region
+            .owner_mut()
+            .install_prepared_same_vm_owned_term_import_batch_with_fragment_slot_and_ref_events(
+                inner.lease,
+                inner.root_words,
+                prepared,
+                base,
+                reserve_fragment_slot,
+                ref_events,
+                flat_merge,
+            )?;
         let fragment_words = if commit.report.placed_in_fragment {
             commit.report.imported_allocation_words
         } else {

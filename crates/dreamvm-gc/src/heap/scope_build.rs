@@ -3031,6 +3031,11 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
             _thread_bound: _,
         } = self;
         let base = heap.policy.region_set_binary_vheap_base();
+        let flat_merge = roots.take_flat_merge_refresh().or_else(|| {
+            post_rewrite
+                .as_mut()
+                .and_then(|(post, _)| post.take_flat_merge_refresh())
+        });
         let commit = match ref_events {
             Some(PreparedBuildRefEvents::Message {
                 reserve_fragment_slot,
@@ -3046,6 +3051,7 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
                     prepared,
                     reserve_fragment_slot,
                     ref_events,
+                    flat_merge,
                 )?,
             Some(PreparedBuildRefEvents::Message {
                 reserve_fragment_slot,
@@ -3061,25 +3067,20 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
                     prepared,
                     reserve_fragment_slot,
                     ref_events,
+                    flat_merge,
                 )?,
             Some(PreparedBuildRefEvents::TuplePayload(ref_events)) => heap
                 .region
                 .owner_mut()
                 .install_prepared_tuple_payload_ref_term_build(
-                    lease, root_words, base, prepared, ref_events,
+                    lease, root_words, base, prepared, ref_events, flat_merge,
                 )?,
-            None => {
-                let flat_merge = roots.take_flat_merge_refresh().or_else(|| {
-                    post_rewrite
-                        .as_mut()
-                        .and_then(|(post, _)| post.take_flat_merge_refresh())
-                });
-                heap.region
-                    .owner_mut()
-                    .install_prepared_term_build_with_flat_merge_refresh(
-                        lease, root_words, base, prepared, flat_merge,
-                    )?
-            }
+            None => heap
+                .region
+                .owner_mut()
+                .install_prepared_term_build_with_flat_merge_refresh(
+                    lease, root_words, base, prepared, flat_merge,
+                )?,
         };
         if let Some(rewritten) = &commit.rewritten_existing_roots {
             let complete_root_count = roots.len();
@@ -3326,6 +3327,7 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
         let literal_area_admission_cell = heap
             .prepare_shared_literal_area_admissions(prepared.may_admit_literal_area_admissions())?;
         let base = heap.policy.region_set_binary_vheap_base();
+        let flat_merge = roots.take_flat_merge_refresh();
         let RegionSetImportedTermBuildCommit {
             cohort_outputs,
             rewritten_existing_roots,
@@ -3353,18 +3355,19 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
                     base,
                     reserve_fragment_slot,
                     ref_events,
+                    flat_merge,
                 )?,
             Some(PreparedBuildRefEvents::TuplePayload(ref_events)) => heap
                 .region
                 .owner_mut()
                 .install_prepared_tuple_payload_owned_term_term_build(
-                    lease, root_words, prepared, base, ref_events,
+                    lease, root_words, prepared, base, ref_events, flat_merge,
                 )?,
             None => heap
                 .region
                 .owner_mut()
-                .install_prepared_same_vm_owned_term_term_build(
-                    lease, root_words, prepared, base,
+                .install_prepared_same_vm_owned_term_term_build_with_flat_merge_refresh(
+                    lease, root_words, prepared, base, flat_merge,
                 )?,
         };
         roots.publish_rewritten(heap.region.owner(), lease, &rewritten_existing_roots);
@@ -3475,8 +3478,13 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         } = match heap
             .region
             .owner_mut()
-            .install_prepared_same_vm_owned_term_term_build(lease, root_words, prepared, base)
-        {
+            .install_prepared_same_vm_owned_term_term_build_with_flat_merge_refresh(
+                lease,
+                root_words,
+                prepared,
+                base,
+                roots.take_flat_merge_refresh(),
+            ) {
             Ok(commit) => commit,
             Err(failure) => {
                 return Err(ProcessRecoverableOwnedTermInstallFailure {
@@ -3566,8 +3574,13 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         } = match heap
             .region
             .owner_mut()
-            .install_prepared_same_vm_owned_term_term_build(lease, root_words, prepared, base)
-        {
+            .install_prepared_same_vm_owned_term_term_build_with_flat_merge_refresh(
+                lease,
+                root_words,
+                prepared,
+                base,
+                roots.take_flat_merge_refresh(),
+            ) {
             Ok(commit) => commit,
             Err(failure) => {
                 return Err(ProcessRecoverableOwnedTermBuildFailure::Install {

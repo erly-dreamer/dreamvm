@@ -34,7 +34,8 @@ pub(super) struct FlatMergeProgress {
     counts: [usize; 2],
     pub(super) next_key: usize,
     key_selected: bool,
-    young_index_cursor: usize,
+    pub(super) young_index_cursor: usize,
+    young_index_generation: u64,
 }
 
 /// A stopped publication's exclusive loan of one active Flat merge workspace.
@@ -114,6 +115,8 @@ impl<'a> RegionSetFlatMergeCollectionRefresh<'a> {
             self.workspace,
             &roots,
         )?;
+        self.workspace
+            .validate_pending_resident_roles(owner, roots, &mut None)?;
         // Each in-flight comparison role must still identify its admitted
         // object before the actual collector rewrites that exact root slot.
         for role in self.workspace.resident_roles.iter().copied() {
@@ -198,7 +201,11 @@ impl FlatMergeProgress {
         self.publication = observed.clone();
         // GC may compact or reorder the actual Young membership vector.
         // Completed exact key comparisons remain valid under these roots.
-        self.young_index_cursor = 0;
+        let generation = owner.core.as_ref().map_or(0, |core| core.layout_generation);
+        if self.young_index_generation != generation {
+            self.young_index_cursor = 0;
+            self.young_index_generation = generation;
+        }
         Ok(())
     }
 }
@@ -314,6 +321,10 @@ impl RegionSetOwner {
                     next_key: 0,
                     key_selected: false,
                     young_index_cursor: 0,
+                    young_index_generation: self
+                        .core
+                        .as_ref()
+                        .map_or(0, |core| core.layout_generation),
                 };
                 #[cfg(test)]
                 if REFUSE_STATE_ADMISSION.with(|refuse| refuse.replace(false)) {

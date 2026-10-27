@@ -136,6 +136,7 @@ fn prepared_mailbox_payload_ref_scan_excludes_token_and_accepts_binary() {
                 RegionSetFragmentInstallVHeapBase::default(),
                 plan,
                 &mut |reference| references.push(reference),
+                None,
             )
             .unwrap();
         assert_eq!(references, [[41, 43, 47]]);
@@ -186,6 +187,7 @@ fn prepared_message_ref_scan_waits_for_fragment_seat_admission() {
             Err(RegionSetTermBuildRejection::Allocation)
         },
         Some(&mut |reference| references.push(reference)),
+        None,
     );
     assert!(matches!(
         rejected,

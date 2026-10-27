@@ -110,6 +110,10 @@ impl RegionSetOwner {
     }
 
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original commit retains independent root, reservation, event and merge loans"
+    )]
     pub fn install_prepared_message_term_build(
         &mut self,
         lease: &SchedulerTermLease,
@@ -118,6 +122,7 @@ impl RegionSetOwner {
         plan: PreparedTermBuild,
         reserve_fragment_slot: &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
         ref_events: Option<&mut dyn FnMut([u32; 3])>,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
         self.install_prepared_term_build_inner(
             lease,
@@ -127,11 +132,15 @@ impl RegionSetOwner {
             Some(reserve_fragment_slot),
             ref_events,
             false,
-            None,
+            flat_merge,
         )
     }
 
     #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original commit retains independent root, reservation, event and merge loans"
+    )]
     pub fn install_prepared_message_pair_term_build(
         &mut self,
         lease: &SchedulerTermLease,
@@ -140,6 +149,7 @@ impl RegionSetOwner {
         plan: PreparedTermBuild,
         reserve_fragment_slot: &mut dyn FnMut() -> Result<(), RegionSetTermBuildRejection>,
         ref_events: Option<&mut dyn FnMut([u32; 3])>,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
         self.install_prepared_term_build_inner(
             lease,
@@ -149,7 +159,7 @@ impl RegionSetOwner {
             Some(reserve_fragment_slot),
             ref_events,
             true,
-            None,
+            flat_merge,
         )
     }
 
@@ -164,6 +174,7 @@ impl RegionSetOwner {
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
         plan: PreparedTermBuild,
         ref_events: &mut dyn FnMut([u32; 3]),
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
         if plan.message_purpose.is_message() {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -176,7 +187,7 @@ impl RegionSetOwner {
             None,
             Some(ref_events),
             true,
-            None,
+            flat_merge,
         )
     }
 

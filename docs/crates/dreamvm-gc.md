@@ -896,8 +896,11 @@ result types live in children of `heap`, one per capability:
   post-collection refresh. An active Flat merge workspace is lent directly to
   actual collection, retired Area copying or interrupted signal-fold term
   construction with its original category coordinates. TERM validates the old
-  sources and refreshes from the actual committed output. Other raw-slice refreshes restart Flat merge proof and
-  cannot preserve a subset established for different operands.
+  sources and refreshes from the actual committed output. Native event-bearing
+  builds, owned-message imports and fused owned payload recipes extract the
+  same loan from their original root inventory before publication. Other
+  raw-slice refreshes restart Flat merge proof and cannot preserve a subset
+  established for different operands.
 - `heap/scope_build.rs`: term, cons, tuple, record and writable-binary builds.
 - `heap/scope_install.rs`: installing module literals, owned terms, cohorts and
   fragments.

@@ -294,16 +294,30 @@ checks the original sources and every admitted comparison role, then refreshes
 from that collector's rewritten buffer in its allocation-free commit. Minor,
 Full, Hibernate, deferred collection and retired Area copying preserve completed
 and in-flight comparisons this way. Signal-fold term construction carries the
-same loan through its original moving or tail-publication commit, so repeated
-message arrivals cannot discard a yielded merge's work. Public raw-slice refresh
-discards Flat merge proof; its next bounded advance rebuilds the scratch bank
-and starts over.
-Generic comparison entrypoints cannot supply or replace its completed proof.
+same loan through its original moving or tail-publication commit. Native
+mailbox builds with reference events, owned message imports and fused owned
+payload recipes carry it through their existing reservation and commit
+boundaries as well, so repeated arrivals cannot discard a yielded merge's
+work. Public raw-slice refresh discards Flat merge proof; its next bounded
+advance rebuilds the scratch bank and starts over. Generic comparison
+entrypoints cannot supply or replace its completed proof.
+Cached object locations check the existing canonical identity entry before
+field, loader, byte, header and hash reads. An admitted object child has an
+object-qualified value location, so changing its root to a scalar cannot
+change the comparison. A projected child awaiting canonical registration
+retains its original projection need; registration and stopped rewrite rederive
+the exact edge before accepting either pending role. Logical seed aliases and
+scalar snapshot roles retain their own source contracts. Direct HAMT sorting derives its initial key
+locations from the immutable entry checkpoints, using the existing scalar
+checkpoint or admitted object role rather than trusting a changed bank slot.
 For equal key sets, a literal-left, nonliteral-right keys tuple permits the
 private final graft selected by OTP `erl_map.c::flatmap_merge`. The exact Area
 binding is co-aged with the target before its keys field changes. Young-index
-search is resumable; publication changes neither binding identity nor ordinary
-allocation stock. Abandoned owned keys remain occupied until collection.
+search is resumable. Ordinary replacement preserves the existing Young-index
+order and appends imports after it, so the cursor keeps its position. The
+existing collection layout generation resets only that cursor when GC changes
+the index. Publication changes neither binding identity nor ordinary allocation
+stock. Abandoned owned keys remain occupied until collection.
 The read projection used by `erts_internal:map_to_tuple_keys/1` returns this
 actual tuple through the same checked Direct and Area shape authority.
 

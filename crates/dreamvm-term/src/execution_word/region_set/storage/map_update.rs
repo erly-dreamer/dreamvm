@@ -1039,6 +1039,77 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         Self::live_object_for_role_with_open_source(owner, roots, role, &mut None)
     }
 
+    pub(super) fn validate_pending_resident_roles<'owner>(
+        &self,
+        owner: &'owner RegionSetOwner,
+        roots: PreparedMapUpdateResidentRootSet<'_>,
+        open_source: &mut Option<LiveB5Source<'owner>>,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        for (role, need) in [
+            (
+                self.pending_resident_role,
+                self.pending_resident_root.as_ref(),
+            ),
+            (
+                self.pending_resident_role_after_pair,
+                self.pending_resident_root_after_pair.as_ref(),
+            ),
+        ] {
+            let Some(role) = role else {
+                continue;
+            };
+            let need = need.ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+            self.validate_pending_resident_role(owner, roots, role, need, open_source)?;
+        }
+        Ok(())
+    }
+
+    fn validate_pending_resident_role<'owner>(
+        &self,
+        owner: &'owner RegionSetOwner,
+        roots: PreparedMapUpdateResidentRootSet<'_>,
+        role: usize,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+        open_source: &mut Option<LiveB5Source<'owner>>,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        let identity = self
+            .resident_publication
+            .as_ref()
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+        let source_role = need.source_role;
+        let source = roots
+            .word(source_role)
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)?;
+        if matches!(
+            need.locus,
+            PreparedMapUpdateResidentSemanticRootLocus::ObjectField { .. }
+        ) {
+            let parent = Self::live_object_for_role_with_open_source(
+                owner,
+                roots,
+                source_role,
+                open_source,
+            )?
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+            if self.resident_identities.get(&parent) != Some(&source_role) {
+                return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+            }
+        }
+        let mut expected = ExecutionWord::nil();
+        owner.fulfill_map_update_resident_semantic_root_with_identity(
+            identity,
+            source,
+            source_role,
+            need,
+            &mut expected,
+            open_source,
+        )?;
+        if roots.word(role) != Some(expected) {
+            return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+        }
+        Ok(())
+    }
+
     fn live_object_for_role_with_open_source<'owner>(
         owner: &'owner RegionSetOwner,
         roots: PreparedMapUpdateResidentRootSet<'_>,
@@ -1399,6 +1470,15 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         role: usize,
         open_source: &mut Option<LiveB5Source<'owner>>,
     ) -> Result<PreparedResidentRoleCanonicalization, PreparedMapUpdateSemanticPlanRejection> {
+        // Fulfillment may consume the slice's last unit before registration.
+        // Keep that existing need authoritative across the Pending boundary.
+        if self.pending_resident_role == Some(role) {
+            let need = self
+                .pending_resident_root
+                .as_ref()
+                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+            self.validate_pending_resident_role(owner, roots, role, need, open_source)?;
+        }
         // Sequential schedules are admitted after identity registration.
         // A selected entry is configured before its first source admission;
         // once registered it retains the same role and identity guard.
@@ -1481,6 +1561,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         let SemanticValue::Object(parent) = parent_value else {
             return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
         };
+        if self.resident_identities.get(&parent) != Some(&parent_role) {
+            return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+        }
         let (root, pair_count) = reader
             .direct_hamt_root(parent)
             .map_err(map_map_update_plan_rejection)?
@@ -2164,20 +2247,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         ResidentMapHeapCompare::ChooseChild { left, right, .. } => (left, right),
                         ResidentMapHeapCompare::CompareParent { child, root, .. } => (child, root),
                     };
-                    let (left_role, right_role) = {
-                        let snapshot = self
-                            .direct_snapshot(parent_role, order)
-                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
-                        let left_role = snapshot
-                            .ordered_entry(left)
-                            .and_then(|entry| entry.key_role)
-                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
-                        let right_role = snapshot
-                            .ordered_entry(right)
-                            .and_then(|entry| entry.key_role)
-                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
-                        (left_role, right_role)
-                    };
+
                     if self
                         .direct_schedule(parent_role)
                         .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
@@ -2202,6 +2272,45 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                 required_seen: 0,
                             });
                         }
+                        let snapshot = self
+                            .direct_snapshot(parent_role, order)
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                        let opened = open_source
+                            .as_ref()
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+                        let key_locus = |position| {
+                            let entry = snapshot
+                                .ordered_entry(position)
+                                .filter(|entry| entry.key_role.is_some())
+                                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                            let word =
+                                entry
+                                    .checkpoint
+                                    .pair(opened, root, pair_count)
+                                    .map_err(|_| {
+                                        PreparedMapUpdateSemanticPlanRejection::SourceChanged
+                                    })?[0];
+                            let reader = LiveRegionSemanticSource {
+                                owner,
+                                source: LiveRegionSemanticStorage::Borrowed(opened),
+                                root: word,
+                                wire_identity: std::cell::OnceCell::new(),
+                            };
+                            Ok(match reader.word_value(word).map_err(map_map_update_plan_rejection)? {
+                                SemanticValue::Scalar(_) => PreparedLexicalSemanticValueLocus::DirectHamtScalar {
+                                    parent_role, pair_count, checkpoint: entry.checkpoint,
+                                    side: PreparedMapUpdateHybridEntrySide::Key,
+                                },
+                                SemanticValue::Object(object) => PreparedLexicalSemanticValueLocus::RootedObject(
+                                    self.resident_identities.get(&object).copied()
+                                        .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?,
+                                ),
+                            })
+                        };
+                        // Read the actual immutable entries, not caller-owned
+                        // bank words whose scalar/object class could change.
+                        let left_locus = key_locus(left)?;
+                        let right_locus = key_locus(right)?;
                         let identity = match authority {
                             PreparedLexicalSemanticAuthority::Activated(capability) => {
                                 owner.lexical_root_scan_identity(capability.vm())
@@ -2224,8 +2333,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                             .order_semantic
                             .pair_tasks
                             .push(PreparedLexicalSemanticPairTask::Values {
-                                left: PreparedLexicalSemanticValueLocus::RootedRole(left_role),
-                                right: PreparedLexicalSemanticValueLocus::RootedRole(right_role),
+                                left: left_locus,
+                                right: right_locus,
                                 relation: PreparedLexicalSemanticRelation::TotalOrder,
                             });
                     } else if !self
@@ -2585,6 +2694,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 else {
                     return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                 };
+                if self.resident_identities.get(&parent) != Some(&parent_role) {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                }
                 let loader_order = matches!(
                     self.semantic_for_target(target)
                         .and_then(|semantic| semantic.operation.as_ref())
@@ -2837,12 +2949,15 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                     wire_identity: std::cell::OnceCell::from(Ok(identity.clone())),
                                 };
                                 let parent = sibling_source.root_value().ok()?;
-                                let SemanticValue::Object(LiveSemanticObject::Resident(
-                                    sibling_resident,
-                                )) = parent
-                                else {
+                                let SemanticValue::Object(parent) = parent else {
                                     return None;
                                 };
+                                if self.resident_identities.get(&parent)
+                                    != Some(&sibling_parent_role)
+                                {
+                                    return None;
+                                }
+                                let LiveSemanticObject::Resident(sibling_resident) = parent;
                                 let sibling_word = if loader_order {
                                     sibling_source
                                         .resident_loader_field_word(sibling_resident, sibling_field)
@@ -3212,7 +3327,16 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         if !self
             .semantic_for_target_mut(target)
             .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
-            .bind_rooted_resident_child(task, parent_role, field, child_role)
+            .bind_rooted_resident_child_value(
+                task,
+                parent_role,
+                field,
+                if hybrid_entry.is_some() {
+                    PreparedLexicalSemanticValueLocus::RootedRole(child_role)
+                } else {
+                    PreparedLexicalSemanticValueLocus::RootedObject(child_role)
+                },
+            )
         {
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         }

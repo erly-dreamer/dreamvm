@@ -299,6 +299,8 @@ impl PreparedLexicalSemanticWorkspace {
         })
     }
 
+    // Ordinary ObjectField admission has already classified this child as an
+    // object.
     pub(super) fn bind_rooted_resident_child(
         &mut self,
         task: PreparedMapUpdateResidentSemanticTaskSide,
@@ -310,7 +312,7 @@ impl PreparedLexicalSemanticWorkspace {
             task,
             parent_role,
             field,
-            PreparedLexicalSemanticValueLocus::RootedRole(child_role),
+            PreparedLexicalSemanticValueLocus::RootedObject(child_role),
         )
     }
 
@@ -440,9 +442,15 @@ impl PreparedLexicalSemanticWorkspace {
             self.pair_tasks.last_mut()
         {
             for locus in [left, right] {
-                if *locus == PreparedLexicalSemanticValueLocus::RootedRole(from) {
-                    *locus = PreparedLexicalSemanticValueLocus::RootedRole(to);
-                    return true;
+                match locus {
+                    PreparedLexicalSemanticValueLocus::RootedRole(role)
+                    | PreparedLexicalSemanticValueLocus::RootedObject(role)
+                        if *role == from =>
+                    {
+                        *role = to;
+                        return true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -451,6 +459,10 @@ impl PreparedLexicalSemanticWorkspace {
             replaced |= task.replace_source_position(
                 PreparedLexicalSemanticValueLocus::RootedRole(from),
                 PreparedLexicalSemanticValueLocus::RootedRole(to),
+            );
+            replaced |= task.replace_source_position(
+                PreparedLexicalSemanticValueLocus::RootedObject(from),
+                PreparedLexicalSemanticValueLocus::RootedObject(to),
             );
         }
         replaced

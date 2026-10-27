@@ -653,6 +653,269 @@ fn flat_merge_gc_preserves_completed_subset_prefix() {
         maps.copy_from_slice(&inventory[..2]);
         bank = inventory[2..end].to_vec();
     }
+    // The actual mailbox entrypoints carry reservation and ref-event hooks.
+    // They preserve this same prefix through repeated moving publications.
+    let reference = domain.vm.mint_ref_words(&[101, 103, 107]).unwrap();
+    #[derive(Clone, Copy)]
+    enum IncomingBuild {
+        Message,
+        Pair,
+        DeferredPayload,
+    }
+    for mode in [
+        IncomingBuild::Message,
+        IncomingBuild::Pair,
+        IncomingBuild::DeferredPayload,
+    ] {
+        let mut inventory = maps.to_vec();
+        inventory.extend_from_slice(&bank);
+        let end = inventory.len();
+        let fields = LiveB5Source::open(&owner)
+            .unwrap()
+            .descriptor
+            .young_capacity
+            + 1;
+        let prepare = || {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let reference = builder.reference(reference.clone())?;
+                let mut values = vec![reference; fields];
+                let scalar = builder.small(42)?;
+                values[fields - 1] = scalar;
+                let payload = builder.tuple(&values)?;
+                let root = if matches!(mode, IncomingBuild::Message) {
+                    payload
+                } else {
+                    builder.tuple(&[payload, scalar])?
+                };
+                builder.select_result(root)
+            })
+            .unwrap()
+            .prepare_same_vm_process_term_build(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                TermBuildRootMap::from_complete_inventory_ordinals(end, Box::new([])).unwrap(),
+            )
+            .unwrap();
+            if !matches!(mode, IncomingBuild::DeferredPayload) {
+                plan.with_incoming_message_allocation(None)
+            } else {
+                plan
+            }
+        };
+        if matches!(mode, IncomingBuild::Message) {
+            let before = owner_projection_state(&owner);
+            let failed = owner.install_prepared_message_term_build(
+                &domain.lease,
+                inventory.clone().into_boxed_slice(),
+                RegionSetFragmentInstallVHeapBase::default(),
+                prepare(),
+                &mut || Err(RegionSetTermBuildRejection::Allocation),
+                None,
+                Some(RegionSetFlatMergeCollectionRefresh::new(
+                    GENERATION,
+                    &mut workspace,
+                    [0, 1],
+                    2..end,
+                )),
+            );
+            assert!(failed.is_err());
+            assert_eq!(owner_projection_state(&owner), before);
+            assert_eq!(workspace.flat_merge.as_ref().unwrap().next_key, 1);
+        }
+        let backing = b5_families::physical_identity(&owner).0;
+        let mut references = Vec::new();
+        let mut events = |reference| references.push(reference);
+        let mut reserve = || Ok(());
+        let refresh = Some(RegionSetFlatMergeCollectionRefresh::new(
+            GENERATION,
+            &mut workspace,
+            [0, 1],
+            2..end,
+        ));
+        let commit = match mode {
+            IncomingBuild::Message => owner.install_prepared_message_term_build(
+                &domain.lease,
+                inventory.into_boxed_slice(),
+                RegionSetFragmentInstallVHeapBase::default(),
+                prepare(),
+                &mut reserve,
+                Some(&mut events),
+                refresh,
+            ),
+            IncomingBuild::Pair => owner.install_prepared_message_pair_term_build(
+                &domain.lease,
+                inventory.into_boxed_slice(),
+                RegionSetFragmentInstallVHeapBase::default(),
+                prepare(),
+                &mut reserve,
+                Some(&mut events),
+                refresh,
+            ),
+            IncomingBuild::DeferredPayload => owner.install_prepared_tuple_payload_ref_term_build(
+                &domain.lease,
+                inventory.into_boxed_slice(),
+                RegionSetFragmentInstallVHeapBase::default(),
+                prepare(),
+                &mut events,
+                refresh,
+            ),
+        }
+        .unwrap();
+        assert_ne!(
+            backing,
+            b5_families::physical_identity(&owner).0,
+            "mailbox build must actually move"
+        );
+        assert_eq!(references, [[101, 103, 107]]);
+        let rewritten = commit.rewritten_existing_roots.unwrap();
+        maps.copy_from_slice(&rewritten[..2]);
+        bank = rewritten[2..end].to_vec();
+        assert_eq!(workspace.flat_merge.as_ref().unwrap().next_key, 1);
+    }
+    let fragment_domain = HamtFragmentDomain::new(&domain.vm);
+    for events_enabled in [false, true] {
+        let mut inventory = maps.to_vec();
+        inventory.extend_from_slice(&bank);
+        let end = inventory.len();
+        let fields = LiveB5Source::open(&owner)
+            .unwrap()
+            .descriptor
+            .young_capacity
+            + 1;
+        let owned = fragment_domain
+            .sealed_tuple(&vec![42; fields])
+            .0
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .collect::<Vec<_>>();
+        let prepare = || {
+            OwnedTerm::prepare_same_vm_process_import_batch_borrowed(
+                &owned,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            )
+            .unwrap()
+            .with_incoming_message_allocation(None)
+        };
+        let before = owner_projection_state(&owner);
+        let failed = owner
+            .install_prepared_same_vm_owned_term_import_batch_with_fragment_slot_and_ref_events(
+                &domain.lease,
+                inventory.clone().into_boxed_slice(),
+                prepare(),
+                RegionSetFragmentInstallVHeapBase::default(),
+                || Err(RegionSetTermBuildRejection::Allocation),
+                None,
+                Some(RegionSetFlatMergeCollectionRefresh::new(
+                    GENERATION,
+                    &mut workspace,
+                    [0, 1],
+                    2..end,
+                )),
+            );
+        assert!(failed.is_err());
+        assert_eq!(owner_projection_state(&owner), before);
+        assert_eq!(workspace.flat_merge.as_ref().unwrap().next_key, 1);
+        let backing = b5_families::physical_identity(&owner).0;
+        let mut events = |_| {};
+        let commit = owner
+            .install_prepared_same_vm_owned_term_import_batch_with_fragment_slot_and_ref_events(
+                &domain.lease,
+                inventory.into_boxed_slice(),
+                prepare(),
+                RegionSetFragmentInstallVHeapBase::default(),
+                || Ok(()),
+                events_enabled.then_some(&mut events as &mut dyn FnMut([u32; 3])),
+                Some(RegionSetFlatMergeCollectionRefresh::new(
+                    GENERATION,
+                    &mut workspace,
+                    [0, 1],
+                    2..end,
+                )),
+            )
+            .unwrap();
+        assert_ne!(
+            backing,
+            b5_families::physical_identity(&owner).0,
+            "owned mailbox import must actually move"
+        );
+        let rewritten = commit.rewritten_existing_roots.unwrap();
+        maps.copy_from_slice(&rewritten[..2]);
+        bank = rewritten[2..end].to_vec();
+        assert_eq!(workspace.flat_merge.as_ref().unwrap().next_key, 1);
+    }
+    // Mixed owned payload recipes use the shared fused import/build owner.
+    let mut inventory = maps.to_vec();
+    inventory.extend_from_slice(&bank);
+    let end = inventory.len();
+    let fields = LiveB5Source::open(&owner)
+        .unwrap()
+        .descriptor
+        .young_capacity
+        + 1;
+    let owned = fragment_domain
+        .sealed_tuple(&vec![42; fields])
+        .0
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .collect::<Vec<_>>();
+    let prepare = || {
+        PreparedTermBuildPlan::build(1, |builder, roots| {
+            let payload = builder.existing(roots.get(0).unwrap())?;
+            let root = builder.tuple(&[payload])?;
+            builder.select_result(root)
+        })
+        .unwrap()
+        .prepare_same_vm_owned_term_term_build(
+            owned.clone(),
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        )
+        .unwrap()
+        .with_incoming_message_allocation(None)
+    };
+    let before = owner_projection_state(&owner);
+    let failed = owner.install_prepared_message_owned_term_term_build(
+        &domain.lease,
+        inventory.clone().into_boxed_slice(),
+        prepare(),
+        RegionSetFragmentInstallVHeapBase::default(),
+        &mut || Err(RegionSetTermBuildRejection::Allocation),
+        None,
+        Some(RegionSetFlatMergeCollectionRefresh::new(
+            GENERATION,
+            &mut workspace,
+            [0, 1],
+            2..end,
+        )),
+    );
+    assert!(failed.is_err());
+    assert_eq!(owner_projection_state(&owner), before);
+    assert_eq!(workspace.flat_merge.as_ref().unwrap().next_key, 1);
+    let backing = b5_families::physical_identity(&owner).0;
+    let commit = owner
+        .install_prepared_message_owned_term_term_build(
+            &domain.lease,
+            inventory.into_boxed_slice(),
+            prepare(),
+            RegionSetFragmentInstallVHeapBase::default(),
+            &mut || Ok(()),
+            Some(&mut |_| {}),
+            Some(RegionSetFlatMergeCollectionRefresh::new(
+                GENERATION,
+                &mut workspace,
+                [0, 1],
+                2..end,
+            )),
+        )
+        .unwrap();
+    assert_ne!(
+        backing,
+        b5_families::physical_identity(&owner).0,
+        "fused mailbox recipe must actually move"
+    );
+    maps.copy_from_slice(&commit.rewritten_existing_roots[..2]);
+    bank = commit.rewritten_existing_roots[2..end].to_vec();
+    assert_eq!(workspace.flat_merge.as_ref().unwrap().next_key, 1);
     refuse_collection(&mut owner, &domain, maps, &bank, &mut workspace);
     for kind in [
         RegionSetCollectionKind::Minor,
@@ -718,6 +981,237 @@ fn flat_merge_gc_preserves_completed_subset_prefix() {
         &mut workspace,
         &mut bank,
         1
+    ));
+    owner.close();
+}
+
+#[test]
+fn flat_merge_young_scan_keeps_progress_through_ingress_and_resets_at_gc() {
+    let domain = Domain::new();
+    let literal = |key| {
+        EtfTerm::Map(vec![(
+            EtfTerm::SmallInteger(key),
+            EtfTerm::SmallInteger(10),
+        )])
+    };
+    let activate = |key| {
+        domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal(key))],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap()
+    };
+    let first = activate(1);
+    let second = activate(2);
+    for cohort in [&first, &second] {
+        cohort
+            .resident_literal_area()
+            .unwrap()
+            .enable_admission()
+            .unwrap();
+    }
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut roots = Vec::new();
+    append_canonical_direct_map(&mut owner, &domain, &mut roots, &[(1, 11)]);
+    append_canonical_direct_map(&mut owner, &domain, &mut roots, &[(2, 22)]);
+    for _ in 0..2 {
+        owner
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+            .unwrap();
+    }
+    let installed = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            roots.clone().into_boxed_slice(),
+            prepare_module_literal_batch(&first, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    if let Some(rewritten) = installed.rewritten_existing_roots {
+        roots = rewritten.into_vec();
+    }
+    roots.push(installed.exported_roots[0]);
+    let references = (0..200)
+        .map(|index| domain.vm.mint_ref_words(&[index + 1000, 1, 1]).unwrap())
+        .collect::<Vec<_>>();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut fields = Vec::new();
+        for reference in &references {
+            fields.push(builder.reference(reference.clone())?);
+        }
+        let root = builder.tuple(&fields)?;
+        builder.select_result(root)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(roots.len(), Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let installed = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            roots.clone().into_boxed_slice(),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    if let Some(rewritten) = installed.rewritten_existing_roots {
+        roots = rewritten.into_vec();
+    }
+    roots.push(installed.exported_root);
+    // Real promotion removes the first Area from Young by swap removal,
+    // leaving a valid order that differs from the cold directory order.
+    assert!(finish(
+        &mut owner,
+        &domain,
+        &first.lexical_semantic_capability(),
+        [roots[2], roots[0]],
+        &mut PreparedMapUpdateCandidateSemanticWorkspace::new(),
+        &mut Vec::new(),
+        4
+    ));
+    let young_order = owner.core.as_ref().unwrap().young_cold_slots.to_vec();
+    assert!(young_order[0] > young_order[1]);
+    let installed = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            roots.clone().into_boxed_slice(),
+            prepare_module_literal_batch(&second, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    if let Some(rewritten) = installed.rewritten_existing_roots {
+        roots = rewritten.into_vec();
+    }
+    assert_eq!(
+        &owner.core.as_ref().unwrap().young_cold_slots[..young_order.len()],
+        young_order.as_slice()
+    );
+    let mut maps = [installed.exported_roots[0], roots[1]];
+    let capability = second.lexical_semantic_capability();
+    let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+    let mut bank = Vec::new();
+    prove_prefix(
+        &mut owner,
+        &domain,
+        &capability,
+        maps,
+        &mut workspace,
+        &mut bank,
+        1,
+    );
+    let scan = owner
+        .advance_flat_map_merge_reuse(
+            &domain.lease,
+            GENERATION,
+            &mut workspace,
+            maps,
+            &mut bank,
+            &capability,
+            4,
+        )
+        .unwrap();
+    assert!(matches!(scan, RegionSetFlatMapMergeReuseStep::Pending(_)));
+    assert_eq!(workspace.flat_merge.as_ref().unwrap().young_index_cursor, 4);
+    let mut extra_roots = vec![roots[0], roots[2], roots[3]];
+    for moving in [true, false, true, false] {
+        let mut inventory = maps.to_vec();
+        inventory.extend_from_slice(&bank);
+        let bank_end = inventory.len();
+        inventory.extend_from_slice(&extra_roots);
+        let fields = if moving {
+            LiveB5Source::open(&owner)
+                .unwrap()
+                .descriptor
+                .young_capacity
+                + 1
+        } else {
+            1
+        };
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(42)?;
+            let root = builder.tuple(&vec![value; fields])?;
+            builder.select_result(root)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(inventory.len(), Box::new([]))
+                .unwrap(),
+        )
+        .unwrap();
+        let cursor = workspace.flat_merge.as_ref().unwrap().young_index_cursor;
+        let before = b5_families::physical_identity(&owner).0;
+        let commit = owner
+            .install_prepared_term_build_with_flat_merge_refresh(
+                &domain.lease,
+                inventory.clone().into_boxed_slice(),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+                Some(RegionSetFlatMergeCollectionRefresh::new(
+                    GENERATION,
+                    &mut workspace,
+                    [0, 1],
+                    2..bank_end,
+                )),
+            )
+            .unwrap();
+        assert_eq!(b5_families::physical_identity(&owner).0 != before, moving);
+        if let Some(rewritten) = commit.rewritten_existing_roots {
+            inventory = rewritten.into_vec();
+        }
+        assert_eq!(
+            workspace.flat_merge.as_ref().unwrap().young_index_cursor,
+            cursor
+        );
+        assert_eq!(
+            &owner.core.as_ref().unwrap().young_cold_slots[..young_order.len()],
+            young_order.as_slice()
+        );
+        maps.copy_from_slice(&inventory[..2]);
+        bank = inventory[2..bank_end].to_vec();
+        extra_roots = inventory[bank_end..].to_vec();
+        assert!(matches!(
+            owner
+                .advance_flat_map_merge_reuse(
+                    &domain.lease,
+                    GENERATION,
+                    &mut workspace,
+                    maps,
+                    &mut bank,
+                    &capability,
+                    4
+                )
+                .unwrap(),
+            RegionSetFlatMapMergeReuseStep::Pending(_)
+        ));
+        assert_eq!(
+            workspace.flat_merge.as_ref().unwrap().young_index_cursor,
+            cursor + 4
+        );
+    }
+    collect(
+        &mut owner,
+        &domain,
+        &mut maps,
+        &mut bank,
+        &mut workspace,
+        RegionSetCollectionKind::Minor,
+    );
+    assert_eq!(workspace.flat_merge.as_ref().unwrap().next_key, 1);
+    assert_eq!(workspace.flat_merge.as_ref().unwrap().young_index_cursor, 0);
+    assert!(finish(
+        &mut owner,
+        &domain,
+        &capability,
+        maps,
+        &mut workspace,
+        &mut bank,
+        4
     ));
     owner.close();
 }
@@ -1131,6 +1625,246 @@ fn flat_merge_state_admission_refusal_and_custody_preserve_original_progress() {
     ));
     foreign.close();
     owner.close();
+}
+
+#[test]
+fn flat_merge_rejects_descendant_substitution_during_normal_pending() {
+    for stage in [
+        DescendantStage::Registered,
+        DescendantStage::FirstPending,
+        DescendantStage::SecondPending,
+    ] {
+        for replace_with_scalar in [false, true] {
+            check_descendant_substitution(stage, replace_with_scalar);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DescendantStage {
+    Registered,
+    FirstPending,
+    SecondPending,
+}
+
+fn check_descendant_substitution(stage: DescendantStage, replace_with_scalar: bool) {
+    let domain = Domain::new();
+    let mut left_key = EtfTerm::SmallInteger(1);
+    for _ in 0..80 {
+        left_key = EtfTerm::Tuple(vec![left_key]);
+    }
+    let literal = EtfTerm::Map(vec![(left_key, EtfTerm::SmallInteger(10))]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    cohort
+        .resident_literal_area()
+        .unwrap()
+        .enable_admission()
+        .unwrap();
+    let capability = cohort.lexical_semantic_capability();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let value = builder.small(2)?;
+        let mut key = value;
+        for _ in 0..80 {
+            key = builder.tuple(&[key])?;
+        }
+        let map = builder.canonical_map(
+            &[(key, value)],
+            CanonicalMapBuildBudget::new(
+                1,
+                1,
+                1_000_000,
+                MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+            ),
+        )?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let built = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    let imported = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([built.exported_root]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let right = imported
+        .rewritten_existing_roots
+        .as_deref()
+        .map_or(built.exported_root, |roots| roots[0]);
+    let maps = [imported.exported_roots[0], right];
+    let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+    let mut bank = Vec::new();
+    let original_keys = owner
+        .map_update_direct_flat_shape(right)
+        .unwrap()
+        .unwrap()
+        .keys_tuple;
+    let before = owner_projection_state(&owner);
+    let mut substituted = false;
+    for _ in 0..20_000 {
+        let children = workspace.semantic.pending_rooted_resident_children();
+        let paired = matches!(stage, DescendantStage::SecondPending)
+            && children[0].is_some()
+            && children[1].is_some();
+        if paired {
+            // Exercise the real two-root admission cut with its existing
+            // capacity already available, as on a warmed runtime workspace.
+            workspace.resident_roles.try_reserve(2).unwrap();
+            workspace.resident_identities.try_reserve(2).unwrap();
+        }
+        let step = owner.advance_flat_map_merge_reuse(
+            &domain.lease,
+            GENERATION,
+            &mut workspace,
+            maps,
+            &mut bank,
+            &capability,
+            if paired { 2 } else { 1 },
+        );
+        match step {
+            Err(_) if substituted => {
+                assert_eq!(
+                    owner
+                        .map_update_direct_flat_shape(right)
+                        .unwrap()
+                        .unwrap()
+                        .keys_tuple,
+                    original_keys
+                );
+                assert_eq!(owner_projection_state(&owner), before);
+                owner.close();
+                return;
+            }
+            Err(error) => panic!("unmodified operation refused: {error:?}"),
+            Ok(RegionSetFlatMapMergeReuseStep::Pending(step)) => {
+                reserve(&mut workspace, step.progress, &mut bank);
+                if !substituted {
+                    let keys = owner
+                        .map_update_direct_flat_shape(maps[1])
+                        .unwrap()
+                        .unwrap()
+                        .keys_tuple;
+                    let mut right_outer = ExecutionWord::nil();
+                    owner
+                        .project_owner_tuple_element_into(keys, 0, &mut right_outer)
+                        .unwrap();
+                    let left_keys = owner
+                        .map_update_direct_flat_shape(maps[0])
+                        .unwrap()
+                        .unwrap()
+                        .keys_tuple;
+                    let mut left_outer = ExecutionWord::nil();
+                    owner
+                        .project_owner_tuple_element_into(left_keys, 0, &mut left_outer)
+                        .unwrap();
+                    for (index, word) in bank.iter_mut().enumerate().skip(3) {
+                        let role = index + 2;
+                        let selected = match stage {
+                            DescendantStage::Registered => workspace.resident_roles.contains(&role),
+                            DescendantStage::FirstPending => {
+                                workspace.pending_resident_role == Some(role)
+                            }
+                            DescendantStage::SecondPending => {
+                                workspace.pending_resident_role_after_pair == Some(role)
+                            }
+                        };
+                        if !selected {
+                            continue;
+                        }
+                        let mut matching_other = None;
+                        let mut left = left_outer;
+                        let mut right = right_outer;
+                        for _ in 0..80 {
+                            if *word == left {
+                                matching_other = Some(right);
+                                break;
+                            }
+                            if *word == right {
+                                matching_other = Some(left);
+                                break;
+                            }
+                            let mut next_left = ExecutionWord::nil();
+                            let mut next_right = ExecutionWord::nil();
+                            if !owner
+                                .project_owner_tuple_element_into(left, 0, &mut next_left)
+                                .unwrap()
+                                || !owner
+                                    .project_owner_tuple_element_into(right, 0, &mut next_right)
+                                    .unwrap()
+                            {
+                                break;
+                            }
+                            left = next_left;
+                            right = next_right;
+                        }
+                        if let Some(other) = matching_other {
+                            *word = if replace_with_scalar {
+                                owner.small_word(2).unwrap()
+                            } else {
+                                other
+                            };
+                            substituted = true;
+                            break;
+                        }
+                    }
+                    if substituted && !matches!(stage, DescendantStage::Registered) {
+                        let mut inventory = maps.to_vec();
+                        inventory.extend_from_slice(&bank);
+                        let original = inventory.clone();
+                        let end = inventory.len();
+                        assert!(
+                            owner
+                                .compact_stopped_roots_with_flat_merge_refresh(
+                                    &domain.lease,
+                                    RegionSetCollectionKind::Full,
+                                    &mut inventory,
+                                    None,
+                                    &literal_area_scan::NoRetainedFragments,
+                                    Some(RegionSetFlatMergeCollectionRefresh::new(
+                                        GENERATION,
+                                        &mut workspace,
+                                        [0, 1],
+                                        2..end
+                                    )),
+                                    |_| true,
+                                    |_| 0,
+                                )
+                                .is_err(),
+                            "pending projected roles must qualify before collection"
+                        );
+                        assert_eq!(inventory, original);
+                        assert_eq!(owner_projection_state(&owner), before);
+                    }
+                }
+            }
+            Ok(terminal) if substituted => {
+                panic!("substituted {stage:?} descendant reached {terminal:?}")
+            }
+            Ok(_) => panic!("unmatched keys finished before {stage:?} descendant replacement"),
+        }
+    }
+    panic!("{stage:?} descendant replacement was not exercised")
 }
 
 #[test]

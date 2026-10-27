@@ -5096,7 +5096,10 @@ enum PreparedLexicalSemanticObjectLocus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum PreparedLexicalSemanticValueLocus {
     Root,
+    // Logical roots can include scalar snapshot keys and aliased seeds.
     RootedRole(usize),
+    // An admitted object child must keep its exact canonical identity.
+    RootedObject(usize),
     DirectHamtScalar {
         parent_role: usize,
         pair_count: usize,
@@ -16150,7 +16153,17 @@ fn initialize_relocated_descriptors(
             faults,
         )?;
     }
-    draft.core_mut().rebuild_young_cold_slots();
+    if collection.is_none() {
+        // Ordinary replacement preserves every original slot and its age.
+        // Keep its actual membership order, including prior swap removals;
+        // incoming records append after this prefix in the same reserved Vec.
+        let destination = &mut draft.core_mut().young_cold_slots;
+        assert!(destination.capacity() >= source.core.young_cold_slots.len());
+        destination.clear();
+        destination.extend_from_slice(&source.core.young_cold_slots);
+    } else {
+        draft.core_mut().rebuild_young_cold_slots();
+    }
     Ok(())
 }
 
