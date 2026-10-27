@@ -38,6 +38,7 @@ pub struct StorageAccessCounts {
 }
 
 thread_local! {
+    static REFUSE_DETACH_CHILD_WORK: Cell<u8> = const { Cell::new(0) };
     static COUNTS: Cell<StorageAccessCounts> = const {
         Cell::new(StorageAccessCounts {
             source_openings: 0,
@@ -54,6 +55,29 @@ thread_local! {
             etf_bigint_limb_reads: 0,
         })
     };
+}
+
+/// Refuse the next actual detach child-work allocation after parent admission.
+#[doc(hidden)]
+pub fn refuse_next_detach_child_work_allocation() {
+    REFUSE_DETACH_CHILD_WORK.set(1);
+}
+
+/// Whether the armed child-work refusal was reached.
+#[doc(hidden)]
+pub fn take_detach_child_work_refusal() -> bool {
+    REFUSE_DETACH_CHILD_WORK.replace(0) == 2
+}
+
+pub(crate) fn refuse_detach_child_work_allocation() -> bool {
+    REFUSE_DETACH_CHILD_WORK.with(|state| {
+        if state.get() == 1 {
+            state.set(2);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// Zero this thread's counters.

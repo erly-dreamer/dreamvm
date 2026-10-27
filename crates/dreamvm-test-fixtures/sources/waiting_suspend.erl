@@ -20,7 +20,7 @@
 %%     ERTS_MON_TYPE_SUSPEND demonitor handling,
 %%     erts_proc_sig_handle_incoming, execute_sys_tasks
 -module(waiting_suspend).
--export([run/0, timer_refs_run/0, remaining_timer_run/0, moved_timer_run/0, worker/2, parked_worker/1, watched/0, traced_wait/1, traced_compound_wait/1, token_receiver/0]).
+-export([run/0, timer_refs_run/0, remaining_timer_run/0, moved_timer_run/0, worker/2, parked_worker/1, watched/0, traced_wait/1, traced_compound_wait/1, traced_dynamic_wait/1, token_receiver/0]).
 
 run() ->
     Parent = self(),
@@ -148,6 +148,11 @@ traced_wait(Target) ->
 
 traced_compound_wait(Target) ->
     erlang:seq_trace(label, {compound, [7, 8, 9]}),
+    Target ! token_seed,
+    receive stop -> ok end.
+
+traced_dynamic_wait(Target) ->
+    erlang:seq_trace(label, {compound, [7, 8, Target]}),
     Target ! token_seed,
     receive stop -> ok end.
 

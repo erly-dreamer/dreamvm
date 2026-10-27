@@ -20918,6 +20918,12 @@ fn advance_region_set_detach_traversal(
         selected_send_copy::add_occurrence(traversal, source_path, subtotal)?;
     }
     if field_count > 0 {
+        #[cfg(feature = "test-observability")]
+        if traversal.work.len() == traversal.work.capacity()
+            && crate::storage_access_observation::refuse_detach_child_work_allocation()
+        {
+            return Err(RegionSetFragmentDetachRejection::AllocationFailure);
+        }
         reserve_detach_vec(
             &mut traversal.work,
             1,

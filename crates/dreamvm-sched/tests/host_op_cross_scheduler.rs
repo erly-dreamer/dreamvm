@@ -132,7 +132,10 @@ fn pinned_pair_with(
         RECEIVER_SCHED,
     );
 
-    if sender_function == "traced_wait" || sender_function == "traced_compound_wait" {
+    if matches!(
+        sender_function,
+        "traced_wait" | "traced_compound_wait" | "traced_dynamic_wait"
+    ) {
         seed_host_token(&mut schedulers[SENDER_SCHED], &sender, sender_function);
     }
 
@@ -750,6 +753,40 @@ fn traced_host_send_installs_the_senders_token_on_a_sibling_receiver() {
         matches!(result, Term::Tuple(ref fields) if fields.len() == 2
         && fields[0] == Term::Atom(Atom::known("label"))
         && matches!(fields[1], Term::SmallInteger(88) | Term::Integer(88)))
+    );
+}
+
+#[test]
+fn native_label_detach_restarts_after_child_work_refusal() {
+    let (mut schedulers, sender, receiver) =
+        pinned_pair_with("traced_dynamic_wait", "token_receiver");
+    dreamvm_term::storage_access_observation::refuse_next_detach_child_work_allocation();
+    queue_send(
+        &mut schedulers[SENDER_SCHED],
+        sender.clone(),
+        SendDest::LocalPid(receiver.clone()),
+        &Term::SmallInteger(2),
+    );
+    assert!(
+        dreamvm_term::storage_access_observation::take_detach_child_work_refusal(),
+        "the real label traversal reaches the injected allocation failure"
+    );
+    assert_eq!(
+        token_receive_result(&mut schedulers[RECEIVER_SCHED], &receiver),
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("label")),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("compound")),
+                Term::List {
+                    elements: vec![
+                        Term::SmallInteger(7),
+                        Term::SmallInteger(8),
+                        Term::Pid(sender.to_erly())
+                    ],
+                    tail: Box::new(Term::Nil)
+                },
+            ])
+        ]),
     );
 }
 
