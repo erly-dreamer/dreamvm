@@ -1105,7 +1105,7 @@ pub(crate) fn commit_owner_local_alias_copy(
 /// The source term view holds the same heap stable until publication. A miss
 /// leaves the selected-send holder and its ordinary settlement untouched.
 #[cfg(feature = "beam")]
-fn try_dispatcher_self_send(
+pub(super) fn try_dispatcher_self_send(
     context: &mut ResidentCallbackContext<'_, '_>,
     source: &mut dreamvm_gc::ProcessTermScope<'_>,
     target: &DreamPid,
@@ -1136,31 +1136,11 @@ fn try_dispatcher_self_send(
     if priority && process.try_prepare_signal_count_units().is_err() {
         return Outcome::Miss;
     }
-    // A receive trace needs the original selected-send settlement and its
-    // trace holder. Inspect the same session snapshot before reserving Inbox
-    // space, without preparing that holder on a declined direct send.
-    if !process.flags.sensitive {
-        match vm {
-            Some(vm) => {
-                let Ok(routes) = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
-                    vm,
-                    &process.pid,
-                    dreamvm_trace::registry::SelectedMessageTraceClass::Receive,
-                ) else {
-                    return Outcome::Miss;
-                };
-                if !routes.is_empty() {
-                    return Outcome::Miss;
-                }
-            }
-            None if process.flags.effective_trace_flags() & dreamvm_trace::flags::TRACE_RECEIVE
-                != 0 =>
-            {
-                return Outcome::Miss;
-            }
-            None => {}
-        }
-    }
+    let routes = match prepare_selected_receive_trace_routes(vm, process) {
+        Ok(routes) => routes,
+        Err(()) => return Outcome::Miss,
+    };
+    let has_receive_trace = !routes.is_empty();
     let placeholder = source.nil();
     let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
         process.effective_message_queue_data_off_heap(),
@@ -1182,9 +1162,21 @@ fn try_dispatcher_self_send(
             }
             process.with_empty_owner_local_arrival_frontier(|process| {
                 prepared.install_existing_owner_word(message);
-                let (_, marker_units) = process.inbox.publish_owner_local_direct_message(prepared);
+                let (bookmark, marker_units) =
+                    process.inbox.publish_owner_local_direct_message(prepared);
                 *copy_debit = Some(0);
                 process.add_signal_count_units(marker_units);
+                if !routes.is_empty() {
+                    process.install_selected_receive_trace_holder(
+                        dreamvm_process::SelectedPendingReceiveTrace {
+                            bookmark,
+                            from: dreamvm_resources::SelectedMessageFrom::Process(target.clone()),
+                            routes,
+                            message_source: None,
+                            batch_prepared: false,
+                        },
+                    );
+                }
                 Some(())
             })
         })
@@ -1194,7 +1186,11 @@ fn try_dispatcher_self_send(
     if accepted {
         #[cfg(feature = "test-observability")]
         crate::effect_counters::record_fitting_send_publication();
-        Outcome::Published
+        if has_receive_trace {
+            Outcome::PublishedStop
+        } else {
+            Outcome::Published
+        }
     } else {
         Outcome::Miss
     }

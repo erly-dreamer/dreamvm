@@ -218,6 +218,29 @@ impl ProcessImpl {
             .ok_or(SelectedSendFailure::StaleRequest)
     }
 
+    /// Qualify the original tokenless direct self target without cloning trace routes.
+    #[doc(hidden)]
+    pub fn selected_send_is_unprioritized_self(
+        &self,
+        request: &SelectedSendRequest,
+        pid: &Pid,
+    ) -> Result<bool, SelectedSendFailure> {
+        let holder = self.validate_selected_send_request(request)?;
+        if holder.policy.priority {
+            return Ok(false);
+        }
+        Ok(match &holder.target {
+            SelectedSendTarget::Pid(target) | SelectedSendTarget::Registered { target, .. } => {
+                target == pid
+            }
+            SelectedSendTarget::LocalRegistered {
+                target: Some(target),
+                ..
+            } => target == pid,
+            _ => false,
+        })
+    }
+
     /// Whether one exact selected send targets the local port terminal.
     #[doc(hidden)]
     pub fn selected_send_targets_port(

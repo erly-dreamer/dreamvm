@@ -4642,7 +4642,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
             );
         }
-        let postpublication_containment = admission
+        let mut postpublication_containment = admission
             .take()
             .map(PreparedSelectedSendAdmission::into_containment)
             .or(local_containment)
@@ -4680,11 +4680,94 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
             );
         }
+        let self_shared = match (&completion, &payload) {
+            (
+                crate::task::PendingResidentSendCompletion::Beam(request),
+                PendingResidentSendPayload::Ready(delivery),
+            ) => {
+                delivery.destination_pid() == &self.process().pid
+                    && !self.process().has_selected_seq_trace_token()
+                    && !self.process().effective_message_queue_data_off_heap()
+                    && task
+                        .interp
+                        .selected_send_is_unprioritized_self(request, &self.process().pid)
+                        .unwrap_or(false)
+            }
+            _ => false,
+        };
         if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace) {
             crate::host_attachment::retire_panic_contained(incident);
             let failure =
                 self.abort_selected_send_completion(task, &mut completion, Failure::Publication);
             return RunningResidentSendSettlement::Fatal(failure);
+        }
+        let mut self_share_needs_service = false;
+        if self_shared {
+            let crate::task::PendingResidentSendCompletion::Beam(request) = &completion else {
+                unreachable!("self sharing retains the original BEAM request");
+            };
+            let message = match task.interp.selected_send_message_word(request) {
+                Ok(message) => message,
+                Err(failure) => return RunningResidentSendSettlement::Fatal(failure),
+            };
+            let sender = self.process().pid.clone();
+            let mut copy_debit = None;
+            let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::process_kernel::send::try_dispatcher_self_send(
+                    &mut self.context,
+                    heap_scope,
+                    &sender,
+                    message,
+                    false,
+                    self.vm_registries,
+                    &mut copy_debit,
+                )
+            }));
+            let published = match published {
+                Ok(result) => result,
+                Err(incident) => {
+                    retain_first_panic(
+                        Err(incident),
+                        &mut postpublication_containment.terminal.holder_drop_panic,
+                    );
+                    if copy_debit.is_none() {
+                        return self.finish_selected_beam_send_postpublication(
+                            task,
+                            heap_scope,
+                            postpublication_containment,
+                        );
+                    }
+                    dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop
+                }
+            };
+            if matches!(
+                published,
+                dreamvm_process::FittingOwnerLocalEffectResult::Miss
+            ) {
+                drop(postpublication_containment);
+                return RunningResidentSendSettlement::Retry(
+                    crate::task::PendingResidentSend::Prepared {
+                        admission: None,
+                        completion,
+                        ordinary: Default::default(),
+                        seq_trace: None,
+                        payload,
+                    },
+                );
+            }
+            self_share_needs_service = matches!(
+                published,
+                dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop
+            );
+            task.interp.settle_selected_send_copy(
+                request,
+                copy_debit.expect("a published self send has a receipt"),
+            );
+            let unused = std::mem::replace(&mut payload, PendingResidentSendPayload::Dropped);
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(unused))),
+                &mut postpublication_containment.terminal.holder_drop_panic,
+            );
         }
         let mut remote_fiber_receipt = None;
         match payload {
@@ -4766,11 +4849,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         beam_completion.expect("a prepared BEAM send retains its completion word"),
                     );
                 }
+                if postpublication_containment
+                    .terminal
+                    .holder_drop_panic
+                    .is_some()
+                {
+                    return self.finish_selected_beam_send_postpublication(
+                        task,
+                        heap_scope,
+                        postpublication_containment,
+                    );
+                }
                 if !self.has_current_resident_action() {
                     drop(postpublication_containment);
-                    return RunningResidentSendSettlement::Installed(
-                        crate::task::PendingResidentSendOutcome::BeamContinue,
-                    );
+                    return RunningResidentSendSettlement::Installed(if self_share_needs_service {
+                        crate::task::PendingResidentSendOutcome::BeamYield
+                    } else {
+                        crate::task::PendingResidentSendOutcome::BeamContinue
+                    });
                 }
                 match self.drain_current_selected_staging(task, heap_scope) {
                     ActiveSelectedStagingDrain::Drained {
