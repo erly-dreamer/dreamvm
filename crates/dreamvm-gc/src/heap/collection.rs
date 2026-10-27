@@ -1589,8 +1589,9 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
     }
 
     /// Retain the inventory's existing Fragment loans without allocating
-    /// another list. The scheduler supplies the selected retained carriers
-    /// with their ordinals bound to its sealed root categories.
+    /// another list. The scheduler supplies all attached carriers with their
+    /// ordinals bound to its root categories; placements select those that
+    /// remain outside the process heap after collection.
     ///
     /// # Panics
     /// Panics on duplicate admission.
