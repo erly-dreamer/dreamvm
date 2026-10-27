@@ -569,7 +569,8 @@ occupancy or physical cold-record capacity:
 | Heap binary through 64 bytes | 2 + ceil(bit_length / 64) |
 | Refc binary above 64 bytes | 8 |
 
-Synthetic match backing contributes zero to avoid charging it twice. Direct
+A synthetic match window contributes zero. Its original owned binary lease
+or inline source remains reachable and contributes its ordinary charge. Direct
 semantic observations count current slots by allocation age, rather than
 cumulative construction. Young/old semantic limits and physical relocation
 extents remain distinct.
@@ -589,7 +590,7 @@ graft changes edges without changing allocation stock. The stock includes
 normalized BigInts, finite Floats, Ref/PID/Port identities, MagicRef, Resource,
 Fun, FlatMap, MatchContext, NativeRecord and owned BinaryLease shells. Direct
 HAMT allocations use their semantic geometry. Borrowed literal leases, Area
-bodies and internal match backings contribute no process semantic words. This
+bodies and synthetic match windows contribute no process semantic words. This
 is not complete OTP heap accounting; the exact census remains available as the
 test/debug oracle and fallback where an existing producer does not already
 materialize exact occupancy.

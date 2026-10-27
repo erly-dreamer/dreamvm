@@ -927,8 +927,10 @@ message-buffer extent and outside contiguous admission. Root-filtered unread
 observation retains the exact combined-minus-ordinary reachability query.
 The stock includes the admitted Direct and cold semantic families, including
 MagicRef, Resource, MatchContext and NativeRecord. Area bindings, borrowed
-literal leases and private match backing do not contribute process semantic
-words. Shared-map attribution and complete OTP heap accounting remain open.
+literal leases and synthetic match windows do not contribute process semantic
+words. The retained original owned lease or inline source still contributes its
+ordinary charge. Shared-map attribution and complete OTP heap accounting remain
+open.
 The census is also the test and replacement-publication oracle.
 
 The physical Minor cut remains conservative: every occupied Old direct object
