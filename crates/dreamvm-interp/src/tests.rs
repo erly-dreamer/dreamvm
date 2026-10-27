@@ -11475,3 +11475,286 @@ fn light_tail_return_receipt_requires_authored_call_ext_only() {
         ResidentStatelessBifSite::CallExtOnly,
     );
 }
+
+/// The real Start holder keeps its active source through an inventory refusal
+/// and publishes the same pinned lease after the moving fallback.
+#[test]
+fn binary_match_start_holder_retries_moving_install_without_early_pin() {
+    use core::convert::Infallible;
+    use dreamvm_gc::ProcessRegionTermTailBuildAttempt;
+    use dreamvm_term::{OwnedBitstringBytes, PreparedTermBuildPlan, TermBuildRootMap};
+
+    let atoms = Arc::new(make_atom_table());
+    let bifs = BifTable::new();
+    let providers = ProcessBifTable::new();
+    let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+    let domain = activation
+        .server
+        .lock()
+        .unwrap()
+        .vm_identity_domain()
+        .clone();
+    let module = activation.publish(
+        Arc::new(lower_test_module(
+            dreamvm_test_fixtures::fixture_bytes("bs_match_field_size"),
+            &bifs,
+        )),
+        dreamvm_loader::LoadedModuleInfo {
+            name: erly_symbols::Atom::known("bs_match_field_size"),
+            md5: [0; 16],
+            on_load: None,
+        },
+        None,
+    );
+    let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+        Arc::clone(&atoms),
+        Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+        Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+        dreamvm_process::ProcessLimit::DEFAULT,
+        domain.clone(),
+        activation._term_owner.acquire_scheduler_lease().unwrap(),
+    );
+    let mut heap =
+        dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 4096).unwrap();
+    let mut process = heap
+        .with_term_scope(|scope| Process::new_in_term_scope(domain.mint_pid(1, 0).unwrap(), scope));
+    process.ip = module
+        .module()
+        .resolve_function(&erly_symbols::Atom::known("get_binary"), 2)
+        .unwrap();
+    process.seed_activated_dispatch_module(&module);
+    process.fcalls = 100;
+    process.x_regs[0] = dreamvm_term::execution_word_proof().small(1).unwrap();
+    let writer_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let writer = builder.active_writable_binary(256)?;
+        builder.select_result(writer)
+    })
+    .unwrap();
+    heap.with_term_scope(|mut scope| {
+        scope
+            .prepare_term_build(
+                &activation.lease,
+                writer_plan,
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                |_| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_parts()
+            .0
+            .publish_into(&mut process.x_regs[1]);
+    });
+    let original_writer = process.x_regs[1];
+    let original_binary = heap.with_term_scope(|scope| scope.collect_live_binary_process_info());
+    assert_eq!(original_binary.len(), 1);
+    let empty_tail = OwnedBitstringBytes::try_from_vec(Vec::new(), 0).unwrap();
+    heap.with_term_scope(|mut scope| {
+        scope
+            .finish_active_writable_tail(original_writer, 0, &empty_tail)
+            .unwrap();
+    });
+
+    // Exhaust fitting direct space without moving the rooted writer. Each
+    // discarded tuple remains ordinary unreachable heap stock until GC.
+    heap.with_term_scope(|mut scope| {
+        let mut exhausted = false;
+        for _ in 0..8192 {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let item = builder.small(7)?;
+                let tuple = builder.tuple(&[item])?;
+                builder.select_result(tuple)
+            })
+            .unwrap();
+            match scope
+                .try_term_tail_build(
+                    &activation.lease,
+                    plan,
+                    Vec::new(),
+                    |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                )
+                .unwrap()
+            {
+                ProcessRegionTermTailBuildAttempt::Appended(built) => drop(built),
+                ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => {
+                    drop(pending);
+                    exhausted = true;
+                    break;
+                }
+            }
+        }
+        assert!(exhausted, "fixture forces the actual nonmoving tail miss");
+    });
+
+    let request = heap.with_term_scope(|mut scope| {
+        let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+        let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+        context.term_context = Some(&terms);
+        let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
+            .with_preemptible(false);
+        match dispatcher.run_slot() {
+            Err(InterpError::StatelessBifDispatchRequested { request }) => request,
+            other => panic!("the real bs_start_match3 retains its holder: {other:?}"),
+        }
+    });
+    assert_eq!(request.target(), ResidentBifTarget::BinaryMatch);
+    let target = process.prepare_resident_stateless_bif(&request).unwrap();
+    let before_ip = process.ip;
+    let before_fcalls = process.fcalls;
+    let before_holder = process
+        .gates
+        .resident_stateless_bif()
+        .as_ref()
+        .unwrap()
+        .arguments
+        .clone();
+    assert_eq!(before_holder[0], original_writer);
+
+    // Mirror the scheduler's selected Prefix(1) transaction. Refusing the
+    // complete inventory returns the original prepared miss without pinning.
+    for refuse in [true, false] {
+        let (plan, pin) = heap.with_term_scope(|mut scope| {
+            let invocation = process
+                .invoke_resident_stateless_bif(target, &mut scope, &bifs, None)
+                .unwrap();
+            let ResidentStatelessBifInvocation::Synchronous {
+                terminal:
+                    ResidentStatelessBifStagedTerminal::ReturnBuild {
+                        arguments: ResidentBuildArgumentSelection::Prefix(1),
+                        pins,
+                        plan,
+                    },
+                retained_pins,
+            } = invocation
+            else {
+                panic!("Start retains its original one-root build")
+            };
+            assert!(pins.is_empty());
+            assert!(retained_pins.is_empty());
+            let pin = process
+                .pin_resident_stateless_bif_argument(target, &mut scope, 0)
+                .unwrap();
+            (plan, pin)
+        });
+        let pending = heap.with_term_scope(|mut scope| {
+            match scope
+                .try_term_tail_build(
+                    &activation.lease,
+                    plan,
+                    vec![pin],
+                    |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                )
+                .unwrap()
+            {
+                ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => pending,
+                ProcessRegionTermTailBuildAttempt::Appended(_) => panic!("the context must move"),
+            }
+        });
+        if refuse {
+            let failure = heap.with_term_scope(|mut scope| {
+                match scope.prepare_term_tail_build_with_inventory(
+                    &activation.lease,
+                    pending,
+                    |_| Err::<dreamvm_gc::Rootset<'_>, ()>(()),
+                ) {
+                    Err(failure) => failure,
+                    Ok(_) => panic!("the selected inventory refusal must be preserved"),
+                }
+            });
+            drop(failure);
+            assert_eq!(process.ip, before_ip);
+            assert_eq!(process.fcalls, before_fcalls);
+            assert_eq!(process.x_regs[1], original_writer);
+            assert_eq!(
+                process
+                    .gates
+                    .resident_stateless_bif()
+                    .as_ref()
+                    .unwrap()
+                    .arguments,
+                before_holder
+            );
+            heap.with_term_scope(|mut scope| {
+                scope
+                    .finish_active_writable_tail(original_writer, 0, &empty_tail)
+                    .unwrap();
+            });
+            continue;
+        }
+        let lifecycle = InterpreterExecutionRootLifecycle::Running {
+            x_extent: process.x_regs.len(),
+            y_extent: process.y_stack.len(),
+        };
+        let root_count = process
+            .execution_root_counts(lifecycle, false)
+            .counts
+            .iter()
+            .sum();
+        let built = heap.with_term_scope(|mut scope| {
+            let prepared = scope
+                .prepare_term_tail_build_with_inventory(&activation.lease, pending, |admission| {
+                    let mut roots = dreamvm_gc::Rootset::with_capacity(root_count);
+                    process.visit_execution_roots_mut(
+                        lifecycle,
+                        |_, root| {
+                            admission.admit(*root).unwrap();
+                            roots.push(root);
+                        },
+                        |_, _, _, _, _| {},
+                        |_, _, _, _| {},
+                        |_, _, _, _| {},
+                        |_, _, _, _, _| {},
+                        |_, _, _, _, _, _| {},
+                    );
+                    Ok::<_, Infallible>(roots)
+                })
+                .unwrap_or_else(|_| panic!("the original holder admits its moving roots"));
+            prepared.build().unwrap().into_parts().0
+        });
+        let rewritten = process.x_regs[1];
+        assert_ne!(rewritten, original_writer);
+        assert_eq!(
+            process
+                .gates
+                .resident_stateless_bif()
+                .as_ref()
+                .unwrap()
+                .arguments[0],
+            rewritten
+        );
+        heap.with_term_scope(|mut scope| {
+            process
+                .finish_resident_binary_match_build(target, built, &mut scope)
+                .unwrap();
+            assert!(
+                scope
+                    .finish_active_writable_tail(rewritten, 0, &empty_tail)
+                    .is_err()
+            );
+            let holder = process.gates.resident_stateless_bif().as_ref().unwrap();
+            assert!(
+                scope
+                    .with_term_ref(holder.arguments[1], |term| term.is_binary_match_context())
+                    .unwrap()
+                    .unwrap()
+            );
+            let now = scope.collect_live_binary_process_info();
+            assert_eq!(now.len(), 1, "context reuses the writer's original lease");
+            assert_eq!(now[0].0, original_binary[0].0);
+        });
+        assert_eq!((process.ip, process.fcalls), (before_ip, before_fcalls));
+        heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            context.term_context = Some(&terms);
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
+                .with_preemptible(false);
+            let _ = dispatcher.run_slot();
+            assert_eq!(
+                dispatcher.test_inline_stateless_bif_invocations, 0,
+                "the completed Start is not replayed"
+            );
+        });
+    }
+}

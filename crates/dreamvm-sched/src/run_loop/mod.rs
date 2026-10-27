@@ -925,25 +925,35 @@ impl PendingGc {
 
     pub(crate) fn freezes_source(&self) -> bool {
         fn phase_freezes(phase: &PendingSelectedGcPhase) -> bool {
+            // Start remains in the seat while trace publication temporarily
+            // lends its trace. Keep the captured observation valid throughout
+            // that callback and the collection that follows it.
             matches!(
                 phase,
-                PendingSelectedGcPhase::Admission(
-                    dreamvm_gc::ProcessRegionCollectionAdmission::Resume(_)
-                ) | PendingSelectedGcPhase::Max(_)
+                PendingSelectedGcPhase::Start(_)
+                    | PendingSelectedGcPhase::Admission(_)
+                    | PendingSelectedGcPhase::Max(_)
                     | PendingSelectedGcPhase::MinorEnd(_)
                     | PendingSelectedGcPhase::MajorStart(_)
+                    | PendingSelectedGcPhase::Completed { .. }
             )
         }
         match self {
             Self::SystemTask(pending) => {
-                if matches!(pending.purpose, PendingSystemTaskGcPurpose::LiteralRelease { .. } | PendingSystemTaskGcPurpose::NativeLiteralRelease) {
-                    !matches!(pending.phase, Some(PendingSelectedGcPhase::Cancelled))
+                if matches!(pending.phase, Some(PendingSelectedGcPhase::Cancelled)) {
+                    false
                 } else {
-                    pending.phase.as_ref().is_some_and(phase_freezes)
+                    matches!(
+                        pending.purpose,
+                        PendingSystemTaskGcPurpose::LiteralRelease { .. }
+                            | PendingSystemTaskGcPurpose::NativeLiteralRelease
+                    ) || pending.phase.as_ref().is_some_and(phase_freezes)
                 }
             }
             Self::PostDispatch(pending) => match pending.state.as_ref() {
-                Some(PendingPostDispatchGcState::BeforeCollection { phase: Some(phase), .. }) => phase_freezes(phase),
+                Some(PendingPostDispatchGcState::BeforeCollection {
+                    phase: Some(phase), ..
+                }) => phase_freezes(phase),
                 _ => false,
             },
         }
