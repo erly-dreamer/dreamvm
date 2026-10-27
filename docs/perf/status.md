@@ -10,7 +10,16 @@ and settings. Current pinned OTP separately owns semantic correctness.
 
 ## Latest focused comparison
 
-The [Young-only collection control](runs/young-only-collection-2026-10-27.md)
+The [ETF frame admission comparison](runs/runtime-cost-refresh-2026-10-27.md#focused-etf-frame-admission)
+measures a later product than the complete screen below. The original ETF row
+uses 9.335% less whole-child CPU and 2.709% fewer instructions than its matched
+parent. A separate historical comparison still costs 7.118x CPU and 8.517x
+instructions against the reconstructed pre-C1/C3 product. Ordinary Flat,
+ordinary HAMT and deterministic Flat controls improve with disjoint CPU ranges;
+empty and deterministic HAMT ranges overlap. Command peak RSS is not density,
+and this one historical row does not refresh the complete basket.
+
+The preceding [Young-only collection control](runs/young-only-collection-2026-10-27.md)
 compares the published collector with its preceding ordinary release. For 256
 confirmed Minor requests with fixed 32-cell temporary batches, whole-child CPU
 falls 14.72%, 70.36% and 87.27% at 1,024, 32,768 and 262,144 retained Old

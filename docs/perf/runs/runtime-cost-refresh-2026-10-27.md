@@ -116,3 +116,96 @@ timers, compiler, distribution, memory, interop and scaling qualification.
 The full workspace sweep has not been repeated after the focused repairs, and
 final DREAM and erly preflights remain outstanding. These results do not
 establish full performance recovery.
+
+## Focused ETF frame admission
+
+A later focused comparison moves only the ETF map cursor into fallibly
+admitted storage. Admission precedes the map header; source and stream remain
+unchanged on refusal. A live map retains its cursor through progress and
+traps. Ordinary, deterministic, iovec and size consumers keep their existing
+wire, reduction and ownership contracts. This is a separate campaign from the
+seventeen-row table above, whose selected product remains unchanged.
+
+The parent is that table's published product. The focused candidate is DREAM
+`148af23d5440234a5c963af841230a6fd48c89ee`, ordinary CLI SHA-256
+`550ea35a4fb30e882ec12a460fa3a5a1b78226204eebdecfb96e63ef4e53cf08`.
+Both share the current erly, toolchain, embedded runtimes and default release
+build class above. The original ETF row uses the same frozen BEAM inputs.
+Each focused row uses symmetric warmups, seven A/A pairs and seven alternating
+A/B pairs, complete pinned-OTP stdout, the same core controls and 100% counter
+coverage. CPU is whole-child wait4 user plus system time; instructions include
+the common wrapper. Values are medians and ranges are observed minima/maxima.
+
+| Workload | Parent CPU ms (range) | Candidate CPU ms (range) | CPU change | Instruction change | Parent / candidate peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original `subsys_etf:run(500)` | 5,629.222 (5,617.410-5,673.331) | 5,103.719 (5,101.399-5,114.220) | -9.335% | -2.709% | 172.13 / 172.98 |
+| Empty map, 100,000 rounds | 1,408.751 (1,389.774-1,447.406) | 1,399.170 (1,390.374-1,409.117) | -0.680% | +0.481% | 154.81 / 159.20 |
+| Flat map, 8 pairs, 20,000 rounds | 501.851 (495.590-508.085) | 485.998 (481.348-492.202) | -3.159% | -0.874% | 154.80 / 157.17 |
+| HAMT, 256 pairs, 500 rounds | 269.891 (268.229-274.206) | 259.593 (258.285-264.098) | -3.816% | -1.301% | 156.81 / 157.20 |
+| Deterministic Flat, 8 pairs, 20,000 rounds | 569.395 (562.093-571.731) | 548.757 (538.405-554.624) | -3.625% | -1.103% | 156.32 / 158.41 |
+| Deterministic HAMT, 256 pairs, 500 rounds | 378.293 (374.290-383.291) | 372.075 (364.296-382.889) | -1.644% | -1.131% | 154.34 / 157.78 |
+
+The original ETF, ordinary Flat and HAMT, and deterministic Flat CPU ranges
+are disjoint in the improving direction. Empty and deterministic HAMT ranges
+overlap, so their CPU changes are not qualified; deterministic HAMT sorting
+also varies with the seed. The original ETF A/A CPU difference is +0.030%.
+The map controls validate the first round trip and every subsequent version
+prefix and byte length; they are not a per-iteration byte-equality oracle.
+
+A separate matched historical ETF comparison gives 716.953 ms for the
+reconstruction and 5,103.505 ms for this candidate, or 7.118x CPU and 8.517x
+instructions. The ranges are disjoint. This is still whole-child CPU against
+the reconstructed historical executable, not the original startup-subtracted
+metric or unavailable original binary. Disassembly shows the frame changing
+from 440 to 96 bytes and former memcpy calls becoming inline moves. That
+diagnostic is not a density measurement.
+
+For the map controls, compile this source with pinned OTP, then use the same
+fixed comparator and quiet-host method as above. Set `WORKDIR`, `BASELINE`,
+`CANDIDATE`, `MEASURE_CPU` and `CONTROL_CPU` outside the repository. The
+measured source SHA-256 is
+`1cfdd3950fd7aadb8e955226721ca80a3c6219bd8bab07d258413ebe52c7fff6` and its
+original BEAM SHA-256 is
+`ec372c647f8ed0c5b70d1db57a40515422183dab567a5dfb8cb01b4fce22e01a`.
+A rebuilt BEAM can differ in path-sensitive compiler metadata.
+
+```erlang
+%% Session control for complete ETF map encoding, not historical recovery.
+-module(etf_map_admission_control).
+-export([run/3]).
+
+run(Width, Rounds, Options) ->
+    Map = maps:from_list([{I, I + 1} || I <- lists:seq(1, Width)]),
+    First = term_to_binary(Map, Options),
+    true = binary_to_term(First) =:= Map,
+    Size = byte_size(First),
+    {Done, Valid} = loop(Rounds, Map, Options, Size, 0, true),
+    {Width, Size, Done, Valid}.
+
+loop(0, _Map, _Options, _Size, Done, Valid) ->
+    {Done, Valid};
+loop(N, Map, Options, Size, Done, Valid) ->
+    Bytes = term_to_binary(Map, Options),
+    Prefix = case Bytes of <<131, _/binary>> -> true; _ -> false end,
+    loop(N - 1, Map, Options, Size, Done + 1,
+         Valid andalso Prefix andalso byte_size(Bytes) =:= Size).
+```
+
+Save it as `$WORKDIR/etf_map_admission_control.erl`, then run each of
+`0 100000 []`, `8 20000 []`, `256 500 []`, `8 20000 [deterministic]` and
+`256 500 [deterministic]` using the same `run/3` arguments on both products.
+For example, this replays ordinary Flat:
+
+```bash
+oracle_bin="$(mise where erlang)/bin"
+"$oracle_bin/erlc" -o "$WORKDIR" "$WORKDIR/etf_map_admission_control.erl"
+"$oracle_bin/erl" +S 1:1 +sbwt none -noshell -pz "$WORKDIR" \
+  -eval 'io:format("~p~n", [etf_map_admission_control:run(8,20000,[])]), erlang:halt(0).' \
+  > "$WORKDIR/flat.stdout"
+taskset -c "$CONTROL_CPU" python3 scripts/perf-fixed-compare.py \
+  --baseline "$BASELINE" --candidate "$CANDIDATE" --cpu "$MEASURE_CPU" \
+  --reps 7 --timeout 90 --task-cpu wait4-total --peak-rss \
+  --expected-stdout "$WORKDIR/flat.stdout" --output "$WORKDIR/flat.json" -- \
+  run "$WORKDIR/etf_map_admission_control.beam" etf_map_admission_control:run/3 \
+  8 20000 '[]' --pa "$WORKDIR"
+```

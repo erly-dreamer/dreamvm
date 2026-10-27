@@ -23,15 +23,14 @@ calls, and the measured iterator and preparation improvements. Their current
 contracts live in the owning scopes and decisions. Do not reimplement them
 from the historical starting points in the S1 to S5 designs.
 
-The latest complete basket and focused comparisons are recorded in
+The latest complete CPU basket and focused comparisons are recorded in
 [performance status](../perf/status.md) and their dated runs. They qualify
-only their frozen sources. The published map/literal ownership batch
-still needs the complete matched original basket; focused improvements do not
-establish complete recovery. The latest focused operation-storage comparison
-removes attributed unconditional stack work and improves several
-previous-product controls. Its six commands still exceed the historical CPU
-reference. These focused results and the older complete screen qualify
-different frozen products; neither establishes full recovery.
+only their frozen sources. All seventeen CPU commands on the published
+collection and ownership product exceed the coherent historical
+reconstruction. The focused collection and operation-storage comparisons
+improve their earlier-product controls, but do not establish recovery.
+Original wall, startup-subtracted counter, scaling, density and wider workload
+qualification remain open.
 
 The borrowed runtime identity-owner optimization was evaluated and removed.
 Its message-loop instruction savings came with a reproducible external-call
