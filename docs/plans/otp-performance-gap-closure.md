@@ -27,9 +27,11 @@ The latest complete basket and focused comparisons are recorded in
 [performance status](../perf/status.md) and their dated runs. They qualify
 only their frozen sources. The published map/literal ownership batch
 still needs the complete matched original basket; focused improvements do not
-establish complete recovery. The current matched previous-product controls
-regress in both CPU and instructions; their attribution and removal remain
-required work.
+establish complete recovery. The latest focused operation-storage comparison
+removes attributed unconditional stack work and improves several
+previous-product controls. Its six commands still exceed the historical CPU
+reference. These focused results and the older complete screen qualify
+different frozen products; neither establishes full recovery.
 
 The borrowed runtime identity-owner optimization was evaluated and removed.
 Its message-loop instruction savings came with a reproducible external-call
