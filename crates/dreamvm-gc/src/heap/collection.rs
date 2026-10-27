@@ -2337,17 +2337,17 @@ impl HeapParts<'_> {
         self.policy.grow_after_full = limits.grow_after_full;
         match kind {
             RegionSetCollectionKind::Minor => {
-                self.policy.binary_vheap_policy = self
-                    .policy
-                    .binary_vheap_policy
-                    .after_minor(report.young_binary_words, report.promoted_binary_words);
+                self.policy.binary_vheap_policy = self.policy.binary_vheap_policy.after_minor(
+                    report.young_binary_policy_words,
+                    report.promoted_binary_policy_words,
+                );
                 self.policy.minor_gc_count = self.policy.minor_gc_count.saturating_add(1);
             }
             RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
                 self.policy.binary_vheap_policy = self
                     .policy
                     .binary_vheap_policy
-                    .after_full_sweep(binary_young_before, report.young_binary_words);
+                    .after_full_sweep(binary_young_before, report.young_binary_policy_words);
                 self.policy.minor_gc_count = 0;
             }
         }

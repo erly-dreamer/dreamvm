@@ -3795,14 +3795,14 @@ impl ProcessKernel {
                     if process.flags.max_heap_size_include_shared_binaries {
                         let shared = observation
                             .bin_vheap
-                            .saturating_add(observation.bin_old_vheap)
-                            .saturating_sub(if off_heap {
-                                excluded
-                                    .young_binary_words_after
-                                    .saturating_add(excluded.old_binary_words_after)
-                            } else {
-                                0
-                            });
+                            .checked_sub(excluded.young_binary_policy_words_after)
+                            .expect("excluded Young credit belongs to the settled policy")
+                            .saturating_add(
+                                observation
+                                    .bin_old_vheap
+                                    .checked_sub(excluded.old_binary_policy_words_after)
+                                    .expect("excluded Old credit belongs to the settled policy"),
+                            );
                         total = total.saturating_add(shared);
                     }
                     (total > limit).then_some((
@@ -3976,14 +3976,14 @@ impl ProcessKernel {
                     if process.flags.max_heap_size_include_shared_binaries {
                         let shared = observation
                             .bin_vheap
-                            .saturating_add(observation.bin_old_vheap)
-                            .saturating_sub(if off_heap {
-                                excluded
-                                    .young_binary_words_after
-                                    .saturating_add(excluded.old_binary_words_after)
-                            } else {
-                                0
-                            });
+                            .checked_sub(excluded.young_binary_policy_words_after)
+                            .expect("excluded Young credit belongs to the settled policy")
+                            .saturating_add(
+                                observation
+                                    .bin_old_vheap
+                                    .checked_sub(excluded.old_binary_policy_words_after)
+                                    .expect("excluded Old credit belongs to the settled policy"),
+                            );
                         total = total.saturating_add(shared);
                     }
                     (total > limit).then_some((
