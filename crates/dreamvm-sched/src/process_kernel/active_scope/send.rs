@@ -2371,7 +2371,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             | channel @ PendingResidentSendPayload::ChannelReplyReady { .. }
             | channel @ PendingResidentSendPayload::Remote { .. }
             | channel @ PendingResidentSendPayload::Port { .. } => payload = channel,
-            ready @ PendingResidentSendPayload::Ready(_) => payload = ready,
+            ready @ (PendingResidentSendPayload::Ready(_)
+            | PendingResidentSendPayload::SelfReady(_)) => payload = ready,
             PendingResidentSendPayload::Dropped => {}
         }
 
@@ -3013,7 +3014,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             | retained @ PendingResidentSendPayload::ChannelReplyReady { .. }
             | retained @ PendingResidentSendPayload::Remote { .. }
             | retained @ PendingResidentSendPayload::Port { .. }
-            | retained @ PendingResidentSendPayload::Ready(_) => payload = retained,
+            | retained @ PendingResidentSendPayload::Ready(_)
+            | retained @ PendingResidentSendPayload::SelfReady(_) => payload = retained,
             PendingResidentSendPayload::Dropped => {}
         }
 
@@ -3278,6 +3280,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSendPayload::Dropped => {}
             PendingResidentSendPayload::LocalMessage { .. }
             | PendingResidentSendPayload::AliasSignal { .. }
+            | PendingResidentSendPayload::SelfReady(_)
             | PendingResidentSendPayload::Port { .. } => {
                 unreachable!("the RustHost local payload prepares before commit")
             }
@@ -4696,9 +4699,66 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .selected_send_is_unprioritized_self(request, &self.process().pid)
                         .unwrap_or(false)
             }
+            (
+                crate::task::PendingResidentSendCompletion::Beam(request),
+                PendingResidentSendPayload::SelfReady(deliveries),
+            ) => {
+                deliveries.len() == 1
+                    && deliveries[0].destination_pid() == &self.process().pid
+                    && !self.process().has_selected_seq_trace_token()
+                    && !self.process().effective_message_queue_data_off_heap()
+                    && task
+                        .interp
+                        .selected_send_is_unprioritized_self(request, &self.process().pid)
+                        .unwrap_or(false)
+            }
             _ => false,
         };
+        // Reserve the exact unused delivery's postlease seat before any trace
+        // or message publishes. Refusal keeps the source and admitted seat.
+        let mut self_delivery_retirement =
+            match std::mem::replace(&mut payload, PendingResidentSendPayload::Dropped) {
+                PendingResidentSendPayload::SelfReady(deliveries) => deliveries,
+                other => {
+                    payload = other;
+                    Vec::new()
+                }
+            };
+        if self_shared && self_delivery_retirement.is_empty() {
+            if self_delivery_retirement.try_reserve_exact(1).is_err() {
+                drop(postpublication_containment);
+                return RunningResidentSendSettlement::Retry(
+                    crate::task::PendingResidentSend::Prepared {
+                        admission: None,
+                        completion,
+                        ordinary,
+                        seq_trace,
+                        payload,
+                    },
+                );
+            }
+            let PendingResidentSendPayload::Ready(delivery) =
+                std::mem::replace(&mut payload, PendingResidentSendPayload::Dropped)
+            else {
+                unreachable!("self sharing retains the prepared delivery");
+            };
+            self_delivery_retirement.push(delivery);
+        }
+        if !self_shared && !self_delivery_retirement.is_empty() {
+            payload = PendingResidentSendPayload::Ready(
+                self_delivery_retirement
+                    .pop()
+                    .expect("one prepared self delivery"),
+            );
+        }
         if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace) {
+            if self_shared {
+                task.interp.retain_resident_code_mutation_retirement(
+                    dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(
+                        self_delivery_retirement,
+                    ),
+                );
+            }
             crate::host_attachment::retire_panic_contained(incident);
             let failure =
                 self.abort_selected_send_completion(task, &mut completion, Failure::Publication);
@@ -4711,7 +4771,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             let message = match task.interp.selected_send_message_word(request) {
                 Ok(message) => message,
-                Err(failure) => return RunningResidentSendSettlement::Fatal(failure),
+                Err(failure) => {
+                    task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(
+                            self_delivery_retirement,
+                        ),
+                    );
+                    return RunningResidentSendSettlement::Fatal(failure);
+                }
             };
             let sender = self.process().pid.clone();
             let mut copy_debit = None;
@@ -4734,6 +4801,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         &mut postpublication_containment.terminal.holder_drop_panic,
                     );
                     if copy_debit.is_none() {
+                        task.interp.retain_resident_code_mutation_retirement(
+                            dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(
+                                self_delivery_retirement,
+                            ),
+                        );
                         return self.finish_selected_beam_send_postpublication(
                             task,
                             heap_scope,
@@ -4750,6 +4822,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 // The original pending prefix or receive-trace holder must
                 // make progress before the same rooted send retries.
                 let _ = self.context.prepare_general_service(&sender);
+                payload = PendingResidentSendPayload::SelfReady(self_delivery_retirement);
                 drop(postpublication_containment);
                 return RunningResidentSendSettlement::Retry(
                     crate::task::PendingResidentSend::Prepared {
@@ -4769,13 +4842,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 request,
                 copy_debit.expect("a published self send has a receipt"),
             );
-            let PendingResidentSendPayload::Ready(unused) =
-                std::mem::replace(&mut payload, PendingResidentSendPayload::Dropped)
-            else {
-                unreachable!("self sharing retains the prepared delivery");
-            };
             task.interp.retain_resident_code_mutation_retirement(
-                dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(unused),
+                dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(
+                    self_delivery_retirement,
+                ),
             );
         }
         let mut remote_fiber_receipt = None;
@@ -4834,8 +4904,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .state
                     .commit_owned_dist_send(admission, payload);
             }
-            PendingResidentSendPayload::Dropped => {}
-            PendingResidentSendPayload::DeferredCallerAlias { .. }
+            PendingResidentSendPayload::Dropped => {
+                if !self_shared
+                    && let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
+                {
+                    // No destination accepted a local payload. This is an
+                    // explicit zero receipt, not a missing publication result.
+                    task.interp.settle_selected_send_copy(request, 0);
+                }
+            }
+            PendingResidentSendPayload::SelfReady(_)
+            | PendingResidentSendPayload::DeferredCallerAlias { .. }
             | PendingResidentSendPayload::LocalMessage { .. }
             | PendingResidentSendPayload::AliasSignal { .. }
             | PendingResidentSendPayload::Port { .. } => {

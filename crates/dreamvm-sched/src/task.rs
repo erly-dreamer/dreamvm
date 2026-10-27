@@ -3658,6 +3658,7 @@ pub(crate) enum PendingResidentSendPayload {
         return_message: Option<dreamvm_term::OwnedTerm>,
     },
     Ready(dreamvm_process::PreparedResidentSignalDelivery),
+    SelfReady(Vec<dreamvm_process::PreparedResidentSignalDelivery>),
     Dropped,
 }
 

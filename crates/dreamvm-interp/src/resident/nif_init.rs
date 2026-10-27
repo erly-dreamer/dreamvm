@@ -147,7 +147,7 @@ pub enum ResidentCodeMutationRetirement {
     /// Exact displaced port sources, retired after the resident lease.
     PortSources(dreamvm_port::SelectedPortRetirement),
     /// Unused selected-send delivery, retired after the resident lease.
-    SendDelivery(dreamvm_process::PreparedResidentSignalDelivery),
+    SendDelivery(Vec<dreamvm_process::PreparedResidentSignalDelivery>),
     /// Partial Fragment owners from a refused synchronous detach.
     DetachCancellation(dreamvm_gc::ProcessOwnedTermCohortDetachCancellation),
     TraceAdmission(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),
@@ -173,7 +173,7 @@ pub enum ResidentCodeMutationRetirement {
 pub struct ResidentTraceRetirement {
     pub(crate) stateless: Option<StatelessRetirement>,
     pub(crate) port_sources: Option<dreamvm_port::SelectedPortRetirement>,
-    pub(crate) send_delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    pub(crate) send_delivery: Option<Vec<dreamvm_process::PreparedResidentSignalDelivery>>,
     /// One partial synchronous detach owner retained across the lease boundary.
     pub(crate) detach_cancellation: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     pub(crate) deferred_monitor_messages: Option<dreamvm_process::DeferredMonitorFlushRetirement>,
