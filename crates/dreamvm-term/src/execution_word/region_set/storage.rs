@@ -1277,566 +1277,10 @@ impl<'source> ResidentNativeRecordDefinition<'source> {
 
 /// Immutable HAMT owner selected by `persistent-map-store-v1`.
 ///
-/// A detached record owns one strong edge to the already-validated Store and
-/// one edge to its prepublication semantic forest. The forest retains only the
-/// exact immutable Store roots and canonical topology needed by lexical reads;
-/// it never reconstructs a HAMT or owns the RegionSet. A purpose-private
-/// unpublished Hybrid candidate instead owns the immutable Store base, a
-/// semantic plan, and an overlay whose tokens name separately traced
-/// `ResidentMapOriginDescriptor` key and value words in this RegionSet.
-/// Relocation retains the immutable edges and rewrites every resident origin
-/// token through the destination inventory. Fresh descriptors start Young;
-/// stopped relocation and collection preserve the owner-local binary-lease
-/// generation carried by an existing record.
-#[repr(C)]
-struct HamtDescriptor {
-    store: Arc<PersistentMapStore>,
-    semantic: HamtSemanticAuthority,
-    origins: Arc<ResidentMapOriginOverlay>,
-    generation: BinaryLeaseGeneration,
-}
-
-enum HamtSemanticAuthority {
-    Detached {
-        forest: Arc<PersistentSemanticForest>,
-        root: usize,
-    },
-    Hybrid {
-        plan: Arc<PersistentSemanticPlan>,
-    },
-}
-
-impl HamtSemanticAuthority {
-    fn retain_for_relocation(&self) -> Self {
-        match self {
-            Self::Detached { forest, root } => Self::Detached {
-                forest: Arc::clone(forest),
-                root: *root,
-            },
-            Self::Hybrid { plan } => Self::Hybrid {
-                plan: Arc::clone(plan),
-            },
-        }
-    }
-}
-
-/// One process-local key/value pair retained by a resident HAMT overlay.
-///
-/// The private external tokens stored by the HAMT never project as BEAM
-/// values. They select one exact child in this descriptor and carry the slot
-/// generation that qualified the token when the overlay was built. Ordinary
-/// stopped replacement preserves the slot and generation. Collection rebuilds
-/// both the descriptor and every token that names it.
-#[repr(C)]
-struct ResidentMapOriginDescriptor {
-    children: [ExecutionWord; 2],
-}
-
-impl ResidentMapOriginDescriptor {
-    const KEY_OFFSET: u64 = 1;
-    const VALUE_OFFSET: u64 = 2;
-
-    const fn new(children: [ExecutionWord; 2]) -> Self {
-        Self { children }
-    }
-
-    fn child(&self, offset: u64) -> Option<ExecutionWord> {
-        let index = match offset {
-            Self::KEY_OFFSET => 0,
-            Self::VALUE_OFFSET => 1,
-            _ => return None,
-        };
-        self.children.get(index).copied()
-    }
-}
-
-/// Exact owner-relative token stored in one process-local HAMT overlay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ResidentMapOriginToken {
-    word: ExecutionWord,
-    generation: DescriptorSlotGeneration,
-}
-
-#[derive(Clone, Copy)]
-enum ResidentMapOriginRole {
-    Key,
-    Value,
-}
-
-impl ResidentMapOriginRole {
-    const fn offset(self) -> u64 {
-        match self {
-            Self::Key => ResidentMapOriginDescriptor::KEY_OFFSET,
-            Self::Value => ResidentMapOriginDescriptor::VALUE_OFFSET,
-        }
-    }
-}
-
-/// Persistent process-local overlay for changed HAMT entries.
-///
-/// The detached base Store and this overlay have disjoint key sets. Updating
-/// a base key first prunes it from the Store, then inserts the exact incoming
-/// origin here. This invariant prevents an overlay from retaining superseded
-/// base values or binary leases.
-struct ResidentMapOriginOverlay {
-    map: OtpHamtMap<ResidentMapOriginToken, ResidentMapOriginToken>,
-    lineage: Option<Arc<ResidentMapOriginLineage>>,
-}
-
-struct ResidentMapOriginLineage;
-
-impl ResidentMapOriginOverlay {
-    const fn empty() -> Self {
-        Self {
-            map: OtpHamtMap::new(),
-            lineage: None,
-        }
-    }
-
-    fn changed(map: OtpHamtMap<ResidentMapOriginToken, ResidentMapOriginToken>) -> Self {
-        Self {
-            map,
-            lineage: Some(Arc::new(ResidentMapOriginLineage)),
-        }
-    }
-
-    #[cfg(test)]
-    fn hybrid_for_test(map: OtpHamtMap<ResidentMapOriginToken, ResidentMapOriginToken>) -> Self {
-        Self::changed(map)
-    }
-
-    const fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    const fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-
-    fn entries(
-        &self,
-    ) -> impl Iterator<Item = &OtpHamtEntry<ResidentMapOriginToken, ResidentMapOriginToken>> + '_
-    {
-        self.map.iter()
-    }
-
-    fn observe(&self) -> Result<ResidentMapOriginOverlayObservation, PersistentMapRejection> {
-        let mut observation = ResidentMapOriginOverlayObservation {
-            overlay_arc_edges: 1,
-            known_allocations: 1,
-            known_payload_bytes: size_of::<Self>(),
-            logical_entries: self.len(),
-            arc_header_bytes_unavailable: true,
-            allocator_header_bytes_unavailable: true,
-            ..ResidentMapOriginOverlayObservation::default()
-        };
-        if self.lineage.is_some() {
-            observation.lineage_arc_edges = 1;
-            observation.known_allocations = observation
-                .known_allocations
-                .checked_add(1)
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
-            observation.known_payload_bytes = observation
-                .known_payload_bytes
-                .checked_add(size_of::<ResidentMapOriginLineage>())
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
-        }
-        let mut content = MapKeyHasher64::new();
-        self.len().hash(&mut content);
-        for event in self.map.physical_events() {
-            if let Some(identity) = event.allocation_identity() {
-                identity.hash(&mut content);
-            }
-            match event {
-                OtpHamtPhysicalEvent::Empty
-                | OtpHamtPhysicalEvent::HeadEnd
-                | OtpHamtPhysicalEvent::BitmapEnd
-                | OtpHamtPhysicalEvent::CollisionEnd
-                | OtpHamtPhysicalEvent::CollisionSequenceEnd => {}
-                OtpHamtPhysicalEvent::HeadBitmapStart {
-                    bitmap,
-                    child_count,
-                    child_bytes,
-                    node_bytes,
-                    ..
-                } => {
-                    observation.head_allocations = observation
-                        .head_allocations
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    observation.known_allocations = observation
-                        .known_allocations
-                        .checked_add(2)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    observation.known_payload_bytes = observation
-                        .known_payload_bytes
-                        .checked_add(child_bytes)
-                        .and_then(|bytes| bytes.checked_add(node_bytes))
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    bitmap.hash(&mut content);
-                    child_count.hash(&mut content);
-                }
-                OtpHamtPhysicalEvent::HeadArray16Start {
-                    child_count,
-                    child_bytes,
-                    node_bytes,
-                    ..
-                } => {
-                    observation.head_allocations = observation
-                        .head_allocations
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    observation.known_allocations = observation
-                        .known_allocations
-                        .checked_add(2)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    observation.known_payload_bytes = observation
-                        .known_payload_bytes
-                        .checked_add(child_bytes)
-                        .and_then(|bytes| bytes.checked_add(node_bytes))
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    child_count.hash(&mut content);
-                }
-                OtpHamtPhysicalEvent::BitmapStart {
-                    bitmap,
-                    child_count,
-                    child_bytes,
-                    node_bytes,
-                    ..
-                } => {
-                    observation.bitmap_allocations = observation
-                        .bitmap_allocations
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    observation.known_allocations = observation
-                        .known_allocations
-                        .checked_add(2)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    observation.known_payload_bytes = observation
-                        .known_payload_bytes
-                        .checked_add(child_bytes)
-                        .and_then(|bytes| bytes.checked_add(node_bytes))
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    bitmap.hash(&mut content);
-                    child_count.hash(&mut content);
-                }
-                OtpHamtPhysicalEvent::CollisionStart {
-                    hash,
-                    len,
-                    node_bytes,
-                    ..
-                } => {
-                    observation.collision_allocations = observation
-                        .collision_allocations
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    observation.known_allocations = observation
-                        .known_allocations
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    observation.known_payload_bytes = observation
-                        .known_payload_bytes
-                        .checked_add(node_bytes)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    hash.hash(&mut content);
-                    len.hash(&mut content);
-                }
-                OtpHamtPhysicalEvent::CollisionSequenceLeafStart {
-                    entry_count,
-                    entry_bytes,
-                    node_bytes,
-                    ..
-                } => {
-                    observation.collision_sequence_leaf_allocations = observation
-                        .collision_sequence_leaf_allocations
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    observation.known_allocations = observation
-                        .known_allocations
-                        .checked_add(2)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    observation.known_payload_bytes = observation
-                        .known_payload_bytes
-                        .checked_add(node_bytes)
-                        .and_then(|bytes| bytes.checked_add(entry_bytes))
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    entry_count.hash(&mut content);
-                }
-                OtpHamtPhysicalEvent::CollisionSequenceBranchStart {
-                    child_count,
-                    child_bytes,
-                    node_bytes,
-                    ..
-                } => {
-                    observation.collision_sequence_branch_allocations = observation
-                        .collision_sequence_branch_allocations
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    observation.known_allocations = observation
-                        .known_allocations
-                        .checked_add(2)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    observation.known_payload_bytes = observation
-                        .known_payload_bytes
-                        .checked_add(node_bytes)
-                        .and_then(|bytes| bytes.checked_add(child_bytes))
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    child_count.hash(&mut content);
-                }
-                OtpHamtPhysicalEvent::Entry(entry) => {
-                    observation.entry_allocations = observation
-                        .entry_allocations
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    observation.known_allocations = observation
-                        .known_allocations
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    observation.known_payload_bytes = observation
-                        .known_payload_bytes
-                        .checked_add(size_of::<
-                            OtpHamtEntry<ResidentMapOriginToken, ResidentMapOriginToken>,
-                        >())
-                        .ok_or(PersistentMapRejection::CounterOverflow)?;
-                    entry.hash().hash(&mut content);
-                    for (role, token) in [entry.key(), entry.value()].into_iter().enumerate() {
-                        role.hash(&mut content);
-                        observation.resident_roots = observation
-                            .resident_roots
-                            .checked_add(1)
-                            .ok_or(PersistentMapRejection::CounterOverflow)?;
-                        token.word.raw().hash(&mut content);
-                        token.generation.get().hash(&mut content);
-                    }
-                }
-            }
-        }
-        if observation.entry_allocations != observation.logical_entries {
-            return Err(PersistentMapRejection::InvalidHamtInvariant {
-                message: "resident HAMT overlay entry count differs from logical length",
-            });
-        }
-        observation.content_fingerprint = content.finish();
-        Ok(observation)
-    }
-}
-
-impl Drop for ResidentMapOriginOverlay {
-    fn drop(&mut self) {
-        if self.map.is_empty() {
-            return;
-        }
-        let map = core::mem::take(&mut self.map);
-        let mut visitor = OtpHamtConsumingVisitor::new(map);
-        visitor.drain(|_, _, _| {});
-    }
-}
-
-impl HamtDescriptor {
-    fn fresh(store: Arc<PersistentMapStore>) -> Result<Self, PersistentMapRejection> {
-        let semantic = Arc::new(PersistentSemanticForest::from_store(Arc::clone(&store))?);
-        Ok(Self {
-            store,
-            semantic: HamtSemanticAuthority::Detached {
-                forest: semantic,
-                root: 0,
-            },
-            origins: Arc::new(ResidentMapOriginOverlay::empty()),
-            generation: BinaryLeaseGeneration::Young,
-        })
-    }
-
-    fn activated(
-        store: Arc<PersistentMapStore>,
-        semantic: Arc<PersistentSemanticForest>,
-        semantic_root: usize,
-    ) -> Result<Self, PersistentMapRejection> {
-        semantic.validate_root(semantic_root)?;
-        Ok(Self {
-            store,
-            semantic: HamtSemanticAuthority::Detached {
-                forest: semantic,
-                root: semantic_root,
-            },
-            origins: Arc::new(ResidentMapOriginOverlay::empty()),
-            generation: BinaryLeaseGeneration::Young,
-        })
-    }
-
-    fn relocated(
-        store: Arc<PersistentMapStore>,
-        semantic: HamtSemanticAuthority,
-        origins: Arc<ResidentMapOriginOverlay>,
-        generation: BinaryLeaseGeneration,
-    ) -> Self {
-        Self {
-            store,
-            semantic,
-            origins,
-            generation,
-        }
-    }
-
-    #[cfg(test)]
-    fn with_generation_for_test(
-        store: Arc<PersistentMapStore>,
-        generation: BinaryLeaseGeneration,
-    ) -> Self {
-        let semantic = Arc::new(
-            PersistentSemanticForest::from_store(Arc::clone(&store))
-                .expect("a test Store has valid semantic topology"),
-        );
-        Self::relocated(
-            store,
-            HamtSemanticAuthority::Detached {
-                forest: semantic,
-                root: 0,
-            },
-            Arc::new(ResidentMapOriginOverlay::empty()),
-            generation,
-        )
-    }
-
-    fn validate_vm(&self, marker: &PublicationTargetMarker) -> Result<(), HamtDescriptorRejection> {
-        if !marker.belongs_to_vm(self.store.vm_domain()) {
-            return Err(HamtDescriptorRejection::ForeignVm);
-        }
-        match (
-            &self.semantic,
-            self.origins.is_empty(),
-            self.origins.lineage.as_ref(),
-        ) {
-            (HamtSemanticAuthority::Detached { .. }, true, None)
-            | (HamtSemanticAuthority::Hybrid { .. }, _, Some(_)) => Ok(()),
-            (HamtSemanticAuthority::Detached { .. }, _, _)
-            | (HamtSemanticAuthority::Hybrid { .. }, _, _) => {
-                Err(HamtDescriptorRejection::SemanticAuthorityMismatch)
-            }
-        }
-    }
-
-    fn detached_semantic(
-        &self,
-    ) -> Result<(&PersistentSemanticForest, usize), PersistentMapRejection> {
-        match &self.semantic {
-            HamtSemanticAuthority::Detached { forest, root } if self.origins.is_empty() => {
-                Ok((forest, *root))
-            }
-            HamtSemanticAuthority::Detached { .. } | HamtSemanticAuthority::Hybrid { .. } => {
-                Err(PersistentMapRejection::SemanticContract {
-                    message: "hybrid resident HAMT requires composite semantic authority",
-                })
-            }
-        }
-    }
-
-    fn logical_len(&self) -> Result<usize, PersistentMapRejection> {
-        self.store
-            .len()
-            .checked_add(self.origins.len())
-            .ok_or(PersistentMapRejection::CounterOverflow)
-    }
-
-    fn semantic_plan(&self) -> &Arc<PersistentSemanticPlan> {
-        match &self.semantic {
-            HamtSemanticAuthority::Detached { forest, .. } => forest.semantic_plan(),
-            HamtSemanticAuthority::Hybrid { plan } => plan,
-        }
-    }
-
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "exercised only by the dreamvm-term tests")
-    )]
-    fn observe(&self) -> Result<HamtDescriptorObservation, PersistentMapRejection> {
-        let census = self.store.external_lease_census()?;
-        let (
-            semantic_forest_arc_edges,
-            semantic_plan_arc_edges,
-            semantic_store_arc_edges,
-            known_semantic_payload_bytes,
-        ) = match &self.semantic {
-            HamtSemanticAuthority::Detached { forest, .. } => (
-                1,
-                0,
-                forest.retained_store_arc_edges(),
-                forest.retained_known_payload_bytes(),
-            ),
-            HamtSemanticAuthority::Hybrid { plan } => {
-                (0, 1, 0, plan.observation().retained_known_payload_bytes)
-            }
-        };
-        Ok(HamtDescriptorObservation {
-            descriptor_record_bytes: size_of::<Self>(),
-            binary_lease_generation: self.generation,
-            store_arc_edges: 1,
-            semantic_forest_arc_edges,
-            semantic_plan_arc_edges,
-            semantic_store_arc_edges,
-            store_allocations: 1,
-            known_store_payload_bytes: size_of::<PersistentMapStore>(),
-            known_semantic_payload_bytes,
-            origins: self.origins.observe()?,
-            arc_header_bytes_unavailable: true,
-            allocator_header_bytes_unavailable: true,
-            rss_unavailable: true,
-            store: census.physical,
-            binary_leases: census.observation,
-            binary_lease_census_scratch: census.scratch,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HamtDescriptorRejection {
-    ForeignVm,
-    SemanticAuthorityMismatch,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HamtDescriptorObservation {
-    descriptor_record_bytes: usize,
-    binary_lease_generation: BinaryLeaseGeneration,
-    store_arc_edges: usize,
-    semantic_forest_arc_edges: usize,
-    semantic_plan_arc_edges: usize,
-    semantic_store_arc_edges: usize,
-    store_allocations: usize,
-    known_store_payload_bytes: usize,
-    known_semantic_payload_bytes: usize,
-    origins: ResidentMapOriginOverlayObservation,
-    arc_header_bytes_unavailable: bool,
-    allocator_header_bytes_unavailable: bool,
-    rss_unavailable: bool,
-    store: PersistentMapObservation,
-    binary_leases: PersistentMapExternalLeaseObservation,
-    binary_lease_census_scratch: PersistentMapCensusScratchReport,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ResidentMapOriginOverlayObservation {
-    overlay_arc_edges: usize,
-    lineage_arc_edges: usize,
-    logical_entries: usize,
-    head_allocations: usize,
-    bitmap_allocations: usize,
-    collision_allocations: usize,
-    collision_sequence_leaf_allocations: usize,
-    collision_sequence_branch_allocations: usize,
-    entry_allocations: usize,
-    known_allocations: usize,
-    known_payload_bytes: usize,
-    resident_roots: usize,
-    content_fingerprint: u64,
-    arc_header_bytes_unavailable: bool,
-    allocator_header_bytes_unavailable: bool,
-}
-
 /// Typed payload authority for prepared and published cold records.
 ///
-/// HAMT inputs retain their separate preparation path and join these same
-/// variants when installed. Publication derives each record kind from its
-/// variant; no stored kind or byte locator duplicates that authority.
+/// Publication derives each record kind from its variant; no stored kind
+/// or byte locator duplicates that authority.
 enum ResidentDescriptorInput {
     BigInt(ResidentBigIntDescriptor),
     Float(ResidentFloatDescriptor),
@@ -1847,7 +1291,6 @@ enum ResidentDescriptorInput {
     Pid(ResidentPidDescriptor),
     Fun(ResidentFunDescriptor),
     FlatMap(ResidentFlatMapDescriptor),
-    MapOrigin(ResidentMapOriginDescriptor),
     BinaryLease(ResidentBinaryLeaseDescriptor),
     MatchContext(ResidentMatchContextDescriptor),
     NativeRecord(ResidentNativeRecordDescriptor),
@@ -1866,7 +1309,6 @@ impl ResidentDescriptorInput {
             Self::Pid(_) => DescriptorRecordKind::ResidentPid,
             Self::Fun(_) => DescriptorRecordKind::ResidentFun,
             Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
-            Self::MapOrigin(_) => DescriptorRecordKind::ResidentMapOrigin,
             Self::BinaryLease(_) => DescriptorRecordKind::ResidentBinaryLease,
             Self::MatchContext(_) => DescriptorRecordKind::ResidentMatchContext,
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
@@ -1892,16 +1334,14 @@ enum DescriptorRecordKind {
     ResidentResource = 0x87,
     ResidentPid = 0x88,
     ResidentFlatMap = 0x8a,
-    HamtMap = 0x8b,
     ResidentBinaryLease = 0x8c,
-    ResidentMapOrigin = 0x8d,
     ResidentMatchContext = 0x8e,
     ResidentNativeRecord = 0x8f,
     ResidentLiteralArea = 0x90,
 }
 
 impl DescriptorRecordKind {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 14] = [
         Self::Vacant,
         Self::ResidentBigInt,
         Self::ResidentFloat,
@@ -1912,9 +1352,7 @@ impl DescriptorRecordKind {
         Self::ResidentResource,
         Self::ResidentPid,
         Self::ResidentFlatMap,
-        Self::HamtMap,
         Self::ResidentBinaryLease,
-        Self::ResidentMapOrigin,
         Self::ResidentMatchContext,
         Self::ResidentNativeRecord,
         Self::ResidentLiteralArea,
@@ -1932,9 +1370,7 @@ impl DescriptorRecordKind {
             Self::ResidentResource => Layout::new::<ResidentResourceDescriptor>(),
             Self::ResidentPid => Layout::new::<ResidentPidDescriptor>(),
             Self::ResidentFlatMap => Layout::new::<ResidentFlatMapDescriptor>(),
-            Self::HamtMap => Layout::new::<HamtDescriptor>(),
             Self::ResidentBinaryLease => Layout::new::<ResidentBinaryLeaseDescriptor>(),
-            Self::ResidentMapOrigin => Layout::new::<ResidentMapOriginDescriptor>(),
             Self::ResidentMatchContext => Layout::new::<ResidentMatchContextDescriptor>(),
             Self::ResidentNativeRecord => Layout::new::<ResidentNativeRecordDescriptor>(),
             Self::ResidentLiteralArea => Layout::new::<ResidentLiteralArea>(),
@@ -2090,9 +1526,6 @@ const _: () = {
     assert!(align_of::<ResidentResourceDescriptor>() == 8);
     assert!(size_of::<ResidentPidDescriptor>() == 24);
     assert!(size_of::<ResidentFlatMapDescriptor>() == 32);
-    assert!(size_of::<HamtDescriptor>() == 40);
-    assert!(size_of::<ResidentMapOriginDescriptor>() == 16);
-    assert!(align_of::<HamtDescriptor>() == 8);
     assert!(size_of::<ResidentBinaryLeaseDescriptor>() == 48);
     assert!(size_of::<ResidentMatchContextDescriptor>() == 24);
     assert!(size_of::<ResidentNativeRecordDescriptor>() == 16);
@@ -2230,10 +1663,6 @@ const fn assert_published_storage_is_send(kind: DescriptorRecordKind) {
         DescriptorRecordKind::ResidentResource => assert_send::<ResidentResourceDescriptor>(),
         DescriptorRecordKind::ResidentPid => assert_send::<ResidentPidDescriptor>(),
         DescriptorRecordKind::ResidentFlatMap => assert_send::<ResidentFlatMapDescriptor>(),
-        DescriptorRecordKind::HamtMap => assert_send::<HamtDescriptor>(),
-        DescriptorRecordKind::ResidentMapOrigin => {
-            assert_send::<ResidentMapOriginDescriptor>();
-        }
         DescriptorRecordKind::ResidentBinaryLease => {
             assert_send::<ResidentBinaryLeaseDescriptor>();
         }
@@ -9448,7 +8877,6 @@ enum DescriptorPayloadRejection {
     MagicRef(MagicRefDescriptorRejection),
     InvalidFun,
     FlatMapChildCount { pair_count: usize, children: usize },
-    HamtMap(HamtDescriptorRejection),
     BinaryLease(BinaryOwnerLeaseRejection),
     BorrowedBinaryWriter,
     BinaryWindow(BinaryWindowPayloadRejection),
@@ -9526,26 +8954,8 @@ enum B5BuildRejection {
         capacity: usize,
     },
     ColdSlotLimitExceeded(usize),
-    ForeignPersistentMapStore {
-        one_based_slot: usize,
-    },
-    PersistentMapStore {
-        one_based_slot: usize,
-        error: PersistentMapRejection,
-    },
     ForeignInternalMagicRef {
         one_based_slot: usize,
-    },
-    HamtDescriptorSlotOutOfBounds {
-        slot_index: usize,
-        descriptor_len: usize,
-    },
-    HamtDescriptorSlotsNotStrictlyIncreasing {
-        previous_slot_index: usize,
-        slot_index: usize,
-    },
-    MissingHamtDescriptor {
-        slot_index: usize,
     },
     MissingDescriptorInput,
     InvalidAllocationLayout,
@@ -14899,16 +14309,6 @@ impl RegionSetOwner {
                 descriptor.validate()?;
                 Ok(ResidentDescriptorView::FlatMap(descriptor))
             }
-            DescriptorRecordKind::HamtMap => Err(
-                B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
-                    kind: observed_kind,
-                },
-            ),
-            DescriptorRecordKind::ResidentMapOrigin => Err(
-                B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
-                    kind: observed_kind,
-                },
-            ),
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: the qualified slot kind and checked record extent
                 // select one concrete ordinary lease.
@@ -15275,12 +14675,7 @@ fn map_empty_build_rejection(rejection: B5BuildRejection) -> RegionSetOwnerBuild
         | B5BuildRejection::InvalidDirectStart { .. }
         | B5BuildRejection::ColdLengthExceedsCapacity { .. }
         | B5BuildRejection::ColdSlotLimitExceeded(_)
-        | B5BuildRejection::ForeignPersistentMapStore { .. }
-        | B5BuildRejection::PersistentMapStore { .. }
         | B5BuildRejection::ForeignInternalMagicRef { .. }
-        | B5BuildRejection::HamtDescriptorSlotOutOfBounds { .. }
-        | B5BuildRejection::HamtDescriptorSlotsNotStrictlyIncreasing { .. }
-        | B5BuildRejection::MissingHamtDescriptor { .. }
         | B5BuildRejection::MissingDescriptorInput
         | B5BuildRejection::InvalidAllocationLayout => {
             RegionSetOwnerBuildRejection::EmptyLayoutInvariant
@@ -22145,9 +21540,6 @@ fn extend_b5_reachability(
                     }
                     DescriptorRecordKind::ResidentBinaryLease => {
                         return Err(B5RelocationRejection::BinaryLeaseEscaped { location });
-                    }
-                    DescriptorRecordKind::ResidentMapOrigin => {
-                        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
                     }
                     _ => {}
                 }
