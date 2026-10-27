@@ -1185,7 +1185,7 @@ pub(crate) struct ResidentBodyContents {
     pending_service: Option<PendingResidentServiceRetry>,
     /// Original GC retry purpose retained by this resident across service turns.
     #[cfg(feature = "beam")]
-    pending_gc: Option<crate::run_loop::GcRetrySeat>,
+    pub(crate) pending_gc: Option<crate::run_loop::GcRetrySeat>,
     /// One accepted relationship event retained by the same Service membership.
     #[cfg(feature = "beam")]
     pending_relationship_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
@@ -6152,6 +6152,38 @@ impl ResidentStore {
         Ok(Some(value))
     }
 
+    /// Observe the original resident GC continuation between leases.
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_gc_seat<R>(
+        &self,
+        pid: &Pid,
+        read: impl FnOnce(&Option<crate::run_loop::GcRetrySeat>) -> R,
+    ) -> Result<Option<R>, ResidentSeatError> {
+        let Some(address) = self.observe(pid)? else {
+            return Ok(None);
+        };
+        let body = self.arena[address.slot.index()]
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        Ok(Some(read(&body.pending_gc)))
+    }
+
+    /// Lend the original resident GC continuation under its exact lease.
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_gc_seat_mut<R>(
+        &mut self,
+        pid: &Pid,
+        write: impl FnOnce(&mut Option<crate::run_loop::GcRetrySeat>) -> R,
+    ) -> Result<Option<R>, ResidentSeatError> {
+        let Some(mut lease) = self.lease_pid(pid)? else {
+            return Ok(None);
+        };
+        let result = write(&mut lease.body_mut().pending_gc);
+        lease.restore_origin()?;
+        Ok(Some(result))
+    }
+
     /// Withdraw the original installed Closing transaction for final shutdown.
     /// This validates its exact owner-exit authority without a live-directory loan.
     #[cfg(feature = "beam")]
@@ -9848,7 +9880,7 @@ impl<'store> RunLease<'store> {
 
             pending_service,
             #[cfg(feature = "beam")]
-                pending_gc: _,
+            pending_gc,
 
             deferred_owner_exit: _,
             process,
@@ -9884,6 +9916,8 @@ impl<'store> RunLease<'store> {
                     slot_requests,
                     required_inbox_prefix,
                     pending_service,
+                    #[cfg(feature = "beam")]
+                    pending_gc,
                     process,
                     store,
                     address,
@@ -10447,7 +10481,7 @@ impl<'store> RunLease<'store> {
             pending_owner_exit: _,
             pending_service,
             #[cfg(feature = "beam")]
-                pending_gc: _,
+            pending_gc,
             deferred_owner_exit: _,
             process,
             heap,
@@ -10475,6 +10509,8 @@ impl<'store> RunLease<'store> {
                     slot_requests,
                     required_inbox_prefix,
                     pending_service,
+                    #[cfg(feature = "beam")]
+                    pending_gc,
                     process,
                     store,
                     address,
@@ -11539,6 +11575,8 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
     required_inbox_prefix: &'scope mut RequiredInboxPrefix,
 
     pending_service: &'scope mut Option<PendingResidentServiceRetry>,
+    #[cfg(feature = "beam")]
+    pub(crate) pending_gc: &'scope mut Option<crate::run_loop::GcRetrySeat>,
     process: &'scope mut Process,
     store: &'scope mut ResidentStore,
     address: ResidentAddress,

@@ -188,6 +188,32 @@ impl ProcessKernel {
         self.residents.with_beam_task_mut(pid, write).ok().flatten()
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_gc_seat<R>(
+        &self,
+        pid: &DreamPid,
+        read: impl FnOnce(&Option<crate::run_loop::GcRetrySeat>) -> R,
+    ) -> Option<R> {
+        self.residents.with_gc_seat(pid, read).ok().flatten()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_gc_seat_mut<R>(
+        &mut self,
+        pid: &DreamPid,
+        write: impl FnOnce(&mut Option<crate::run_loop::GcRetrySeat>) -> R,
+    ) -> Option<R> {
+        self.residents.with_gc_seat_mut(pid, write).ok().flatten()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn has_pending_gc_purpose(&self, pid: &DreamPid) -> bool {
+        self.with_gc_seat(pid, |seat| {
+            seat.as_ref().is_some_and(|seat| seat[0].is_some())
+        })
+        .unwrap_or(false)
+    }
+
     /// The original admitted collection excludes heap mutation until its
     /// phase completes or a proven terminal discards its retained marks.
     #[cfg(feature = "beam")]
@@ -198,9 +224,8 @@ impl ProcessKernel {
         )
         .unwrap_or(false)
             || self
-                .with_beam_task(pid, |task| {
-                    task.pending_post_dispatch_gc
-                        .as_ref()
+                .with_gc_seat(pid, |seat| {
+                    seat.as_ref()
                         .and_then(|seat| seat[0].as_ref())
                         .is_some_and(crate::run_loop::PendingGc::freezes_source)
                 })
@@ -218,9 +243,8 @@ impl ProcessKernel {
         )
         .unwrap_or(false)
             || self
-                .with_beam_task(pid, |task| {
-                    task.pending_post_dispatch_gc
-                        .as_ref()
+                .with_gc_seat(pid, |seat| {
+                    seat.as_ref()
                         .and_then(|seat| seat[0].as_ref())
                         .is_some_and(crate::run_loop::PendingGc::is_literal_release)
                 })

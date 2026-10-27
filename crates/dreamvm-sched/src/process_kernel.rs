@@ -1728,6 +1728,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         self.context.state.term_domain_lease()
     }
 
+    pub(crate) fn gc_seat(&self) -> &Option<crate::run_loop::GcRetrySeat> {
+        match &self.context.residents {
+            ResidentAccess::Current(resident) => &*resident.pending_gc,
+            ResidentAccess::Unleased(_) => unreachable!("an active slot owns its resident"),
+        }
+    }
+
+    pub(crate) fn gc_seat_mut(&mut self) -> &mut Option<crate::run_loop::GcRetrySeat> {
+        match &mut self.context.residents {
+            ResidentAccess::Current(resident) => &mut *resident.pending_gc,
+            ResidentAccess::Unleased(_) => unreachable!("an active slot owns its resident"),
+        }
+    }
+
     pub(crate) fn process(&self) -> &dreamvm_process::Process {
         self.context
             .residents

@@ -3894,10 +3894,6 @@ pub struct Task {
     /// Sources enter only when this owner transfers to the selected terminal.
     terminal_cleanup: Option<crate::process_kernel::TaskTerminalCleanupSpare>,
 
-    /// One-element seat for GC work. An empty box is pre-admitted capacity;
-    /// only an occupied entry retains an active continuation.
-    pub(crate) pending_post_dispatch_gc: Option<crate::run_loop::GcRetrySeat>,
-
     /// Already prepared hibernate continuation awaiting only collection admission.
     /// Registers and stack remain in the ordinary complete root inventory.
     pub(crate) pending_hibernate_collection: Option<dreamvm_interp::HibernateContinuation>,
@@ -3984,19 +3980,10 @@ impl TaskDetachedRootAuthority {
 }
 
 impl Task {
-    /// Whether the seat currently carries a GC continuation.
-    pub(crate) fn has_pending_gc_purpose(&self) -> bool {
-        self.pending_post_dispatch_gc
-            .as_ref()
-            .is_some_and(|seat| seat[0].is_some())
-    }
-
     /// Whether this Fiber's existing Task owns work for its next run-lane turn.
     /// Ordinary receive and body-trap resumptions use their owner Service.
     pub(crate) fn has_pending_fiber_slot_work(&self) -> bool {
-        self.pending_resident_materialization.is_some()
-            || self.pending_fiber_relationship.is_some()
-            || self.has_pending_gc_purpose()
+        self.pending_resident_materialization.is_some() || self.pending_fiber_relationship.is_some()
     }
 
     /// Install a detached Fiber request group in fallible active-only storage.
@@ -4049,7 +4036,6 @@ impl Task {
             profile_runnable: false,
             pending_schedule_in: None,
             terminal_cleanup: None,
-            pending_post_dispatch_gc: None,
             pending_hibernate_collection: None,
             hibernated_continuation: None,
             on_load_destination: None,
@@ -4210,7 +4196,6 @@ impl Task {
             reduction_accounting,
             pending_schedule_in,
             terminal_cleanup,
-            pending_post_dispatch_gc,
             pending_hibernate_collection,
             hibernated_continuation,
             on_load_destination,
@@ -4279,8 +4264,6 @@ impl Task {
         let _: &Option<dreamvm_process::DirectoryGeneration> = pending_schedule_in;
         // The spare cohort is empty, so it owns neither words nor detached sources.
         let _: &Option<crate::process_kernel::TaskTerminalCleanupSpare> = terminal_cleanup;
-        // The GC continuation retains only owned values and scalar phase metadata.
-        let _: &Option<crate::run_loop::GcRetrySeat> = pending_post_dispatch_gc;
         let _: &Option<dreamvm_interp::HibernateContinuation> = pending_hibernate_collection;
         let _: &Option<dreamvm_interp::HibernateContinuation> = hibernated_continuation;
         let _: &Option<OnLoadCoordinatorDestination> = on_load_destination;
@@ -5830,7 +5813,6 @@ pub(crate) struct TaskOwnerMetadata {
     reduction_accounting: crate::run_loop::SlotReductionAccounting,
     pending_schedule_in: Option<dreamvm_process::DirectoryGeneration>,
     terminal_cleanup: bool,
-    pending_post_dispatch_gc: Option<crate::run_loop::GcRetrySeatFlight>,
     pending_hibernate_collection: Option<dreamvm_interp::HibernateContinuation>,
     hibernated_continuation: Option<dreamvm_interp::HibernateContinuation>,
     on_load_destination: Option<OnLoadCoordinatorDestination>,
@@ -5852,7 +5834,6 @@ pub(crate) struct TaskOwnerTransfer {
 }
 
 pub(crate) struct TaskOwnerTransferStorage {
-    gc: Option<crate::run_loop::GcRetrySeatForward>,
     materialization: ResidentMaterializationSeatForward,
     interp: dreamvm_interp::ProcessImplOwnerTransferStorage,
     workspace: Option<(TaskWorkspaceForward, TaskWorkspaceInverse)>,
@@ -5860,7 +5841,6 @@ pub(crate) struct TaskOwnerTransferStorage {
 
 pub(crate) struct TaskOwnerRollbackStorage {
     receive: ReceiveRemovalCustodyInverse,
-    gc: Option<crate::run_loop::GcRetrySeatInverse>,
     terminal_cleanup: Option<crate::process_kernel::TaskTerminalCleanupSpare>,
     materialization: ResidentMaterializationSeatInverse,
     interp: dreamvm_interp::ProcessImplOwnerRollbackStorage,
@@ -5933,13 +5913,7 @@ impl Task {
         let materialization = self
             .pending_resident_materialization
             .prepare_owner_transfer_storage(scope, lease)?;
-        let gc = self
-            .pending_post_dispatch_gc
-            .as_ref()
-            .map(|original| crate::run_loop::GcRetrySeatForward::prepare(original, scope, lease))
-            .transpose()?;
         Ok(TaskOwnerTransferStorage {
-            gc,
             interp,
             workspace,
             materialization,
@@ -5963,7 +5937,6 @@ impl Task {
             reduction_accounting,
             pending_schedule_in,
             terminal_cleanup,
-            pending_post_dispatch_gc,
             pending_hibernate_collection,
             hibernated_continuation,
             on_load_destination,
@@ -5995,14 +5968,6 @@ impl Task {
         };
         let (pending_resident_materialization, materialization) =
             pending_resident_materialization.into_prepared_owner_transfer(storage.materialization);
-        let (pending_post_dispatch_gc, gc) = match (pending_post_dispatch_gc, storage.gc) {
-            (Some(original), Some(forward)) => {
-                let (flight, inverse) = forward.withdraw(original);
-                (Some(flight), Some(inverse))
-            }
-            (None, None) => (None, None),
-            _ => panic!("task GC purpose and preadmission must match"),
-        };
         let mut receive = ReceiveRemovalCustodyInverse::default();
         let pending_fiber_receive =
             pending_fiber_receive.map(|original| original.into_owner_transfer(&mut receive));
@@ -6013,7 +5978,6 @@ impl Task {
             reduction_accounting,
             pending_schedule_in,
             terminal_cleanup: terminal_cleanup.is_some(),
-            pending_post_dispatch_gc,
             pending_hibernate_collection,
             hibernated_continuation,
             on_load_destination,
@@ -6035,7 +5999,6 @@ impl Task {
             },
             TaskOwnerRollbackStorage {
                 receive,
-                gc,
                 terminal_cleanup,
                 materialization,
                 interp: inverse_interp,
@@ -6052,7 +6015,6 @@ impl TaskOwnerMetadata {
         lexical_semantic_workspace: Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>,
         materialization: ResidentMaterializationSeatInverse,
         terminal_cleanup: Option<crate::process_kernel::TaskTerminalCleanupSpare>,
-        gc: Option<crate::run_loop::GcRetrySeatInverse>,
         mut receive: ReceiveRemovalCustodyInverse,
     ) -> Task {
         let Self {
@@ -6062,7 +6024,6 @@ impl TaskOwnerMetadata {
             reduction_accounting,
             pending_schedule_in,
             terminal_cleanup: cleanup_present,
-            pending_post_dispatch_gc,
             pending_hibernate_collection,
             hibernated_continuation,
             on_load_destination,
@@ -6079,11 +6040,6 @@ impl TaskOwnerMetadata {
         let pending_resident_materialization =
             pending_resident_materialization.into_prepared_owner_restore(materialization);
         assert_eq!(cleanup_present, terminal_cleanup.is_some());
-        let pending_post_dispatch_gc = match (pending_post_dispatch_gc, gc) {
-            (Some(flight), Some(inverse)) => Some(flight.restore(inverse)),
-            (None, None) => None,
-            _ => panic!("task GC purpose and restore storage must match"),
-        };
         let pending_fiber_receive =
             pending_fiber_receive.map(|flight| flight.restore(&mut receive));
         Task {
@@ -6096,7 +6052,6 @@ impl TaskOwnerMetadata {
             reduction_accounting,
             pending_schedule_in,
             terminal_cleanup,
-            pending_post_dispatch_gc,
             pending_hibernate_collection,
             hibernated_continuation,
             on_load_destination,
@@ -6156,16 +6111,6 @@ impl TaskOwnerTransfer {
             Ok(storage) => storage,
             Err(refusal) => return Err((TaskTransferRefusal::Holder(refusal), self, receipt)),
         };
-        let gc = match self
-            .metadata
-            .pending_post_dispatch_gc
-            .as_ref()
-            .map(|flight| flight.prepare_restore(scope, lease))
-            .transpose()
-        {
-            Ok(storage) => storage,
-            Err(refusal) => return Err((TaskTransferRefusal::Holder(refusal), self, receipt)),
-        };
         let receive = match self
             .metadata
             .pending_fiber_receive
@@ -6201,7 +6146,6 @@ impl TaskOwnerTransfer {
                 restore_task_workspace(workspace, workspace_storage),
                 materialization,
                 terminal_cleanup,
-                gc,
                 receive,
             )),
             Err((refusal, interp, receipt)) => Err((
@@ -6244,11 +6188,6 @@ impl TaskOwnerTransfer {
         {
             return Err((TaskTransferRefusal::Holder(refusal), self, receipt, storage));
         }
-        if let Some(flight) = self.metadata.pending_post_dispatch_gc.as_ref()
-            && let Err(refusal) = flight.validate_restore(scope, lease)
-        {
-            return Err((TaskTransferRefusal::Holder(refusal), self, receipt, storage));
-        }
         if let Err(refusal) = self
             .metadata
             .pending_resident_materialization
@@ -6270,7 +6209,6 @@ impl TaskOwnerTransfer {
         } = self;
         let TaskOwnerRollbackStorage {
             receive,
-            gc,
             interp: inverse_interp,
             workspace: inverse_workspace,
             materialization,
@@ -6282,7 +6220,6 @@ impl TaskOwnerTransfer {
                 restore_task_workspace(workspace, inverse_workspace),
                 materialization,
                 terminal_cleanup,
-                gc,
                 receive,
             )),
             Err((refusal, interp, receipt, inverse_interp)) => Err((
@@ -6295,7 +6232,6 @@ impl TaskOwnerTransfer {
                 receipt,
                 TaskOwnerRollbackStorage {
                     receive,
-                    gc,
                     terminal_cleanup,
                     materialization,
                     interp: inverse_interp,
