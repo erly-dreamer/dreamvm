@@ -995,6 +995,7 @@ fn preliminary_minor_admission_keeps_its_own_blocks_before_full() {
         minor.stage,
         ProcessRegionCollectionAdmissionStage::MinorBeforeFull
     );
+    let minor_old_words = minor.admission.extra_old_words;
     assert!(minor.admission.total_words > minor.admission.limit);
     assert!(
         minor.admission.extra_old_words > 0,
@@ -1023,7 +1024,9 @@ fn preliminary_minor_admission_keeps_its_own_blocks_before_full() {
         full.stage,
         ProcessRegionCollectionAdmissionStage::Collection
     );
-    assert_eq!(full.admission.extra_old_words, 0);
+    // OTP allocates the prospective Old block after the Minor check and
+    // retains it if that Minor then falls through to a Major.
+    assert_eq!(full.admission.extra_old_words, minor_old_words);
     assert_eq!(root, original);
     assert_eq!(heap.observation(), before);
     drop(full);

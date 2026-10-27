@@ -915,9 +915,11 @@ mod selected_max_heap_limit_tests {
             },
         );
 
-        assert_eq!(limits.young, next_heap_size(610, 0));
+        // adjust_after_fullsweep adds S_RESERVED to the original need.
+        let needed = 610 + crate::STACK_HEAP_RESERVED_WORDS;
+        assert_eq!(limits.young, next_heap_size(needed, 0));
         assert_eq!(limits.old, 0);
-        assert!(limits.young >= 610);
+        assert!(limits.young >= needed);
     }
 
     #[test]

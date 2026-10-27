@@ -1728,7 +1728,7 @@ impl ProcessKernel {
                 return Ok(());
             };
             let generation = lease.address().directory_generation();
-            let initial = lease.with_taskless_gc_scope(|process, heap, _store| {
+            let initialize = crate::resident_store::taskless_gc_callback(|process, heap, _store| {
                 if !literal_release {
                     let requests = process.prepare_selected_pending_system_gc().ok()?;
                     if requests.is_empty() {
@@ -1782,6 +1782,11 @@ impl ProcessKernel {
                     }),
                 }))
             });
+            let initial = if literal_release {
+                lease.with_taskless_literal_release_scope(initialize)
+            } else {
+                lease.with_taskless_gc_scope(initialize)
+            };
             let Ok(Some(initial)) = initial else {
                 let _ = lease.restore_origin();
                 return Err(SelectedSystemTaskService::Retry);
@@ -1894,7 +1899,7 @@ impl ProcessKernel {
                 .take()
                 .expect("taskless GC retains its resident seat");
             let term_lease = state.term_domain_lease();
-            let advanced = lease.with_taskless_gc_scope(|process, mut heap, store| {
+            let advance = crate::resident_store::taskless_gc_callback(|process, mut heap, store| {
                 let Some(PendingGc::SystemTask(pending)) = seat[0].as_mut() else { return false; };
                 let phase = pending.phase.take().expect("taskless GC retains its phase");
                 let admission = match phase {
@@ -1986,6 +1991,11 @@ impl ProcessKernel {
                     }
                 }
             });
+            let advanced = if literal_release {
+                lease.with_taskless_literal_release_scope(advance)
+            } else {
+                lease.with_taskless_gc_scope(advance)
+            };
             lease.body_mut().pending_gc = Some(seat);
             lease
                 .restore_origin()

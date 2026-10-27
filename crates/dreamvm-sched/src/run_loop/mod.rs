@@ -16261,6 +16261,12 @@ mod suspended_signal_service_tests {
             }
             assert!(!sched.kernel.has_pending_gc_purpose(&target));
             let _ = sched.kernel.drain_selected_resident_staging(&target, None);
+            let _ = sched.kernel.drain_selected_signals_with_progress(
+                &target,
+                &mut sched.io.port_table,
+                &sched.env.socket_delivery_registry,
+                &mut false,
+            );
             assert_eq!(sched.kernel.with_resident(&target, |process| process.inbox.message_len()), Some(1));
             let message = take_mailbox(&mut sched, &target).expect("the staged message is delivered after GC");
             assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), erly_etf::Term::Atom(Atom::known("late_message")));
