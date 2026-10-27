@@ -5003,12 +5003,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             },
                         );
                     };
-                    let words = words.saturating_add(observation.role_words(1).unwrap_or(0));
                     let (alias, priority) = task
                         .interp
                         .selected_send_copy_shape(request)
                         .expect("the selected send retains its original target");
-                    let alternate = priority || self.process().has_selected_seq_trace_token();
+                    let words = if (alias.is_some() || priority)
+                        && observation.role_purpose(1)
+                            == Some(dreamvm_term::SelectedSendCopyRole::Ordinary)
+                    {
+                        // The alternate signal copies the five-element token
+                        // tuple and its info-tuple slot as well as the label.
+                        words.saturating_add(7).saturating_add(
+                            observation
+                                .role_words(1)
+                                .expect("the retained token label is priced"),
+                        )
+                    } else {
+                        words
+                    };
                     let mut accepted = None;
                     let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         self.context.commit_selected_message_with_pending_monitor(
@@ -5023,7 +5035,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let debit = crate::process_kernel::send::selected_message_copy_debit(
                             words,
                             alias.as_ref(),
-                            alternate,
+                            priority,
                             mode == dreamvm_process::InboxMessageDataMode::OffHeap,
                             true,
                         );

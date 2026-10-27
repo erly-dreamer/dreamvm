@@ -142,9 +142,10 @@ slices independently of this logical budget boundary.
 OTP's local send path prices the occurrence-expanded message copy, excluding
 literal payload Areas. If the selected extent exceeds 64 words, the sender
 pays its integer word count divided by 64, capped at 4,000 reductions. Smaller
-copies settle an explicit zero. Alternate alias, priority or sequential-token
-paths include their message envelope and token roles, with Fragment overhead
-selected from the actual admitted receiver placement. The on-heap ordinary
+copies settle an explicit zero. Alternate alias or priority paths include the
+message envelope and, when present, the captured sequential token and its
+slot. Fragment overhead follows the actual admitted receiver placement.
+Ordinary PID sends price only the payload even when a token is copied. The on-heap ordinary
 self-send path shares the original message when no sequential token is active;
 ordinary send tracing does not turn that payload into a copy.
 
