@@ -282,3 +282,181 @@ fn alias_send_from_sibling_reaches_owner_mailbox() {
     let message = message.expect("the bounded owned observation completes");
     assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), reply);
 }
+
+#[test]
+fn installed_ingress_preserves_messages_through_mode_reversal() {
+    let (mut scheds, _parked, observer, placement) = two_scheds_with_pinned_pair();
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "selected_send_destinations",
+    ))
+    .expect("parse the real mailbox-mode fixture");
+    let portable = lower(
+        &repr,
+        scheds[SCHED_P].arc_environment().bifs.bif_table.as_ref(),
+    )
+    .expect("lower the mailbox-mode fixture");
+    let module = scheds[SCHED_P]
+        .activate_portable_module(Arc::new(portable))
+        .expect("activate the mailbox-mode fixture");
+    let function = scheds[SCHED_P]
+        .atom_table()
+        .intern("mailbox_mode_target")
+        .unwrap();
+    let entry = scheds[SCHED_P]
+        .prepare_selected_direct_entry(function, &[Term::Pid(observer.to_erly())])
+        .unwrap();
+    let target =
+        scheds[SCHED_P].spawn_activated_module(module.clone(), entry, SpawnOpts::default());
+    placement.lock().unwrap().insert(
+        local_pid_key(&target, scheds[SCHED_P].vm_identity_domain()),
+        SCHED_P,
+    );
+
+    fn receive_observer(scheds: &mut [Scheduler], observer: &DreamPid, target: &DreamPid) -> Term {
+        for _ in 0..10_000 {
+            for sched in scheds.iter_mut() {
+                match sched.run_one() {
+                    RunResult::Exception(pid, error) if pid == *target => {
+                        panic!("the mailbox-mode target raised: {error:?}")
+                    }
+                    RunResult::Exited(pid, reason, _) if pid == *target => {
+                        panic!("the mailbox-mode target exited early: {reason:?}")
+                    }
+                    _ => {}
+                }
+            }
+            match scheds[SCHED_Q].test_take_mailbox_message(observer) {
+                Ok(Some(message)) => return dreamvm_etf::owned_to_etf(message).unwrap(),
+                Ok(None)
+                | Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
+                )) => {}
+                Err(error) => panic!("observer mailbox failed: {error:?}"),
+            }
+        }
+        panic!("the observer did not receive the expected result");
+    }
+
+    fn send_from_sibling(
+        sched: &mut Scheduler,
+        placement: &Placement,
+        module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
+        target: &DreamPid,
+        message: Term,
+    ) {
+        let function = sched.atom_table().intern("bang_wait").unwrap();
+        let entry = sched
+            .prepare_selected_direct_entry(function, &[Term::Pid(target.to_erly()), message])
+            .unwrap();
+        let sender = sched.spawn_activated_module(module.clone(), entry, SpawnOpts::default());
+        placement
+            .lock()
+            .unwrap()
+            .insert(local_pid_key(&sender, sched.vm_identity_domain()), SCHED_Q);
+        settle(sched);
+        assert!(sched.test_contains_resident(&sender));
+    }
+
+    assert_eq!(
+        receive_observer(&mut scheds, &observer, &target),
+        Term::Tuple(vec![
+            Term::Atom(erly_symbols::Atom::known("mode_ready")),
+            Term::Pid(target.to_erly()),
+        ])
+    );
+    let first = Term::Tuple(vec![
+        Term::Atom(erly_symbols::Atom::known("first")),
+        Term::SmallInteger(11),
+    ]);
+    let second = Term::Tuple(vec![
+        Term::Atom(erly_symbols::Atom::known("second")),
+        Term::SmallInteger(22),
+    ]);
+    for message in [
+        first.clone(),
+        second.clone(),
+        Term::Atom(erly_symbols::Atom::known("mode_go")),
+    ] {
+        send_from_sibling(&mut scheds[SCHED_Q], &placement, &module, &target, message);
+    }
+    assert!(
+        !scheds[SCHED_P].cross_sched_inbox_is_empty(),
+        "the sibling installed the target ingress before the mode change"
+    );
+    let mut saw_reversal = false;
+    for _ in 0..10_000 {
+        let result = scheds[SCHED_P].run_one();
+        if matches!(result, RunResult::Yielded(ref pid) if *pid == target) {
+            saw_reversal = scheds[SCHED_P]
+                .test_with_resident(&target, |process| {
+                    !process.message_queue_data_off_heap()
+                        && process.has_pending_message_queue_data_conversion()
+                })
+                .unwrap_or(false);
+            if saw_reversal {
+                break;
+            }
+        }
+        if let RunResult::Exception(pid, error) = result
+            && pid == target
+        {
+            panic!("the mailbox-mode target raised: {error:?}");
+        }
+    }
+    assert!(
+        saw_reversal,
+        "the original conversion remains pending at the on-heap reversal"
+    );
+    assert_eq!(
+        receive_observer(&mut scheds, &observer, &target),
+        Term::Tuple(vec![
+            Term::Atom(erly_symbols::Atom::known("mode_changed")),
+            Term::Atom(erly_symbols::Atom::known("on_heap")),
+            Term::Atom(erly_symbols::Atom::known("off_heap")),
+            Term::Atom(erly_symbols::Atom::known("on_heap")),
+        ])
+    );
+    for _ in 0..10_000 {
+        let settled = scheds[SCHED_P]
+            .test_with_resident(&target, |process| {
+                process.message_queue_data_off_heap()
+                    && !process.has_pending_message_queue_data_conversion()
+                    && process.inbox.message_len() == 3
+            })
+            .unwrap_or(false);
+        if settled {
+            break;
+        }
+        let _ = scheds[SCHED_P].run_one();
+    }
+    let state = scheds[SCHED_P]
+        .test_with_resident(&target, |process| {
+            (
+                process.message_queue_data_off_heap(),
+                process.has_pending_message_queue_data_conversion(),
+                process.inbox.message_len(),
+                process.inbox.literal_area_fragment_span_counts(),
+            )
+        })
+        .expect("the original target remains alive");
+    assert_eq!((state.0, state.1, state.2), (true, false, 3));
+    assert!(
+        state.3.0 >= 1,
+        "the unread self-message retains converted Fragment custody"
+    );
+    send_from_sibling(
+        &mut scheds[SCHED_Q],
+        &placement,
+        &module,
+        &target,
+        Term::Atom(erly_symbols::Atom::known("mode_inspect")),
+    );
+    assert_eq!(
+        receive_observer(&mut scheds, &observer, &target),
+        Term::Tuple(vec![
+            Term::Atom(erly_symbols::Atom::known("mode_messages")),
+            first,
+            second,
+        ])
+    );
+}

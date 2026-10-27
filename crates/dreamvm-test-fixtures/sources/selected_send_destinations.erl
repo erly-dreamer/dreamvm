@@ -11,6 +11,7 @@
     receive_one/0,
     link_and_wait/1,
     receive_two/0,
+    mailbox_mode_target/1,
     off_vm_alias_owner/2,
     bang_after_receive/2,
     bang_pair_after_receive/3,
@@ -67,6 +68,34 @@ receive_two() ->
                 Second -> {First, Second}
             end
     end.
+
+%% Keep an on-heap self-message and two sibling arrivals unread while the
+%% target changes mode twice before returning to off_heap. The observer sees
+%% the actual receiver's values, rather than a process_info mailbox copy.
+mailbox_mode_target(Observer) ->
+    Big = mailbox_mode_list(2048, []),
+    self() ! {local, Big, Big, Big, Big},
+    Observer ! {mode_ready, self()},
+    receive mode_go -> ok end,
+    A = process_flag(message_queue_data, off_heap),
+    B = process_flag(message_queue_data, on_heap),
+    erlang:yield(),
+    C = process_flag(message_queue_data, off_heap),
+    Observer ! {mode_changed, A, B, C},
+    receive mode_inspect -> ok end,
+    {local, First, Second, Third, Fourth} = receive Local -> Local end,
+    [1 | _] = First,
+    2048 = length(First),
+    true = First =:= Second,
+    true = First =:= Third,
+    true = First =:= Fourth,
+    One = receive Msg1 -> Msg1 end,
+    Two = receive Msg2 -> Msg2 end,
+    Observer ! {mode_messages, One, Two},
+    receive stop -> ok end.
+
+mailbox_mode_list(0, Acc) -> Acc;
+mailbox_mode_list(N, Acc) -> mailbox_mode_list(N - 1, [N | Acc]).
 
 bang_after_receive(Target, Message) ->
     receive
