@@ -2389,12 +2389,12 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         }))
     }
 
-    fn commit_selected_owner_local_message_with(
+    fn commit_selected_owner_local_message_with<G>(
         &mut self,
         prepared: crate::resident_store::PreparedPendingResident,
         batch: dreamvm_process::PreparedOwnerLocalArrivalBatch,
         storage: &mut Option<dreamvm_process::PreparedOwnerLocalArrivalStorage>,
-        publish: impl FnOnce() -> bool,
+        publish: impl FnOnce() -> Option<G>,
         accepted: &mut Option<dreamvm_process::InboxMessageDataMode>,
     ) -> std::thread::Result<dreamvm_process::OwnerLocalArrivalCommit> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2642,6 +2642,30 @@ impl ResidentCallbackContext<'_, '_> {
             }
             Err(delivery) => Ok(Err(delivery)),
         }
+    }
+
+    pub(crate) fn commit_selected_message_with_pending_monitor<G>(
+        &mut self,
+        delivery: dreamvm_process::PreparedResidentSignalDelivery,
+        reference: Option<DreamRef>,
+        publish: impl FnOnce() -> Option<G>,
+        accepted: &mut Option<dreamvm_process::InboxMessageDataMode>,
+    ) -> std::thread::Result<Result<bool, dreamvm_process::PreparedResidentSignalDelivery>> {
+        let result = if delivery.is_signal_delivery() {
+            dreamvm_process::commit_selected_resident_alias_delivery(
+                self, delivery, publish, accepted,
+            )
+        } else {
+            dreamvm_process::commit_selected_resident_message_delivery_with(
+                self, delivery, publish, accepted,
+            )
+        };
+        if accepted.is_some()
+            && let Some(reference) = reference
+        {
+            self.commit_pending_local_monitor_publication(&reference);
+        }
+        result
     }
 
     /// Couple the parked request to an admitted ordered process signal.

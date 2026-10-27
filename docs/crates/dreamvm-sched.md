@@ -260,7 +260,12 @@ publication, and the stopped receiver must also have an empty arrival-owner
 frontier. An outstanding arrival or wake keeps the ordered staged path.
 An unrelated pending monitor does not disable copying to another target.
 Accepted publication is never replayed after peer restoration or sender
-settlement refuses.
+settlement refuses. A selected local send retains its occurrence-expanded copy
+observation with the original sender payload until final admission. The actual
+accepted heap or Fragment placement selects the copy receipt; receiver mode is
+sampled at that admission. Trace copies do not alter the payload receipt.
+Final literal claims live only through the nonyielding publication boundary,
+and a changed literal admission retains the source for owning preparation.
 
 An Action or wake is a prompt to service the exact resident, not permission to
 run bytecode. General Service owns ordered signal folding and retained trace,

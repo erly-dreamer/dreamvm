@@ -716,6 +716,7 @@ impl ResidentSendSources {
         Vec<OwnedTerm>,
         Option<(OwnedTerm, crate::OwnedSeqTraceToken)>,
         Vec<OwnedTerm>,
+        Option<dreamvm_gc::ProcessSelectedSendCopyObservation>,
     ) {
         let Self {
             copy_observation,
@@ -725,10 +726,6 @@ impl ResidentSendSources {
             seq_trace_event,
             authored_trace_targets,
         } = self;
-        assert!(
-            copy_observation.is_none(),
-            "selected copy observation moves with the payload"
-        );
         let ResidentSendFinishedPayload::Process(payload) = payload else {
             panic!("a port-send source must use its purpose-specific terminal")
         };
@@ -741,6 +738,7 @@ impl ResidentSendSources {
             ordinary_trace_messages,
             seq_trace_event,
             authored_trace_targets,
+            copy_observation,
         )
     }
 
@@ -1800,6 +1798,7 @@ impl ProcessTermContext<'_> {
         ordinary_trace_count: usize,
         seq_trace_effect: ResidentSendSeqTraceEffect,
         authored_trace_target: Option<ResidentSendAuthoredTargetSource>,
+        observe_local_copy: bool,
     ) -> Result<ResidentSendSourceDetachSession, ResidentSendSourcePreparationFailure> {
         let include_seq_trace = seq_trace_effect.advances();
         let sequential_roles = if include_seq_trace { 3 } else { 0 };
@@ -1844,18 +1843,21 @@ impl ProcessTermContext<'_> {
                 authored_trace_target_count,
             ));
         }
-        let mut copy_roles = Vec::new();
-        copy_roles
-            .try_reserve_exact(roots.len())
-            .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
-        copy_roles.push(dreamvm_term::SelectedSendCopyRole::PayloadLitopt);
-        if prepared_token.is_some() {
-            copy_roles.push(dreamvm_term::SelectedSendCopyRole::Ordinary);
+        let detach = if observe_local_copy {
+            let mut copy_roles = Vec::new();
+            copy_roles
+                .try_reserve_exact(roots.len())
+                .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
+            copy_roles.push(dreamvm_term::SelectedSendCopyRole::PayloadLitopt);
+            if prepared_token.is_some() {
+                copy_roles.push(dreamvm_term::SelectedSendCopyRole::Ordinary);
+            }
+            copy_roles.resize(roots.len(), dreamvm_term::SelectedSendCopyRole::Ignore);
+            self.start_selected_send_cohort_detach(lease, roots, copy_roles)
+        } else {
+            self.start_owned_term_cohort_detach(lease, roots)
         }
-        copy_roles.resize(roots.len(), dreamvm_term::SelectedSendCopyRole::Ignore);
-        let detach = self
-            .start_selected_send_cohort_detach(lease, roots, copy_roles)
-            .map_err(ResidentSendSourcePreparationFailure::Detach)?;
+        .map_err(ResidentSendSourcePreparationFailure::Detach)?;
         Ok(ResidentSendSourceDetachSession {
             detach: Some(detach),
             payload: ResidentSendDetachPayload::Resident,

@@ -241,6 +241,20 @@ impl ProcessImpl {
         })
     }
 
+    /// Read the retained alias and priority for the selected copy receipt.
+    #[doc(hidden)]
+    pub fn selected_send_copy_shape(
+        &self,
+        request: &SelectedSendRequest,
+    ) -> Result<(Option<dreamvm_term::Ref>, bool), SelectedSendFailure> {
+        let holder = self.validate_selected_send_request(request)?;
+        let alias = match &holder.target {
+            SelectedSendTarget::Alias(reference) => Some(reference.clone()),
+            _ => None,
+        };
+        Ok((alias, holder.policy.priority))
+    }
+
     /// Whether one exact selected send targets the local port terminal.
     #[doc(hidden)]
     pub fn selected_send_targets_port(

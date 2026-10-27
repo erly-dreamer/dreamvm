@@ -52,8 +52,11 @@ indirect BIF export call does not. Allocation and GC work remain visible.
 Resident lexical comparison and hash traversal can spend a process's
 scheduling budget without increasing this public counter. A wider nested
 key can therefore take more runtime slices while the operation's authored
-reduction cost stays the same. Other yielding BIF semantic paths retain
-their current accounting.
+reduction cost stays the same. Local sends can add reductions for copying a
+message to the receiver. Ordinary on-heap self sends share the message instead,
+including when ordinary send tracing is enabled. Trace work and message copy
+work are accounted separately. Other yielding BIF semantic paths retain their
+current accounting.
 
 `erts_internal:term_to_string/2` and `erlang:display/1` each pay their
 ordinary call entry. Their bounded diagnostic rendering, map-key ordering,

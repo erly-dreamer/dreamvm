@@ -6355,11 +6355,11 @@ impl Process {
     /// An installed ingress refuses this local route before source publication.
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
-    pub fn commit_selected_owner_local_message_with(
+    pub fn commit_selected_owner_local_message_with<G>(
         &mut self,
         mut batch: crate::PreparedOwnerLocalArrivalBatch,
         prepared: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
-        publish: impl FnOnce() -> bool,
+        publish: impl FnOnce() -> Option<G>,
         accepted: &mut Option<crate::InboxMessageDataMode>,
     ) -> Result<bool, crate::PreparedOwnerLocalArrivalBatch> {
         assert!(accepted.is_none());
@@ -6384,9 +6384,9 @@ impl Process {
             } else if prepared.is_none() {
                 return Err(batch);
             }
-            if !publish() {
+            let Some(_publication_guard) = publish() else {
                 return Err(batch);
-            }
+            };
             let mode = crate::InboxMessageDataMode::from_off_heap(off_heap);
             batch.set_selected_fragment_mode(mode);
             let new_owner = self.arrival_owner.is_none();
@@ -17555,6 +17555,7 @@ mod migration_tests {
                     2,
                     crate::ResidentSendSeqTraceEffect::SuppressBeforeDelivery,
                     Some(crate::ResidentSendAuthoredTargetSource::from_request_rooted_word(target)),
+                    false,
                 )
                 .expect("the rooted target joins the bounded detach")
         });

@@ -137,6 +137,23 @@ that scheduling checkpoint.
 Physical schedule trace pairs and long-schedule timing describe execution
 slices independently of this logical budget boundary.
 
+### Local message copies
+
+OTP's local send path prices the occurrence-expanded message copy, excluding
+literal payload Areas. If the selected extent exceeds 64 words, the sender
+pays its integer word count divided by 64, capped at 4,000 reductions. Smaller
+copies settle an explicit zero. Alternate alias, priority or sequential-token
+paths include their message envelope and token roles, with Fragment overhead
+selected from the actual admitted receiver placement. The on-heap ordinary
+self-send path shares the original message when no sequential token is active;
+ordinary send tracing does not turn that payload into a copy.
+
+The copy receipt settles once before the successful virtual SEND debit. Trace
+publication and the physical work used to prepare or detach an owner have
+their own accounting and do not change this receipt. A refusal preserves the
+source and already published trace receipts for retry. The source rule follows
+pinned OTP `erl_message.c` and `erl_process.c` send paths.
+
 ### BIF descriptors
 
 `#[bif]` supports a fixed `cost = N` and a small dynamic expression language.

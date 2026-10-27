@@ -263,6 +263,14 @@ through successful-return settlement. A ready return held across Service or GC
 still owns that call view; only the committed return transfers inspection back
 to the caller. Exception and inline-opcode views retain their own contracts.
 
+A local message copy settles its selected copy receipt once before the
+successful send's virtual scheduling debit. A copied extent greater than 64
+words adds one public reduction per 64 words, capped at one scheduling
+allowance. The receipt follows the actual admitted placement and excludes
+independent trace work. A tokenless ordinary on-heap self send shares the
+original message and settles a zero copy receipt, including when ordinary
+send tracing is enabled.
+
 Successful sends consume OTP's virtual scheduling allowance separately from
 public reductions. Errors and `noconnect` refusals do not pay the success-only
 charge. Port operations retain their own operation cost. Receive outer-queue

@@ -8617,25 +8617,30 @@ pub fn commit_prepared_resident_message_delivery_with(
     delivery: PreparedResidentSignalDelivery,
     publish: impl FnOnce() -> bool,
 ) -> std::thread::Result<Result<bool, PreparedResidentSignalDelivery>> {
-    commit_prepared_resident_message_delivery_inner(owner, delivery, publish, None)
+    commit_prepared_resident_message_delivery_inner(
+        owner,
+        delivery,
+        || publish().then_some(()),
+        None,
+    )
 }
 
 /// Commit a selected routed user message and expose its accepted mode before
 /// wake qualification. The output remains empty on prepublication refusal.
 #[doc(hidden)]
-pub fn commit_selected_resident_message_delivery_with(
+pub fn commit_selected_resident_message_delivery_with<G>(
     owner: &mut impl ResidentOwner,
     delivery: PreparedResidentSignalDelivery,
-    publish: impl FnOnce() -> bool,
+    publish: impl FnOnce() -> Option<G>,
     accepted_mode: &mut Option<crate::InboxMessageDataMode>,
 ) -> std::thread::Result<Result<bool, PreparedResidentSignalDelivery>> {
     commit_prepared_resident_message_delivery_inner(owner, delivery, publish, Some(accepted_mode))
 }
 
-fn commit_prepared_resident_message_delivery_inner(
+fn commit_prepared_resident_message_delivery_inner<G>(
     owner: &mut impl ResidentOwner,
     delivery: PreparedResidentSignalDelivery,
-    publish: impl FnOnce() -> bool,
+    publish: impl FnOnce() -> Option<G>,
     accepted_mode: Option<&mut Option<crate::InboxMessageDataMode>>,
 ) -> std::thread::Result<Result<bool, PreparedResidentSignalDelivery>> {
     let PreparedResidentSignalDelivery { route, batch } = delivery;
@@ -8678,12 +8683,18 @@ fn commit_prepared_resident_message_delivery_inner(
                     publish,
                     accepted,
                 ),
-                None => owner.commit_prepared_owner_local_arrival_with(
-                    prepared,
-                    batch,
-                    &mut storage,
-                    publish,
-                ),
+                None => {
+                    let mut guard = None;
+                    owner.commit_prepared_owner_local_arrival_with(
+                        prepared,
+                        batch,
+                        &mut storage,
+                        || {
+                            guard = publish();
+                            guard.is_some()
+                        },
+                    )
+                }
             };
             return match result {
                 Ok(crate::OwnerLocalArrivalCommit::Accepted) => Ok(Ok(true)),
@@ -8723,7 +8734,7 @@ fn commit_prepared_resident_message_delivery_inner(
                     )));
                 }
             };
-            if !publish() {
+            let Some(_publication_guard) = publish() else {
                 let message = commit.into_uncommitted_message();
                 return Ok(Err(rejected(
                     PreparedResidentDeliveryTarget::Routed(SelectedOwnerExitPublicationRoute {
@@ -8736,7 +8747,7 @@ fn commit_prepared_resident_message_delivery_inner(
                     }),
                     message,
                 )));
-            }
+            };
             let claim = match accepted_mode {
                 Some(accepted) => commit.commit_routed_fragment(&route, accepted).0,
                 None => commit.commit(),
@@ -8808,7 +8819,7 @@ fn commit_prepared_resident_message_delivery_inner(
                     )));
                 }
             };
-            if !publish() {
+            let Some(_publication_guard) = publish() else {
                 let message = commit.into_uncommitted_message();
                 let batch = notice.into_uncommitted_batch();
                 return Ok(Err(rejected(
@@ -8824,7 +8835,7 @@ fn commit_prepared_resident_message_delivery_inner(
                     }),
                     message,
                 )));
-            }
+            };
             let claim = match accepted_mode {
                 Some(accepted) => commit.commit_routed_fragment(&route, accepted).0,
                 None => commit.commit(),
@@ -8911,15 +8922,22 @@ pub fn commit_prepared_rootless_signal_delivery_with<O: ResidentOwner>(
     permit: Option<&dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     sender_commit: impl FnOnce(&mut O),
 ) -> std::thread::Result<PreparedResidentLinkDeliveryCommit> {
-    commit_prepared_signal_delivery_inner(owner, delivery, permit, sender_commit, None, None)
+    commit_prepared_signal_delivery_inner::<O, ()>(
+        owner,
+        delivery,
+        permit,
+        sender_commit,
+        None,
+        None,
+    )
 }
 
 /// Publish a selected alias and retain its exact accepted mode before wake.
 #[doc(hidden)]
-pub fn commit_selected_resident_alias_delivery(
+pub fn commit_selected_resident_alias_delivery<G>(
     owner: &mut impl ResidentOwner,
     delivery: PreparedResidentSignalDelivery,
-    publish: impl FnOnce() -> bool,
+    publish: impl FnOnce() -> Option<G>,
     accepted_mode: &mut Option<crate::InboxMessageDataMode>,
 ) -> std::thread::Result<Result<bool, PreparedResidentSignalDelivery>> {
     use PreparedResidentLinkDeliveryCommit as Outcome;
@@ -8941,13 +8959,13 @@ pub fn commit_selected_resident_alias_delivery(
     })
 }
 
-fn commit_prepared_signal_delivery_inner<O: ResidentOwner>(
+fn commit_prepared_signal_delivery_inner<O: ResidentOwner, G>(
     owner: &mut O,
     delivery: PreparedResidentSignalDelivery,
     permit: Option<&dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
     sender_commit: impl FnOnce(&mut O),
     mut accepted_mode: Option<&mut Option<crate::InboxMessageDataMode>>,
-    mut final_admission: Option<&mut dyn FnMut() -> bool>,
+    mut final_admission: Option<&mut dyn FnMut() -> Option<G>>,
 ) -> std::thread::Result<PreparedResidentLinkDeliveryCommit> {
     use PreparedResidentLinkDeliveryCommit as Outcome;
     let PreparedResidentSignalDelivery { route, batch } = delivery;
@@ -9003,7 +9021,10 @@ fn commit_prepared_signal_delivery_inner<O: ResidentOwner>(
                         prepared,
                         batch,
                         &mut storage,
-                        || final_admission.as_mut().is_none_or(|admit| admit()),
+                        || match final_admission.as_mut() {
+                            Some(admit) => admit(),
+                            None => unreachable!("selected alias retains final admission"),
+                        },
                         accepted,
                     ),
                     None => {
@@ -9064,9 +9085,10 @@ fn commit_prepared_signal_delivery_inner<O: ResidentOwner>(
                 }
             };
             let mut enqueue = || {
-                if !final_admission.as_mut().is_none_or(|admit| admit()) {
-                    return None;
-                }
+                let _publication_guard = match final_admission.as_mut() {
+                    Some(admit) => Some(admit()?),
+                    None => None,
+                };
                 let commit = commit.take().expect("one prepared signal enqueue");
                 let claim = match accepted_mode.as_deref_mut() {
                     Some(accepted) => commit.commit_selected_alias(&route, accepted),
@@ -9177,9 +9199,10 @@ fn commit_prepared_signal_delivery_inner<O: ResidentOwner>(
                 }
             };
             let mut enqueue = || {
-                if !final_admission.as_mut().is_none_or(|admit| admit()) {
-                    return None;
-                }
+                let _publication_guard = match final_admission.as_mut() {
+                    Some(admit) => Some(admit()?),
+                    None => None,
+                };
                 let commit = commit.take().expect("one prepared signal enqueue");
                 let claim = match accepted_mode.as_deref_mut() {
                     Some(accepted) => commit.commit_selected_alias(&route, accepted),
@@ -13734,12 +13757,12 @@ impl crate::ResidentOwner for ProcessTable {
         }
     }
 
-    fn commit_selected_owner_local_message_with(
+    fn commit_selected_owner_local_message_with<G>(
         &mut self,
         target: Pid,
         batch: crate::PreparedOwnerLocalArrivalBatch,
         storage: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
-        publish: impl FnOnce() -> bool,
+        publish: impl FnOnce() -> Option<G>,
         accepted: &mut Option<crate::InboxMessageDataMode>,
     ) -> std::thread::Result<crate::OwnerLocalArrivalCommit> {
         let Some(process) = self.get_mut(&target) else {
@@ -17650,14 +17673,23 @@ mod selected_tests {
             .unwrap();
         let delivery = route.prepare_signal_recipe(recipe).unwrap();
         let mut accepted = None;
-        let delivery =
-            commit_selected_resident_alias_delivery(&mut table, delivery, || false, &mut accepted)
-                .unwrap()
-                .expect_err("the final source admission refuses before publication");
+        let delivery = commit_selected_resident_alias_delivery(
+            &mut table,
+            delivery,
+            || None::<()>,
+            &mut accepted,
+        )
+        .unwrap()
+        .expect_err("the final source admission refuses before publication");
         assert!(accepted.is_none());
         assert!(!table.get(&target).unwrap().has_staged_arrival());
         assert!(matches!(
-            commit_selected_resident_alias_delivery(&mut table, delivery, || true, &mut accepted),
+            commit_selected_resident_alias_delivery(
+                &mut table,
+                delivery,
+                || Some(()),
+                &mut accepted
+            ),
             Ok(Ok(true))
         ));
         assert_eq!(accepted, Some(crate::InboxMessageDataMode::OnHeap));

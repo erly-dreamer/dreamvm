@@ -639,6 +639,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         request: &dreamvm_interp::SelectedSendRequest,
         ordinary_trace_count: usize,
         seq_trace_effect: dreamvm_process::ResidentSendSeqTraceEffect,
+        observe_local_copy: bool,
     ) -> Result<
         Result<
             crate::root_inventory::RunningResidentSendDetachOutcome,
@@ -712,6 +713,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         ordinary_trace_count,
                         seq_trace_effect,
                         authored_trace_target,
+                        observe_local_copy,
                     )
                 }
                 .map_err(Failure::Source)?;
@@ -1085,6 +1087,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 } else {
                     dreamvm_process::ResidentSendSeqTraceEffect::SuppressBeforeDelivery
                 },
+                matches!(
+                    destination,
+                    crate::task::PendingResidentSendDestination::LocalPid { .. }
+                        | crate::task::PendingResidentSendDestination::LocalAlias { .. }
+                ),
             );
             let sources = match detach {
                 Ok(Ok(crate::root_inventory::RunningResidentSendDetachOutcome::Ready {
@@ -1236,8 +1243,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                 ));
             }
-            let (payload_message, ordinary_messages, seq_trace_event, authored_trace_targets) =
-                sources.into_parts();
+            let (
+                payload_message,
+                ordinary_messages,
+                seq_trace_event,
+                authored_trace_targets,
+                copy_observation,
+            ) = sources.into_parts();
             if ordinary_messages.len() != routes.len() {
                 drop((
                     payload_message,
@@ -1336,7 +1348,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
             };
-            let payload = destination.bind_payload(sender, payload_message);
+            let payload = destination.bind_payload(sender, payload_message, copy_observation);
             PendingResidentSend::Prepared {
                 admission: None,
                 completion: crate::task::PendingResidentSendCompletion::Beam(request),
@@ -1645,8 +1657,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             routes,
             mut ordinary,
         } = preflight;
-        let (payload_message, ordinary_messages, original_seq_event, authored_trace_target) =
-            sources.into_parts();
+        let (
+            payload_message,
+            ordinary_messages,
+            original_seq_event,
+            authored_trace_target,
+            copy_observation,
+        ) = sources.into_parts();
         assert!(
             authored_trace_target.is_empty(),
             "a native send has no authored invalid-target source"
@@ -1671,7 +1688,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             completion,
             ordinary: crate::task::prepared_resident_send_traces_from_fresh(ordinary),
             seq_trace,
-            payload: destination.bind_payload(sender, payload_message),
+            payload: destination.bind_payload(sender, payload_message, copy_observation),
         })
     }
 
@@ -1804,8 +1821,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ));
                 }
             };
-            let (payload_message, ordinary_messages, seq_trace_event, authored_trace_target) =
-                sources.into_parts();
+            let (
+                payload_message,
+                ordinary_messages,
+                seq_trace_event,
+                authored_trace_target,
+                copy_observation,
+            ) = sources.into_parts();
             assert!(
                 authored_trace_target.is_empty(),
                 "a debugger send has no authored invalid-target source"
@@ -1835,7 +1857,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 completion: crate::task::PendingResidentSendCompletion::RuntimeDebugger(request),
                 ordinary: crate::task::prepared_resident_send_traces_from_fresh(ordinary),
                 seq_trace: None,
-                payload: destination.bind_payload(sender, payload_message),
+                payload: destination.bind_payload(sender, payload_message, copy_observation),
             }
         };
         Ok(prepared)
@@ -2021,8 +2043,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
             };
-            let (payload_message, ordinary_messages, seq_trace_event, authored_trace_target) =
-                sources.into_parts();
+            let (
+                payload_message,
+                ordinary_messages,
+                seq_trace_event,
+                authored_trace_target,
+                copy_observation,
+            ) = sources.into_parts();
             assert!(
                 authored_trace_target.is_empty(),
                 "a native send has no authored invalid-target source"
@@ -2076,7 +2103,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return Err(RunningResidentSendSettlement::Fatal(failure));
                 }
             };
-            let payload = destination.bind_payload(sender, payload_message);
+            let payload = destination.bind_payload(sender, payload_message, copy_observation);
             PendingResidentSend::Prepared {
                 admission: None,
                 completion,
@@ -2332,48 +2359,60 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let payload_state = std::mem::replace(&mut payload, PendingResidentSendPayload::Dropped);
         match payload_state {
-            PendingResidentSendPayload::LocalMessage { route, message } => {
-                match route.prepare_user_message_recover(message) {
-                    Ok(delivery) => payload = PendingResidentSendPayload::Ready(delivery),
-                    Err((route, message)) => {
-                        payload = PendingResidentSendPayload::LocalMessage { route, message };
-                        return RunningResidentSendSettlement::Retry(
-                            PendingResidentSend::Prepared {
-                                admission,
-                                completion,
-                                ordinary,
-                                seq_trace,
-                                payload,
-                            },
-                        );
-                    }
+            PendingResidentSendPayload::LocalMessage {
+                route,
+                message,
+                copy_observation,
+            } => match route.prepare_user_message_recover(message) {
+                Ok(delivery) => {
+                    payload = PendingResidentSendPayload::Ready(delivery, copy_observation)
                 }
-            }
-            PendingResidentSendPayload::AliasSignal { route, recipe } => {
-                match route.prepare_signal_recipe_recover(recipe) {
-                    Ok(delivery) => payload = PendingResidentSendPayload::Ready(delivery),
-                    Err((route, recipe)) => {
-                        payload = PendingResidentSendPayload::AliasSignal { route, recipe };
-                        return RunningResidentSendSettlement::Retry(
-                            PendingResidentSend::Prepared {
-                                admission,
-                                completion,
-                                ordinary,
-                                seq_trace,
-                                payload,
-                            },
-                        );
-                    }
+                Err((route, message)) => {
+                    payload = PendingResidentSendPayload::LocalMessage {
+                        route,
+                        message,
+                        copy_observation,
+                    };
+                    return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                        admission,
+                        completion,
+                        ordinary,
+                        seq_trace,
+                        payload,
+                    });
                 }
-            }
+            },
+            PendingResidentSendPayload::AliasSignal {
+                route,
+                recipe,
+                copy_observation,
+            } => match route.prepare_signal_recipe_recover(recipe) {
+                Ok(delivery) => {
+                    payload = PendingResidentSendPayload::Ready(delivery, copy_observation)
+                }
+                Err((route, recipe)) => {
+                    payload = PendingResidentSendPayload::AliasSignal {
+                        route,
+                        recipe,
+                        copy_observation,
+                    };
+                    return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                        admission,
+                        completion,
+                        ordinary,
+                        seq_trace,
+                        payload,
+                    });
+                }
+            },
             channel @ PendingResidentSendPayload::DeferredCallerAlias { .. }
             | channel @ PendingResidentSendPayload::ChannelAlias { .. }
             | channel @ PendingResidentSendPayload::ChannelReplyReady { .. }
             | channel @ PendingResidentSendPayload::Remote { .. }
             | channel @ PendingResidentSendPayload::Port { .. }
             | channel @ PendingResidentSendPayload::DeadSource(_) => payload = channel,
-            ready @ (PendingResidentSendPayload::Ready(_)
-            | PendingResidentSendPayload::SelfReady(_)) => payload = ready,
+            ready @ (PendingResidentSendPayload::Ready(..)
+            | PendingResidentSendPayload::SelfReady(..)) => payload = ready,
             PendingResidentSendPayload::Dropped => {}
         }
 
@@ -2726,8 +2765,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     routes,
                     mut ordinary,
                 } = preflight;
-                let (payload_source, ordinary_sources, seq_source, authored_trace_target) =
-                    sources.into_parts();
+                let (
+                    payload_source,
+                    ordinary_sources,
+                    seq_source,
+                    authored_trace_target,
+                    copy_observation,
+                ) = sources.into_parts();
                 assert!(
                     authored_trace_target.is_empty(),
                     "a Rust-host send has no authored invalid-target source"
@@ -2819,7 +2863,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     completion,
                     ordinary: crate::task::prepared_resident_send_traces_from_fresh(ordinary),
                     seq_trace,
-                    payload: destination.bind_payload(sender.clone(), payload_source),
+                    payload: destination.bind_payload(
+                        sender.clone(),
+                        payload_source,
+                        copy_observation,
+                    ),
                 }
             }
             prepared @ PendingResidentSend::Prepared { .. } => prepared,
@@ -2976,47 +3024,59 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let payload_state = std::mem::replace(&mut payload, PendingResidentSendPayload::Dropped);
         match payload_state {
-            PendingResidentSendPayload::LocalMessage { route, message } => {
-                match route.prepare_user_message_recover(message) {
-                    Ok(delivery) => payload = PendingResidentSendPayload::Ready(delivery),
-                    Err((route, message)) => {
-                        payload = PendingResidentSendPayload::LocalMessage { route, message };
-                        return RustHostResidentSendSettlement::Retry(
-                            PendingResidentSend::Prepared {
-                                admission,
-                                completion,
-                                ordinary,
-                                seq_trace,
-                                payload,
-                            },
-                        );
-                    }
+            PendingResidentSendPayload::LocalMessage {
+                route,
+                message,
+                copy_observation,
+            } => match route.prepare_user_message_recover(message) {
+                Ok(delivery) => {
+                    payload = PendingResidentSendPayload::Ready(delivery, copy_observation)
                 }
-            }
-            PendingResidentSendPayload::AliasSignal { route, recipe } => {
-                match route.prepare_signal_recipe_recover(recipe) {
-                    Ok(delivery) => payload = PendingResidentSendPayload::Ready(delivery),
-                    Err((route, recipe)) => {
-                        payload = PendingResidentSendPayload::AliasSignal { route, recipe };
-                        return RustHostResidentSendSettlement::Retry(
-                            PendingResidentSend::Prepared {
-                                admission,
-                                completion,
-                                ordinary,
-                                seq_trace,
-                                payload,
-                            },
-                        );
-                    }
+                Err((route, message)) => {
+                    payload = PendingResidentSendPayload::LocalMessage {
+                        route,
+                        message,
+                        copy_observation,
+                    };
+                    return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                        admission,
+                        completion,
+                        ordinary,
+                        seq_trace,
+                        payload,
+                    });
                 }
-            }
+            },
+            PendingResidentSendPayload::AliasSignal {
+                route,
+                recipe,
+                copy_observation,
+            } => match route.prepare_signal_recipe_recover(recipe) {
+                Ok(delivery) => {
+                    payload = PendingResidentSendPayload::Ready(delivery, copy_observation)
+                }
+                Err((route, recipe)) => {
+                    payload = PendingResidentSendPayload::AliasSignal {
+                        route,
+                        recipe,
+                        copy_observation,
+                    };
+                    return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                        admission,
+                        completion,
+                        ordinary,
+                        seq_trace,
+                        payload,
+                    });
+                }
+            },
             retained @ PendingResidentSendPayload::DeferredCallerAlias { .. }
             | retained @ PendingResidentSendPayload::ChannelAlias { .. }
             | retained @ PendingResidentSendPayload::ChannelReplyReady { .. }
             | retained @ PendingResidentSendPayload::Remote { .. }
             | retained @ PendingResidentSendPayload::Port { .. }
-            | retained @ PendingResidentSendPayload::Ready(_)
-            | retained @ PendingResidentSendPayload::SelfReady(_)
+            | retained @ PendingResidentSendPayload::Ready(..)
+            | retained @ PendingResidentSendPayload::SelfReady(..)
             | retained @ PendingResidentSendPayload::DeadSource(_) => payload = retained,
             PendingResidentSendPayload::Dropped => {}
         }
@@ -3037,7 +3097,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
 
         if request.is_some()
-            && let PendingResidentSendPayload::Ready(delivery) = &mut payload
+            && let PendingResidentSendPayload::Ready(delivery, _) = &mut payload
             && delivery.prepare_owner_local_message_storage().is_err()
         {
             return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
@@ -3220,7 +3280,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return fatal(Failure::Publication, true, Some(incident));
         }
         match payload {
-            PendingResidentSendPayload::Ready(delivery) => {
+            PendingResidentSendPayload::Ready(delivery, copy_observation) => {
+                assert!(
+                    copy_observation.is_none(),
+                    "RustHost has no BEAM copy invoice"
+                );
                 if let Err(incident) =
                     dreamvm_process::commit_prepared_resident_signal_delivery(context, delivery)
                 {
@@ -3287,7 +3351,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSendPayload::Dropped => {}
             PendingResidentSendPayload::LocalMessage { .. }
             | PendingResidentSendPayload::AliasSignal { .. }
-            | PendingResidentSendPayload::SelfReady(_)
+            | PendingResidentSendPayload::SelfReady(..)
             | PendingResidentSendPayload::Port { .. } => {
                 unreachable!("the RustHost local payload prepares before commit")
             }
@@ -4329,7 +4393,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if matches!(
             &completion,
             crate::task::PendingResidentSendCompletion::NativeRequest { .. }
-        ) && let PendingResidentSendPayload::Ready(delivery) = &mut payload
+        ) && let PendingResidentSendPayload::Ready(delivery, _) = &mut payload
             && (delivery.prepare_owner_local_message_storage().is_err()
                 || self
                     .context
@@ -4686,7 +4750,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 dreamvm_interp::ResidentCodeMutationRetirement::SendPayload(retired),
             );
         }
-        let pending_monitor = if let PendingResidentSendPayload::Ready(delivery) = &mut payload {
+        let pending_monitor = if let PendingResidentSendPayload::Ready(delivery, _) = &mut payload {
             match self.context.prepare_message_pending_monitor(delivery) {
                 Ok(reference) => reference,
                 Err(()) => {
@@ -4720,7 +4784,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let self_shared = match (&completion, &payload) {
             (
                 crate::task::PendingResidentSendCompletion::Beam(request),
-                PendingResidentSendPayload::Ready(delivery),
+                PendingResidentSendPayload::Ready(delivery, _),
             ) => {
                 delivery.destination_pid() == &self.process().pid
                     && !self.process().has_selected_seq_trace_token()
@@ -4735,7 +4799,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 PendingResidentSendPayload::SelfReady(deliveries),
             ) => {
                 deliveries.len() == 1
-                    && deliveries[0].destination_pid() == &self.process().pid
+                    && deliveries[0].0.destination_pid() == &self.process().pid
                     && !self.process().has_selected_seq_trace_token()
                     && !self.process().effective_message_queue_data_off_heap()
                     && task
@@ -4768,19 +4832,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     },
                 );
             }
-            let PendingResidentSendPayload::Ready(delivery) =
+            let PendingResidentSendPayload::Ready(delivery, copy_observation) =
                 std::mem::replace(&mut payload, PendingResidentSendPayload::Dropped)
             else {
                 unreachable!("self sharing retains the prepared delivery");
             };
-            self_delivery_retirement.push(delivery);
+            self_delivery_retirement.push((delivery, copy_observation));
         }
         if !self_shared && !self_delivery_retirement.is_empty() {
-            payload = PendingResidentSendPayload::Ready(
-                self_delivery_retirement
-                    .pop()
-                    .expect("one prepared self delivery"),
-            );
+            let (delivery, observation) = self_delivery_retirement
+                .pop()
+                .expect("one prepared self delivery");
+            payload = PendingResidentSendPayload::Ready(delivery, observation);
         }
         if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace) {
             if self_shared {
@@ -4881,7 +4944,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let mut remote_fiber_receipt = None;
         match payload {
-            PendingResidentSendPayload::Ready(delivery) => {
+            PendingResidentSendPayload::Ready(delivery, copy_observation) => {
                 let committed = self
                     .context
                     .commit_message_with_pending_monitor(delivery, pending_monitor);
@@ -4896,7 +4959,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             completion,
                             ordinary: Default::default(),
                             seq_trace: None,
-                            payload: PendingResidentSendPayload::Ready(delivery),
+                            payload: PendingResidentSendPayload::Ready(delivery, copy_observation),
                         },
                     );
                 }
@@ -4944,7 +5007,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     task.interp.settle_selected_send_copy(request, 0);
                 }
             }
-            PendingResidentSendPayload::SelfReady(_)
+            PendingResidentSendPayload::SelfReady(..)
             | PendingResidentSendPayload::DeadSource(_)
             | PendingResidentSendPayload::DeferredCallerAlias { .. }
             | PendingResidentSendPayload::LocalMessage { .. }

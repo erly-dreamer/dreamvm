@@ -2010,7 +2010,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 trace_target,
                 sources,
             } => {
-                let (payload, ordinary, seq_source, authored_trace_target) = sources.into_parts();
+                let (payload, ordinary, seq_source, authored_trace_target, copy_observation) =
+                    sources.into_parts();
+                assert!(
+                    copy_observation.is_none(),
+                    "native fiber exits do not price selected copies"
+                );
                 assert!(
                     authored_trace_target.is_empty(),
                     "a fiber-exit send has no authored invalid-target source"

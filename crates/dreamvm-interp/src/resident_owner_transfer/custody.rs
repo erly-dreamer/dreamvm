@@ -3207,7 +3207,12 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifCohort {
 pub(crate) struct ResidentTraceRetirementOwnerFlight {
     stateless: crate::resident_owner_transfer::Flight<Option<StatelessRetirement>>,
     port_sources: Option<dreamvm_port::SelectedPortRetirement>,
-    send_delivery: Option<Vec<dreamvm_process::PreparedResidentSignalDelivery>>,
+    send_delivery: Option<
+        Vec<(
+            dreamvm_process::PreparedResidentSignalDelivery,
+            Option<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+        )>,
+    >,
     send_payload: Option<Vec<dreamvm_process::ResidentOwnedSendPayload>>,
     detach_cancellation: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     // Canceled sources are inert Drop owners, never destination root inputs.
@@ -4687,7 +4692,12 @@ impl crate::resident_owner_transfer::Custody for OwnedTracePatternStateRetiremen
 pub(crate) enum ResidentCodeMutationRetirementOwnerFlight {
     Stateless(crate::resident_owner_transfer::Flight<StatelessRetirement>),
     PortSources(dreamvm_port::SelectedPortRetirement),
-    SendDelivery(Vec<dreamvm_process::PreparedResidentSignalDelivery>),
+    SendDelivery(
+        Vec<(
+            dreamvm_process::PreparedResidentSignalDelivery,
+            Option<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+        )>,
+    ),
     SendPayload(Vec<dreamvm_process::ResidentOwnedSendPayload>),
     DetachCancellation(dreamvm_gc::ProcessOwnedTermCohortDetachCancellation),
     TraceAdmission(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),

@@ -187,7 +187,12 @@ fn selected_owner_local_arrival_receipt_follows_committed_mode() {
     let mut accepted = None;
     assert!(
         process
-            .commit_selected_owner_local_message_with(batch, &mut storage, || true, &mut accepted,)
+            .commit_selected_owner_local_message_with(
+                batch,
+                &mut storage,
+                || Some(()),
+                &mut accepted,
+            )
             .is_ok()
     );
     assert_eq!(accepted, Some(crate::InboxMessageDataMode::OnHeap));

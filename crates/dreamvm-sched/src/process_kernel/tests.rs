@@ -9998,7 +9998,7 @@ fn selected_deferred_message_retains_original_fragment_placement() {
                 dreamvm_process::commit_selected_resident_message_delivery_with(
                     owner,
                     delivery,
-                    || true,
+                    || Some(()),
                     &mut accepted,
                 ),
                 Ok(Ok(true))
