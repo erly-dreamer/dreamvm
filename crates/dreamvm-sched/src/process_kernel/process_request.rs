@@ -507,7 +507,12 @@ impl ProcessKernel {
             group.destinations.push(destination);
             group.outcomes.push((label, outcome));
             group.finished.push(finished);
-            group.references.push(self.state.mint_ref());
+            group.references.push(
+                self.state
+                    .identity_domain()
+                    .mint_process_alias(caller)
+                    .expect("the request owner belongs to its VM"),
+            );
             group
                 .controls
                 .push(ProcessRequestControl::new(index as u64 + 1));

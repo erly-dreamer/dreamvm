@@ -2519,7 +2519,14 @@ fn selected_monitor<'call>(
         // OTP bif.c::monitor rejects the remote tuple on an unnamed node.
         return selected_process_observation_raise(call, ExceptionSpec::Badarg);
     }
-    let reference = process.mint_reference();
+    let reference = if options.alias.is_some() {
+        process
+            .identity_domain()
+            .mint_process_alias(caller)
+            .expect("the selected monitor caller belongs to its VM")
+    } else {
+        process.mint_reference()
+    };
     let result = call.return_built(args, &[], {
         let reference = reference.clone();
         move |builder| {
@@ -6205,7 +6212,11 @@ fn selected_alias<'call>(
     } else {
         (false, false)
     };
-    let reference = process.mint_reference();
+    let owner = process.current_pid().expect("alias has a running process");
+    let reference = process
+        .identity_domain()
+        .mint_process_alias(owner)
+        .expect("the alias owner belongs to its VM");
     let outcome = match call.return_atom(args, Atom::known("ok")) {
         Ok(outcome) => outcome,
         Err(rejection) => return selected_process_observation_install_failure(call, rejection),

@@ -287,7 +287,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         start: dreamvm_error::MailboxAwaitStart,
     ) -> crate::task::PendingResidentMailboxAwaitSeed {
         let (target, timeout_ms, recipe) = start.into_parts();
-        let reply_alias = self.context.state.mint_ref();
+        let reply_alias = self
+            .context
+            .state
+            .identity_domain()
+            .mint_process_alias(&self.process().pid)
+            .expect("the mailbox await owner belongs to its VM");
         let monitor_ref = self.context.state.mint_ref();
         let timeout_ref = timeout_ms.map(|_| self.context.state.reserve_selected_timer_ref());
         let timeout_deadline =

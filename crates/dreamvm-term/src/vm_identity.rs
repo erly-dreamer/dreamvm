@@ -2015,6 +2015,37 @@ impl VmIdentityDomain {
         Ok(Ref::from_internal(self.clone(), &ids))
     }
 
+    /// Mint an owner-bearing process alias using the canonical pid-ref layout.
+    #[doc(hidden)]
+    pub fn mint_process_alias(&self, owner: &Pid) -> Result<Ref, VmIdentityError> {
+        let (number, serial) = owner
+            .local_parts(self)
+            .ok_or(VmIdentityError::InvalidPidRef)?;
+        let words = crate::ref_counter_words(crate::next_ref_counter());
+        self.mint_pid_ref([
+            words[0],
+            words[1] | (1 << 16),
+            words[2],
+            (number << 4) | 3,
+            serial,
+        ])
+    }
+
+    /// Recover the owner encoded by a qualified local pid-reference.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn process_alias_owner(&self, reference: &Ref) -> Option<Pid> {
+        let words: &[u32; 5] = reference.local_parts(self)?.try_into().ok()?;
+        if words[0] >= 1 << 18
+            || words[1] & (1 << 16) == 0
+            || words[1] & (1 << 17) != 0
+            || !valid_pid_ref_payload(words)
+        {
+            return None;
+        }
+        self.mint_pid(words[3] >> 4, words[4]).ok()
+    }
+
     /// Classify the encoded words from a VM-local `#Ref<...>` string.
     ///
     /// OTP accepts exactly three ordinary-reference words or five
@@ -2964,6 +2995,20 @@ mod tests {
             ValidatedLocalIdentityPayload::pid(&[0, 1_u64 << 32]),
             Err(Rejection::PidSerialWidth)
         );
+    }
+
+    #[test]
+    fn process_alias_ref_recovers_only_its_local_encoded_owner() {
+        let domain = VmIdentityDomain::new();
+        let other = VmIdentityDomain::new();
+        let owner = domain.mint_pid((1 << 28) - 1, u32::MAX).unwrap();
+        let alias = domain.mint_process_alias(&owner).unwrap();
+        assert_eq!(domain.process_alias_owner(&alias), Some(owner));
+        assert_eq!(other.process_alias_owner(&alias), None);
+        let ordinary = domain.mint_ref([1, 0, 0]).unwrap();
+        assert_eq!(domain.process_alias_owner(&ordinary), None);
+        let foreign_owner = other.mint_pid(5, 7).unwrap();
+        assert!(domain.mint_process_alias(&foreign_owner).is_err());
     }
 
     #[test]

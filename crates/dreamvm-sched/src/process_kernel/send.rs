@@ -161,7 +161,6 @@ pub(crate) fn prepare_selected_send_destination_in(
     };
     let seq_trace_receiver = target.seq_trace_receiver();
     let dead_direct_pid = matches!(&target, PendingResidentSendTarget::Pid(_));
-    let alias_target = matches!(&target, PendingResidentSendTarget::Alias(_));
     let destination = match &target {
         PendingResidentSendTarget::Pid(pid) => match state.prepare_direct_pid_delivery_route(pid) {
             Ok(dreamvm_process::PreparedDirectPidDeliveryRoute::Local(Some(route))) => {
@@ -222,7 +221,10 @@ pub(crate) fn prepare_selected_send_destination_in(
                     Err(()) => return Err(target),
                 };
                 Destination::Remote { admission }
-            } else if let Some(owner) = state.resolve_alias(alias) {
+            } else if let Some(owner) = state
+                .resolve_alias(alias)
+                .or_else(|| state.identity_domain().process_alias_owner(alias))
+            {
                 match state.prepare_resident_delivery_route(&owner) {
                     Ok(Some(route)) => {
                         let mut roots = Vec::new();
@@ -310,7 +312,7 @@ pub(crate) fn prepare_selected_send_destination_in(
             policy,
         },
     };
-    let seq_trace_effect = if matches!(destination, Destination::Dead) && !alias_target {
+    let seq_trace_effect = if matches!(destination, Destination::Dead) {
         dreamvm_process::ResidentSendSeqTraceEffect::SuppressBeforeDelivery
     } else {
         dreamvm_process::ResidentSendSeqTraceEffect::AdvanceAndEmit
