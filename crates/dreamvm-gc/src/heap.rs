@@ -126,6 +126,7 @@ pub use scope_read::{
     PreparedProvidedStacktraceNormalization, ProcessProvidedStacktraceNormalizationFailure,
 };
 mod sizing;
+pub use sizing::OtpHeapGeometry;
 pub use sizing::{
     BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessRegionCollectionCapacity,
     full_collection_max_heap_extra_words, heap_sizes_slice, minor_collection_exceeds_old_space,
@@ -133,11 +134,9 @@ pub use sizing::{
 };
 use sizing::{
     MaxHeapCollectionSizing, MaxHeapSizeLimits, ProcessBinaryVHeapPolicy,
-    RegionSetCollectionPolicy, grow_to_fit, hibernate_region_set_young_limit,
-    old_binary_vheap_is_full, size_limits_after_minor,
+    RegionSetCollectionPolicy, old_binary_vheap_is_full,
     size_max_heap_limits_after_region_collection,
 };
-pub use sizing::{OtpHeapGeometry, full_collection_young_limit, size_limits_after_major};
 
 #[cfg(test)]
 mod active_writable_process_facade_tests;
@@ -316,14 +315,12 @@ pub struct ProcessHeapObservation {
     pub min_bin_vheap_size: usize,
     pub minor_gcs: u16,
     pub max_minor_gcs: u16,
-    /// Whether a requested minor collection would run a full sweep: the minor
-    /// count reached its limit, or the old generation or promoted binary
-    /// virtual heap is full.
+    /// Whether the collection count or promoted binary policy requires Full.
+    /// The stopped mature prefix and Old free space are checked separately.
     pub minor_escalates: bool,
     /// Whether this heap has completed any collection.
     pub has_collected: bool,
-    /// BEAM-visible young heap capacity with selected off-heap mailbox-only
-    /// storage removed from RegionSet's physical capacity history.
+    /// The same BEAM-semantic young limit used by max-heap admission.
     pub max_heap_young_limit: usize,
     /// BEAM-visible old heap capacity paired with `max_heap_young_limit`.
     pub max_heap_old_limit: usize,
@@ -488,11 +485,7 @@ pub struct ProcessHeap {
 pub(crate) struct ProcessHeapPolicy {
     /// Generation of the yielding holder retaining raw encode traversal.
     encode_fence: Option<core::num::NonZeroU64>,
-    /// Capacity limit for the young generation before triggering GC.
-    young_limit: usize,
-    /// Capacity limit for the old generation before triggering a major GC.
-    old_limit: usize,
-    /// Parallel BEAM-semantic young capacity used by max-heap accounting.
+    /// BEAM-semantic generation capacities used by collection and admission.
     ///
     /// RegionSet physically contains selected off-heap mailbox graphs. This
     /// limit follows the same sizing transitions while excluding storage that
@@ -516,7 +509,7 @@ pub(crate) struct ProcessHeapPolicy {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: [(); 128] = [(); core::mem::size_of::<ProcessHeap>()];
+const _: [(); 112] = [(); core::mem::size_of::<ProcessHeap>()];
 
 /// Inert custody of the exact heap admitted for a complete resident handoff.
 ///
@@ -729,13 +722,12 @@ impl ProcessHeapPolicy {
     }
 
     fn old_full(&self, region: &RegionSetOwner) -> bool {
-        self.old_limit != 0 && region.heap_word_observation().old_words >= self.old_limit
+        self.max_heap_limits.old != 0
+            && region.heap_word_observation().old_words >= self.max_heap_limits.old
     }
 
-    fn minor_escalates_to_major(&self, region: &RegionSetOwner) -> bool {
-        self.minor_gc_count >= self.max_minor_gcs
-            || self.old_full(region)
-            || self.binary_old_vheap_full()
+    fn minor_escalates_to_major(&self) -> bool {
+        self.minor_gc_count >= self.max_minor_gcs || self.binary_old_vheap_full()
     }
 
     fn observation(
@@ -745,15 +737,13 @@ impl ProcessHeapPolicy {
         cold_words: usize,
     ) -> ProcessHeapObservation {
         let cold_allocation_words = cold_words.saturating_sub(self.cold_collection_baseline_words);
-        let old_full = self.old_limit != 0 && words.old_words >= self.old_limit;
-        let minor_escalates =
-            self.minor_gc_count >= self.max_minor_gcs || old_full || self.binary_old_vheap_full();
+        let minor_escalates = self.minor_escalates_to_major();
         ProcessHeapObservation {
             allocated_backing_bytes: region.published_backing_requested_bytes(),
-            young_limit: self.young_limit,
+            young_limit: self.max_heap_limits.young,
             cold_allocation_words,
-            cold_allocation_pressure: cold_allocation_words > self.young_limit,
-            old_limit: self.old_limit,
+            cold_allocation_pressure: cold_allocation_words > self.max_heap_limits.young,
+            old_limit: self.max_heap_limits.old,
             young_len: words.young_words,
             young_survivor_len: words.young_survivor_words,
             young_contiguous_len: words.contiguous_young_words(),
@@ -852,35 +842,26 @@ impl ProcessHeap {
 
     /// Whether the old generation has reached its current size limit.
     ///
-    /// When true, the next collection should be a major GC regardless of
-    /// the minor-GC counter.
+    /// Minor can still proceed when the original mature prefix is empty.
     ///
     /// `old_limit == 0` means the old heap is unallocated (OTP's `OLD_HEAP ==
     /// NULL` at spawn, before any tenuring); an unallocated old gen is never
-    /// "full" -- the first minor GC allocates and sizes it. Without this guard
-    /// a fresh heap with no old generation would read `0 >= 0` as full
-    /// and wrongly escalate the very first collection to a major.
+    /// full. Minor allocates an Old block only when the mature prefix is
+    /// nonempty; an empty prefix without an Old block falls back to Full.
     pub fn old_full(&self) -> bool {
         self.policy.old_full(&self.region_set)
     }
 
-    /// Whether a requested minor collection would run a full sweep.
+    /// Whether the collection count or promoted binary policy requires Full.
     ///
-    /// Decidable from heap state alone, before any collection begins, and
-    /// published as [`ProcessHeapObservation::minor_escalates`]. The scheduler
-    /// names the collection kind from that field both for the trace tag and for
-    /// the sweep it runs, so the two cannot disagree. That is what lets a caller
-    /// commit to the collection KIND up front -- OTP tests
-    /// `GEN_GCS(p) < MAX_GEN_GCS(p) && !(FLAGS(p) & F_NEED_FULLSWEEP)` before it
-    /// emits `am_gc_minor_start` / `am_gc_major_start` (`erl_gc.c:800`), so a
-    /// trace consumer never sees a start event whose tag the sweep then
-    /// contradicts.
+    /// The caller also checks the stopped mature prefix against available Old
+    /// space, as in OTP `erl_gc.c::minor_collection`.
     ///
     /// The binary term mirrors OTP's `bin_old_vheap_sz > bin_old_vheap` minor
     /// precondition: a minor pass cannot reclaim promoted payload, so once the
     /// promoted virtual heap is full only a fullsweep releases it.
     pub fn minor_escalates_to_major(&self) -> bool {
-        self.policy.minor_escalates_to_major(&self.region_set)
+        self.policy.minor_escalates_to_major()
     }
 
     /// Number of minor GCs performed since the last major GC.
@@ -907,7 +888,7 @@ impl ProcessHeap {
     /// the allocated capacity of the young heap. Exposed for
     /// `process_info(Pid, heap_size)`.
     pub fn young_limit(&self) -> usize {
-        self.policy.young_limit
+        self.policy.max_heap_limits.young
     }
 
     /// The current old-generation capacity limit in BEAM heap words.
@@ -915,7 +896,7 @@ impl ProcessHeap {
     /// Together with `young_limit`, gives `total_heap_size` for
     /// `process_info(Pid, total_heap_size)`.
     pub fn old_limit(&self) -> usize {
-        self.policy.old_limit
+        self.policy.max_heap_limits.old
     }
 
     /// Return the current OTP heap geometry for this process heap.
@@ -1197,8 +1178,6 @@ impl ProcessHeap {
             region_set: RegionSetOwner::new_empty(lease)?,
             policy: ProcessHeapPolicy {
                 encode_fence: None,
-                young_limit: initial_young,
-                old_limit: 0,
                 max_heap_limits: MaxHeapSizeLimits {
                     young: initial_young,
                     old: 0,

@@ -11536,9 +11536,6 @@ impl Scheduler {
                             selected_heap_observation.max_heap_old_limit,
                         )
                     });
-                    let reservation_without_mature_data = heap_capacity_request.is_some()
-                        && stopped_heap_words.is_some_and(|words| words.young_survivor_words == 0)
-                        && selected_heap_observation.max_heap_old_limit == 0;
                     // Select the replacement from the original heap policy.
                     // A failed old-space Minor still has its own admission and
                     // start/end edges before this Full replacement can run.
@@ -11547,7 +11544,6 @@ impl Scheduler {
                         Some(dreamvm_process::GcRequest::Major)
                     );
                     let major_sweep = explicit_major
-                        || reservation_without_mature_data
                         || gc_snapshot.minor_escalates
                         || minor_old_space_exhausted;
 

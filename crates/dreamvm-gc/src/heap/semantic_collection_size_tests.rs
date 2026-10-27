@@ -118,9 +118,9 @@ fn old_full_gate_includes_committed_cold_float_words() {
     assert_eq!(observation.old_len, 2);
     assert_eq!(heap.observation().old_len, 2);
     assert_eq!(heap.old_len(), 2);
-    heap.policy.old_limit = 1;
+    heap.policy.max_heap_limits.old = 1;
     assert!(heap.old_full());
-    assert!(heap.minor_escalates_to_major());
+    assert!(!heap.minor_escalates_to_major());
 }
 
 #[test]
@@ -550,8 +550,6 @@ fn full_collection_sizes_running_capacity_from_the_original_generations() {
     assert_eq!((heap.young_len(), heap.old_len()), (0, 504));
     // These valid original block capacities reproduce the matched real churn
     // frontier. Actual B5 backing remains independently reserved and owned.
-    heap.policy.young_limit = 376;
-    heap.policy.old_limit = 610;
     heap.policy.max_heap_limits = MaxHeapSizeLimits {
         young: 376,
         old: 610,

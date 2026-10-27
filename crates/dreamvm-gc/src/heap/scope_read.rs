@@ -877,7 +877,7 @@ impl ProcessTermScope<'_> {
     #[must_use]
     pub fn young_allocation_pressure_base(&self) -> (usize, usize) {
         (
-            self.policy.young_limit,
+            self.policy.max_heap_limits.young,
             self.region.heap_word_observation().contiguous_young_words(),
         )
     }
@@ -895,7 +895,7 @@ impl ProcessTermScope<'_> {
     ) -> Option<dreamvm_term::RegionSetIncomingMessageAllocation> {
         on_heap.then(|| {
             let occupied = self.region.heap_word_observation().contiguous_young_words();
-            let free = self.policy.young_limit.saturating_sub(
+            let free = self.policy.max_heap_limits.young.saturating_sub(
                 occupied
                     .saturating_add(stack_words)
                     .saturating_add(crate::MESSAGE_HEAP_REDZONE_WORDS),

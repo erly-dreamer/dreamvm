@@ -1824,7 +1824,11 @@ impl ProcessKernel {
                 let message_queue_data_off_heap = process.flags.message_queue_data_off_heap;
                 let kind = match mode {
                     dreamvm_process::GcRequest::Minor
-                        if !heap_scope.observation().minor_escalates =>
+                        if !heap_scope.observation().minor_escalates
+                            && !dreamvm_gc::minor_collection_exceeds_old_space(
+                                heap_scope.collection_heap_words(),
+                                heap_scope.observation().max_heap_old_limit,
+                            ) =>
                     {
                         dreamvm_term::RegionSetCollectionKind::Minor
                     }

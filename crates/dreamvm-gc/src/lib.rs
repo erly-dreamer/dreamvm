@@ -80,9 +80,8 @@ pub use heap::{
     BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, OtpHeapGeometry, ProcessHeap,
     ProcessHeapEncodeFence, ProcessHeapEncodeFenceFailure, ProcessHeapObservation,
     ProcessHeapOwnerInstallReceipt, ProcessHeapOwnerTransfer, ProcessHeapOwnerTransferFailure,
-    full_collection_max_heap_extra_words, full_collection_young_limit, heap_sizes_slice,
-    minor_collection_exceeds_old_space, minor_collection_max_heap_words,
-    next_bin_vheap_size_with_floor, size_limits_after_major,
+    full_collection_max_heap_extra_words, heap_sizes_slice, minor_collection_exceeds_old_space,
+    minor_collection_max_heap_words, next_bin_vheap_size_with_floor,
 };
 #[doc(hidden)]
 pub use heap::{

@@ -173,19 +173,13 @@ against 84 to 125 historically (data deep-dive, S6). Decode-only spends 65
 percent of its gap in GC: 273 collections on both sides, 7.1 times the
 instructions per collection.
 
-The policy numbers are already separate from physical storage:
-`process_info(heap_size)` is `young_limit` and `total_heap_size` is
-`young_limit + old_limit` (`crates/dreamvm-process/src/process.rs:1518-1530`,
-`crates/dreamvm-gc/src/heap.rs:1010-1027`). They do not follow OTP after a
-minor collection: `size_limits_after_minor` only grows the young limit
-(`crates/dreamvm-gc/src/heap/sizing.rs:478-494`), while OTP sizes the new young
-heap from use and shrinks it when it is mostly empty (`erl_gc.c:1462-1524`).
-`old_full` (`heap.rs:962-964`) is not OTP's minor-to-major test, which compares
-the mature size with the free old space and the old binary heap
-(`erl_gc.c:1455-1457`). A parallel set of max-heap limits
-(`max_heap_limits`, `heap.rs:349`; `MaxHeapSizeLimits`, `heap/sizing.rs:256`) tracks OTP's geometry separately for
-`max_heap_size`. The `gcm` probe reports `heap_size == total_heap_size` after
-forced minors where OTP reports a 233-word young heap.
+The original policy split running limits from max-heap geometry, and used a
+mostly-live Minor heuristic. Current collection sizing selects one semantic
+geometry from original occupancy, the stopped stack and allocation need. That
+geometry serves running allocation pressure, message placement, max-heap
+admission and reduction debit. RegionSet backing remains a separate physical
+reservation. The old-space decision compares the original mature prefix to
+available Old space, as in OTP `erl_gc.c::minor_collection`.
 
 ### 1.4 Literals
 
@@ -1229,8 +1223,8 @@ its producer or use a narrowly qualified field rule.
 
 #### 3.4.6 The OTP geometry model
 
-`ProcessHeap`'s `young_limit`, `old_limit`, `max_heap_limits` and
-`minor_gc_count` become one private model with OTP's fields:
+The semantic heap policy and its stopped collection inputs represent OTP's
+geometry. The full model described below remains the target for its consumers:
 
 ```rust
 struct OtpHeapGeometry {

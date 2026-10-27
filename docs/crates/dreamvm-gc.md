@@ -800,7 +800,10 @@ Nested boxes are accounted for at their own allocation sites.
 `GcAccounting` aggregates completed collections and reclaimed words for
 `erlang:statistics(garbage_collection)`.
 
-Ordinary collection reductions use the marked semantic young survivors and
+The same semantic heap geometry selects allocation pressure, incoming message
+fit, collection sizing, and max-heap admission. Physical reserve stays with
+the RegionSet owner. Ordinary collection reductions use the marked semantic
+young survivors and
 actual promotions, plus OTP's separate resize charge. The semantic geometry
 tracks the deferred full-sweep growth request and sizes the prospective block
 before max-heap admission. Physical `GcStats` remain diagnostic counters.
