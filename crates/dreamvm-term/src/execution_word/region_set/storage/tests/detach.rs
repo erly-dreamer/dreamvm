@@ -2081,9 +2081,9 @@ fn detach_root_count_matches_inventory_through_publication() {
     let transit = source
         .prepare_fragment_heap_copy_transit(&domain.lease, fixtures.sealed_deep_cons_chain(128))
         .unwrap();
-    let mut installed = source
+    let installed = source
         .install_fragment_copy(&domain.lease, Box::new([]), transit)
-        .unwrap();
+        .unwrap_or_else(|_| panic!("install fixture"));
     let mut session = installed
         .owner
         .start_fragment_root_batch_detach(&domain.lease, installed.exported_roots.to_vec())
@@ -2111,6 +2111,21 @@ fn detach_root_count_matches_inventory_through_publication() {
     assert_eq!(expected, visited);
     drop(publication);
     installed.owner.close();
+}
+
+#[test]
+fn persistent_literal_detach_root_count_matches_inventory() {
+    let domain = Domain::new();
+    let (owner, root) = literal_area_detach_fixture(&domain, 4, 8, Some(0));
+    let mut session = owner.start_persistent_term_root_batch_detach(&domain.lease, vec![root]).unwrap();
+    loop {
+        let expected = session.root_count();
+        let mut visited = 0;
+        session.visit_roots_mut(|_| visited += 1);
+        assert_eq!(expected, visited);
+        let step = owner.advance_fragment_root_batch_detach(&domain.lease, &mut session);
+        if matches!(step.result.unwrap(), RegionSetFragmentDetachProgress::Ready) { break; }
+    }
 }
 
 #[test]

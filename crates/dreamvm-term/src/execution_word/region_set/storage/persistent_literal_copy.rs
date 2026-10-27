@@ -811,6 +811,7 @@ impl PersistentLiteralCopyPreparation {
                 })
                 .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
                 core::mem::swap(&mut traversal.nodes, &mut self.nodes);
+                core::mem::swap(&mut traversal.resident_roots, &mut self.resident_roots);
                 core::mem::swap(&mut traversal.index, &mut self.index);
                 core::mem::swap(&mut traversal.binary_carriers, &mut self.binary_carriers);
                 traversal.manifest_lease_count = self.manifest_count;

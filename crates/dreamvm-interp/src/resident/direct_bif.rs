@@ -835,6 +835,20 @@ impl ProcessImpl {
             .is_some())
     }
 
+    /// Remaining physical work available to a detach in this slot.
+    #[doc(hidden)]
+    pub fn resident_detach_work_allowance(&self) -> usize {
+        self.fcalls.max(0) as usize
+    }
+
+    /// Debit physical detach work without changing observable BEAM reductions.
+    #[doc(hidden)]
+    pub fn charge_resident_detach_work(&mut self, work: usize) {
+        super::lexical::charge_lexical_semantic_work(
+            &mut self.fcalls, &mut self.virtual_reduction_adjustment, work,
+        );
+    }
+
     #[doc(hidden)]
     pub fn start_completed_return_source_detach(
         &mut self,

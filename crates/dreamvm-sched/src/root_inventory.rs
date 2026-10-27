@@ -4574,20 +4574,13 @@ impl<'roots> RunningRootInventory<'roots> {
             return Ok(RunningResidentRustlerCallDetachOutcome::Retry);
         }
 
-        let refresh_step = interp
-            .with_resident_rustler_call_detach_mut(call, |detach| {
-                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
-            })
-            .map_err(RunningResidentRustlerCallDetachFailure::Request)?;
-        refresh_step.result.map_err(|failure| RunningResidentRustlerCallDetachFailure::Source {
-                retry_safe: cohort_detach_allocation_failure(&failure),
-                failure,
-            })?;
+        let budget = interp.resident_detach_work_allowance();
         let step = interp
             .with_resident_rustler_call_detach_mut(call, |detach| {
-                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+                heap_scope.advance_owned_term_cohort_detach_with_budget(term_lease, detach, budget)
             })
             .map_err(RunningResidentRustlerCallDetachFailure::Request)?;
+        interp.charge_resident_detach_work(step.work_performed);
         let progress = step.result.map_err(|failure| RunningResidentRustlerCallDetachFailure::Source {
                 retry_safe: cohort_detach_allocation_failure(&failure),
                 failure,
@@ -4600,6 +4593,7 @@ impl<'roots> RunningRootInventory<'roots> {
                         heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
                     })
                     .map_err(RunningResidentRustlerCallDetachFailure::Request)?;
+                interp.charge_resident_detach_work(finish.work_performed);
                 let cohort = finish.result.map_err(|failure| RunningResidentRustlerCallDetachFailure::Source {
                         // A ready transaction has completed every allocation
                         // admission, so a pin refusal is terminal.
@@ -4693,44 +4687,23 @@ impl<'roots> RunningRootInventory<'roots> {
             return Ok(RunningResidentCallSourceDetachOutcome::Retry);
         }
 
-        let refresh_step = match purpose {
-            ResidentCallSourceDetachPurpose::ConfigFd { .. } => interp
-                .with_init_config_fd_detach_mut(target, |detach| {
-                    heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
-                }),
-            ResidentCallSourceDetachPurpose::CodeAtomicLoad => interp
-                .with_code_atomic_load_detach_mut(target, |detach| {
-                    heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
-                }),
-            ResidentCallSourceDetachPurpose::RemoteFlag => {
-                interp.with_remote_flag_detach_mut(target, |detach| {
-                    heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
-                })
-            }
-        }
-        .map_err(RunningResidentCallSourceDetachFailure::Request)?
-        ;
-        refresh_step.result.map_err(|failure| {
-            RunningResidentCallSourceDetachFailure::Source {
-                retry_safe: cohort_detach_allocation_failure(&failure),
-                failure,
-            }
-        })?;
+        let budget = interp.resident_detach_work_allowance();
         let step = match purpose {
             ResidentCallSourceDetachPurpose::ConfigFd { .. } => interp
                 .with_init_config_fd_detach_mut(target, |detach| {
-                    heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+                    heap_scope.advance_owned_term_cohort_detach_with_budget(term_lease, detach, budget)
                 }),
             ResidentCallSourceDetachPurpose::CodeAtomicLoad => interp
                 .with_code_atomic_load_detach_mut(target, |detach| {
-                    heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+                    heap_scope.advance_owned_term_cohort_detach_with_budget(term_lease, detach, budget)
                 }),
             ResidentCallSourceDetachPurpose::RemoteFlag => interp
                 .with_remote_flag_detach_mut(target, |detach| {
-                    heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+                    heap_scope.advance_owned_term_cohort_detach_with_budget(term_lease, detach, budget)
                 }),
         }
         .map_err(RunningResidentCallSourceDetachFailure::Request)?;
+        interp.charge_resident_detach_work(step.work_performed);
         let progress = step.result.map_err(|failure| RunningResidentCallSourceDetachFailure::Source {
             retry_safe: cohort_detach_allocation_failure(&failure),
             failure,
@@ -4754,6 +4727,7 @@ impl<'roots> RunningRootInventory<'roots> {
                         }),
                 }
                 .map_err(RunningResidentCallSourceDetachFailure::Request)?;
+                interp.charge_resident_detach_work(finish.work_performed);
                 let cohort = finish.result.map_err(|failure| RunningResidentCallSourceDetachFailure::Source {
                         // The ready source has completed every allocation
                         // admission, so a pin refusal is terminal.
@@ -4850,22 +4824,13 @@ impl<'roots> RunningRootInventory<'roots> {
             return Ok(RunningResidentPersistentTermDetachOutcome::Retry);
         }
 
-        let refresh_step = interp
-            .with_persistent_term_detach_mut(request, |detach| {
-                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
-            })
-            .map_err(RunningResidentPersistentTermDetachFailure::Request)?;
-        refresh_step.result.map_err(
-                |failure| RunningResidentPersistentTermDetachFailure::Source {
-                    retry_safe: cohort_detach_allocation_failure(&failure),
-                    failure,
-                },
-            )?;
+        let budget = interp.resident_detach_work_allowance();
         let step = interp
             .with_persistent_term_detach_mut(request, |detach| {
-                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+                heap_scope.advance_owned_term_cohort_detach_with_budget(term_lease, detach, budget)
             })
             .map_err(RunningResidentPersistentTermDetachFailure::Request)?;
+        interp.charge_resident_detach_work(step.work_performed);
         let progress = step.result.map_err(
                 |failure| RunningResidentPersistentTermDetachFailure::Source {
                     retry_safe: cohort_detach_allocation_failure(&failure),
@@ -4880,6 +4845,7 @@ impl<'roots> RunningRootInventory<'roots> {
                         heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
                     })
                     .map_err(RunningResidentPersistentTermDetachFailure::Request)?;
+                interp.charge_resident_detach_work(finish.work_performed);
                 let cohort = finish.result.map_err(
                         |failure| RunningResidentPersistentTermDetachFailure::Source {
                             // A ready transaction has completed every
@@ -4951,20 +4917,13 @@ impl<'roots> RunningRootInventory<'roots> {
             return Ok(RunningResidentEtsDetachOutcome::Retry);
         }
 
-        let refresh_step = interp
-            .with_ets_source_detach_mut(request, |detach| {
-                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
-            })
-            .map_err(RunningResidentEtsDetachFailure::Request)?;
-        refresh_step.result.map_err(|failure| RunningResidentEtsDetachFailure::Source {
-                retry_safe: cohort_detach_allocation_failure(&failure),
-                failure,
-            })?;
+        let budget = interp.resident_detach_work_allowance();
         let step = interp
             .with_ets_source_detach_mut(request, |detach| {
-                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+                heap_scope.advance_owned_term_cohort_detach_with_budget(term_lease, detach, budget)
             })
             .map_err(RunningResidentEtsDetachFailure::Request)?;
+        interp.charge_resident_detach_work(step.work_performed);
         let progress = step.result.map_err(|failure| RunningResidentEtsDetachFailure::Source {
                 retry_safe: cohort_detach_allocation_failure(&failure),
                 failure,
@@ -4977,6 +4936,7 @@ impl<'roots> RunningRootInventory<'roots> {
                         heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
                     })
                     .map_err(RunningResidentEtsDetachFailure::Request)?;
+                interp.charge_resident_detach_work(finish.work_performed);
                 let cohort = finish.result.map_err(|failure| RunningResidentEtsDetachFailure::Source {
                         // A ready transaction has completed every allocation
                         // admission, so pin refusal is terminal.
@@ -5045,20 +5005,13 @@ impl<'roots> RunningRootInventory<'roots> {
             return Ok(RunningResidentDirectPortDetachOutcome::Retry);
         }
 
-        let refresh_step = interp
-            .with_direct_port_source_detach_mut(request, |detach| {
-                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
-            })
-            .map_err(RunningResidentDirectPortDetachFailure::Request)?;
-        refresh_step.result.map_err(|failure| RunningResidentDirectPortDetachFailure::Source {
-                retry_safe: cohort_detach_allocation_failure(&failure),
-                failure,
-            })?;
+        let budget = interp.resident_detach_work_allowance();
         let step = interp
             .with_direct_port_source_detach_mut(request, |detach| {
-                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+                heap_scope.advance_owned_term_cohort_detach_with_budget(term_lease, detach, budget)
             })
             .map_err(RunningResidentDirectPortDetachFailure::Request)?;
+        interp.charge_resident_detach_work(step.work_performed);
         let progress = step.result.map_err(|failure| RunningResidentDirectPortDetachFailure::Source {
                 retry_safe: cohort_detach_allocation_failure(&failure),
                 failure,
@@ -5071,6 +5024,7 @@ impl<'roots> RunningRootInventory<'roots> {
                         heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
                     })
                     .map_err(RunningResidentDirectPortDetachFailure::Request)?;
+                interp.charge_resident_detach_work(finish.work_performed);
                 let cohort = finish.result.map_err(|failure| RunningResidentDirectPortDetachFailure::Source {
                         // A ready transaction has completed every allocation
                         // admission, so pin refusal is terminal.
@@ -5141,22 +5095,13 @@ impl<'roots> RunningRootInventory<'roots> {
             return Ok(RunningResidentCompletedReturnDetachOutcome::Retry);
         }
 
-        let refresh_step = interp
-            .with_completed_return_source_detach_mut(|detach| {
-                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
-            })
-            .map_err(RunningResidentCompletedReturnDetachFailure::Request)?;
-        refresh_step.result.map_err(
-                |failure| RunningResidentCompletedReturnDetachFailure::Source {
-                    retry_safe: cohort_detach_allocation_failure(&failure),
-                    failure,
-                },
-            )?;
+        let budget = interp.resident_detach_work_allowance();
         let step = interp
             .with_completed_return_source_detach_mut(|detach| {
-                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+                heap_scope.advance_owned_term_cohort_detach_with_budget(term_lease, detach, budget)
             })
             .map_err(RunningResidentCompletedReturnDetachFailure::Request)?;
+        interp.charge_resident_detach_work(step.work_performed);
         let progress = step.result.map_err(
                 |failure| RunningResidentCompletedReturnDetachFailure::Source {
                     retry_safe: cohort_detach_allocation_failure(&failure),
@@ -5171,6 +5116,7 @@ impl<'roots> RunningRootInventory<'roots> {
                         heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
                     })
                     .map_err(RunningResidentCompletedReturnDetachFailure::Request)?;
+                interp.charge_resident_detach_work(finish.work_performed);
                 let cohort = finish.result.map_err(
                         |failure| RunningResidentCompletedReturnDetachFailure::Source {
                             // The ready transaction has completed every
@@ -5244,22 +5190,13 @@ impl<'roots> RunningRootInventory<'roots> {
             return Ok(RunningResidentInitNotificationDetachOutcome::Retry);
         }
 
-        let refresh_step = interp
-            .with_resident_init_notification_detach_mut(request, |detach| {
-                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
-            })
-            .map_err(RunningResidentInitNotificationDetachFailure::Request)?;
-        refresh_step.result.map_err(
-                |failure| RunningResidentInitNotificationDetachFailure::Source {
-                    retry_safe: cohort_detach_allocation_failure(&failure),
-                    failure,
-                },
-            )?;
+        let budget = interp.resident_detach_work_allowance();
         let step = interp
             .with_resident_init_notification_detach_mut(request, |detach| {
-                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+                heap_scope.advance_owned_term_cohort_detach_with_budget(term_lease, detach, budget)
             })
             .map_err(RunningResidentInitNotificationDetachFailure::Request)?;
+        interp.charge_resident_detach_work(step.work_performed);
         let progress = step.result.map_err(
                 |failure| RunningResidentInitNotificationDetachFailure::Source {
                     retry_safe: cohort_detach_allocation_failure(&failure),
@@ -5274,6 +5211,7 @@ impl<'roots> RunningRootInventory<'roots> {
                         heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
                     })
                     .map_err(RunningResidentInitNotificationDetachFailure::Request)?;
+                interp.charge_resident_detach_work(finish.work_performed);
                 let cohort = finish.result.map_err(
                         |failure| RunningResidentInitNotificationDetachFailure::Source {
                             // The ready transaction has completed every
@@ -5345,20 +5283,13 @@ impl<'roots> RunningRootInventory<'roots> {
             return Ok(RunningSelectedTracePatternDetachOutcome::Retry);
         }
 
-        let refresh_step = interp
-            .with_selected_match_spec_detach_mut(request, |detach| {
-                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
-            })
-            .map_err(RunningSelectedMatchSpecDetachFailure::Request)?;
-        refresh_step.result.map_err(|failure| RunningSelectedMatchSpecDetachFailure::Source {
-                retry_safe: cohort_detach_allocation_failure(&failure),
-                failure,
-            })?;
+        let budget = interp.resident_detach_work_allowance();
         let step = interp
             .with_selected_match_spec_detach_mut(request, |detach| {
-                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+                heap_scope.advance_owned_term_cohort_detach_with_budget(term_lease, detach, budget)
             })
             .map_err(RunningSelectedMatchSpecDetachFailure::Request)?;
+        interp.charge_resident_detach_work(step.work_performed);
         let progress = step.result.map_err(|failure| RunningSelectedMatchSpecDetachFailure::Source {
                 retry_safe: cohort_detach_allocation_failure(&failure),
                 failure,
@@ -5371,6 +5302,7 @@ impl<'roots> RunningRootInventory<'roots> {
                         heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
                     })
                     .map_err(RunningSelectedMatchSpecDetachFailure::Request)?;
+                interp.charge_resident_detach_work(finish.work_performed);
                 let cohort = finish.result.map_err(|failure| RunningSelectedMatchSpecDetachFailure::Source {
                         retry_safe: false,
                         failure,
@@ -5441,20 +5373,13 @@ impl<'roots> RunningRootInventory<'roots> {
             return Ok(RunningSelectedTracePatternDetachOutcome::Retry);
         }
 
-        let refresh_step = interp
-            .with_selected_trace_pattern_detach_mut(request, |detach| {
-                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
-            })
-            .map_err(RunningSelectedTracePatternDetachFailure::Request)?;
-        refresh_step.result.map_err(|failure| RunningSelectedTracePatternDetachFailure::Source {
-                retry_safe: cohort_detach_allocation_failure(&failure),
-                failure,
-            })?;
+        let budget = interp.resident_detach_work_allowance();
         let step = interp
             .with_selected_trace_pattern_detach_mut(request, |detach| {
-                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+                heap_scope.advance_owned_term_cohort_detach_with_budget(term_lease, detach, budget)
             })
             .map_err(RunningSelectedTracePatternDetachFailure::Request)?;
+        interp.charge_resident_detach_work(step.work_performed);
         let progress = step.result.map_err(|failure| RunningSelectedTracePatternDetachFailure::Source {
                 retry_safe: cohort_detach_allocation_failure(&failure),
                 failure,
@@ -5467,6 +5392,7 @@ impl<'roots> RunningRootInventory<'roots> {
                         heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
                     })
                     .map_err(RunningSelectedTracePatternDetachFailure::Request)?;
+                interp.charge_resident_detach_work(finish.work_performed);
                 let cohort = finish.result.map_err(|failure| RunningSelectedTracePatternDetachFailure::Source {
                         retry_safe: false,
                         failure,
@@ -5536,20 +5462,13 @@ impl<'roots> RunningRootInventory<'roots> {
             return Ok(RunningSelectedTracePatternDetachOutcome::Retry);
         }
 
-        let refresh_step = interp
-            .with_selected_call_trace_source_detach_mut(request, |detach| {
-                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
-            })
-            .map_err(RunningSelectedCallTraceSourceFailure::Request)?;
-        refresh_step.result.map_err(|failure| RunningSelectedCallTraceSourceFailure::Source {
-                retry_safe: cohort_detach_allocation_failure(&failure),
-                failure,
-            })?;
+        let budget = interp.resident_detach_work_allowance();
         let step = interp
             .with_selected_call_trace_source_detach_mut(request, |detach| {
-                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+                heap_scope.advance_owned_term_cohort_detach_with_budget(term_lease, detach, budget)
             })
             .map_err(RunningSelectedCallTraceSourceFailure::Request)?;
+        interp.charge_resident_detach_work(step.work_performed);
         let progress = step.result.map_err(|failure| RunningSelectedCallTraceSourceFailure::Source {
                 retry_safe: cohort_detach_allocation_failure(&failure),
                 failure,
@@ -5562,6 +5481,7 @@ impl<'roots> RunningRootInventory<'roots> {
                         heap_scope.finish_owned_term_cohort_detach(term_lease, detach)
                     })
                     .map_err(RunningSelectedCallTraceSourceFailure::Request)?;
+                interp.charge_resident_detach_work(finish.work_performed);
                 let cohort = finish.result.map_err(|failure| RunningSelectedCallTraceSourceFailure::Source {
                         retry_safe: false,
                         failure,

@@ -1169,6 +1169,32 @@ impl ProcessTermScope<'_> {
         }
     }
 
+    /// Advance a bounded turn of the existing detach transaction.
+    ///
+    /// Zero-work transitions also consume one call from the allowance, so a
+    /// pending transaction cannot monopolize the current process loan.
+    #[doc(hidden)]
+    pub fn advance_owned_term_cohort_detach_with_budget(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: &mut ProcessOwnedTermCohortDetachSession,
+        budget: usize,
+    ) -> ProcessOwnedTermCohortDetachStep {
+        let mut work_performed = 0usize;
+        for _ in 0..budget {
+            let step = self.advance_owned_term_cohort_detach(lease, session);
+            work_performed = work_performed.saturating_add(step.work_performed);
+            match step.result {
+                Ok(ProcessOwnedTermCohortDetachProgress::Pending) if work_performed < budget => {}
+                result => return ProcessOwnedTermCohortDetachStep { work_performed, result },
+            }
+        }
+        ProcessOwnedTermCohortDetachStep {
+            work_performed,
+            result: Ok(ProcessOwnedTermCohortDetachProgress::Pending),
+        }
+    }
+
     /// Rebind every source-relative receipt after a complete collection.
     #[doc(hidden)]
     pub fn refresh_owned_term_cohort_detach_after_collection(
