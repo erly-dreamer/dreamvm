@@ -162,6 +162,11 @@ fn send_copy_reductions_expand_sharing_and_exclude_literals() {
     assert_send_copy_reductions("send_copy_shapes", "[2,0,1]");
 }
 
+#[test]
+fn send_copy_reductions_follow_live_alias_and_self_placement() {
+    assert_send_copy_reductions("send_copy_destinations", "[1,1,1,0,0,0,1,1]");
+}
+
 /// Probe rows (shape order, `on_heap` before `off_heap`) whose placement still
 /// differs from C BEAM, with the placement DREAM gives them and why.
 const KNOWN_GAPS: [(usize, (&str, &str), &str); 0] = [];

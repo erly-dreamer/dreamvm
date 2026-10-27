@@ -6,7 +6,7 @@
 %% total_heap_size after taking the first copy, and a second copy sent after
 %% that report must compare equal to the first.
 -module(send_identity_message_sizes).
--export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0]).
+-export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0, send_copy_destinations/0]).
 
 run() ->
     P = self(),
@@ -121,3 +121,57 @@ send_copy_measure(Pid, Payload) ->
 
 copy_boundary_receiver() ->
     receive stop -> ok; _ -> copy_boundary_receiver() end.
+
+
+send_copy_destinations() ->
+    Payload = list_to_tuple(lists:duplicate(64, 42)),
+    Parent = self(),
+    Owner = spawn(fun() ->
+        Alias = alias([priority]),
+        Parent ! {alias, self(), Alias},
+        receive deactivate -> true = unalias(Alias), Parent ! {inactive, self()} end,
+        receive stop -> ok end
+    end),
+    Alias = receive {alias, Owner, A} -> A end,
+    Active = send_copy_delta(Alias, Payload),
+    Priority = send_copy_priority_delta(Alias, Payload),
+    Owner ! deactivate,
+    receive {inactive, Owner} -> ok end,
+    Inactive = send_copy_delta(Alias, Payload),
+    Ref = monitor(process, Owner),
+    Owner ! stop,
+    receive {'DOWN', Ref, process, Owner, normal} -> ok end,
+    DeadAlias = send_copy_delta(Alias, Payload),
+    DeadPid = send_copy_delta(Owner, Payload),
+    process_flag(message_queue_data, on_heap),
+    SelfOn = send_copy_delta(self(), Payload),
+    _ = erlang:seq_trace(label, send_copy),
+    _ = erlang:seq_trace(send, true),
+    SeqSelf = send_copy_delta(self(), Payload),
+    _ = erlang:seq_trace(sequential_trace_token, []),
+    process_flag(message_queue_data, off_heap),
+    SelfOff = send_copy_delta(self(), Payload),
+    process_flag(message_queue_data, on_heap),
+    erase_copy_messages(),
+    [Active, Priority, Inactive, DeadAlias, DeadPid, SelfOn, SeqSelf, SelfOff].
+
+send_copy_delta(Target, Payload) ->
+    Scalar = send_copy_measure(Target, 42),
+    Compound = send_copy_measure(Target, Payload),
+    Compound - Scalar.
+
+erase_copy_messages() ->
+    receive 42 -> erase_copy_messages(); Message when is_tuple(Message) -> erase_copy_messages()
+    after 0 -> ok end.
+
+
+send_copy_priority_delta(Target, Payload) ->
+    Scalar = send_copy_priority_measure(Target, 42),
+    Compound = send_copy_priority_measure(Target, Payload),
+    Compound - Scalar.
+
+send_copy_priority_measure(Target, Payload) ->
+    {reductions, Before} = process_info(self(), reductions),
+    ok = erlang:send(Target, Payload, [priority]),
+    {reductions, After} = process_info(self(), reductions),
+    After - Before.
