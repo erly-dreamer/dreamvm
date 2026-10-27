@@ -128,6 +128,23 @@ Finish the remaining [S3 effect boundaries](../design/s3-effects-commit-in-place
 in part. Preserve receiver-side alias decisions, prior-signal ordering,
 fenced heaps, trace effects, refusal and once-only terminal retirement.
 
+The active correctness cut is selected-send copy accounting. Current real BEAM
+controls reproduce missing charges at the 63/64/65-word boundary and across
+shared payloads and aliases. Ordinary traced on-heap self-send also loses
+payload identity. These controls expose gaps; the replacement transaction is
+still being implemented and is not an accepted S3 result.
+
+Complete the sender receipt from actual copy preparation and accepted placement.
+Preserve occurrence-expanded OTP sizing, literal exclusion, alternate alias and
+priority envelopes, tokenless self sharing, and once-only settlement before
+virtual SEND. Bounded preparation must not hold literal admission claims across
+yields: changed eligibility requires actual owning replacement and repricing,
+not just a different charge. Join mailbox mode and conversion controls to the
+existing admission owner, retaining lazy ingress, earlier controls, suspended
+and native service, and the original retry source. Finish routed, alias and
+fenced deferred consumers together. The owning process, GC and interpreter
+contracts and reduction reference must describe the completed boundary.
+
 ## Remaining native execution work
 
 [S4](../design/s4-native-frames-and-links.md) separates the bounded ABI 2.1
@@ -190,8 +207,8 @@ admission through the existing receiver before claiming metadata fairness.
   and preserve that source on lookup. Supported maps participate; a Fun or
   NativeRecord makes the binding copy-only. Module-literal Areas are a separate
   producer and do not close this binding-specific acceptance.
-- Complete selected send's semantic copy debit through its original
-  sender/receiver transaction.
+- Qualify data-copy preparation through the selected-send transaction described
+  above; physical detach work and portable OTP copy charges remain distinct.
 - Complete sharing-aware map and persistent-value occupancy, shared-root debit
   and OTP heap geometry. Qualify magic/resource backing and binary policy
   separately from their admitted shell charges.
