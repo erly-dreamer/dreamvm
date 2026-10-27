@@ -292,7 +292,6 @@ pub(crate) enum ResidentMapUpdateSelectedRoute {
     Missing,
     FlatMembership(usize),
     ActivatedMembership(usize),
-    HamtCandidate(usize),
     DirectHamtCandidate(usize),
 }
 
@@ -3473,11 +3472,6 @@ impl ProcessImpl {
                 Some(PreparedMapUpdateSourceKind::Flat),
                 Some(pair),
             ) => ResidentMapUpdateSelectedRoute::FlatMembership(pair),
-            (
-                ResidentMapUpdateOperandLocus::Resident(_),
-                Some(PreparedMapUpdateSourceKind::Hamt),
-                Some(candidate),
-            ) => ResidentMapUpdateSelectedRoute::HamtCandidate(candidate),
             (
                 ResidentMapUpdateOperandLocus::Resident(_),
                 Some(PreparedMapUpdateSourceKind::DirectHamt),
@@ -6965,9 +6959,6 @@ impl ProcessImpl {
                 return match kind {
                     PreparedMapUpdateSourceKind::Flat => {
                         self.start_or_resume_flat_map_update_point(request, terms, current, lease)
-                    }
-                    PreparedMapUpdateSourceKind::Hamt => {
-                        self.map_update_point_ready()
                     }
                     PreparedMapUpdateSourceKind::DirectHamt => {
                         self.start_or_resume_direct_hamt_map_update_point(request, terms, lease)

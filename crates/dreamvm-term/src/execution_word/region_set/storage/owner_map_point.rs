@@ -133,11 +133,6 @@ impl RegionSetOwner {
         let identity = self
             .root_scan_identity(lease)
             .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
-        // HAMT point updates revisit this classification for each insertion.
-        // Their exact boxed root is validated by the targeted projection.
-        if self.map_update_hamt_descriptor(source).is_some() {
-            return Ok(PreparedMapUpdateSourceKind::Hamt);
-        }
         self.shallow_validate_root_word(&identity, source)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         if self.map_update_direct_hamt_shape(source)?.is_some() {
@@ -178,11 +173,6 @@ impl RegionSetOwner {
                     return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
                 };
                 Ok(PreparedMapUpdateSourceKind::Flat)
-            }
-            DescriptorRecordKind::HamtMap => {
-                self.project_hamt_descriptor_in_source(descriptor, Some(&published))
-                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-                Ok(PreparedMapUpdateSourceKind::Hamt)
             }
             _ => Err(PreparedMapUpdateSemanticPlanRejection::MapRoot),
         }
@@ -943,7 +933,6 @@ impl RegionSetOwner {
                     .flatten()
                     .is_none()
                 && self.map_update_flat_descriptor(current_map).is_none()
-                && self.map_update_hamt_descriptor(current_map).is_none()
             {
                 return Err(RegionSetMapUpdatePointRejection::SourceChanged);
             }
@@ -1514,7 +1503,6 @@ impl RegionSetOwner {
                     .flatten()
                     .is_none()
                 && self.map_update_flat_descriptor(current_map).is_none()
-                && self.map_update_hamt_descriptor(current_map).is_none()
             {
                 return Err(RegionSetMapUpdatePointRejection::SourceChanged);
             }

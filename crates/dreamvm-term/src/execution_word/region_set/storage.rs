@@ -4809,7 +4809,6 @@ enum PreparedRoutedMapLookupStage {
 pub enum PreparedMapUpdateSourceKind {
     NonMap,
     Flat,
-    Hamt,
     DirectHamt,
 }
 
