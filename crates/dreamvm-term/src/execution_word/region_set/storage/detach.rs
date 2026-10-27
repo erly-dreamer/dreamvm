@@ -397,7 +397,10 @@ pub(super) fn detach_direct_plan(
                         fragment_span: if binary_window.lease.is_some() {
                             5
                         } else {
-                            span
+                            usize::try_from(binary_window.bit_len.div_ceil(64))
+                                .ok()
+                                .and_then(|words| words.checked_add(3))
+                                .ok_or(RegionSetFragmentDetachRejection::Capacity)?
                         },
                         field_count: 0,
                         binary_window: Some(binary_window),

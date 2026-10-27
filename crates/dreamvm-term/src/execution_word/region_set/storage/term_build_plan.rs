@@ -1388,7 +1388,12 @@ impl TermBuildNode {
                     kind: DirectKind::Boxed,
                 })
             }
-            Self::Binary { payload, .. } => {
+            Self::Binary {
+                payload,
+                source,
+                bit_len,
+                ..
+            } => {
                 let payload = payload
                     .as_ref()
                     .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
@@ -1409,7 +1414,11 @@ impl TermBuildNode {
                     lease_ordinal,
                 };
                 let words = if lease_ordinal.is_some() {
-                    if payload.active_writable_epoch().is_some() {
+                    if *source == TermBuildBinarySource::TemporaryWritable
+                        && *bit_len <= BINARY_INLINE_BITS_LIMIT
+                    {
+                        7.max(3 + payload.bytes().len().div_ceil(BEAM_WORD_BYTES))
+                    } else if payload.active_writable_epoch().is_some() {
                         7
                     } else {
                         6
@@ -1480,12 +1489,21 @@ impl TermBuildNode {
                 ])
             }
             Self::BinaryView { .. } => Ok([(DirectStartShape::Boxed, 6), empty]),
-            Self::Binary { payload, .. } => {
+            Self::Binary {
+                payload,
+                source,
+                bit_len,
+                ..
+            } => {
                 let payload = payload
                     .as_ref()
                     .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
                 let words = if payload.is_leased() {
-                    if payload.active_writable_epoch().is_some() {
+                    if *source == TermBuildBinarySource::TemporaryWritable
+                        && *bit_len <= BINARY_INLINE_BITS_LIMIT
+                    {
+                        7.max(3 + payload.bytes().len().div_ceil(BEAM_WORD_BYTES))
+                    } else if payload.active_writable_epoch().is_some() {
                         7
                     } else {
                         6

@@ -4096,44 +4096,6 @@ impl ImmutableLiteralSourceOrigin {
         }
     }
 
-    pub(in crate::execution_word) fn compare_fragment(
-        &self,
-        fragment: UniqueFragmentIdentity,
-    ) -> std::cmp::Ordering {
-        self.fragment
-            .fragment_generation
-            .get()
-            .cmp(&fragment.fragment_generation.get())
-            .then_with(|| {
-                self.fragment
-                    .manifest_generation
-                    .get()
-                    .cmp(&fragment.manifest_generation.get())
-            })
-    }
-
-    pub(in crate::execution_word) fn compare_origin(&self, other: &Self) -> std::cmp::Ordering {
-        self.compare_fragment(other.fragment)
-    }
-
-    pub(in crate::execution_word) fn matches_borrowed_literal(
-        &self,
-        qualification: &Arc<ModuleLiteralSourceQualification>,
-        vm: &VmIdentityDomain,
-        fragment: UniqueFragmentIdentity,
-    ) -> bool {
-        let qualification_matches = match &self.qualification {
-            ImmutableLiteralSourceQualification::Module(original) => {
-                Arc::ptr_eq(original, qualification)
-            }
-            ImmutableLiteralSourceQualification::Area(area) => qualification
-                .resident_area()
-                .is_some_and(|original| area.same_source(&original)),
-            ImmutableLiteralSourceQualification::PersistentValue(_) => false,
-        };
-        qualification_matches && self.vm.same_vm(vm) && self.fragment == fragment
-    }
-
     pub(in crate::execution_word) fn same_source(&self, other: &Self) -> bool {
         self.qualification.same_source(&other.qualification)
             && self.vm.same_vm(&other.vm)
@@ -4148,6 +4110,7 @@ impl ImmutableLiteralSourceOrigin {
         self.qualification.resident_area()
     }
 
+    #[cfg(test)]
     pub(in crate::execution_word) fn matches_literal_area(
         &self,
         area: &ResidentLiteralArea,
@@ -4183,6 +4146,7 @@ impl ImmutableLiteralSourceOrigin {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn persistent_publication(&self) -> Option<&Arc<PersistentTermValuePublication>> {
         match &self.qualification {
             ImmutableLiteralSourceQualification::PersistentValue(publication) => Some(publication),

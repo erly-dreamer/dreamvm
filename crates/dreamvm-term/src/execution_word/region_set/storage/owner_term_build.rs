@@ -1206,12 +1206,17 @@ impl RegionSetOwner {
                             } else {
                                 0
                             };
+                            let extent = if temporary_inline {
+                                fresh_inline_writer_words(*bit_len)
+                                    .ok_or(RegionSetTermBuildRejection::Capacity)?
+                            } else if active_epoch == 0 {
+                                6
+                            } else {
+                                7
+                            };
                             words.push(
-                                ObjectStorageWord::header(
-                                    *kind,
-                                    if active_epoch == 0 { 5 } else { 6 },
-                                )
-                                .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                                ObjectStorageWord::header(*kind, (extent - 1) as u64)
+                                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                             );
                             words.push(ObjectStorageWord::from_raw(if match_backing {
                                 BINARY_WINDOW_MATCH_BACKING
@@ -1231,6 +1236,7 @@ impl RegionSetOwner {
                             words.push(ObjectStorageWord::from_raw(
                                 DescriptorSlotGeneration::INITIAL.get(),
                             ));
+                            words.resize(offset + extent, ObjectStorageWord::from_raw(0));
                             Some(ResidentDescriptorInput::BinaryLease(
                                 ResidentBinaryLeaseDescriptor {
                                     owner: binary.owner.clone_exact(),

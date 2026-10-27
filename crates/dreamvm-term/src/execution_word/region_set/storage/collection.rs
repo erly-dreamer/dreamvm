@@ -62,6 +62,20 @@ impl B5Reachability {
             .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
                 generation: lease.generation,
             })?;
+        let charge = self.binary_policy_charge[generation]
+            .checked_add(lease.policy_charge_words)
+            .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                generation: lease.generation,
+            })?;
+        let survivor_charge = if lease.age == HeapObjectAge::Survivor {
+            self.young_binary_policy_survivors
+                .checked_add(lease.policy_charge_words)
+                .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                    generation: BinaryLeaseGeneration::Young,
+                })?
+        } else {
+            self.young_binary_policy_survivors
+        };
         fold_binary_lease_charge(
             lease.generation,
             lease.retained_words,
@@ -77,6 +91,8 @@ impl B5Reachability {
             )?;
         }
         self.binary_policy_credit[generation] = credited;
+        self.binary_policy_charge[generation] = charge;
+        self.young_binary_policy_survivors = survivor_charge;
         Ok(())
     }
 }
@@ -603,7 +619,10 @@ impl RegionSetOwner {
                         cold_references_rewritten: 0,
                         region_set_allocations_live_before_swap: 1,
                         binary_vheap: B5BinaryVHeapScan::default(),
+                        promoted_heap_words: 0,
                         promoted_binary_words: 0,
+                        young_binary_policy_words: 0,
+                        promoted_binary_policy_words: 0,
                         excluded: RegionSetCollectionExcludedReachability::default(),
                     },
                     retirement_incident: None,
@@ -768,11 +787,7 @@ impl RegionSetOwner {
                 match &mut source.cold[update.slot].record {
                     ColdRecord::BinaryLease(record) => {
                         record.generation = generation;
-                        record.policy_credited_words = if record.borrowed_immutable {
-                            0
-                        } else {
-                            record.retained_words()
-                        };
+                        record.policy_credited_words = record.policy_charge_words();
                     }
                     _ => panic!("binary generation updates retain a binary-bearing record"),
                 }
@@ -1185,6 +1200,8 @@ impl RegionSetOwner {
                             .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
                     )?;
                     let ordinary_binary_credit = reachability.binary_policy_credit;
+                    let ordinary_binary_charge = reachability.binary_policy_charge;
+                    let ordinary_binary_survivors = reachability.young_binary_policy_survivors;
                     if let RegionSetCollectionRootSelection::Placements(placements) = selection {
                         extend_b5_reachability(
                             &source,
@@ -1257,6 +1274,27 @@ impl RegionSetOwner {
                     .checked_sub(ordinary_binary_credit[1])
                     .and_then(|n| n.checked_add(garbage_credit[1]))
                     .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                    let attached_charge = [
+                        reachability.binary_policy_charge[0]
+                            .checked_sub(ordinary_binary_charge[0])
+                            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+                        reachability.binary_policy_charge[1]
+                            .checked_sub(ordinary_binary_charge[1])
+                            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+                    ];
+                    let attached_survivors = reachability
+                        .young_binary_policy_survivors
+                        .checked_sub(ordinary_binary_survivors)
+                        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                    (
+                        excluded.young_binary_policy_words_after,
+                        excluded.old_binary_policy_words_after,
+                    ) = policy_words_after(
+                        mode,
+                        attached_charge,
+                        attached_survivors,
+                        excluded.old_binary_credited_words_before,
+                    )?;
 
                     if matches!(mode, B5CollectionMode::Full | B5CollectionMode::Hibernate) {
                         existing_totals = Some(with_excluded);
@@ -1631,6 +1669,18 @@ impl RegionSetOwner {
                 cold_references_rewritten: work.cold_references_validated,
                 region_set_allocations_live_before_swap: 2,
                 binary_vheap: expected_binary_vheap,
+                young_binary_policy_words: policy_words_after(
+                    mode,
+                    reachability.binary_policy_charge,
+                    reachability.young_binary_policy_survivors,
+                    reachability.binary_policy_credit[1],
+                )?
+                .0,
+                promoted_binary_policy_words: if mode == B5CollectionMode::Minor {
+                    reachability.young_binary_policy_survivors
+                } else {
+                    0
+                },
                 promoted_heap_words: if mode == B5CollectionMode::Minor {
                     trace
                         .marked_geometry
@@ -1856,6 +1906,14 @@ impl RegionSetOwner {
                 cold_references_rewritten: work.cold_references_validated,
                 region_set_allocations_live_before_swap: 2,
                 binary_vheap: expected_binary_vheap,
+                young_binary_policy_words: policy_words_after(
+                    B5CollectionMode::Minor,
+                    trace.reachability.binary_policy_charge,
+                    trace.reachability.young_binary_policy_survivors,
+                    0,
+                )?
+                .0,
+                promoted_binary_policy_words: trace.reachability.young_binary_policy_survivors,
                 promoted_heap_words: trace
                     .marked_geometry
                     .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?
@@ -2692,6 +2750,8 @@ fn new_b5_reachability_trace(
         binary_vheap: B5BinaryVHeapScan::default(),
         young_binary_survivors: B5BinaryVHeapScan::default(),
         binary_policy_credit: [0; 2],
+        binary_policy_charge: [0; 2],
+        young_binary_policy_survivors: 0,
     };
     Ok((reachability, pending, traversal_bound))
 }
@@ -2746,6 +2806,8 @@ fn new_young_reachability_trace(
             binary_vheap: B5BinaryVHeapScan::default(),
             young_binary_survivors: B5BinaryVHeapScan::default(),
             binary_policy_credit: [0; 2],
+            binary_policy_charge: [0; 2],
+            young_binary_policy_survivors: 0,
         },
         pending,
         traversal_bound,
@@ -2879,7 +2941,9 @@ fn has_young_fragment_envelope(
             },
         )?;
     }
-    let member = |word, location| -> Result<bool, B5RelocationRejection> {
+    let member = |word: ExecutionWord,
+                  location: RelocationWordLocation|
+     -> Result<bool, B5RelocationRejection> {
         match word
             .decode()
             .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
@@ -4289,11 +4353,19 @@ fn direct_object_heap_words_with_purpose(
             let mode = source.word(space, index + 1)?.raw();
             if matches!(
                 mode,
-                BINARY_WINDOW_MATCH_BACKING
-                    | BINARY_WINDOW_MATCH_INLINE
-                    | BINARY_WINDOW_TEMP_INLINE
+                BINARY_WINDOW_MATCH_BACKING | BINARY_WINDOW_MATCH_INLINE
             ) {
                 return Ok(0);
+            }
+            if matches!(
+                mode,
+                BINARY_WINDOW_TEMP_INLINE | BINARY_WINDOW_PADDED_INLINE
+            ) {
+                let bits = source.word(space, index + 2)?.raw();
+                return usize::try_from(bits.div_ceil(64))
+                    .ok()
+                    .and_then(|n| n.checked_add(2))
+                    .ok_or(B5RelocationRejection::TraversalBoundExceeded);
             }
             words = words
                 .checked_sub(if mode == BINARY_WINDOW_ACTIVE_WRITABLE {
@@ -4420,26 +4492,6 @@ pub(super) fn rewrite_relocated_direct_map_field(
         DirectMapAllocationField::PrivateMapLink { location, target } => {
             let (pointer, kind) = match target {
                 DirectMapAllocationLink::Process { space, start, kind } => {
-                    if collection.mode == B5CollectionMode::Minor && space == DirectSpace::Old {
-                        let metadata = source.start_metadata(space, start)?;
-                        let expected = match kind {
-                            DirectMapAllocationKind::Leaf => DirectStartShape::Cons,
-                            _ => DirectStartShape::Boxed,
-                        };
-                        if !metadata.private_map_allocation || metadata.shape != expected {
-                            return Err(B5RelocationRejection::PrivateDescriptorEscaped {
-                                location,
-                            });
-                        }
-                        return ExecutionWord::direct(
-                            destination_direct_pointer(source.core, space, start)?,
-                            direct_kind_for_map_allocation(kind),
-                        )
-                        .map(ObjectStorageWord::execution)
-                        .map_err(|error| {
-                            B5RelocationRejection::InvalidExecutionWord { location, error }
-                        });
-                    }
                     let target_view = DirectMapAllocationView::at(source, space, start)?
                         .filter(|view| view.is_private() && view.kind() == kind)
                         .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
@@ -4541,6 +4593,26 @@ fn rewrite_collected_direct_map_field(
         DirectMapAllocationField::PrivateMapLink { location, target } => {
             let (pointer, kind) = match target {
                 DirectMapAllocationLink::Process { space, start, kind } => {
+                    if collection.mode == B5CollectionMode::Minor && space == DirectSpace::Old {
+                        let metadata = source.start_metadata(space, start)?;
+                        let expected = match kind {
+                            DirectMapAllocationKind::Leaf => DirectStartShape::Cons,
+                            _ => DirectStartShape::Boxed,
+                        };
+                        if !metadata.private_map_allocation || metadata.shape != expected {
+                            return Err(B5RelocationRejection::PrivateDescriptorEscaped {
+                                location,
+                            });
+                        }
+                        return ExecutionWord::direct(
+                            destination_direct_pointer(source.core, space, start)?,
+                            direct_kind_for_map_allocation(kind),
+                        )
+                        .map(ObjectStorageWord::execution)
+                        .map_err(|error| {
+                            B5RelocationRejection::InvalidExecutionWord { location, error }
+                        });
+                    }
                     let target_view = DirectMapAllocationView::at(source, space, start)?
                         .filter(|view| view.is_private() && view.kind() == kind)
                         .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
@@ -4812,10 +4884,11 @@ fn b5_reachability_totals(
     let cold_words = reachable_cold_heap_words(source, &reachability.descriptors, literal_marks)?;
     let mut totals = B5ReachabilityTotals {
         marked_heap_words: cold_words.marked_heap_words,
-        native_record_heap_words: cold_words.native_record_heap_words,
         binary_vheap: reachability.binary_vheap,
         young_binary_survivors: reachability.young_binary_survivors,
         binary_policy_credit: reachability.binary_policy_credit,
+        binary_policy_charge: reachability.binary_policy_charge,
+        young_binary_policy_survivors: reachability.young_binary_policy_survivors,
         ..B5ReachabilityTotals::default()
     };
     for space in [DirectSpace::Young, DirectSpace::Old] {
@@ -4936,6 +5009,19 @@ fn minor_reachability_totals(
                     .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
                         generation: lease.generation,
                     })?;
+                totals.binary_policy_charge[generation] = totals.binary_policy_charge[generation]
+                    .checked_add(lease.policy_charge_words())
+                    .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                        generation: lease.generation,
+                    })?;
+                if slot.age == HeapObjectAge::Survivor {
+                    totals.young_binary_policy_survivors = totals
+                        .young_binary_policy_survivors
+                        .checked_add(lease.policy_charge_words())
+                        .ok_or(B5RelocationRejection::BinaryVHeapAccountingOverflow {
+                            generation: BinaryLeaseGeneration::Young,
+                        })?;
+                }
                 fold_binary_lease_charge(
                     lease.generation,
                     lease.retained_words(),
@@ -5093,6 +5179,7 @@ fn untraced_attached_binary_credit(
                     if traced.cold_mark(index) == 0
                         && seen.insert(index)
                         && !lease.borrowed_immutable
+                        && lease.purpose != BinaryLeasePurpose::TemporaryInline
                     {
                         let generation =
                             usize::from(lease.generation == BinaryLeaseGeneration::Old);
@@ -5163,12 +5250,21 @@ fn checked_reachability_difference(
                 .checked_sub(before.binary_policy_credit[1])
                 .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
         ],
+        binary_policy_charge: [
+            after.binary_policy_charge[0]
+                .checked_sub(before.binary_policy_charge[0])
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+            after.binary_policy_charge[1]
+                .checked_sub(before.binary_policy_charge[1])
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+        ],
+        young_binary_policy_survivors: after
+            .young_binary_policy_survivors
+            .checked_sub(before.young_binary_policy_survivors)
+            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
         marked_heap_words: after
             .marked_heap_words
             .checked_difference(before.marked_heap_words)?,
-        native_record_heap_words: after
-            .native_record_heap_words
-            .checked_difference(before.native_record_heap_words)?,
         young_direct_words: after
             .young_direct_words
             .checked_sub(before.young_direct_words)
@@ -5190,6 +5286,31 @@ fn checked_reachability_difference(
             .young_binary_survivors
             .checked_difference(before.young_binary_survivors)?,
     })
+}
+
+fn policy_words_after(
+    mode: B5CollectionMode,
+    charge: [usize; 2],
+    young_survivors: usize,
+    old_credit: usize,
+) -> Result<(usize, usize), B5RelocationRejection> {
+    match mode {
+        B5CollectionMode::Preserve => Ok((charge[0], old_credit)),
+        B5CollectionMode::Minor => Ok((
+            charge[0]
+                .checked_sub(young_survivors)
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+            old_credit
+                .checked_add(young_survivors)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
+        )),
+        B5CollectionMode::Full | B5CollectionMode::Hibernate => Ok((
+            charge[0]
+                .checked_add(charge[1])
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
+            0,
+        )),
+    }
 }
 
 fn excluded_reachability_after_collection(
@@ -5219,6 +5340,12 @@ fn excluded_reachability_after_collection(
             0,
         ),
     };
+    let (young_binary_policy_words_after, old_binary_policy_words_after) = policy_words_after(
+        mode,
+        before.binary_policy_charge,
+        before.young_binary_policy_survivors,
+        before.binary_policy_credit[1],
+    )?;
     Ok(RegionSetCollectionExcludedReachability {
         young_heap_words_before: before.marked_heap_words.young_words,
         young_fragment_words_before: before.marked_heap_words.young_fragment_words,
@@ -5230,6 +5357,8 @@ fn excluded_reachability_after_collection(
             0
         },
         young_fragment_words_after: 0,
+        young_binary_policy_words_after,
+        old_binary_policy_words_after,
         young_binary_credited_words_before: before.binary_policy_credit[0],
         old_binary_credited_words_before: before.binary_policy_credit[1],
         young_heap_words_after: before.marked_heap_words.after_collection(mode)?.young_words,
@@ -6194,7 +6323,7 @@ impl LiteralReleaseSelection {
                 *selected = 1;
             }
         }
-        let mut binary_vheap = reachability.binary_vheap;
+        let binary_vheap = reachability.binary_vheap;
 
         Ok((
             Self {
@@ -6324,21 +6453,6 @@ pub(super) fn direct_live_len(source: &LiveB5Source<'_>, space: DirectSpace) -> 
     }
 }
 
-fn direct_object_count(
-    source: &LiveB5Source<'_>,
-    space: DirectSpace,
-) -> Result<usize, B5RelocationRejection> {
-    let mut index = 0_usize;
-    let mut objects = 0_usize;
-    while index < direct_live_len(source, space) {
-        index = direct_object_end(source, space, index)?;
-        objects = objects
-            .checked_add(1)
-            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
-    }
-    Ok(objects)
-}
-
 fn direct_capacity(source: &LiveB5Source<'_>, space: DirectSpace) -> usize {
     match space {
         DirectSpace::Young => source.descriptor.young_capacity,
@@ -6445,24 +6559,6 @@ fn literal_reachability_marks(
     Ok(None)
 }
 
-pub(super) fn semantic_direct_occupancy(
-    owner: &RegionSetOwner,
-    geometry: Option<&SegmentGeometry>,
-) -> Result<(usize, usize, usize, usize), B5RelocationRejection> {
-    let source = LiveB5Source::open_detach_in(owner, geometry)?;
-    let contiguous = source
-        .descriptor
-        .young_len
-        .checked_sub(source.descriptor.young_fragment_words)
-        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
-    Ok((
-        contiguous,
-        source.descriptor.young_len,
-        source.descriptor.old_len,
-        source.descriptor.young_survivor_words,
-    ))
-}
-
 pub(super) fn semantic_heap_observation(
     owner: &RegionSetOwner,
     marks: Option<&B5Reachability>,
@@ -6520,68 +6616,92 @@ pub(super) fn semantic_heap_observation(
             words.include_cold(slot.age, slot.placement, count)?;
             continue;
         }
-        if !matches!(
-            plan.kind,
-            DescriptorRecordKind::ResidentBigInt
-                | DescriptorRecordKind::ResidentFloat
-                | DescriptorRecordKind::ResidentRef
-                | DescriptorRecordKind::ResidentPort
-                | DescriptorRecordKind::ResidentPid
-                | DescriptorRecordKind::ResidentBinaryLease
-                | DescriptorRecordKind::ResidentFlatMap
-        ) {
-            continue;
-        }
-        let reference = DescriptorReference {
-            one_based_slot: NonZeroU32::new(
-                u32::try_from(index + 1)
-                    .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
-            )
-            .unwrap(),
-            owner_generation,
-            scope_epoch,
-            generation: slot.generation,
-            kind: plan.kind,
-        };
-        let value =
-            owner.project_descriptor_at_checked_locus(reference, slot, plan.kind, record)?;
-        let count = match value {
-            ResidentDescriptorView::BigInt(integer) => {
-                normalized_bigint_heap_words(integer.limbs.len())
-                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?
-            }
-            ResidentDescriptorView::Float(_) => FLOAT_HEAP_WORDS,
-            ResidentDescriptorView::Ref(value) => {
-                usize::try_from(value.identity.beam_heap_words()).unwrap()
-            }
-            ResidentDescriptorView::Port(value) => {
-                usize::try_from(value.identity.beam_heap_words()).unwrap()
-            }
-            ResidentDescriptorView::Pid(value) => {
-                usize::try_from(value.identity.beam_heap_words()).unwrap()
-            }
-            ResidentDescriptorView::FlatMap(map) => {
-                if map.pair_count == 0 {
-                    3
-                } else {
-                    4 + 2 * map.pair_count
-                }
-            }
-            ResidentDescriptorView::BinaryLease(value) => {
-                if value.borrowed_immutable {
+        match plan.kind {
+            DescriptorRecordKind::ResidentMagicRef => record
+                .magic_ref()
+                .validate_marker(source.marker())
+                .map_err(DescriptorPayloadRejection::MagicRef)?,
+            DescriptorRecordKind::ResidentMatchContext => record
+                .match_context()
+                .validate_cursor()
+                .map_err(DescriptorPayloadRejection::MatchContext)?,
+            DescriptorRecordKind::ResidentNativeRecord => record.native_record().validate()?,
+            DescriptorRecordKind::ResidentResource => {}
+            _ => {
+                // Remaining selected families use their qualified projection below.
+                if !matches!(
+                    plan.kind,
+                    DescriptorRecordKind::ResidentBigInt
+                        | DescriptorRecordKind::ResidentFloat
+                        | DescriptorRecordKind::ResidentRef
+                        | DescriptorRecordKind::ResidentPort
+                        | DescriptorRecordKind::ResidentPid
+                        | DescriptorRecordKind::ResidentBinaryLease
+                        | DescriptorRecordKind::ResidentFlatMap
+                ) {
                     continue;
                 }
-                let generation = usize::from(value.generation == BinaryLeaseGeneration::Old);
-                if binary_placement.is_none_or(|placement| placement == slot.placement) {
-                    binaries[generation] = binaries[generation]
-                        .checked_add(value.retained_words())
-                        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-                }
-                3
+                // Keep the existing projection path for those families.
+                let reference = DescriptorReference {
+                    one_based_slot: NonZeroU32::new(
+                        u32::try_from(index + 1)
+                            .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
+                    )
+                    .unwrap(),
+                    owner_generation,
+                    scope_epoch,
+                    generation: slot.generation,
+                    kind: plan.kind,
+                };
+                let value = owner
+                    .project_descriptor_at_checked_locus(reference, slot, plan.kind, record)?;
+                let count = match value {
+                    ResidentDescriptorView::BigInt(integer) => {
+                        normalized_bigint_heap_words(integer.limbs.len())
+                            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?
+                    }
+                    ResidentDescriptorView::Float(_) => FLOAT_HEAP_WORDS,
+                    ResidentDescriptorView::Ref(value) => {
+                        usize::try_from(value.identity.beam_heap_words()).unwrap()
+                    }
+                    ResidentDescriptorView::Port(value) => {
+                        usize::try_from(value.identity.beam_heap_words()).unwrap()
+                    }
+                    ResidentDescriptorView::Pid(value) => {
+                        usize::try_from(value.identity.beam_heap_words()).unwrap()
+                    }
+                    ResidentDescriptorView::FlatMap(map) => {
+                        if map.pair_count == 0 {
+                            3
+                        } else {
+                            4 + 2 * map.pair_count
+                        }
+                    }
+                    ResidentDescriptorView::BinaryLease(value) => {
+                        if value.borrowed_immutable {
+                            continue;
+                        }
+                        let generation =
+                            usize::from(value.generation == BinaryLeaseGeneration::Old);
+                        if binary_placement.is_none_or(|placement| placement == slot.placement) {
+                            binaries[generation] = binaries[generation]
+                                .checked_add(value.policy_credited_words)
+                                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                        }
+                        if value.purpose == BinaryLeasePurpose::Ordinary {
+                            3
+                        } else {
+                            0
+                        }
+                    }
+                    _ => unreachable!("the selected qualified record has a semantic extent"),
+                };
+                words.include_cold(slot.age, slot.placement, count)?;
+                continue;
             }
-            _ => unreachable!("the selected qualified record has a semantic extent"),
-        };
-        words.include_cold(slot.age, slot.placement, count)?;
+        }
+        words.include_cold(slot.age, slot.placement, record.ordinary_heap_words()?)?;
+        continue;
     }
     Ok((words, binaries))
 }
@@ -6687,7 +6807,12 @@ impl RegionSetOwner {
             let has_off_heap = fragments.retained_fragment_count() != 0
                 || (0..roots.len())
                     .any(|index| placement(index) == RegionSetHeapRootPlacement::OffHeap);
-            if has_on_heap || has_off_heap {
+            if has_on_heap
+                || has_off_heap
+                || fragments
+                    .attached_fragment_count()
+                    .is_some_and(|count| count != 0)
+            {
                 let source = LiveB5Source::open(self)?;
                 let (mut marks, mut pending, bound) =
                     new_b5_reachability_trace(&source, roots.len())?;
@@ -6774,6 +6899,12 @@ impl RegionSetOwner {
                             .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
                     }
                 }
+                let untraced = untraced_attached_binary_credit(&source, &marks, fragments)?;
+                for generation in 0..2 {
+                    excluded_binary[generation] = excluded_binary[generation]
+                        .checked_add(untraced[generation])
+                        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+                }
             }
             Ok((visible, fragment_words, excluded_binary))
         })();
@@ -6818,6 +6949,7 @@ pub(super) fn collect_live_binary_process_info(
         if let Ok(ResidentDescriptorView::BinaryLease(lease)) =
             owner.project_descriptor_at_checked_locus(reference, slot, plan.kind, record)
             && !lease.borrowed_immutable
+            && lease.purpose != BinaryLeasePurpose::TemporaryInline
         {
             let info = lease.owner.refc_info();
             out.push((info.id, info.size, info.refcount));

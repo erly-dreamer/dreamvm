@@ -1777,7 +1777,10 @@ fn b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners() {
             cold_references_rewritten: 6,
             region_set_allocations_live_before_swap: 2,
             binary_vheap: B5BinaryVHeapScan::default(),
+            promoted_heap_words: 0,
             promoted_binary_words: 0,
+            young_binary_policy_words: 0,
+            promoted_binary_policy_words: 0,
             excluded: RegionSetCollectionExcludedReachability::default(),
         }
     );

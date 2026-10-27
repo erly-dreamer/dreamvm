@@ -296,7 +296,7 @@ use super::super::term_domain::{
 };
 use super::super::{
     BINARY_WINDOW_ACTIVE_WRITABLE, BINARY_WINDOW_ALIAS, BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED,
-    BINARY_WINDOW_MATCH_BACKING, BINARY_WINDOW_MATCH_INLINE, BINARY_WINDOW_RETIRED_TEMP_INLINE,
+    BINARY_WINDOW_MATCH_BACKING, BINARY_WINDOW_MATCH_INLINE, BINARY_WINDOW_PADDED_INLINE,
     BINARY_WINDOW_TEMP_INLINE, DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind,
     DirectReference, ExecutionWord, ExecutionWordError, ExternalKind, ExternalReference,
     FragmentBuildRejection, FragmentReferenceKind, FragmentStorageWord, FragmentStorageWordError,
@@ -499,6 +499,16 @@ pub(super) const ERL_SUB_BITS_WORDS: usize = 5;
 // size in words needed to describe an off-heap binary as a term on the process heap
 // (BinRef (3) + ErlSubBits (5) = 8 words).
 pub(super) const ERL_REFC_BITS_WORDS: usize = 8;
+
+fn fresh_inline_writer_words(bit_len: u64) -> Option<usize> {
+    if bit_len > BINARY_INLINE_BITS_LIMIT {
+        return None;
+    }
+    usize::try_from(bit_len.div_ceil(64))
+        .ok()?
+        .checked_add(3)
+        .map(|words| words.max(7))
+}
 
 // OTP-29.0.5 erl_fun.h ERL_FUN_SIZE on 64-bit BEAM:
 // size in words of ErlFunThing header (2 words).
@@ -1549,7 +1559,7 @@ const _: () = {
     assert!(align_of::<ResidentResourceDescriptor>() == 8);
     assert!(size_of::<ResidentPidDescriptor>() == 24);
     assert!(size_of::<ResidentFlatMapDescriptor>() == 32);
-    assert!(size_of::<ResidentBinaryLeaseDescriptor>() == 48);
+    assert!(size_of::<ResidentBinaryLeaseDescriptor>() == 64);
     assert!(size_of::<ResidentMatchContextDescriptor>() == 24);
     assert!(size_of::<ResidentNativeRecordDescriptor>() == 16);
 };
@@ -7845,12 +7855,19 @@ impl<'owner> LiveB5Source<'owner> {
                 let mode = self.word(space, index + 1)?.raw();
                 let active = matches!(
                     mode,
-                    BINARY_WINDOW_ACTIVE_WRITABLE
-                        | BINARY_WINDOW_TEMP_INLINE
-                        | BINARY_WINDOW_RETIRED_TEMP_INLINE
+                    BINARY_WINDOW_ACTIVE_WRITABLE | BINARY_WINDOW_TEMP_INLINE
                 );
                 if matches!(mode, BINARY_WINDOW_LEASED | BINARY_WINDOW_MATCH_BACKING) || active {
-                    if payload != if active { 6 } else { 5 } {
+                    let expected_payload = if mode == BINARY_WINDOW_TEMP_INLINE {
+                        fresh_inline_writer_words(self.word(space, index + 2)?.raw())
+                            .and_then(|words| words.checked_sub(1))
+                            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?
+                    } else if active {
+                        6
+                    } else {
+                        5
+                    };
+                    if payload != expected_payload {
                         return Err(DescriptorPayloadRejection::BinaryWindow(
                             BinaryWindowPayloadRejection::WrongPayloadWords,
                         )
@@ -8018,7 +8035,7 @@ impl<'owner> LiveB5Source<'owner> {
         }
 
         match mode {
-            BINARY_WINDOW_INLINE | BINARY_WINDOW_MATCH_INLINE => {
+            BINARY_WINDOW_INLINE | BINARY_WINDOW_MATCH_INLINE | BINARY_WINDOW_PADDED_INLINE => {
                 if bit_len > BINARY_INLINE_BITS_LIMIT {
                     return Err(DescriptorPayloadRejection::BinaryWindow(
                         BinaryWindowPayloadRejection::InlineLengthLimit,
@@ -8030,15 +8047,32 @@ impl<'owner> LiveB5Source<'owner> {
                         BinaryWindowPayloadRejection::WrongPayloadWords,
                     )
                 })?;
-                if payload_words != 2 + data_words {
+                let expected_payload = if mode == BINARY_WINDOW_PADDED_INLINE {
+                    fresh_inline_writer_words(bit_len)
+                        .and_then(|words| words.checked_sub(1))
+                        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?
+                } else {
+                    2 + data_words
+                };
+                if payload_words != expected_payload {
                     return Err(DescriptorPayloadRejection::BinaryWindow(
                         BinaryWindowPayloadRejection::WrongPayloadWords,
                     )
                     .into());
                 }
+                if mode == BINARY_WINDOW_PADDED_INLINE {
+                    for padding in index + 3 + data_words..end {
+                        if self.word(space, padding)?.raw() != 0 {
+                            return Err(DescriptorPayloadRejection::BinaryWindow(
+                                BinaryWindowPayloadRejection::InlinePadding,
+                            )
+                            .into());
+                        }
+                    }
+                }
                 let tail = bit_len % 64;
                 if tail != 0 {
-                    let last = self.word(space, end - 1)?.raw();
+                    let last = self.word(space, index + 2 + data_words)?.raw();
                     let significant = u64::MAX << (64 - tail);
                     if last & !significant != 0 {
                         return Err(DescriptorPayloadRejection::BinaryWindow(
@@ -8060,15 +8094,21 @@ impl<'owner> LiveB5Source<'owner> {
             BINARY_WINDOW_LEASED
             | BINARY_WINDOW_MATCH_BACKING
             | BINARY_WINDOW_ACTIVE_WRITABLE
-            | BINARY_WINDOW_TEMP_INLINE
-            | BINARY_WINDOW_RETIRED_TEMP_INLINE => {
+            | BINARY_WINDOW_TEMP_INLINE => {
                 let active_writable = matches!(
                     mode,
-                    BINARY_WINDOW_ACTIVE_WRITABLE
-                        | BINARY_WINDOW_TEMP_INLINE
-                        | BINARY_WINDOW_RETIRED_TEMP_INLINE
+                    BINARY_WINDOW_ACTIVE_WRITABLE | BINARY_WINDOW_TEMP_INLINE
                 );
-                if payload_words != if active_writable { 6 } else { 5 } {
+                let expected_payload = if mode == BINARY_WINDOW_TEMP_INLINE {
+                    fresh_inline_writer_words(bit_len)
+                        .and_then(|words| words.checked_sub(1))
+                        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?
+                } else if active_writable {
+                    6
+                } else {
+                    5
+                };
+                if payload_words != expected_payload {
                     return Err(DescriptorPayloadRejection::BinaryWindow(
                         BinaryWindowPayloadRejection::WrongPayloadWords,
                     )
@@ -12379,17 +12419,17 @@ impl RegionSetOwner {
         Ok(())
     }
 
-    /// Retire the temporary semantic charge after the real inline result commits.
-    /// The request-qualified construction holder retains this exact writer until
-    /// the caller completes publication; refusal leaves its mode and stock intact.
+    /// Convert the finalized fresh writer to its inline result in the same
+    /// admitted Direct extent. The rooted writer retains its original address,
+    /// placement and generation. Its now-unreferenced support lease remains
+    /// under ordinary RegionSet custody until collection.
     #[doc(hidden)]
-    pub fn retire_fresh_inline_writer_semantic(
+    pub fn finalize_fresh_inline_writer_in_place(
         &mut self,
         writer: ExecutionWord,
-        result: ExecutionWord,
     ) -> Result<(), RegionSetTermProjectionRejection> {
         let invalid = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
-        let (space, index, delta) = {
+        let (space, index, extent, bytes, byte_len) = {
             let source = LiveB5Source::open(self).map_err(|_| invalid())?;
             let DecodedExecutionWord::Direct(reference) = writer.decode().map_err(|_| invalid())?
             else {
@@ -12426,83 +12466,29 @@ impl RegionSetOwner {
             {
                 return Err(invalid());
             }
-            let DecodedExecutionWord::Direct(result_reference) =
-                result.decode().map_err(|_| invalid())?
-            else {
-                return Err(invalid());
-            };
-            let (result_space, result_index, result_kind) = source
-                .direct_coordinate(result_reference, RelocationWordLocation::Root(1))
-                .map_err(|_| invalid())?;
-            if result_kind != DirectKind::Boxed
-                || source
-                    .word(result_space, result_index + 1)
-                    .map_err(|_| invalid())?
-                    .raw()
-                    != BINARY_WINDOW_INLINE
-            {
-                return Err(invalid());
-            }
-            let ObjectStorageControl::Header(result_header) = source
-                .word(result_space, result_index)
-                .map_err(|_| invalid())?
-                .decode_control()
-                .map_err(|_| invalid())?
-            else {
-                return Err(invalid());
-            };
-            let result_window = source
-                .validate_binary_window(result_space, result_index, result_header)
-                .map_err(|_| invalid())?;
-            if result_window.bit_len != window.bit_len || result_window.lease.is_some() {
-                return Err(invalid());
-            }
             let byte_len = usize::try_from(window.bit_len.div_ceil(8)).map_err(|_| invalid())?;
             let original = descriptor.owner.accessible_bytes();
-            if original.len() != byte_len {
+            if byte_len > 64 || original.len() != byte_len {
                 return Err(invalid());
             }
-            for (offset, byte) in original.iter().copied().enumerate() {
-                let word = source
-                    .word(result_space, result_index + 3 + offset / BEAM_WORD_BYTES)
-                    .map_err(|_| invalid())?
-                    .raw();
-                if ((word >> (56 - (offset % BEAM_WORD_BYTES) * 8)) as u8) != byte {
-                    return Err(invalid());
-                }
-            }
-            let words = usize::try_from(window.bit_len.div_ceil(64))
-                .ok()
-                .and_then(|n| n.checked_add(2))
-                .ok_or_else(invalid)?;
-            let age = match space {
-                DirectSpace::Old => HeapObjectAge::Old,
-                DirectSpace::Young if index < source.descriptor.young_survivor_words => {
-                    HeapObjectAge::Survivor
-                }
-                DirectSpace::Young => HeapObjectAge::Fresh,
-            };
-            let mut delta = RegionSetHeapWordObservation::default();
-            delta
-                .include_cold(
-                    age,
-                    source
-                        .start_metadata(space, index)
-                        .map_err(|_| invalid())?
-                        .placement,
-                    words,
-                )
-                .map_err(|_| invalid())?;
-            (space, index, delta)
+            let extent = fresh_inline_writer_words(window.bit_len).ok_or_else(invalid)?;
+            let mut bytes = [0u8; 64];
+            bytes[..byte_len].copy_from_slice(original);
+            (space, index, extent, bytes, byte_len)
         };
         let core = self.core.as_deref_mut().ok_or_else(invalid)?;
-        let stock = core
-            .heap_word_stock
-            .checked_difference(delta)
-            .map_err(|_| invalid())?;
-        core.direct_mut(space).words[index + 1] =
-            ObjectStorageWord::from_raw(BINARY_WINDOW_RETIRED_TEMP_INLINE);
-        core.heap_word_stock = stock;
+        let direct = core.direct_mut(space);
+        // All bounds and start tags were checked above. No allocation or
+        // fallible operation occurs after the first control write.
+        direct.words[index + 1] = ObjectStorageWord::from_raw(BINARY_WINDOW_PADDED_INLINE);
+        for word_offset in 3..extent {
+            let byte_offset = (word_offset - 3) * BEAM_WORD_BYTES;
+            let mut chunk = [0u8; BEAM_WORD_BYTES];
+            let count = byte_len.saturating_sub(byte_offset).min(BEAM_WORD_BYTES);
+            chunk[..count].copy_from_slice(&bytes[byte_offset..byte_offset + count]);
+            direct.words[index + word_offset] =
+                ObjectStorageWord::from_raw(u64::from_be_bytes(chunk));
+        }
         Ok(())
     }
 
@@ -13702,9 +13688,17 @@ impl RegionSetOwner {
                         let reference =
                             ExecutionWord::external(ExternalKind::Boxed, one_based_slot, 0)
                                 .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-                        let mut words = Vec::with_capacity(if active_epoch == 0 { 6 } else { 7 });
+                        let extent = if temporary_inline {
+                            fresh_inline_writer_words(bit_len)
+                                .ok_or(RegionSetTermBuildRejection::Capacity)?
+                        } else if active_epoch == 0 {
+                            6
+                        } else {
+                            7
+                        };
+                        let mut words = Vec::with_capacity(extent);
                         words.push(
-                            ObjectStorageWord::header(kind, if active_epoch == 0 { 5 } else { 6 })
+                            ObjectStorageWord::header(kind, (extent - 1) as u64)
                                 .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                         );
                         words.push(ObjectStorageWord::from_raw(if match_backing {
@@ -13725,6 +13719,7 @@ impl RegionSetOwner {
                         words.push(ObjectStorageWord::from_raw(
                             DescriptorSlotGeneration::INITIAL.get(),
                         ));
+                        words.resize(extent, ObjectStorageWord::from_raw(0));
                         for (word_offset, word) in words.into_iter().enumerate() {
                             write_relocated_direct_word(
                                 &mut draft,
@@ -18368,9 +18363,16 @@ fn initialize_term_build_nodes(
                     let reference = ExecutionWord::external(ExternalKind::Boxed, one_based_slot, 0)
                         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
                     let mut words = [ObjectStorageWord::uninitialized(); 7];
-                    words[0] =
-                        ObjectStorageWord::header(kind, if active_epoch == 0 { 5 } else { 6 })
-                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    let extent = if temporary_inline {
+                        fresh_inline_writer_words(bit_len)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?
+                    } else if active_epoch == 0 {
+                        6
+                    } else {
+                        7
+                    };
+                    words[0] = ObjectStorageWord::header(kind, (extent - 1) as u64)
+                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
                     words[1] = ObjectStorageWord::from_raw(if match_backing {
                         BINARY_WINDOW_MATCH_BACKING
                     } else if temporary_inline {
@@ -18399,6 +18401,18 @@ fn initialize_term_build_nodes(
                                 .checked_add(word_offset)
                                 .ok_or(RegionSetTermBuildRejection::Capacity)?,
                             word,
+                            faults,
+                        )
+                        .map_err(map_term_build_relocation_rejection)?;
+                    }
+                    for word_offset in reference_offset + 2..extent {
+                        write_relocated_direct_word(
+                            draft,
+                            DirectSpace::Young,
+                            destination_index
+                                .checked_add(word_offset)
+                                .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                            ObjectStorageWord::from_raw(0),
                             faults,
                         )
                         .map_err(map_term_build_relocation_rejection)?;

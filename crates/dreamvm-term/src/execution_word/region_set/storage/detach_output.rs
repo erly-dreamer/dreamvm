@@ -1130,10 +1130,12 @@ fn direct_binary_word(
             if word == 0 {
                 FragmentStorageWord::from_region_set_header(
                     kind,
-                    u64::try_from(node.source_span - 1)
+                    u64::try_from(node.fragment_span - 1)
                         .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
                 )
                 .map_err(RegionSetFragmentDetachRejection::Word)
+            } else if word == 1 {
+                Ok(scalar(BINARY_WINDOW_INLINE))
             } else {
                 source
                     .word(
