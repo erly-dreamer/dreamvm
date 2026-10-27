@@ -451,7 +451,6 @@ impl RegionSetOwner {
             if let Some(generation) = update.binary_generation {
                 match &mut source.cold[update.slot].record {
                     ColdRecord::BinaryLease(record) => record.generation = generation,
-                    ColdRecord::Hamt(record) => record.generation = generation,
                     _ => panic!("binary generation updates retain a binary-bearing record"),
                 }
             }
@@ -1925,7 +1924,6 @@ impl RegionSetOwner {
                 (ColdRecord::BinaryLease(record), Some(generation)) => {
                     record.generation != generation
                 }
-                (ColdRecord::Hamt(record), Some(generation)) => record.generation != generation,
                 (_, None) => false,
                 _ => unreachable!("binary generation updates retain a binary-bearing record"),
             };
