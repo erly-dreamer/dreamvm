@@ -4368,8 +4368,6 @@ pub struct PreparedMapUpdatePointReceipt {
     route: PreparedMapUpdatePointRoute,
     base_candidate_count: usize,
     base_depth: usize,
-    overlay_candidate_count: usize,
-    overlay_depth: usize,
     flat_promotion: Option<PreparedMapUpdateFlatPromotion>,
 }
 

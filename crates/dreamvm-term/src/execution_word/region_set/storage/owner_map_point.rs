@@ -779,8 +779,6 @@ impl RegionSetOwner {
                 route,
                 base_candidate_count: 0,
                 base_depth: 0,
-                overlay_candidate_count: 0,
-                overlay_depth: 0,
                 flat_promotion: None,
             });
         }
@@ -855,8 +853,6 @@ impl RegionSetOwner {
                 route,
                 base_candidate_count: direct_route.candidate_count(),
                 base_depth: direct_route.route_depth,
-                overlay_candidate_count: 0,
-                overlay_depth: 0,
                 flat_promotion: None,
             });
         }
@@ -907,8 +903,6 @@ impl RegionSetOwner {
                 route,
                 base_candidate_count: pair_count,
                 base_depth: 0,
-                overlay_candidate_count: 0,
-                overlay_depth: 0,
                 flat_promotion: None,
             });
         }
