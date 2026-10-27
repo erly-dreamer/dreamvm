@@ -301,6 +301,14 @@ compound roles select TERM's completed occurrence subtotals. The observation
 moves out beside the finished owned cohort, so trace preparation and publication
 retry can retain it without retaining a heap loan or an Area admission.
 
+Immutable selected-send payload and label preparation uses the same detach
+engine with no resident coordinates. Its paid prefix preserves inline roles,
+canonical reference sizes and original ordering. Owning replacement retains
+only eligible literal origins. Original inputs and replaced observations stay
+in typed custody until postlease cancellation. An allocation-failed traversal
+is not resumable: recovery returns the original paid roles and an invalidated
+observation, and the next turn starts a fresh bounded preparation.
+
 The cohort form uses one move-only detach session from shallow root validation
 through source discovery, literal planning, output word and field writes,
 structural validation, backing and manifest preparation, and final cohort

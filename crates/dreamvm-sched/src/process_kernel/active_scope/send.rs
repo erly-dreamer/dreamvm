@@ -5402,6 +5402,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         self.context.commit_selected_message_with_pending_monitor(
                             delivery,
                             pending_monitor,
+                            alias.is_some() || priority,
                             || match observation.try_admit_literal_areas() {
                                 Ok(claims) => Some(claims),
                                 Err(failure) => {

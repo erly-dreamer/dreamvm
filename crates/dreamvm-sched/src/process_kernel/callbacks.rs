@@ -2394,6 +2394,7 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         prepared: crate::resident_store::PreparedPendingResident,
         batch: dreamvm_process::PreparedOwnerLocalArrivalBatch,
         storage: &mut Option<dreamvm_process::PreparedOwnerLocalArrivalStorage>,
+        force_fragment: bool,
         publish: impl FnOnce() -> Option<G>,
         accepted: &mut Option<dreamvm_process::InboxMessageDataMode>,
     ) -> std::thread::Result<dreamvm_process::OwnerLocalArrivalCommit> {
@@ -2404,6 +2405,7 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
                     process.commit_selected_owner_local_message_with(
                         batch.take().expect("one exact local message"),
                         storage,
+                        force_fragment,
                         publish,
                         accepted,
                     )
@@ -2648,6 +2650,7 @@ impl ResidentCallbackContext<'_, '_> {
         &mut self,
         delivery: dreamvm_process::PreparedResidentSignalDelivery,
         reference: Option<DreamRef>,
+        force_fragment: bool,
         publish: impl FnOnce() -> Option<G>,
         accepted: &mut Option<dreamvm_process::InboxMessageDataMode>,
     ) -> std::thread::Result<Result<bool, dreamvm_process::PreparedResidentSignalDelivery>> {
@@ -2657,7 +2660,11 @@ impl ResidentCallbackContext<'_, '_> {
             )
         } else {
             dreamvm_process::commit_selected_resident_message_delivery_with(
-                self, delivery, publish, accepted,
+                self,
+                delivery,
+                force_fragment,
+                publish,
+                accepted,
             )
         };
         if accepted.is_some()

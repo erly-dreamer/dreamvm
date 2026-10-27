@@ -696,7 +696,7 @@ pub(super) struct ResidentSignalPublicationCredit {
     after_signal_count: usize,
     pub(super) final_state: InboxPublicationSnapshot,
     pub(super) literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
-    pub(super) accepted_fragment_mode: Option<InboxMessageDataMode>,
+    pub(super) accepted_placement: Option<SelectedMessagePlacement>,
 }
 
 #[derive(Debug)]
@@ -797,7 +797,7 @@ pub(super) struct ResidentInboxPublicationCredit {
     pub(super) after_counts: u64,
     pub(super) final_state: InboxPublicationSnapshot,
     pub(super) data_mode: InboxMessageDataMode,
-    pub(super) accepted_fragment_mode: Option<InboxMessageDataMode>,
+    pub(super) accepted_placement: Option<SelectedMessagePlacement>,
     pub(super) priority_marker_scan: Option<InboxPriorityMessageMarkerScan>,
     pub(super) literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody,
 }
@@ -1190,6 +1190,16 @@ pub enum PrevalidatedResidentStagedPublication {
 }
 
 impl PrevalidatedResidentStagedPublication {
+    /// Mailbox mode captured by the original message admission.
+    /// Later mode changes do not change this message's heap-fit policy.
+    #[doc(hidden)]
+    pub fn message_data_mode(&self) -> Option<InboxMessageDataMode> {
+        match self {
+            Self::Message(publication) => Some(publication.credit.data_mode),
+            _ => None,
+        }
+    }
+
     /// Whether consuming this front may commit priority-message marker work.
     #[doc(hidden)]
     pub fn requires_priority_marker_count_storage(&self) -> bool {
@@ -1310,7 +1320,7 @@ pub(super) fn restore_prevalidated_message(
     priority: bool,
     from: dreamvm_resources::SelectedMessageFrom,
 ) -> ResidentStagedMessage {
-    let accepted_fragment_mode = credit.accepted_fragment_mode;
+    let accepted_placement = credit.accepted_placement;
     drop(credit);
     let token = match token {
         ResidentInboxMsgToken::Undefined => ResidentStagedSeqTrace::Preserve,
@@ -1325,7 +1335,7 @@ pub(super) fn restore_prevalidated_message(
         token,
         priority,
         from,
-        accepted_fragment_mode,
+        accepted_placement,
     }
 }
 
@@ -1334,12 +1344,12 @@ pub(super) fn restore_prevalidated_signal(
     roots: Option<ResidentSignalOwnedRoots>,
     target: PreparedSignalTarget,
 ) -> ResidentSignalPublicationRecipe {
-    let accepted_fragment_mode = credit.accepted_fragment_mode;
+    let accepted_placement = credit.accepted_placement;
     drop(credit);
     ResidentSignalPublicationRecipe {
         roots,
         kind: target.into_recipe_kind(),
-        accepted_fragment_mode,
+        accepted_placement,
     }
 }
 
@@ -1618,7 +1628,10 @@ impl PrevalidatedResidentInboxPublication {
             from,
             _thread_bound: _,
         } = self;
-        let incoming_message_allocation = if credit.accepted_fragment_mode.is_some() {
+        let incoming_message_allocation = if credit
+            .accepted_placement
+            .is_some_and(SelectedMessagePlacement::forces_fragment)
+        {
             Some(dreamvm_term::RegionSetIncomingMessageAllocation::new(0))
         } else {
             incoming_message_allocation
@@ -2142,7 +2155,10 @@ impl PrevalidatedResidentSignalPublication {
         ResidentInboxPublicationInstallFailure<InventoryError>,
     > {
         assert!(
-            self.credit.accepted_fragment_mode.is_none(),
+            !self
+                .credit
+                .accepted_placement
+                .is_some_and(SelectedMessagePlacement::forces_fragment),
             "selected aliases require their Fragment reservation"
         );
         self.install_for_scheduler_terminal_with_fragment_slot(heap, lease, atoms, admit, || Ok(()))
@@ -2187,7 +2203,9 @@ impl PrevalidatedResidentSignalPublication {
         if let Some(owned) = owned {
             let owned = match owned {
                 ResidentSignalOwnedRoots::Cohort(cohort)
-                    if credit.accepted_fragment_mode.is_some() =>
+                    if credit
+                        .accepted_placement
+                        .is_some_and(SelectedMessagePlacement::forces_fragment) =>
                 {
                     ResidentSignalOwnedRoots::Batch(cohort.into_exact_terms())
                 }
@@ -2254,7 +2272,10 @@ impl PrevalidatedResidentSignalPublication {
                 }
                 ResidentSignalOwnedRoots::Batch(roles) => {
                     let mut roles = Some(roles);
-                    let fast = if credit.accepted_fragment_mode.is_some() {
+                    let fast = if credit
+                        .accepted_placement
+                        .is_some_and(SelectedMessagePlacement::forces_fragment)
+                    {
                         Ok(Ok(None))
                     } else {
                         heap.try_install_nonmoving_owned_inbox_batch(
@@ -2314,7 +2335,10 @@ impl PrevalidatedResidentSignalPublication {
                             return Err(ResidentInboxPublicationInstallFailure::SignalPreparation);
                         }
                     };
-                            let installer = if credit.accepted_fragment_mode.is_some() {
+                            let installer = if credit
+                                .accepted_placement
+                                .is_some_and(SelectedMessagePlacement::forces_fragment)
+                            {
                                 installer.with_incoming_message_allocation(Some(
                                     dreamvm_term::RegionSetIncomingMessageAllocation::new(0),
                                 ))
@@ -2467,11 +2491,11 @@ impl PrevalidatedResidentSignalPublication {
             }
         }
         let mut signal = target.install(outputs);
-        if let Some(mode) = credit.accepted_fragment_mode {
+        if let Some(mode) = credit.accepted_placement {
             let Signal::AliasMsg { message_data, .. } = signal.as_mut() else {
                 unreachable!("selected signal placement belongs to an alias message");
             };
-            message_data.data_mode = mode;
+            message_data.data_mode = mode.mode();
             message_data.fragment_words = u32::try_from(fragment_words).unwrap_or(u32::MAX);
             message_data.fragment_span = fragment_span;
         }
@@ -3672,7 +3696,7 @@ impl Inbox {
             after_signal_count,
             final_state,
             literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
-            accepted_fragment_mode: None,
+            accepted_placement: None,
         })
     }
 
@@ -3707,7 +3731,7 @@ impl Inbox {
             after_counts: after.0,
             final_state,
             data_mode,
-            accepted_fragment_mode: None,
+            accepted_placement: None,
             priority_marker_scan: priority.then(|| self.prepare_priority_message_marker_scan()),
             literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
         })
@@ -4050,7 +4074,9 @@ impl Inbox {
             placeholder
         };
         let roots = message.root_count();
-        let data_mode = message.accepted_fragment_mode.unwrap_or(data_mode);
+        let data_mode = message
+            .accepted_placement
+            .map_or(data_mode, SelectedMessagePlacement::mode);
         let mut credit = match self.reserve_message_credit(message.priority, roots, data_mode) {
             Ok(credit) => credit,
             Err(MessageCreditReservationRejection::Reservation(rejection)) => {
@@ -4074,9 +4100,9 @@ impl Inbox {
             token,
             priority,
             from,
-            accepted_fragment_mode,
+            accepted_placement,
         } = message;
-        credit.accepted_fragment_mode = accepted_fragment_mode;
+        credit.accepted_placement = accepted_placement;
         let token = match token {
             ResidentStagedSeqTrace::Preserve => ResidentInboxMsgToken::Undefined,
             ResidentStagedSeqTrace::Reset => ResidentInboxMsgToken::Nil,
@@ -4336,7 +4362,7 @@ impl Inbox {
                 return Err(ResidentSignalPublicationPreparationError::CounterOverflow { recipe });
             }
         };
-        credit.accepted_fragment_mode = recipe.accepted_fragment_mode;
+        credit.accepted_placement = recipe.accepted_placement;
         recipe.retain_scalar_contract();
         let (roots, target) = recipe.into_prepared_signal();
         Ok(PreparedResidentSignalPublication {
@@ -4980,38 +5006,37 @@ mod routed_fragment_tests {
     use super::*;
 
     #[test]
-    fn routed_fragment_admission_survives_import_retry_and_mode_change() {
-        let mut inbox = Inbox::new();
-        let mut message = ResidentStagedMessage::try_from_selected_system_payload(
-            OwnedTerm::portable_small(7).unwrap(),
-            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
-        )
-        .unwrap();
-        message.accepted_fragment_mode = Some(InboxMessageDataMode::OnHeap);
-        let prepared = inbox
-            .prepare_resident_message_publication(
-                dreamvm_term::execution_word_proof().nil(),
-                message,
-                InboxMessageDataMode::OffHeap,
+    fn selected_placement_survives_import_retry_and_mode_change() {
+        for placement in [
+            SelectedMessagePlacement::OnHeapAuto,
+            SelectedMessagePlacement::OnHeapFragment,
+        ] {
+            let mut inbox = Inbox::new();
+            let mut message = ResidentStagedMessage::try_from_selected_system_payload(
+                OwnedTerm::portable_small(7).unwrap(),
+                dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
             )
             .unwrap();
-        assert_eq!(prepared.credit.data_mode, InboxMessageDataMode::OnHeap);
-        let retained = restore_prepared_message(prepared);
-        assert_eq!(
-            retained.accepted_fragment_mode,
-            Some(InboxMessageDataMode::OnHeap)
-        );
-        let retried = inbox
-            .prepare_resident_message_publication(
-                dreamvm_term::execution_word_proof().nil(),
-                retained,
-                InboxMessageDataMode::OffHeap,
-            )
-            .unwrap();
-        assert_eq!(retried.credit.data_mode, InboxMessageDataMode::OnHeap);
-        assert_eq!(
-            retried.credit.accepted_fragment_mode,
-            Some(InboxMessageDataMode::OnHeap)
-        );
+            message.accepted_placement = Some(placement);
+            let prepared = inbox
+                .prepare_resident_message_publication(
+                    dreamvm_term::execution_word_proof().nil(),
+                    message,
+                    InboxMessageDataMode::OffHeap,
+                )
+                .unwrap();
+            assert_eq!(prepared.credit.data_mode, InboxMessageDataMode::OnHeap);
+            let retained = restore_prepared_message(prepared);
+            assert_eq!(retained.accepted_placement, Some(placement));
+            let retried = inbox
+                .prepare_resident_message_publication(
+                    dreamvm_term::execution_word_proof().nil(),
+                    retained,
+                    InboxMessageDataMode::OffHeap,
+                )
+                .unwrap();
+            assert_eq!(retried.credit.data_mode, InboxMessageDataMode::OnHeap);
+            assert_eq!(retried.credit.accepted_placement, Some(placement));
+        }
     }
 }

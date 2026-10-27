@@ -262,8 +262,10 @@ An unrelated pending monitor does not disable copying to another target.
 Accepted publication is never replayed after peer restoration or sender
 settlement refuses. A selected local send retains its occurrence-expanded copy
 observation with the original sender payload until final admission. The actual
-accepted heap or Fragment placement selects the copy receipt; receiver mode is
-sampled at that admission. Trace copies do not alter the payload receipt.
+accepted heap or Fragment placement selects alternate-send overhead; ordinary
+PID/name fees depend only on the payload and preserve receiver heap fitting.
+Receiver mode is captured at admission and remains the allocation policy for
+that message even after a later mode change. Trace copies do not alter the payload receipt.
 Final literal claims live only through the nonyielding publication boundary,
 and a changed literal admission retains the source for owning preparation.
 

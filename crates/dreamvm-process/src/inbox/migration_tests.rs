@@ -1305,8 +1305,8 @@ fn selected_alias_fragment_refusal_retains_source_and_accepted_mode() {
         panic!("a refused Fragment slot retains the original alias source");
     };
     assert_eq!(
-        recipe.accepted_fragment_mode,
-        Some(InboxMessageDataMode::OnHeap)
+        recipe.accepted_placement,
+        Some(SelectedMessagePlacement::OnHeapFragment)
     );
     assert_eq!(inbox.signal_len(), 0);
     let prepared = inbox
@@ -1583,7 +1583,7 @@ fn message_postcommit(
                 after_counts,
                 final_state,
                 data_mode: InboxMessageDataMode::OnHeap,
-                accepted_fragment_mode: None,
+                accepted_placement: None,
                 priority_marker_scan,
                 literal_area_admissions: dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default(),
             },

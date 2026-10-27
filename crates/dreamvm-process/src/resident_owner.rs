@@ -167,6 +167,7 @@ pub trait ResidentOwner {
         prepared: Self::PreparedOwnerLocalArrival,
         batch: crate::PreparedOwnerLocalArrivalBatch,
         storage: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
+        force_fragment: bool,
         publish: impl FnOnce() -> Option<G>,
         accepted: &mut Option<crate::InboxMessageDataMode>,
     ) -> std::thread::Result<crate::OwnerLocalArrivalCommit>;

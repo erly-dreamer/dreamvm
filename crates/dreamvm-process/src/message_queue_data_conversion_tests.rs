@@ -193,6 +193,7 @@ fn selected_owner_local_arrival_receipt_follows_committed_mode() {
             .commit_selected_owner_local_message_with(
                 batch,
                 &mut storage,
+                false,
                 || Some(()),
                 &mut accepted,
             )

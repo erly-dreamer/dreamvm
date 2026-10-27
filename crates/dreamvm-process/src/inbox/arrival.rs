@@ -1216,11 +1216,20 @@ pub enum OwnerLocalArrivalCommit {
 }
 
 impl PreparedOwnerLocalArrivalBatch {
-    pub(crate) fn set_selected_fragment_mode(&mut self, mode: InboxMessageDataMode) {
+    pub(crate) fn set_selected_message_placement(
+        &mut self,
+        mode: InboxMessageDataMode,
+        force_fragment: bool,
+    ) {
         for entry in self.batch.iter_mut() {
             match entry {
                 StagedEntry::ResidentMessage(message) => {
-                    assert!(message.accepted_fragment_mode.replace(mode).is_none());
+                    assert!(
+                        message
+                            .accepted_placement
+                            .replace(SelectedMessagePlacement::new(mode, force_fragment))
+                            .is_none()
+                    );
                     return;
                 }
                 StagedEntry::Signal(signal) => {
@@ -2253,12 +2262,13 @@ pub struct PreparedResidentEntryCommit<'producer> {
 }
 
 impl PreparedResidentEntryCommit<'_> {
-    /// Publish one routed user message with its committed Fragment placement.
+    /// Publish a routed message with its accepted mode and placement choice.
     /// The exact route's mode is read while this admission retains the ingress guard.
     #[doc(hidden)]
-    pub fn commit_routed_fragment(
+    pub fn commit_selected_message(
         mut self,
         route: &crate::ResolvedPidRoute,
+        force_fragment: bool,
         accepted: &mut Option<InboxMessageDataMode>,
     ) -> (Option<ArrivalWakeClaim>, InboxMessageDataMode) {
         assert!(
@@ -2278,7 +2288,12 @@ impl PreparedResidentEntryCommit<'_> {
                 _ => None,
             })
             .expect("a routed user message retains its original entry");
-        assert!(message.accepted_fragment_mode.replace(mode).is_none());
+        assert!(
+            message
+                .accepted_placement
+                .replace(SelectedMessagePlacement::new(mode, force_fragment))
+                .is_none()
+        );
         (self.commit_inner(Some((accepted, mode))), mode)
     }
     /// Recover the original user message before arrival publication.
@@ -2601,7 +2616,7 @@ impl GuardedResidentStagedFront<'_> {
 
     pub(crate) fn owned_message_purpose(
         &self,
-    ) -> Option<(bool, bool, Option<InboxMessageDataMode>)> {
+    ) -> Option<(bool, bool, Option<SelectedMessagePlacement>)> {
         let Some(StagedEntry::ResidentMessage(message)) = self.entry.as_ref() else {
             return None;
         };
@@ -2612,7 +2627,7 @@ impl GuardedResidentStagedFront<'_> {
         .then_some((
             message.priority,
             matches!(message.token, ResidentStagedSeqTrace::Live(_)),
-            message.accepted_fragment_mode,
+            message.accepted_placement,
         ))
     }
 
@@ -3928,7 +3943,7 @@ impl Inbox {
                     token: ResidentStagedSeqTrace::Reset,
                     priority,
                     from,
-                    accepted_fragment_mode: None,
+                    accepted_placement: None,
                 })),
                 batch,
                 owner_local_storage: None,
@@ -3957,7 +3972,7 @@ impl Inbox {
             token: ResidentStagedSeqTrace::Reset,
             priority,
             from,
-            accepted_fragment_mode: None,
+            accepted_placement: None,
         });
         // The fresh capacity-one batch cannot reject this push. Keep even an
         // impossible stale-census refusal before publishing the receiver slot;

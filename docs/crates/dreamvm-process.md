@@ -154,8 +154,10 @@ publication cell before the PID becomes visible. That cell remains the mode
 authority through resident movement and generation-claim withdrawal. Ingress
 installation and mode changes serialize on the cell, followed by the staged
 queue lock when an ingress exists. A selected detached send retains its
-accepted mode and Fragment decision through installation, including a fenced
-deferred build or an alias signal. Receiver import transfers the actual
+accepted mode through installation. Ordinary PID and name sends keep on-heap
+fit available; alternate alias and priority sends retain their committed
+Fragment decision. A fenced deferred build preserves the same choice rather
+than consulting a newer mode. Receiver import transfers the actual
 Fragment span and literal admissions to the original mailbox publication.
 
 An on-heap to off-heap change publishes one ordered conversion control. With

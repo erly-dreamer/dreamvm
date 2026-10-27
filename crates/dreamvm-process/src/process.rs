@@ -4332,7 +4332,7 @@ impl DeferredMonitorFlushRetirement {
 #[doc(hidden)]
 pub struct DeferredMessageEntry {
     builder: Box<dyn DeferredMessageBuilder>,
-    accepted_fragment_mode: Option<crate::InboxMessageDataMode>,
+    accepted_placement: Option<crate::inbox::SelectedMessagePlacement>,
     receive_trace: Option<DeferredReceiveTracePurpose>,
     monitor_flush: Option<DeferredMonitorMessagePurpose>,
     /// Offset of the resident payload within this builder's root sequence.
@@ -4346,7 +4346,7 @@ impl DeferredMessageEntry {
     fn new(builder: Box<dyn DeferredMessageBuilder>) -> Self {
         Self {
             builder,
-            accepted_fragment_mode: None,
+            accepted_placement: None,
             receive_trace: None,
             monitor_flush: None,
             resident_payload_root_offset: None,
@@ -4358,10 +4358,12 @@ impl DeferredMessageEntry {
         self.builder.owned_inputs()
     }
 
-    /// The selected send's placement decision, retained across a fenced import.
+    /// The fixed Fragment mode, if this selected send forbids receiver auto-fit.
     #[doc(hidden)]
     pub fn accepted_fragment_mode(&self) -> Option<crate::InboxMessageDataMode> {
-        self.accepted_fragment_mode
+        self.accepted_placement
+            .filter(|placement| placement.forces_fragment())
+            .map(crate::inbox::SelectedMessagePlacement::mode)
     }
 
     fn prepare_selected(
@@ -6361,7 +6363,7 @@ impl Process {
         self.commit_owner_local_arrival_prepared_with_inbox(batch, prepared, |_| publish())
     }
 
-    /// Commit one selected local message and its accepted Fragment mode.
+    /// Commit one selected local message with its accepted mode and placement.
     /// An installed ingress refuses this local route before source publication.
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
@@ -6369,6 +6371,7 @@ impl Process {
         &mut self,
         mut batch: crate::PreparedOwnerLocalArrivalBatch,
         prepared: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
+        force_fragment: bool,
         publish: impl FnOnce() -> Option<G>,
         accepted: &mut Option<crate::InboxMessageDataMode>,
     ) -> Result<bool, crate::PreparedOwnerLocalArrivalBatch> {
@@ -6398,7 +6401,7 @@ impl Process {
                 return Err(batch);
             };
             let mode = crate::InboxMessageDataMode::from_off_heap(off_heap);
-            batch.set_selected_fragment_mode(mode);
+            batch.set_selected_message_placement(mode, force_fragment);
             let new_owner = self.arrival_owner.is_none();
             if new_owner {
                 self.arrival_owner = Some(crate::ArrivalOwnerClaim::new_owner_local_empty(
@@ -8235,8 +8238,7 @@ impl Process {
         mut front: crate::GuardedResidentStagedFront<'drain>,
         routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
     ) -> Result<(), crate::GuardedResidentStagedFront<'drain>> {
-        let Some((priority, has_trace_label, accepted_fragment_mode)) =
-            front.owned_message_purpose()
+        let Some((priority, has_trace_label, accepted_placement)) = front.owned_message_purpose()
         else {
             return Err(front);
         };
@@ -8256,15 +8258,19 @@ impl Process {
         };
         let mut builder = Box::new(DeferredSignalMessageBuilder {
             recipe: DeferredMessageRecipe::Message,
-            selected_send: accepted_fragment_mode.is_some(),
+            selected_send: accepted_placement.is_some(),
             roots: DeferredSignalMessageRoots::Owned {
                 roles: Vec::new(),
                 has_trace_label,
             },
         });
-        let data_mode = accepted_fragment_mode.unwrap_or_else(|| {
-            crate::InboxMessageDataMode::from_off_heap(self.effective_message_queue_data_off_heap())
-        });
+        let data_mode = accepted_placement
+            .map(crate::inbox::SelectedMessagePlacement::mode)
+            .unwrap_or_else(|| {
+                crate::InboxMessageDataMode::from_off_heap(
+                    self.effective_message_queue_data_off_heap(),
+                )
+            });
         let Ok(publication) = self
             .inbox
             .prepare_deferred_owned_arrival(id, priority, data_mode)
@@ -8292,7 +8298,7 @@ impl Process {
                     id,
                     DeferredMessageEntry {
                         builder,
-                        accepted_fragment_mode,
+                        accepted_placement,
                         receive_trace: trace,
                         monitor_flush: None,
                         resident_payload_root_offset: None,
@@ -8667,7 +8673,9 @@ impl Process {
             .and_then(|rare| rare.resident_signal_fold.as_ref())
             .filter(|holder| holder.request == request)
             .and_then(|holder| match &holder.signal {
-                ResidentSignalFoldSource::Staged(recipe) => recipe.accepted_fragment_mode,
+                ResidentSignalFoldSource::Staged(recipe) => recipe
+                    .accepted_placement
+                    .map(crate::inbox::SelectedMessagePlacement::mode),
                 ResidentSignalFoldSource::Resident(_) => None,
             })
             .unwrap_or_else(|| {
@@ -8886,7 +8894,7 @@ impl Process {
                     id,
                     DeferredMessageEntry {
                         builder,
-                        accepted_fragment_mode: None,
+                        accepted_placement: None,
                         receive_trace: trace,
                         monitor_flush,
                         resident_payload_root_offset,
@@ -8921,12 +8929,12 @@ impl Process {
             return Err(());
         };
         recipe.normalize_fold_roles()?;
-        let accepted_fragment_mode = recipe.accepted_fragment_mode;
+        let accepted_placement = recipe.accepted_placement;
         let has_trace_label = recipe.deferred_message_root_count() == 2;
         let monitor_flush = DeferredMonitorMessagePurpose::from_snapshot(&snapshot);
         // Allocate the sole builder before withdrawing any source or relationship.
         let mut builder = Box::new(DeferredSignalMessageBuilder {
-            selected_send: accepted_fragment_mode.is_some(),
+            selected_send: accepted_placement.is_some(),
             recipe: DeferredMessageRecipe::Signal(snapshot),
             roots: DeferredSignalMessageRoots::Owned {
                 roles: Vec::new(),
@@ -8970,7 +8978,7 @@ impl Process {
                     id,
                     DeferredMessageEntry {
                         builder,
-                        accepted_fragment_mode,
+                        accepted_placement,
                         receive_trace: trace,
                         monitor_flush,
                         resident_payload_root_offset: None,

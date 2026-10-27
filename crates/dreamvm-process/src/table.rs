@@ -8674,6 +8674,7 @@ pub fn commit_prepared_resident_message_delivery_with(
     commit_prepared_resident_message_delivery_inner(
         owner,
         delivery,
+        false,
         || publish().then_some(()),
         None,
     )
@@ -8685,15 +8686,23 @@ pub fn commit_prepared_resident_message_delivery_with(
 pub fn commit_selected_resident_message_delivery_with<G>(
     owner: &mut impl ResidentOwner,
     delivery: PreparedResidentSignalDelivery,
+    force_fragment: bool,
     publish: impl FnOnce() -> Option<G>,
     accepted_mode: &mut Option<crate::InboxMessageDataMode>,
 ) -> std::thread::Result<Result<bool, PreparedResidentSignalDelivery>> {
-    commit_prepared_resident_message_delivery_inner(owner, delivery, publish, Some(accepted_mode))
+    commit_prepared_resident_message_delivery_inner(
+        owner,
+        delivery,
+        force_fragment,
+        publish,
+        Some(accepted_mode),
+    )
 }
 
 fn commit_prepared_resident_message_delivery_inner<G>(
     owner: &mut impl ResidentOwner,
     delivery: PreparedResidentSignalDelivery,
+    force_fragment: bool,
     publish: impl FnOnce() -> Option<G>,
     accepted_mode: Option<&mut Option<crate::InboxMessageDataMode>>,
 ) -> std::thread::Result<Result<bool, PreparedResidentSignalDelivery>> {
@@ -8734,6 +8743,7 @@ fn commit_prepared_resident_message_delivery_inner<G>(
                     prepared,
                     batch,
                     &mut storage,
+                    force_fragment,
                     publish,
                     accepted,
                 ),
@@ -8803,7 +8813,11 @@ fn commit_prepared_resident_message_delivery_inner<G>(
                 )));
             };
             let claim = match accepted_mode {
-                Some(accepted) => commit.commit_routed_fragment(&route, accepted).0,
+                Some(accepted) => {
+                    commit
+                        .commit_selected_message(&route, force_fragment, accepted)
+                        .0
+                }
                 None => commit.commit(),
             };
             qualify_selected_local_arrival(owner, route, action, storage, claim)?;
@@ -8891,7 +8905,11 @@ fn commit_prepared_resident_message_delivery_inner<G>(
                 )));
             };
             let claim = match accepted_mode {
-                Some(accepted) => commit.commit_routed_fragment(&route, accepted).0,
+                Some(accepted) => {
+                    commit
+                        .commit_selected_message(&route, force_fragment, accepted)
+                        .0
+                }
                 None => commit.commit(),
             };
             if let Some(notice_entry) =
@@ -9075,6 +9093,7 @@ fn commit_prepared_signal_delivery_inner<O: ResidentOwner, G>(
                         prepared,
                         batch,
                         &mut storage,
+                        true,
                         || match final_admission.as_mut() {
                             Some(admit) => admit(),
                             None => unreachable!("selected alias retains final admission"),
@@ -13816,13 +13835,20 @@ impl crate::ResidentOwner for ProcessTable {
         target: Pid,
         batch: crate::PreparedOwnerLocalArrivalBatch,
         storage: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
+        force_fragment: bool,
         publish: impl FnOnce() -> Option<G>,
         accepted: &mut Option<crate::InboxMessageDataMode>,
     ) -> std::thread::Result<crate::OwnerLocalArrivalCommit> {
         let Some(process) = self.get_mut(&target) else {
             return Ok(crate::OwnerLocalArrivalCommit::Rejected(batch));
         };
-        match process.commit_selected_owner_local_message_with(batch, storage, publish, accepted) {
+        match process.commit_selected_owner_local_message_with(
+            batch,
+            storage,
+            force_fragment,
+            publish,
+            accepted,
+        ) {
             Ok(_) => {
                 if process.wake_eligible() {
                     process.status = ProcessStatus::Runnable;

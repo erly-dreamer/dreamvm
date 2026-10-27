@@ -180,6 +180,35 @@ impl InboxMessageDataMode {
     }
 }
 
+/// Admission-time mode and the placement required by the sender's copy fee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectedMessagePlacement {
+    OnHeapAuto,
+    OnHeapFragment,
+    OffHeapFragment,
+}
+
+impl SelectedMessagePlacement {
+    pub(crate) fn new(mode: InboxMessageDataMode, force_fragment: bool) -> Self {
+        match (mode, force_fragment) {
+            (InboxMessageDataMode::OnHeap, false) => Self::OnHeapAuto,
+            (InboxMessageDataMode::OnHeap, true) => Self::OnHeapFragment,
+            (InboxMessageDataMode::OffHeap, _) => Self::OffHeapFragment,
+        }
+    }
+
+    pub(crate) fn mode(self) -> InboxMessageDataMode {
+        match self {
+            Self::OnHeapAuto | Self::OnHeapFragment => InboxMessageDataMode::OnHeap,
+            Self::OffHeapFragment => InboxMessageDataMode::OffHeap,
+        }
+    }
+
+    pub(crate) fn forces_fragment(self) -> bool {
+        !matches!(self, Self::OnHeapAuto)
+    }
+}
+
 /// Mutable per-message metadata borrowed during the complete Inbox root pass.
 #[doc(hidden)]
 pub enum InboxLiteralMessageCarrier<'roots> {
@@ -799,7 +828,7 @@ impl ResidentOwnedSendPayload {
             metadata
         });
         ResidentSignalPublicationRecipe {
-            accepted_fragment_mode: None,
+            accepted_placement: None,
             roots: (!roots.is_empty()).then_some(ResidentSignalOwnedRoots::Batch(roots)),
             kind: ResidentSignalRecipeKind::Exit {
                 from,
@@ -835,7 +864,7 @@ impl ResidentOwnedSendPayload {
             }
         };
         ResidentSignalPublicationRecipe {
-            accepted_fragment_mode: None,
+            accepted_placement: None,
             roots: Some(ResidentSignalOwnedRoots::Batch(roots)),
             kind: ResidentSignalRecipeKind::AliasMessage {
                 alias,
@@ -1152,7 +1181,7 @@ pub struct ResidentStagedMessage {
     token: ResidentStagedSeqTrace,
     priority: bool,
     from: dreamvm_resources::SelectedMessageFrom,
-    accepted_fragment_mode: Option<InboxMessageDataMode>,
+    accepted_placement: Option<SelectedMessagePlacement>,
 }
 
 #[derive(Debug)]
@@ -1219,7 +1248,7 @@ impl ResidentStagedMessage {
             token: ResidentStagedSeqTrace::Preserve,
             priority: false,
             from,
-            accepted_fragment_mode: None,
+            accepted_placement: None,
         }
     }
 
@@ -1282,7 +1311,7 @@ impl ResidentStagedMessage {
             token,
             priority,
             from,
-            accepted_fragment_mode: None,
+            accepted_placement: None,
         })
     }
 

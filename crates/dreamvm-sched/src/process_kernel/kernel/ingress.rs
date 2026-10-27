@@ -701,12 +701,7 @@ impl ProcessKernel {
                                 }
                                 let publication = transaction.take_publication();
                                 let incoming_message_allocation =
-                                    matches!(&publication, PrevalidatedResidentStagedPublication::Message(_))
-                                        .then(|| heap_scope.incoming_message_allocation(
-                                            !resident.process().effective_message_queue_data_off_heap(),
-                                            task.interp.stack_words,
-                                        ))
-                                        .flatten();
+                                    publication.message_data_mode().and_then(|mode| heap_scope.incoming_message_allocation(!mode.is_off_heap(), task.interp.stack_words));
                                 let (x_extent, y_extent) =
                                     task.interp.suspended_execution_root_extents();
                                 let plan = RootCountPlan::running(
@@ -941,12 +936,7 @@ impl ProcessKernel {
                                     }
                                     let publication = transaction.take_publication();
                                     let incoming_message_allocation =
-                                        matches!(&publication, PrevalidatedResidentStagedPublication::Message(_))
-                                            .then(|| heap_scope.incoming_message_allocation(
-                                                !process.effective_message_queue_data_off_heap(),
-                                                0,
-                                            ))
-                                            .flatten();
+                                        publication.message_data_mode().and_then(|mode| heap_scope.incoming_message_allocation(!mode.is_off_heap(), 0));
                                     let plan = RootCountPlan::taskless(process);
                                     let authorities = TasklessResidentRootAuthorities {
                                         state: state.gc_root_authorities(),
@@ -1244,12 +1234,7 @@ impl ProcessKernel {
                                     }
                                     let publication = transaction.take_publication();
                                     let incoming_message_allocation =
-                                        matches!(&publication, PrevalidatedResidentStagedPublication::Message(_))
-                                            .then(|| heap_scope.incoming_message_allocation(
-                                                !process.effective_message_queue_data_off_heap(),
-                                                0,
-                                            ))
-                                            .flatten();
+                                        publication.message_data_mode().and_then(|mode| heap_scope.incoming_message_allocation(!mode.is_off_heap(), 0));
                                     let plan = RootCountPlan::rust_host(process);
                                     let authorities = RustHostResidentRootAuthorities {
                                         state: state.gc_root_authorities(),

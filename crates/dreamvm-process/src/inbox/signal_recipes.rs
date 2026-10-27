@@ -15,7 +15,7 @@ use super::*;
 pub struct ResidentSignalPublicationRecipe {
     pub(super) roots: Option<ResidentSignalOwnedRoots>,
     pub(super) kind: ResidentSignalRecipeKind,
-    pub(crate) accepted_fragment_mode: Option<InboxMessageDataMode>,
+    pub(crate) accepted_placement: Option<SelectedMessagePlacement>,
 }
 
 /// Owned roles retained by one staged resident signal.
@@ -600,7 +600,11 @@ impl ResidentSignalPublicationRecipe {
             self.kind,
             ResidentSignalRecipeKind::AliasMessage { .. }
         ));
-        assert!(self.accepted_fragment_mode.replace(mode).is_none());
+        assert!(
+            self.accepted_placement
+                .replace(SelectedMessagePlacement::new(mode, true))
+                .is_none()
+        );
     }
 
     /// Recover the exact detached reason at the selected fatal signal terminal.
@@ -882,7 +886,7 @@ impl ResidentSignalPublicationRecipe {
         Ok(Self {
             roots,
             kind,
-            accepted_fragment_mode: None,
+            accepted_placement: None,
         })
     }
 
@@ -1366,27 +1370,27 @@ impl ResidentSignalPublicationRecipe {
         let Self {
             roots,
             kind,
-            accepted_fragment_mode,
+            accepted_placement,
         } = self;
         if !matches!(kind, ResidentSignalRecipeKind::Down { tagged: true, .. }) {
             return Err(Self {
                 roots,
                 kind,
-                accepted_fragment_mode,
+                accepted_placement,
             });
         }
         let Some(ResidentSignalOwnedRoots::Batch(mut roots)) = roots else {
             return Err(Self {
                 roots,
                 kind,
-                accepted_fragment_mode,
+                accepted_placement,
             });
         };
         if roots.len() != 2 {
             return Err(Self {
                 roots: Some(ResidentSignalOwnedRoots::Batch(roots)),
                 kind,
-                accepted_fragment_mode,
+                accepted_placement,
             });
         }
         let reason = roots.pop().expect("a tagged DOWN retains its reason");
@@ -1570,7 +1574,7 @@ impl ResidentSignalPublicationRecipe {
         let Self {
             roots,
             kind,
-            accepted_fragment_mode: _,
+            accepted_placement: _,
         } = self;
         let storage = PreparedSignalTarget::storage();
         let target = match kind {
