@@ -16022,7 +16022,7 @@ mod suspended_signal_service_tests {
                             check_minor_before_full: true,
                         },
                     };
-                    assert!(!resident.pending_gc.as_ref().is_some_and(|seat| seat[0].is_some()));
+                    assert!(resident.pending_gc.as_ref().is_none_or(|seat| seat[0].is_none()));
                     let mut seat = resident.pending_gc
                         .take()
                         .unwrap_or_else(|| Box::new([None]));
