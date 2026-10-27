@@ -2766,7 +2766,7 @@ impl FragmentCopyPlan {
                             PreparedFragmentDescriptor::NativeRecord(record) => record
                                 .source_children
                                 .len()
-                                .checked_add(RECORD_INST_HEADER_WORDS - 1)
+                                .checked_add(RECORD_INST_HEADER_WORDS)
                                 .ok_or(FragmentHeapCopyRejection::Capacity)?,
                             _ => 0,
                         };

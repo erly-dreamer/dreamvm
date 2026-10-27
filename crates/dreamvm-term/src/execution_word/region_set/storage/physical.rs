@@ -118,12 +118,14 @@ impl ColdRecord {
                 }
             }
             Self::BinaryLease(record) if !record.borrowed_immutable => 3,
-            Self::BinaryLease(_)
-            | Self::MagicRef(_)
-            | Self::Resource(_)
-            | Self::LiteralArea(_)
-            | Self::MatchContext(_)
-            | Self::NativeRecord(_) => 0,
+            Self::MagicRef(_) | Self::Resource(_) => ERTS_MAGIC_REF_WORDS,
+            Self::MatchContext(_) => ERL_SUB_BITS_WORDS,
+            Self::NativeRecord(record) => record
+                .children
+                .len()
+                .checked_add(RECORD_INST_HEADER_WORDS)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
+            Self::BinaryLease(_) | Self::LiteralArea(_) => 0,
         })
     }
 

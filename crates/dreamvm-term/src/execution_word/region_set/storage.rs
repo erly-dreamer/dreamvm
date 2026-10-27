@@ -21317,10 +21317,14 @@ fn reachable_cold_heap_words(
                         descriptor
                             .children
                             .len()
-                            .checked_add(1)
+                            .checked_add(RECORD_INST_HEADER_WORDS)
                             .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
                     )
                 }
+                DescriptorRecordKind::ResidentMagicRef | DescriptorRecordKind::ResidentResource => {
+                    Some(ERTS_MAGIC_REF_WORDS)
+                }
+                DescriptorRecordKind::ResidentMatchContext => Some(ERL_SUB_BITS_WORDS),
                 // The opaque literal binding has no ordinary heap extent.
                 // Its Fragment receipt may outlive co-aging with a heap head.
                 DescriptorRecordKind::ResidentLiteralArea => None,
@@ -21331,7 +21335,7 @@ fn reachable_cold_heap_words(
                     descriptor.validate_process_ownership()?;
                     (!descriptor.borrowed_immutable).then_some(3)
                 }
-                _ => None,
+                DescriptorRecordKind::Vacant => None,
             };
             if let Some(count) = count {
                 cold.marked_heap_words
@@ -21371,9 +21375,7 @@ impl B5ReachabilityTotals {
     fn marked_geometry(self) -> Result<B5MarkedCollectionGeometry, B5RelocationRejection> {
         Ok(B5MarkedCollectionGeometry {
             marked_heap_words: self.marked_heap_words,
-            ordinary_heap_words: self
-                .marked_heap_words
-                .checked_difference(self.native_record_heap_words)?,
+            ordinary_heap_words: self.marked_heap_words,
             destination_young_words: self.destination_young_words,
         })
     }
