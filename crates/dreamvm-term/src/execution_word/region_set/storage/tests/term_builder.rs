@@ -5121,14 +5121,14 @@ fn gap_register_row_99_call_memory_allocation_quantities() {
     assert_eq!(ext_fun_plan.allocation_words, 0);
 
     // 4. Temporary writable binary from placeholder:
-    // <= 64 bytes -> 0 words
+    // Inline result: 2 words plus its rounded payload, charged at creation.
     let small_placeholder = OwnedBitstringBytes::try_from_vec(vec![0xaa; 16], 16 * 8).unwrap();
     let small_writable_plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let writer = builder.fresh_writable_from_placeholder(&small_placeholder)?;
         builder.select_result(writer)
     })
     .unwrap();
-    assert_eq!(small_writable_plan.allocation_words, 0);
+    assert_eq!(small_writable_plan.allocation_words, 4);
 
     // > 64 bytes -> 8 words
     let large_placeholder = OwnedBitstringBytes::try_from_vec(vec![0xbb; 70], 70 * 8).unwrap();

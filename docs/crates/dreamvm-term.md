@@ -533,12 +533,10 @@ this selected area release is accepted as complete.
 Ordinary alias-preserving imports capture joined Stores into Direct graphs,
 and message imports materialize them. Resident point updates and relocation
 operate on selected Direct and Area maps. Preserve bounded work, root refresh,
-aliases and refusal. Audit actual direct-field, NativeRecord, Fun and
-MatchContext grafts
-before removing conservative Old traversal. A barrier needs an actual admitted
-writer, not just a private signature. Resident retired-literal relocation retains its
-Major-then-Old purpose; unread Message copies keep separate Fragment placement
-and their successful prefix on refusal.
+aliases and refusal. Unread graft preparation requires a Fresh Fragment target;
+qualified Area bindings co-age with their target. Resident retired-literal
+relocation retains its Major-then-Old purpose; unread Message copies keep
+separate Fragment placement and their successful prefix on refusal.
 Resource and MagicRef original-area census counts each shell once, independent
 of payload identity and retained bytes; this leaf admission does not complete
 the persistent literal-area carrier/release cut. Exported-fun area admission
@@ -646,8 +644,8 @@ scopes do not certify complete VM memory-query coverage.
 ## Collection and remaining boundaries
 
 Minor collection preserves the source core and its existing Old direct and
-cold storage. It prepares root rewrites, Young survivors, Old-field patches,
-cold-field patches and slot updates before committing. When the Old direct
+cold storage. It prepares root rewrites, Young survivors and Young cold-slot
+updates before committing. When the Old direct
 buffer has zero capacity but Old cold records exist, a needed first direct Old
 reserve is prepared and installed in that same core. With nonzero Old capacity,
 the physical direct extent satisfies `old_len + young_len <= old_capacity`;
@@ -656,10 +654,11 @@ reserve when it fits and grows it geometrically at the existing replacement
 boundary when it does not. This storage reservation does not change semantic
 Minor/Major selection or heap debits.
 
-Minor still treats every occupied Old direct object and cold record as an
-implicit root and traces their children. Unreachable Old garbage and its
-semantic occupancy and binary-lease charges remain until a permitted Full or
-Hibernate collection reclaims them, so this is not young-only collection.
+The ordinary Minor trace stops at qualified Old objects without projecting
+their payloads. Unreachable Old garbage and its committed semantic occupancy
+and binary-lease charges remain until Full or Hibernate reclaims them. Exact
+arbitrary root-range and placement queries can require an Old graph trace for
+exclusive attribution; those marks do not drive Minor forwarding or retirement.
 Minor promotes prior young survivors while aging ordinary fresh allocations
 into young survivors. Exact retained off-heap Fragment receipts instead keep
 all their attached direct and cold allocations Fresh/Fragment, including
@@ -724,8 +723,9 @@ probe retains its existing indexed projection.
 
 Physical scaling work and unused preparation machinery belong to
 [term preparation and ownership](../plans/term-preparation-and-ownership.md).
-The physical Old-preserving Minor path is integrated, while young-only Minor,
-complete OTP geometry and whole-runtime performance recovery remain open.
+The Young-only Minor path retains exact generic attribution fallbacks. Complete
+OTP geometry, combined runtime qualification and whole-runtime performance
+recovery remain open.
 The
 [safe-owner comparison](../perf/runs/safe-region-owner-2026-10-21.md) records
 physical costs and qualification; it does not establish recovery of the

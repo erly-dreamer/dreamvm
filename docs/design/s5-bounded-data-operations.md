@@ -18,7 +18,9 @@ implementation stages. Eligible persistent-map bindings also have
 binding-owned literal areas, and point imports admit them. A `Fun` or
 `NativeRecord` anywhere in a persistent binding keeps that complete binding on
 the copied path. Complete persistent-value lifecycle and accounting, full
-semantic-stock family coverage and a later young-only Minor remain unfinished.
+semantic accounting and combined runtime qualification remain unfinished. The
+selected ordinary Minor path now traces Young data and stops at qualified Old
+coordinates; arbitrary exact attribution queries can still trace Old graphs.
 The unreachable resident weak literal-origin authority has been removed. The
 raw coallocated kernel is retired. Read the current [Term scope](../crates/dreamvm-term.md) and
 [recovery plan](../plans/otp-performance-gap-closure.md) before using dated
@@ -148,6 +150,9 @@ first (`B2TSize`, `:2023-2030`) and preallocates once
 
 ### 1.3 Collection
 
+This section records the earlier profile and collector shape. The current
+Minor path and its remaining qualification are described in Part D.
+
 B5 already has a separate old section with its own header-described capacity
 (`CanonicalDescriptor` `old_len`, `old_capacity`,
 `crates/dreamvm-term/src/execution_word/region_set/storage.rs:1866-1878`), a
@@ -235,9 +240,8 @@ the binary search family at its loop factor (`erl_bif_binary.c:1470-1535`).
   observable divergence comes from the policy arithmetic (1.3), not from a
   missing promotion.
 - **Minor preserves the existing Old backing.** It retains the Old direct
-  buffer and cold storage while preparing Young survivors and promotions.
-  Minor still traces Old objects and cold records conservatively; removing
-  that traversal remains part of the Young-only collection cut.
+  buffer and cold storage while preparing Young survivors and promotions. The
+  selected ordinary trace stops at qualified Old coordinates.
 - **Legacy immutable flat maps can exceed 32 pairs.** A retained Fragment can
   preserve a wide flat map even though current resident builders select direct
   Flat or HAMT nodes. Relations must handle both sources.
@@ -899,7 +903,7 @@ now preserves its source core and existing Old direct buffer and cold records.
 ADR 0058 grants no new unsafe permission.
 
 Preparation rewrites the complete root inventory, builds the Young survivor
-buffer, and stages Old direct and cold-field patches, slot metadata, dead-slot
+buffer, and stages Young cold-field patches, slot metadata, dead-slot
 generations and index capacity before commit. Commit retains the original core,
 Old direct backing when present, and stable cold ordinals. If the Old direct
 buffer has zero capacity while Old cold owners exist, preparation reserves the
@@ -933,28 +937,27 @@ ordinary charge. Shared-map attribution and complete OTP heap accounting remain
 open.
 The census is also the test and replacement-publication oracle.
 
-The physical Minor cut remains conservative: every occupied Old direct object
-and cold record is still an implicit root whose children are traced. It retains
-unreachable Old garbage and therefore removes Old relocation from the commit,
-not the O(old) traversal or Old semantic and binary-lease charges. Full and
-Hibernate retain their replacement collection paths.
+The selected Minor trace stops at qualified Old objects and retains unreachable
+Old garbage and its semantic and binary-lease charges. Exact arbitrary root
+attribution can require a separate Old graph trace; those marks do not drive
+Minor forwarding or retirement. Full and Hibernate retain their replacement
+collection paths.
 
-Audit actual direct-field, NativeRecord, Fun and MatchContext
-Message/Fragment writers before choosing a barrier. Preserve the committed
-prefix on refusal and qualify literal release and retained carrier ages.
+Unread graft preparation requires a Fresh Fragment target, while qualified
+Area bindings co-age with their targets. Preserve the committed prefix on
+refusal and qualify literal release and retained carrier ages.
 
 The candidate now passes per-entry committed placement and selected carrier
 receipts to collection. Requested on-heap incorporation and effective admission
 during queue conversion remain distinct. Retained off-heap cohorts keep their
 Fragment placement; ordinary on-heap and matched cohorts follow incorporation.
-These consumers have focused controls; they do not establish young-only Minor.
+These consumers have focused controls; combined runtime qualification remains
+required.
 
 The retired coallocation made young growth change Old's physical offset.
 Independent buffers remove that constraint, and the physical Minor commit now
-keeps existing Old storage and cold ordinals. The collector still enumerates
-occupied Old objects and records as implicit roots. The remaining cut is
-correct young-only collection, complete accounting and stable metadata growth,
-not another raw-owner replacement.
+keeps existing Old storage and cold ordinals. The remaining work includes
+complete accounting, stable metadata growth and combined runtime qualification.
 
 OTP 29.0.5 `erl_gc.c:1430-1464` creates an old block when needed, then admits
 Minor from its free space and old binary-vheap limit. It independently sizes
@@ -1046,20 +1049,18 @@ The selected physical path preserves the source core, its Old direct buffer
 when allocated, and stable cold ordinals. It still traces all occupied Old
 direct objects and cold records as implicit roots. Preparation rewrites the
 complete root inventory, builds the Young survivors and promotion tails, and
-stages changed Old fields, cold fields, metadata, vacant generations and index
-capacity. When Old direct capacity is zero, the first direct Old buffer is
+stages Young cold fields, metadata, vacant generations and index capacity.
+When Old direct capacity is zero, the first direct Old buffer is
 prepared only if a Young direct object is actually promoted. Every fallible
 step precedes mutation.
 
 Commit appends the prepared promotions to Old, installs the prepared Young
-buffer, applies the staged Old and cold patches, and publishes cold age and
+buffer, applies the staged Young cold patches, and publishes cold age and
 Young/free-slot indexes. Dead Young cold records become generation-qualified
 vacancies; Old records do not move or become vacant during Minor. The original
 Old garbage and its semantic and binary-lease charges remain until a permitted
-Full or Hibernate collection. This physical cut removes Old replacement from
-the Minor commit but does not remove Old tracing or establish young-only
-collection. Complete-root replacement remains the boundary for ordinary tail
-growth when Old's physical reservation is insufficient.
+Full or Hibernate collection. Complete-root replacement remains the boundary
+for ordinary tail growth when Old's physical reservation is insufficient.
 
 - **Provenance.** Direct decoding yields an address candidate. Compare it to
   the independently owned young and old ranges; derive the accessed value
@@ -1195,16 +1196,15 @@ Every place DREAM could write a reference into an existing object:
 | Destructive tuple update the compiler emits on fresh tuples | Not emitted by DREAM's lowering; OTP's JIT restricts its in-place form to tuples above the high-water mark | `erl_gc.c:578-582` |
 | Flat-map merge reuses map2 and adopts map1's literal keys tuple | Prove exact equality of the original key tuples, then co-age the existing literal binding with the target before changing its keys word, preserving map2's identity | OTP 29.0.5 `erl_map.c::flatmap_merge` requires corresponding physical key sequences before replacing `mp2->keys`; abandoned process keys remain occupied until their next collecting generation |
 | HAMT point update | Must not: a new map version shares original off-path nodes and owns the changed path | Selected Direct/Area writers preserve typed private links; property 8.4 qualifies age and shared interiors |
-| Admitted unread direct-field, NativeRecord, Fun and MatchContext grafts | Requires a producer/age audit before Old traversal is removed | Follow actual Message/Fragment publication, conversion and release in `storage/unread_literals.rs`; preserve the copy purpose and committed prefix on refusal |
+| Admitted unread direct-field, NativeRecord, Fun and MatchContext grafts | Require a Fresh Fragment target | Preserve the actual Message/Fragment source, copy purpose and committed prefix on refusal |
 | Process dictionary, mailbox, exception, apply, trace, yielding slab, deferred builders, native frame records | Roots, not heap objects | G4 |
 | Literal areas | Immutable (L1) | |
 
 Any later mutation point must either keep its target young or be listed here
 with a remembered-set entry in the same change; property 8.4 runs every
 mutation-point operation followed by a forced minor and a fresh-copy check.
-Physical Old preservation retains the conservative trace today. Young-only
-Minor needs an audit of actual admitted writers. Close a demonstrated edge at
-its producer or use a narrowly qualified field rule.
+Close any newly demonstrated Old-to-Young edge at its actual producer or use a
+narrowly qualified field rule.
 
 #### 3.4.6 The OTP geometry model
 
@@ -1307,7 +1307,7 @@ actually required field patches. A Fresh root may share independently matured
 interiors. Retaining whole previous versions, a second accounting trie or a new per-node Arc-age authority does not close
 that boundary. The [term scope](../crates/dreamvm-term.md) describes the selected
 physical owner; the [performance plan](../plans/otp-performance-gap-closure.md)
-owns the remaining semantic and collector cut.
+owns the remaining semantic and runtime qualification.
 
 One routing producer starts from `otp_internal_hash`, replacing current
 `MapKeyHasher64` routes and sizing's separate OTP rehash together. Literal and
@@ -1437,12 +1437,9 @@ and raw record machinery. Those are completed changes, not prerequisites to
 implement again. Current safe storage and the remaining collector boundary
 are described in the [Term scope](../crates/dreamvm-term.md).
 
-A later young-only collector cut, after closing its remaining Old-to-Young
-writers, can delete Minor-mode Old-root enumeration, the Minor branch of
-`extend_implicit_old_cold_reachability`, the Old-root arms in
-`B5CollectionPlan`, and redundant old-space sizing. The current physical Minor
-keeps conservative Old tracing and retained Old garbage. The coallocation-
-derived projection/deallocation kernel is already retired. No inactive
+The selected ordinary Minor avoids implicit Old-root enumeration and retains
+Old garbage. Exact generic attribution can still trace Old graphs separately.
+The coallocation-derived projection/deallocation kernel is retired. No inactive
 physical peer or unsafe writer is selected. Validate the physical owner with
 property, fault, allocator, density and pinned-OTP checks; retired tagged-word
 provenance proof is not current authority.
@@ -1527,7 +1524,7 @@ The original weak module origin avoids a backedge to its own stamped Area.
 
 Collection retains each reached Area binding without traversing its immutable
 payload. Young bindings age through the existing cold-slot index; an Old
-binding stays retained without a payload walk in the later young-only consumer.
+binding stays retained without a payload walk in the ordinary Minor trace.
 Full/Hibernate rewrite actual binding coordinates under complete roots and
 retire unreferenced sources through the original contained owner.
 
@@ -1651,8 +1648,7 @@ a generic Store cache or backing equality as evidence for
 Producer, carrier, release and accounting owners use qualified Area slots or
 the ordinary copied path. Preserve alias, release and accounting differentials
 for both eligible and copy-only bindings. The eligibility check and shared-size
-census alone do not qualify the complete lifecycle or establish readiness for
-young-only Minor.
+census alone do not qualify the complete lifecycle or combined runtime behavior.
 
 ## 4. Types
 
@@ -1755,10 +1751,9 @@ section S5:
   for general mailbox attachment and public values. Fresh density and
   lifecycle proof qualify the actual replacement.
 - **ADR 0058, clarified.** Independent buffers remove the former coallocation
-  constraint. Physical Old-preserving Minor is an intermediate cut with
-  conservative Old tracing; a later young-only Minor still needs its complete
-  traversal, edge, accounting, capacity and retirement rules. No unsafe
-  permission is extended.
+  constraint. Ordinary Minor stops at qualified Old coordinates; traversal,
+  edge, accounting, capacity and retirement still need combined qualification.
+  No unsafe permission is extended.
 - **ADR 0060, related.** The kernel is a segment client and adds no segment
   API beyond the collector's existing accessors.
 - **ADR 0061, amended.** A fenced receiver uses detached arrival ownership
@@ -1973,15 +1968,13 @@ Remaining outcomes are:
 - Bring Direct detachment's graph walk, copy and final allocation preparation
   under its charged session; preserve source refresh, refusal custody and
   charges through success and failure.
-- Cut Minor traversal over to young-only only after every Old-to-Young writer,
+- Qualify the selected Young-only Minor across every Old-to-Young writer,
   literal-release edge, binary-vheap escalation rule, unread suffix and queue
-  conversion is covered. Preserve Old roots through current legal writers, then
-  require zero Old object-word and cold-child visits, bounded shallow checks,
-  property and fault coverage, Miri, and pinned-OTP differentials.
+  conversion. Require bounded shallow Old checks, property and fault coverage,
+  Miri, and pinned-OTP differentials; exact generic queries may trace Old.
 
-Audit actual direct-field, NativeRecord, Fun and MatchContext graft producers
-before choosing a narrow barrier. Do not infer young-only completion from preserved
-Old buffers, current root-range queries or partial committed stocks.
+Do not infer complete runtime qualification from preserved Old buffers,
+current root-range queries or partial committed stocks.
 
 ## 10. Expected gain
 

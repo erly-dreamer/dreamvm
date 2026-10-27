@@ -2635,7 +2635,12 @@ impl<'build> TermBuilder<'build> {
                         .checked_add(1)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 }
-                TermBuildNode::Binary { payload, .. } => {
+                TermBuildNode::Binary {
+                    payload,
+                    source,
+                    bit_len,
+                    ..
+                } => {
                     let payload = payload
                         .as_ref()
                         .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
@@ -2656,7 +2661,12 @@ impl<'build> TermBuilder<'build> {
                         lease_ordinal,
                     });
                     let binary_words = if lease_ordinal.is_some() {
-                        if payload.active_writable_epoch().is_some() {
+                        if *source == TermBuildBinarySource::TemporaryWritable
+                            && *bit_len <= BINARY_INLINE_BITS_LIMIT
+                        {
+                            fresh_inline_writer_words(*bit_len)
+                                .ok_or(RegionSetTermBuildRejection::Capacity)?
+                        } else if payload.active_writable_epoch().is_some() {
                             7
                         } else {
                             6
@@ -2758,12 +2768,22 @@ impl<'build> TermBuilder<'build> {
                 }
                 TermBuildNode::BinaryView { .. } => (DirectStartShape::Boxed, 6),
                 TermBuildNode::MatchContext { .. } => continue,
-                TermBuildNode::Binary { payload, .. } => {
+                TermBuildNode::Binary {
+                    payload,
+                    source,
+                    bit_len,
+                    ..
+                } => {
                     let payload = payload
                         .as_ref()
                         .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
                     let words = if payload.is_leased() {
-                        if payload.active_writable_epoch().is_some() {
+                        if *source == TermBuildBinarySource::TemporaryWritable
+                            && *bit_len <= BINARY_INLINE_BITS_LIMIT
+                        {
+                            fresh_inline_writer_words(*bit_len)
+                                .ok_or(RegionSetTermBuildRejection::Capacity)?
+                        } else if payload.active_writable_epoch().is_some() {
                             7
                         } else {
                             6

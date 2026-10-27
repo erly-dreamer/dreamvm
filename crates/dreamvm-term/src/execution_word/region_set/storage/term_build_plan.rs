@@ -1436,7 +1436,8 @@ impl TermBuildNode {
                     if *source == TermBuildBinarySource::TemporaryWritable
                         && *bit_len <= BINARY_INLINE_BITS_LIMIT
                     {
-                        7.max(3 + payload.bytes().len().div_ceil(BEAM_WORD_BYTES))
+                        fresh_inline_writer_words(*bit_len)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?
                     } else if payload.active_writable_epoch().is_some() {
                         7
                     } else {
@@ -1521,7 +1522,8 @@ impl TermBuildNode {
                     if *source == TermBuildBinarySource::TemporaryWritable
                         && *bit_len <= BINARY_INLINE_BITS_LIMIT
                     {
-                        7.max(3 + payload.bytes().len().div_ceil(BEAM_WORD_BYTES))
+                        fresh_inline_writer_words(*bit_len)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?
                     } else if payload.active_writable_epoch().is_some() {
                         7
                     } else {
