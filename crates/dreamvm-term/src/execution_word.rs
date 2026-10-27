@@ -269,10 +269,11 @@ pub use region_set::{
     RegionSetTermWalkEvent, RegionSetTermWalkVisit, RegionSetTupleRef, ResidentBinaryMatchFlags,
     ResidentBinaryMatchSource, ResidentProcessDictionary, ResidentProcessDictionaryCandidate,
     ResidentProcessDictionaryCandidateRejection, ResidentProcessDictionaryEntry,
-    ResidentProcessDictionaryReadError, RetainedBinaryRange, SelectedTermBuildProgress,
-    SelectedTermBuildSession, SelectedTermBuildSessionTransfer, SelectedTermBuildStep,
-    TermBuildPlanPreparationRejection, TermBuildRootCohort, TermBuildRootMap,
-    TermBuildRootMapRejection, TermBuilder,
+    ResidentProcessDictionaryReadError, RetainedBinaryRange, SelectedSendCopyObservation,
+    SelectedSendCopyRole, SelectedSendLiteralAdmissionFailure, SelectedSendLiteralClaims,
+    SelectedTermBuildProgress, SelectedTermBuildSession, SelectedTermBuildSessionTransfer,
+    SelectedTermBuildStep, TermBuildPlanPreparationRejection, TermBuildRootCohort,
+    TermBuildRootMap, TermBuildRootMapRejection, TermBuilder,
 };
 pub use region_set::{
     RegionSetWritableAppendMode, RegionSetWritableAppendRejection,

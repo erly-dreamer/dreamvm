@@ -172,6 +172,59 @@ pub struct ProcessOwnedTermCohortDetachStep<T = ProcessOwnedTermCohortDetachProg
     pub result: Result<T, ProcessOwnedTermCohortDetachFailure>,
 }
 
+/// Original selected-send role layout paired with TERM's bounded observation.
+/// Inline roles keep their original positions even though detach omits them.
+#[doc(hidden)]
+pub struct ProcessSelectedSendCopyObservation {
+    purposes: Vec<dreamvm_term::SelectedSendCopyRole>,
+    compound_purposes: Vec<dreamvm_term::SelectedSendCopyRole>,
+    mapping: Vec<Option<usize>>,
+    observation: Option<dreamvm_term::SelectedSendCopyObservation>,
+    completed: bool,
+}
+
+impl core::fmt::Debug for ProcessSelectedSendCopyObservation {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ProcessSelectedSendCopyObservation")
+            .field("roles", &self.mapping.len())
+            .field(
+                "compound_roles",
+                &self.mapping.iter().filter(|role| role.is_some()).count(),
+            )
+            .field("completed", &self.completed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ProcessSelectedSendCopyObservation {
+    /// Occurrence-expanded fee words for one original input role.
+    #[must_use]
+    pub fn role_words(&self, role: usize) -> Option<usize> {
+        match *self.mapping.get(role)? {
+            None => Some(0),
+            Some(index) => self.observation.as_ref()?.role_words(index),
+        }
+    }
+
+    /// Acquire final, allocation-free claims, or request owning preparation.
+    /// The guard must end before yielding or returning a publication refusal.
+    ///
+    /// # Errors
+    /// Returns changed literal eligibility or admission counter overflow.
+    pub fn try_admit_literal_areas(
+        &mut self,
+    ) -> Result<
+        Option<dreamvm_term::SelectedSendLiteralClaims<'_>>,
+        dreamvm_term::SelectedSendLiteralAdmissionFailure,
+    > {
+        self.observation
+            .as_mut()
+            .map(|observation| observation.try_admit_literal_areas())
+            .transpose()
+    }
+}
+
 /// Move-only process owner for one bounded immutable cohort detach.
 #[doc(hidden)]
 pub struct ProcessOwnedTermCohortDetachSession {
@@ -181,6 +234,7 @@ pub struct ProcessOwnedTermCohortDetachSession {
 
 /// Custody-neutral storage admitted before the source transaction starts.
 pub(super) struct ProcessOwnedTermCohortDetachCore {
+    selected_copy: Option<ProcessSelectedSendCopyObservation>,
     pub(super) roots: Vec<ExecutionWord>,
     pub(super) root_cursor: usize,
     pub(super) roles: Vec<ProcessOwnedTermCohortProjection>,
@@ -250,6 +304,7 @@ impl ProcessOwnedTermCohortDetachCancellation {
                 root_iter,
                 cohort_preparation,
                 prepared_cohort,
+                selected_copy,
                 root_cursor: _,
                 compound_count: _,
                 copy_literals: _,
@@ -259,6 +314,7 @@ impl ProcessOwnedTermCohortDetachCancellation {
         ] = *core;
         drop(roots);
         drop(compound_roots);
+        drop(selected_copy);
         let mut incident = None;
         let mut record = |result: std::thread::Result<()>| {
             if let Err(error) = result {
@@ -303,6 +359,27 @@ impl ProcessOwnedTermCohortDetachCancellation {
 }
 
 impl ProcessOwnedTermCohortDetachSession {
+    /// Move the completed observation beside the returned original role cohort.
+    /// Call after successful `finish_owned_term_cohort_detach` and retain it
+    /// through trace preparation and any final publication retry.
+    #[doc(hidden)]
+    pub fn take_selected_send_copy_observation(
+        &mut self,
+    ) -> Option<ProcessSelectedSendCopyObservation> {
+        if self.core[0]
+            .selected_copy
+            .as_ref()
+            .is_none_or(|copy| !copy.completed)
+            || self.core[0].prepared_cohort.is_some()
+            || !self.core[0].detach_started
+            || self.core[0].publication.is_some()
+            || self.detach.is_some()
+        {
+            return None;
+        }
+        self.core[0].selected_copy.take()
+    }
+
     /// Consume execution seats locally and retain only immutable partial outputs.
     #[must_use]
     pub fn into_cancellation(self) -> ProcessOwnedTermCohortDetachCancellation {
@@ -840,6 +917,43 @@ impl ProcessTermScope<'_> {
         self.start_owned_term_cohort_detach_inner(lease, roots, false)
     }
 
+    /// Observe selected-send copy fees inside the original bounded detach.
+    /// No literal admission is retained by this preparation.
+    ///
+    /// # Errors
+    /// Returns role-cardinality mismatch, allocation refusal or detach refusal.
+    #[doc(hidden)]
+    pub fn start_selected_send_cohort_detach(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: Vec<ExecutionWord>,
+        purposes: Vec<dreamvm_term::SelectedSendCopyRole>,
+    ) -> Result<ProcessOwnedTermCohortDetachSession, ProcessOwnedTermCohortDetachFailure> {
+        if roots.len() != purposes.len() {
+            return Err(ProcessOwnedTermCohortDetachFailure::RootCardinality {
+                expected: roots.len(),
+                observed: purposes.len(),
+            });
+        }
+        let mut compound_purposes = Vec::new();
+        let mut mapping = Vec::new();
+        compound_purposes
+            .try_reserve_exact(roots.len())
+            .map_err(|_| ProcessOwnedTermCohortDetachFailure::Scratch)?;
+        mapping
+            .try_reserve_exact(roots.len())
+            .map_err(|_| ProcessOwnedTermCohortDetachFailure::Scratch)?;
+        let mut session = self.start_owned_term_cohort_detach_inner(lease, roots, false)?;
+        session.core[0].selected_copy = Some(ProcessSelectedSendCopyObservation {
+            purposes,
+            compound_purposes,
+            mapping,
+            observation: None,
+            completed: false,
+        });
+        Ok(session)
+    }
+
     /// Preadmit the original write cohort with OTP's forced literal copy.
     ///
     /// # Errors
@@ -891,6 +1005,7 @@ impl ProcessTermScope<'_> {
             return Err(ProcessOwnedTermCohortDetachFailure::Scratch);
         }
         storage.push(ProcessOwnedTermCohortDetachCore {
+            selected_copy: None,
             roots,
             root_cursor: 0,
             roles,
@@ -943,6 +1058,19 @@ impl ProcessTermScope<'_> {
                 let root = session.roots[index];
                 work_performed = 1;
                 let role = self.project_cohort_root(index, root)?;
+                if let Some(copy) = &mut session.selected_copy {
+                    copy.compound_purposes
+                        .try_reserve(1)
+                        .map_err(|_| ProcessOwnedTermCohortDetachFailure::Scratch)?;
+                }
+                if let Some(copy) = &mut session.selected_copy {
+                    let compound = matches!(role, ProcessOwnedTermCohortProjection::Compound);
+                    copy.mapping
+                        .push(compound.then_some(session.compound_count));
+                    if compound {
+                        copy.compound_purposes.push(copy.purposes[index]);
+                    }
+                }
                 if matches!(role, ProcessOwnedTermCohortProjection::Compound) {
                     session.compound_roots.push(root);
                     session.compound_count += 1;
@@ -955,7 +1083,13 @@ impl ProcessTermScope<'_> {
             if !session.detach_started {
                 if !session.compound_roots.is_empty() {
                     let roots = core::mem::take(&mut session.compound_roots);
-                    let detach = if session.copy_literals {
+                    let detach = if let Some(copy) = &mut session.selected_copy {
+                        self.region.owner().start_selected_send_root_group_detach(
+                            lease,
+                            roots,
+                            core::mem::take(&mut copy.compound_purposes),
+                        )
+                    } else if session.copy_literals {
                         self.region
                             .owner()
                             .start_owned_persistent_term_root_batch_detach(lease, roots)
@@ -968,6 +1102,10 @@ impl ProcessTermScope<'_> {
                         Ok(detach) => *detach_slot = Some(detach),
                         Err(error) => {
                             session.roles.clear();
+                            if let Some(copy) = &mut session.selected_copy {
+                                copy.mapping.clear();
+                                copy.compound_purposes.clear();
+                            }
                             session.compound_count = 0;
                             session.root_cursor = 0;
                             session.outputs.clear();
@@ -1257,7 +1395,7 @@ impl ProcessTermScope<'_> {
                     OwnedTermCohortRejection::Storage,
                 ));
             }
-            if let Some(publication) = session.publication.as_ref() {
+            if let Some(publication) = session.publication.as_mut() {
                 let pin = self
                     .region
                     .owner_mut()
@@ -1265,18 +1403,22 @@ impl ProcessTermScope<'_> {
                 work_performed = work_performed.saturating_add(pin.work_performed);
                 pin.result
                     .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)?;
+                if let Some(copy) = &mut session.selected_copy {
+                    copy.observation = publication.take_selected_send_copy_observation();
+                }
                 session.publication.take();
             } else if detach.is_some() {
                 return Err(ProcessOwnedTermCohortDetachFailure::Fragment(
                     RegionSetFragmentDetachRejection::OwnerStorageInvariant,
                 ));
             }
-            session
-                .prepared_cohort
-                .take()
-                .ok_or(ProcessOwnedTermCohortDetachFailure::Cohort(
-                    OwnedTermCohortRejection::Storage,
-                ))
+            let cohort = session.prepared_cohort.take().ok_or(
+                ProcessOwnedTermCohortDetachFailure::Cohort(OwnedTermCohortRejection::Storage),
+            )?;
+            if let Some(copy) = &mut session.selected_copy {
+                copy.completed = true;
+            }
+            Ok(cohort)
         })();
         ProcessOwnedTermCohortDetachStep {
             work_performed,

@@ -43,7 +43,12 @@ mod flat_merge;
 use flat_merge::FlatMergeProgress;
 pub use flat_merge::{RegionSetFlatMapMergeReuseStep, RegionSetFlatMergeCollectionRefresh};
 mod fragment_copy;
+mod selected_send_copy;
 mod shared_copy_size;
+pub use selected_send_copy::{
+    SelectedSendCopyObservation, SelectedSendCopyRole, SelectedSendLiteralAdmissionFailure,
+    SelectedSendLiteralClaims,
+};
 mod term_build;
 #[cfg(feature = "map-census-consumer")]
 #[doc(hidden)]
@@ -19727,6 +19732,7 @@ enum RegionSetDetachBinaryMode {
 
 #[derive(Clone)]
 struct RegionSetDetachNode {
+    copy: Option<selected_send_copy::CopyNode>,
     /// Exact source selection for this reachable object.
     ///
     /// Resident selections remain stopped-collection roots and rebuild their
@@ -19822,6 +19828,7 @@ impl std::hash::Hasher for CoordinateHasher {
 }
 
 struct RegionSetDetachTraversal {
+    copy: Option<SelectedSendCopyObservation>,
     /// A new persistent-term area copies literals rather than retaining
     /// their old module or table-value qualification.
     copy_literals: bool,
@@ -20002,6 +20009,13 @@ pub struct RegionSetFragmentDetachPublication {
 }
 
 impl RegionSetFragmentDetachPublication {
+    /// Move the completed selected-send observation beside the owned output.
+    /// This acquires no literal claims and does not authorize publication.
+    #[doc(hidden)]
+    pub fn take_selected_send_copy_observation(&mut self) -> Option<SelectedSendCopyObservation> {
+        self.traversal.copy.take()
+    }
+
     /// Visit source roots retained while the immutable output is prepared.
     pub fn visit_roots_mut<'roots>(
         &'roots mut self,
@@ -20573,6 +20587,7 @@ fn new_region_set_detach_traversal(
     let index = DetachMap::with_hasher_in(Default::default(), allocator.clone());
     let binary_carriers = DetachMap::with_hasher_in(Default::default(), allocator.clone());
     RegionSetDetachTraversal {
+        copy: None,
         copy_literals,
         root_cursor: 0,
         root_count,
@@ -20619,10 +20634,20 @@ fn advance_region_set_detach_traversal(
                 .nodes
                 .get(parent)
                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            if next == parent_node.field_count && traversal.copy.is_some() {
+                let path = parent_node.source_path;
+                let mut subtotal = parent_node
+                    .copy
+                    .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                subtotal.complete = true;
+                traversal.nodes[parent].copy = Some(subtotal);
+                selected_send_copy::add_occurrence(traversal, path, subtotal)?;
+                return Ok(true);
+            }
             if next >= parent_node.field_count {
                 return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
             }
-            if next + 1 < parent_node.field_count {
+            if next + 1 < parent_node.field_count || traversal.copy.is_some() {
                 reserve_detach_vec(
                     &mut traversal.work,
                     1,
@@ -20685,6 +20710,9 @@ fn advance_region_set_detach_traversal(
                     _ => return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant),
                 }
             }
+        }
+        if let Some(subtotal) = traversal.nodes[ordinal].copy {
+            selected_send_copy::add_occurrence(traversal, source_path, subtotal)?;
         }
         traversal.work_peak_len = traversal.work_peak_len.max(traversal.work.len());
         traversal.work_capacity = traversal.work.capacity();
@@ -20857,7 +20885,8 @@ fn advance_region_set_detach_traversal(
         faults,
     )?;
     traversal.resident_roots += usize::from(selection.resident_word().is_ok());
-    traversal.nodes.push(RegionSetDetachNode {
+    let mut node = RegionSetDetachNode {
+        copy: None,
         selection,
         source_path,
         coordinate,
@@ -20868,7 +20897,11 @@ fn advance_region_set_detach_traversal(
         offset,
         binary,
         manifest,
-    });
+    };
+    if let Some(copy) = &mut traversal.copy {
+        node.copy = Some(selected_send_copy::begin_node(source_view, &node, copy)?);
+    }
+    traversal.nodes.push(node);
     if traversal.index.insert(coordinate, ordinal).is_some() {
         return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
     }
@@ -20876,6 +20909,11 @@ fn advance_region_set_detach_traversal(
         .next_word_offset
         .checked_add(fragment_span)
         .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+    if field_count == 0 {
+        if let Some(subtotal) = traversal.nodes[ordinal].copy {
+            selected_send_copy::add_occurrence(traversal, source_path, subtotal)?;
+        }
+    }
     if field_count > 0 {
         reserve_detach_vec(
             &mut traversal.work,

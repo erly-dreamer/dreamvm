@@ -439,6 +439,18 @@ execution or a generation binding.
 
 ## Copying, literals and release
 
+Selected-send detach can observe copy fees during its existing source discovery.
+Node completion memoizes ordinary and literal-optimized subtotals; each incoming
+edge adds its completed subtotal, so sharing does not undercharge a message.
+Only fees saturate at the maximum send debit. Construction space and physical
+work retain their independent checked bounds. Literal eligibility is provisional:
+discovery retains original Area owners without admissions, and reserves empty
+claim storage before publication. A final nonyielding publisher borrows that
+storage to admit all sources, releases partial claims on refusal, and keeps
+successful claims until the carrier enters ordered release inventory. Closed
+admission invalidates the old observation and requires owning preparation.
+
+
 Ordinary graph copy preserves aliases. Incoming Message copy is a distinct
 purpose: within qualified nonliteral graphs, repeated roots and child edges
 expand per occurrence. The absence of an on-heap fit receipt still selects

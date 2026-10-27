@@ -200,13 +200,15 @@ pub use execution_word::{
     ResidentProcessDictionaryCandidateRejection, ResidentProcessDictionaryEntry,
     ResidentProcessDictionaryReadError, RetainedBinaryRange, RootGroup, RootId,
     RustPanicReasonBuildRejection, SchedulerTermLease, SchedulerTermLeaseRejection,
-    SealedUniqueFragment, SegmentId, SelectedTermBuildProgress, SelectedTermBuildSession,
-    SelectedTermBuildSessionTransfer, SelectedTermBuildStep, SharedFragmentRoot,
-    SharedFragmentRootGroup, SharedImmutableFragment, SharedRootPublicationRejection,
-    StructuralFragmentSealRejection, TermBuildPlanPreparationRejection, TermBuildRootCohort,
-    TermBuildRootMap, TermBuildRootMapRejection, TermBuilder, TermDomainClockRejection,
-    TermDomainLifecycleSnapshot, TermDomainOwner, TermPublicationPhase,
-    ValidatedFragmentStorageProof, WordCount, WordOffset, execution_word_proof,
+    SealedUniqueFragment, SegmentId, SelectedSendCopyObservation, SelectedSendCopyRole,
+    SelectedSendLiteralAdmissionFailure, SelectedSendLiteralClaims, SelectedTermBuildProgress,
+    SelectedTermBuildSession, SelectedTermBuildSessionTransfer, SelectedTermBuildStep,
+    SharedFragmentRoot, SharedFragmentRootGroup, SharedImmutableFragment,
+    SharedRootPublicationRejection, StructuralFragmentSealRejection,
+    TermBuildPlanPreparationRejection, TermBuildRootCohort, TermBuildRootMap,
+    TermBuildRootMapRejection, TermBuilder, TermDomainClockRejection, TermDomainLifecycleSnapshot,
+    TermDomainOwner, TermPublicationPhase, ValidatedFragmentStorageProof, WordCount, WordOffset,
+    execution_word_proof,
 };
 #[cfg(test)]
 pub(crate) use execution_word::{DecodedFragmentStorageWord, StructuralFragmentSegment};

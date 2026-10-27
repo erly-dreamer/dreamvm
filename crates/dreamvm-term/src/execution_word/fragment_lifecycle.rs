@@ -7493,6 +7493,10 @@ impl ResidentLiteralArea {
             .outstanding
     }
 
+    pub(in crate::execution_word) fn admission_identity(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
     /// Whether a runtime publisher has enabled new admissions.
     #[must_use]
     pub fn is_live(&self) -> bool {

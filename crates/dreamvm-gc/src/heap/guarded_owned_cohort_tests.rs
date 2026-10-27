@@ -549,3 +549,72 @@ fn cohort_core_admission_refusal_preserves_source_for_retry() {
     });
     cancellation.retire().unwrap();
 }
+
+#[test]
+fn selected_send_observation_keeps_original_roles_after_inline_projection() {
+    use dreamvm_term::SelectedSendCopyRole::{Ignore, Ordinary, PayloadLitopt};
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+        let child = builder.small(73)?;
+        let leaf = builder.tuple(&[child])?;
+        let tuple = builder.tuple(&[leaf, leaf])?;
+        builder.select_result(tuple)
+    })
+    .unwrap();
+    let mut source = heap.with_term_scope(|scope| scope.nil());
+    heap.with_term_scope(|mut scope| {
+        scope
+            .prepare_term_build(
+                &lease,
+                plan,
+                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                    .unwrap(),
+                |_| -> Result<dreamvm_term::AtomIndex, Infallible> { unreachable!() },
+                |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_parts()
+            .0
+            .publish_into(&mut source);
+    });
+    let inline = heap.with_term_scope(|scope| scope.nil());
+    let mut session = heap.with_term_scope(|mut scope| {
+        scope
+            .start_selected_send_cohort_detach(
+                &lease,
+                vec![inline, source, inline, source, source],
+                vec![Ignore, PayloadLitopt, Ignore, Ordinary, Ignore],
+            )
+            .unwrap()
+    });
+    let mut pending = 0;
+    loop {
+        let step = heap.with_term_scope(|mut scope| {
+            scope.advance_owned_term_cohort_detach_with_budget(&lease, &mut session, 1)
+        });
+        assert!(step.work_performed <= 1);
+        match step.result.unwrap() {
+            ProcessOwnedTermCohortDetachProgress::Pending => pending += 1,
+            ProcessOwnedTermCohortDetachProgress::Ready => break,
+        }
+    }
+    assert!(pending > 5);
+    let output = heap.with_term_scope(|mut scope| {
+        scope
+            .finish_owned_term_cohort_detach(&lease, &mut session)
+            .result
+            .unwrap()
+    });
+    assert_eq!(output.len(), 5);
+    let mut copy = session.take_selected_send_copy_observation().unwrap();
+    assert_eq!(
+        (0..5).map(|role| copy.role_words(role)).collect::<Vec<_>>(),
+        vec![Some(0), Some(7), Some(0), Some(7), Some(0)]
+    );
+    drop(copy.try_admit_literal_areas().unwrap());
+    assert!(session.take_selected_send_copy_observation().is_none());
+}

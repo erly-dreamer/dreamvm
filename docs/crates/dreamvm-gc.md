@@ -295,6 +295,12 @@ publication preserves the source slab and heap owner.
 The resident map-query collection category carries its ordinary roots,
 semantic roots, and separate result slot. Postcollection refresh receives the
 first two ranges while the result slot remains in the rewritten root inventory.
+Selected-send cohorts retain their original fee-role mapping while the existing
+projection removes inline roots from lower detach. Inline roles contribute zero;
+compound roles select TERM's completed occurrence subtotals. The observation
+moves out beside the finished owned cohort, so trace preparation and publication
+retry can retain it without retaining a heap loan or an Area admission.
+
 The cohort form uses one move-only detach session from shallow root validation
 through source discovery, literal planning, output word and field writes,
 structural validation, backing and manifest preparation, and final cohort

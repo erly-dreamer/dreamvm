@@ -576,6 +576,31 @@ impl RegionSetOwner {
         )
     }
 
+    /// Start selected-send discovery with occurrence-expanded fee purposes.
+    /// Literal eligibility is provisional and no Area admission is acquired.
+    ///
+    /// # Errors
+    /// Returns role-cardinality mismatch or the original detach admission error.
+    #[doc(hidden)]
+    pub fn start_selected_send_root_group_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        roots: Vec<ExecutionWord>,
+        roles: Vec<SelectedSendCopyRole>,
+    ) -> Result<RegionSetFragmentDetachSession, RegionSetFragmentDetachRejection> {
+        if roots.len() != roles.len() {
+            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
+        }
+        let observation = SelectedSendCopyObservation::new(roles)?;
+        let mut session = self.start_owned_root_group_fragment_detach(lease, roots)?;
+        session.core[0]
+            .traversal
+            .as_mut()
+            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
+            .copy = Some(observation);
+        Ok(session)
+    }
+
     fn start_fragment_root_batch_detach_for_purpose(
         &self,
         lease: &SchedulerTermLease,

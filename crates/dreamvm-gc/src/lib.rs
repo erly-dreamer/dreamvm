@@ -135,8 +135,8 @@ pub use heap::{
     ProcessRegionWritableAppendFailure, ProcessRegionWritableAppendInstaller,
     ProcessRegionWritableAppendPreparationFailure, ProcessRegionYieldingMapSnapshotPostCollection,
     ProcessRegionYieldingSemanticPairPostCollection, ProcessSameOwnerMessageConversionAttempt,
-    ProcessSameOwnerMessageConversionFailure, ProcessTermScope, RegionSetGcCommit,
-    ReplacementOwnerExitFanoutFailure, ReplacementOwnerExitFanoutRejection,
+    ProcessSameOwnerMessageConversionFailure, ProcessSelectedSendCopyObservation, ProcessTermScope,
+    RegionSetGcCommit, ReplacementOwnerExitFanoutFailure, ReplacementOwnerExitFanoutRejection,
     fanout_replacement_owner_exit_reason,
 };
 

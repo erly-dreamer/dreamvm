@@ -3283,3 +3283,149 @@ fn literal_binary_match_source_survives_release_and_shares_its_carrier() {
         owner.close();
     }
 }
+
+#[test]
+fn selected_send_discovery_counts_shared_occurrences_and_caps_only_fees() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let small = builder.small(7)?;
+        let mut value = builder.tuple(&[small])?;
+        for _ in 0..20 {
+            value = builder.tuple(&[value, value])?;
+        }
+        builder.select_result(value)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let root = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+    let roots = [root, root, root];
+    let mut traversal = new_region_set_detach_traversal(capture_allocator(), roots.len(), false);
+    traversal.copy = Some(
+        SelectedSendCopyObservation::new(vec![
+            SelectedSendCopyRole::PayloadLitopt,
+            SelectedSendCopyRole::Ordinary,
+            SelectedSendCopyRole::Ignore,
+        ])
+        .unwrap(),
+    );
+    let mut steps = 0;
+    while advance_region_set_detach_traversal(
+        RegionSetDetachSource::Resident(&source),
+        RegionSetDetachRootSet::Resident(&roots),
+        &mut traversal,
+        RegionSetFragmentDetachFaultSelector::default(),
+    )
+    .unwrap()
+    {
+        steps += 1;
+    }
+    assert_eq!(traversal.nodes.len(), 21, "memoize unique physical nodes");
+    assert!(
+        steps < 100,
+        "shared DAG discovery remains bounded by source edges"
+    );
+    let mut copy = traversal.copy.take().unwrap();
+    assert_eq!(copy.role_words(0), Some(256_000));
+    assert_eq!(copy.role_words(1), Some(256_000));
+    assert_eq!(copy.role_words(2), Some(0));
+    assert_eq!(copy.role_words(3), None);
+    assert!(
+        traversal.next_word_offset < 100,
+        "fee saturation never sets physical extent"
+    );
+    drop(copy.try_admit_literal_areas().unwrap());
+    owner.close();
+}
+
+#[test]
+fn selected_send_literal_claims_are_final_and_retirement_invalidates_output() {
+    let domain = Domain::new();
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&EtfTerm::Tuple(vec![
+                EtfTerm::SmallInteger(31),
+            ]))],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let area = cohort.resident_literal_area().unwrap().clone();
+    area.enable_admission().unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let literal = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    let before = owner_projection_state(&owner);
+    let mut session = owner
+        .start_selected_send_root_group_detach(
+            &domain.lease,
+            vec![literal, literal],
+            vec![
+                SelectedSendCopyRole::PayloadLitopt,
+                SelectedSendCopyRole::Ordinary,
+            ],
+        )
+        .unwrap();
+    loop {
+        let step = owner.advance_fragment_root_batch_detach(&domain.lease, &mut session);
+        match step.result.unwrap() {
+            RegionSetFragmentDetachProgress::Pending => {
+                assert_eq!(
+                    area.outstanding_admissions(),
+                    0,
+                    "suspended discovery does not gate release"
+                );
+            }
+            RegionSetFragmentDetachProgress::Ready => break,
+        }
+    }
+    let mut publication = owner
+        .prepare_fragment_root_batch_detach_publication(&domain.lease, session)
+        .unwrap();
+    let mut copy = publication.take_selected_send_copy_observation().unwrap();
+    assert_eq!(copy.role_words(0), Some(0));
+    assert_eq!(copy.role_words(1), Some(2));
+    let claims = copy.try_admit_literal_areas().unwrap();
+    assert_eq!(
+        area.outstanding_admissions(),
+        1,
+        "deduplicate the actual Area source"
+    );
+    drop(claims);
+    assert_eq!(area.outstanding_admissions(), 0);
+    area.close_admission();
+    assert!(matches!(
+        copy.try_admit_literal_areas(),
+        Err(SelectedSendLiteralAdmissionFailure::NeedsReprice)
+    ));
+    assert_eq!(
+        copy.role_words(0),
+        None,
+        "retired borrowed output cannot publish at its stale fee"
+    );
+    assert_eq!(area.outstanding_admissions(), 0);
+    assert_eq!(before, owner_projection_state(&owner));
+    drop(publication);
+    owner.close();
+}

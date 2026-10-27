@@ -102,8 +102,9 @@ pub use scope_detach::{
     ProcessOwnedTermCohortDetachProgress, ProcessOwnedTermCohortDetachSession,
     ProcessOwnedTermCohortDetachSessionTransfer, ProcessOwnedTermCohortDetachStep,
     ProcessOwnedTermDetachFailure, ProcessOwnedTermFanoutDetachFailure,
-    ProcessOwnedTupleElementDetachFailure, ReplacementOwnerExitFanoutFailure,
-    ReplacementOwnerExitFanoutRejection, fanout_replacement_owner_exit_reason,
+    ProcessOwnedTupleElementDetachFailure, ProcessSelectedSendCopyObservation,
+    ReplacementOwnerExitFanoutFailure, ReplacementOwnerExitFanoutRejection,
+    fanout_replacement_owner_exit_reason,
 };
 mod scope_install;
 pub use scope_install::{
