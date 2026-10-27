@@ -368,18 +368,17 @@ fn collection_max_heap_admission(
         }
     };
     if policy.include_shared_binaries {
-        let binary = before
+        let young = before
             .observation
             .bin_vheap
-            .saturating_add(before.observation.bin_old_vheap);
-        let excluded_binary = if policy.off_heap_mailbox {
-            excluded
-                .young_binary_words_before
-                .saturating_add(excluded.old_binary_words_before)
-        } else {
-            0
-        };
-        total = total.saturating_add(subtract(binary, excluded_binary));
+            .checked_sub(excluded.young_binary_credited_words_before)
+            .expect("excluded Young credit belongs to the original policy");
+        let old = before
+            .observation
+            .bin_old_vheap
+            .checked_sub(excluded.old_binary_credited_words_before)
+            .expect("excluded Old credit belongs to the original policy");
+        total = total.saturating_add(young).saturating_add(old);
     }
     ProcessRegionMaxHeapAdmission {
         total_words: total,
