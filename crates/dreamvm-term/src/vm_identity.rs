@@ -2036,11 +2036,7 @@ impl VmIdentityDomain {
     #[must_use]
     pub fn process_alias_owner(&self, reference: &Ref) -> Option<Pid> {
         let words: &[u32; 5] = reference.local_parts(self)?.try_into().ok()?;
-        if words[0] >= 1 << 18
-            || words[1] & (1 << 16) == 0
-            || words[1] & (1 << 17) != 0
-            || !valid_pid_ref_payload(words)
-        {
+        if words[0] >= 1 << 18 || words[1] & (1 << 16) == 0 || !valid_pid_ref_payload(words) {
             return None;
         }
         self.mint_pid(words[3] >> 4, words[4]).ok()
@@ -3005,6 +3001,12 @@ mod tests {
         let alias = domain.mint_process_alias(&owner).unwrap();
         assert_eq!(domain.process_alias_owner(&alias), Some(owner));
         assert_eq!(other.process_alias_owner(&alias), None);
+        let both_markers =
+            Ref::from_internal(domain.clone(), &[1, (1 << 16) | (1 << 17), 0, 0x43, 0]);
+        assert_eq!(
+            domain.process_alias_owner(&both_markers),
+            Some(domain.mint_pid(4, 0).unwrap())
+        );
         let ordinary = domain.mint_ref([1, 0, 0]).unwrap();
         assert_eq!(domain.process_alias_owner(&ordinary), None);
         let foreign_owner = other.mint_pid(5, 7).unwrap();
