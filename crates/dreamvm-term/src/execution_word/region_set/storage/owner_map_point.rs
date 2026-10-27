@@ -1089,73 +1089,7 @@ impl RegionSetOwner {
                 flat_promotion: None,
             });
         }
-        let descriptor = self
-            .map_update_hamt_descriptor(current_map)
-            .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?;
-        let hash = MapKeyHash64::from_raw(hash);
-        let base = descriptor
-            .store
-            .prepare_map_update_query_route(hash)
-            .map_err(map_map_update_point_persistent_rejection)?;
-        let overlay = descriptor
-            .origins
-            .map
-            .prepare_query_route(hash)
-            .map_err(|rejection| {
-                map_map_update_point_persistent_rejection(map_overlay_query_rejection(rejection))
-            })?;
-        match route {
-            PreparedMapUpdatePointRoute::Overlay { candidate }
-            | PreparedMapUpdatePointRoute::OverlayRemove { candidate }
-                if candidate >= overlay.candidate_count() =>
-            {
-                return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
-            }
-            PreparedMapUpdatePointRoute::Base { candidate, .. }
-            | PreparedMapUpdatePointRoute::BaseRemove { candidate }
-                if candidate >= base.candidate_count() =>
-            {
-                return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
-            }
-            PreparedMapUpdatePointRoute::Base { insertion, .. }
-                if insertion > overlay.candidate_count() =>
-            {
-                return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
-            }
-            PreparedMapUpdatePointRoute::Missing { insertion }
-                if insertion > overlay.candidate_count() =>
-            {
-                return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
-            }
-            PreparedMapUpdatePointRoute::Overlay { .. }
-            | PreparedMapUpdatePointRoute::OverlayRemove { .. }
-            | PreparedMapUpdatePointRoute::Base { .. }
-            | PreparedMapUpdatePointRoute::BaseRemove { .. }
-            | PreparedMapUpdatePointRoute::Missing { .. }
-            | PreparedMapUpdatePointRoute::RemoveMissing => {}
-            PreparedMapUpdatePointRoute::FlatReplace { .. }
-            | PreparedMapUpdatePointRoute::FlatRemove { .. }
-            | PreparedMapUpdatePointRoute::FlatInsert { .. }
-            | PreparedMapUpdatePointRoute::FlatPromote { .. }
-            | PreparedMapUpdatePointRoute::DirectHamtReplace { .. }
-            | PreparedMapUpdatePointRoute::DirectHamtInsert { .. }
-            | PreparedMapUpdatePointRoute::DirectHamtRemove { .. } => {
-                unreachable!("Flat points returned before HAMT route validation")
-            }
-        }
-        Ok(PreparedMapUpdatePointReceipt {
-            update_generation,
-            current_map_role,
-            key_role,
-            value_role,
-            hash,
-            route,
-            base_candidate_count: base.candidate_count(),
-            base_depth: base.route_depth(),
-            overlay_candidate_count: overlay.candidate_count(),
-            overlay_depth: overlay.report().route_depth,
-            flat_promotion: None,
-        })
+        Err(RegionSetMapUpdatePointRejection::SourceChanged)
     }
 
     /// Bind one source-free selected map deletion to the exact inventoried map
