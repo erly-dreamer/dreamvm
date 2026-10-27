@@ -2821,7 +2821,8 @@ impl ProcessImpl {
         let right_word = wrapper.roots.word(right)?;
 
         match purpose {
-            dreamvm_error::YieldingSemanticPurpose::MapValue => Ok(None),
+            dreamvm_error::YieldingSemanticPurpose::MapValue
+            | dreamvm_error::YieldingSemanticPurpose::FlatMapMerge => Ok(None),
             dreamvm_error::YieldingSemanticPurpose::TotalOrder
             | dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder => {
                 let order = scope
@@ -3045,6 +3046,7 @@ impl ProcessImpl {
             purpose,
             dreamvm_error::YieldingSemanticPurpose::ExactHash
                 | dreamvm_error::YieldingSemanticPurpose::MapValue
+                | dreamvm_error::YieldingSemanticPurpose::FlatMapMerge
         ) || work_budget == 0
         {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
@@ -3094,6 +3096,9 @@ impl ProcessImpl {
             }
             dreamvm_error::YieldingSemanticPurpose::ExactHash => {
                 unreachable!("hash remains on its rooted operation path")
+            }
+            dreamvm_error::YieldingSemanticPurpose::FlatMapMerge => {
+                unreachable!("merge reuse owns its separate operation")
             }
         };
         let progress = loan.advance(
@@ -3190,6 +3195,60 @@ impl ProcessImpl {
             work_budget,
             |_| true,
         )
+    }
+
+    /// Advance the original pair of rooted maps through the owner-bound merge.
+    #[doc(hidden)]
+    pub fn start_or_resume_resident_yielding_flat_merge(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        maps: [dreamvm_error::YieldingRootId; 2],
+        work_budget: usize,
+    ) -> Result<dreamvm_term::RegionSetFlatMapMergeReuseStep, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::{YieldingResumeFailure as Failure, YieldingSemanticPurpose};
+        if work_budget == 0 {
+            return Err(Failure::InvalidRoot);
+        }
+        let module = self
+            .dispatch_module
+            .as_ref()
+            .map(ExecutionModuleOwner::activated_module)
+            .or(self.module.as_deref())
+            .ok_or(Failure::Projection)?;
+        let capability = module.lexical_semantic_capability();
+        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        if wrapper.continuation.is_some() || wrapper.semantic_pair.semantic_root_admission.is_some() {
+            return Err(Failure::InvalidRoot);
+        }
+        let identity = (maps[0], maps[1], YieldingSemanticPurpose::FlatMapMerge);
+        match wrapper.semantic_pair.identity {
+            None if wrapper.semantic_pair.semantics.is_clear()
+                && wrapper.semantic_pair.semantic_roots.is_empty() => {
+                    wrapper.roots.validate(maps[0])?;
+                    wrapper.roots.validate(maps[1])?;
+                    wrapper.semantic_pair.identity = Some(identity);
+                }
+            Some(retained) if retained == identity => {}
+            _ => return Err(Failure::InvalidRoot),
+        }
+        let words = [wrapper.roots.word(maps[0])?, wrapper.roots.word(maps[1])?];
+        let progress = scope.advance_flat_map_merge_reuse(
+            lease,
+            wrapper.roots.wrapper_generation().get(),
+            &mut wrapper.semantic_pair.semantics,
+            words,
+            &mut wrapper.semantic_pair.semantic_roots,
+            &capability,
+            work_budget,
+        );
+        match progress {
+            Ok(progress) => Ok(progress),
+            Err(_) => {
+                wrapper.semantic_pair.clear();
+                Err(Failure::Projection)
+            }
+        }
     }
 
     /// Qualify the destination before a point-query install can move roots.

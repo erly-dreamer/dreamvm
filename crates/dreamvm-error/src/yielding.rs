@@ -374,6 +374,8 @@ pub enum YieldingSemanticPurpose {
     ExactHash,
     /// Exact map value selected by the retained map and key roots.
     MapValue,
+    /// Owner-bound Flat-map merge reuse over the two retained maps.
+    FlatMapMerge,
 }
 
 /// Progress of one exact map value read into a retained destination root.

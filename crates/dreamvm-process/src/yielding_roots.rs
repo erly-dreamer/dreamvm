@@ -792,7 +792,7 @@ impl ResidentYieldingSemanticPair {
         dreamvm_error::YieldingResumeFailure,
     > {
         use dreamvm_term::{PreparedLexicalSemanticOperandRef, PreparedLexicalSemanticPurpose};
-        if purpose == dreamvm_error::YieldingSemanticPurpose::ExactHash
+        if matches!(purpose, dreamvm_error::YieldingSemanticPurpose::ExactHash | dreamvm_error::YieldingSemanticPurpose::FlatMapMerge)
             || work_budget == 0
             || self.semantic_root_admission.is_some()
         {
@@ -825,6 +825,9 @@ impl ResidentYieldingSemanticPair {
             }
             dreamvm_error::YieldingSemanticPurpose::ExactHash => {
                 unreachable!("hash remains on its rooted operation path")
+            }
+            dreamvm_error::YieldingSemanticPurpose::FlatMapMerge => {
+                unreachable!("merge reuse owns its separate operation")
             }
         };
         let progress = match capability {

@@ -3251,6 +3251,51 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         Ok(Step::Found)
     }
 
+    fn flat_map_merge_reuse(
+        &mut self,
+        maps: [dreamvm_error::YieldingRootId; 2],
+    ) -> Result<dreamvm_error::YieldingFlatMergeStep, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::{YieldingFlatMergeStep as Step, YieldingResumeFailure as Failure};
+        use dreamvm_term::{PreparedMapUpdateCandidateSemanticProgress as Progress, RegionSetFlatMapMergeReuseStep as OwnerStep};
+
+        let lease = self.resident.context.state.term_domain_lease();
+        let progress = match self.task.interp.start_or_resume_resident_yielding_flat_merge(
+            self.heap_scope, lease, maps, 64,
+        ) {
+            Ok(progress) => progress,
+            Err(Failure::Allocation) => return Ok(Step::Pending),
+            Err(failure) => return Err(failure),
+        };
+        let step = match progress {
+            OwnerStep::NotReusable => {
+                self.task.interp.finish_resident_yielding_semantic_pair()?;
+                return Ok(Step::NotReusable);
+            }
+            OwnerStep::Reused => {
+                self.task.interp.finish_resident_yielding_semantic_pair()?;
+                return Ok(Step::Reused);
+            }
+            OwnerStep::Pending(step) => step,
+        };
+        let reservation = match step.progress {
+            Progress::Pending { .. } => return Ok(Step::Pending),
+            Progress::NeedPairCapacity { .. } => dreamvm_interp::YieldingSemanticPairReservation::Pair,
+            Progress::NeedHashCapacity { .. } => dreamvm_interp::YieldingSemanticPairReservation::Hash,
+            Progress::NeedBindingCapacity { .. } => dreamvm_interp::YieldingSemanticPairReservation::Binding,
+            Progress::NeedResidentIdentityCapacity { .. } => dreamvm_interp::YieldingSemanticPairReservation::ResidentIdentity,
+            Progress::NeedHybridScheduleCapacity { .. } => dreamvm_interp::YieldingSemanticPairReservation::Schedule,
+            Progress::RetireDuplicateResidentRoot { duplicate_role, canonical_role, .. } => {
+                self.task.interp.retire_resident_yielding_semantic_pair_duplicate_root(duplicate_role, canonical_role)?;
+                return Ok(Step::Pending);
+            }
+            _ => return Err(Failure::BackendInvariant),
+        };
+        match self.task.interp.reserve_resident_yielding_semantic_pair(reservation) {
+            Ok(()) | Err(Failure::Allocation) => Ok(Step::Pending),
+            Err(failure) => Err(failure),
+        }
+    }
+
     fn retain_flat_map_keys(
         &mut self,
         map: dreamvm_error::YieldingRootId,
