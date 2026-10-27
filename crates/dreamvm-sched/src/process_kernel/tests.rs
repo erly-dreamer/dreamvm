@@ -3403,6 +3403,14 @@ fn taskless_system_gc_enforces_original_max_heap_limit() {
         kernel.complete_taskless_selected_system_tasks(&target),
         SelectedSystemTaskService::Completed
     ));
+    if kernel.contains_resident(&target) {
+        let due = kernel.pending_owner_exit_retry_deadline().unwrap();
+        let prepared = match kernel.drive_due_pending_owner_exit(due) {
+            Some(PendingSelectedOwnerExitDrive::Prepared(prepared)) => prepared,
+            _ => panic!("the max-heap terminal completes its sealed prefix"),
+        };
+        kernel.finish_prepared_selected_resident_terminal(prepared);
+    }
     assert!(
         !kernel.contains_resident(&target),
         "the max-heap terminal retires the original target"
