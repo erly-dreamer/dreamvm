@@ -107,7 +107,6 @@ pub(super) fn physical_requested_bytes(owner: &RegionSetOwner) -> usize {
         + core.cold.capacity() * size_of::<physical::ColdSlot>()
         + core.young_cold_slots.capacity() * size_of::<u32>()
         + core.free_cold_slots.capacity() * size_of::<u32>()
-        + core.literal_origins.capacity() * size_of::<ResidentLiteralOrigin>()
         + physical_boxed_requested_bytes(owner)
 }
 
@@ -319,13 +318,12 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
     );
     let core = owner.core.as_ref().unwrap();
     eprintln!(
-        "safe_core_fields marker={} descriptor={} young={} old={} cold_header={} literal_header={} box_header={}",
+        "safe_core_fields marker={} descriptor={} young={} old={} cold_header={} box_header={}",
         size_of_val(&core.marker),
         size_of_val(&core.descriptor),
         size_of_val(&core.young),
         size_of_val(&core.old),
         size_of_val(&core.cold),
-        size_of_val(&core.literal_origins),
         size_of::<ControlBox<RegionSetCore, OriginAllocator>>()
     );
     for capacity in [1, 7] {

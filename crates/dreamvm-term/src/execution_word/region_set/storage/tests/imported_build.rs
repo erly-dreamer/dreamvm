@@ -2157,10 +2157,6 @@ fn fitting_cold_literal_cohort_uses_vacancies_and_preserves_compound_aliases() {
         )
         .unwrap();
     let parent = imported.exported_roots[0];
-    assert!(
-        sender.live_header().unwrap().literal_origins.is_empty(),
-        "an unpublished module area imports through owning expansion"
-    );
     let mut scalar = ExecutionWord::nil();
     sender
         .project_owner_tuple_element_into(parent, 0, &mut scalar)
@@ -2254,9 +2250,7 @@ fn fitting_cold_literal_cohort_uses_vacancies_and_preserves_compound_aliases() {
     assert_eq!(
         b5_families::physical_identity(&owner),
         backing,
-        "the reserved cold cohort fits without moving its B5 backing; origin capacity {} -> {}, requested bytes {} -> {}",
-        backing_state.literal_origin_capacity,
-        after_state.literal_origin_capacity,
+        "the reserved cold cohort fits without moving its B5 backing; requested bytes {} -> {}",
         backing_state.requested_bytes,
         after_state.requested_bytes
     );
@@ -2296,10 +2290,6 @@ fn fitting_cold_literal_cohort_uses_vacancies_and_preserves_compound_aliases() {
     let header = owner.live_header().unwrap();
     assert_eq!(header.descriptor.cold_len, 3);
     assert_eq!(header.free_cold_slots.len(), 0);
-    assert!(
-        header.literal_origins.is_empty(),
-        "ordinary expansion does not publish copied literal-origin rows"
-    );
     results.push(commit.exported_root);
     assert_heap_stock_matches_census(&owner);
     // The two separately detached float roots each contribute two
@@ -2323,12 +2313,6 @@ fn fitting_cold_literal_cohort_uses_vacancies_and_preserves_compound_aliases() {
         .collect_stopped(results.into_boxed_slice())
         .ok()
         .unwrap();
-    for origin in &collected.owner.live_header().unwrap().literal_origins {
-        collected
-            .owner
-            .with_term_ref(&domain.lease, origin.word, |_| ())
-            .unwrap();
-    }
     assert_heap_stock_matches_census(&collected.owner);
     collected.owner.close();
 }
@@ -4521,13 +4505,6 @@ fn activated_module_literal_import_freezes_flat_order_and_builds_hamt() {
             .resolve_external_root(reference)
             .expect("each imported map retains its exact area coordinate");
         assert!(flat_area.contains_public_root(coordinate));
-        assert!(
-            !source
-                .literal_origins
-                .iter()
-                .any(|origin| origin.word == root),
-            "the exact area binding qualifies the imported root"
-        );
     }
     for root in installed_hamt
         .rewritten_existing_roots
@@ -4733,13 +4710,6 @@ fn activated_nested_hamt_import_retains_only_store_owned_fragment_roots() {
                 .resolve_external_root(reference)
                 .expect("the root resolves in its exact area binding");
             assert!(bound_area.contains_public_root(coordinate));
-            assert!(
-                !source
-                    .literal_origins
-                    .iter()
-                    .any(|origin| origin.word == root),
-                "the area binding qualifies the imported root without an origin row"
-            );
         };
     assert_root_uses_area(&first_source, first_area, first_commit.exported_roots[0]);
     assert_root_uses_area(&second_source, second_area, second_commit.exported_roots[0]);
@@ -5183,12 +5153,7 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
     assert!(commit.rewritten_existing_roots.is_none());
     let after = owner_projection_state(&owner);
     assert_eq!(after.base_address, before.base_address);
-    assert_eq!(
-        after.requested_bytes,
-        before.requested_bytes
-            + (after.literal_origin_capacity - before.literal_origin_capacity)
-                * size_of::<ResidentLiteralOrigin>()
-    );
+    assert_eq!(after.requested_bytes, before.requested_bytes);
     assert_eq!(
         after.requested_bytes,
         super::b5_families::physical_requested_bytes(&owner)
@@ -5274,11 +5239,6 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
         })
         .unwrap();
     assert_eq!(owner.scan_binary_vheap(&roots).unwrap(), base);
-    let origins = owner.live_header().unwrap().literal_origins.clone();
-    assert!(
-        origins.is_empty(),
-        "a copied module literal does not retain source identity"
-    );
     let original_root_count = roots.len();
     let mut all_roots = roots.into_vec();
     all_roots.extend(commit.exported_roots.iter().copied());
@@ -5291,8 +5251,6 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
         collected.roots[original_root_count],
         collected.roots[original_root_count + 1]
     );
-    let forwarded = &collected.owner.live_header().unwrap().literal_origins;
-    assert!(forwarded.is_empty());
     // The direct tail is a copy, so it cannot qualify a later module-literal
     // reuse even while the copied graph remains rooted.
     let before_reimport = owner_projection_state(&collected.owner);
@@ -5377,14 +5335,6 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
         .ok()
         .expect("dropping literal roots collects their weak origins");
     assert_eq!(collected.retirement_incident, None);
-    assert!(
-        collected
-            .owner
-            .live_header()
-            .unwrap()
-            .literal_origins
-            .is_empty()
-    );
     collected.owner.close();
 
     // Canonical direct maps carry their map head and key tuple in the direct
@@ -5522,8 +5472,6 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
                 assert_eq!(
                     after.requested_bytes,
                     before.requested_bytes
-                        + (after.literal_origin_capacity - before.literal_origin_capacity)
-                            * size_of::<ResidentLiteralOrigin>()
                         + if literal_index >= 2 {
                             size_of::<ResidentFunDescriptor>()
                         } else {
@@ -5751,13 +5699,6 @@ fn activated_direct_literal_graph_appends_without_relocating_retained_roots() {
         if word != root_words[0] {
             assert_ne!(coordinate, tuple_coordinate);
         }
-        assert!(
-            !source
-                .literal_origins
-                .iter()
-                .any(|origin| origin.word == word),
-            "the exact public area coordinate qualifies every imported object"
-        );
     }
     let detached = owner
         .detach_fragment_root_batch_for_test(&domain.lease, &[root])
@@ -5853,13 +5794,9 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
         .unwrap();
     let after = owner_projection_state(&owner);
     assert_eq!(
-        after.base_address,
-        before.base_address,
-        "the pre-grown empty-map import moved the core; origin capacity {} -> {}, requested bytes {} -> {}",
-        before.literal_origin_capacity,
-        after.literal_origin_capacity,
-        before.requested_bytes,
-        after.requested_bytes
+        after.base_address, before.base_address,
+        "the pre-grown empty-map import moved the core; requested bytes {} -> {}",
+        before.requested_bytes, after.requested_bytes
     );
     assert_eq!(after.requested_bytes, before.requested_bytes);
     assert_eq!(
@@ -5894,7 +5831,6 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
         Some(DescriptorProjectionState::LiteralArea { roots, .. })
             if roots.contains(&coordinate)
     ));
-    assert!(source.literal_origins.is_empty());
     assert_eq!(
         commit.rewritten_existing_roots.as_deref(),
         Some(roots.as_ref())
@@ -6303,12 +6239,6 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
         .resolve_external_root(reference)
         .expect("the retained root resolves in the retired source area");
     assert!(area.contains_public_root(coordinate));
-    assert!(
-        !source
-            .literal_origins
-            .iter()
-            .any(|origin| origin.word == roots[0])
-    );
     // A real activated persistent literal requires allocating literal marks.
     // Original max-heap refusal must precede that post-admission work, as
     // well as every planner buffer and unpublished candidate.
@@ -6413,13 +6343,6 @@ fn retired_persistent_value_moves_only_its_resident_aliases_to_old() {
         );
         assert_eq!(source.descriptor.young_len, 2);
         assert_eq!(source.descriptor.young_survivor_words, 2);
-        assert!(
-            !source
-                .literal_origins
-                .iter()
-                .any(|entry| entry.word == roots[0] || entry.word == roots[1]),
-            "area-qualified imports do not carry inherited origin rows"
-        );
     }
     let physical = owner.scan_binary_vheap(&roots).unwrap();
     assert_eq!(
@@ -6512,12 +6435,6 @@ fn cla_literal_fixture(
         .resolve_external_root(reference)
         .expect("the live binding names the exact public root");
     assert!(area.contains_public_root(coordinate));
-    assert!(
-        !source
-            .literal_origins
-            .iter()
-            .any(|entry| entry.word == roots[0])
-    );
     // This Term fixture has made the owner roots visible and now models the
     // publication boundary releasing its source-admission custody.
     drop(std::mem::take(&mut imported.literal_area_admissions));
@@ -6860,12 +6777,6 @@ fn cla_copies_selected_area_edges_in_unreachable_attached_allocations() {
         .resolve_external_root(child_reference)
         .expect("the attached child retains its exact public source coordinate");
     assert!(child_area.contains_public_root(child_coordinate));
-    assert!(
-        !source
-            .literal_origins
-            .iter()
-            .any(|entry| entry.word == original_child)
-    );
     let mut roots = vec![payload];
     let mut carriers = ClaTestCarriers(vec![ClaTestCarrier {
         span: Some(span),
@@ -7147,12 +7058,6 @@ fn nested_message_binary_keeps_its_original_literal_lease_role() {
         .expect("the persistent root resolves in its admitted source area");
     assert!(published_area.contains_public_root(published_coordinate));
     assert!(!published_area.same_source(release.area().unwrap()));
-    assert!(
-        !source
-            .literal_origins
-            .iter()
-            .any(|origin| origin.word == children[2])
-    );
     assert!(matches!(
         children[3].decode().unwrap(),
         DecodedExecutionWord::Direct(_)
@@ -9168,12 +9073,6 @@ fn ordinary_detach_transports_area_provenance_to_a_fresh_binding() {
                 DecodedExecutionWord::Direct(_) => None,
                 _ => panic!("the selected literal root is direct or area-bound"),
             };
-            assert!(
-                !source
-                    .literal_origins
-                    .iter()
-                    .any(|origin| origin.word == root)
-            );
             area
         };
         assert_eq!(
@@ -9265,12 +9164,6 @@ fn ordinary_detach_transports_area_provenance_to_a_fresh_binding() {
             .resolve_external_root(reference)
             .expect("the imported root resolves in the current binding area");
         assert!(current_area.contains_public_root(current_coordinate));
-        assert!(
-            !source
-                .literal_origins
-                .iter()
-                .any(|origin| origin.word == imported.exported_roots[0])
-        );
         if let Some(previous_area) = previous_area.as_ref() {
             assert!(!current_area.same_source(previous_area));
         }

@@ -3701,8 +3701,6 @@ fn fused_tuple_update_relocates_existing_compound_roots_once() {
             assert_eq!(commit.constructed_objects, 1);
             assert_eq!(commit.constructed_words, 4);
             let source = commit.rewritten_existing_roots[0];
-            let live = LiveB5Source::open(&owner).unwrap();
-            assert!(live.literal_origins.is_empty());
             owner
                 .with_term_ref(&domain.lease, commit.exported_root, |tuple| {
                     assert_eq!(
@@ -4833,7 +4831,6 @@ struct OwnerProjectionState {
     base_address: usize,
     backing_identity: (usize, usize, usize, usize, usize, usize),
     requested_bytes: usize,
-    literal_origin_capacity: usize,
     identity: (RegionOwnerGeneration, TermScopeEpoch),
     descriptor: CanonicalDescriptor,
     direct_words: Box<[(DirectSpace, usize, DirectStartShape, ObjectStorageWord)]>,
@@ -4977,7 +4974,6 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
         base_address: b5_families::physical_identity(owner).0,
         backing_identity: b5_families::physical_identity(owner),
         requested_bytes: source.core.requested_bytes(),
-        literal_origin_capacity: source.core.literal_origins.capacity(),
         identity: owner.owner_identity().unwrap(),
         descriptor: source.descriptor,
         direct_words: direct_words.into_boxed_slice(),
@@ -7656,12 +7652,6 @@ fn persistent_internal_pid_port_keep_their_literal_area_coordinates() {
             .count(),
         1
     );
-    assert!(
-        !source
-            .literal_origins
-            .iter()
-            .any(|origin| origin.word == tuple)
-    );
     let root_words = owner
         .with_owner_term_ref(tuple, |tuple| {
             tuple
@@ -7971,12 +7961,6 @@ fn unread_literal_edges_append_without_recopying_message_shells() {
         .resolve_external_root(reference)
         .expect("the live label retains its exact original area offset");
     assert!(area.contains_public_root(coordinate));
-    assert!(
-        !source
-            .literal_origins
-            .iter()
-            .any(|origin| origin.word == roots[1])
-    );
     let retired_area = release.area().unwrap();
     for root in fields {
         owner
@@ -8111,12 +8095,6 @@ fn unread_literal_nested_binary_occurrences_copy_headers_and_share_payload() {
                 .resolve_external_root(reference)
                 .expect("the imported root resolves to its exact public area coordinate");
             assert!(area.contains_public_root(coordinate));
-            assert!(
-                !source
-                    .literal_origins
-                    .iter()
-                    .any(|origin| origin.word == roots[0])
-            );
             area.clone()
         };
         drop(std::mem::take(&mut imported.literal_area_admissions));
@@ -8755,12 +8733,6 @@ fn unread_literal_grafts_preserve_surrounding_descriptor_containers() {
             .literal_area_binding(reference, RelocationWordLocation::Root(0))
             .unwrap();
         assert!(area.same_source(retired_area));
-        assert!(
-            !source
-                .literal_origins
-                .iter()
-                .any(|origin| origin.word == roots[1])
-        );
         roots[1] = ExecutionWord::nil();
         assert_eq!(
             owner.contains_retired_persistent_literal_references(&domain.lease, &roots, &release),

@@ -2465,10 +2465,6 @@ fn literal_area_detach_fixture(
 
     if let Some(area) = area.as_ref() {
         let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
-        assert!(
-            source.literal_origins.is_empty(),
-            "resident area placements keep their source in the cold binding"
-        );
         assert_eq!(
             (0..source.descriptor.cold_len)
                 .filter(|index| {
@@ -2595,7 +2591,6 @@ fn module_literal_copy_detach_unpublished_area_stays_copy_only() {
         first.decode(),
         Ok(DecodedExecutionWord::Direct(_))
     ));
-    assert!(owner.live_header().unwrap().literal_origins.is_empty());
 
     let second_commit = owner
         .install_prepared_same_vm_module_literal_batch(
@@ -2616,7 +2611,6 @@ fn module_literal_copy_detach_unpublished_area_stays_copy_only() {
         Ok(DecodedExecutionWord::Direct(_))
     ));
     assert_ne!(retained, second);
-    assert!(owner.live_header().unwrap().literal_origins.is_empty());
     owner
         .with_owner_term_ref_pair(retained, second, |left, right| {
             assert!(left.exact_equal(&right).unwrap());
@@ -2657,7 +2651,6 @@ fn literal_area_detach_uses_checked_area_provenance_without_process_rows() {
             (area, selected_root)
         };
         let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
-        assert!(source.literal_origins.is_empty());
         let traversal = trace_region_set_detach_cohort(
             &source,
             &[root],
@@ -2798,13 +2791,6 @@ fn detached_interior_area_root_reimports_while_live_and_copies_after_close() {
         live_area.resolve_external_root(live_reference),
         Some(source_root)
     );
-    assert!(
-        live_target
-            .live_header()
-            .unwrap()
-            .literal_origins
-            .is_empty()
-    );
     drop(std::mem::take(&mut live_commit.literal_area_admissions));
 
     area.close_admission();
@@ -2831,13 +2817,6 @@ fn detached_interior_area_root_reimports_while_live_and_copies_after_close() {
         Ok(DecodedExecutionWord::Direct(_))
     ));
     assert!(!closed_target.may_reference_literal_area(&area));
-    assert!(
-        closed_target
-            .live_header()
-            .unwrap()
-            .literal_origins
-            .is_empty()
-    );
     closed_target
         .with_owner_term_ref(copied, |term| {
             assert_eq!(term.tuple_arity().unwrap(), Some(2));
@@ -2885,7 +2864,6 @@ fn literal_area_detach_skips_process_origin_scratch() {
             traversal,
             RegionSetFragmentDetachFaultSelector::default(),
         );
-        assert!(source.literal_origins.is_empty());
         if runtime_nodes == 0 && selected.is_none() {
             assert!(matches!(
                 prepared,
@@ -2911,74 +2889,6 @@ fn literal_area_detach_skips_process_origin_scratch() {
         );
         assert_eq!(owner_projection_state(&owner), before);
     }
-}
-
-#[test]
-fn legacy_direct_origin_selection_refusal_preserves_the_owner() {
-    let domain = Domain::new();
-    let literal = EtfTerm::Tuple(vec![EtfTerm::Tuple(vec![EtfTerm::SmallInteger(37)])]);
-    let cohort = domain
-        .lease
-        .activate_module_literal_image(
-            &[ModuleLiteralInput::etf(&literal)],
-            module_literal_activation_identity(),
-            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
-        )
-        .unwrap();
-    let area = cohort
-        .resident_literal_area()
-        .expect("the module image has one immutable source area")
-        .clone();
-    area.enable_admission().unwrap();
-    let source_root = area.root_coordinate(0).unwrap();
-    let origin = ImmutableLiteralSourceOrigin::from_resident_area(area, source_root).unwrap();
-
-    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-        let small = builder.small(37)?;
-        let child = builder.tuple(&[small])?;
-        let root = builder.tuple(&[child])?;
-        builder.select_result(root)
-    })
-    .unwrap()
-    .prepare_same_vm_process_term_build(
-        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
-    )
-    .unwrap();
-    let root = owner
-        .install_prepared_term_build(
-            &domain.lease,
-            Box::new([]),
-            RegionSetFragmentInstallVHeapBase::default(),
-            plan,
-        )
-        .unwrap()
-        .exported_root;
-    let before = owner_projection_state(&owner);
-    let origins = [ResidentLiteralOrigin {
-        origin,
-        source_root,
-        word: root,
-    }];
-    let mut source = LiveB5Source::open_region_set_detach(&owner).unwrap();
-    source.literal_origins = &origins;
-    let traversal = trace_region_set_detach_cohort(
-        &source,
-        &[root],
-        RegionSetFragmentDetachFaultSelector::default(),
-        false,
-    )
-    .unwrap();
-    assert_eq!(traversal.nodes.len(), 2);
-    let fault = RegionSetFragmentDetachFaultSelector::selected(
-        RegionSetFragmentDetachFaultPoint::LiteralOriginSelectionAllocation,
-    );
-    assert!(matches!(
-        seal_region_set_detach_source(&source, &domain.lease, &[root], traversal, fault),
-        Err(RegionSetFragmentDetachRejection::AllocationFailure)
-    ));
-    assert_eq!(owner_projection_state(&owner), before);
 }
 
 #[test]
