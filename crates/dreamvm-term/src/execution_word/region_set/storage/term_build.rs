@@ -751,8 +751,9 @@ impl<'build> TermBuilder<'build> {
             ActiveWritableSeedCapacity::FreshExact,
         )
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        let descriptor = ResidentBinaryLeaseDescriptor::from_seeded_active_writable(owner)
+        let mut descriptor = ResidentBinaryLeaseDescriptor::from_seeded_active_writable(owner)
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        descriptor.zero_semantic_shell = bit_len <= BINARY_INLINE_BITS_LIMIT;
         self.seeded_active_writable_binary(
             descriptor,
             bit_len,
@@ -938,7 +939,7 @@ impl<'build> TermBuilder<'build> {
             BinaryLeaseGeneration::Young,
             descriptor.owner.clone_exact(),
         );
-        descriptor.synthetic_match_backing =
+        descriptor.zero_semantic_shell =
             source_provenance == TermBuildBinarySource::MatchContextBacking;
         self.nodes
             .try_reserve(1)

@@ -1168,6 +1168,7 @@ fn fresh_writable_finalization_is_exact_and_forces_the_next_append_to_copy() {
             } else {
                 None
             };
+            let semantic_before = owner.heap_word_observation();
             let writer = if fitting {
                 let payload = OwnedBitstringBytes::try_from_vec(bytes.clone(), bits).unwrap();
                 let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
@@ -1209,7 +1210,9 @@ fn fresh_writable_finalization_is_exact_and_forces_the_next_append_to_copy() {
                 active_writable_state(&owner, writer),
                 (Some(1), 1, true, true, expected_charge, bytes.clone())
             );
+            assert_eq!(owner.heap_word_observation(), semantic_before);
             owner.finalize_fresh_writable_binary(writer).unwrap();
+            assert_eq!(owner.heap_word_observation(), semantic_before);
             assert_eq!(
                 active_writable_state(&owner, writer),
                 (Some(1), 1, false, false, expected_charge, bytes.clone())

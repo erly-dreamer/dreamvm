@@ -296,13 +296,14 @@ use super::super::term_domain::{
 };
 use super::super::{
     BINARY_WINDOW_ACTIVE_WRITABLE, BINARY_WINDOW_ALIAS, BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED,
-    BINARY_WINDOW_MATCH_BACKING, BINARY_WINDOW_MATCH_INLINE, DecodedExecutionWord,
-    DecodedFragmentStorageWord, DirectKind, DirectReference, ExecutionWord, ExecutionWordError,
-    ExternalKind, ExternalReference, FragmentBuildRejection, FragmentReferenceKind,
-    FragmentStorageWord, FragmentStorageWordError, LexicalFconvF64, LexicalFunctionArityArgument,
-    LexicalTermClass, MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_PROCESS_HEAP_WORDS, ObjectKind,
-    ObjectStorageControl, ObjectStorageWord, RegionOwnerGeneration, RegionSetExactImmediate,
-    RegionSetExactProbe, SegmentId, TermScopeEpoch, WordCount, WordOffset,
+    BINARY_WINDOW_MATCH_BACKING, BINARY_WINDOW_MATCH_INLINE, BINARY_WINDOW_TEMP_INLINE,
+    DecodedExecutionWord, DecodedFragmentStorageWord, DirectKind, DirectReference, ExecutionWord,
+    ExecutionWordError, ExternalKind, ExternalReference, FragmentBuildRejection,
+    FragmentReferenceKind, FragmentStorageWord, FragmentStorageWordError, LexicalFconvF64,
+    LexicalFunctionArityArgument, LexicalTermClass, MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
+    MAX_PROCESS_HEAP_WORDS, ObjectKind, ObjectStorageControl, ObjectStorageWord,
+    RegionOwnerGeneration, RegionSetExactImmediate, RegionSetExactProbe, SegmentId, TermScopeEpoch,
+    WordCount, WordOffset,
 };
 use super::super::{
     OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
@@ -801,8 +802,8 @@ struct ResidentBinaryLeaseDescriptor {
     borrowed_immutable: bool,
     /// Policy words settled for this lease; physical pinning does not settle.
     policy_credited_words: usize,
-    /// A private match-context backing has no independent semantic shell.
-    synthetic_match_backing: bool,
+    /// An internal backing has no independent semantic BinRef shell.
+    zero_semantic_shell: bool,
 }
 
 impl ResidentBinaryLeaseDescriptor {
@@ -811,7 +812,7 @@ impl ResidentBinaryLeaseDescriptor {
         Self {
             owner,
             policy_credited_words,
-            synthetic_match_backing: false,
+            zero_semantic_shell: false,
             generation,
             writable_epoch: 0,
             writable_active: false,
@@ -825,7 +826,7 @@ impl ResidentBinaryLeaseDescriptor {
         Ok(Self {
             owner,
             policy_credited_words,
-            synthetic_match_backing: false,
+            zero_semantic_shell: false,
             generation: BinaryLeaseGeneration::Young,
             writable_epoch: 1,
             writable_active: true,
@@ -839,7 +840,7 @@ impl ResidentBinaryLeaseDescriptor {
         Ok(Self {
             owner,
             policy_credited_words,
-            synthetic_match_backing: false,
+            zero_semantic_shell: false,
             generation: BinaryLeaseGeneration::Young,
             writable_epoch: 1,
             writable_active: true,
@@ -864,7 +865,7 @@ impl ResidentBinaryLeaseDescriptor {
         Ok(Self {
             owner,
             policy_credited_words,
-            synthetic_match_backing: false,
+            zero_semantic_shell: false,
             generation,
             writable_epoch: 0,
             writable_active: false,
@@ -7815,7 +7816,10 @@ impl<'owner> LiveB5Source<'owner> {
                 .ok_or(B5RelocationRejection::DirectObjectOutsideLiveExtent { space, index })?;
             if payload >= 2 {
                 let mode = self.word(space, index + 1)?.raw();
-                let active = mode == BINARY_WINDOW_ACTIVE_WRITABLE;
+                let active = matches!(
+                    mode,
+                    BINARY_WINDOW_ACTIVE_WRITABLE | BINARY_WINDOW_TEMP_INLINE
+                );
                 if matches!(mode, BINARY_WINDOW_LEASED | BINARY_WINDOW_MATCH_BACKING) || active {
                     if payload != if active { 6 } else { 5 } {
                         return Err(DescriptorPayloadRejection::BinaryWindow(
@@ -8024,8 +8028,14 @@ impl<'owner> LiveB5Source<'owner> {
                     None,
                 ))
             }
-            BINARY_WINDOW_LEASED | BINARY_WINDOW_MATCH_BACKING | BINARY_WINDOW_ACTIVE_WRITABLE => {
-                let active_writable = mode == BINARY_WINDOW_ACTIVE_WRITABLE;
+            BINARY_WINDOW_LEASED
+            | BINARY_WINDOW_MATCH_BACKING
+            | BINARY_WINDOW_ACTIVE_WRITABLE
+            | BINARY_WINDOW_TEMP_INLINE => {
+                let active_writable = matches!(
+                    mode,
+                    BINARY_WINDOW_ACTIVE_WRITABLE | BINARY_WINDOW_TEMP_INLINE
+                );
                 if payload_words != if active_writable { 6 } else { 5 } {
                     return Err(DescriptorPayloadRejection::BinaryWindow(
                         BinaryWindowPayloadRejection::WrongPayloadWords,
@@ -13481,6 +13491,8 @@ impl RegionSetOwner {
                 } => {
                     let (kind, bit_start, bit_len) = (*kind, *bit_start, *bit_len);
                     let match_backing = *provenance == TermBuildBinarySource::MatchContextBacking;
+                    let temporary_inline = *provenance == TermBuildBinarySource::TemporaryWritable
+                        && bit_len <= BINARY_INLINE_BITS_LIMIT;
                     let TermBuildNodePlacement::Binary {
                         offset,
                         lease_ordinal,
@@ -13533,6 +13545,8 @@ impl RegionSetOwner {
                         );
                         words.push(ObjectStorageWord::from_raw(if match_backing {
                             BINARY_WINDOW_MATCH_BACKING
+                        } else if temporary_inline {
+                            BINARY_WINDOW_TEMP_INLINE
                         } else if active_epoch == 0 {
                             BINARY_WINDOW_LEASED
                         } else {
@@ -15890,7 +15904,7 @@ fn initialize_relocated_descriptors(
                     } else {
                         source_descriptor.policy_credited_words
                     },
-                    synthetic_match_backing: source_descriptor.synthetic_match_backing,
+                    zero_semantic_shell: source_descriptor.zero_semantic_shell,
                 })
             }
             DescriptorRecordKind::ResidentMatchContext => {
@@ -18146,6 +18160,8 @@ fn initialize_term_build_nodes(
                 let bit_start = *bit_start;
                 let bit_len = *bit_len;
                 let match_backing = *provenance == TermBuildBinarySource::MatchContextBacking;
+                let temporary_inline = *provenance == TermBuildBinarySource::TemporaryWritable
+                    && bit_len <= BINARY_INLINE_BITS_LIMIT;
                 let TermBuildNodePlacement::Binary {
                     offset,
                     lease_ordinal,
@@ -18169,6 +18185,11 @@ fn initialize_term_build_nodes(
                     let descriptor_index = first_descriptor_index
                         .checked_add(lease_ordinal)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let active_epoch = if descriptor.writable_active {
+                        descriptor.writable_epoch
+                    } else {
+                        0
+                    };
                     install_initial_term_build_descriptor(
                         draft,
                         descriptor_index,
@@ -18181,20 +18202,31 @@ fn initialize_term_build_nodes(
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                     let reference = ExecutionWord::external(ExternalKind::Boxed, one_based_slot, 0)
                         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-                    let words = [
-                        ObjectStorageWord::header(kind, 5)
-                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-                        ObjectStorageWord::from_raw(if match_backing {
-                            BINARY_WINDOW_MATCH_BACKING
-                        } else {
-                            BINARY_WINDOW_LEASED
-                        }),
-                        ObjectStorageWord::from_raw(bit_len),
-                        ObjectStorageWord::from_raw(bit_start),
-                        ObjectStorageWord::execution(reference),
-                        ObjectStorageWord::from_raw(DescriptorSlotGeneration::INITIAL.get()),
-                    ];
-                    for (word_offset, word) in words.into_iter().enumerate() {
+                    let mut words = [ObjectStorageWord::uninitialized(); 7];
+                    words[0] =
+                        ObjectStorageWord::header(kind, if active_epoch == 0 { 5 } else { 6 })
+                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                    words[1] = ObjectStorageWord::from_raw(if match_backing {
+                        BINARY_WINDOW_MATCH_BACKING
+                    } else if temporary_inline {
+                        BINARY_WINDOW_TEMP_INLINE
+                    } else if active_epoch == 0 {
+                        BINARY_WINDOW_LEASED
+                    } else {
+                        BINARY_WINDOW_ACTIVE_WRITABLE
+                    });
+                    words[2] = ObjectStorageWord::from_raw(bit_len);
+                    words[3] = ObjectStorageWord::from_raw(bit_start);
+                    let reference_offset = if active_epoch == 0 { 4 } else { 5 };
+                    if active_epoch != 0 {
+                        words[4] = ObjectStorageWord::from_raw(active_epoch);
+                    }
+                    words[reference_offset] = ObjectStorageWord::execution(reference);
+                    words[reference_offset + 1] =
+                        ObjectStorageWord::from_raw(DescriptorSlotGeneration::INITIAL.get());
+                    for (word_offset, word) in
+                        words.into_iter().take(reference_offset + 2).enumerate()
+                    {
                         write_relocated_direct_word(
                             draft,
                             DirectSpace::Young,
@@ -21584,8 +21616,7 @@ fn reachable_cold_heap_words(
                     // select the original concrete lease in this source loan.
                     let descriptor = record.binary_lease();
                     descriptor.validate_process_ownership()?;
-                    (!descriptor.borrowed_immutable && !descriptor.synthetic_match_backing)
-                        .then_some(3)
+                    (!descriptor.borrowed_immutable && !descriptor.zero_semantic_shell).then_some(3)
                 }
                 DescriptorRecordKind::Vacant => None,
             };

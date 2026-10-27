@@ -118,7 +118,7 @@ impl ColdRecord {
                 }
             }
             Self::BinaryLease(record)
-                if !record.borrowed_immutable && !record.synthetic_match_backing =>
+                if !record.borrowed_immutable && !record.zero_semantic_shell =>
             {
                 3
             }

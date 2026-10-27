@@ -1168,6 +1168,8 @@ impl RegionSetOwner {
                     source: provenance,
                 } => {
                     let match_backing = *provenance == TermBuildBinarySource::MatchContextBacking;
+                    let temporary_inline = *provenance == TermBuildBinarySource::TemporaryWritable
+                        && *bit_len <= BINARY_INLINE_BITS_LIMIT;
                     let TermBuildNodePlacement::Binary {
                         offset,
                         lease_ordinal,
@@ -1213,6 +1215,8 @@ impl RegionSetOwner {
                             );
                             words.push(ObjectStorageWord::from_raw(if match_backing {
                                 BINARY_WINDOW_MATCH_BACKING
+                            } else if temporary_inline {
+                                BINARY_WINDOW_TEMP_INLINE
                             } else if active_epoch == 0 {
                                 BINARY_WINDOW_LEASED
                             } else {
@@ -1235,7 +1239,7 @@ impl RegionSetOwner {
                                     writable_active: binary.writable_active,
                                     borrowed_immutable: binary.borrowed_immutable,
                                     policy_credited_words: binary.policy_credited_words,
-                                    synthetic_match_backing: binary.synthetic_match_backing,
+                                    zero_semantic_shell: binary.zero_semantic_shell,
                                 },
                             ))
                         }
