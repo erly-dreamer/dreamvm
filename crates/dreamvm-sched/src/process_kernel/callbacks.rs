@@ -410,6 +410,17 @@ pub(crate) struct ResidentCallbackContext<'context, 'store> {
 }
 
 impl ResidentCallbackContext<'_, '_> {
+    /// Admit the existing General Service for this exact resident.
+    pub(crate) fn prepare_general_service(
+        &mut self,
+        target: &DreamPid,
+    ) -> Result<(), crate::resident_store::ResidentSeatError> {
+        match &mut self.residents {
+            ResidentAccess::Current(resident) => resident.prepare_general_service(target),
+            ResidentAccess::Unleased(store) => store.nominate_pending_service(target, 0, 0),
+        }
+    }
+
     pub(crate) const CALLBACKS: ResidentCallbacks<Self> = Self::callbacks();
 
     /// Pure selected-slot readiness check while the original native heap loan
@@ -2132,13 +2143,7 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         {
             return true;
         }
-        let admitted = match &mut self.residents {
-            ResidentAccess::Current(resident) => {
-                resident.prepare_suspension_timer_release_service(target)
-            }
-            ResidentAccess::Unleased(store) => store.nominate_pending_service(target, 0, 0),
-        };
-        admitted.is_ok()
+        self.prepare_general_service(target).is_ok()
     }
 
     fn state(&self) -> &ProcessState {

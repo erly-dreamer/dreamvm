@@ -11661,11 +11661,8 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
             .is_some_and(|claim| claim.has_staged_arrival())
     }
 
-    /// Admit original General Service before a final suspender-exit mutation.
-    pub(crate) fn prepare_suspension_timer_release_service(
-        &mut self,
-        pid: &Pid,
-    ) -> Result<(), ResidentSeatError> {
+    /// Admit the original General Service for the current or peer resident.
+    pub(crate) fn prepare_general_service(&mut self, pid: &Pid) -> Result<(), ResidentSeatError> {
         let prepared = self.prepare_pending_pid(pid, PendingResidentKind::Service)?;
         let attach = |slot: &mut Option<PendingResidentServiceRetry>| match slot.as_mut() {
             Some(pending) => {
