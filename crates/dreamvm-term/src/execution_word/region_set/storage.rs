@@ -8693,13 +8693,6 @@ impl<'owner> LiveB5Source<'owner> {
                 let _ = record.literal_area();
                 ImplicitOldColdRoot::LiteralArea
             }
-            DescriptorRecordKind::ResidentMapOrigin => {
-                // SAFETY: the qualified private record contains only this
-                // fixed original child pair. The collector checks each child
-                // through the same pending traversal as ordinary roots.
-                let descriptor = record.map_origin();
-                ImplicitOldColdRoot::MapOrigin(descriptor.children)
-            }
             _ => {
                 let one_based_slot =
                     u32::try_from(index + 1).map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?;
@@ -9093,21 +9086,6 @@ impl<'owner> LiveB5Source<'owner> {
                 } else {
                     payload.validate()?;
                 }
-            }
-            DescriptorRecordKind::HamtMap => {
-                // SAFETY: the trusted slot kind and exact record plan select
-                // this complete detached store edge.
-                let payload = record.hamt();
-                if self.domain_pinned {
-                    debug_assert!(payload.validate_vm(self.marker()).is_ok());
-                } else {
-                    payload
-                        .validate_vm(self.marker())
-                        .map_err(DescriptorPayloadRejection::HamtMap)?;
-                }
-            }
-            DescriptorRecordKind::ResidentMapOrigin => {
-                return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
             }
             DescriptorRecordKind::ResidentLiteralArea => {
                 let area = record.literal_area();
@@ -10819,11 +10797,6 @@ fn remap_prepared_term_build_tail_slots(
                 }
                 ColdRecord::FlatMap(record) => {
                     for word in &mut record.children.slots {
-                        rewrite_child(word)?;
-                    }
-                }
-                ColdRecord::MapOrigin(record) => {
-                    for word in &mut record.children {
                         rewrite_child(word)?;
                     }
                 }
@@ -13315,47 +13288,9 @@ impl RegionSetOwner {
                         .map_err(|e| map_fragment_relocation_rejection(e.into()))?;
                     visit(index, &value.children.slots)
                 }
-                DescriptorRecordKind::ResidentMapOrigin => {
-                    let value = record.map_origin();
-                    visit(index, &value.children)
-                }
                 DescriptorRecordKind::ResidentMatchContext => {
                     let value = record.match_context();
                     visit(index, core::slice::from_ref(&value.source))
-                }
-                DescriptorRecordKind::HamtMap => {
-                    let value = record.hamt();
-                    value.validate_vm(source.marker()).map_err(|e| {
-                        map_fragment_relocation_rejection(
-                            DescriptorPayloadRejection::HamtMap(e).into(),
-                        )
-                    })?;
-                    let one_based_slot = NonZeroU32::new(
-                        u32::try_from(index + 1)
-                            .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
-                    )
-                    .expect("a checked descriptor has a nonzero ordinal");
-                    for entry in value.origins.entries() {
-                        for (child, token) in [entry.key(), entry.value()].into_iter().enumerate() {
-                            let origin = source
-                                .qualify_resident_map_origin(
-                                    value,
-                                    *token,
-                                    if child == 0 {
-                                        ResidentMapOriginRole::Key
-                                    } else {
-                                        ResidentMapOriginRole::Value
-                                    },
-                                    RelocationWordLocation::DescriptorChild {
-                                        one_based_slot,
-                                        index: child,
-                                    },
-                                )
-                                .map_err(map_fragment_relocation_rejection)?;
-                            visit(origin.source_index, &origin.descriptor.children)?;
-                        }
-                    }
-                    Ok(())
                 }
                 _ => Ok(()),
             }
@@ -13381,9 +13316,6 @@ impl RegionSetOwner {
             }
             DescriptorRecordKind::ResidentFun => {
                 record.fun_mut().children.slots[child] = copied;
-            }
-            DescriptorRecordKind::ResidentMapOrigin => {
-                record.map_origin_mut().children[child] = copied;
             }
             DescriptorRecordKind::ResidentMatchContext => {
                 assert_eq!(child, 0);
@@ -15685,7 +15617,6 @@ impl RegionSetOwner {
         let record = &mut self.live_core_mut()?.cold[one_based_slot.get() as usize - 1].record;
         let children: &mut [ExecutionWord] = match record.kind() {
             DescriptorRecordKind::ResidentFlatMap => &mut record.flat_map_mut().children.slots,
-            DescriptorRecordKind::ResidentMapOrigin => &mut record.map_origin_mut().children,
             DescriptorRecordKind::ResidentFun => &mut record.fun_mut().children.slots,
             DescriptorRecordKind::ResidentNativeRecord => {
                 &mut record.native_record_mut().children.slots
@@ -15903,7 +15834,6 @@ struct ValidatedBinaryLease {
 enum ImplicitOldColdRoot {
     Word(ExecutionWord),
     BinaryLease(ValidatedBinaryLease),
-    MapOrigin([ExecutionWord; 2]),
     LiteralArea,
 }
 
@@ -21406,25 +21336,6 @@ fn detach_descriptor_plan(
                 field_count: descriptor.children.len(),
             })
         }
-        DescriptorRecordKind::HamtMap => {
-            // SAFETY: the qualified slot and exact record kind select one
-            // initialized immutable HAMT descriptor.
-            let descriptor = record.hamt();
-            descriptor
-                .validate_vm(source.marker())
-                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            Ok(RegionSetDetachDescriptorPlan {
-                shape: FragmentObjectShape::HamtMap,
-                fragment_span: 3,
-                manifest: Some(RegionSetDetachManifestMode::PersistentMap {
-                    manifest_id: next_detach_manifest_id(manifest_lease_count)?,
-                }),
-                field_count: 0,
-            })
-        }
-        DescriptorRecordKind::ResidentMapOrigin => {
-            Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
-        }
         DescriptorRecordKind::ResidentBinaryLease => Err(
             RegionSetFragmentDetachRejection::UnsupportedFamily(TermFamily::Binary),
         ),
@@ -22768,117 +22679,6 @@ fn extend_b5_reachability(
                             )?;
                         }
                     }
-                    DescriptorRecordKind::HamtMap => {
-                        // SAFETY: checked record kind and extent select this
-                        // complete detached store edge.
-                        let descriptor = record.hamt();
-                        descriptor
-                            .validate_vm(source.marker())
-                            .map_err(DescriptorPayloadRejection::HamtMap)?;
-                        // The caller retains settled prefix charges. Full
-                        // traces and newly imported Stores still census here.
-                        if index >= reachability.binary_charge_descriptor_start {
-                            let observation = match lease_totals.as_deref_mut() {
-                                Some(totals) => totals.observe(&descriptor.store)?,
-                                None => {
-                                    descriptor
-                                        .store
-                                        .external_lease_census()
-                                        .map_err(B5RelocationRejection::PersistentMap)?
-                                        .observation
-                                }
-                            };
-                            fold_binary_lease_charge(
-                                descriptor.generation,
-                                observation.retained_words,
-                                observation.lease_count,
-                                &mut reachability.binary_vheap,
-                            )?;
-                            if slot.age == HeapObjectAge::Survivor {
-                                fold_binary_lease_charge(
-                                    BinaryLeaseGeneration::Young,
-                                    observation.retained_words,
-                                    observation.lease_count,
-                                    &mut reachability.young_binary_survivors,
-                                )?;
-                            }
-                        }
-                        let mut events = descriptor.origins.map.physical_events();
-                        while let Some(event) = events.next() {
-                            let Some(identity) = event.allocation_identity() else {
-                                continue;
-                            };
-                            if origin_allocations.contains(&identity) {
-                                if matches!(
-                                    event,
-                                    OtpHamtPhysicalEvent::HeadBitmapStart { .. }
-                                        | OtpHamtPhysicalEvent::HeadArray16Start { .. }
-                                        | OtpHamtPhysicalEvent::BitmapStart { .. }
-                                        | OtpHamtPhysicalEvent::CollisionStart { .. }
-                                        | OtpHamtPhysicalEvent::CollisionSequenceLeafStart { .. }
-                                        | OtpHamtPhysicalEvent::CollisionSequenceBranchStart { .. }
-                                ) {
-                                    events.skip_current_container();
-                                }
-                                continue;
-                            }
-                            origin_allocations
-                                .try_reserve(1)
-                                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-                            origin_allocations.insert(identity);
-                            let OtpHamtPhysicalEvent::Entry(entry) = event else {
-                                continue;
-                            };
-                            for (role, token) in
-                                [entry.key(), entry.value()].into_iter().enumerate()
-                            {
-                                let location = RelocationWordLocation::DescriptorChild {
-                                    one_based_slot,
-                                    index: role,
-                                };
-                                let qualified = source.qualify_resident_map_origin(
-                                    descriptor,
-                                    *token,
-                                    if role == 0 {
-                                        ResidentMapOriginRole::Key
-                                    } else {
-                                        ResidentMapOriginRole::Value
-                                    },
-                                    location,
-                                )?;
-                                if std::mem::replace(
-                                    &mut reachability.descriptors[qualified.source_index],
-                                    1,
-                                ) != 0
-                                {
-                                    continue;
-                                }
-                                let origin_slot = NonZeroU32::new(
-                                    u32::try_from(qualified.source_index + 1)
-                                        .map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?,
-                                )
-                                .expect("a one-based origin slot is nonzero");
-                                for (child_index, child) in
-                                    qualified.descriptor.children.iter().copied().enumerate()
-                                {
-                                    push_b5_trace_work(
-                                        pending,
-                                        traversal_bound,
-                                        (
-                                            child,
-                                            RelocationWordLocation::DescriptorChild {
-                                                one_based_slot: origin_slot,
-                                                index: child_index,
-                                            },
-                                        ),
-                                    )?;
-                                }
-                            }
-                        }
-                    }
-                    DescriptorRecordKind::ResidentMapOrigin => {
-                        unreachable!("private origin records are rejected before visitation")
-                    }
                     DescriptorRecordKind::ResidentBinaryLease => {
                         unreachable!("support-only leases are rejected before visitation")
                     }
@@ -23281,32 +23081,6 @@ fn b5_trace_traversal_bound(
                 // SAFETY: checked concrete-record premise.
                 let descriptor = record.flat_map();
                 descriptor.validate()?;
-                descriptor.children.len()
-            }
-            DescriptorRecordKind::HamtMap => {
-                // SAFETY: checked record kind and extent select this complete
-                // detached store edge.
-                let descriptor = record.hamt();
-                descriptor
-                    .validate_vm(source.marker())
-                    .map_err(DescriptorPayloadRejection::HamtMap)?;
-                // Each visible overlay pair can enqueue its key and value
-                // token before descriptor marks deduplicate origin children.
-                let edges = descriptor
-                    .origins
-                    .map
-                    .len()
-                    .checked_mul(2)
-                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-                bound = bound
-                    .checked_add(edges)
-                    .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-                0
-            }
-            DescriptorRecordKind::ResidentMapOrigin => {
-                // SAFETY: checked record kind and extent select this complete
-                // private origin descriptor.
-                let descriptor = record.map_origin();
                 descriptor.children.len()
             }
             DescriptorRecordKind::ResidentBinaryLease => {
