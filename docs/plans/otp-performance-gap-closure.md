@@ -194,8 +194,6 @@ admission through the existing receiver before claiming metadata fairness.
   sender/receiver transaction.
 - Complete exact map/cold occupancy, shared-root debit and OTP heap geometry,
   including shared-map and persistent-value stocks.
-- Preserve Flat merge identity for a left-key subset and co-age equal-key
-  literal key tuples with Old targets.
 - Complete young-only Minor by auditing real Old-to-Young writers, literal
   release edges and binary-vheap escalation. Minor currently preserves the
   original Old buffer and owners but conservatively traverses Old.

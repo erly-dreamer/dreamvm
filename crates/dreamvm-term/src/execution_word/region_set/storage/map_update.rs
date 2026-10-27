@@ -3331,11 +3331,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 task,
                 parent_role,
                 field,
-                if hybrid_entry.is_some() {
-                    PreparedLexicalSemanticValueLocus::RootedRole(child_role)
-                } else {
-                    PreparedLexicalSemanticValueLocus::RootedObject(child_role)
-                },
+                PreparedLexicalSemanticValueLocus::RootedObject(child_role),
             )
         {
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);

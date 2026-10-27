@@ -3300,9 +3300,6 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             Progress::NeedHashCapacity { .. } => {
                 dreamvm_interp::YieldingSemanticPairReservation::Hash
             }
-            Progress::NeedBindingCapacity { .. } => {
-                dreamvm_interp::YieldingSemanticPairReservation::Binding
-            }
             Progress::NeedResidentIdentityCapacity { .. } => {
                 dreamvm_interp::YieldingSemanticPairReservation::ResidentIdentity
             }

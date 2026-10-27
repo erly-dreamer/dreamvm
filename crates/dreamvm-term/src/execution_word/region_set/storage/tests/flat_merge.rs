@@ -25,7 +25,6 @@ fn reserve(
     match progress {
         P::Pending { .. } => {}
         P::NeedPairCapacity { .. } => workspace.try_reserve_pending_pair_capacity().unwrap(),
-        P::NeedBindingCapacity { .. } => workspace.try_reserve_pending_binding_capacity().unwrap(),
         P::NeedResidentIdentityCapacity { .. } => workspace
             .try_reserve_pending_resident_identity_capacity()
             .unwrap(),

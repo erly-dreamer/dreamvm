@@ -661,8 +661,8 @@ its exact marked totals; literal release and root-sensitive literal grafts
 use the current census. The stock counts direct objects, normalized BigInts,
 Float at two words, ordinary Ref/PID/Port identities, Fun, FlatMap and owned
 BinaryLease shells. Literal-reachable direct and cold descendants and borrowed
-literal leases contribute zero. MagicRef, Resource, MatchContext, MapOrigin,
-NativeRecord and HAMT records remain outside this census, so it is not complete
+literal leases contribute zero. MagicRef, Resource, MatchContext and
+NativeRecord remain outside this census, so it is not complete
 OTP heap accounting. Root-range observations still trace ordinary and combined
 reachability and subtract their exact difference; unread mailbox receipts
 cannot replace that query.

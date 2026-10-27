@@ -2442,7 +2442,7 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
     ) -> Result<LiveSemanticObject, PersistentMapRejection> {
         let object = self.live_root_object(role)?;
         if self.identities.get(&object) != Some(&role) {
-            return Err(PersistentMapRejection::SemanticPlanSourceChanged);
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
         Ok(object)
     }
