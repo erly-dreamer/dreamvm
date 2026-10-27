@@ -987,7 +987,7 @@ fn map_update_flat_key_order_uses_resident_atom_indices_and_nested_flat_schedule
 }
 
 #[test]
-fn lexical_hybrid_snapshot_crosses_same_vm_term_domains_and_collection() {
+fn lexical_direct_snapshot_crosses_same_vm_term_domains_and_collection() {
     let domain = Domain::new();
     let foreign = Domain::new_term_domain_in(domain.vm.clone());
     let cross_vm = Domain::new();
@@ -1000,115 +1000,30 @@ fn lexical_hybrid_snapshot_crosses_same_vm_term_domains_and_collection() {
         )
         .unwrap();
     let capability = qualification.lexical_semantic_capability();
-    let fragments = HamtFragmentDomain::new(&domain.vm);
-    let store = Arc::new(
-        PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), Vec::new()).unwrap(),
-    );
-    let mut owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
-    let mut map = external_word(1);
-    for number in 1..=3 {
-        let proof = execution_word_proof();
-        let segment = SegmentId::new(1).unwrap();
-        let structural = proof.structural_fragment_segment(
-            segment,
-            WordCount::new(4).unwrap(),
-            vec![
-                proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
-                proof.fragment_local(
-                    crate::FragmentReferenceKind::Boxed,
-                    segment,
-                    WordOffset::new(2).unwrap(),
-                ),
-                proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
-                proof.fragment_small(number).unwrap(),
-            ],
-            vec![
-                proof
-                    .fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
-                proof
-                    .fragment_object_start(WordOffset::new(2).unwrap(), FragmentObjectShape::Tuple),
-            ],
-        );
-        let root = proof.fragment_root_location(
-            FragmentRootShape::Boxed,
-            segment,
-            WordOffset::new(0).unwrap(),
-        );
-        let (storage, _) = proof
-            .fragment_storage_seal_candidate(vec![structural], vec![root])
-            .seal()
-            .unwrap()
-            .into_parts();
-        let shared = fragments
-            .fragment_domain
-            .begin_local(
-                storage,
-                fragments.fragment_domain.empty_local_manifest().unwrap(),
-            )
-            .unwrap()
-            .seal()
-            .unwrap()
-            .into_shared()
-            .unwrap();
-        let group = shared.publish_roots().unwrap();
-        let frozen_key = PersistentRoot::from_fragment_group(group, 0).unwrap();
-        let hash = store.map_update_hash_for_test(&frozen_key).unwrap();
-        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut pairs = Vec::new();
+        for number in 1..=33 {
             let element = builder.small(number)?;
             let inner = builder.tuple(&[element])?;
-            let tuple = builder.tuple(&[inner])?;
-            builder.select_result(tuple)
-        })
-        .unwrap()
-        .prepare_same_vm_process_term_build(
-            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([])).unwrap(),
-        )
-        .unwrap();
-        let built = owner
-            .install_prepared_term_build(
-                &domain.lease,
-                Box::new([map]),
-                RegionSetFragmentInstallVHeapBase::default(),
-                plan,
-            )
-            .unwrap();
-        if let Some(rewritten) = built.rewritten_existing_roots.as_ref() {
-            map = rewritten[0];
+            let key = builder.tuple(&[inner])?;
+            pairs.push((key, builder.small(number * 10)?));
         }
-        let key = built.exported_root;
-        let value = ExecutionWord::small(number * 10).unwrap();
-        let receipt = owner
-            .prepare_map_update_point_receipt(
-                &domain.lease,
-                78,
-                0,
-                map,
-                1,
-                key,
-                2,
-                value,
-                hash,
-                PreparedMapUpdatePointRoute::Missing { insertion: 0 },
-            )
-            .unwrap();
-        let RegionSetMapUpdatePointCommit::Changed {
-            rewritten_existing_roots,
-            result_root_ordinal,
-            ..
-        } = owner
-            .install_prepared_map_update_point(
-                &domain.lease,
-                78,
-                Box::new([map, key, value]),
-                receipt,
-            )
-            .unwrap()
-        else {
-            panic!("the new tuple key publishes a resident overlay")
-        };
-        map = rewritten_existing_roots[result_root_ordinal];
-    }
+        let map = builder.canonical_map(
+            &pairs,
+            CanonicalMapBuildBudget::new(33, 33 * 33, 1_000_000, 1 << 20),
+        )?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let map = owner.install_prepared_term_build(
+        &domain.lease, Box::new([]), RegionSetFragmentInstallVHeapBase::default(), plan,
+    ).unwrap().exported_root;
     let key_number = |owner: &RegionSetOwner, key: ExecutionWord| {
         let DecodedExecutionWord::Direct(key) = key.decode().unwrap() else {
             panic!("the admitted tuple key must remain direct");
@@ -1224,7 +1139,7 @@ fn lexical_hybrid_snapshot_crosses_same_vm_term_domains_and_collection() {
     let mut collected_pending_need = false;
     let mut observed_nested_source = false;
     let mut observed = Vec::new();
-    for position in 0..3 {
+    for position in 0..33 {
         let entry = loop {
             let progress = owner
                 .start_or_resume_resident_map_snapshot(
@@ -1314,7 +1229,7 @@ fn lexical_hybrid_snapshot_crosses_same_vm_term_domains_and_collection() {
                     entry,
                     has_more,
                 } => {
-                    assert_eq!(has_more, position < 2);
+                    assert_eq!(has_more, position < 32);
                     break entry;
                 }
                 progress => panic!("hybrid snapshot returned {progress:?}"),
@@ -1339,20 +1254,10 @@ fn lexical_hybrid_snapshot_crosses_same_vm_term_domains_and_collection() {
     }
     assert_eq!(
         observed,
-        vec![
-            (
-                DecodedExecutionWord::Small(1),
-                DecodedExecutionWord::Small(10)
-            ),
-            (
-                DecodedExecutionWord::Small(2),
-                DecodedExecutionWord::Small(20)
-            ),
-            (
-                DecodedExecutionWord::Small(3),
-                DecodedExecutionWord::Small(30)
-            ),
-        ]
+        (1..=33).map(|number| (
+            DecodedExecutionWord::Small(number),
+            DecodedExecutionWord::Small(number * 10),
+        )).collect::<Vec<_>>()
     );
     assert!(matches!(
         owner
@@ -1363,7 +1268,7 @@ fn lexical_hybrid_snapshot_crosses_same_vm_term_domains_and_collection() {
                 PreparedMapUpdateResidentRootSet::new(&roots, &[]),
                 &capability,
                 0,
-                3,
+                33,
                 RegionSetPersistentMapSnapshotDirection::Forward,
                 RegionSetPersistentMapSnapshotRole::Association,
                 PreparedResidentMapSnapshotOrder::ExactKey,
@@ -1381,7 +1286,7 @@ fn lexical_hybrid_snapshot_crosses_same_vm_term_domains_and_collection() {
     let mut representation_roots = vec![roots[0]];
     let mut representation = PreparedMapUpdateCandidateSemanticWorkspace::new();
     let mut rejected_bind = false;
-    let mut skip_hybrid_collection = true;
+    let mut skip_collection = true;
     let PreparedResidentMapSnapshotProgress::Ready {
         entry,
         has_more: true,
@@ -1398,15 +1303,15 @@ fn lexical_hybrid_snapshot_crosses_same_vm_term_domains_and_collection() {
         RegionSetPersistentMapSnapshotRole::Key,
         PreparedResidentMapSnapshotOrder::Representation,
         &mut rejected_bind,
-        &mut skip_hybrid_collection,
+        &mut skip_collection,
     )
     else {
-        panic!("the reverse representation snapshot must expose a resident overlay key")
+        panic!("the reverse representation snapshot must expose a Direct key")
     };
     assert_eq!(entry.value_role(), None);
     assert!(matches!(
         key_number(&owner, representation_roots[entry.key_role().unwrap()]),
-        DecodedExecutionWord::Small(1..=3)
+        DecodedExecutionWord::Small(1..=33)
     ));
 
     owner.close();
