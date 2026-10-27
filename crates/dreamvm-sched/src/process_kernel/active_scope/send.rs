@@ -4379,6 +4379,122 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    // Rebuild the actual paid sources under the original selected holder.
+    // The delivery keeps its route and monitor prefix while its roles are
+    // withdrawn, and each bounded retry retains the same lower session.
+    fn advance_selected_owned_send_preparation(
+        &mut self,
+        task: &mut crate::Task,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &dreamvm_interp::SelectedSendRequest,
+        delivery: &mut dreamvm_process::PreparedResidentSignalDelivery,
+        observation: &mut Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+        seq_trace: &mut Option<crate::task::PendingResidentSeqTraceSend>,
+        stale_token: bool,
+    ) -> Result<bool, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        use dreamvm_gc::{
+            ProcessOwnedTermCohortDetachFailure as Failure, ProcessOwnedTermCohortDetachProgress,
+        };
+        use dreamvm_term::SelectedSendCopyRole;
+
+        let lease = self.context.state.term_domain_lease();
+        if !task
+            .interp
+            .selected_owned_send_preparation_installed(request)
+            .expect("the selected send retains its preparation seat")
+        {
+            let has_token = delivery.selected_send_has_token();
+            let mut purposes = Vec::new();
+            purposes
+                .try_reserve_exact(1 + usize::from(has_token && !stale_token))
+                .map_err(|_| Failure::Scratch)?;
+            purposes.push(SelectedSendCopyRole::PayloadLitopt);
+            if has_token && !stale_token {
+                purposes.push(SelectedSendCopyRole::Ordinary);
+            }
+            let mut retired_label = Vec::new();
+            if stale_token {
+                retired_label
+                    .try_reserve_exact(1)
+                    .map_err(|_| Failure::Scratch)?;
+            }
+            let mut roles = delivery.take_selected_send_roles();
+            let label = stale_token.then(|| roles.pop().expect("a stale token retains its label"));
+            let mut preparation = match heap_scope
+                .start_selected_owned_send_preparation(lease, &mut roles, purposes)
+            {
+                Ok(preparation) => preparation,
+                Err(error) => {
+                    if let Some(label) = label {
+                        roles.push(label);
+                    }
+                    delivery.restore_selected_send_roles(roles);
+                    return Err(error);
+                }
+            };
+            preparation.retain_previous_observation(
+                observation
+                    .pop()
+                    .expect("the original observation remains selected"),
+            );
+            task.interp
+                .install_selected_owned_send_preparation(request, preparation)
+                .expect("the original selected holder remains installed");
+            if let Some(label) = label {
+                delivery.reset_selected_send_token();
+                let _ = task
+                    .interp
+                    .take_selected_send_deferred_token(request)
+                    .expect("the stale selected token remains rooted");
+                retired_label
+                    .push(dreamvm_process::ResidentOwnedSendPayload::from_owned_message(label));
+                task.interp.retain_resident_code_mutation_retirement(
+                    dreamvm_interp::ResidentCodeMutationRetirement::SendPayload(retired_label),
+                );
+                if let Some(event) = seq_trace.take() {
+                    let crate::task::PendingResidentSeqTraceSend::Ready(event) = event else {
+                        unreachable!("the sequential event is prepared before lookup");
+                    };
+                    let mut retirement = task.interp.take_selected_send_retirement(request);
+                    retirement.push((event, Vec::new()));
+                    task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(retirement),
+                    );
+                }
+            }
+            // Return to the postlease barrier before any second retirement.
+            return Ok(false);
+        }
+        let budget = task.interp.resident_detach_work_allowance();
+        let step = task
+            .interp
+            .with_selected_owned_send_preparation_mut(request, |preparation| {
+                heap_scope.advance_selected_owned_send_preparation_with_budget(
+                    lease,
+                    preparation,
+                    budget,
+                )
+            })
+            .expect("the selected preparation remains installed");
+        task.interp.charge_resident_detach_work(step.work_performed);
+        if matches!(step.result?, ProcessOwnedTermCohortDetachProgress::Pending) {
+            return Ok(false);
+        }
+        let finish = task
+            .interp
+            .with_selected_owned_send_preparation_mut(request, |preparation| {
+                heap_scope.finish_selected_owned_send_preparation(lease, preparation)
+            })
+            .expect("the selected preparation remains installed");
+        task.interp
+            .charge_resident_detach_work(finish.work_performed);
+        let (roles, replacement) = finish.result?;
+        delivery.restore_selected_send_roles(roles);
+        observation.push(replacement);
+        task.interp.retire_selected_owned_send_preparation();
+        Ok(true)
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "publication consumes its exact completion, trace owners and payload in one terminal"
@@ -4794,6 +4910,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 PendingResidentSendPayload::Ready(delivery, _),
             ) => {
                 delivery.destination_pid() == &self.process().pid
+                    && !task
+                        .interp
+                        .selected_owned_send_preparation_installed(request)
+                        .unwrap_or(true)
                     && task
                         .interp
                         .selected_send_deferred_token_current(request)
@@ -4818,6 +4938,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ) => {
                 deliveries.len() == 1
                     && deliveries[0].0.destination_pid() == &self.process().pid
+                    && !task
+                        .interp
+                        .selected_owned_send_preparation_installed(request)
+                        .unwrap_or(true)
                     && task
                         .interp
                         .selected_send_deferred_token_current(request)
@@ -4939,21 +5063,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .interp
                     .selected_send_deferred_token_current(request)
                     .expect("selected token state");
-                if token_current == Some(false) {
-                    if self_shared {
-                        payload = PendingResidentSendPayload::SelfReady(self_delivery_retirement);
-                    }
-                    drop(postpublication_containment);
-                    return RunningResidentSendSettlement::Retry(
-                        crate::task::PendingResidentSend::Prepared {
-                            admission: None,
-                            completion,
-                            ordinary: Default::default(),
-                            seq_trace,
-                            payload,
-                        },
-                    );
-                }
                 let receipt = match self
                     .context
                     .state
@@ -5019,21 +5128,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     receipt,
                     token_current == Some(true),
                 );
-                if let Some(token) = task
-                    .interp
-                    .take_selected_send_deferred_token(request)
-                    .expect("selected rooted token")
-                {
-                    self.process_mut()
-                        .commit_resident_seq_trace_for_bounded_send(token);
-                }
-                if let Err(incident) =
-                    self.commit_prepared_selected_send_traces(Default::default(), seq_trace.take())
-                {
-                    retain_first_panic(
-                        Err(incident),
-                        &mut postpublication_containment.terminal.holder_drop_panic,
-                    );
+                if token_current != Some(false) {
+                    if let Some(token) = task
+                        .interp
+                        .take_selected_send_deferred_token(request)
+                        .expect("selected rooted token")
+                    {
+                        self.process_mut()
+                            .commit_resident_seq_trace_for_bounded_send(token);
+                    }
+                    if let Err(incident) = self
+                        .commit_prepared_selected_send_traces(Default::default(), seq_trace.take())
+                    {
+                        retain_first_panic(
+                            Err(incident),
+                            &mut postpublication_containment.terminal.holder_drop_panic,
+                        );
+                    }
                 }
             }
         } else if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace)
@@ -5136,10 +5247,73 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let mut remote_fiber_receipt = None;
         match payload {
-            PendingResidentSendPayload::Ready(delivery, mut copy_observation) => {
+            PendingResidentSendPayload::Ready(mut delivery, mut copy_observation) => {
                 if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
-                    && !copy_observation.is_empty()
+                    && (!copy_observation.is_empty()
+                        || task
+                            .interp
+                            .selected_owned_send_preparation_installed(request)
+                            .expect("the selected preparation seat remains installed"))
                 {
+                    let stale_token = !task
+                        .interp
+                        .selected_send_copy_acceptance(request)
+                        .expect("selected lookup state")
+                        .expect("the local copy has an accepted lookup")
+                        .1
+                        && delivery.selected_send_has_token();
+                    let preparing = task
+                        .interp
+                        .selected_owned_send_preparation_installed(request)
+                        .expect("the selected preparation seat remains installed");
+                    if stale_token || preparing || copy_observation[0].paid_copy_words().is_none() {
+                        let result = self.advance_selected_owned_send_preparation(
+                            task,
+                            heap_scope,
+                            request,
+                            &mut delivery,
+                            &mut copy_observation,
+                            &mut seq_trace,
+                            stale_token,
+                        );
+                        if let Err(error) = result
+                            && !crate::root_inventory::cohort_detach_allocation_failure(&error)
+                        {
+                            let mut retirement = task.interp.take_selected_send_retirement(request);
+                            retirement.push((delivery, copy_observation));
+                            if let Some(event) = seq_trace.take() {
+                                let crate::task::PendingResidentSeqTraceSend::Ready(event) = event
+                                else {
+                                    unreachable!("the sequential event is prepared before lookup");
+                                };
+                                retirement.push((event, Vec::new()));
+                            }
+                            task.interp.retain_resident_code_mutation_retirement(
+                                dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(
+                                    retirement,
+                                ),
+                            );
+                            let failure = self.abort_selected_send_completion(
+                                task,
+                                &mut completion,
+                                Failure::Detach,
+                            );
+                            return RunningResidentSendSettlement::Fatal(failure);
+                        }
+                        drop(postpublication_containment);
+                        return RunningResidentSendSettlement::Retry(
+                            crate::task::PendingResidentSend::Prepared {
+                                admission: None,
+                                completion,
+                                ordinary: Default::default(),
+                                seq_trace,
+                                payload: PendingResidentSendPayload::Ready(
+                                    delivery,
+                                    copy_observation,
+                                ),
+                            },
+                        );
+                    }
                     let observation = &mut copy_observation[0];
                     let Some(words) = observation.role_words(0) else {
                         drop(postpublication_containment);
