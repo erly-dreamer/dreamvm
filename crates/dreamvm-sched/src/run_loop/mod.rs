@@ -6574,7 +6574,8 @@ impl Scheduler {
                 }
                 macro_rules! finish_turn_classification {
                     () => {{
-                        if active_kernel.process().pending_trap.is_some()
+                        if task.interp.resident_detach_needs_schedule_out()
+                            || active_kernel.process().pending_trap.is_some()
                             || matches!(
                                 &post_effect,
                                 PostBeamSlotEffect::ApplyResult { .. }

@@ -4480,6 +4480,7 @@ pub struct ProcessImpl {
     /// A negative correction preserves already completed ordinary overshoot
     /// when virtual work restores the normalized exhausted-budget floor.
     virtual_reduction_adjustment: i64,
+    resident_detach_yield: bool,
     /// Instruction pointer: offset into `DreamModule::instructions`.
     pub ip: usize,
     /// Process identity.
@@ -6035,6 +6036,7 @@ impl ProcessImpl {
             call_stack: _call_stack,
             fcalls: _fcalls,
             virtual_reduction_adjustment: _virtual_reduction_adjustment,
+            resident_detach_yield: _resident_detach_yield,
             ip: _ip,
             pid: _pid,
             exception: _exception,
@@ -6533,6 +6535,7 @@ impl ProcessImpl {
             module_catch_stack: Vec::new(),
             fcalls: LatencyPolicy::SLOT_BUDGET,
             virtual_reduction_adjustment: 0,
+            resident_detach_yield: false,
             ip: 0,
             pid,
             exception: None,
@@ -8173,6 +8176,7 @@ impl ProcessImpl {
     pub fn reset_slot_reductions(&mut self) {
         self.fcalls = LatencyPolicy::SLOT_BUDGET;
         self.virtual_reduction_adjustment = 0;
+        self.resident_detach_yield = false;
     }
 
     /// Move the original logical allowance between same-pid execution tasks.
@@ -8183,6 +8187,7 @@ impl ProcessImpl {
             &mut self.virtual_reduction_adjustment,
             &mut other.virtual_reduction_adjustment,
         );
+        std::mem::swap(&mut self.resident_detach_yield, &mut other.resident_detach_yield);
     }
 
     /// Completed ordinary work in the running slot, excluding virtual work.

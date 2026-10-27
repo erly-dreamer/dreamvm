@@ -837,8 +837,17 @@ impl ProcessImpl {
 
     /// Remaining physical work available to a detach in this slot.
     #[doc(hidden)]
-    pub fn resident_detach_work_allowance(&self) -> usize {
+    pub fn resident_detach_work_allowance(&mut self) -> usize {
+        if self.fcalls <= 0 {
+            self.resident_detach_yield = true;
+        }
         self.fcalls.max(0) as usize
+    }
+
+    /// A detach turn needs the next logical scheduling allowance.
+    #[doc(hidden)]
+    pub fn resident_detach_needs_schedule_out(&self) -> bool {
+        self.resident_detach_yield
     }
 
     /// Debit physical detach work without changing observable BEAM reductions.
@@ -849,6 +858,9 @@ impl ProcessImpl {
             &mut self.virtual_reduction_adjustment,
             work,
         );
+        if self.fcalls <= 0 {
+            self.resident_detach_yield = true;
+        }
     }
 
     #[doc(hidden)]

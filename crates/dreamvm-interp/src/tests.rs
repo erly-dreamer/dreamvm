@@ -6077,6 +6077,26 @@ fn same_pid_task_handoff_moves_the_original_ordinary_and_virtual_allowance() {
 }
 
 #[test]
+fn detach_exhaustion_renews_the_same_pid_allowance_without_otp_debit() {
+    let mut caller = make_process();
+    caller.reset_slot_reductions();
+    caller.charge_reductions(37);
+    let ordinary = caller.current_slot_reductions();
+    let allowance = caller.resident_detach_work_allowance();
+    caller.charge_resident_detach_work(allowance);
+    assert!(caller.resident_detach_needs_schedule_out());
+    assert_eq!(caller.current_slot_reductions(), ordinary);
+    let mut child = make_process();
+    child.reset_slot_reductions();
+    caller.swap_slot_reductions(&mut child);
+    assert!(child.resident_detach_needs_schedule_out());
+    assert!(!caller.resident_detach_needs_schedule_out());
+    child.reset_slot_reductions();
+    assert!(!child.resident_detach_needs_schedule_out());
+    assert!(child.resident_detach_work_allowance() > 0);
+}
+
+#[test]
 fn lexical_semantic_work_spends_only_physical_budget() {
     for before in [100, 1, 0, -23, i32::MIN + 2] {
         let mut process = make_process();
