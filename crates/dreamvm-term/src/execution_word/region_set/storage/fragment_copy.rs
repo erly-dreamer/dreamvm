@@ -3385,11 +3385,16 @@ impl FragmentCopyPlan {
             let resident_coordinate = if resident_miss == Some(frame.root) || force_copy {
                 None
             } else {
-                resident.lookup_literal_origin_charging(vm, source, frame.root, |work| {
-                    if let Some(charge) = charge.as_mut() {
-                        charge(work);
-                    }
-                })?
+                resident.lookup_literal_area_coordinate_charging(
+                    vm,
+                    source,
+                    frame.root,
+                    |work| {
+                        if let Some(charge) = charge.as_mut() {
+                            charge(work);
+                        }
+                    },
+                )?
             };
             let coordinate = match resident_coordinate {
                 Some(coordinate) => Some(coordinate),
@@ -4041,7 +4046,7 @@ impl FragmentCopyPlan {
                 let resident_coordinate = if resident_miss == Some(*root) || force_copy {
                     None
                 } else {
-                    resident.lookup_literal_origin_charging(vm, source, *root, |work| {
+                    resident.lookup_literal_area_coordinate_charging(vm, source, *root, |work| {
                         if let Some(charge) = charge.as_mut() {
                             charge(work);
                         }

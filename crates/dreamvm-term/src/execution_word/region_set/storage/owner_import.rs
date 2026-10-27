@@ -1191,7 +1191,7 @@ impl RegionSetOwner {
                         .resolve_root(ordinal)
                         .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
                     if source
-                        .lookup_literal_origin_charging(
+                        .lookup_literal_area_coordinate_charging(
                             &lease.vm_identity_domain(),
                             fragment,
                             root,
@@ -1236,7 +1236,7 @@ impl RegionSetOwner {
                             .resolve_root(*root)
                             .map_err(|_| FragmentHeapCopyRejection::InvalidRoot)?;
                         let coordinate = source
-                            .lookup_literal_origin_charging(
+                            .lookup_literal_area_coordinate_charging(
                                 &lease.vm_identity_domain(),
                                 fragment,
                                 root,

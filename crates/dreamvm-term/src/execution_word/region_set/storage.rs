@@ -7087,53 +7087,10 @@ impl<'owner> LiveB5Source<'owner> {
                 .map_err(map_fragment_relocation_rejection)?;
             return Ok(Some(word));
         }
-        // Direct imports retain their original per-root provenance rows.
-        // Neither lookup charges reductions: reuse does no semantic copying.
-        let first = self.literal_origins.partition_point(|entry| {
-            entry
-                .origin
-                .compare_fragment(fragment)
-                .then_with(|| entry.source_root.compare_origin_key(root))
-                .is_lt()
-        });
-        let Some(entry) = self.literal_origins[first..]
-            .iter()
-            .take_while(|entry| {
-                entry
-                    .origin
-                    .compare_fragment(fragment)
-                    .then_with(|| entry.source_root.compare_origin_key(root))
-                    .is_eq()
-            })
-            .find(|entry| {
-                entry.source_root == root
-                    && entry
-                        .origin
-                        .matches_borrowed_literal(qualification, vm, fragment)
-            })
-        else {
-            return Ok(None);
-        };
-        let location = RelocationWordLocation::Root(0);
-        match entry
-            .word
-            .decode()
-            .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
-        {
-            DecodedExecutionWord::Direct(reference) => {
-                self.direct_coordinate(reference, location)
-                    .map_err(map_fragment_relocation_rejection)?;
-            }
-            DecodedExecutionWord::External(reference) => {
-                self.validate_external(reference, location)
-                    .map_err(map_fragment_relocation_rejection)?;
-            }
-            _ => return Err(FragmentHeapCopyRejection::InvalidReference),
-        }
-        Ok(Some(entry.word))
+        Ok(None)
     }
 
-    fn lookup_literal_origin_charging(
+    fn lookup_literal_area_coordinate_charging(
         &self,
         vm: &crate::vm_identity::VmIdentityDomain,
         fragment: &FragmentHeapCopySource,
@@ -7155,55 +7112,31 @@ impl<'owner> LiveB5Source<'owner> {
                 FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
             ));
         }
-        let first = self.literal_origins.partition_point(|entry| {
-            charge(128);
-            entry
-                .origin
-                .compare_origin(origin)
-                .then_with(|| entry.source_root.compare_origin_key(source_root))
-                .is_lt()
-        });
-        let Some(entry) = self.literal_origins[first..]
-            .iter()
-            .take_while(|entry| {
-                charge(128);
-                entry
-                    .origin
-                    .compare_origin(origin)
-                    .then_with(|| entry.source_root.compare_origin_key(source_root))
-                    .is_eq()
-            })
-            .find(|entry| entry.source_root == source_root && entry.origin.same_source(origin))
+        let Some(area) = fragment
+            .literal_area_for_origin(origin)
+            .filter(|area| area.contains_public_root(source_root))
         else {
             return Ok(None);
         };
-        let location = RelocationWordLocation::Root(0);
-        match entry
-            .word
+        let Some(slot) = self.lookup_literal_area_slot(area)? else {
+            return Ok(None);
+        };
+        let word = area
+            .external_word_for_root(slot, source_root)
+            .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+        let DecodedExecutionWord::External(reference) = word
             .decode()
             .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
-        {
-            DecodedExecutionWord::Direct(reference) => {
-                let (space, index, kind) = self
-                    .direct_coordinate(reference, location)
-                    .map_err(map_fragment_relocation_rejection)?;
-                Ok(Some(LiteralResidentCoordinate::Direct {
-                    space,
-                    index,
-                    kind,
-                }))
-            }
-            DecodedExecutionWord::External(reference) => {
-                self.validate_external(reference, location)
-                    .map_err(map_fragment_relocation_rejection)?;
-                Ok(Some(LiteralResidentCoordinate::Cold {
-                    kind: reference.kind(),
-                    slot: reference.owner_slot(),
-                    offset: reference.word_offset(),
-                }))
-            }
-            _ => Err(FragmentHeapCopyRejection::InvalidReference),
-        }
+        else {
+            return Err(FragmentHeapCopyRejection::InvalidReference);
+        };
+        self.literal_area_binding(reference, RelocationWordLocation::Root(0))
+            .map_err(map_fragment_relocation_rejection)?;
+        Ok(Some(LiteralResidentCoordinate::Cold {
+            kind: reference.kind(),
+            slot: reference.owner_slot(),
+            offset: reference.word_offset(),
+        }))
     }
 
     fn lookup_literal_area_slot(
@@ -9943,30 +9876,22 @@ impl RegionSetOwner {
 
     /// Return `(young_contiguous, young_total, old_total, young_survivors)` excluding imported module literals.
     ///
-    /// When no literal origins are present, this completes in O(1) from the published descriptor.
+    /// This completes in O(1) from the published descriptor.
     #[doc(hidden)]
     #[must_use]
     pub fn semantic_direct_word_lens(&self) -> (usize, usize, usize, usize) {
-        if self
-            .live_header()
-            .map_or(true, |h| h.literal_origins.is_empty())
-        {
-            let (young_total, old_total) = self.generation_word_lens();
-            (
-                self.young_heap_word_len(),
-                young_total,
-                old_total,
-                self.young_survivor_word_len(),
-            )
-        } else {
-            collection::semantic_direct_occupancy(self, None)
-                .expect("a published RegionSet retains checked physical storage")
-        }
+        let (young_total, old_total) = self.generation_word_lens();
+        (
+            self.young_heap_word_len(),
+            young_total,
+            old_total,
+            self.young_survivor_word_len(),
+        )
     }
 
     /// Return semantic direct young and old word lengths, excluding imported module literals.
     ///
-    /// When no literal origins are present, this completes in O(1) from the published descriptor.
+    /// This completes in O(1) from the published descriptor.
     #[doc(hidden)]
     #[must_use]
     pub fn semantic_direct_young_and_old_word_len(&self) -> (usize, usize) {
@@ -9976,7 +9901,7 @@ impl RegionSetOwner {
 
     /// Return semantic generation word lengths (young_words, old_words), excluding imported module literals.
     ///
-    /// When no literal origins are present, this completes in O(1) from the published descriptor.
+    /// This completes in O(1) from the published descriptor.
     #[doc(hidden)]
     #[must_use]
     pub fn semantic_generation_word_lens(&self) -> (usize, usize) {
@@ -9986,7 +9911,7 @@ impl RegionSetOwner {
 
     /// Return semantic young survivor direct-word length (mature prefix), excluding imported module literals.
     ///
-    /// When no literal origins are present, this completes in O(1) from the published descriptor.
+    /// This completes in O(1) from the published descriptor.
     #[doc(hidden)]
     #[must_use]
     pub fn semantic_young_survivor_word_len(&self) -> usize {
@@ -10161,14 +10086,10 @@ impl RegionSetOwner {
     pub fn has_persistent_literal_origins(&self) -> bool {
         self.live_header().is_ok_and(|header| {
             header
-                .literal_origins
+                .cold
                 .iter()
-                .any(|entry| entry.origin.persistent_publication().is_some())
-                || header
-                    .cold
-                    .iter()
-                    .take(header.descriptor.cold_len)
-                    .any(|slot| slot.record.kind() == DescriptorRecordKind::ResidentLiteralArea)
+                .take(header.descriptor.cold_len)
+                .any(|slot| slot.record.kind() == DescriptorRecordKind::ResidentLiteralArea)
         })
     }
 
@@ -10181,17 +10102,13 @@ impl RegionSetOwner {
     pub fn may_reference_literal_area(&self, area: &ResidentLiteralArea) -> bool {
         self.live_header().is_ok_and(|header| {
             header
-                .literal_origins
+                .cold
                 .iter()
-                .any(|entry| entry.origin.matches_literal_area(area))
-                || header
-                    .cold
-                    .iter()
-                    .take(header.descriptor.cold_len)
-                    .any(|slot| {
-                        slot.record.kind() == DescriptorRecordKind::ResidentLiteralArea
-                            && slot.record.literal_area().same_source(area)
-                    })
+                .take(header.descriptor.cold_len)
+                .any(|slot| {
+                    slot.record.kind() == DescriptorRecordKind::ResidentLiteralArea
+                        && slot.record.literal_area().same_source(area)
+                })
         })
     }
 
