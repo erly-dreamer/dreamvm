@@ -1474,7 +1474,7 @@ fn sequential_trace_preserves_alias_and_exact_drop_advance_rules() {
     let alias = scenario
         .scheduler
         .vm_identity_domain()
-        .mint_ref([443, 0, 0])
+        .mint_process_alias(&receiver)
         .expect("mint active seq alias");
     assert!(scenario.scheduler.test_with_resident_ops(|residents| {
         residents.insert_alias(alias.clone(), receiver.clone())
@@ -1602,7 +1602,7 @@ fn sequential_trace_preserves_alias_and_exact_drop_advance_rules() {
     let expired = scenario
         .scheduler
         .vm_identity_domain()
-        .mint_ref([444, 0, 0])
+        .mint_process_alias(&owner)
         .expect("mint expired seq alias");
     assert!(scenario.scheduler.test_with_resident_ops(|residents| {
         residents.insert_alias(expired.clone(), owner.clone())
