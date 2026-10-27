@@ -1713,7 +1713,7 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         mut ports: Option<&mut dreamvm_port::PortTable>,
-    ) -> Result<bool, SelectedSystemTaskService> {
+    ) -> Result<(), SelectedSystemTaskService> {
         use crate::run_loop::{
             PendingGc, PendingSelectedGcPhase as Phase, PendingSystemTaskGc,
             PendingSystemTaskGcPurpose as Purpose,
@@ -1724,7 +1724,7 @@ impl ProcessKernel {
                 return Err(SelectedSystemTaskService::Retry);
             };
             let Some(mut lease) = residents.lease_pid(pid).ok().flatten() else {
-                return Ok(true);
+                return Ok(());
             };
             let generation = lease.address().directory_generation();
             let initial = lease.with_taskless_gc_scope(|process, heap, _store| {
@@ -1803,7 +1803,7 @@ impl ProcessKernel {
                 .expect("taskless GC initialization restores the original owner");
             let _ = state;
             if !self.has_pending_gc_purpose(pid) {
-                return Ok(true);
+                return Ok(());
             }
         }
 
@@ -1855,7 +1855,7 @@ impl ProcessKernel {
                     self.exit_process(pid, ExitReason::Killed);
                     return Err(SelectedSystemTaskService::Completed);
                 }
-                return Ok(true);
+                return Ok(());
             }
             let accounting = Arc::clone(&self.gc_accounting);
             let metrics = self
