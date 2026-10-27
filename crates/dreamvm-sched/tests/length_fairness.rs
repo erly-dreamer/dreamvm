@@ -259,6 +259,10 @@ fn completed_large_return_yields_to_a_co_scheduled_process() {
                     dreamvm_etf::owned_to_etf(value).unwrap(),
                     erly_etf::Term::Atom(erly_symbols::Atom::known("done"))
                 );
+                assert!(
+                    sched.test_has_completed_return(&producer),
+                    "the sibling finishes while the large return is still detaching"
+                );
                 worker_exited = true;
             }
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == producer => {
