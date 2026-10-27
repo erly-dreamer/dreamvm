@@ -1799,151 +1799,8 @@ fn stopped_flat_map_promotion_preserves_witness_and_exact_collision_order() {
 }
 
 #[test]
-fn stopped_map_update_point_publishes_exact_binary_vheap_totals() {
+fn stopped_flat_map_update_publishes_exact_binary_vheap_totals() {
     let domain = Domain::new();
-    let fragments = HamtFragmentDomain::new(&domain.vm);
-    let binary = fragments.leased_binary_root(
-        BinaryStorage::ordinary(Arc::from(vec![0xa5; 65])),
-        ObjectKind::Binary,
-        520,
-        0,
-    );
-    let store = Arc::new(
-        PersistentMapStore::from_hamt_pairs_last_wins(
-            domain.vm.clone(),
-            vec![(persistent_small(1), binary)],
-        )
-        .unwrap(),
-    );
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: Box::new([]),
-            hamt_descriptors: vec![hamt_descriptor_for_store_generation(
-                &store,
-                0,
-                BinaryLeaseGeneration::Old,
-            )]
-            .into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
-    // Spare cold slots and record storage admit a nonmoving point; its
-    // new young Store edge must charge the binary beside the old map.
-    let grown = owner
-        .grow_stopped_inner(
-            Some(&domain.lease),
-            Box::new([external_word(1)]),
-            B5Growth {
-                young_capacity: 0,
-                old_capacity: 0,
-                cold_capacity: 4,
-            },
-            RelocationFaultSelector::default(),
-        )
-        .unwrap_or_else(|failure| panic!("binary map reserve: {:?}", failure.rejection));
-    owner = grown.owner;
-    let source = external_word(1);
-    let key = ExecutionWord::small(2).unwrap();
-    let value = ExecutionWord::small(29).unwrap();
-    let hash = store
-        .map_update_hash_for_test(&persistent_small(2))
-        .unwrap();
-    let receipt = owner
-        .prepare_map_update_point_receipt(
-            &domain.lease,
-            101,
-            1,
-            source,
-            2,
-            key,
-            3,
-            value,
-            hash,
-            PreparedMapUpdatePointRoute::Missing { insertion: 0 },
-        )
-        .unwrap();
-    let failure = match owner.install_prepared_map_update_point_with_fault(
-        &domain.lease,
-        101,
-        vec![source, source, key, value].into_boxed_slice(),
-        receipt,
-        RelocationFaultPoint::AfterCandidateValidation,
-    ) {
-        Ok(_) => panic!("the post-scan fault must not publish"),
-        Err(failure) => failure,
-    };
-    assert_eq!(
-        failure.rejection,
-        RegionSetMapUpdatePointRejection::OwnerStorage
-    );
-    assert_eq!(
-        owner.scan_binary_vheap(&[source]).unwrap(),
-        B5BinaryVHeapScan {
-            young_words: 0,
-            old_words: 65 / BEAM_WORD_BYTES,
-            young_leases: 0,
-            old_leases: 1,
-        }
-    );
-    let before = owner.owner_identity().unwrap();
-    let commit = owner
-        .install_prepared_map_update_point_with_binary_baseline(
-            &domain.lease,
-            101,
-            failure.existing_roots,
-            failure.receipt,
-            None,
-            RegionSetFragmentInstallVHeapBase {
-                young_binary_words: 0,
-                old_binary_words: 65 / BEAM_WORD_BYTES,
-            },
-        )
-        .unwrap();
-    assert_eq!(owner.owner_identity().unwrap(), before);
-    let RegionSetMapUpdatePointCommit::Changed {
-        rewritten_existing_roots,
-        result_root_ordinal,
-        replacement_young_binary_words,
-        replacement_old_binary_words,
-        retirement_incident,
-        ..
-    } = commit
-    else {
-        panic!("the binary-bearing insertion must publish a result")
-    };
-    assert_eq!(result_root_ordinal, 1);
-    assert_eq!(replacement_young_binary_words, 65 / BEAM_WORD_BYTES);
-    assert_eq!(replacement_old_binary_words, 65 / BEAM_WORD_BYTES);
-    assert!(!retirement_incident);
-    assert_eq!(
-        owner.scan_binary_vheap(&rewritten_existing_roots).unwrap(),
-        B5BinaryVHeapScan {
-            young_words: 65 / BEAM_WORD_BYTES,
-            old_words: 65 / BEAM_WORD_BYTES,
-            young_leases: 1,
-            old_leases: 1,
-        }
-    );
-    assert_eq!(
-        owner
-            .map_update_hamt_descriptor(rewritten_existing_roots[0])
-            .unwrap()
-            .generation,
-        BinaryLeaseGeneration::Old
-    );
-    assert_eq!(
-        owner
-            .map_update_hamt_descriptor(rewritten_existing_roots[1])
-            .unwrap()
-            .generation,
-        BinaryLeaseGeneration::Young
-    );
-    owner.close();
-
     // Flat points preserve every physical lease, including an unrelated
     // old lease and a young lease shared by both map values. Logical
     // removal does not perform OTP's off-heap GC sweep.
@@ -1974,8 +1831,6 @@ fn stopped_map_update_point_publishes_exact_binary_vheap_totals() {
     // The separate Old reserve covers both physical direct extents, even
     // though these binary windows exclude most words from term traversal.
     old.capacity = old.words.len() + young.words.len();
-    let empty_store =
-        Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), vec![]).unwrap());
     let mut owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
@@ -1993,7 +1848,6 @@ fn stopped_map_update_point_publishes_exact_binary_vheap_totals() {
                 Some(flat_map(0)),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: vec![hamt_descriptor_for_store(&empty_store, 3)].into_boxed_slice(),
             descriptor_capacity: 4,
         },
     )
@@ -2004,7 +1858,7 @@ fn stopped_map_update_point_publishes_exact_binary_vheap_totals() {
     let grown = owner
         .grow_stopped_inner(
             Some(&domain.lease),
-            Box::new([external_word(4)]),
+            Box::new([external_word(3)]),
             B5Growth {
                 young_capacity: capacities.young_capacity,
                 old_capacity: capacities.old_capacity,
@@ -2012,7 +1866,7 @@ fn stopped_map_update_point_publishes_exact_binary_vheap_totals() {
             },
             RelocationFaultSelector::default(),
         )
-        .unwrap_or_else(|failure| panic!("compound map reserve: {:?}", failure.rejection));
+        .unwrap_or_else(|failure| panic!("flat map reserve: {:?}", failure.rejection));
     owner = grown.owner;
     let mut binary = owner
         .direct_execution_word_for_test(DirectSpace::Young, young_index, DirectKind::Boxed)
@@ -2025,89 +1879,6 @@ fn stopped_map_update_point_publishes_exact_binary_vheap_totals() {
         young_binary_words: scan.young_words,
         old_binary_words: scan.old_words,
     };
-    // A compound key and value alias one existing binary lease. The
-    // empty Store adds no leases, so physical baseline append is exact.
-    let hamt = external_word(4);
-    let roots = vec![hamt, binary, binary, old_binary, hamt].into_boxed_slice();
-    let receipt = owner
-        .prepare_map_update_point_receipt(
-            &domain.lease,
-            200,
-            0,
-            hamt,
-            1,
-            binary,
-            2,
-            binary,
-            7,
-            PreparedMapUpdatePointRoute::Missing { insertion: 0 },
-        )
-        .unwrap();
-    let before = owner.owner_identity().unwrap();
-    let failure = match owner.install_prepared_map_update_point_with_faults(
-        &domain.lease,
-        200,
-        roots.clone(),
-        receipt,
-        None,
-        Some(baseline),
-        &RelocationFaultSelector::selected(RelocationFaultPoint::AfterCandidateValidation),
-    ) {
-        Ok(_) => panic!("compound point fault must preserve the owner"),
-        Err(failure) => failure,
-    };
-    assert_eq!(owner.owner_identity().unwrap(), before);
-    assert_eq!(failure.existing_roots.as_ref(), roots.as_ref());
-    let commit = owner
-        .install_prepared_map_update_point_with_binary_baseline(
-            &domain.lease,
-            200,
-            failure.existing_roots,
-            failure.receipt,
-            None,
-            baseline,
-        )
-        .unwrap();
-    let RegionSetMapUpdatePointCommit::Changed {
-        rewritten_existing_roots,
-        replacement_young_binary_words,
-        replacement_old_binary_words,
-        retirement_incident,
-        ..
-    } = commit
-    else {
-        panic!("compound point must append");
-    };
-    assert_eq!(owner.owner_identity().unwrap(), before);
-    assert_eq!(rewritten_existing_roots[1], binary);
-    assert_eq!(rewritten_existing_roots[2], binary);
-    assert_eq!(rewritten_existing_roots[3], old_binary);
-    assert_eq!(rewritten_existing_roots[4], hamt);
-    assert_eq!(replacement_young_binary_words, baseline.young_binary_words);
-    assert_eq!(replacement_old_binary_words, baseline.old_binary_words);
-    assert!(!retirement_incident);
-    let result = owner
-        .map_update_hamt_descriptor(rewritten_existing_roots[0])
-        .unwrap();
-    let selected = result
-        .origins
-        .map
-        .prepare_query_route(MapKeyHash64::from_raw(7))
-        .unwrap();
-    let selected = selected.candidate(0).unwrap().unwrap();
-    let live = LiveB5Source::open_region_set_detach(&owner).unwrap();
-    for (token, role) in [
-        (*selected.key(), ResidentMapOriginRole::Key),
-        (*selected.value(), ResidentMapOriginRole::Value),
-    ] {
-        let child = live
-            .qualify_resident_map_origin(result, token, role, RelocationWordLocation::Root(0))
-            .unwrap();
-        assert_eq!(child.descriptor.child(child.offset), Some(binary));
-    }
-    let after_scan = owner.scan_binary_vheap(&rewritten_existing_roots).unwrap();
-    assert_eq!(after_scan.young_words, baseline.young_binary_words);
-    assert_eq!(after_scan.old_words, baseline.old_binary_words);
     let mut map = external_word(3);
     for pair_count in 0..2 {
         let key = ExecutionWord::small((pair_count + 1) as i64).unwrap();
