@@ -2474,20 +2474,19 @@ impl HeapParts<'_> {
                     ));
                 }
                 let mut selected_limits = None;
-                match self
-                    .region_set
-                    .resume_deferred_collection_with_flat_merge_refresh(
-                        lease,
-                        &mut words,
-                        term,
-                        &post_collection,
-                        flat_merge,
-                        |facts| {
-                            let limits = select_collection_limits(before, facts);
-                            selected_limits = Some(limits);
-                            limits.physical_young_floor(request.kind, facts)
-                        },
-                    ) {
+                match self.region_set.resume_deferred_collection_as(
+                    lease,
+                    &mut words,
+                    term,
+                    request.kind,
+                    &post_collection,
+                    flat_merge,
+                    |facts| {
+                        let limits = select_collection_limits(before, facts);
+                        selected_limits = Some(limits);
+                        limits.physical_young_floor(request.kind, facts)
+                    },
+                ) {
                     Ok(commit) => (
                         commit,
                         selected_limits.expect("admitted deferred marks select geometry once"),
