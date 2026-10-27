@@ -164,8 +164,14 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
     let session = start_midway_detach_session(&owner, &domain.lease, root);
     let marker = detach_progress_marker(&session);
     let core_address = &session.core[0] as *const RegionSetFragmentDetachCore as usize;
-    assert_eq!(size_of::<RegionSetFragmentDetachSession>(), size_of::<ControlBox<[RegionSetFragmentDetachCore; 1], OriginAllocator>>());
-    assert_eq!(size_of::<RegionSetFragmentDetachCancellation>(), size_of::<RegionSetFragmentDetachSession>());
+    assert_eq!(
+        size_of::<RegionSetFragmentDetachSession>(),
+        size_of::<ControlBox<[RegionSetFragmentDetachCore; 1], OriginAllocator>>()
+    );
+    assert_eq!(
+        size_of::<RegionSetFragmentDetachCancellation>(),
+        size_of::<RegionSetFragmentDetachSession>()
+    );
 
     assert_foreign_owner_refusal(session.prepare_owner_transfer_storage(&sibling, &domain.lease));
     assert_foreign_owner_refusal(session.prepare_owner_rollback_storage(&sibling, &domain.lease));
@@ -178,7 +184,10 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
         .prepare_owner_rollback_storage(&owner, &domain.lease)
         .unwrap();
     let transfer = session.into_prepared_owner_transfer(forward);
-    assert_eq!(&transfer.core[0] as *const RegionSetFragmentDetachCore as usize, core_address);
+    assert_eq!(
+        &transfer.core[0] as *const RegionSetFragmentDetachCore as usize,
+        core_address
+    );
     assert_foreign_owner_refusal(transfer.prepare_owner_restore_storage(&sibling, &domain.lease));
     assert_foreign_owner_refusal(
         transfer
@@ -189,7 +198,10 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
         .validate_owner_restore(&owner, &domain.lease)
         .unwrap();
     let session = transfer.into_prepared_owner_restore(inverse);
-    assert_eq!(&session.core[0] as *const RegionSetFragmentDetachCore as usize, core_address);
+    assert_eq!(
+        &session.core[0] as *const RegionSetFragmentDetachCore as usize,
+        core_address
+    );
     assert_eq!(detach_progress_marker(&session), marker);
 
     let forward = session
@@ -256,7 +268,10 @@ fn detach_session_custody_receipt_matches_the_converted_owner() {
     restored.into_cancellation().retire().unwrap();
     let core_address = &midway.core[0] as *const RegionSetFragmentDetachCore;
     let cancellation = midway.into_cancellation();
-    assert_eq!(&cancellation.core[0] as *const RegionSetFragmentDetachCore, core_address);
+    assert_eq!(
+        &cancellation.core[0] as *const RegionSetFragmentDetachCore,
+        core_address
+    );
     cancellation
         .retire()
         .expect("midway detach cancellation retires after owner access ends");
@@ -369,7 +384,9 @@ fn detach_core_admission_refusal_preserves_source_for_retry() {
         Err(RegionSetFragmentDetachRejection::AllocationFailure)
     ));
     assert_eq!(owner_projection_state(&owner), before);
-    let session = owner.start_fragment_root_batch_detach(&domain.lease, vec![root]).unwrap();
+    let session = owner
+        .start_fragment_root_batch_detach(&domain.lease, vec![root])
+        .unwrap();
     session.into_cancellation().retire().unwrap();
     owner.close();
 }

@@ -693,29 +693,36 @@ impl RegionSetOwner {
         }
         let traversal =
             new_region_set_detach_traversal(capture_allocator(), roots.len(), copy_literals);
-        let core = ControlBox::try_new_in([RegionSetFragmentDetachCore {
-            identity,
-            roots,
-            completion,
-            traversal: Some(traversal),
-            output: None,
-            prepared_output: None,
-            seal_storage: None,
-            backing_preparation: None,
-            proof_parts: None,
-            manifest_preparation: None,
-            manifest: None,
-            local_preparation: None,
-            pending_building_retirement: None,
-            origin_install_storage: None,
-            pending_unique_fragment: None,
-            structural_report: None,
-            retained_structural: None,
-            publication_report: None,
-            publication: None,
-            output_refresh: None,
-        }], capture_allocator()).map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-        Ok(RegionSetFragmentDetachSession { core, _custody: PhantomData })
+        let core = ControlBox::try_new_in(
+            [RegionSetFragmentDetachCore {
+                identity,
+                roots,
+                completion,
+                traversal: Some(traversal),
+                output: None,
+                prepared_output: None,
+                seal_storage: None,
+                backing_preparation: None,
+                proof_parts: None,
+                manifest_preparation: None,
+                manifest: None,
+                local_preparation: None,
+                pending_building_retirement: None,
+                origin_install_storage: None,
+                pending_unique_fragment: None,
+                structural_report: None,
+                retained_structural: None,
+                publication_report: None,
+                publication: None,
+                output_refresh: None,
+            }],
+            capture_allocator(),
+        )
+        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+        Ok(RegionSetFragmentDetachSession {
+            core,
+            _custody: PhantomData,
+        })
     }
 
     /// Detach a new persistent-term key/value area without inherited origins.
@@ -769,8 +776,13 @@ impl RegionSetOwner {
             let observed = self
                 .root_scan_identity(lease)
                 .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
-            let refreshed =
-                refresh_detach_session_one(self, lease, &mut session.core[0], observed, &mut work_performed)?;
+            let refreshed = refresh_detach_session_one(
+                self,
+                lease,
+                &mut session.core[0],
+                observed,
+                &mut work_performed,
+            )?;
             if !refreshed || work_performed != 0 {
                 return Ok(RegionSetFragmentDetachProgress::Pending);
             }
@@ -1162,7 +1174,13 @@ impl RegionSetOwner {
             let observed = self
                 .root_scan_identity(lease)
                 .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
-            refresh_detach_session_one(self, lease, &mut session.core[0], observed, &mut work_performed)
+            refresh_detach_session_one(
+                self,
+                lease,
+                &mut session.core[0],
+                observed,
+                &mut work_performed,
+            )
         })();
         match result {
             Ok(refreshed) => RegionSetFragmentDetachStep {

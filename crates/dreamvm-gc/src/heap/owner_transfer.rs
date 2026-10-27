@@ -358,7 +358,10 @@ impl ProcessOwnedTermCohortDetachSession {
             (Some(detach), Some(storage)) => Some(detach.into_prepared_owner_transfer(storage)),
             _ => panic!("custody storage must match its unchanged source"),
         };
-        ProcessOwnedTermCohortDetachSessionTransfer { core: self.core, detach }
+        ProcessOwnedTermCohortDetachSessionTransfer {
+            core: self.core,
+            detach,
+        }
     }
 }
 
@@ -399,7 +402,10 @@ impl ProcessOwnedTermCohortDetachSessionTransfer {
             (Some(detach), Some(storage)) => Some(detach.into_prepared_owner_restore(storage)),
             _ => panic!("custody storage must match its unchanged source"),
         };
-        ProcessOwnedTermCohortDetachSession { core: self.core, detach }
+        ProcessOwnedTermCohortDetachSession {
+            core: self.core,
+            detach,
+        }
     }
 }
 

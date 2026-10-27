@@ -222,7 +222,9 @@ impl ProcessOwnedTermCohortDetachCancellation {
     pub(super) fn from_fragment_detach(
         detach: dreamvm_term::RegionSetFragmentDetachCancellation,
     ) -> Self {
-        Self { inner: ProcessOwnedTermCohortDetachCancellationInner::Fragment(detach) }
+        Self {
+            inner: ProcessOwnedTermCohortDetachCancellationInner::Fragment(detach),
+        }
     }
 
     /// Retire all partial outputs, preserving the first cleanup incident.
@@ -231,14 +233,30 @@ impl ProcessOwnedTermCohortDetachCancellation {
     /// Returns the first panic after the remaining outputs retire.
     pub fn retire(self) -> std::thread::Result<()> {
         let (core, detach) = match self.inner {
-            ProcessOwnedTermCohortDetachCancellationInner::Fragment(detach) => return detach.retire(),
-            ProcessOwnedTermCohortDetachCancellationInner::Cohort { core, detach } => (core, detach),
+            ProcessOwnedTermCohortDetachCancellationInner::Fragment(detach) => {
+                return detach.retire();
+            }
+            ProcessOwnedTermCohortDetachCancellationInner::Cohort { core, detach } => {
+                (core, detach)
+            }
         };
-        let [ProcessOwnedTermCohortDetachCore {
-            roots, roles, compound_roots, outputs, publication, root_iter,
-            cohort_preparation, prepared_cohort, root_cursor: _, compound_count: _,
-            copy_literals: _, detach_started: _, role_cursor: _,
-        }] = *core;
+        let [
+            ProcessOwnedTermCohortDetachCore {
+                roots,
+                roles,
+                compound_roots,
+                outputs,
+                publication,
+                root_iter,
+                cohort_preparation,
+                prepared_cohort,
+                root_cursor: _,
+                compound_count: _,
+                copy_literals: _,
+                detach_started: _,
+                role_cursor: _,
+            },
+        ] = *core;
         drop(roots);
         drop(compound_roots);
         let mut incident = None;
@@ -291,7 +309,9 @@ impl ProcessOwnedTermCohortDetachSession {
         ProcessOwnedTermCohortDetachCancellation {
             inner: ProcessOwnedTermCohortDetachCancellationInner::Cohort {
                 core: self.core,
-                detach: self.detach.map(RegionSetFragmentDetachSession::into_cancellation),
+                detach: self
+                    .detach
+                    .map(RegionSetFragmentDetachSession::into_cancellation),
             },
         }
     }
@@ -864,7 +884,9 @@ impl ProcessTermScope<'_> {
             return Err(ProcessOwnedTermCohortDetachFailure::Scratch);
         }
         let mut storage = Vec::new();
-        storage.try_reserve_exact(1).map_err(|_| ProcessOwnedTermCohortDetachFailure::Scratch)?;
+        storage
+            .try_reserve_exact(1)
+            .map_err(|_| ProcessOwnedTermCohortDetachFailure::Scratch)?;
         if storage.capacity() != 1 {
             return Err(ProcessOwnedTermCohortDetachFailure::Scratch);
         }
@@ -883,7 +905,9 @@ impl ProcessTermScope<'_> {
             cohort_preparation: None,
             prepared_cohort: None,
         });
-        let core = storage.into_boxed_slice().try_into()
+        let core = storage
+            .into_boxed_slice()
+            .try_into()
             .map_err(|_| ProcessOwnedTermCohortDetachFailure::Scratch)?;
         Ok(ProcessOwnedTermCohortDetachSession { core, detach: None })
     }
@@ -895,7 +919,10 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         session: &mut ProcessOwnedTermCohortDetachSession,
     ) -> ProcessOwnedTermCohortDetachStep {
-        let ProcessOwnedTermCohortDetachSession { core, detach: detach_slot } = session;
+        let ProcessOwnedTermCohortDetachSession {
+            core,
+            detach: detach_slot,
+        } = session;
         let session = &mut core[0];
         let mut work_performed = 0usize;
         let result = (|| {
@@ -1124,11 +1151,12 @@ impl ProcessTermScope<'_> {
                     Ok(ProcessOwnedTermCohortDetachProgress::Pending)
                 }
                 RegionSetFragmentDetachProgress::Ready => {
-                    let detach = detach_slot.take().ok_or(
-                        ProcessOwnedTermCohortDetachFailure::Fragment(
-                            RegionSetFragmentDetachRejection::OwnerStorageInvariant,
-                        ),
-                    )?;
+                    let detach =
+                        detach_slot
+                            .take()
+                            .ok_or(ProcessOwnedTermCohortDetachFailure::Fragment(
+                                RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                            ))?;
                     session.publication = Some(
                         self.region
                             .owner()

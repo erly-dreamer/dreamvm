@@ -3095,7 +3095,7 @@ fn cancellation_keeps_the_final_unique_backing_until_post_loan_retirement() {
         .start_fragment_root_batch_detach(&domain.lease, vec![root])
         .unwrap();
     let mut work_performed = 0_usize;
-    while session.pending_unique_fragment.is_none() {
+    while session.core[0].pending_unique_fragment.is_none() {
         let step = owner.advance_fragment_root_batch_detach(&domain.lease, &mut session);
         work_performed = work_performed.saturating_add(step.work_performed);
         match step.result.unwrap() {

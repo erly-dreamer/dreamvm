@@ -190,28 +190,30 @@ impl RegionSetFragmentDetachCancellation {
     /// # Errors
     /// Returns the first retirement panic after all other sources retire.
     pub fn retire(self) -> std::thread::Result<()> {
-        let [RegionSetFragmentDetachCore {
-            identity,
-            roots,
-            traversal,
-            output,
-            prepared_output,
-            seal_storage,
-            backing_preparation,
-            proof_parts,
-            manifest_preparation,
-            manifest,
-            local_preparation,
-            pending_building_retirement,
-            origin_install_storage,
-            pending_unique_fragment,
-            structural_report,
-            publication_report,
-            publication,
-            output_refresh,
-            completion: _,
-            retained_structural: _,
-        }] = ControlBox::into_inner(self.core);
+        let [
+            RegionSetFragmentDetachCore {
+                identity,
+                roots,
+                traversal,
+                output,
+                prepared_output,
+                seal_storage,
+                backing_preparation,
+                proof_parts,
+                manifest_preparation,
+                manifest,
+                local_preparation,
+                pending_building_retirement,
+                origin_install_storage,
+                pending_unique_fragment,
+                structural_report,
+                publication_report,
+                publication,
+                output_refresh,
+                completion: _,
+                retained_structural: _,
+            },
+        ] = ControlBox::into_inner(self.core);
         let mut incident = None;
         macro_rules! retire_field {
             ($value:expr) => {

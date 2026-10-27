@@ -5,6 +5,7 @@ use dreamvm_term::{
     VmIdentityRuntimeOwner,
 };
 
+use super::scope_detach::ProcessOwnedTermCohortDetachCore;
 use super::*;
 
 fn portable_small(value: i64) -> Option<OwnedTermCohort> {
@@ -78,12 +79,22 @@ fn persistent_write_detach_keeps_inline_and_literal_roles_in_order() {
             assert!(core::mem::size_of::<ProcessOwnedTermCohortDetachSession>() <= 128);
             assert!(core::mem::size_of::<ProcessOwnedTermCohortDetachCancellation>() <= 128);
             let original_core = &session.core[0] as *const ProcessOwnedTermCohortDetachCore;
-            let forward = session.prepare_owner_transfer_storage(&mut scope, &lease).unwrap();
-            let inverse = session.prepare_owner_rollback_storage(&mut scope, &lease).unwrap();
+            let forward = session
+                .prepare_owner_transfer_storage(&mut scope, &lease)
+                .unwrap();
+            let inverse = session
+                .prepare_owner_rollback_storage(&mut scope, &lease)
+                .unwrap();
             let transfer = session.into_prepared_owner_transfer(forward);
-            assert_eq!(&transfer.core[0] as *const ProcessOwnedTermCohortDetachCore, original_core);
+            assert_eq!(
+                &transfer.core[0] as *const ProcessOwnedTermCohortDetachCore,
+                original_core
+            );
             let mut session = transfer.into_prepared_owner_restore(inverse);
-            assert_eq!(&session.core[0] as *const ProcessOwnedTermCohortDetachCore, original_core);
+            assert_eq!(
+                &session.core[0] as *const ProcessOwnedTermCohortDetachCore,
+                original_core
+            );
             let initial =
                 scope.advance_owned_term_cohort_detach_with_budget(&lease, &mut session, 0);
             assert_eq!(initial.work_performed, 0);
@@ -113,10 +124,17 @@ fn persistent_write_detach_keeps_inline_and_literal_roles_in_order() {
                 total_work += step.work_performed;
                 if session.detach.is_some() && !transferred_lower {
                     let root_count = session.root_count();
-                    let forward = session.prepare_owner_transfer_storage(&mut scope, &lease).unwrap();
-                    let inverse = session.prepare_owner_rollback_storage(&mut scope, &lease).unwrap();
+                    let forward = session
+                        .prepare_owner_transfer_storage(&mut scope, &lease)
+                        .unwrap();
+                    let inverse = session
+                        .prepare_owner_rollback_storage(&mut scope, &lease)
+                        .unwrap();
                     let transfer = session.into_prepared_owner_transfer(forward);
-                    assert_eq!(&transfer.core[0] as *const ProcessOwnedTermCohortDetachCore, original_core);
+                    assert_eq!(
+                        &transfer.core[0] as *const ProcessOwnedTermCohortDetachCore,
+                        original_core
+                    );
                     session = transfer.into_prepared_owner_restore(inverse);
                     assert_eq!(session.root_count(), root_count);
                     transferred_lower = true;
@@ -130,7 +148,10 @@ fn persistent_write_detach_keeps_inline_and_literal_roles_in_order() {
                 }
             }
             assert!(ready, "the bounded detach reaches Ready");
-            assert!(transferred_lower, "the active lower detach transfers and restores");
+            assert!(
+                transferred_lower,
+                "the active lower detach transfers and restores"
+            );
             assert!(total_work > 0, "the compound source is physically copied");
             scope
                 .finish_owned_term_cohort_detach(&lease, &mut session)
@@ -518,8 +539,12 @@ fn cohort_core_admission_refusal_preserves_source_for_retry() {
             scope.start_owned_term_cohort_detach(&lease, vec![root]),
             Err(ProcessOwnedTermCohortDetachFailure::Scratch)
         ));
-        scope.with_term_ref(root, |term| assert_eq!(term.as_small(), Some(17))).unwrap();
-        let session = scope.start_owned_term_cohort_detach(&lease, vec![root]).unwrap();
+        scope
+            .with_term_ref(root, |term| assert_eq!(term.as_small(), Some(17)))
+            .unwrap();
+        let session = scope
+            .start_owned_term_cohort_detach(&lease, vec![root])
+            .unwrap();
         session.into_cancellation()
     });
     cancellation.retire().unwrap();
