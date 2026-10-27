@@ -655,25 +655,7 @@ impl RegionSetOwner {
 
         let mut inspect = |allocation: FragmentAllocation<'_>| {
             let (words, contains_reference) = match allocation {
-                FragmentAllocation::Direct {
-                    start,
-                    end,
-                    metadata,
-                } => {
-                    let root_is_literal = if metadata.private_map_allocation {
-                        false
-                    } else {
-                        let root = source
-                            .direct_root_word(DirectSpace::Young, start)
-                            .map_err(map_production_collection_rejection)?;
-                        source
-                            .literal_origins
-                            .iter()
-                            .any(|entry| entry.word == root)
-                    };
-                    if root_is_literal {
-                        return Ok(());
-                    }
+                FragmentAllocation::Direct { start, end, .. } => {
                     direct_allocation_semantic_words_and_reference(
                         &source,
                         DirectSpace::Young,
@@ -685,9 +667,6 @@ impl RegionSetOwner {
                     )?
                 }
                 FragmentAllocation::Cold { index, record } => {
-                    if cold_literal_origin(&source, index) {
-                        return Ok(());
-                    }
                     let words = cold_allocation_semantic_words(record)
                         .map_err(map_production_collection_rejection)?;
                     let contains_reference = check_references
@@ -983,13 +962,6 @@ pub(super) fn word_refers_to_literal_area(
     word: crate::ExecutionWord,
     area: &crate::ResidentLiteralArea,
 ) -> bool {
-    if source
-        .literal_origins
-        .iter()
-        .any(|entry| entry.word == word && entry.origin.matches_literal_area(area))
-    {
-        return true;
-    }
     let Ok(DecodedExecutionWord::External(reference)) = word.decode() else {
         return false;
     };
@@ -1132,17 +1104,6 @@ fn inspect_owner_heap_span(
         let metadata = source
             .start_metadata(space, index)
             .map_err(map_production_collection_rejection)?;
-        let root_is_literal = if metadata.private_map_allocation {
-            false
-        } else {
-            let root = source
-                .direct_root_word(space, index)
-                .map_err(map_production_collection_rejection)?;
-            source
-                .literal_origins
-                .iter()
-                .any(|entry| entry.word == root)
-        };
         let object_end = super::direct_object_end(source, space, index)
             .map_err(map_production_collection_rejection)?;
         if metadata.placement == HeapObjectPlacement::Fragment {
@@ -1152,7 +1113,7 @@ fn inspect_owner_heap_span(
             index = object_end;
             continue;
         }
-        if !root_is_literal {
+        {
             let (words, contains_reference) = direct_allocation_semantic_words_and_reference(
                 source,
                 space,
@@ -1186,9 +1147,6 @@ fn inspect_owner_heap_span(
             if matches!(span, HeapSpan::Old) {
                 return Err(RegionSetCollectionRejection::OwnerStorageInvariant);
             }
-            continue;
-        }
-        if cold_literal_origin(source, index) {
             continue;
         }
         let words =
@@ -1294,13 +1252,6 @@ pub(super) fn direct_allocation_contains_area_reference(
     Ok(found)
 }
 
-fn cold_literal_origin(source: &LiveB5Source<'_>, index: usize) -> bool {
-    source.literal_origins.iter().any(|entry| {
-        matches!(entry.word.decode(), Ok(DecodedExecutionWord::External(reference))
-            if reference.owner_slot() as usize == index + 1)
-    })
-}
-
 fn cold_allocation_semantic_words(record: &ColdRecord) -> Result<usize, B5RelocationRejection> {
     match record.kind() {
         DescriptorRecordKind::ResidentLiteralArea => Ok(0),
@@ -1312,7 +1263,7 @@ fn cold_allocation_semantic_words(record: &ColdRecord) -> Result<usize, B5Reloca
             .native_record()
             .children
             .len()
-            .checked_add(RECORD_INST_HEADER_WORDS - 1)
+            .checked_add(RECORD_INST_HEADER_WORDS)
             .ok_or(B5RelocationRejection::TraversalBoundExceeded),
         _ => record.ordinary_heap_words(),
     }

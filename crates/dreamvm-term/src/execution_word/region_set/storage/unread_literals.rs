@@ -505,12 +505,6 @@ impl RegionSetOwner {
         if self.contains_retired_literal_area_references(lease, roots, area)? {
             return Ok(true);
         }
-        let core = self
-            .core
-            .as_deref_mut()
-            .ok_or(RegionSetCollectionRejection::OwnerStorageInvariant)?;
-        core.literal_origins
-            .retain(|entry| !entry.origin.matches_literal_area(area));
         Ok(false)
     }
 
@@ -683,31 +677,6 @@ impl RegionSetOwner {
         private_link: Option<(DescriptorSlotGeneration, DirectMapAllocationKind)>,
         grafts: &mut Vec<MessageLiteralGraft>,
     ) -> Result<(), FragmentHeapCopyRejection> {
-        if private_link.is_none()
-            && let Some(origin) = source.literal_origins.iter().find(|entry| {
-                entry.word == word && entry.origin.matches_literal_area(selected_area)
-            })
-        {
-            let root = origin.source_root;
-            if selected_area.select_internal_root(root).is_none()
-                || selected_area
-                    .fragment_storage()
-                    .is_private_map_allocation(root)
-                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
-            {
-                return Err(FragmentHeapCopyRejection::InvalidRoot);
-            }
-            grafts
-                .try_reserve(1)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            grafts.push(MessageLiteralGraft {
-                slot,
-                source_root: root,
-                private_map_kind: None,
-                private_reference: None,
-            });
-            return Ok(());
-        }
         let DecodedExecutionWord::External(reference) = word
             .decode()
             .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
@@ -758,6 +727,26 @@ impl RegionSetOwner {
         } else {
             LiteralAreaObjectView::at(source, reference, location)
                 .map_err(map_fragment_relocation_rejection)?;
+        }
+        // Only a Fresh Fragment target may receive a copied Young child.
+        // Roots are rewritten directly and do not mutate a retained object.
+        match slot {
+            MessageLiteralSlot::Root(_) => {}
+            MessageLiteralSlot::Direct { space, index } => {
+                if space != DirectSpace::Young || index < source.descriptor.young_survivor_words {
+                    return Err(FragmentHeapCopyRejection::InvalidReference);
+                }
+            }
+            MessageLiteralSlot::Descriptor { index, .. } => {
+                let (target, _, _) = source
+                    .record_pointer(index)
+                    .map_err(map_fragment_relocation_rejection)?;
+                if target.age != HeapObjectAge::Fresh
+                    || target.placement != HeapObjectPlacement::Fragment
+                {
+                    return Err(FragmentHeapCopyRejection::InvalidReference);
+                }
+            }
         }
         grafts
             .try_reserve(1)
