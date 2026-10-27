@@ -249,8 +249,7 @@ use super::super::persistent_map_store::{
     LexicalBoundedMapField, LexicalSocketAddress, LexicalSocketControlMessage, LexicalSocketField,
     LexicalSocketIovPrefix, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES, OwnedSemanticPairCursor,
     OwnedSemanticPairProgress, PERSISTENT_FLAT_MAP_LIMIT, PersistentLiteralProjection,
-    PersistentMapCensusScratchReport, PersistentMapExternalLeaseObservation,
-    PersistentMapObservation, PersistentMapRejection, PersistentMapSnapshotBorrowedSelection,
+    PersistentMapRejection, PersistentMapSnapshotBorrowedSelection,
     PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection, PersistentMapSnapshotImport,
     PersistentMapSnapshotRole, PersistentMapSnapshotSelection, PersistentMapStore,
     PersistentMapUpdateQueryRoute, PersistentNestedStoreEdge, PersistentSemanticForest,
@@ -313,7 +312,7 @@ use super::super::{
     OwnedTermVisitCursorRejection,
 };
 use crate::otp_hamt::{
-    Entry as OtpHamtEntry, MapKeyHash64, MapKeyHasher64,
+    MapKeyHash64, MapKeyHasher64,
     OtpHamtConsumingVisitor, OtpHamtCursorCheckpoint, OtpHamtError, OtpHamtMap,
     OtpHamtPhysicalEvent, OtpHamtQueryRoute, OtpHamtTopologyRewriteMemo,
 };
