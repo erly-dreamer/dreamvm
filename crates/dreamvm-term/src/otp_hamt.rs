@@ -1432,6 +1432,7 @@ pub(crate) struct OtpHamtMap<K, V> {
 enum OtpHamtHashNodeKind<'a, K, V> {
     HeadBitmap {
         size: usize,
+        bitmap: u16,
         children: &'a [Child<K, V>],
     },
     HeadArray16 {
@@ -1482,6 +1483,16 @@ impl<K, V> Clone for OtpHamtHashChild<'_, K, V> {
 }
 
 impl<'a, K, V> OtpHamtHashNode<'a, K, V> {
+    /// The original allocation's bitmap for bounded physical copying.
+    pub(crate) fn physical_bitmap(self) -> Option<u16> {
+        match self.0 {
+            OtpHamtHashNodeKind::HeadBitmap { bitmap, .. } => Some(bitmap),
+            OtpHamtHashNodeKind::HeadArray16 { .. } => Some(u16::MAX),
+            OtpHamtHashNodeKind::Bitmap(node) => Some(node.bitmap),
+            OtpHamtHashNodeKind::Collision(_) => None,
+        }
+    }
+
     pub(crate) fn tag(self) -> OtpHamtHashNodeTag {
         match self.0 {
             OtpHamtHashNodeKind::HeadBitmap { size, .. } => OtpHamtHashNodeTag::HeadBitmap { size },
@@ -1588,6 +1599,7 @@ impl<K, V> OtpHamtMap<K, V> {
             OtpHamtHashNode(match head {
                 HeadNode::Bitmap(node) => OtpHamtHashNodeKind::HeadBitmap {
                     size: self.len,
+                    bitmap: node.bitmap,
                     children: &node.children,
                 },
                 HeadNode::Array16(children) => OtpHamtHashNodeKind::HeadArray16 {

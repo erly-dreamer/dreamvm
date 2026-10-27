@@ -17,20 +17,31 @@ use crate::otp_hamt::{OtpHamtAllocationIdentity, OtpHamtPhysicalEvent};
 /// a second semantic graph. The ordinary detach index still selects every
 /// destination allocation and the ordinary writer publishes the sole result.
 pub(super) struct RegionSetOriginalDetachSource<'forest> {
-    forest: &'forest PersistentSemanticForest,
+    owners: OriginalDetachOwners<'forest>,
     map_roots: DetachMap<PersistentNestedStoreIdentity, OriginalMapAllocation>,
     maps: DetachMap<OriginalMapAllocation, OriginalMapNode<'forest>>,
 }
+
+#[path = "selected_send_source.rs"]
+mod selected_send_source;
+use selected_send_source::{OriginalDetachOwners, SelectedOriginalOwners};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum OriginalMapAllocation {
     Flat(PersistentNestedStoreIdentity),
     FlatKeys(PersistentNestedStoreIdentity),
     Hamt(OtpHamtAllocationIdentity),
+    SelectedHamt {
+        store: PersistentNestedStoreIdentity,
+        path: u64,
+        depth: u8,
+        leaf: Option<usize>,
+    },
 }
 
 enum OriginalMapField<'forest> {
     Public(&'forest PersistentRoot),
+    Owned(PersistentRoot),
     Inline(FragmentStorageWord),
     Link(OriginalMapAllocation),
 }
@@ -74,7 +85,7 @@ impl<'forest> RegionSetOriginalDetachSource<'forest> {
     ) -> Result<Self, RegionSetFragmentDetachRejection> {
         let allocator = capture_allocator();
         let mut source = Self {
-            forest,
+            owners: OriginalDetachOwners::Forest(forest),
             map_roots: DetachMap::with_hasher_in(Default::default(), allocator.clone()),
             maps: DetachMap::with_hasher_in(Default::default(), allocator),
         };
@@ -311,14 +322,6 @@ impl<'forest> RegionSetOriginalDetachSource<'forest> {
             return Err(invalid());
         }
         root.ok_or_else(invalid)
-    }
-}
-
-impl core::ops::Deref for RegionSetOriginalDetachSource<'_> {
-    type Target = PersistentSemanticForest;
-
-    fn deref(&self) -> &Self::Target {
-        self.forest
     }
 }
 
@@ -636,6 +639,11 @@ impl RegionSetDetachSource<'_, '_> {
                 let node = forest.maps.get(&identity).ok_or_else(invalid)?;
                 let selection = match node.fields.get(index).ok_or_else(invalid)? {
                     OriginalMapField::Public(root) => self.original_projection(
+                        forest
+                            .literal_persistent_root_projection(root)
+                            .map_err(map_original_semantic_rejection)?,
+                    )?,
+                    OriginalMapField::Owned(root) => self.original_projection(
                         forest
                             .literal_persistent_root_projection(root)
                             .map_err(map_original_semantic_rejection)?,
