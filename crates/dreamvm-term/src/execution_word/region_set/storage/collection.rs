@@ -1574,6 +1574,11 @@ impl RegionSetOwner {
             faults,
             &mut work,
         )?;
+        if collection.literal_release.is_some() {
+            // Literal release can append a record before assigning its Old
+            // age. Finalize membership after the complete descriptor batch.
+            draft.core_mut().rebuild_young_cold_slots();
+        }
 
         let old_objects = collection
             .direct_plans()

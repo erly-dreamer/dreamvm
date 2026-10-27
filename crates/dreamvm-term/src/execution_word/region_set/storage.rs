@@ -16183,7 +16183,7 @@ fn initialize_relocated_descriptors(
         assert!(destination.capacity() >= source.core.young_cold_slots.len());
         destination.clear();
         destination.extend_from_slice(&source.core.young_cold_slots);
-    } else {
+    } else if collection.is_some_and(|plan| plan.literal_release.is_none()) {
         draft.core_mut().rebuild_young_cold_slots();
     }
     Ok(())
