@@ -810,7 +810,7 @@ pub(crate) enum PendingGc {
 pub(crate) struct PendingSystemTaskGc {
     pub(crate) purpose: PendingSystemTaskGcPurpose,
     pub(crate) requested_mode: dreamvm_process::GcRequest,
-    pub(crate) start_info: dreamvm_process::inbox::ResidentGcTraceInfo,
+    pub(crate) start_info: Option<dreamvm_process::inbox::ResidentGcTraceInfo>,
     pub(crate) generation: dreamvm_process::DirectoryGeneration,
     pub(crate) x_extent: usize,
     pub(crate) y_extent: usize,
@@ -962,7 +962,7 @@ impl PendingGc {
         &self,
     ) -> Option<(
         dreamvm_gc::ProcessRegionCollectionRequest,
-        dreamvm_process::inbox::ResidentGcTraceInfo,
+        Option<dreamvm_process::inbox::ResidentGcTraceInfo>,
     )> {
         let (phase, info) = match self {
             Self::SystemTask(pending) => (&pending.phase, pending.start_info),
@@ -975,6 +975,17 @@ impl PendingGc {
         match phase {
             Some(PendingSelectedGcPhase::CaptureStart(request)) => Some((*request, info)),
             _ => None,
+        }
+    }
+
+    pub(crate) fn trace_start_info_mut(
+        &mut self,
+    ) -> Option<&mut Option<dreamvm_process::inbox::ResidentGcTraceInfo>> {
+        match self {
+            Self::SystemTask(pending) => Some(&mut pending.start_info),
+            Self::PostDispatch(pending) => match pending.state.as_mut()? {
+                PendingPostDispatchGcState::BeforeCollection { start_info, .. } => Some(start_info),
+            },
         }
     }
 
@@ -1065,7 +1076,7 @@ fn retain_post_dispatch_gc(
     allocation_pressure: bool,
     heap_capacity_request: Option<dreamvm_term::YoungCapacityRequest>,
     trace: Option<crate::process_kernel::PendingSelectedGcTrace>,
-    start_info: dreamvm_process::inbox::ResidentGcTraceInfo,
+    start_info: Option<dreamvm_process::inbox::ResidentGcTraceInfo>,
     phase: Option<PendingSelectedGcPhase>,
 ) {
     assert!(
@@ -1303,7 +1314,7 @@ pub(crate) enum PendingPostDispatchGcState {
         allocation_pressure: bool,
         heap_capacity_request: Option<dreamvm_term::YoungCapacityRequest>,
         trace: Option<crate::process_kernel::PendingSelectedGcTrace>,
-        start_info: dreamvm_process::inbox::ResidentGcTraceInfo,
+        start_info: Option<dreamvm_process::inbox::ResidentGcTraceInfo>,
         phase: Option<PendingSelectedGcPhase>,
     },
 }
@@ -11437,7 +11448,7 @@ impl Scheduler {
                                 start_info,
                                 phase,
                                 ..
-                            }) => (Some(snapshot), trace, Some(start_info), phase),
+                            }) => (Some(snapshot), trace, start_info, phase),
                             None => (None, None, None, None),
                         };
                     let gc_snapshot: RunningGcSnapshot = if let Some(snapshot) = retained_snapshot {
@@ -11547,12 +11558,12 @@ impl Scheduler {
                         .map_or(selected_heap_observation, |words| {
                             selected_heap_observation.with_heap_words(words)
                         });
-                    let start_info = retained_start_info.unwrap_or_else(|| {
-                        selected_gc_trace_info(
+                    let start_info = retained_start_info.or_else(|| {
+                        (gc_snapshot.trace_flags & dreamvm_trace::flags::TRACE_GC == 0).then(|| selected_gc_trace_info(
                             trace_heap_before,
                             task.interp.stack_words,
-                            heap_capacity_request.map_or(0, |request| request.reserved_words()),
-                        )
+                            heap_capacity_request.map_or(0, |request| request.additional_words()),
+                        ))
                     });
                     macro_rules! retain_gc_before_collection {
                         () => {{
@@ -11707,7 +11718,7 @@ impl Scheduler {
                                         == dreamvm_gc::ProcessRegionCollectionAdmissionStage::MinorBeforeFull
                                     {
                                         if let Some(trace) = &mut gc_trace {
-                                            let mut minor_end = start_info;
+                                            let mut minor_end = start_info.expect("captured trace retains start info");
                                             minor_end.values[0] = 0;
                                             minor_end.values[1] = minor_end.values[1]
                                                 .saturating_add(deferred.admission.extra_old_words);
@@ -11720,7 +11731,7 @@ impl Scheduler {
                                 }
                                 Phase::MinorEnd(deferred) => {
                                     if let Some(trace) = &mut gc_trace {
-                                        let mut major_start = start_info;
+                                        let mut major_start = start_info.expect("captured trace retains start info");
                                         major_start.values[1] = major_start.values[1]
                                             .saturating_add(deferred.admission.extra_old_words);
                                         trace.start_major_collection(major_start);
@@ -11809,7 +11820,7 @@ impl Scheduler {
                                 }
                                 Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Deferred(deferred)) => {
                                     if deferred.admission.total_words > deferred.admission.limit {
-                                        let mut info = start_info;
+                                        let mut info = start_info.expect("admitted GC retains start info");
                                         info.values[1] =
                                             info.values[1].saturating_add(deferred.admission.extra_old_words);
                                         info.values[2] =
@@ -15947,7 +15958,6 @@ mod suspended_signal_service_tests {
                     let before = heap.gc_info_observation();
                     let process = resident.process();
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-                    let start_info = selected_gc_trace_info(before, task.interp.stack_words, 0);
                     let snapshot = RunningGcSnapshot {
                         contiguous_young_before_gc: before.young_contiguous_len,
                         young_limit: before.young_limit,
@@ -16008,7 +16018,7 @@ mod suspended_signal_service_tests {
                         false,
                         None,
                         None,
-                        start_info,
+                        None,
                         Some(PendingSelectedGcPhase::CaptureStart(request)),
                     );
                     *resident.pending_gc = Some(seat);

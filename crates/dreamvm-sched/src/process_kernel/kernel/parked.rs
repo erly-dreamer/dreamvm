@@ -1770,7 +1770,7 @@ impl ProcessKernel {
                         Purpose::Requests
                     },
                     requested_mode: mode,
-                    start_info: info,
+                    start_info: (!traced).then_some(info),
                     generation,
                     x_extent: 0,
                     y_extent: 0,
@@ -1901,7 +1901,7 @@ impl ProcessKernel {
                     Phase::Start(request) => dreamvm_gc::ProcessRegionCollectionAdmission::Prepare(request),
                     Phase::Admission(admission) => admission,
                     Phase::Max(deferred) if deferred.stage == dreamvm_gc::ProcessRegionCollectionAdmissionStage::MinorBeforeFull => {
-                        let mut info = pending.start_info;
+                        let mut info = pending.start_info.expect("admitted GC retains start info");
                         info.values[0] = 0;
                         info.values[1] = info.values[1].saturating_add(deferred.admission.extra_old_words);
                         if let Some(trace) = &mut pending.trace { trace.finish_collection(info); }
@@ -1909,7 +1909,7 @@ impl ProcessKernel {
                         return true;
                     }
                     Phase::MinorEnd(deferred) => {
-                        let mut info = pending.start_info;
+                        let mut info = pending.start_info.expect("admitted GC retains start info");
                         info.values[1] = info.values[1].saturating_add(deferred.admission.extra_old_words);
                         if let Some(trace) = &mut pending.trace { trace.start_major_collection(info); }
                         pending.phase = Some(Phase::MajorStart(deferred));
@@ -1937,7 +1937,7 @@ impl ProcessKernel {
                     Err((admission, _)) => { pending.phase = Some(Phase::Admission(admission)); false }
                     Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Deferred(deferred)) => {
                         if deferred.admission.total_words > deferred.admission.limit {
-                            let mut info = pending.start_info;
+                            let mut info = pending.start_info.expect("admitted GC retains start info");
                             info.values[1] = info.values[1].saturating_add(deferred.admission.extra_old_words);
                             info.values[2] = info.values[2].saturating_add(deferred.admission.extra_young_words);
                             if let Some(trace) = &mut pending.trace { trace.max_heap_size(info); }
@@ -2088,7 +2088,7 @@ impl ProcessKernel {
                         Purpose::NativeHost
                     },
                     requested_mode: mode,
-                    start_info: info,
+                    start_info: (!traced).then_some(info),
                     generation,
                     x_extent: 0,
                     y_extent: 0,
@@ -2235,7 +2235,7 @@ impl ProcessKernel {
                     Phase::Start(request) => dreamvm_gc::ProcessRegionCollectionAdmission::Prepare(request),
                     Phase::Admission(admission) => admission,
                     Phase::Max(deferred) if deferred.stage == dreamvm_gc::ProcessRegionCollectionAdmissionStage::MinorBeforeFull => {
-                        let mut info = pending.start_info;
+                        let mut info = pending.start_info.expect("admitted GC retains start info");
                         info.values[0] = 0;
                         info.values[1] = info.values[1].saturating_add(deferred.admission.extra_old_words);
                         if let Some(trace) = &mut pending.trace { trace.finish_collection(info); }
@@ -2243,7 +2243,7 @@ impl ProcessKernel {
                         return true;
                     }
                     Phase::MinorEnd(deferred) => {
-                        let mut info = pending.start_info;
+                        let mut info = pending.start_info.expect("admitted GC retains start info");
                         info.values[1] = info.values[1].saturating_add(deferred.admission.extra_old_words);
                         if let Some(trace) = &mut pending.trace { trace.start_major_collection(info); }
                         pending.phase = Some(Phase::MajorStart(deferred));
@@ -2283,7 +2283,8 @@ impl ProcessKernel {
                     }
                     Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Deferred(deferred)) => {
                         if deferred.admission.total_words > deferred.admission.limit {
-                            let mut info = pending.start_info;
+                            let mut info =
+                                pending.start_info.expect("admitted GC retains start info");
                             info.values[1] =
                                 info.values[1].saturating_add(deferred.admission.extra_old_words);
                             info.values[2] =
@@ -3669,20 +3670,18 @@ impl ProcessKernel {
                         Purpose::Requests
                     };
                     let process = resident.process();
+                    let traced = vm.is_some()
+                        && process.flags.effective_trace_flags() & dreamvm_trace::flags::TRACE_GC != 0;
                     let pending = PendingSystemTaskGc {
                         purpose,
                         requested_mode: mode,
-                        start_info,
+                        start_info: (!traced).then_some(start_info),
                         generation: resident.directory_generation(),
                         x_extent,
                         y_extent,
                         trace: None,
                         phase: Some(
-                            if vm.is_some()
-                                && process.flags.effective_trace_flags()
-                                    & dreamvm_trace::flags::TRACE_GC
-                                    != 0
-                            {
+                            if traced {
                                 Phase::CaptureStart(request)
                             } else {
                                 Phase::Start(request)
@@ -3867,7 +3866,7 @@ impl ProcessKernel {
                             return Some(None);
                         }
                         Phase::Max(deferred) if deferred.stage == dreamvm_gc::ProcessRegionCollectionAdmissionStage::MinorBeforeFull => {
-                            let mut info = pending.start_info;
+                            let mut info = pending.start_info.expect("admitted GC retains start info");
                             info.values[0] = 0;
                             info.values[1] = info.values[1].saturating_add(deferred.admission.extra_old_words);
                             if let Some(trace) = &mut pending.trace { trace.finish_collection(info); }
@@ -3877,7 +3876,7 @@ impl ProcessKernel {
                         }
                         Phase::MinorEnd(deferred) => {
                             if let Some(trace) = &mut pending.trace {
-                                let mut info = pending.start_info;
+                                let mut info = pending.start_info.expect("admitted GC retains start info");
                                 info.values[1] = info.values[1].saturating_add(deferred.admission.extra_old_words);
                                 trace.start_major_collection(info);
                             }
@@ -3949,7 +3948,7 @@ impl ProcessKernel {
                         Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Deferred(deferred)) => {
                             let exceeded = deferred.admission.total_words > deferred.admission.limit;
                             if exceeded {
-                                let mut info = pending.start_info;
+                                let mut info = pending.start_info.expect("admitted GC retains start info");
                                 info.values[1] = info.values[1].saturating_add(deferred.admission.extra_old_words);
                                 info.values[2] = info.values[2].saturating_add(deferred.admission.extra_young_words);
                                 if let Some(trace) = &mut pending.trace { trace.max_heap_size(info); }

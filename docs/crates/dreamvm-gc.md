@@ -1304,19 +1304,16 @@ Name-based language field projection remains a separate operation.
 
 ## Qualified Message observations
 
-Ordinary process-heap snapshots, GC-info and GC trace use the committed
-per-object age and placement stock for normalized boxed integers, finite
-floats and ordinary identity shells. Other cold families remain outside its
-current census, and the selected stock is not complete OTP occupancy. Root-
-filtered process-info still replaces those fields with the exact combined-
-minus-ordinary reachability query. The complete incoming copy quantity remains
-distinct from physical direct storage. Fresh Fragment words appear in the
-message-buffer quantity; actual collection incorporates them before
-publishing the mature prefix.
+Ordinary process-heap snapshots use the committed per-object semantic age
+and placement stock. Process-info and traced GC starts qualify mailbox and
+attachment roots through the existing complete inventory. This removes only
+exclusive off-heap heap words and attached binary policy credit, while
+retaining shared roots and on-heap Fragment accounting. GC end traces use the
+committed collection's corresponding exclusion receipt, so a postlease trace
+callback cannot change the observed collection result.
 
-Running and parked completed-GC wordsize subtract the qualified live generations
-from the same frozen start snapshot's contiguous young, message-buffer and old
-quantities. Owning tests reclaim a real old integer and a discarded incoming
+The ordinary completed-GC wordsize is the collector's semantic reclaimed
+receipt. Owning tests reclaim a real old integer and a discarded incoming
 integer fragment. The ordinary dynamic repeated-integer message differential
 pins every GC-info field beside strict copied-word fit and alias checks. The
 adjacent dynamic-float control pins the two-word boxed representation, copied

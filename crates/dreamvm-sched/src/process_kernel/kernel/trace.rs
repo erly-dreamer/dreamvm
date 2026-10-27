@@ -931,6 +931,212 @@ impl ProcessKernel {
         Some(first.map_or(Ok(complete), Err))
     }
 
+    /// Qualify a GC start snapshot under the current resident's real roots.
+    #[cfg(feature = "beam")]
+    fn qualify_pending_gc_start_info(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Option<dreamvm_process::inbox::ResidentGcTraceInfo> {
+        use crate::run_loop::{PendingGc, PendingPostDispatchGcState};
+        let (generation, x_extent, y_extent, need, literal_release) =
+            self.with_gc_seat(pid, |seat| {
+                let pending = seat.as_ref()?.first()?.as_ref()?;
+                let generation = pending.generation();
+                match pending {
+                    PendingGc::PostDispatch(pending) => {
+                        let PendingPostDispatchGcState::BeforeCollection {
+                            x_extent,
+                            y_extent,
+                            heap_capacity_request,
+                            ..
+                        } = pending.state.as_ref()?;
+                        Some((
+                            generation,
+                            *x_extent,
+                            *y_extent,
+                            heap_capacity_request.map_or(0, |request| request.additional_words()),
+                            false,
+                        ))
+                    }
+                    PendingGc::SystemTask(pending) => Some((
+                        generation,
+                        pending.x_extent,
+                        pending.y_extent,
+                        0,
+                        matches!(
+                            pending.purpose,
+                            crate::run_loop::PendingSystemTaskGcPurpose::NativeLiteralRelease
+                        ),
+                    )),
+                }
+            })??;
+        let kind = self.resident_execution_kind(pid)?;
+        let observation = match kind {
+            ResidentExecutionKind::Beam => {
+                let (state, residents, absence) = self.split_resident_gc_owner(pid).ok()?;
+                let mut lease = residents.lease_pid(pid).ok()??;
+                if lease.address().directory_generation() != generation {
+                    let _ = lease.restore_origin();
+                    return None;
+                }
+                let term_lease = state.term_domain_lease();
+                let result = lease
+                    .with_active_beam(|scope| {
+                        let (task, mut heap, store, mut resident) = scope.into_parts();
+                        let off_heap = resident.process().flags.message_queue_data_off_heap;
+                        let plan = RootCountPlan::running(
+                            resident.process(),
+                            &task.interp,
+                            x_extent,
+                            y_extent,
+                            task.parked_apply_task(),
+                        );
+                        let stack = task.interp.stack_words;
+                        let mut task_roots = task.split_gc_roots();
+                        let scope = RootScope::split_running(
+                            resident.process_mut(),
+                            &mut task_roots,
+                            TaskNativeOwnerAuthority {
+                                absence: absence.reborrow(),
+                            },
+                            x_extent,
+                            y_extent,
+                            BeamResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store,
+                            },
+                        );
+                        let inventory = RunningRootInventory::new(scope, plan);
+                        let mut zero = None;
+                        let observed =
+                            heap.observe_heap_with_root_inventory(term_lease, |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let excluded =
+                                    Some((inventory.selected_mailbox_root_range(), off_heap));
+                                let (roots, retained, post) =
+                                    inventory.into_process_region_collection_parts();
+                                zero = Some(retained);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                    roots, post, excluded,
+                                ))
+                            });
+                        drop(zero);
+                        observed.ok().map(|heap| (heap, stack))
+                    })
+                    .ok()
+                    .flatten();
+                lease.restore_origin().ok()?;
+                result?
+            }
+            ResidentExecutionKind::Taskless => {
+                let (state, residents, absence) = self.split_resident_gc_owner(pid).ok()?;
+                let mut lease = residents.lease_pid(pid).ok()??;
+                if lease.address().directory_generation() != generation {
+                    let _ = lease.restore_origin();
+                    return None;
+                }
+                let term_lease = state.term_domain_lease();
+                let observe = |process: &mut dreamvm_process::Process,
+                               mut heap: dreamvm_gc::ProcessTermScope<'_>,
+                               store| {
+                    let off_heap = process.flags.message_queue_data_off_heap;
+                    let plan = RootCountPlan::taskless(process);
+                    let scope = RootScope::split_taskless(
+                        process,
+                        TasklessResidentRootAuthorities {
+                            state: state.gc_root_authorities(),
+                            store,
+                        },
+                        TasklessNativeOwnerAuthority {
+                            absence: absence.reborrow(),
+                        },
+                    );
+                    let inventory = RunningRootInventory::new(scope, plan);
+                    let mut zero = None;
+                    let observed = heap.observe_heap_with_root_inventory(term_lease, |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let excluded = Some((inventory.selected_mailbox_root_range(), off_heap));
+                        let (roots, retained, post) =
+                            inventory.into_process_region_collection_parts();
+                        zero = Some(retained);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                            roots, post, excluded,
+                        ))
+                    });
+                    drop(zero);
+                    observed.ok().map(|heap| (heap, 0))
+                };
+                let result = if literal_release {
+                    lease.with_taskless_literal_release_scope(observe)
+                } else {
+                    lease.with_taskless_gc_scope(observe)
+                }
+                .ok()
+                .flatten();
+                lease.restore_origin().ok()?;
+                result?
+            }
+            ResidentExecutionKind::RustHost => {
+                let (directory, key) = self.host_attachments.active_identity(pid)?;
+                if directory != generation {
+                    return None;
+                }
+                let (state, residents, native_owner) = self
+                    .split_rust_host_gc_owner(
+                        pid,
+                        directory,
+                        crate::host_attachment::RustHostEffectPurpose::Live,
+                    )
+                    .ok()?;
+                let mut lease = residents.lease_pid(pid).ok()??;
+                let term_lease = state.term_domain_lease();
+                let observe = |process: &mut dreamvm_process::Process,
+                               mut heap: dreamvm_gc::ProcessTermScope<'_>,
+                               store| {
+                    let off_heap = process.flags.message_queue_data_off_heap;
+                    let plan = RootCountPlan::rust_host(process);
+                    let scope = RootScope::split_rust_host(
+                        process,
+                        RustHostResidentRootAuthorities {
+                            state: state.gc_root_authorities(),
+                            store,
+                        },
+                        native_owner.reborrow(),
+                    );
+                    let inventory = RustHostRootInventory::new(scope, plan);
+                    let mut zero = None;
+                    let observed = heap.observe_heap_with_root_inventory(term_lease, |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let excluded = Some((inventory.selected_mailbox_root_range(), off_heap));
+                        let (roots, retained, post) =
+                            inventory.into_process_region_collection_parts();
+                        zero = Some(retained);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                            roots, post, excluded,
+                        ))
+                    });
+                    drop(zero);
+                    observed.ok().map(|heap| (heap, 0))
+                };
+                let result = if literal_release {
+                    lease.with_rust_host_literal_release_scope(key, observe)
+                } else {
+                    lease.with_rust_host_gc_scope(key, observe)
+                }
+                .ok()
+                .flatten();
+                lease.restore_origin().ok()?;
+                result?
+            }
+            _ => return None,
+        };
+        Some(crate::run_loop::selected_gc_trace_info(
+            observation.0,
+            observation.1,
+            need,
+        ))
+    }
+
     /// Advance the current edge retained by the exact collection task purpose.
     /// Only the trace field leaves the task, and it returns before another slot.
     #[cfg(feature = "beam")]
@@ -948,6 +1154,28 @@ impl ProcessKernel {
             })
             .flatten();
         if let Some((generation, request, info)) = capture {
+            let info = match info {
+                Some(info) => info,
+                None => {
+                    let Some(info) = self.qualify_pending_gc_start_info(pid) else {
+                        return Some(Err(()));
+                    };
+                    let installed = self
+                        .with_gc_seat_mut(pid, |seat| {
+                            let pending = seat.as_mut()?.first_mut()?.as_mut()?;
+                            if pending.generation() != generation {
+                                return None;
+                            }
+                            *pending.trace_start_info_mut()? = Some(info);
+                            Some(())
+                        })
+                        .flatten();
+                    if installed.is_none() {
+                        return Some(Err(()));
+                    }
+                    info
+                }
+            };
             // Capture may retain final user State, so it shares the existing
             // postlease publication owner instead of the collecting heap loan.
             let major = request.kind != dreamvm_term::RegionSetCollectionKind::Minor
@@ -961,7 +1189,17 @@ impl ProcessKernel {
                 info,
             ) {
                 Ok(trace) => trace,
-                Err(()) => return Some(Err(())),
+                Err(()) => {
+                    self.with_gc_seat_mut(pid, |seat| {
+                        if let Some(pending) = seat.as_mut().and_then(|seat| seat[0].as_mut())
+                            && pending.generation() == generation
+                            && let Some(info) = pending.trace_start_info_mut()
+                        {
+                            *info = None;
+                        }
+                    });
+                    return Some(Err(()));
+                }
             };
             self.with_gc_seat_mut(pid, |seat| {
                 let pending = seat
