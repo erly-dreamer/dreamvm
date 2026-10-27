@@ -219,7 +219,12 @@ fn minor_requires_full(
         .young_survivor_words
         .checked_sub(excluded.young_survivor_words_before)
         .expect("exclusive mature words are a subset of the original prefix");
-    before.observation.bin_old_vheap >= before.observation.bin_old_vheap_size
+    let old_binary = before
+        .observation
+        .bin_old_vheap
+        .checked_sub(excluded.old_binary_credited_words_before)
+        .expect("excluded Old credit belongs to the original policy");
+    old_binary >= before.observation.bin_old_vheap_size
         || minor_collection_exceeds_old_space(words, before.observation.max_heap_old_limit)
 }
 
