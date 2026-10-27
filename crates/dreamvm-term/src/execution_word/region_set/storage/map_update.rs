@@ -243,22 +243,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     }
 }
 
-impl PreparedMapUpdateCandidateRouteReport {
-    #[must_use]
-    pub const fn overlay_candidates(self) -> usize {
-        self.overlay_candidates
-    }
-
-    #[must_use]
-    pub const fn base_candidates(self) -> usize {
-        self.base_candidates
-    }
-
-    pub fn total_candidates(self) -> Option<usize> {
-        self.overlay_candidates.checked_add(self.base_candidates)
-    }
-}
-
 impl PreparedMapUpdateFlatPromotion {
     /// Bind one exact-capacity hash vector to its current Flat pair count.
     ///
@@ -3739,19 +3723,7 @@ pub(super) fn map_map_update_plan_rejection(
     }
 }
 
-pub(super) fn map_overlay_query_rejection(
-    rejection: OtpHamtError<core::convert::Infallible>,
-) -> PersistentMapRejection {
-    match rejection {
-        OtpHamtError::Semantic(never) => match never {},
-        OtpHamtError::Storage(stage) => PersistentMapRejection::Storage { stage },
-        OtpHamtError::SemanticContract(message) | OtpHamtError::Invariant(message) => {
-            PersistentMapRejection::InvalidHamtInvariant { message }
-        }
-        OtpHamtError::DuplicateKey => PersistentMapRejection::DuplicateKey,
-        OtpHamtError::MissingKey => PersistentMapRejection::MissingKey,
-    }
-}
+
 
 pub(super) fn map_map_update_point_persistent_rejection(
     rejection: PersistentMapRejection,
@@ -3777,9 +3749,6 @@ pub(super) fn map_map_update_point_build_rejection(
     match rejection {
         B5BuildRejection::AllocationFailure => RegionSetMapUpdatePointRejection::Allocation,
         B5BuildRejection::TermDomain(_) => RegionSetMapUpdatePointRejection::TermDomain,
-        B5BuildRejection::PersistentMapStore { error, .. } => {
-            map_map_update_point_persistent_rejection(error)
-        }
         _ => RegionSetMapUpdatePointRejection::OwnerStorage,
     }
 }

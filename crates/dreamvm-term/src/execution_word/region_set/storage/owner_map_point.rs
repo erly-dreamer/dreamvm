@@ -750,8 +750,6 @@ impl RegionSetOwner {
             route,
             PreparedMapUpdatePointRoute::FlatRemove { .. }
                 | PreparedMapUpdatePointRoute::DirectHamtRemove { .. }
-                | PreparedMapUpdatePointRoute::OverlayRemove { .. }
-                | PreparedMapUpdatePointRoute::BaseRemove { .. }
                 | PreparedMapUpdatePointRoute::RemoveMissing
         );
         if !removing && (current_map_role == key_role || current_map_role == value_role) {
@@ -937,8 +935,6 @@ impl RegionSetOwner {
             route,
             PreparedMapUpdatePointRoute::FlatRemove { .. }
                 | PreparedMapUpdatePointRoute::DirectHamtRemove { .. }
-                | PreparedMapUpdatePointRoute::OverlayRemove { .. }
-                | PreparedMapUpdatePointRoute::BaseRemove { .. }
                 | PreparedMapUpdatePointRoute::RemoveMissing
         ) {
             return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
@@ -1310,8 +1306,6 @@ impl RegionSetOwner {
             receipt.route,
             PreparedMapUpdatePointRoute::FlatRemove { .. }
                 | PreparedMapUpdatePointRoute::DirectHamtRemove { .. }
-                | PreparedMapUpdatePointRoute::OverlayRemove { .. }
-                | PreparedMapUpdatePointRoute::BaseRemove { .. }
                 | PreparedMapUpdatePointRoute::RemoveMissing
         );
         if !removing

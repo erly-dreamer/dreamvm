@@ -135,7 +135,7 @@ use lexical_semantic::{
 use map_update::{
     is_immediate_execution_word, map_map_update_plan_rejection,
     map_map_update_point_build_rejection, map_map_update_point_persistent_rejection,
-    map_map_update_point_relocation_rejection, map_overlay_query_rejection,
+    map_map_update_point_relocation_rejection,
     map_update_same_portable_word, resident_semantic_root_word, semantic_progress_receipt,
 };
 pub use portable_hash::{
@@ -313,7 +313,7 @@ use super::super::{
 };
 use crate::otp_hamt::{
     MapKeyHash64, MapKeyHasher64,
-    OtpHamtError, OtpHamtPhysicalEvent,
+    OtpHamtPhysicalEvent,
 };
 
 const START_BITS: usize = 4;
@@ -4210,18 +4210,6 @@ pub enum PreparedMapUpdateSourceKind {
     DirectHamt,
 }
 
-/// Exact overlay-first collision counts for one current HAMT route.
-///
-/// The report contains no Store, descriptor, token, or topology authority.
-/// It is valid only for the revalidated semantic receipt and current source
-/// passed to the call that produced it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct PreparedMapUpdateCandidateRouteReport {
-    overlay_candidates: usize,
-    base_candidates: usize,
-}
-
 /// Source-free view of one direct Hamt route retained across scheduler yields.
 /// Every call that consumes it reopens the current root and rederives the
 /// route, so collection may relocate all private allocations in between.
@@ -4312,16 +4300,6 @@ pub enum PreparedDirectHamtInsertRoute {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum PreparedMapUpdatePointRoute {
-    Overlay {
-        candidate: usize,
-    },
-    Base {
-        candidate: usize,
-        insertion: usize,
-    },
-    Missing {
-        insertion: usize,
-    },
     /// Replace the pair selected by canonical semantic map membership.
     FlatReplace {
         pair: usize,
@@ -4353,14 +4331,6 @@ pub enum PreparedMapUpdatePointRoute {
     DirectHamtRemove {
         candidate: usize,
         pair_count: usize,
-    },
-    /// Remove one exact resident overlay candidate.
-    OverlayRemove {
-        candidate: usize,
-    },
-    /// Remove one exact persistent-store candidate.
-    BaseRemove {
-        candidate: usize,
     },
     /// An absent key returns the unchanged source map.
     RemoveMissing,
@@ -4971,12 +4941,6 @@ enum PreparedRootedSemanticChildPreflight {
     NeedBindingCapacity(PreparedMapUpdateSemanticBindingCapacity),
     NeedResidentRoot(PreparedMapUpdateResidentSemanticRootNeed),
     NeedResidentRootPair([PreparedMapUpdateResidentSemanticRootNeed; 2]),
-}
-
-enum PreparedHybridScheduleStep {
-    Ready,
-    Advanced,
-    NeedCapacity,
 }
 
 /// Rejection from admitting or revalidating one selected map-update plan.

@@ -5902,8 +5902,6 @@ impl ProcessImpl {
                         route,
                         PreparedMapUpdatePointRoute::FlatRemove { .. }
                             | PreparedMapUpdatePointRoute::DirectHamtRemove { .. }
-                            | PreparedMapUpdatePointRoute::OverlayRemove { .. }
-                            | PreparedMapUpdatePointRoute::BaseRemove { .. }
                             | PreparedMapUpdatePointRoute::RemoveMissing
                     )
                 {

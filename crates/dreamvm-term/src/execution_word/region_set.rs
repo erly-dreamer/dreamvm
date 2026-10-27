@@ -35,7 +35,7 @@ pub use storage::{
     PreparedLexicalSemanticWorkspaceOwnerRestoreStorage,
     PreparedLexicalSemanticWorkspaceOwnerTransferStorage, PreparedLexicalSemanticWorkspaceProgress,
     PreparedLexicalSemanticWorkspaceRejection, PreparedLexicalSemanticWorkspaceTransfer,
-    PreparedMapUpdateCandidateRouteReport, PreparedMapUpdateCandidateSemanticFailure,
+    PreparedMapUpdateCandidateSemanticFailure,
     PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticRejection,
     PreparedMapUpdateCandidateSemanticRootBankFailure,
     PreparedMapUpdateCandidateSemanticRootBankStep, PreparedMapUpdateCandidateSemanticWorkspace,
