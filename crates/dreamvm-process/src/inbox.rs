@@ -483,6 +483,12 @@ pub struct PreparedMessageQueueDataConversionMarker {
     next_signal_count: usize,
 }
 
+impl PreparedMessageQueueDataConversionMarker {
+    pub(crate) fn install_record(&mut self, request: crate::PendingMessageQueueDataConversion) {
+        *self.signal = Signal::MessageQueueDataConversion(request);
+    }
+}
+
 /// One actual attached message-fragment source moved from its queued message
 /// into matched-message custody without allocating at receive time.
 #[derive(Debug)]
@@ -5500,12 +5506,13 @@ impl Inbox {
     #[doc(hidden)]
     pub(crate) fn commit_message_queue_data_conversion_marker(
         &mut self,
-        marker: PreparedMessageQueueDataConversionMarker,
+        mut marker: PreparedMessageQueueDataConversionMarker,
     ) {
         assert!(
             self.entries.len() < self.entries.capacity(),
             "the queue-mode continuation retains its preadmitted Inbox seat"
         );
+        self.capture_literal_release_frontier(marker.signal.as_mut());
         self.entries.push_back(InboxEntry::Signal(marker.signal));
         self.signal_count = marker.next_signal_count;
     }

@@ -413,6 +413,20 @@ impl MailboxModeCell {
             update();
         }
     }
+
+    pub(crate) fn finish_conversion(&self) {
+        self.with_publication(|ingress, mode| {
+            let finish = || {
+                let current = mode.load(Ordering::Relaxed);
+                mode.store(current & 1, Ordering::Release);
+            };
+            if let Some(ingress) = ingress {
+                ingress.with_admission_lock(finish);
+            } else {
+                finish();
+            }
+        });
+    }
 }
 
 impl ArrivalCell {
@@ -2156,8 +2170,8 @@ impl PreparedPendingSpawnActivation<'_> {
 }
 
 impl PreparedProcessPublication {
-    pub(crate) fn mailbox_mode_cell(&self, off_heap: bool) -> MailboxModeCell {
-        self.cell.mailbox_mode.store(u8::from(off_heap), Ordering::Release);
+    pub(crate) fn mailbox_mode_cell(&self, mode: u8) -> MailboxModeCell {
+        self.cell.mailbox_mode.store(mode, Ordering::Release);
         MailboxModeCell(Arc::clone(&self.cell))
     }
     pub(crate) fn generation(&self) -> DirectoryGeneration {

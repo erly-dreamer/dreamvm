@@ -110,6 +110,71 @@ fn conversion_raw_units_for_message_count(message_count: usize) -> u64 {
 }
 
 #[test]
+fn direct_conversion_control_waits_for_its_ordered_task_fold() {
+    let mut admission = process_admission();
+    let process = admission.process_mut();
+    let prepared = process.prepare_message_queue_data_conversion().unwrap();
+    process
+        .try_commit_direct_message_queue_data_conversion(prepared, || true)
+        .unwrap_or_else(|_| panic!("the empty private arrival frontier admits conversion"));
+    assert!(process.has_pending_message_queue_data_conversion());
+    assert!(process.message_queue_data_off_heap());
+    assert!(process.message_queue_data_conversion_work(false).is_none());
+    assert!(process.next_signal_is_selected_internal_system_task(false));
+    process.try_reserve_selected_internal_system_task().unwrap();
+    assert!(process.commit_next_selected_internal_system_task(false));
+    assert!(process.message_queue_data_conversion_work(false).is_some());
+    process.finish_message_queue_data_conversion();
+    assert!(!process.has_pending_message_queue_data_conversion());
+    assert!(process.message_queue_data_off_heap());
+}
+
+#[test]
+fn selected_owner_local_arrival_receipt_follows_committed_mode() {
+    let mut admission = process_admission();
+    let process = admission.process_mut();
+    let message = ResidentStagedMessage::try_from_selected_system_payload(
+        OwnedTerm::portable_small(7).unwrap(),
+        dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+    ).unwrap();
+    let message = crate::inbox::PreparedResidentMessageBatch::try_new(message).ok().unwrap();
+    let batch = message.try_into_batch().ok().unwrap();
+    let batch = crate::PreparedOwnerLocalArrivalBatch::from_batch(batch, 1, 0, 0, 0);
+    let mut storage = Some(crate::PreparedOwnerLocalArrivalStorage::try_new().unwrap());
+    let mut accepted = None;
+    assert!(process.commit_selected_owner_local_message_with(
+        batch, &mut storage, || true, &mut accepted,
+    ).is_ok());
+    assert_eq!(accepted, Some(crate::InboxMessageDataMode::OnHeap));
+    assert!(process.has_staged_message_arrival());
+}
+
+#[test]
+fn direct_conversion_refuses_before_an_older_local_arrival() {
+    let mut admission = process_admission();
+    let process = admission.process_mut();
+    let message = ResidentStagedMessage::try_from_selected_system_payload(
+        OwnedTerm::portable_small(7).unwrap(),
+        dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+    ).unwrap();
+    let message = crate::inbox::PreparedResidentMessageBatch::try_new(message).ok().unwrap();
+    let batch = message.try_into_batch().ok().unwrap();
+    let batch = crate::PreparedOwnerLocalArrivalBatch::from_batch(batch, 1, 0, 0, 0);
+    let mut storage = Some(crate::PreparedOwnerLocalArrivalStorage::try_new().unwrap());
+    process.commit_owner_local_arrival_prepared(batch, &mut storage).ok().unwrap();
+    let prepared = process.prepare_message_queue_data_conversion().unwrap();
+    let mut completed = false;
+    assert!(process.try_commit_direct_message_queue_data_conversion(prepared, || {
+        completed = true;
+        true
+    }).is_err());
+    assert!(!completed);
+    assert!(!process.message_queue_data_off_heap());
+    assert!(!process.has_pending_message_queue_data_conversion());
+    assert!(process.has_staged_message_arrival());
+}
+
+#[test]
 fn prepared_conversion_keeps_the_requested_mode_and_admits_off_heap_senders() {
     let mut admission = process_admission();
     let process = admission.process_mut();

@@ -1181,6 +1181,22 @@ pub struct PendingMessageQueueDataConversion {
     )>,
 }
 
+impl PendingMessageQueueDataConversion {
+    fn new() -> Self {
+        Self {
+            frontier: None,
+            acceptance_frontier: [None; 3],
+            cursors: [None; 3],
+            lane_positions: [0; 3],
+            adjustment_slice_messages: 0,
+            adjustment_slice_raw_units: 0,
+            adjustment_slice_raw_limit: None,
+            adjustment_slice_open: false,
+            adjustment_active_candidate: None,
+        }
+    }
+}
+
 /// Capacity and marker reserved before publishing the requested queue mode.
 #[doc(hidden)]
 pub struct PreparedMessageQueueDataConversion {
@@ -5769,7 +5785,7 @@ pub struct Process {
 }
 
 enum ProcessMailboxMode {
-    Private(bool),
+    Private(u8),
     Published(crate::live_set::MailboxModeCell),
 }
 
@@ -6142,17 +6158,17 @@ impl PreparedResidentSeqTraceExit {
 
 impl Process {
     pub(crate) fn bind_private_mailbox_mode(&mut self, reservation: &crate::FreshPidReservation) {
-        let ProcessMailboxMode::Private(off_heap) = self.mailbox_mode else {
+        let ProcessMailboxMode::Private(mode) = self.mailbox_mode else {
             panic!("a fresh process retains its private mailbox mode");
         };
-        self.mailbox_mode = ProcessMailboxMode::Published(reservation.mailbox_mode_cell(off_heap));
+        self.mailbox_mode = ProcessMailboxMode::Published(reservation.mailbox_mode_cell(mode));
     }
 
     /// The mode requested by the process, including during conversion.
     #[must_use]
     pub fn message_queue_data_off_heap(&self) -> bool {
         match &self.mailbox_mode {
-            ProcessMailboxMode::Private(value) => *value,
+            ProcessMailboxMode::Private(mode) => matches!(*mode, 1 | 3),
             ProcessMailboxMode::Published(cell) => cell.requested_off_heap(),
         }
     }
@@ -6161,7 +6177,7 @@ impl Process {
     #[doc(hidden)]
     pub fn set_message_queue_data_requested(&mut self, off_heap: bool) {
         match &mut self.mailbox_mode {
-            ProcessMailboxMode::Private(value) => *value = off_heap,
+            ProcessMailboxMode::Private(mode) => *mode = u8::from(off_heap) + if *mode >= 2 { 2 } else { 0 },
             ProcessMailboxMode::Published(cell) => cell.set_requested(off_heap),
         }
     }
@@ -6263,6 +6279,58 @@ impl Process {
         publish: impl FnOnce() -> bool,
     ) -> Result<bool, crate::PreparedOwnerLocalArrivalBatch> {
         self.commit_owner_local_arrival_prepared_with_inbox(batch, prepared, |_| publish())
+    }
+
+    /// Commit one selected local message and its accepted Fragment mode.
+    /// An installed ingress refuses this local route before source publication.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn commit_selected_owner_local_message_with(
+        &mut self,
+        mut batch: crate::PreparedOwnerLocalArrivalBatch,
+        prepared: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
+        publish: impl FnOnce() -> bool,
+        accepted: &mut Option<crate::InboxMessageDataMode>,
+    ) -> Result<bool, crate::PreparedOwnerLocalArrivalBatch> {
+        assert!(accepted.is_none());
+        let cell = match &self.mailbox_mode {
+            ProcessMailboxMode::Private(_) => None,
+            ProcessMailboxMode::Published(cell) => Some(cell.clone()),
+        };
+        let mode = self.effective_message_queue_data_off_heap();
+        let commit = |ingress_present: bool, off_heap: bool| {
+            if ingress_present || matches!(self.status, ProcessStatus::Exiting(_) | ProcessStatus::Exited) {
+                return Err(batch);
+            }
+            if let Some(owner) = self.arrival_owner.as_ref() {
+                if !owner.can_append_owner_local(&self.pid, &batch) {
+                    return Err(batch);
+                }
+            } else if prepared.is_none() {
+                return Err(batch);
+            }
+            if !publish() {
+                return Err(batch);
+            }
+            let mode = crate::InboxMessageDataMode::from_off_heap(off_heap);
+            batch.set_selected_fragment_mode(mode);
+            let new_owner = self.arrival_owner.is_none();
+            if new_owner {
+                self.arrival_owner = Some(crate::ArrivalOwnerClaim::new_owner_local_empty(
+                    self.pid.clone(), prepared.take().expect("the local owner was preadmitted"),
+                ));
+            }
+            self.arrival_owner.as_mut().expect("the local owner remains installed")
+                .append_owner_local_with_receipt(&self.pid, batch, Some((accepted, mode)))
+                .unwrap_or_else(|_| panic!("a qualified local arrival accepts its original batch"));
+            Ok(new_owner)
+        };
+        match cell {
+            Some(cell) => cell.with_publication(|ingress, mode| {
+                commit(ingress.is_some(), mode.load(std::sync::atomic::Ordering::Acquire) != 0)
+            }),
+            None => commit(false, mode),
+        }
     }
 
     /// Couple receiver-root publication to the original owner-local arrival.
@@ -9433,7 +9501,7 @@ impl Process {
 
                 arrival_owner: None,
                 generation_claim: None,
-                mailbox_mode: ProcessMailboxMode::Private(message_queue_data_off_heap),
+                mailbox_mode: ProcessMailboxMode::Private(u8::from(message_queue_data_off_heap)),
                 unlink_id_counter: AtomicU64::new(1),
                 flags: ProcessFlags {
                     min_heap_size: initial_heap,
@@ -12112,14 +12180,21 @@ impl Process {
     #[must_use]
     #[doc(hidden)]
     pub fn effective_message_queue_data_off_heap(&self) -> bool {
-        self.message_queue_data_off_heap() || self.has_pending_message_queue_data_conversion()
+        (match &self.mailbox_mode {
+            ProcessMailboxMode::Private(mode) => *mode != 0,
+            ProcessMailboxMode::Published(cell) => cell.effective_off_heap(),
+        }) || self.has_pending_message_queue_data_conversion()
     }
 
     /// Whether the existing internal-task FIFO owns a queue conversion.
     #[must_use]
     #[doc(hidden)]
     pub fn has_pending_message_queue_data_conversion(&self) -> bool {
-        self.rare_opt().is_some_and(|rare| {
+        let converting = match &self.mailbox_mode {
+            ProcessMailboxMode::Private(mode) => *mode >= 2,
+            ProcessMailboxMode::Published(cell) => cell.converting(),
+        };
+        converting || self.rare_opt().is_some_and(|rare| {
             rare.pending_internal_system_tasks.iter().any(|task| {
                 matches!(
                     task,
@@ -12163,6 +12238,42 @@ impl Process {
             marker,
             acceptance_frontier,
         })
+    }
+
+    /// Publish a prebuilt conversion control directly when no older staged
+    /// arrival or installed shared ingress can precede it. The terminal callback
+    /// runs only after this final admission is qualified.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn try_commit_direct_message_queue_data_conversion(
+        &mut self,
+        mut prepared: PreparedMessageQueueDataConversion,
+        terminal: impl FnOnce() -> bool,
+    ) -> Result<(), PreparedMessageQueueDataConversion> {
+        let cell = match &self.mailbox_mode {
+            ProcessMailboxMode::Private(_) => None,
+            ProcessMailboxMode::Published(cell) => Some(cell.clone()),
+        };
+        let mut terminal = Some(terminal);
+        let commit = |ingress_present: bool, mode: Option<&std::sync::atomic::AtomicU8>| {
+            if ingress_present || self.arrival_owner.is_some() {
+                return Err(prepared);
+            }
+            if !terminal.take().expect("the conversion terminal runs once")() {
+                return Err(prepared);
+            }
+            prepared.marker.install_record(PendingMessageQueueDataConversion::new());
+            self.inbox.commit_message_queue_data_conversion_marker(prepared.marker);
+            match mode {
+                Some(mode) => mode.store(3, std::sync::atomic::Ordering::Release),
+                None => self.mailbox_mode = ProcessMailboxMode::Private(3),
+            }
+            Ok(())
+        };
+        match cell {
+            Some(cell) => cell.with_publication(|ingress, mode| commit(ingress.is_some(), Some(mode))),
+            None => commit(false, None),
+        }
     }
 
     /// Commit the preadmitted ordered anchor and its sole task owner.
@@ -12657,6 +12768,10 @@ impl Process {
             removed,
             PendingInternalSystemTask::MessageQueueDataConversion(_)
         ));
+        match &mut self.mailbox_mode {
+            ProcessMailboxMode::Private(mode) => *mode &= 1,
+            ProcessMailboxMode::Published(cell) => cell.finish_conversion(),
+        }
     }
 
     /// Whether selected introspection ingress awaits off-slot owner folding.

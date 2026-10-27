@@ -495,14 +495,21 @@ impl ArrivalOwnerClaim {
         batch: PreparedOwnerLocalArrivalBatch,
         prepared: PreparedOwnerLocalArrivalStorage,
     ) -> Self {
-        let PreparedOwnerLocalArrivalStorage { storage, mut state } = prepared;
         let exact_target = target.clone();
-        state.wake = ArrivalWakeState::OwnerClaimed(1);
-        let mut owner = storage.install(ArrivalOwnerClaimKind::OwnerLocal { target, state });
+        let mut owner = Self::new_owner_local_empty(target, prepared);
         owner
             .append_owner_local(&exact_target, batch)
             .unwrap_or_else(|_| panic!("a fresh local arrival owner accepts its first batch"));
         owner
+    }
+
+    pub(crate) fn new_owner_local_empty(
+        target: dreamvm_term::Pid,
+        prepared: PreparedOwnerLocalArrivalStorage,
+    ) -> Self {
+        let PreparedOwnerLocalArrivalStorage { storage, mut state } = prepared;
+        state.wake = ArrivalWakeState::OwnerClaimed(1);
+        storage.install(ArrivalOwnerClaimKind::OwnerLocal { target, state })
     }
 
     pub(crate) fn can_append_owner_local(
@@ -560,6 +567,15 @@ impl ArrivalOwnerClaim {
         target: &dreamvm_term::Pid,
         batch: PreparedOwnerLocalArrivalBatch,
     ) -> Result<(), PreparedOwnerLocalArrivalBatch> {
+        self.append_owner_local_with_receipt(target, batch, None)
+    }
+
+    pub(crate) fn append_owner_local_with_receipt(
+        &mut self,
+        target: &dreamvm_term::Pid,
+        batch: PreparedOwnerLocalArrivalBatch,
+        receipt: Option<(&mut Option<InboxMessageDataMode>, InboxMessageDataMode)>,
+    ) -> Result<(), PreparedOwnerLocalArrivalBatch> {
         let ArrivalOwnerClaimKind::OwnerLocal {
             target: owner_target,
             state,
@@ -602,6 +618,9 @@ impl ArrivalOwnerClaim {
         state.signals = signals;
         state.high_priority_signals = high_priority_signals;
         state.staged_system_task_work = staged_system_task_work;
+        if let Some((accepted, mode)) = receipt {
+            *accepted = Some(mode);
+        }
         state.assert_invariants();
         Ok(())
     }
@@ -1197,6 +1216,14 @@ pub enum OwnerLocalArrivalCommit {
 }
 
 impl PreparedOwnerLocalArrivalBatch {
+    pub(crate) fn set_selected_fragment_mode(&mut self, mode: InboxMessageDataMode) {
+        let message = self.batch.iter_mut().find_map(|entry| match entry {
+            StagedEntry::ResidentMessage(message) => Some(message),
+            _ => None,
+        }).expect("a selected local user send retains one message");
+        assert!(message.accepted_fragment_mode.replace(mode).is_none());
+    }
+
     /// Recover the original single Link signal after an owner-local refusal.
     /// The admitted batch storage and source entry are retained unchanged.
     pub(crate) fn into_single_signal(mut self) -> PreparedResidentSignalBatch {

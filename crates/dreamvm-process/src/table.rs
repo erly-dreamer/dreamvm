@@ -8629,12 +8629,6 @@ fn commit_prepared_resident_message_delivery_inner(
     };
     let route = match route {
         PreparedResidentDeliveryTarget::OwnerLocal(target) => {
-            if accepted_mode.is_some() {
-                return Ok(Err(rejected(
-                    PreparedResidentDeliveryTarget::OwnerLocal(target),
-                    message,
-                )));
-            }
             let prepared = match owner.prepare_owner_local_arrival(&target) {
                 Ok(Some(prepared)) => prepared,
                 _ => {
@@ -8657,12 +8651,15 @@ fn commit_prepared_resident_message_delivery_inner(
                 },
             };
             let batch = PreparedResidentDeliveryBatch::Message(message).into_owner_local();
-            return match owner.commit_prepared_owner_local_arrival_with(
-                prepared,
-                batch,
-                &mut storage,
-                publish,
-            ) {
+            let result = match accepted_mode {
+                Some(accepted) => owner.commit_selected_owner_local_message_with(
+                    prepared, batch, &mut storage, publish, accepted,
+                ),
+                None => owner.commit_prepared_owner_local_arrival_with(
+                    prepared, batch, &mut storage, publish,
+                ),
+            };
+            return match result {
                 Ok(crate::OwnerLocalArrivalCommit::Accepted) => Ok(Ok(true)),
                 Ok(crate::OwnerLocalArrivalCommit::Rejected(batch)) => {
                     let mut message = batch.into_single_message();
@@ -13614,6 +13611,28 @@ impl crate::ResidentOwner for ProcessTable {
             return Ok(crate::OwnerLocalArrivalCommit::Rejected(batch));
         };
         match process.commit_owner_local_arrival_prepared_with(batch, storage, publish) {
+            Ok(_) => {
+                if process.wake_eligible() {
+                    process.status = ProcessStatus::Runnable;
+                }
+                Ok(crate::OwnerLocalArrivalCommit::Accepted)
+            }
+            Err(batch) => Ok(crate::OwnerLocalArrivalCommit::Rejected(batch)),
+        }
+    }
+
+    fn commit_selected_owner_local_message_with(
+        &mut self,
+        target: Pid,
+        batch: crate::PreparedOwnerLocalArrivalBatch,
+        storage: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
+        publish: impl FnOnce() -> bool,
+        accepted: &mut Option<crate::InboxMessageDataMode>,
+    ) -> std::thread::Result<crate::OwnerLocalArrivalCommit> {
+        let Some(process) = self.get_mut(&target) else {
+            return Ok(crate::OwnerLocalArrivalCommit::Rejected(batch));
+        };
+        match process.commit_selected_owner_local_message_with(batch, storage, publish, accepted) {
             Ok(_) => {
                 if process.wake_eligible() {
                     process.status = ProcessStatus::Runnable;

@@ -161,6 +161,16 @@ pub trait ResidentOwner {
         publish: impl FnOnce() -> bool,
     ) -> std::thread::Result<crate::OwnerLocalArrivalCommit>;
 
+    /// Commit a selected local message with its once-only acceptance mode.
+    fn commit_selected_owner_local_message_with(
+        &mut self,
+        prepared: Self::PreparedOwnerLocalArrival,
+        batch: crate::PreparedOwnerLocalArrivalBatch,
+        storage: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
+        publish: impl FnOnce() -> bool,
+        accepted: &mut Option<crate::InboxMessageDataMode>,
+    ) -> std::thread::Result<crate::OwnerLocalArrivalCommit>;
+
     fn commit_owner_local_arrival(
         &mut self,
         target: &Pid,
