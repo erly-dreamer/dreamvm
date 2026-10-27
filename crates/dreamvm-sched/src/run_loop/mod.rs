@@ -12082,23 +12082,14 @@ impl Scheduler {
                     }
                 }
 
-                if let Some(retirement) = task.interp.take_on_load_trace_retirement() {
-                    assert!(selected_on_load_trace_retirement.borrow().is_none());
-                    selected_on_load_trace_retirement.replace(Some((erl_pid.clone(), retirement)));
-                }
-
-                if let Some(retirement) = task.interp.take_ets_clear_retirement() {
-                    assert!(selected_ets_clear_retirement.borrow().is_none());
-                    selected_ets_clear_retirement.replace(Some((erl_pid.clone(), retirement)));
-                }
-                if let Some(retirement) = task.interp.take_ets_candidate_retirement() {
-                    assert!(selected_ets_candidate_retirement.borrow().is_none());
-                    selected_ets_candidate_retirement.replace(Some((erl_pid.clone(), retirement)));
-                }
-                if let Some(retirement) = task.interp.take_resident_code_mutation_retirement() {
-                    assert!(selected_nif_init_retirement.borrow().is_none());
-                    selected_nif_init_retirement.replace(Some((erl_pid.clone(), retirement)));
-                }
+                collect_slot_retirements(
+                    &mut task.interp,
+                    &erl_pid,
+                    &selected_on_load_trace_retirement,
+                    &selected_ets_clear_retirement,
+                    &selected_ets_candidate_retirement,
+                    &selected_nif_init_retirement,
+                );
                 if matches!(
                     task.pending_resident_materialization.as_ref(),
                     Some(
