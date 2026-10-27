@@ -146,6 +146,8 @@ pub enum ResidentCodeMutationRetirement {
     Stateless(StatelessRetirement),
     /// Exact displaced port sources, retired after the resident lease.
     PortSources(dreamvm_port::SelectedPortRetirement),
+    /// Unused selected-send delivery, retired after the resident lease.
+    SendDelivery(dreamvm_process::PreparedResidentSignalDelivery),
     /// Partial Fragment owners from a refused synchronous detach.
     DetachCancellation(dreamvm_gc::ProcessOwnedTermCohortDetachCancellation),
     TraceAdmission(Arc<dyn dreamvm_bif_traits::SelectedTraceAdmissionCohort>),
@@ -171,6 +173,7 @@ pub enum ResidentCodeMutationRetirement {
 pub struct ResidentTraceRetirement {
     pub(crate) stateless: Option<StatelessRetirement>,
     pub(crate) port_sources: Option<dreamvm_port::SelectedPortRetirement>,
+    pub(crate) send_delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
     /// One partial synchronous detach owner retained across the lease boundary.
     pub(crate) detach_cancellation: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
     pub(crate) deferred_monitor_messages: Option<dreamvm_process::DeferredMonitorFlushRetirement>,
@@ -212,6 +215,7 @@ impl ResidentTraceRetirement {
         Self {
             stateless: None,
             port_sources: None,
+            send_delivery: None,
             detach_cancellation: None,
             deferred_monitor_messages: None,
             admissions: [None, None],
@@ -239,6 +243,13 @@ impl ResidentTraceRetirement {
                     "postlease barrier retires one stateless owner before another"
                 );
                 self.stateless = Some(owner);
+            }
+            ResidentCodeMutationRetirement::SendDelivery(delivery) => {
+                assert!(
+                    self.send_delivery.is_none(),
+                    "one send delivery retires per slice"
+                );
+                self.send_delivery = Some(delivery);
             }
             ResidentCodeMutationRetirement::PortSources(sources) => {
                 assert!(
@@ -352,6 +363,9 @@ impl ResidentTraceRetirement {
                     );
                     self.deferred_monitor_messages = Some(messages);
                 }
+                if let Some(delivery) = other.send_delivery {
+                    self.absorb(ResidentCodeMutationRetirement::SendDelivery(delivery));
+                }
                 if let Some(owner) = other.stateless {
                     self.absorb(ResidentCodeMutationRetirement::Stateless(owner));
                 }
@@ -437,6 +451,11 @@ impl ResidentTraceRetirement {
             .map(|admission| admission.map_or(Ok(()), |admission| admission.retire()))
             .chain(std::iter::once_with(|| {
                 self.stateless.map_or(Ok(()), |owner| owner.retire())
+            }))
+            .chain(std::iter::once_with(|| {
+                self.send_delivery.map_or(Ok(()), |delivery| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(delivery)))
+                })
             }))
             .chain(std::iter::once_with(|| {
                 self.port_sources.map_or(Ok(()), |sources| sources.retire())
@@ -525,6 +544,9 @@ impl ResidentCodeMutationRetirement {
             Self::CallTraceHolder(holder) => holder.retire(),
             Self::Stateless(owner) => owner.retire(),
             Self::PortSources(sources) => sources.retire(),
+            Self::SendDelivery(delivery) => {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(delivery)))
+            }
             Self::DetachCancellation(cancellation) => cancellation.retire(),
             Self::OwnedTracePatternState(OwnedTracePatternStateRetirement::Holder(owner)) => {
                 owner.retire()

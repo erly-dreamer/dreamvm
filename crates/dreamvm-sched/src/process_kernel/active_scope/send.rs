@@ -4769,10 +4769,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 request,
                 copy_debit.expect("a published self send has a receipt"),
             );
-            let unused = std::mem::replace(&mut payload, PendingResidentSendPayload::Dropped);
-            retain_first_panic(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(unused))),
-                &mut postpublication_containment.terminal.holder_drop_panic,
+            let PendingResidentSendPayload::Ready(unused) =
+                std::mem::replace(&mut payload, PendingResidentSendPayload::Dropped)
+            else {
+                unreachable!("self sharing retains the prepared delivery");
+            };
+            task.interp.retain_resident_code_mutation_retirement(
+                dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(unused),
             );
         }
         let mut remote_fiber_receipt = None;
