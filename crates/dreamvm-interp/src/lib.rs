@@ -21311,6 +21311,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             detach: None,
             badarg_prepared: false,
             copy_settled: false,
+            copy_acceptance: None,
+            copy_token_accepted: false,
+            saved_call_recorded: false,
+            copy_retirement: Vec::new(),
             policy,
         }));
         match site {

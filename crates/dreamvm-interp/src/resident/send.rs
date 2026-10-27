@@ -12,6 +12,13 @@ pub(crate) struct SelectedSendHolder {
     pub(crate) detach: Option<dreamvm_process::ResidentSendSourceDetachSession>,
     pub(crate) badarg_prepared: bool,
     pub(crate) copy_settled: bool,
+    pub(crate) copy_acceptance: Option<dreamvm_process::PreparedResidentSendCopyAcceptance>,
+    pub(crate) copy_token_accepted: bool,
+    pub(crate) saved_call_recorded: bool,
+    pub(crate) copy_retirement: Vec<(
+        dreamvm_process::PreparedResidentSignalDelivery,
+        Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+    )>,
     pub(crate) policy: SelectedSendPolicy,
 }
 
@@ -502,6 +509,134 @@ impl ProcessImpl {
         detach: dreamvm_process::ResidentSendSourceDetachSession,
     ) -> Result<(), SelectedSendFailure> {
         self.install_selected_send_detach(request, detach)
+    }
+
+    /// Record the original SEND saved call once before local target lookup.
+    #[doc(hidden)]
+    pub fn mark_selected_send_saved_call(&mut self, request: &SelectedSendRequest) -> bool {
+        self.validate_selected_send_request(request)
+            .expect("the original send remains selected");
+        let holder = self
+            .selected_send
+            .as_mut()
+            .and_then(SelectedSendState::ready_mut)
+            .expect("the selected send remains ready");
+        if holder.saved_call_recorded {
+            false
+        } else {
+            holder.saved_call_recorded = true;
+            true
+        }
+    }
+
+    /// Borrow the one exact accepted target mode and captured token state.
+    #[doc(hidden)]
+    pub fn selected_send_copy_acceptance(
+        &self,
+        request: &SelectedSendRequest,
+    ) -> Result<
+        Option<(&dreamvm_process::PreparedResidentSendCopyAcceptance, bool)>,
+        SelectedSendFailure,
+    > {
+        let holder = self.validate_selected_send_request(request)?;
+        Ok(holder
+            .copy_acceptance
+            .as_ref()
+            .map(|receipt| (receipt, holder.copy_token_accepted)))
+    }
+
+    /// Retain the live lookup receipt before publishing sequential effects.
+    #[doc(hidden)]
+    pub fn install_selected_send_copy_acceptance(
+        &mut self,
+        request: &SelectedSendRequest,
+        receipt: dreamvm_process::PreparedResidentSendCopyAcceptance,
+        token_accepted: bool,
+    ) {
+        self.validate_selected_send_request(request)
+            .expect("the original send remains selected");
+        let holder = self
+            .selected_send
+            .as_mut()
+            .and_then(SelectedSendState::ready_mut)
+            .expect("the selected send remains ready");
+        assert!(
+            holder.copy_acceptance.is_none(),
+            "the target lookup is accepted once"
+        );
+        holder.copy_acceptance = Some(receipt);
+        holder.copy_token_accepted = token_accepted;
+    }
+
+    /// Take the original rooted token only at the selected send terminal.
+    #[doc(hidden)]
+    pub fn take_selected_send_deferred_token(
+        &mut self,
+        request: &SelectedSendRequest,
+    ) -> Result<Option<dreamvm_process::PreparedResidentSeqTraceSend>, SelectedSendFailure> {
+        self.validate_selected_send_request(request)?;
+        let holder = self
+            .selected_send
+            .as_mut()
+            .and_then(SelectedSendState::ready_mut)
+            .expect("the selected send remains ready");
+        Ok(holder
+            .detach
+            .as_mut()
+            .and_then(|detach| detach.take_deferred_send_token()))
+    }
+
+    /// Admit the original local send's postlease retirement seat before lookup.
+    #[doc(hidden)]
+    pub fn reserve_selected_send_retirement(
+        &mut self,
+        request: &SelectedSendRequest,
+    ) -> Result<(), SelectedSendFailure> {
+        self.validate_selected_send_request(request)?;
+        let holder = self
+            .selected_send
+            .as_mut()
+            .and_then(SelectedSendState::ready_mut)
+            .expect("the selected send remains ready");
+        if holder.copy_retirement.capacity() < 2 {
+            holder
+                .copy_retirement
+                .try_reserve_exact(2)
+                .map_err(|_| SelectedSendFailure::Detach)?;
+        }
+        Ok(())
+    }
+
+    /// Move the preadmitted empty seat into the final no-copy terminal.
+    #[doc(hidden)]
+    pub fn take_selected_send_retirement(
+        &mut self,
+        request: &SelectedSendRequest,
+    ) -> Vec<(
+        dreamvm_process::PreparedResidentSignalDelivery,
+        Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+    )> {
+        self.validate_selected_send_request(request)
+            .expect("the original send remains selected");
+        let holder = self
+            .selected_send
+            .as_mut()
+            .and_then(SelectedSendState::ready_mut)
+            .expect("the selected send remains ready");
+        std::mem::take(&mut holder.copy_retirement)
+    }
+
+    /// Test the exact prepared token's reset generation without moving its root.
+    #[doc(hidden)]
+    pub fn selected_send_deferred_token_current(
+        &self,
+        request: &SelectedSendRequest,
+    ) -> Result<Option<bool>, SelectedSendFailure> {
+        Ok(self
+            .validate_selected_send_request(request)?
+            .detach
+            .as_ref()
+            .and_then(|detach| detach.deferred_send_token_current()))
     }
 
     /// Settle one accepted local copy before its virtual SEND debit.

@@ -3446,8 +3446,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         result: dreamvm_interp::ProcessWord,
         containment: PreparedRunningProcessBifContainment,
     ) -> RunningResidentSendSettlement {
-        self.process_mut()
-            .push_saved_call(dreamvm_process::SavedCallEvent::Send);
+        if task.interp.mark_selected_send_saved_call(&request) {
+            self.process_mut()
+                .push_saved_call(dreamvm_process::SavedCallEvent::Send);
+        }
         task.interp.complete_selected_send(request, result);
         self.finish_selected_beam_send_postpublication(task, heap_scope, containment)
     }
@@ -4389,7 +4391,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         mut admission: Option<PreparedSelectedSendAdmission>,
         mut completion: crate::task::PendingResidentSendCompletion,
         mut ordinary: crate::task::PreparedResidentSendTraces,
-        seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
+        mut seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
         mut payload: crate::task::PendingResidentSendPayload,
     ) -> RunningResidentSendSettlement {
         use crate::task::PendingResidentSendPayload;
@@ -4792,7 +4794,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 PendingResidentSendPayload::Ready(delivery, _),
             ) => {
                 delivery.destination_pid() == &self.process().pid
-                    && !self.process().has_selected_seq_trace_token()
+                    && task
+                        .interp
+                        .selected_send_deferred_token_current(request)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    && !task
+                        .interp
+                        .selected_send_copy_acceptance(request)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(_, token)| token)
                     && !self.process().effective_message_queue_data_off_heap()
                     && task
                         .interp
@@ -4805,7 +4818,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ) => {
                 deliveries.len() == 1
                     && deliveries[0].0.destination_pid() == &self.process().pid
-                    && !self.process().has_selected_seq_trace_token()
+                    && task
+                        .interp
+                        .selected_send_deferred_token_current(request)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    && !task
+                        .interp
+                        .selected_send_copy_acceptance(request)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(_, token)| token)
                     && !self.process().effective_message_queue_data_off_heap()
                     && task
                         .interp
@@ -4850,7 +4874,173 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .expect("one prepared self delivery");
             payload = PendingResidentSendPayload::Ready(delivery, observation);
         }
-        if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace) {
+        let local_target = match (&completion, &payload) {
+            (
+                crate::task::PendingResidentSendCompletion::Beam(_),
+                PendingResidentSendPayload::Ready(delivery, _),
+            ) => Some(delivery.destination_pid().clone()),
+            (
+                crate::task::PendingResidentSendCompletion::Beam(_),
+                PendingResidentSendPayload::Dropped,
+            ) if self_shared => Some(self_delivery_retirement[0].0.destination_pid().clone()),
+            _ => None,
+        };
+        if let (Some(target), crate::task::PendingResidentSendCompletion::Beam(request)) =
+            (&local_target, &completion)
+        {
+            if task
+                .interp
+                .reserve_selected_send_retirement(request)
+                .is_err()
+            {
+                if self_shared {
+                    payload = PendingResidentSendPayload::SelfReady(self_delivery_retirement);
+                }
+                drop(postpublication_containment);
+                return RunningResidentSendSettlement::Retry(
+                    crate::task::PendingResidentSend::Prepared {
+                        admission: None,
+                        completion,
+                        ordinary,
+                        seq_trace,
+                        payload,
+                    },
+                );
+            }
+            if let Err(incident) =
+                self.commit_prepared_selected_send_traces(std::mem::take(&mut ordinary), None)
+            {
+                if self_shared {
+                    task.interp.retain_resident_code_mutation_retirement(
+                        dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(
+                            self_delivery_retirement,
+                        ),
+                    );
+                }
+                crate::host_attachment::retire_panic_contained(incident);
+                let failure = self.abort_selected_send_completion(
+                    task,
+                    &mut completion,
+                    Failure::Publication,
+                );
+                return RunningResidentSendSettlement::Fatal(failure);
+            }
+            if task.interp.mark_selected_send_saved_call(request) {
+                self.process_mut()
+                    .push_saved_call(dreamvm_process::SavedCallEvent::Send);
+            }
+            if task
+                .interp
+                .selected_send_copy_acceptance(request)
+                .expect("selected lookup state")
+                .is_none()
+            {
+                let token_current = task
+                    .interp
+                    .selected_send_deferred_token_current(request)
+                    .expect("selected token state");
+                if token_current == Some(false) {
+                    if self_shared {
+                        payload = PendingResidentSendPayload::SelfReady(self_delivery_retirement);
+                    }
+                    drop(postpublication_containment);
+                    return RunningResidentSendSettlement::Retry(
+                        crate::task::PendingResidentSend::Prepared {
+                            admission: None,
+                            completion,
+                            ordinary: Default::default(),
+                            seq_trace,
+                            payload,
+                        },
+                    );
+                }
+                let receipt = match self
+                    .context
+                    .state
+                    .pid_directory_handle()
+                    .prepare_send_copy_acceptance(target)
+                {
+                    Ok(Some(receipt)) => receipt,
+                    Ok(None) => {
+                        let mut retirement = task.interp.take_selected_send_retirement(request);
+                        if self_shared {
+                            retirement.extend(self_delivery_retirement);
+                        } else {
+                            let PendingResidentSendPayload::Ready(delivery, observation) = payload
+                            else {
+                                unreachable!("local lookup retains the prepared delivery");
+                            };
+                            retirement.push((delivery, observation));
+                        }
+                        if let Some(event) = seq_trace.take() {
+                            let crate::task::PendingResidentSeqTraceSend::Ready(delivery) = event
+                            else {
+                                unreachable!("sequential event was prepared before lookup");
+                            };
+                            retirement.push((delivery, Vec::new()));
+                        }
+                        task.interp.retain_resident_code_mutation_retirement(
+                            dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(
+                                retirement,
+                            ),
+                        );
+                        task.interp.settle_selected_send_copy(request, 0);
+                        let crate::task::PendingResidentSendCompletion::Beam(request) = completion
+                        else {
+                            unreachable!("the local send retains its completion");
+                        };
+                        return self.finish_selected_beam_send_after_publication(
+                            task,
+                            heap_scope,
+                            request,
+                            beam_completion.expect("the send retains its result"),
+                            postpublication_containment,
+                        );
+                    }
+                    Err(_) => {
+                        if self_shared {
+                            payload =
+                                PendingResidentSendPayload::SelfReady(self_delivery_retirement);
+                        }
+                        drop(postpublication_containment);
+                        return RunningResidentSendSettlement::Retry(
+                            crate::task::PendingResidentSend::Prepared {
+                                admission: None,
+                                completion,
+                                ordinary: Default::default(),
+                                seq_trace,
+                                payload,
+                            },
+                        );
+                    }
+                };
+                task.interp.install_selected_send_copy_acceptance(
+                    request,
+                    receipt,
+                    token_current == Some(true),
+                );
+                if let Some(token) = task
+                    .interp
+                    .take_selected_send_deferred_token(request)
+                    .expect("selected rooted token")
+                {
+                    self.process_mut()
+                        .commit_resident_seq_trace_for_bounded_send(token);
+                }
+                if let Err(incident) =
+                    self.commit_prepared_selected_send_traces(Default::default(), seq_trace.take())
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    let failure = self.abort_selected_send_completion(
+                        task,
+                        &mut completion,
+                        Failure::Publication,
+                    );
+                    return RunningResidentSendSettlement::Fatal(failure);
+                }
+            }
+        } else if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace)
+        {
             if self_shared {
                 task.interp.retain_resident_code_mutation_retirement(
                     dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(
@@ -4953,45 +5143,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
                     && !copy_observation.is_empty()
                 {
-                    if !self
-                        .context
-                        .monitor_target_is_live(delivery.destination_pid())
-                    {
-                        let mut retirement = Vec::new();
-                        if retirement.try_reserve_exact(1).is_err() {
-                            drop(postpublication_containment);
-                            return RunningResidentSendSettlement::Retry(
-                                crate::task::PendingResidentSend::Prepared {
-                                    admission: None,
-                                    completion,
-                                    ordinary: Default::default(),
-                                    seq_trace: None,
-                                    payload: PendingResidentSendPayload::Ready(
-                                        delivery,
-                                        copy_observation,
-                                    ),
-                                },
-                            );
-                        }
-                        retirement.push((delivery, copy_observation));
-                        task.interp.retain_resident_code_mutation_retirement(
-                            dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(
-                                retirement,
-                            ),
-                        );
-                        task.interp.settle_selected_send_copy(request, 0);
-                        let crate::task::PendingResidentSendCompletion::Beam(request) = completion
-                        else {
-                            unreachable!("the dead local destination retains its BEAM send");
-                        };
-                        return self.finish_selected_beam_send_after_publication(
-                            task,
-                            heap_scope,
-                            request,
-                            beam_completion.expect("the send retains its result"),
-                            postpublication_containment,
-                        );
-                    }
                     let observation = &mut copy_observation[0];
                     let Some(words) = observation.role_words(0) else {
                         drop(postpublication_containment);
@@ -5012,17 +5163,35 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .interp
                         .selected_send_copy_shape(request)
                         .expect("the selected send retains its original target");
+                    let token_accepted = task
+                        .interp
+                        .selected_send_copy_acceptance(request)
+                        .expect("selected lookup state")
+                        .expect("the local copy has an accepted lookup")
+                        .1;
                     let words = if (alias.is_some() || priority)
+                        && token_accepted
                         && observation.role_purpose(1)
                             == Some(dreamvm_term::SelectedSendCopyRole::Ordinary)
                     {
                         // The alternate signal copies the five-element token
                         // tuple and its info-tuple slot as well as the label.
-                        words.saturating_add(7).saturating_add(
-                            observation
-                                .role_words(1)
-                                .expect("the retained token label is priced"),
-                        )
+                        let Some(label_words) = observation.role_words(1) else {
+                            drop(postpublication_containment);
+                            return RunningResidentSendSettlement::Retry(
+                                crate::task::PendingResidentSend::Prepared {
+                                    admission: None,
+                                    completion,
+                                    ordinary: Default::default(),
+                                    seq_trace: None,
+                                    payload: PendingResidentSendPayload::Ready(
+                                        delivery,
+                                        copy_observation,
+                                    ),
+                                },
+                            );
+                        };
+                        words.saturating_add(7).saturating_add(label_words)
                     } else {
                         words
                     };
@@ -5056,17 +5225,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     match committed {
                         Ok(Err(delivery)) => {
                             if matches!(claim_failure, Some(dreamvm_term::SelectedSendLiteralAdmissionFailure::CounterOverflow)) {
-                                let mut retirement = Vec::new();
-                                if retirement.try_reserve_exact(1).is_err() {
-                                    drop(postpublication_containment);
-                                    return RunningResidentSendSettlement::Retry(
-                                        crate::task::PendingResidentSend::Prepared {
-                                            admission: None, completion,
-                                            ordinary: Default::default(), seq_trace: None,
-                                            payload: PendingResidentSendPayload::Ready(delivery, copy_observation),
-                                        },
-                                    );
-                                }
+                                let mut retirement = task.interp.take_selected_send_retirement(request);
                                 retirement.push((delivery, copy_observation));
                                 task.interp.retain_resident_code_mutation_retirement(
                                     dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(retirement),
@@ -5074,11 +5233,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 let failure = self.abort_selected_send_completion(task, &mut completion, Failure::Detach);
                                 return RunningResidentSendSettlement::Fatal(failure);
                             }
-                            let mut retirement = Vec::new();
                             let dead = !self
                                 .context
                                 .monitor_target_is_live(delivery.destination_pid());
-                            if !dead || retirement.try_reserve_exact(1).is_err() {
+                            if !dead {
                                 // The exact source and receipt survive a refusal.
                                 drop(postpublication_containment);
                                 return RunningResidentSendSettlement::Retry(
@@ -5094,13 +5252,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     },
                                 );
                             }
+                            let mut retirement = task.interp.take_selected_send_retirement(request);
                             retirement.push((delivery, copy_observation));
                             task.interp.retain_resident_code_mutation_retirement(
                                 dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(
                                     retirement,
                                 ),
                             );
-                            task.interp.settle_selected_send_copy(request, 0);
+                            let off_heap = task
+                                .interp
+                                .selected_send_copy_acceptance(request)
+                                .expect("selected lookup state")
+                                .expect("the closed copy retains its accepted cell")
+                                .0
+                                .effective_off_heap();
+                            let debit = crate::process_kernel::send::selected_message_copy_debit(
+                                words,
+                                alias.as_ref(),
+                                priority,
+                                off_heap,
+                                true,
+                            );
+                            task.interp.settle_selected_send_copy(request, debit);
                         }
                         Ok(Ok(_)) => {
                             assert!(
@@ -5229,8 +5402,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if badarg {
                     task.interp.complete_selected_send_badarg(request);
                 } else {
-                    self.process_mut()
-                        .push_saved_call(dreamvm_process::SavedCallEvent::Send);
+                    if task.interp.mark_selected_send_saved_call(&request) {
+                        self.process_mut()
+                            .push_saved_call(dreamvm_process::SavedCallEvent::Send);
+                    }
                     task.interp.complete_selected_send(
                         request,
                         beam_completion.expect("a prepared BEAM send retains its completion word"),

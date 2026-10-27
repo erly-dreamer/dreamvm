@@ -1170,6 +1170,17 @@ pub(crate) enum ResidentStagedSeqTrace {
 }
 
 impl ResidentStagedMessage {
+    pub(super) fn take_selected_send_label(&mut self) -> Option<OwnedTerm> {
+        if !matches!(self.token, ResidentStagedSeqTrace::Live(_)) {
+            return None;
+        }
+        let ResidentStagedMessageSource::Owned(roles) = &mut self.source else {
+            unreachable!("a selected live token owns its detached label");
+        };
+        assert_eq!(roles.len(), 2, "a selected send owns payload and label");
+        self.token = ResidentStagedSeqTrace::Reset;
+        roles.pop()
+    }
     /// Retain a source-free native socket registry message at its original
     /// Arrival position. The receiver builds it under its complete roots.
     #[doc(hidden)]

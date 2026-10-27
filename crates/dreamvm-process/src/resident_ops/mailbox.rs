@@ -655,6 +655,14 @@ impl ResidentSendSourceDetachSession {
         }
     }
 
+    /// Observe the captured token's reset generation without moving its label.
+    #[doc(hidden)]
+    pub fn deferred_send_token_current(&self) -> Option<bool> {
+        self.defer_token_commit
+            .then(|| self.prepared_token.as_ref().map(|token| token.is_current()))
+            .flatten()
+    }
+
     /// Whether the completed selected source still owns its original token.
     #[doc(hidden)]
     pub fn has_deferred_send_token(&self) -> bool {

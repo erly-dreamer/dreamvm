@@ -3448,6 +3448,15 @@ impl<Local> PreparedResidentDeliveryCommit<Local> {
 }
 
 impl PreparedResidentSignalDelivery {
+    /// Withdraw a stale selected-send label without dropping its owner.
+    #[doc(hidden)]
+    pub fn take_stale_selected_send_label(&mut self) -> Option<dreamvm_term::OwnedTerm> {
+        match &mut self.batch {
+            PreparedResidentDeliveryBatch::Message(batch) => batch.take_selected_send_label(),
+            PreparedResidentDeliveryBatch::Signal(batch) => batch.take_selected_send_label(),
+            _ => unreachable!("selected send retains its original delivery"),
+        }
+    }
     /// Whether this delivery carries a signal rather than a message.
     #[doc(hidden)]
     pub fn is_signal_delivery(&self) -> bool {

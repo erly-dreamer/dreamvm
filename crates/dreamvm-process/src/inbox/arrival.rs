@@ -1362,6 +1362,12 @@ fn prepend_monitor_signal(
 }
 
 impl PreparedResidentMessageBatch {
+    pub(crate) fn take_selected_send_label(&mut self) -> Option<OwnedTerm> {
+        let Some(StagedEntry::ResidentMessage(message)) = &mut self.entry else {
+            unreachable!("selected delivery retains its original message");
+        };
+        message.take_selected_send_label()
+    }
     /// Admit owner-local arrival claim storage before publishing an effect.
     /// Repeated admission keeps the original reservation.
     pub(crate) fn prepare_owner_local_storage(&mut self) -> Result<(), ()> {
@@ -1821,6 +1827,15 @@ impl PreparedResidentSystemTaskReplyBatch {
 }
 
 impl PreparedResidentSignalBatch {
+    pub(crate) fn take_selected_send_label(&mut self) -> Option<OwnedTerm> {
+        let Some(StagedEntry::Signal(signal)) = &mut self.entry else {
+            unreachable!("selected delivery retains its original signal");
+        };
+        let StagedSignalKind::Resident(recipe) = &mut signal.0 else {
+            unreachable!("selected delivery retains its alias recipe");
+        };
+        recipe.take_selected_send_label()
+    }
     pub(crate) fn prepend_monitor_down(
         &mut self,
         entry: StagedEntry,

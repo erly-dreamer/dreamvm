@@ -4384,6 +4384,13 @@ pub(crate) struct SelectedSendHolderOwnerFlight {
     >,
     badarg_prepared: bool,
     copy_settled: bool,
+    copy_acceptance: Option<dreamvm_process::PreparedResidentSendCopyAcceptance>,
+    copy_token_accepted: bool,
+    saved_call_recorded: bool,
+    copy_retirement: Vec<(
+        dreamvm_process::PreparedResidentSignalDelivery,
+        Vec<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+    )>,
     policy: SelectedSendPolicy,
 }
 
@@ -4447,9 +4454,13 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
             detach,
             badarg_prepared,
             copy_settled,
+            copy_acceptance,
+            copy_token_accepted,
+            saved_call_recorded,
+            copy_retirement,
             policy,
         } = self;
-        SelectedSendHolderOwnerFlight { generation, resume_ip, site, target, routes, detach: <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::withdraw(detach, detach_storage), badarg_prepared, copy_settled, policy }
+        SelectedSendHolderOwnerFlight { generation, resume_ip, site, target, routes, detach: <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::withdraw(detach, detach_storage), badarg_prepared, copy_settled, copy_acceptance, copy_token_accepted, saved_call_recorded, copy_retirement, policy }
     }
 
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
@@ -4463,9 +4474,13 @@ impl crate::resident_owner_transfer::Custody for SelectedSendHolder {
             detach,
             badarg_prepared,
             copy_settled,
+            copy_acceptance,
+            copy_token_accepted,
+            saved_call_recorded,
+            copy_retirement,
             policy,
         } = source;
-        SelectedSendHolder { generation, resume_ip, site, target, routes, detach: <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach_storage), badarg_prepared, copy_settled, policy }
+        SelectedSendHolder { generation, resume_ip, site, target, routes, detach: <Option<dreamvm_process::ResidentSendSourceDetachSession> as crate::resident_owner_transfer::Custody>::restore(detach, detach_storage), badarg_prepared, copy_settled, copy_acceptance, copy_token_accepted, saved_call_recorded, copy_retirement, policy }
     }
 }
 

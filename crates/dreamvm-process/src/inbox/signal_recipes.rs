@@ -559,6 +559,20 @@ impl PreparedTwoRootSignal {
 }
 
 impl ResidentSignalPublicationRecipe {
+    pub(super) fn take_selected_send_label(&mut self) -> Option<OwnedTerm> {
+        let ResidentSignalRecipeKind::AliasMessage { token, .. } = &mut self.kind else {
+            unreachable!("selected signal delivery retains its alias recipe");
+        };
+        if !matches!(token, ResidentStagedSeqTrace::Live(_)) {
+            return None;
+        }
+        let Some(ResidentSignalOwnedRoots::Batch(roles)) = &mut self.roots else {
+            unreachable!("a selected alias retains its detached roles");
+        };
+        assert_eq!(roles.len(), 2, "a selected alias owns payload and label");
+        *token = ResidentStagedSeqTrace::Reset;
+        roles.pop()
+    }
     pub(crate) fn set_selected_alias_fragment_mode(&mut self, mode: InboxMessageDataMode) {
         assert!(matches!(
             self.kind,
