@@ -26,6 +26,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Published runtime CPU refresh, 2026-10-27](runtime-cost-refresh-2026-10-27.md)
+
 - [Bound native child bodies and historical external calls, 2026-10-25](native-child-body-2026-10-25.md)
 
 - [Reader-bound BIF forwarding and historical append, 2026-10-24](reader-bound-forwarding-2026-10-24.md)

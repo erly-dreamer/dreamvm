@@ -25,10 +25,11 @@ from the historical starting points in the S1 to S5 designs.
 
 The latest complete basket and focused comparisons are recorded in
 [performance status](../perf/status.md) and their dated runs. They qualify
-only their frozen sources. The current map/literal integration candidate
-still needs the matched original basket; focused improvements do not
-establish complete recovery. Repeated gen_server and ETF CPU regressions
-need attribution even where instructions decrease.
+only their frozen sources. The published map/literal ownership batch
+still needs the complete matched original basket; focused improvements do not
+establish complete recovery. The current matched previous-product controls
+regress in both CPU and instructions; their attribution and removal remain
+required work.
 
 The borrowed runtime identity-owner optimization was evaluated and removed.
 Its message-loop instruction savings came with a reproducible external-call
