@@ -2855,6 +2855,12 @@ impl ProcessKernel {
             progressed |= request_progressed || request_work != 0;
         }
         if let Some((pid, directory, key)) = self.selected_rust_host_exit_identity() {
+            #[cfg(feature = "beam")]
+            self.with_gc_seat_mut(&pid, |seat| {
+                if let Some(pending) = seat.as_mut().and_then(|seat| seat[0].as_mut()) {
+                    pending.cancel_source_for_terminal();
+                }
+            });
             #[cfg(not(feature = "beam"))]
             if let Ok(Some(mut lease)) = self.residents.lease_pid(&pid) {
                 lease.body_mut().pending_gc.take();
