@@ -202,19 +202,8 @@ pub struct RegionSetEtfEncodeMapCursor {
 #[derive(Clone, Copy)]
 enum MapPhase {
     Store(PersistentMapSnapshotCheckpoint),
-    Hamt {
-        store: PersistentMapSnapshotCheckpoint,
-        origin: OriginProgress,
-    },
     Indexed(usize),
     DirectHamt,
-    Complete,
-}
-
-#[derive(Clone, Copy)]
-enum OriginProgress {
-    Initial,
-    At(crate::otp_hamt::OtpHamtCursorCheckpoint),
     Complete,
 }
 
@@ -302,138 +291,6 @@ fn store_next(
             cursor.phase = MapPhase::Store(next_checkpoint);
             Ok(Some(pair))
         }
-    }
-}
-
-fn resident_hamt_next(
-    reader: &RegionSetTermReadLoan<'_>,
-    term: &RegionSetTermRef<'_>,
-    descriptor: &HamtDescriptor,
-    parent: &RegionSetEtfEncodeValue,
-    cursor: &mut RegionSetEtfEncodeMapCursor,
-) -> Result<
-    Option<(RegionSetEtfEncodeValue, RegionSetEtfEncodeValue)>,
-    RegionSetTermProjectionRejection,
-> {
-    let (store, origin) = match cursor.phase {
-        MapPhase::Store(PersistentMapSnapshotCheckpoint::Initial) => (
-            PersistentMapSnapshotCheckpoint::Initial,
-            OriginProgress::Initial,
-        ),
-        MapPhase::Hamt { store, origin } => (store, origin),
-        MapPhase::Complete => return Ok(None),
-        _ => return Err(invalid()),
-    };
-    // The two original providers have disjoint keys and already carry the
-    // same canonical HAMT routes. Merge their reverse DFS heads; never sort
-    // the complete map or rehash a key to manufacture an iteration order.
-    let base = descriptor
-        .store
-        .physical_hamt_snapshot_borrowed_entry(store, PersistentMapSnapshotDirection::Reverse)
-        .map_err(|_| invalid())?;
-    let overlay = match origin {
-        OriginProgress::Complete => None,
-        OriginProgress::Initial => {
-            let mut scan = descriptor.origins.map.cursor_rev().map_err(|_| invalid())?;
-            if let Some(entry) = scan.current() {
-                let selected = (*entry.key(), *entry.value(), entry.hash());
-                let next = if scan.advance().map_err(|_| invalid())? {
-                    OriginProgress::At(scan.checkpoint().ok_or_else(invalid)?)
-                } else {
-                    OriginProgress::Complete
-                };
-                Some((selected, next))
-            } else {
-                None
-            }
-        }
-        OriginProgress::At(checkpoint) => {
-            let mut scan = descriptor
-                .origins
-                .map
-                .cursor_from_checkpoint(checkpoint)
-                .map_err(|_| invalid())?;
-            let entry = scan.current().ok_or_else(invalid)?;
-            let selected = (*entry.key(), *entry.value(), entry.hash());
-            let next = if scan.advance().map_err(|_| invalid())? {
-                OriginProgress::At(scan.checkpoint().ok_or_else(invalid)?)
-            } else {
-                OriginProgress::Complete
-            };
-            Some((selected, next))
-        }
-    };
-    let role_word = |token, role| {
-        let qualified = term
-            .source
-            .ok_or_else(invalid)?
-            .qualify_resident_map_origin(descriptor, token, role, RelocationWordLocation::Root(0))
-            .map_err(|_| invalid())?;
-        qualified
-            .descriptor
-            .child(qualified.offset)
-            .ok_or_else(invalid)
-    };
-    let take_base = match (&base, &overlay) {
-        (PersistentMapSnapshotBorrowedSelection::End { .. }, None) => {
-            cursor.phase = MapPhase::Complete;
-            return Ok(None);
-        }
-        (PersistentMapSnapshotBorrowedSelection::End { .. }, Some(_)) => false,
-        (_, None) => true,
-        (
-            PersistentMapSnapshotBorrowedSelection::Selected {
-                hash, checkpoint, ..
-            },
-            Some(((key, _, other_hash), _)),
-        ) => {
-            let order = crate::otp_hamt::nibble_reversed_route(*hash)
-                .cmp(&crate::otp_hamt::nibble_reversed_route(*other_hash));
-            if order == Ordering::Equal {
-                let left = capture_store_entry(parent, None, *checkpoint, false, true)?;
-                let right =
-                    RegionSetEtfEncodeValue::resident(role_word(*key, ResidentMapOriginRole::Key)?);
-                reader.etf_encode_compare(&left, &right)? == Ordering::Greater
-            } else {
-                order == Ordering::Greater
-            }
-        }
-    };
-    if take_base {
-        let PersistentMapSnapshotBorrowedSelection::Selected {
-            checkpoint,
-            next_checkpoint,
-            ..
-        } = base
-        else {
-            return Err(invalid());
-        };
-        let pair = (
-            capture_store_entry(parent, None, checkpoint, false, true)?,
-            capture_store_entry(parent, None, checkpoint, true, true)?,
-        );
-        if let PersistentMapSnapshotCheckpoint::Hamt(current) = checkpoint {
-            cursor.entered_internal_bitmaps = current
-                .new_internal_bitmap_containers(cursor.previous)
-                .map_err(|_| invalid())?;
-            cursor.previous = Some(current);
-        }
-        cursor.phase = MapPhase::Hamt {
-            store: next_checkpoint,
-            origin,
-        };
-        Ok(Some(pair))
-    } else {
-        let ((key, value, _), next) = overlay.ok_or_else(invalid)?;
-        let pair = (
-            RegionSetEtfEncodeValue::resident(role_word(key, ResidentMapOriginRole::Key)?),
-            RegionSetEtfEncodeValue::resident(role_word(value, ResidentMapOriginRole::Value)?),
-        );
-        cursor.phase = MapPhase::Hamt {
-            store,
-            origin: next,
-        };
-        Ok(Some(pair))
     }
 }
 
@@ -1541,13 +1398,7 @@ impl RegionSetTermReadLoan<'_> {
                             _ => return Err(invalid()),
                         }
                     }
-                    if qualified.kind == DescriptorRecordKind::HamtMap {
-                        let descriptor = term
-                            .owner
-                            .project_hamt_descriptor_in_source(qualified, term.source)
-                            .map_err(|_| invalid())?;
-                        return resident_hamt_next(self, &term, descriptor, value, cursor);
-                    }
+
                 }
                 match term.external_descriptor()?.ok_or_else(invalid)? {
                     ResidentDescriptorView::FlatMap(map) => {
