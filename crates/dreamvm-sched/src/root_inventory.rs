@@ -3368,6 +3368,7 @@ impl<'roots> RustHostRootInventory<'roots> {
         source: dreamvm_term::OwnedTerm,
         ordinary_trace_count: usize,
         local_copy: bool,
+        seq_trace_effect: dreamvm_process::ResidentSendSeqTraceEffect,
     ) -> Result<
         dreamvm_process::ResidentSendSourceDetachRequest,
         RustHostOwnedSendPreparationFailure,
@@ -3407,7 +3408,7 @@ impl<'roots> RustHostRootInventory<'roots> {
                 term_lease,
                 source,
                 ordinary_trace_count,
-                dreamvm_process::ResidentSendSeqTraceEffect::AdvanceAndEmit,
+                seq_trace_effect,
             )
             .map_err(|failure| {
                 let (source, failure) = failure.into_parts();

@@ -762,6 +762,11 @@ impl ProcessKernel {
                     crate::task::PendingResidentSendDestination::LocalPid { .. }
                         | crate::task::PendingResidentSendDestination::LocalAlias { .. }
                 ),
+                if preflight.seq_trace_receiver.is_some() {
+                    dreamvm_process::ResidentSendSeqTraceEffect::AdvanceAndEmit
+                } else {
+                    dreamvm_process::ResidentSendSeqTraceEffect::SuppressBeforeDelivery
+                },
             ) {
                 Ok(request) => {
                     detach_started = true;

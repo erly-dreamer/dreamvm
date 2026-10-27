@@ -132,8 +132,8 @@ fn pinned_pair_with(
         RECEIVER_SCHED,
     );
 
-    if sender_function == "traced_wait" {
-        seed_host_token(&mut schedulers[SENDER_SCHED], &sender);
+    if sender_function == "traced_wait" || sender_function == "traced_compound_wait" {
+        seed_host_token(&mut schedulers[SENDER_SCHED], &sender, sender_function);
     }
 
     assert!(!schedulers[SENDER_SCHED].test_contains_resident(&receiver));
@@ -141,7 +141,7 @@ fn pinned_pair_with(
     (schedulers, sender, receiver)
 }
 
-fn seed_host_token(scheduler: &mut Scheduler, host: &DreamPid) {
+fn seed_host_token(scheduler: &mut Scheduler, host: &DreamPid, seed_function: &str) {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("waiting_suspend"))
         .unwrap();
     let module = lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
@@ -153,7 +153,7 @@ fn seed_host_token(scheduler: &mut Scheduler, host: &DreamPid) {
                 .activate_portable_module(Arc::new(module))
                 .unwrap()
         });
-    let function = scheduler.atom_table().intern("traced_wait").unwrap();
+    let function = scheduler.atom_table().intern(seed_function).unwrap();
     let entry = scheduler
         .prepare_selected_direct_entry(function, &[Term::Pid(host.to_erly())])
         .unwrap();
@@ -340,6 +340,214 @@ fn host_pid_send_reaches_a_sibling_owned_process() {
     assert_eq!(
         delivered_messages(&mut schedulers[RECEIVER_SCHED], &receiver),
         vec![Term::SmallInteger(42)]
+    );
+}
+
+#[test]
+fn host_copy_receipts_match_otp_word_threshold() {
+    let (mut schedulers, sender, receiver) = pinned_pair();
+    // The tuple header adds one copied word. The existing pinned-OTP send
+    // oracle establishes the strict 64-word threshold for these cases.
+    for (elements, expected_debit) in [(62, 0), (63, 0), (64, 1)] {
+        let message = Term::Tuple(vec![Term::SmallInteger(7); elements]);
+        let _ = dreamvm_sched::effect_counters::take();
+        queue_send(
+            &mut schedulers[SENDER_SCHED],
+            sender.clone(),
+            SendDest::LocalPid(receiver.clone()),
+            &message,
+        );
+        let receipt = dreamvm_sched::effect_counters::take();
+        assert_eq!(receipt.native_copy_receipts, 1);
+        assert_eq!(receipt.native_copy_reductions, expected_debit);
+        assert_eq!(
+            delivered_messages(&mut schedulers[RECEIVER_SCHED], &receiver),
+            vec![message]
+        );
+    }
+}
+
+#[test]
+fn dead_host_send_settles_zero_without_advancing_seq_token() {
+    let (mut schedulers, sender, receiver) = pinned_pair_with("traced_wait", "watched");
+    let next_serial = |scheduler: &mut Scheduler| {
+        scheduler
+            .test_with_resident(&sender, |process| {
+                process
+                    .prepare_selected_seq_trace_spawn()
+                    .expect("the host retains its token")
+                    .selected_metadata()
+                    .selected_serial_pair()
+            })
+            .expect("the original host remains resident")
+    };
+    let before = next_serial(&mut schedulers[SENDER_SCHED]);
+    schedulers[RECEIVER_SCHED].terminate_process(&receiver, dreamvm_process::ExitReason::Normal);
+    drain(&mut schedulers[RECEIVER_SCHED]);
+    assert!(!schedulers[RECEIVER_SCHED].test_contains_resident(&receiver));
+    let _ = dreamvm_sched::effect_counters::take();
+    queue_send(
+        &mut schedulers[SENDER_SCHED],
+        sender.clone(),
+        SendDest::LocalPid(receiver),
+        &Term::Tuple(vec![Term::SmallInteger(7); 64]),
+    );
+    let receipt = dreamvm_sched::effect_counters::take();
+    assert_eq!(receipt.native_copy_receipts, 1);
+    assert_eq!(receipt.native_copy_reductions, 0);
+    assert_eq!(next_serial(&mut schedulers[SENDER_SCHED]), before);
+}
+
+#[test]
+fn native_send_close_on_either_side_of_lookup_keeps_its_receipt() {
+    for after_lookup in [false, true] {
+        let (mut schedulers, sender, receiver) = pinned_pair_with("traced_wait", "watched");
+        let next_serial = |scheduler: &mut Scheduler| {
+            scheduler
+                .test_with_resident(&sender, |process| {
+                    process
+                        .prepare_selected_seq_trace_spawn()
+                        .expect("the host retains its token")
+                        .selected_metadata()
+                        .selected_serial_pair()
+                })
+                .expect("the original host remains resident")
+        };
+        let before = next_serial(&mut schedulers[SENDER_SCHED]);
+        let message = Term::Tuple(vec![Term::SmallInteger(7); 64]);
+        let source = SelectedHostSendSource::from_etf(
+            &message,
+            schedulers[SENDER_SCHED].vm_identity_domain(),
+        )
+        .unwrap();
+        let _ = dreamvm_sched::effect_counters::take();
+        if after_lookup {
+            dreamvm_sched::effect_counters::pause_next_native_send_after_lookup();
+        } else {
+            dreamvm_sched::effect_counters::pause_next_native_send_before_lookup();
+        }
+        schedulers[SENDER_SCHED]
+            .host_op_sender()
+            .send_selected_host_source(sender.clone(), SendDest::LocalPid(receiver.clone()), source)
+            .unwrap_or_else(|_| panic!("the live host admits the selected source"));
+        let mut paused = false;
+        for _ in 0..128 {
+            let _ = schedulers[SENDER_SCHED].run_one();
+            if dreamvm_sched::effect_counters::take().native_lookup_pauses == 1 {
+                paused = true;
+                break;
+            }
+        }
+        assert!(
+            paused,
+            "the actual selected send reaches its lookup boundary"
+        );
+        schedulers[RECEIVER_SCHED]
+            .terminate_process(&receiver, dreamvm_process::ExitReason::Normal);
+        drain(&mut schedulers[RECEIVER_SCHED]);
+        assert!(!schedulers[RECEIVER_SCHED].test_contains_resident(&receiver));
+        let _ = dreamvm_sched::effect_counters::take();
+        drain(&mut schedulers[SENDER_SCHED]);
+        let receipt = dreamvm_sched::effect_counters::take();
+        assert_eq!(receipt.native_copy_receipts, 1);
+        assert_eq!(receipt.native_copy_reductions, u64::from(after_lookup));
+        let after = next_serial(&mut schedulers[SENDER_SCHED]);
+        assert_eq!(after.1, before.1 + i64::from(after_lookup));
+    }
+}
+
+#[test]
+fn native_send_reset_before_lookup_discards_compound_token_label() {
+    let (mut schedulers, sender, receiver) =
+        pinned_pair_with("traced_compound_wait", "token_receiver");
+    let alias = schedulers[SENDER_SCHED]
+        .vm_identity_domain()
+        .mint_ref([127, 0, 0])
+        .unwrap();
+    schedulers[SENDER_SCHED].test_with_resident_ops(|residents| {
+        assert!(residents.insert_alias(alias.clone(), receiver.clone()));
+    });
+    let source = SelectedHostSendSource::from_etf(
+        &Term::SmallInteger(42),
+        schedulers[SENDER_SCHED].vm_identity_domain(),
+    )
+    .unwrap();
+    let _ = dreamvm_sched::effect_counters::take();
+    dreamvm_sched::effect_counters::pause_next_native_send_before_lookup();
+    schedulers[SENDER_SCHED]
+        .host_op_sender()
+        .send_selected_host_source(
+            sender.clone(),
+            SendDest::LocalAliasRef { alias_ref: alias },
+            source,
+        )
+        .unwrap_or_else(|_| panic!("the native host admits the selected alias send"));
+    let mut paused = false;
+    for _ in 0..128 {
+        let _ = schedulers[SENDER_SCHED].run_one();
+        if dreamvm_sched::effect_counters::take().native_lookup_pauses == 1 {
+            paused = true;
+            break;
+        }
+    }
+    assert!(
+        paused,
+        "the original native send reaches its lookup boundary"
+    );
+
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("seq_trace_events"))
+        .unwrap();
+    let module = lower(
+        &repr,
+        schedulers[RECEIVER_SCHED]
+            .arc_environment()
+            .bifs
+            .bif_table
+            .as_ref(),
+    )
+    .unwrap();
+    let module = schedulers[RECEIVER_SCHED]
+        .activate_portable_module(Arc::new(module))
+        .unwrap();
+    let function = schedulers[RECEIVER_SCHED]
+        .atom_table()
+        .intern("run_serial_state")
+        .unwrap();
+    let resetter = schedulers[RECEIVER_SCHED].spawn_activated_module(
+        module,
+        EntryPoint {
+            function,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    let mut reset = false;
+    for _ in 0..256 {
+        if let RunResult::Exception(pid, error) = schedulers[RECEIVER_SCHED].run_one()
+            && pid == resetter
+        {
+            panic!("the real reset fixture raised: {error:?}");
+        }
+        if schedulers[SENDER_SCHED]
+            .test_with_resident(&sender, |process| !process.has_selected_seq_trace_token())
+            == Some(true)
+        {
+            reset = true;
+            break;
+        }
+    }
+    assert!(
+        reset,
+        "the real BEAM system_flag reset invalidates the captured token"
+    );
+    let _ = dreamvm_sched::effect_counters::take();
+    drain(&mut schedulers[SENDER_SCHED]);
+    let receipt = dreamvm_sched::effect_counters::take();
+    assert_eq!(receipt.native_copy_receipts, 1);
+    assert_eq!(receipt.native_copy_reductions, 0);
+    assert_eq!(
+        token_receive_result(&mut schedulers[RECEIVER_SCHED], &receiver),
+        Term::Nil
     );
 }
 

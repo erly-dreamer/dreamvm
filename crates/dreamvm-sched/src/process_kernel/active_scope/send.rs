@@ -2998,6 +2998,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             if let Some(vm) = vm_registries {
                 vm.runtime_metrics.add_reductions(u64::from(debit));
             }
+            #[cfg(feature = "test-observability")]
+            crate::effect_counters::record_native_copy_receipt(debit);
             let session_incident = retire_selected_send_values(session);
             let PendingResidentSendCompletion::RustHost(_, incident, _) = completion else {
                 unreachable!()
@@ -3366,6 +3368,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let mut native_token_accepted = None;
         if let Some(detach) = native_detach {
+            #[cfg(feature = "test-observability")]
+            if crate::effect_counters::take_native_lookup_pause(false) {
+                return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                    admission,
+                    completion,
+                    ordinary: Default::default(),
+                    seq_trace,
+                    payload,
+                });
+            }
             let PendingResidentSendPayload::Ready(delivery, _) = &payload else {
                 unreachable!("a native local send retains its prepared delivery");
             };
@@ -3394,6 +3406,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let token_accepted = match accepted {
                 Some(Ok(Ok(token))) => token,
                 Some(Ok(Err(session))) => {
+                    #[cfg(feature = "test-observability")]
+                    crate::effect_counters::record_native_copy_receipt(0);
                     let incident = retire_selected_send_values((payload, seq_trace, session));
                     if let Some(incident) = incident {
                         return fatal(Failure::Publication, true, Some(incident));
@@ -3423,6 +3437,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     unreachable!("native acceptance retains its RustHost completion");
                 };
                 retain_first_panic(Err(incident), retained);
+            }
+            #[cfg(feature = "test-observability")]
+            if crate::effect_counters::take_native_lookup_pause(true) {
+                return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                    admission,
+                    completion,
+                    ordinary: Default::default(),
+                    seq_trace,
+                    payload,
+                });
             }
         }
         match payload {
@@ -3687,6 +3711,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let Some(incident) = retire_selected_send_values(source) {
                     return fatal(Failure::Publication, true, Some(incident));
                 }
+                let PendingResidentSendCompletion::RustHost(None, _, debit) = &mut completion
+                else {
+                    unreachable!("a prelookup dead host send has no accepted Process session");
+                };
+                *debit = Some(0);
+                #[cfg(feature = "test-observability")]
+                crate::effect_counters::record_native_copy_receipt(0);
             }
             PendingResidentSendPayload::Dropped => {}
             PendingResidentSendPayload::LocalMessage { .. }

@@ -251,7 +251,10 @@ pub use spawn_child::{
 /// often an effect leaves the dispatcher and re-enters through settlement.
 #[cfg(all(feature = "beam", feature = "test-observability"))]
 pub mod effect_counters {
-    use std::{cell::RefCell, collections::BTreeMap};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::BTreeMap,
+    };
 
     /// What this thread's scheduler did since the last [`take`].
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -265,6 +268,12 @@ pub mod effect_counters {
         pub fitting_effect_containment_preparations: u64,
         /// Fitting Dispatcher sends that publish without a caught incident.
         pub fitting_sends_published: u64,
+        /// Settled native selected-send copy receipts.
+        pub native_copy_receipts: u64,
+        /// Reductions charged by those native copy receipts.
+        pub native_copy_reductions: u64,
+        /// Native sends paused at the original target lookup boundary.
+        pub native_lookup_pauses: u64,
         /// Quiet receiver copies that publish their original pending MONITOR.
         pub direct_monitor_sends_published: u64,
         /// Alias publications through the fitting Dispatcher consumer.
@@ -305,7 +314,33 @@ pub mod effect_counters {
         }
     }
 
-    thread_local! { static COUNTS: RefCell<EffectCounts> = RefCell::new(EffectCounts::default()); }
+    thread_local! {
+        static COUNTS: RefCell<EffectCounts> = RefCell::new(EffectCounts::default());
+        static PAUSE_NATIVE_BEFORE_LOOKUP: Cell<bool> = const { Cell::new(false) };
+        static PAUSE_NATIVE_AFTER_LOOKUP: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Pause the next native selected send immediately before target lookup.
+    pub fn pause_next_native_send_before_lookup() {
+        PAUSE_NATIVE_BEFORE_LOOKUP.set(true);
+    }
+
+    /// Pause the next native selected send after its accepted lookup and trace.
+    pub fn pause_next_native_send_after_lookup() {
+        PAUSE_NATIVE_AFTER_LOOKUP.set(true);
+    }
+
+    pub(crate) fn take_native_lookup_pause(after: bool) -> bool {
+        let paused = if after {
+            PAUSE_NATIVE_AFTER_LOOKUP.replace(false)
+        } else {
+            PAUSE_NATIVE_BEFORE_LOOKUP.replace(false)
+        };
+        if paused {
+            COUNTS.with(|counts| counts.borrow_mut().native_lookup_pauses += 1);
+        }
+        paused
+    }
 
     /// Returns and clears this thread's counts.
     #[must_use]
@@ -350,6 +385,14 @@ pub mod effect_counters {
 
     pub(crate) fn record_fitting_send_publication() {
         COUNTS.with(|counts| counts.borrow_mut().fitting_sends_published += 1);
+    }
+
+    pub(crate) fn record_native_copy_receipt(debit: u32) {
+        COUNTS.with(|counts| {
+            let mut counts = counts.borrow_mut();
+            counts.native_copy_receipts += 1;
+            counts.native_copy_reductions += u64::from(debit);
+        });
     }
 
     pub(crate) fn record_direct_monitor_send_publication() {
