@@ -1528,9 +1528,14 @@ where
         PrevalidatedResidentStagedPublication::Message(publication) => {
             install_message!(publication, incoming_message_allocation)
         }
-        PrevalidatedResidentStagedPublication::Signal(publication) => publication.install_for_scheduler_terminal_with_fragment_slot(
-            heap_scope, term_lease, atom_table, admit, reserve_fragment_slot,
-        ),
+        PrevalidatedResidentStagedPublication::Signal(publication) => publication
+            .install_for_scheduler_terminal_with_fragment_slot(
+                heap_scope,
+                term_lease,
+                atom_table,
+                admit,
+                reserve_fragment_slot,
+            ),
         PrevalidatedResidentStagedPublication::Identity(publication) => install!(publication),
         PrevalidatedResidentStagedPublication::SystemTaskReply(publication) => {
             install!(publication)
@@ -1675,9 +1680,14 @@ pub(crate) fn install_native_selected_resident_inbox_publication<'roots, 'owner>
         PrevalidatedResidentStagedPublication::Message(publication) => {
             install_message!(publication, incoming_message_allocation)
         }
-        PrevalidatedResidentStagedPublication::Signal(publication) => publication.install_for_scheduler_terminal_with_fragment_slot(
-            heap_scope, term_lease, atom_table, admit!(), reserve_fragment_slot,
-        ),
+        PrevalidatedResidentStagedPublication::Signal(publication) => publication
+            .install_for_scheduler_terminal_with_fragment_slot(
+                heap_scope,
+                term_lease,
+                atom_table,
+                admit!(),
+                reserve_fragment_slot,
+            ),
         PrevalidatedResidentStagedPublication::Identity(publication) => install!(publication),
         PrevalidatedResidentStagedPublication::SystemTaskReply(publication) => {
             install!(publication)

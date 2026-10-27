@@ -3222,7 +3222,8 @@ mod self_signal_drain_tests {
                 let marker = process
                     .prepare_message_queue_data_conversion()
                     .expect("admit the ordered conversion");
-                process.try_commit_direct_message_queue_data_conversion(marker, &mut || true)
+                process
+                    .try_commit_direct_message_queue_data_conversion(marker, &mut || true)
                     .unwrap_or_else(|_| panic!("publish the ordered conversion"));
                 process.try_reserve_selected_internal_system_task().unwrap();
                 assert!(process.commit_next_selected_internal_system_task(false));

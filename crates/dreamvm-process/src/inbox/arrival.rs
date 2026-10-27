@@ -2129,14 +2129,20 @@ impl PreparedResidentSignalCommit<'_> {
         assert!(accepted.is_none());
         assert!(route.same_arrival_ingress(self.producer));
         let mode = InboxMessageDataMode::from_off_heap(route.effective_mailbox_off_heap());
-        let batch = self.batch.as_mut().expect("an admission retains its source");
-        let recipe = batch.iter_mut().find_map(|entry| match entry {
-            StagedEntry::Signal(signal) => match &mut signal.0 {
-                StagedSignalKind::Resident(recipe) => Some(recipe),
+        let batch = self
+            .batch
+            .as_mut()
+            .expect("an admission retains its source");
+        let recipe = batch
+            .iter_mut()
+            .find_map(|entry| match entry {
+                StagedEntry::Signal(signal) => match &mut signal.0 {
+                    StagedSignalKind::Resident(recipe) => Some(recipe),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        }).expect("a selected alias retains its signal recipe");
+            })
+            .expect("a selected alias retains its signal recipe");
         recipe.set_selected_alias_fragment_mode(mode);
         self.commit_with(|| *accepted = Some(mode))
     }
@@ -2176,8 +2182,10 @@ impl PreparedResidentSignalCommit<'_> {
         let signal_count = batch.len();
         let high_priority = self.high_priority;
         let staged_system_task_work = self.staged_system_task_work;
-        self.producer
-            .commit_staged_prepared(staged, batch, |staged| {
+        self.producer.commit_staged_prepared(
+            staged,
+            batch,
+            |staged| {
                 staged.signals = staged
                     .signals
                     .checked_add(signal_count)
@@ -2192,7 +2200,10 @@ impl PreparedResidentSignalCommit<'_> {
                         .checked_add(1)
                         .expect("staged system-task work count overflowed");
                 }
-            }, None, publish)
+            },
+            None,
+            publish,
+        )
     }
 }
 
@@ -2220,14 +2231,23 @@ impl PreparedResidentEntryCommit<'_> {
         route: &crate::ResolvedPidRoute,
         accepted: &mut Option<InboxMessageDataMode>,
     ) -> (Option<ArrivalWakeClaim>, InboxMessageDataMode) {
-        assert!(accepted.is_none(), "one routed admission settles one receipt");
+        assert!(
+            accepted.is_none(),
+            "one routed admission settles one receipt"
+        );
         assert!(route.same_arrival_ingress(self.producer));
         let mode = InboxMessageDataMode::from_off_heap(route.effective_mailbox_off_heap());
-        let batch = self.batch.as_mut().expect("an admission retains its source");
-        let message = batch.iter_mut().find_map(|entry| match entry {
-            StagedEntry::ResidentMessage(message) => Some(message),
-            _ => None,
-        }).expect("a routed user message retains its original entry");
+        let batch = self
+            .batch
+            .as_mut()
+            .expect("an admission retains its source");
+        let message = batch
+            .iter_mut()
+            .find_map(|entry| match entry {
+                StagedEntry::ResidentMessage(message) => Some(message),
+                _ => None,
+            })
+            .expect("a routed user message retains its original entry");
         assert!(message.accepted_fragment_mode.replace(mode).is_none());
         (self.commit_inner(Some((accepted, mode))), mode)
     }
@@ -2259,15 +2279,20 @@ impl PreparedResidentEntryCommit<'_> {
         self.commit_inner(None)
     }
 
-    fn commit_inner(mut self, accepted_mode: Option<(&mut Option<InboxMessageDataMode>, InboxMessageDataMode)>) -> Option<ArrivalWakeClaim> {
+    fn commit_inner(
+        mut self,
+        accepted_mode: Option<(&mut Option<InboxMessageDataMode>, InboxMessageDataMode)>,
+    ) -> Option<ArrivalWakeClaim> {
         let batch = self.batch.take()?;
         let Some(staged) = self.staged.as_mut() else {
             drop(batch);
             return None;
         };
         let monitor_count = batch.len().saturating_sub(1);
-        self.producer
-            .commit_staged_prepared(staged, batch, |staged| {
+        self.producer.commit_staged_prepared(
+            staged,
+            batch,
+            |staged| {
                 staged.signals = staged
                     .signals
                     .checked_add(monitor_count)
@@ -2276,7 +2301,10 @@ impl PreparedResidentEntryCommit<'_> {
                     .messages
                     .checked_add(1)
                     .expect("message count overflowed");
-            }, accepted_mode, || {})
+            },
+            accepted_mode,
+            || {},
+        )
     }
 }
 
@@ -2541,7 +2569,9 @@ impl GuardedResidentStagedFront<'_> {
         (recipe, failure)
     }
 
-    pub(crate) fn owned_message_purpose(&self) -> Option<(bool, bool, Option<InboxMessageDataMode>)> {
+    pub(crate) fn owned_message_purpose(
+        &self,
+    ) -> Option<(bool, bool, Option<InboxMessageDataMode>)> {
         let Some(StagedEntry::ResidentMessage(message)) = self.entry.as_ref() else {
             return None;
         };
@@ -3376,7 +3406,10 @@ impl Drop for GuardedResidentStagedDrain {
 
 impl ArrivalIngress {
     pub(crate) fn with_admission_lock<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _guard = self.staged.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         f()
     }
     /// Keep future producers behind one direct owner publication while this

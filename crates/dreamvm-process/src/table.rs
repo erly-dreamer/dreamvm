@@ -7656,6 +7656,10 @@ impl ProcessState {
     /// Prepare the exact wake that a conversion may need if an ingress exists
     /// at the final admission boundary. No ingress is installed by this call.
     #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "route and wake admission both retain the same conversion retry"
+    )]
     pub fn prepare_mailbox_mode_wake(&self, target: &Pid) -> Result<PreparedMailboxModeWake, ()> {
         match self.pid_directory.resolve_route(target) {
             Ok(route) => self
@@ -8668,10 +8672,17 @@ fn commit_prepared_resident_message_delivery_inner(
             let batch = PreparedResidentDeliveryBatch::Message(message).into_owner_local();
             let result = match accepted_mode {
                 Some(accepted) => owner.commit_selected_owner_local_message_with(
-                    prepared, batch, &mut storage, publish, accepted,
+                    prepared,
+                    batch,
+                    &mut storage,
+                    publish,
+                    accepted,
                 ),
                 None => owner.commit_prepared_owner_local_arrival_with(
-                    prepared, batch, &mut storage, publish,
+                    prepared,
+                    batch,
+                    &mut storage,
+                    publish,
                 ),
             };
             return match result {
@@ -8818,8 +8829,8 @@ fn commit_prepared_resident_message_delivery_inner(
                 Some(accepted) => commit.commit_routed_fragment(&route, accepted).0,
                 None => commit.commit(),
             };
-            if let Some(notice_entry) = claim
-                .and_then(|claim| claim.into_notice(route, action, storage))
+            if let Some(notice_entry) =
+                claim.and_then(|claim| claim.into_notice(route, action, storage))
             {
                 notice
                     .try_push_prepared(notice_entry)
@@ -8914,10 +8925,19 @@ pub fn commit_selected_resident_alias_delivery(
     use PreparedResidentLinkDeliveryCommit as Outcome;
     let mut publish = Some(publish);
     let mut final_admission = || publish.take().expect("the alias final admission runs once")();
-    let outcome = commit_prepared_signal_delivery_inner(owner, delivery, None, |_| {}, Some(accepted_mode), Some(&mut final_admission))?;
+    let outcome = commit_prepared_signal_delivery_inner(
+        owner,
+        delivery,
+        None,
+        |_| {},
+        Some(accepted_mode),
+        Some(&mut final_admission),
+    )?;
     Ok(match outcome {
         Outcome::Settled => Ok(true),
-        Outcome::Rejected(delivery) | Outcome::Retry(delivery) | Outcome::Revoked(delivery) => Err(delivery),
+        Outcome::Rejected(delivery) | Outcome::Retry(delivery) | Outcome::Revoked(delivery) => {
+            Err(delivery)
+        }
     })
 }
 
@@ -8971,11 +8991,24 @@ fn commit_prepared_signal_delivery_inner<O: ResidentOwner>(
             let mut prepared = Some(prepared);
             let mut batch = Some(batch);
             let mut enqueue = || {
-                let prepared = prepared.take().expect("the original target Action was admitted");
-                let batch = batch.take().expect("one original local signal").into_owner_local();
+                let prepared = prepared
+                    .take()
+                    .expect("the original target Action was admitted");
+                let batch = batch
+                    .take()
+                    .expect("one original local signal")
+                    .into_owner_local();
                 let result = match accepted_mode.as_deref_mut() {
-                    Some(accepted) => owner.commit_selected_owner_local_message_with(prepared, batch, &mut storage, || final_admission.as_mut().is_none_or(|admit| admit()), accepted),
-                    None => owner.commit_prepared_owner_local_arrival(prepared, batch, &mut storage),
+                    Some(accepted) => owner.commit_selected_owner_local_message_with(
+                        prepared,
+                        batch,
+                        &mut storage,
+                        || final_admission.as_mut().is_none_or(|admit| admit()),
+                        accepted,
+                    ),
+                    None => {
+                        owner.commit_prepared_owner_local_arrival(prepared, batch, &mut storage)
+                    }
                 };
                 if matches!(&result, Ok(crate::OwnerLocalArrivalCommit::Accepted)) {
                     publish(owner);
@@ -9045,7 +9078,8 @@ fn commit_prepared_signal_delivery_inner<O: ResidentOwner>(
             let committed = match permit {
                 Some(permit) => permit.with_publication(&mut enqueue),
                 None => Some(enqueue()),
-            }.flatten();
+            }
+            .flatten();
             let Some(claim) = committed else {
                 let signal = commit
                     .take()
@@ -9157,7 +9191,8 @@ fn commit_prepared_signal_delivery_inner<O: ResidentOwner>(
             let committed = match permit {
                 Some(permit) => permit.with_publication(&mut enqueue),
                 None => Some(enqueue()),
-            }.flatten();
+            }
+            .flatten();
             let Some(claim) = committed else {
                 let signal = commit
                     .take()
@@ -9305,10 +9340,16 @@ pub fn complete_mailbox_mode_wake(
     claim: Option<crate::ArrivalWakeClaim>,
 ) -> std::thread::Result<()> {
     match wake.0 {
-        Some(SelectedOwnerExitWake::Local { route, action, storage }) =>
-            qualify_selected_local_arrival(owner, route, action, storage, claim),
+        Some(SelectedOwnerExitWake::Local {
+            route,
+            action,
+            storage,
+        }) => qualify_selected_local_arrival(owner, route, action, storage, claim),
         Some(SelectedOwnerExitWake::Routed { .. }) | None => {
-            assert!(claim.is_none(), "a mode control publishes only through its local wake");
+            assert!(
+                claim.is_none(),
+                "a mode control publishes only through its local wake"
+            );
             Ok(())
         }
     }
@@ -17596,18 +17637,29 @@ mod selected_tests {
         let recipe = crate::ResidentSignalPublicationRecipe::alias_message(
             alias,
             dreamvm_resources::SelectedMessageFrom::Process(observer),
-            dreamvm_term::OwnedTermCohort::new(vec![OwnedTerm::portable_small(7).unwrap()]).unwrap(),
+            dreamvm_term::OwnedTermCohort::new(vec![OwnedTerm::portable_small(7).unwrap()])
+                .unwrap(),
             crate::inbox::ResidentStagedSeqTrace::Reset,
             false,
-        ).unwrap();
-        let route = table.state.prepare_resident_delivery_route(&target).unwrap().unwrap();
+        )
+        .unwrap();
+        let route = table
+            .state
+            .prepare_resident_delivery_route(&target)
+            .unwrap()
+            .unwrap();
         let delivery = route.prepare_signal_recipe(recipe).unwrap();
         let mut accepted = None;
-        let delivery = commit_selected_resident_alias_delivery(&mut table, delivery, || false, &mut accepted)
-            .unwrap().expect_err("the final source admission refuses before publication");
+        let delivery =
+            commit_selected_resident_alias_delivery(&mut table, delivery, || false, &mut accepted)
+                .unwrap()
+                .expect_err("the final source admission refuses before publication");
         assert!(accepted.is_none());
         assert!(!table.get(&target).unwrap().has_staged_arrival());
-        assert!(matches!(commit_selected_resident_alias_delivery(&mut table, delivery, || true, &mut accepted), Ok(Ok(true))));
+        assert!(matches!(
+            commit_selected_resident_alias_delivery(&mut table, delivery, || true, &mut accepted),
+            Ok(Ok(true))
+        ));
         assert_eq!(accepted, Some(crate::InboxMessageDataMode::OnHeap));
         assert!(table.get(&target).unwrap().has_staged_arrival());
     }

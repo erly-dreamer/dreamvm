@@ -9955,6 +9955,102 @@ fn taskless_drain_ignores_a_link_exit_from_a_peer_being_unlinked() {
 
 #[cfg(feature = "beam")]
 #[test]
+fn selected_deferred_message_retains_original_fragment_placement() {
+    for compound in [false, true] {
+        let mut kernel = claimed_kernel();
+        let pid = kernel.spawn_resident(SpawnOpts::default());
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(7)?;
+            let value = if compound {
+                builder.tuple(&[value])?
+            } else {
+                value
+            };
+            builder.select_result(value)
+        })
+        .unwrap();
+        let (payload, incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            kernel.state.term_domain_lease(),
+            plan,
+            |atom: erly_symbols::Atom| kernel.atom_table.intern(atom.as_str()),
+        )
+        .unwrap();
+        assert!(!incident);
+        let message = dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
+            payload,
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+        )
+        .unwrap();
+        let route = kernel
+            .state
+            .prepare_resident_delivery_route(&pid)
+            .unwrap()
+            .unwrap();
+        let delivery = route.prepare_user_message(message).ok().unwrap();
+        let mut accepted = None;
+        kernel.with_resident_owner(|owner| {
+            assert!(matches!(
+                dreamvm_process::commit_selected_resident_message_delivery_with(
+                    owner,
+                    delivery,
+                    || true,
+                    &mut accepted,
+                ),
+                Ok(Ok(true))
+            ));
+        });
+        assert_eq!(
+            accepted,
+            Some(dreamvm_process::InboxMessageDataMode::OnHeap)
+        );
+        kernel
+            .with_resident_mut(&pid, |process| {
+                let owner = process.take_arrival_owner_claim().unwrap();
+                let mut drain =
+                    dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+                let front = drain.claim_front().unwrap();
+                process
+                    .admit_fenced_staged_message(front, Vec::new())
+                    .unwrap_or_else(|_| {
+                        panic!("the original selected source enters its placeholder")
+                    });
+                process.restore_arrival_owner_claim(drain.into_owner_claim());
+                process.set_message_queue_data_requested(true);
+            })
+            .unwrap();
+        assert!(matches!(
+            kernel.drive_selected_deferred_message(&pid),
+            DeferredMessageSliceOutcome::Installed { .. }
+        ));
+        kernel
+            .with_resident(&pid, |process| {
+                assert_eq!(process.inbox.message_len(), 1);
+                assert_eq!(
+                    process.inbox.literal_area_fragment_span_counts().0,
+                    usize::from(compound)
+                );
+            })
+            .unwrap();
+        let message = (0..64)
+            .find_map(|_| match kernel.test_take_mailbox_message(&pid) {
+                Ok(message) => message,
+                Err(SelectedFileDeviceMailboxTakeFailure::Source(
+                    dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
+                )) => None,
+                Err(error) => panic!("mailbox observation refused: {error:?}"),
+            })
+            .expect("the original deferred message is received");
+        let expected = if compound {
+            erly_etf::Term::Tuple(vec![erly_etf::Term::SmallInteger(7)])
+        } else {
+            erly_etf::Term::SmallInteger(7)
+        };
+        assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), expected);
+    }
+}
+
+#[cfg(feature = "beam")]
+#[test]
 fn taskless_signal_drain_builds_deferred_message_in_bounded_turns() {
     let mut kernel = claimed_kernel();
     let pid = kernel.spawn_resident(SpawnOpts::default());

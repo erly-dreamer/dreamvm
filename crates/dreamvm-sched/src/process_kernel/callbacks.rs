@@ -2399,15 +2399,22 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
     ) -> std::thread::Result<dreamvm_process::OwnerLocalArrivalCommit> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut batch = Some(batch);
-            let published = match self.write_exact_process_by_status(prepared.address(), |process| {
-                process.commit_selected_owner_local_message_with(
-                    batch.take().expect("one exact local message"), storage, publish, accepted,
-                )
-            }) {
-                Ok(Ok(_)) => true,
-                Ok(Err(rejected)) => { batch = Some(rejected); false }
-                Err(_) => false,
-            };
+            let published =
+                match self.write_exact_process_by_status(prepared.address(), |process| {
+                    process.commit_selected_owner_local_message_with(
+                        batch.take().expect("one exact local message"),
+                        storage,
+                        publish,
+                        accepted,
+                    )
+                }) {
+                    Ok(Ok(_)) => true,
+                    Ok(Err(rejected)) => {
+                        batch = Some(rejected);
+                        false
+                    }
+                    Err(_) => false,
+                };
             if published {
                 self.residents.commit_pending(prepared);
                 dreamvm_process::OwnerLocalArrivalCommit::Accepted

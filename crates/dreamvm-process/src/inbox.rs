@@ -5571,7 +5571,9 @@ impl Inbox {
                 matches!(entry, InboxEntry::Signal(signal)
                     if matches!(signal.as_ref(), Signal::MessageQueueDataConversionContinuation | Signal::MessageQueueDataConversion(_)))
             });
-        let Some(index) = index else { return false; };
+        let Some(index) = index else {
+            return false;
+        };
         let marker = self.remove_entry(index);
         assert!(
             matches!(marker, InboxEntry::Signal(signal)
@@ -6057,8 +6059,11 @@ impl Inbox {
     pub fn next_signal_is_selected_internal_system_task(&self, encode_fenced: bool) -> bool {
         matches!(
             self.front_signal(encode_fenced),
-            Some(Signal::InternalSystemTask { .. } | Signal::LiteralRelease { .. }
-                | Signal::MessageQueueDataConversion(_))
+            Some(
+                Signal::InternalSystemTask { .. }
+                    | Signal::LiteralRelease { .. }
+                    | Signal::MessageQueueDataConversion(_)
+            )
         )
     }
 
@@ -6236,7 +6241,10 @@ impl Inbox {
             self.front_signal(encode_fenced),
             Some(Signal::LiteralRelease { .. })
         );
-        let conversion = matches!(self.front_signal(encode_fenced), Some(Signal::MessageQueueDataConversion(_)));
+        let conversion = matches!(
+            self.front_signal(encode_fenced),
+            Some(Signal::MessageQueueDataConversion(_))
+        );
         let (index, signal) = if literal_release || conversion {
             self.debug_assert_signal_floor();
             let mut first_signal = None;
@@ -6277,8 +6285,9 @@ impl Inbox {
                     public_predecessors: usize::MAX,
                 })
             }
-            Signal::MessageQueueDataConversion(request) =>
-                crate::PendingInternalSystemTask::MessageQueueDataConversion(request),
+            Signal::MessageQueueDataConversion(request) => {
+                crate::PendingInternalSystemTask::MessageQueueDataConversion(request)
+            }
             Signal::LiteralRelease {
                 area,
                 kind,

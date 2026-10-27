@@ -176,15 +176,20 @@ fn selected_owner_local_arrival_receipt_follows_committed_mode() {
     let message = ResidentStagedMessage::try_from_selected_system_payload(
         OwnedTerm::portable_small(7).unwrap(),
         dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
-    ).unwrap();
-    let message = crate::inbox::PreparedResidentMessageBatch::try_new(message).ok().unwrap();
+    )
+    .unwrap();
+    let message = crate::inbox::PreparedResidentMessageBatch::try_new(message)
+        .ok()
+        .unwrap();
     let batch = message.try_into_batch().ok().unwrap();
     let batch = crate::PreparedOwnerLocalArrivalBatch::from_batch(batch, 1, 0, 0, 0);
     let mut storage = Some(crate::PreparedOwnerLocalArrivalStorage::try_new().unwrap());
     let mut accepted = None;
-    assert!(process.commit_selected_owner_local_message_with(
-        batch, &mut storage, || true, &mut accepted,
-    ).is_ok());
+    assert!(
+        process
+            .commit_selected_owner_local_message_with(batch, &mut storage, || true, &mut accepted,)
+            .is_ok()
+    );
     assert_eq!(accepted, Some(crate::InboxMessageDataMode::OnHeap));
     assert!(process.has_staged_message_arrival());
 }
@@ -196,18 +201,28 @@ fn direct_conversion_refuses_before_an_older_local_arrival() {
     let message = ResidentStagedMessage::try_from_selected_system_payload(
         OwnedTerm::portable_small(7).unwrap(),
         dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
-    ).unwrap();
-    let message = crate::inbox::PreparedResidentMessageBatch::try_new(message).ok().unwrap();
+    )
+    .unwrap();
+    let message = crate::inbox::PreparedResidentMessageBatch::try_new(message)
+        .ok()
+        .unwrap();
     let batch = message.try_into_batch().ok().unwrap();
     let batch = crate::PreparedOwnerLocalArrivalBatch::from_batch(batch, 1, 0, 0, 0);
     let mut storage = Some(crate::PreparedOwnerLocalArrivalStorage::try_new().unwrap());
-    process.commit_owner_local_arrival_prepared(batch, &mut storage).ok().unwrap();
+    process
+        .commit_owner_local_arrival_prepared(batch, &mut storage)
+        .ok()
+        .unwrap();
     let prepared = process.prepare_message_queue_data_conversion().unwrap();
     let mut completed = false;
-    assert!(process.try_commit_direct_message_queue_data_conversion(prepared, &mut || {
-        completed = true;
-        true
-    }).is_err());
+    assert!(
+        process
+            .try_commit_direct_message_queue_data_conversion(prepared, &mut || {
+                completed = true;
+                true
+            })
+            .is_err()
+    );
     assert!(!completed);
     assert!(!process.message_queue_data_off_heap());
     assert!(!process.has_pending_message_queue_data_conversion());
@@ -377,7 +392,8 @@ fn conversion_priority_successor_uses_alias_source_order_and_live_maximum() {
     let prepared = process
         .prepare_message_queue_data_conversion()
         .expect("the conversion captures the alias's original arrival epoch");
-    process.try_commit_direct_message_queue_data_conversion(prepared, &mut || true)
+    process
+        .try_commit_direct_message_queue_data_conversion(prepared, &mut || true)
         .unwrap_or_else(|_| panic!("the test admits the conversion control"));
 
     // This real lane publication is after the conversion marker. The earlier

@@ -2757,6 +2757,10 @@ fn build_deferred_message_slice<'roots>(
     Ok((built, retirement_incident))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the source, placement and complete destination inventory join one build"
+)]
 fn build_owned_deferred_message_slice<'roots>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &dreamvm_term::SchedulerTermLease,

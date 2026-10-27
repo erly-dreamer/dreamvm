@@ -117,6 +117,10 @@ pub(crate) enum PreparedSelectedProcessMonitor {
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the cold conversion retains its preadmitted control and wake without a new allocation"
+)]
 pub(crate) enum PreparedSelectedProcessFlag {
     Scheduler {
         binding: usize,

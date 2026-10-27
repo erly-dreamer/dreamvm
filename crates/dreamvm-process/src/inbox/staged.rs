@@ -312,8 +312,11 @@ impl StagedEntry {
         match self {
             Self::ResidentSystemTaskRequest { .. } => true,
             Self::Signal(signal) => {
-                matches!(&signal.0, StagedSignalKind::LiteralRelease { .. }
-                    | StagedSignalKind::MessageQueueDataConversion(_))
+                matches!(
+                    &signal.0,
+                    StagedSignalKind::LiteralRelease { .. }
+                        | StagedSignalKind::MessageQueueDataConversion(_)
+                )
             }
             Self::ResidentMessage(_)
             | Self::ResidentSystemTaskReply(_)

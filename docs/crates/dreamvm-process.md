@@ -149,11 +149,29 @@ capacity before accepting the source. Accepted/observed frontiers and the
 move-only drain claim own work; wake callbacks, notices and executor permits
 are prompts. Publication makes data visible before waking the owner.
 
-Staged literal release and public system-task requests share the existing
-system-work census. It remains visible through a borrowed or restored arrival
-front and retires when that exact FIFO entry commits. This lets the scheduler
-fold system work behind a retained Service without treating it as a
-high-priority signal or reordering the staged prefix.
+The requested mailbox mode starts with the private process and moves into its
+publication cell before the PID becomes visible. That cell remains the mode
+authority through resident movement and generation-claim withdrawal. Ingress
+installation and mode changes serialize on the cell, followed by the staged
+queue lock when an ingress exists. A selected detached send retains its
+accepted mode and Fragment decision through installation, including a fenced
+deferred build or an alias signal. Receiver import transfers the actual
+Fragment span and literal admissions to the original mailbox publication.
+
+An on-heap to off-heap change publishes one ordered conversion control. With
+no ingress or older local arrival, the control enters the Inbox under the cell
+lock. An installed ingress accepts the control with its existing wake owner;
+an older local claim is serviced before retry. The control retains its task
+until its FIFO fold reserves the internal task seat, leaving the continuation
+at its original signal position. Reversal changes the requested mode while the
+conversion remains pending. Exit retires a queued control or installed marker
+and task without consuming earlier system work.
+
+Staged literal release, mailbox conversion and public system-task requests
+share the existing system-work census. It remains visible through a borrowed
+or restored arrival front and retires when that exact FIFO entry commits.
+This lets the scheduler fold system work behind a retained Service without
+treating it as a high-priority signal or reordering the staged prefix.
 
 A guarded front remains live through root admission, heap installation and
 infallible inbox publication. Retry restores the same front and source. A

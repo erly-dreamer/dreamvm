@@ -137,6 +137,14 @@ carry a value across heaps.
 signals. Queue refactors must preserve this complete enumeration as well as
 exact retirement of unconsumed staged owners.
 
+Mailbox mode changes and selected arrivals share the destination's publication
+cell. A detached send keeps its accepted placement through receiver import;
+the actual attached Fragment travels with the original message or alias
+signal. Changing to off-heap publishes an ordered conversion control, so older
+signals keep their positions and later arrivals use the accepted mode. The
+requested value can change again while the conversion is pending. Terminal
+cleanup retires the original control and any installed continuation.
+
 ## Performance constraints
 
 Message send and receive are VM hot paths. The current representation keeps the

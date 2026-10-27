@@ -112,9 +112,7 @@ fn spawn_rust_process_forces_off_heap_message_residency() {
         .expect("test process capacity");
     assert!(
         sched
-            .test_with_resident(&pid, |process| {
-                process.message_queue_data_off_heap()
-            })
+            .test_with_resident(&pid, |process| { process.message_queue_data_off_heap() })
             .expect("alive"),
         "every native process is off_heap regardless of the SpawnOpts it was handed"
     );

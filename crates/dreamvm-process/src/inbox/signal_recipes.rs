@@ -560,7 +560,10 @@ impl PreparedTwoRootSignal {
 
 impl ResidentSignalPublicationRecipe {
     pub(crate) fn set_selected_alias_fragment_mode(&mut self, mode: InboxMessageDataMode) {
-        assert!(matches!(self.kind, ResidentSignalRecipeKind::AliasMessage { .. }));
+        assert!(matches!(
+            self.kind,
+            ResidentSignalRecipeKind::AliasMessage { .. }
+        ));
         assert!(self.accepted_fragment_mode.replace(mode).is_none());
     }
 
@@ -840,7 +843,11 @@ impl ResidentSignalPublicationRecipe {
                 draft: ResidentSignalPublicationDraft { roots, kind },
             });
         }
-        Ok(Self { roots, kind, accepted_fragment_mode: None })
+        Ok(Self {
+            roots,
+            kind,
+            accepted_fragment_mode: None,
+        })
     }
 
     #[allow(
@@ -1320,12 +1327,24 @@ impl ResidentSignalPublicationRecipe {
         reason = "a mismatched recipe returns unchanged with its tag and reason owners intact"
     )]
     pub fn into_tagged_down_sources(self) -> Result<(OwnedTerm, OwnedTerm), Self> {
-        let Self { roots, kind, accepted_fragment_mode } = self;
+        let Self {
+            roots,
+            kind,
+            accepted_fragment_mode,
+        } = self;
         if !matches!(kind, ResidentSignalRecipeKind::Down { tagged: true, .. }) {
-            return Err(Self { roots, kind, accepted_fragment_mode });
+            return Err(Self {
+                roots,
+                kind,
+                accepted_fragment_mode,
+            });
         }
         let Some(ResidentSignalOwnedRoots::Batch(mut roots)) = roots else {
-            return Err(Self { roots, kind, accepted_fragment_mode });
+            return Err(Self {
+                roots,
+                kind,
+                accepted_fragment_mode,
+            });
         };
         if roots.len() != 2 {
             return Err(Self {
@@ -1512,7 +1531,11 @@ impl ResidentSignalPublicationRecipe {
     pub(super) fn into_prepared_signal(
         self,
     ) -> (Option<ResidentSignalOwnedRoots>, PreparedSignalTarget) {
-        let Self { roots, kind, accepted_fragment_mode: _ } = self;
+        let Self {
+            roots,
+            kind,
+            accepted_fragment_mode: _,
+        } = self;
         let storage = PreparedSignalTarget::storage();
         let target = match kind {
             ResidentSignalRecipeKind::Exit {

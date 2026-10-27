@@ -92,6 +92,13 @@ A plain send delivers the bare term, with no OTP envelope wrapped around it.
 This is what you want when the sender is arbitrary BEAM code that knows nothing
 about `gen_server`, or when you are receiving timer and system messages.
 
+BEAM code can choose a process's mailbox storage with
+`process_flag(message_queue_data, on_heap)` or `off_heap`. The choice affects
+how queued messages participate in the process heap and garbage collection;
+it does not change their order or the terms received. Changing to `off_heap`
+also moves earlier queued messages through an ordered conversion. Native
+process homes start with off-heap mailbox storage.
+
 ```rust
 fn send_info(worker: &ProcessHandle) -> Result<(), Box<dyn std::error::Error>> {
     worker.send_blocking("ping")?;

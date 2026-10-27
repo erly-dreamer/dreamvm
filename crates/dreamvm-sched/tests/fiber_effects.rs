@@ -738,6 +738,16 @@ fn fiber_apply_waits_for_unread_queue_mode_conversion() {
                 completion = Some((reason, value));
                 break;
             }
+            RunResult::Exception(pid, error) if pid == fiber => {
+                if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = &error {
+                    panic!(
+                        "Fiber conversion raised {:?}, stack {:?}",
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone())
+                    );
+                }
+                panic!("the original Fiber child raised during conversion: {error:?}");
+            }
             RunResult::Drained => std::thread::sleep(Duration::from_millis(1)),
             _ => {}
         }
@@ -776,7 +786,14 @@ fn fiber_apply_waits_for_unread_queue_mode_conversion() {
             saw_settled_conversion = true;
         }
     }
-    let (reason, _) = completion.expect("the original Fiber resumes and retires");
+    let (reason, _) = completion.unwrap_or_else(|| {
+        let state = sched.test_with_resident(&fiber, |process| (
+            process.status.clone(), process.message_queue_data_off_heap(),
+            process.has_pending_message_queue_data_conversion(), process.has_pending_signals(),
+            process.has_staged_arrival(), process.inbox.message_len(), process.inbox.signal_len(),
+        ));
+        panic!("the original Fiber resumes and retires: {state:?}, saw conversion {saw_settled_conversion}, returns {}", returns.load(Ordering::SeqCst));
+    });
     assert!(matches!(reason, SchedulerExitReason::Normal));
     assert!(
         saw_settled_conversion,
