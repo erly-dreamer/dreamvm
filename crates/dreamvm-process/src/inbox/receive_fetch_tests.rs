@@ -154,6 +154,104 @@ fn private_signal_fold_stays_before_an_unfetched_priority_suffix() {
 }
 
 #[test]
+fn signal_visibility_revisits_a_native_cursor_past_the_original_slot() {
+    for priority in [false, true] {
+        for deferred in [false, true] {
+            let mut inbox = Inbox::new();
+            let proof = dreamvm_term::execution_word_proof();
+            let domain = dreamvm_term::VmIdentityDomain::new();
+            inbox.push_signal(Signal::AliasMsg {
+                alias: domain.mint_ref([1, 0, 0]).unwrap(),
+                from: dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
+                    "system",
+                )),
+                msg: crate::signal_queue::ResidentSignalRoot::unpublished(proof.small(1).unwrap()),
+                token: ResidentInboxMsgToken::Undefined,
+                message_data: crate::signal_queue::ResidentSignalMessageData::empty(
+                    InboxMessageDataMode::OnHeap,
+                ),
+                priority,
+                publication_epoch: None,
+            });
+            let generation = core::num::NonZeroU64::new(1).unwrap();
+            let _source = inbox
+                .install_resident_signal_fold_placeholder(false, generation)
+                .unwrap();
+            publish(&mut inbox, 2, false);
+            let mut cursor = inbox.resident_mailbox_await_cursor().unwrap();
+            let later = inbox
+                .next_resident_mailbox_await_candidate(&mut cursor)
+                .unwrap()
+                .unwrap();
+            assert_eq!(later.index, 1);
+            inbox
+                .advance_resident_mailbox_await_candidate(&mut cursor, &later)
+                .unwrap();
+            assert!(
+                inbox
+                    .next_resident_mailbox_await_candidate(&mut cursor)
+                    .unwrap()
+                    .is_none()
+            );
+
+            let reservation = inbox
+                .reserve_resident_signal_fold_publication(generation, priority, 1, None)
+                .unwrap();
+            let before = inbox.publication_snapshot();
+            inbox
+                .cancel_resident_signal_fold_publication(reservation)
+                .unwrap();
+            assert_eq!(inbox.publication_snapshot(), before);
+            let reservation = inbox
+                .reserve_resident_signal_fold_publication(generation, priority, 1, None)
+                .unwrap();
+            if deferred {
+                inbox.defer_resident_signal_fold(
+                    reservation,
+                    7,
+                    DeferredSignalToken::Resident(ResidentInboxMsgToken::Undefined),
+                    None,
+                );
+                assert!(
+                    inbox
+                        .next_resident_mailbox_await_candidate(&mut cursor)
+                        .unwrap()
+                        .is_none(),
+                    "the newly installed barrier precedes the later message"
+                );
+                assert_eq!(cursor.ordinary, 0, "the skipped signal becomes a barrier");
+                let reservation = inbox.reserve_deferred_message_publication(0, 7, 1).unwrap();
+                let barrier = inbox.publication_snapshot();
+                inbox
+                    .cancel_deferred_message_publication(reservation)
+                    .unwrap();
+                assert_eq!(inbox.publication_snapshot(), barrier);
+                let reservation = inbox.reserve_deferred_message_publication(0, 7, 1).unwrap();
+                inbox.publish_deferred_signal_message(reservation, proof.small(1).unwrap(), None);
+                assert_ne!(inbox.receive_generation().unwrap(), cursor.generation);
+            } else {
+                inbox.publish_resident_signal_fold(
+                    reservation,
+                    proof.small(1).unwrap(),
+                    ResidentInboxMsgToken::Undefined,
+                    None,
+                );
+            }
+            let folded = inbox
+                .next_resident_mailbox_await_candidate(&mut cursor)
+                .unwrap()
+                .expect("the folded message appears before the old watermark");
+            assert_eq!(
+                inbox
+                    .with_resident_mailbox_await_candidate_words(&folded, |word, _| word)
+                    .unwrap(),
+                proof.small(1).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 fn existing_inner_message_and_mixed_fetched_cohort_have_distinct_visibility() {
     let mut inner = Inbox::new();
     publish(&mut inner, 1, false);

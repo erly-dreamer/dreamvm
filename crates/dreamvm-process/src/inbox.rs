@@ -1724,12 +1724,13 @@ pub struct Inbox {
     /// it inserted. Scanners check the scalar bound; the mixed mutation law
     /// reconciles the complete prefix and signal count without hot-path scans.
     signal_floor: usize,
-    /// Nonrepeating receive-coordinate generation advanced by removals.
+    /// Nonrepeating receive-coordinate generation for removals and visibility.
     ///
     /// Independent mailbox-await cursors and bounded native detaches retain
-    /// physical indices outside the inbox's save-pointer adjustment. A
-    /// committed removal conservatively invalidates those coordinates,
-    /// including non-converting signals settled through `discard_signal_slot`.
+    /// physical indices outside the inbox's save-pointer adjustment.
+    /// Committed removals and in-place signal/message visibility changes
+    /// invalidate those coordinates, including non-converting signals settled
+    /// through `discard_signal_slot`.
     /// Reversible signal withdrawals leave this unchanged until settlement.
     removals: u64,
     /// Lazy custody for nonempty message fragments and their O(1) accounting.
@@ -4445,9 +4446,9 @@ impl Inbox {
         self.entries.len() + self.priority_messages.len()
     }
 
-    /// Monotone removal generation since this inbox was created. An independent
-    /// mailbox-await snapshots this so a removal below its watermark forces a
-    /// conservative full re-scan.
+    /// Monotone receive-coordinate generation since this inbox was created.
+    /// An independent mailbox-await snapshots this so removals or newly visible
+    /// messages below its watermark force a conservative re-scan.
     pub fn removals(&self) -> u64 {
         self.removals
     }

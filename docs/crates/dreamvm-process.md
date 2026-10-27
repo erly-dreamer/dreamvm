@@ -344,7 +344,11 @@ turn. A signal removal or new preferred lane can invalidate a candidate while
 leaving its message unread. That refusal consumes no message or trace token.
 Tokenless fitted removal uses the ordinary exact proof; active tokens and
 armed timers retain the full owning path. Native reference scans do not alter
-BEAM save pointers. A process-owned request uses strict monitor-alias reply or
+BEAM save pointers. The existing receive-coordinate generation also advances
+when a skipped signal becomes a deferred ordering barrier or visible message
+in place. Publication reserves that increment before mutation, so a retained
+native cursor revisits the changed position while refusal preserves its source.
+A process-owned request uses strict monitor-alias reply or
 matching DOWN selection through the same resident mailbox owner. Timeout and
 abandonment freeze cleanup to the already-published inbox prefix so later
 direct replies and priority mail remain ordinary mailbox content. Inbound

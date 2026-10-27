@@ -2782,10 +2782,7 @@ impl Inbox {
             .checked_add(if converted { 0 } else { message_count }, root_count)
             .ok_or(())?;
         let signal_count = self.signal_count.checked_sub(1).ok_or(())?;
-        let removals = self
-            .removals
-            .checked_add(u64::from(message_count > 1 || priority))
-            .ok_or(())?;
+        let removals = self.removals.checked_add(1).ok_or(())?;
         let reservation = self.publication_identity.reserve().map_err(|_| ())?;
         if priority {
             self.priority_messages.try_reserve(1).map_err(|_| ())?;
@@ -3186,11 +3183,10 @@ impl Inbox {
             } else {
                 index.checked_add(1).ok_or(())?
             },
-            removals: if priority {
-                snapshot.removals.checked_add(1).ok_or(())?
-            } else {
-                snapshot.removals
-            },
+            // A native cursor may already have passed this signal slot.
+            // Both ordinary conversion and priority insertion change what
+            // that cursor must reconsider at its next bounded read.
+            removals: snapshot.removals.checked_add(1).ok_or(())?,
         };
         Ok(ResidentSignalFoldPublicationReservation {
             reservation: reservation.seal(snapshot),
@@ -3293,6 +3289,9 @@ impl Inbox {
             .deferred_message_count
             .checked_add(1)
             .expect("a deferred payload count is bounded by its admitted message count");
+        // The old signal was skippable; the deferred payload is an ordering
+        // barrier. Revisit it even before its eventual message is built.
+        self.removals = reservation.final_state.removals;
         reservation.reservation.finish();
     }
 
