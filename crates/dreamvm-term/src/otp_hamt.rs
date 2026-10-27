@@ -369,6 +369,7 @@ pub(crate) struct OtpHamtBorrowedCandidates<'a, K, V> {
 }
 
 impl<'a, K, V> OtpHamtBorrowedCandidates<'a, K, V> {
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         match self.leaf {
             PointQueryLeaf::Empty => 0,
@@ -1430,7 +1431,6 @@ pub(crate) struct OtpHamtMap<K, V> {
 /// appear as hash-stream nodes.
 enum OtpHamtHashNodeKind<'a, K, V> {
     HeadBitmap {
-        bitmap: u16,
         size: usize,
         children: &'a [Child<K, V>],
     },
@@ -1482,15 +1482,6 @@ impl<K, V> Clone for OtpHamtHashChild<'_, K, V> {
 }
 
 impl<'a, K, V> OtpHamtHashNode<'a, K, V> {
-    fn bitmap(self) -> u16 {
-        match self.0 {
-            OtpHamtHashNodeKind::HeadBitmap { bitmap, .. } => bitmap,
-            OtpHamtHashNodeKind::HeadArray16 { .. } => FULL_BITMAP,
-            OtpHamtHashNodeKind::Bitmap(node) => node.bitmap,
-            OtpHamtHashNodeKind::Collision(_) => 0,
-        }
-    }
-
     pub(crate) fn tag(self) -> OtpHamtHashNodeTag {
         match self.0 {
             OtpHamtHashNodeKind::HeadBitmap { size, .. } => OtpHamtHashNodeTag::HeadBitmap { size },
@@ -1533,33 +1524,6 @@ impl<'a, K, V> OtpHamtHashNode<'a, K, V> {
                 OtpHamtHashChild::Node(Self(OtpHamtHashNodeKind::Collision(node)))
             }
         })
-    }
-}
-
-/// Shared-allocation memo for one topology-preserving HAMT rewrite cohort.
-///
-/// The destination owner supplies one memo for every simultaneously reachable
-/// version. Entries and internal nodes shared by source versions are therefore
-/// transformed once and remain shared after the rewrite.
-pub(crate) struct OtpHamtTopologyRewriteMemo<K, V> {
-    heads: HashMap<usize, Arc<HeadNode<K, V>>>,
-    bitmaps: HashMap<usize, Arc<BitmapNode<K, V>>>,
-    collisions: HashMap<usize, Arc<CollisionNode<K, V>>>,
-    collision_leaves: HashMap<usize, Arc<CollisionSequenceNode<K, V>>>,
-    collision_branches: HashMap<usize, Arc<CollisionSequenceNode<K, V>>>,
-    entries: HashMap<usize, Arc<Entry<K, V>>>,
-}
-
-impl<K, V> Default for OtpHamtTopologyRewriteMemo<K, V> {
-    fn default() -> Self {
-        Self {
-            heads: HashMap::new(),
-            bitmaps: HashMap::new(),
-            collisions: HashMap::new(),
-            collision_leaves: HashMap::new(),
-            collision_branches: HashMap::new(),
-            entries: HashMap::new(),
-        }
     }
 }
 
@@ -1623,7 +1587,6 @@ impl<K, V> OtpHamtMap<K, V> {
         self.root.as_deref().map(|head| {
             OtpHamtHashNode(match head {
                 HeadNode::Bitmap(node) => OtpHamtHashNodeKind::HeadBitmap {
-                    bitmap: node.bitmap,
                     size: self.len,
                     children: &node.children,
                 },
@@ -2198,220 +2161,10 @@ impl<K, V> OtpHamtMap<K, V> {
         OtpHamtPhysicalEvents::new(self.root.as_deref())
     }
 
-    /// Rebuild this map's exact physical topology while transforming leaves.
-    ///
-    /// HAMT depth is fixed by the 64-bit route, so the private recursive walk
-    /// is bounded by [`LEVELS`]. The memo preserves allocation sharing across
-    /// every map version passed through the same collection transaction.
-    pub(crate) fn rewrite_shared_topology<E, F>(
-        &self,
-        memo: &mut OtpHamtTopologyRewriteMemo<K, V>,
-        transform: &mut F,
-    ) -> Result<Self, OtpHamtError<E>>
-    where
-        F: FnMut(&K, &V) -> Result<(K, V), E>,
-    {
-        let root = self
-            .root
-            .as_ref()
-            .map(|root| rewrite_hamt_head(root, memo, transform))
-            .transpose()?;
-        Ok(Self {
-            root,
-            len: self.len,
-        })
-    }
-
     #[cfg(test)]
     pub(crate) fn head_is_array(&self) -> bool {
         matches!(self.root.as_deref(), Some(HeadNode::Array16(_)))
     }
-}
-
-fn rewrite_hamt_head<K, V, E, F>(
-    source: &Arc<HeadNode<K, V>>,
-    memo: &mut OtpHamtTopologyRewriteMemo<K, V>,
-    transform: &mut F,
-) -> Result<Arc<HeadNode<K, V>>, OtpHamtError<E>>
-where
-    F: FnMut(&K, &V) -> Result<(K, V), E>,
-{
-    let identity = match source.as_ref() {
-        HeadNode::Bitmap(node) => node.children.as_ptr().addr(),
-        HeadNode::Array16(children) => children.as_ptr().addr(),
-    };
-    if let Some(rewritten) = memo.heads.get(&identity) {
-        return Ok(Arc::clone(rewritten));
-    }
-    memo.heads
-        .try_reserve(1)
-        .map_err(storage("HAMT topology rewrite head memo"))?;
-    let rewritten = match source.as_ref() {
-        HeadNode::Bitmap(node) => HeadNode::Bitmap(BitmapNode {
-            bitmap: node.bitmap,
-            children: rewrite_hamt_children(&node.children, memo, transform)?,
-        }),
-        HeadNode::Array16(children) => {
-            HeadNode::Array16(rewrite_hamt_children(children, memo, transform)?)
-        }
-    };
-    let rewritten = Arc::new(rewritten);
-    memo.heads.insert(identity, Arc::clone(&rewritten));
-    Ok(rewritten)
-}
-
-fn rewrite_hamt_children<K, V, E, F>(
-    source: &[Child<K, V>],
-    memo: &mut OtpHamtTopologyRewriteMemo<K, V>,
-    transform: &mut F,
-) -> Result<Box<[Child<K, V>]>, OtpHamtError<E>>
-where
-    F: FnMut(&K, &V) -> Result<(K, V), E>,
-{
-    let mut rewritten = exact_vec(source.len(), "HAMT topology rewrite children")?;
-    for child in source {
-        rewritten.push(match child {
-            Child::Entry(entry) => Child::Entry(rewrite_hamt_entry(entry, memo, transform)?),
-            Child::Node(node) => Child::Node(rewrite_hamt_bitmap(node, memo, transform)?),
-            Child::Collision(collision) => {
-                Child::Collision(rewrite_hamt_collision(collision, memo, transform)?)
-            }
-        });
-    }
-    Ok(rewritten.into_boxed_slice())
-}
-
-fn rewrite_hamt_bitmap<K, V, E, F>(
-    source: &Arc<BitmapNode<K, V>>,
-    memo: &mut OtpHamtTopologyRewriteMemo<K, V>,
-    transform: &mut F,
-) -> Result<Arc<BitmapNode<K, V>>, OtpHamtError<E>>
-where
-    F: FnMut(&K, &V) -> Result<(K, V), E>,
-{
-    let identity = source.children.as_ptr().addr();
-    if let Some(rewritten) = memo.bitmaps.get(&identity) {
-        return Ok(Arc::clone(rewritten));
-    }
-    let rewritten = Arc::new(BitmapNode {
-        bitmap: source.bitmap,
-        children: rewrite_hamt_children(&source.children, memo, transform)?,
-    });
-    memo.bitmaps
-        .try_reserve(1)
-        .map_err(storage("HAMT topology rewrite bitmap memo"))?;
-    memo.bitmaps.insert(identity, Arc::clone(&rewritten));
-    Ok(rewritten)
-}
-
-fn rewrite_hamt_collision<K, V, E, F>(
-    source: &Arc<CollisionNode<K, V>>,
-    memo: &mut OtpHamtTopologyRewriteMemo<K, V>,
-    transform: &mut F,
-) -> Result<Arc<CollisionNode<K, V>>, OtpHamtError<E>>
-where
-    F: FnMut(&K, &V) -> Result<(K, V), E>,
-{
-    let identity = Arc::as_ptr(source).addr();
-    if let Some(rewritten) = memo.collisions.get(&identity) {
-        return Ok(Arc::clone(rewritten));
-    }
-    validate_collision_sequence(&source.entries, source.hash).map_err(OtpHamtError::Invariant)?;
-    memo.collisions
-        .try_reserve(1)
-        .map_err(storage("HAMT topology rewrite collision memo"))?;
-    let root = rewrite_hamt_collision_sequence(&source.entries.root, memo, transform)?;
-    let rewritten = Arc::new(CollisionNode {
-        hash: source.hash,
-        entries: CollisionSequence {
-            len: source.entries.len,
-            root,
-        },
-    });
-    memo.collisions.insert(identity, Arc::clone(&rewritten));
-    Ok(rewritten)
-}
-
-fn rewrite_hamt_collision_sequence<K, V, E, F>(
-    source: &Arc<CollisionSequenceNode<K, V>>,
-    memo: &mut OtpHamtTopologyRewriteMemo<K, V>,
-    transform: &mut F,
-) -> Result<Arc<CollisionSequenceNode<K, V>>, OtpHamtError<E>>
-where
-    F: FnMut(&K, &V) -> Result<(K, V), E>,
-{
-    let identity = Arc::as_ptr(source).addr();
-    let retained = match source.as_ref() {
-        CollisionSequenceNode::Leaf { .. } => memo.collision_leaves.get(&identity),
-        CollisionSequenceNode::Branch { .. } => memo.collision_branches.get(&identity),
-    };
-    if let Some(rewritten) = retained {
-        return Ok(Arc::clone(rewritten));
-    }
-    match source.as_ref() {
-        CollisionSequenceNode::Leaf { entries } => {
-            memo.collision_leaves
-                .try_reserve(1)
-                .map_err(storage("HAMT topology rewrite collision-leaf memo"))?;
-            let mut rewritten = exact_vec(entries.len(), "HAMT topology rewrite collision leaf")?;
-            for entry in entries {
-                rewritten.push(rewrite_hamt_entry(entry, memo, transform)?);
-            }
-            let rewritten = Arc::new(CollisionSequenceNode::Leaf {
-                entries: rewritten.into_boxed_slice(),
-            });
-            memo.collision_leaves
-                .insert(identity, Arc::clone(&rewritten));
-            Ok(rewritten)
-        }
-        CollisionSequenceNode::Branch {
-            len,
-            height,
-            children,
-        } => {
-            let mut rewritten =
-                exact_vec(children.len(), "HAMT topology rewrite collision branch")?;
-            for child in children {
-                rewritten.push(rewrite_hamt_collision_sequence(child, memo, transform)?);
-            }
-            let rewritten = Arc::new(CollisionSequenceNode::Branch {
-                len: *len,
-                height: *height,
-                children: rewritten.into_boxed_slice(),
-            });
-            memo.collision_branches
-                .try_reserve(1)
-                .map_err(storage("HAMT topology rewrite collision-branch memo"))?;
-            memo.collision_branches
-                .insert(identity, Arc::clone(&rewritten));
-            Ok(rewritten)
-        }
-    }
-}
-
-fn rewrite_hamt_entry<K, V, E, F>(
-    source: &Arc<Entry<K, V>>,
-    memo: &mut OtpHamtTopologyRewriteMemo<K, V>,
-    transform: &mut F,
-) -> Result<Arc<Entry<K, V>>, OtpHamtError<E>>
-where
-    F: FnMut(&K, &V) -> Result<(K, V), E>,
-{
-    let identity = Arc::as_ptr(source).addr();
-    if let Some(rewritten) = memo.entries.get(&identity) {
-        return Ok(Arc::clone(rewritten));
-    }
-    memo.entries
-        .try_reserve(1)
-        .map_err(storage("HAMT topology rewrite entry memo"))?;
-    let (key, value) = transform(source.key(), source.value()).map_err(OtpHamtError::Semantic)?;
-    let rewritten = Arc::new(Entry {
-        hash: source.hash,
-        key,
-        value,
-    });
-    memo.entries.insert(identity, Arc::clone(&rewritten));
-    Ok(rewritten)
 }
 
 enum OtpHamtConsumingItem<K, V> {
