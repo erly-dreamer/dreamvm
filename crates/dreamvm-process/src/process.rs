@@ -5567,6 +5567,8 @@ pub struct Process {
     /// A private admission has none until its physical seat is committed.
     generation_claim: Option<crate::ResidentGenerationClaim>,
 
+    mailbox_mode: ProcessMailboxMode,
+
     // The monitor/link cluster (`links`, `priority_links`, `monitors_out`,
     // `priority_monitors_out`, `alias_monitors_out`, `monitors_in`,
     // `name_monitors_in`) plus the suspend / busy_dist_port /
@@ -5779,6 +5781,11 @@ pub struct Process {
     // `ProcessRareState`; reach it via [`Process::rare_mut`] /
     // [`Process::rare_opt`].
     pub(crate) rare: Option<ProcessRareStateBox>,
+}
+
+enum ProcessMailboxMode {
+    Private(bool),
+    Published(crate::live_set::MailboxModeCell),
 }
 
 /// One private process admission before its physical owner seat publishes.
@@ -6149,6 +6156,21 @@ impl PreparedResidentSeqTraceExit {
 }
 
 impl Process {
+    pub(crate) fn bind_private_mailbox_mode(&mut self, reservation: &crate::FreshPidReservation) {
+        let ProcessMailboxMode::Private(off_heap) = self.mailbox_mode else {
+            panic!("a fresh process retains its private mailbox mode");
+        };
+        self.mailbox_mode = ProcessMailboxMode::Published(reservation.mailbox_mode_cell(off_heap));
+    }
+
+    /// The mode requested by the process, including during conversion.
+    #[must_use]
+    pub fn message_queue_data_off_heap(&self) -> bool {
+        match &self.mailbox_mode {
+            ProcessMailboxMode::Private(value) => *value,
+            ProcessMailboxMode::Published(cell) => cell.requested_off_heap(),
+        }
+    }
     /// Return the explicit one-based scheduler binding, if any.
     ///
     /// Ordinary placement never creates a binding. A bound process may
@@ -9417,6 +9439,7 @@ impl Process {
 
                 arrival_owner: None,
                 generation_claim: None,
+                mailbox_mode: ProcessMailboxMode::Private(message_queue_data_off_heap),
                 unlink_id_counter: AtomicU64::new(1),
                 flags: ProcessFlags {
                     min_heap_size: initial_heap,
@@ -14766,6 +14789,7 @@ pub struct ProcessOwnerTransfer {
     inbox: Inbox,
     arrival_owner: Option<crate::ArrivalOwnerClaim>,
     generation_claim: Option<crate::ResidentGenerationClaim>,
+    mailbox_mode: ProcessMailboxMode,
     unlink_id_counter: AtomicU64,
     flags: ProcessFlags,
     status: ProcessStatus,
@@ -14826,6 +14850,7 @@ impl Process {
             inbox,
             arrival_owner,
             generation_claim,
+            mailbox_mode,
             unlink_id_counter,
             flags,
             status,
@@ -14861,6 +14886,7 @@ impl Process {
                 inbox,
                 arrival_owner,
                 generation_claim,
+                mailbox_mode,
                 unlink_id_counter,
                 flags,
                 status,
@@ -14954,6 +14980,7 @@ impl ProcessOwnerTransfer {
             inbox,
             arrival_owner,
             generation_claim,
+            mailbox_mode,
             unlink_id_counter,
             flags,
             status,
@@ -14985,6 +15012,7 @@ impl ProcessOwnerTransfer {
             inbox,
             arrival_owner,
             generation_claim,
+            mailbox_mode,
             unlink_id_counter,
             flags,
             status,

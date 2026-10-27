@@ -10604,6 +10604,7 @@ impl ProcessState {
         let generation = reservation
             .prepare_publication(route, PublicationPhase::Active)
             .map_err(|_| SpawnLimitError)?;
+        stored_process_mut(&mut process).bind_private_mailbox_mode(&reservation);
         let directory = reservation.directory_handle();
         Ok(ReservedProcess {
             process,
@@ -10714,6 +10715,7 @@ impl ProcessState {
             Ok(generation) => generation,
             Err(_) => return Err((SpawnLimitError, reservation)),
         };
+        stored_process_mut(&mut process).bind_private_mailbox_mode(&reservation);
         let directory = reservation.directory_handle();
 
         Ok(ReservedProcess {
@@ -15590,7 +15592,7 @@ impl ProcessTable {
 
     fn install_reserved_process_inner(
         &mut self,
-        process: StoredProcess,
+        mut process: StoredProcess,
         mut reservation: FreshPidReservation,
     ) {
         let pid = stored_process(&process).pid.clone();
@@ -15613,6 +15615,7 @@ impl ProcessTable {
             .unwrap_or_else(|error| {
                 panic!("a reserved process requires a fresh publication slot: {error:?}")
             });
+        stored_process_mut(&mut process).bind_private_mailbox_mode(&reservation);
         if !stored_process(&process).pending_work_limits().is_empty() {
             self.pending_work_limited_processes.insert(key);
         }

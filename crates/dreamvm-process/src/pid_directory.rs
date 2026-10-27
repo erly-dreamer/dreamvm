@@ -1806,6 +1806,13 @@ impl FreshPidReservation {
             .map(PreparedProcessPublication::generation)
     }
 
+    pub(crate) fn mailbox_mode_cell(&self, off_heap: bool) -> crate::live_set::MailboxModeCell {
+        self.publication
+            .as_ref()
+            .expect("a fresh PID reservation owns its publication")
+            .mailbox_mode_cell(off_heap)
+    }
+
     /// Attempt the prepared directory publication without consuming rollback
     /// authority on failure.
     ///

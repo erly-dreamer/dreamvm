@@ -14,7 +14,7 @@
 //! update; callers must not use this boolean as a synchronization barrier.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard, Weak};
 
 use dreamvm_term::{Pid, VmIdentityDomain};
@@ -367,10 +367,30 @@ struct ArrivalCell {
     generation: DirectoryGeneration,
     key: LocalLivePidKey,
     owner: Weak<ProcessPublication>,
+    mailbox_mode: AtomicU8,
 
     /// Installed lazily by the first selected cross-owner arrival.
     ingress: OnceLock<Arc<ArrivalIngress>>,
     state: RwLock<ArrivalState>,
+}
+
+/// Passive mode access to the same cell as the process publication.
+/// It carries no route or lifecycle authority.
+#[derive(Clone)]
+pub(crate) struct MailboxModeCell(Arc<ArrivalCell>);
+
+impl MailboxModeCell {
+    pub(crate) fn requested_off_heap(&self) -> bool {
+        matches!(self.0.mailbox_mode.load(Ordering::Acquire), 1 | 3)
+    }
+
+    pub(crate) fn effective_off_heap(&self) -> bool {
+        self.0.mailbox_mode.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn converting(&self) -> bool {
+        self.0.mailbox_mode.load(Ordering::Acquire) >= 2
+    }
 }
 
 impl ArrivalCell {
@@ -663,6 +683,7 @@ impl ProcessPublication {
             generation,
             key,
             owner: Arc::downgrade(self),
+            mailbox_mode: AtomicU8::new(0),
 
             ingress: OnceLock::new(),
             state: RwLock::new(ArrivalState::reserved()),
@@ -2110,6 +2131,10 @@ impl PreparedPendingSpawnActivation<'_> {
 }
 
 impl PreparedProcessPublication {
+    pub(crate) fn mailbox_mode_cell(&self, off_heap: bool) -> MailboxModeCell {
+        self.cell.mailbox_mode.store(u8::from(off_heap), Ordering::Release);
+        MailboxModeCell(Arc::clone(&self.cell))
+    }
     pub(crate) fn generation(&self) -> DirectoryGeneration {
         self.cell.generation
     }
