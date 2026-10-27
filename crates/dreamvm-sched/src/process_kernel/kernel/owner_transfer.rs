@@ -619,10 +619,23 @@ impl ProcessKernel {
         let Some(mut home) = self.migration_home.take() else {
             return;
         };
+        self.service_migration_home(&mut home, allow_new_withdrawal, halt);
+        self.migration_home = Some(home);
+    }
+
+    // Keep the transfer frame out of the ordinary path without a migration home.
+    #[cfg(feature = "beam")]
+    #[inline(never)]
+    fn service_migration_home(
+        &mut self,
+        home: &mut crate::offline_evacuation::MigrationHome,
+        allow_new_withdrawal: bool,
+        halt: &crate::environment::SharedHaltCell,
+    ) {
         for _ in 0..4 {
-            let progressed = self.drain_offline_migration_lane(&mut home)
-                | self.advance_offline_target_transfer(&mut home)
-                | self.advance_offline_source_transfer(&mut home);
+            let progressed = self.drain_offline_migration_lane(home)
+                | self.advance_offline_target_transfer(home)
+                | self.advance_offline_source_transfer(home);
             if !progressed {
                 break;
             }
@@ -645,7 +658,7 @@ impl ProcessKernel {
             match self.residents.binding_migration_destination(&pid) {
                 Ok(Some(destination)) => {
                     let retry = self
-                        .begin_resident_owner_transfer(&mut home, pid.clone(), destination, halt)
+                        .begin_resident_owner_transfer(home, pid.clone(), destination, halt)
                         .is_err();
                     // A pre-withdrawal refusal leaves no source custody. Its
                     // reserved FIFO slot retains the original nomination.
@@ -663,7 +676,7 @@ impl ProcessKernel {
             && home.source.is_none()
             && let Ok(Some(pid)) = self.residents.migration_candidate()
         {
-            let _ = self.begin_resident_owner_transfer(&mut home, pid, 0, halt);
+            let _ = self.begin_resident_owner_transfer(home, pid, 0, halt);
         }
         if !home.has_pending_custody()
             && let Some(transitions) = self.online_transitions.clone()
@@ -675,7 +688,6 @@ impl ProcessKernel {
                 let _ = transitions.acknowledge_home(home.home, request);
             }
         }
-        self.migration_home = Some(home);
     }
 
     #[cfg(feature = "beam")]
