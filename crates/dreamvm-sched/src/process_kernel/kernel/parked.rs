@@ -2121,7 +2121,7 @@ impl ProcessKernel {
             }
             lease
                 .restore_origin()
-                .expect("taskless GC initialization restores the original owner");
+                .expect("Rust host GC initialization restores the original owner");
             let _ = state;
             if !self.has_pending_gc_purpose(pid) {
                 return Ok(());
@@ -2203,7 +2203,7 @@ impl ProcessKernel {
                 .body_mut()
                 .pending_gc
                 .take()
-                .expect("taskless GC retains its resident seat");
+                .expect("Rust host GC retains its resident seat");
             let term_lease = state.term_domain_lease();
             let advance = |process: &mut dreamvm_process::Process,
                            mut heap: dreamvm_gc::ProcessTermScope<'_>,
@@ -2211,7 +2211,10 @@ impl ProcessKernel {
                 let Some(PendingGc::SystemTask(pending)) = seat[0].as_mut() else {
                     return false;
                 };
-                let phase = pending.phase.take().expect("taskless GC retains its phase");
+                let phase = pending
+                    .phase
+                    .take()
+                    .expect("Rust host GC retains its phase");
                 let admission = match phase {
                     Phase::Start(request) => dreamvm_gc::ProcessRegionCollectionAdmission::Prepare(request),
                     Phase::Admission(admission) => admission,
@@ -2338,7 +2341,7 @@ impl ProcessKernel {
             lease.body_mut().pending_gc = Some(seat);
             lease
                 .restore_origin()
-                .expect("taskless GC restores its original resident");
+                .expect("Rust host GC restores its original resident");
             if !matches!(advanced, Ok(true)) {
                 return Err(SelectedSystemTaskService::Retry);
             }
