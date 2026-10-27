@@ -1096,7 +1096,14 @@ impl RegionSetOwner {
                     heads.push(head);
                 }
             }
-            PreparedResidentScalarSnapshotSource::Direct { cursor, role } => {
+            PreparedResidentScalarSnapshotSource::Direct {
+                cursor,
+                role,
+                publication,
+            } => {
+                if !identity.same_publication(publication) {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
                 let source = LiveRegionSemanticSource::new(self, map)
                     .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                 let SemanticValue::Object(object) = source

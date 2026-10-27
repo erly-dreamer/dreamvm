@@ -5374,6 +5374,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 source: PreparedResidentScalarSnapshotSource::Direct {
                     cursor: snapshot.cursor.clone(),
                     role,
+                    publication: self
+                        .resident_publication
+                        .as_ref()
+                        .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?
+                        .clone(),
                 },
                 limit: limit.min(snapshot.pair_count - position),
             }));

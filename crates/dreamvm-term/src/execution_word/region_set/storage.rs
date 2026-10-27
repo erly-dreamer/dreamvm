@@ -5330,6 +5330,7 @@ enum PreparedResidentScalarSnapshotSource {
     Direct {
         cursor: DirectHamtPairCursor,
         role: RegionSetPersistentMapSnapshotRole,
+        publication: RegionRootScanIdentity,
     },
 }
 
