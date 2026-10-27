@@ -269,6 +269,16 @@ main() ->
                 maps:get({key, [1, 2]}, maps:merge(EqualLeft, EqualRight))}]),
     io:format("merge_missing-> ~p~n",
               [erts_debug:same(maps:merge(MissingLeft, SubsetRight), SubsetRight)]),
+    DeepKey1 = lists:seq(1, 1000),
+    DeepKey2 = lists:reverse(lists:reverse(DeepKey1)),
+    DeepLeft = maps:from_list([{DeepKey1, left}]),
+    DeepRight = maps:from_list([{DeepKey2, right}]),
+    io:format("merge_deep   -> ~p~n",
+              [{erts_debug:same(maps:merge(DeepLeft, DeepRight), DeepRight),
+                maps:get(DeepKey1, maps:merge(DeepLeft, DeepRight))}]),
+    io:format("merge_badpair-> ~p~n",
+              [try maps:merge(id(first_bad), id(second_bad)) of _ -> no_raise
+               catch error:R0 -> R0 end]),
     %% Merging DISTINCT maps must still produce a new map with both keys.
     %% Canonicalised: a flatmap's own key order is an internal artifact of the
     %% atom table, so the RENDERED map is not a comparable value. See the
