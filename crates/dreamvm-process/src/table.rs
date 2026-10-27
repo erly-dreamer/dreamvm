@@ -3452,7 +3452,9 @@ impl PreparedResidentSignalDelivery {
     #[doc(hidden)]
     pub fn selected_send_copy_shape(&self) -> (Option<&DreamRef>, bool) {
         match &self.batch {
-            PreparedResidentDeliveryBatch::Message(batch) => (None, batch.selected_send_message().selected_send_priority()),
+            PreparedResidentDeliveryBatch::Message(batch) => {
+                (None, batch.selected_send_message().selected_send_priority())
+            }
             PreparedResidentDeliveryBatch::Signal(batch) => {
                 let (alias, priority) = batch.selected_send_recipe().selected_send_alias_shape();
                 (Some(alias), priority)

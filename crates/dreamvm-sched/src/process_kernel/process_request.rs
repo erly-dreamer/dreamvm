@@ -1102,9 +1102,11 @@ impl ProcessKernel {
                     .take_selected_send()
                     .expect("same exact send head");
                 if let Some(detach) = pending.detach_request() {
-                    let session = self.with_resident_mut(caller, |process| {
-                        process.take_resident_send_source_detach(detach).ok()
-                    }).flatten();
+                    let session = self
+                        .with_resident_mut(caller, |process| {
+                            process.take_resident_send_source_detach(detach).ok()
+                        })
+                        .flatten();
                     if let Some(session) = session
                         && let Some(incident) = retire_selected_send_values(session)
                     {

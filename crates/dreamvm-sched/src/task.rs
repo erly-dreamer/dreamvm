@@ -1245,9 +1245,14 @@ pub(crate) struct SelectedSendTraceEventDisposition {
 }
 
 impl PendingResidentSend {
-    pub(crate) fn rust_host_detach_request(&self) -> Option<dreamvm_process::ResidentSendSourceDetachRequest> {
+    pub(crate) fn rust_host_detach_request(
+        &self,
+    ) -> Option<dreamvm_process::ResidentSendSourceDetachRequest> {
         match self {
-            Self::Prepared { completion: PendingResidentSendCompletion::RustHost(request, ..), .. } => *request,
+            Self::Prepared {
+                completion: PendingResidentSendCompletion::RustHost(request, ..),
+                ..
+            } => *request,
             Self::SourcesPrepared { preflight, .. } => match &preflight.completion {
                 PendingResidentSendCompletion::RustHost(request, ..) => *request,
                 _ => None,
@@ -1805,7 +1810,11 @@ pub(crate) enum PendingResidentSendCompletion {
     NativeRequest {
         reference: dreamvm_term::Ref,
     },
-    RustHost(Option<dreamvm_process::ResidentSendSourceDetachRequest>, Option<crate::host_attachment::HostPanic>, Option<u32>),
+    RustHost(
+        Option<dreamvm_process::ResidentSendSourceDetachRequest>,
+        Option<crate::host_attachment::HostPanic>,
+        Option<u32>,
+    ),
     RustlerNif {
         reply: PendingRustlerNifReply,
         admitted: bool,
@@ -6698,7 +6707,11 @@ pub(crate) enum PendingResidentSendCompletionFlight {
     NativeRequest {
         reference: dreamvm_term::Ref,
     },
-    RustHost(Option<dreamvm_process::ResidentSendSourceDetachRequest>, Option<crate::host_attachment::HostPanic>, Option<u32>),
+    RustHost(
+        Option<dreamvm_process::ResidentSendSourceDetachRequest>,
+        Option<crate::host_attachment::HostPanic>,
+        Option<u32>,
+    ),
     RustlerNif {
         reply: PendingRustlerNifReply,
         admitted: bool,

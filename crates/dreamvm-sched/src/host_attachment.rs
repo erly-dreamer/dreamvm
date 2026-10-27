@@ -326,8 +326,10 @@ impl PendingSelectedRustHostSend {
                     std::panic::resume_unwind(incident);
                 }
             }
-            Some(PendingSelectedRustHostSendState::Prepared(pending)
-                | PendingSelectedRustHostSendState::Repricing { pending, .. }) => {
+            Some(
+                PendingSelectedRustHostSendState::Prepared(pending)
+                | PendingSelectedRustHostSendState::Repricing { pending, .. },
+            ) => {
                 if let Some(incident) = pending.retire_with_incident() {
                     std::panic::resume_unwind(incident);
                 }
@@ -353,8 +355,10 @@ impl Drop for PendingSelectedRustHostSend {
                     std::panic::resume_unwind(incident);
                 }
             }
-            Some(PendingSelectedRustHostSendState::Prepared(pending)
-                | PendingSelectedRustHostSendState::Repricing { pending, .. }) => {
+            Some(
+                PendingSelectedRustHostSendState::Prepared(pending)
+                | PendingSelectedRustHostSendState::Repricing { pending, .. },
+            ) => {
                 if let Some(incident) = pending.retire_with_incident() {
                     std::panic::resume_unwind(incident);
                 }
