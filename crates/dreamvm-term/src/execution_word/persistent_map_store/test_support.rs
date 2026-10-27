@@ -5,7 +5,6 @@ use super::*;
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::execution_word) enum PersistentMapFault {
-    BeforeExternalLeaseObservation,
     BeforeTransitiveCensusReserve {
         ordinal: usize,
     },

@@ -34,7 +34,7 @@ use super::fragment_lifecycle::{
     JoinedFragmentBinarySemanticView, JoinedFragmentExternalIdentitySemantic,
     JoinedFragmentLocalMagicIdentity, JoinedFragmentLocalMagicIdentityRejection,
     JoinedFragmentMagicProjection, JoinedFragmentResourceIdentity, ResidentLiteralArea,
-    RootResolutionRejection, WeakSharedFragmentRoot,
+    RootResolutionRejection,
 };
 use super::persistent_map_store::{PersistentMapStore, PersistentNestedStoreEdge};
 use super::structural_fragment::{FragmentBackingV1, ResolvedFragmentRoot};
@@ -356,25 +356,9 @@ pub(super) struct PersistentFragmentSemanticEdge {
     owner: SharedFragmentRoot,
 }
 
-/// Nonowning Fragment binding retained by one immutable semantic plan.
-///
-/// The token keeps only the backing and root-domain allocation control blocks
-/// alive. It never retains the backing payload, roots, manifest leases, or retirement
-/// authority. Upgrade is purpose-bound and yields one call-local semantic
-/// edge after the lifecycle owner revalidates the exact backing generation.
-pub(super) struct PersistentFragmentSemanticWeakEdge {
-    owner: WeakSharedFragmentRoot,
-}
-
 impl PersistentFragmentSemanticEdge {
     fn new(owner: SharedFragmentRoot) -> Self {
         Self { owner }
-    }
-
-    pub(super) fn downgrade_for_plan(&self) -> PersistentFragmentSemanticWeakEdge {
-        PersistentFragmentSemanticWeakEdge {
-            owner: self.owner.downgrade_for_semantic_plan(),
-        }
     }
 
     pub(super) fn identity(&self) -> super::UniqueFragmentIdentity {
@@ -483,22 +467,6 @@ impl PersistentFragmentSemanticEdge {
         resolved: ResolvedFragmentRoot,
     ) -> Result<Option<Arc<PersistentMapStore>>, FragmentBuildRejection> {
         self.owner.clone_persistent_map_for_portable(resolved)
-    }
-}
-
-impl PersistentFragmentSemanticWeakEdge {
-    pub(super) fn retained_control_blocks(&self) -> usize {
-        self.owner.retained_control_blocks()
-    }
-}
-
-impl PersistentFragmentSemanticWeakEdge {
-    pub(super) fn identity(&self) -> super::UniqueFragmentIdentity {
-        self.owner.identity()
-    }
-
-    pub(super) fn matches_semantic_owner(&self, owner: &PersistentFragmentSemanticEdge) -> bool {
-        self.owner.matches_semantic_owner(&owner.owner)
     }
 }
 
