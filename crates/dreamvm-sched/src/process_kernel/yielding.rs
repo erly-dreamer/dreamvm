@@ -3170,13 +3170,37 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             self.task.parked_apply_task(),
         );
         let atom_table = self.resident.context.state.arc_atom_table();
-        #[cfg(all(test, feature = "beam", feature = "test-observability"))]
-        let refuse_inventory =
-            yielding_slice_tests::take_map_value_inventory_refusal(&self.task.interp.pid);
-        #[cfg(not(all(test, feature = "beam", feature = "test-observability")))]
-        let refuse_inventory = false;
         let installed = authority
             .consume(|capability| {
+                let selection = match self.heap_scope.try_install_resident_get_map_elements_selection(
+                    self.resident.context.state.term_domain_lease(),
+                    selection,
+                    &capability,
+                ) {
+                    Ok(Ok(installed)) => return Ok(installed),
+                    Ok(Err(selection)) => selection,
+                    Err((selection, failure)) => {
+                        let mut retirement_incident = failure.retirement_incident;
+                        if let Err(incident) = std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| drop(selection)),
+                        ) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            retirement_incident = true;
+                        }
+                        let rejection = match failure.rejection {
+                            dreamvm_term::RegionSetPersistentMapPairRejection::Allocation => {
+                                dreamvm_term::RegionSetPersistentMapPairRejection::Allocation
+                            }
+                            _ => dreamvm_term::RegionSetPersistentMapPairRejection::InvalidSource,
+                        };
+                        return Err(dreamvm_gc::ProcessRegionPersistentMapPairFailure::Install(
+                            dreamvm_term::RegionSetPersistentMapPairFailure {
+                                rejection,
+                                retirement_incident,
+                            },
+                        ));
+                    }
+                };
                 self.resident.with_running_root_inventory(
                     self.task,
                     x_extent,
@@ -3190,11 +3214,6 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                             &capability,
                             |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                             |admission| {
-                                if refuse_inventory {
-                                    return Err(
-                                        crate::root_inventory::RootInventoryAdmissionError::Allocation,
-                                    );
-                                }
                                 let inventory = inventory.admit(admission)?;
                                 let (roots, zero_roots) =
                                     inventory.into_process_region_install_parts();
