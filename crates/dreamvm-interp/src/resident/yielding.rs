@@ -4529,6 +4529,36 @@ impl ProcessImpl {
         }
     }
 
+    /// Retain the original key tuple of a checked Flat map in a slab slot.
+    #[doc(hidden)]
+    pub fn retain_resident_yielding_flat_map_keys(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        map: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<dreamvm_error::YieldingRootId>, dreamvm_error::YieldingResumeFailure> {
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let output = wrapper.roots.retain(map)?;
+        let map_word = wrapper.roots.word(map)?;
+        let projected = {
+            let output_slot = wrapper.roots.word_mut(output)?;
+            scope.project_flat_map_keys_into(map_word, output_slot)
+        };
+        match projected {
+            Ok(true) => Ok(Some(output)),
+            Ok(false) => {
+                wrapper.roots.release(output)?;
+                Ok(None)
+            }
+            Err(_) => {
+                wrapper.roots.release(output)?;
+                Err(dreamvm_error::YieldingResumeFailure::Projection)
+            }
+        }
+    }
+
     /// Retain another slab slot containing one current resident value.
     #[doc(hidden)]
     pub fn retain_resident_yielding_root(

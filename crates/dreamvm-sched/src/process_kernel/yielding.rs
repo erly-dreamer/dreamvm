@@ -3251,6 +3251,15 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         Ok(Step::Found)
     }
 
+    fn retain_flat_map_keys(
+        &mut self,
+        map: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<dreamvm_error::YieldingRootId>, dreamvm_error::YieldingResumeFailure> {
+        self.task
+            .interp
+            .retain_resident_yielding_flat_map_keys(self.heap_scope, map)
+    }
+
     fn select_map_iteration_run(
         &mut self,
         map: dreamvm_error::YieldingRootId,
