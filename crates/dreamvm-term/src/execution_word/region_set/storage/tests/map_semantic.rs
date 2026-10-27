@@ -2412,28 +2412,16 @@ fn operand_local_map_membership_is_bounded_exact_and_storage_independent() {
     );
     flat_owner.close();
 
-    let pairs = (0..40)
-        .map(|value| (persistent_small(value), persistent_small(value * 10)))
-        .collect();
-    let store =
-        Arc::new(PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap());
-    let hamt_owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: Box::new([]),
-            hamt_descriptors: vec![hamt_descriptor_for_store(&store, 0)].into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
+    let pairs = (0..40).map(|value| (value, value * 10)).collect::<Vec<_>>();
+    let mut hamt_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut map_roots = Vec::new();
+    let map_index = append_canonical_direct_map(&mut hamt_owner, &domain, &mut map_roots, &pairs);
     let activated_last = activate(&domain, &EtfTerm::SmallInteger(39), 3);
     let activated_missing = activate(&domain, &EtfTerm::SmallInteger(99), 4);
-    let (found, found_work) = finish_resident_map(&hamt_owner, external_word(1), &activated_last);
+    let (found, found_work) = finish_resident_map(&hamt_owner, map_roots[map_index], &activated_last);
     assert!(found);
     let (missing, missing_work) =
-        finish_resident_map(&hamt_owner, external_word(1), &activated_missing);
+        finish_resident_map(&hamt_owner, map_roots[map_index], &activated_missing);
     assert!(!missing);
     assert!(
         found_work <= 40 * 8,
