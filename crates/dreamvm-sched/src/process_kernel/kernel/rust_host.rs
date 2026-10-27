@@ -3918,7 +3918,6 @@ impl ProcessKernel {
                             Ok::<_, NativeSelectedRootAdmissionFailure>((roots, refresh, None))
                         },
                     );
-                    drop(zero_roots);
                     match outcome {
                         Err((admission, failure)) => match failure {
                             dreamvm_gc::ProcessRegionCollectionFailure::Collection(
