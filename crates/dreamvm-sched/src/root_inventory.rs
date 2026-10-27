@@ -3176,9 +3176,9 @@ fn drive_deferred_message_slice(
                 _ => unreachable!(),
             };
             let mut messages = [heap_scope.nil(); 2];
-            let selected_fragment = owned_builder.as_ref()
-                .is_some_and(|builder| builder.accepted_fragment_mode().is_some());
-            let (fragment_words, fragment_span, _literal_area_admissions) = if selected_fragment {
+            let selected_cohort = owned_builder.as_ref()
+                .is_some_and(|builder| builder.has_selected_cohort());
+            let (fragment_words, fragment_span, _literal_area_admissions) = if selected_cohort {
                 let fragment_words = built.fragment_words();
                 let (cohort, span) = built.into_cohort_and_fragment_span()
                     .unwrap_or_else(|_| panic!("a selected send retains its output cohort"));

@@ -4366,6 +4366,13 @@ impl DeferredMessageEntry {
             .map(crate::inbox::SelectedMessagePlacement::mode)
     }
 
+    /// Whether the selected builder returns a payload/label cohort.
+    /// Cohort layout also applies when ordinary on-heap fitting is allowed.
+    #[doc(hidden)]
+    pub fn has_selected_cohort(&self) -> bool {
+        self.accepted_placement.is_some()
+    }
+
     fn prepare_selected(
         &self,
     ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {

@@ -9960,8 +9960,8 @@ fn taskless_drain_ignores_a_link_exit_from_a_peer_being_unlinked() {
 
 #[cfg(feature = "beam")]
 #[test]
-fn selected_deferred_message_retains_original_fragment_placement() {
-    for compound in [false, true] {
+fn selected_deferred_message_retains_mode_and_placement() {
+    for (compound, force_fragment) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut kernel = claimed_kernel();
         let pid = kernel.spawn_resident(SpawnOpts::default());
         let plan = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -9998,6 +9998,7 @@ fn selected_deferred_message_retains_original_fragment_placement() {
                 dreamvm_process::commit_selected_resident_message_delivery_with(
                     owner,
                     delivery,
+                    force_fragment,
                     || Some(()),
                     &mut accepted,
                 ),
@@ -10032,7 +10033,7 @@ fn selected_deferred_message_retains_original_fragment_placement() {
                 assert_eq!(process.inbox.message_len(), 1);
                 assert_eq!(
                     process.inbox.literal_area_fragment_span_counts().0,
-                    usize::from(compound)
+                    usize::from(compound && force_fragment)
                 );
             })
             .unwrap();
