@@ -10,14 +10,20 @@ and settings. Current pinned OTP separately owns semantic correctness.
 
 ## Latest focused comparison
 
-The [ETF frame admission comparison](runs/runtime-cost-refresh-2026-10-27.md#focused-etf-frame-admission)
+The [joined ETF list traversal comparison](runs/runtime-cost-refresh-2026-10-27.md#focused-etf-list-traversal)
 measures a later product than the complete screen below. The original ETF row
-uses 9.335% less whole-child CPU and 2.709% fewer instructions than its matched
-parent. A separate historical comparison still costs 7.118x CPU and 8.517x
-instructions against the reconstructed pre-C1/C3 product. Ordinary Flat,
-ordinary HAMT and deterministic Flat controls improve with disjoint CPU ranges;
-empty and deterministic HAMT ranges overlap. Command peak RSS is not density,
-and this one historical row does not refresh the complete basket.
+uses 11.515% less whole-child CPU and 15.859% fewer instructions than its
+matched frame-admission parent. Byte-list controls at 65,535 and 65,536 cells
+also improve with disjoint CPU ranges, but include construction, a round trip
+and repeated CRC checks. A separate historical comparison still costs 6.307x
+CPU and 7.166x instructions against the reconstructed pre-C1/C3 product.
+Command peak RSS is not density, and this one historical row does not refresh
+the complete basket.
+
+The preceding [ETF frame admission comparison](runs/runtime-cost-refresh-2026-10-27.md#focused-etf-frame-admission)
+qualifies its own frozen products. Ordinary Flat, ordinary HAMT and
+deterministic Flat map controls improve with disjoint CPU ranges; empty and
+deterministic HAMT ranges overlap.
 
 The preceding [Young-only collection control](runs/young-only-collection-2026-10-27.md)
 compares the published collector with its preceding ordinary release. For 256

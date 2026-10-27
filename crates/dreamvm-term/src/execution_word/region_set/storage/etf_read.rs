@@ -527,11 +527,13 @@ impl RegionSetTermReadLoan<'_> {
 
     /// Read both cons children and optionally classify the head as a byte.
     ///
-    /// Returns `None` for a non-cons source. The inert children remain bound
-    /// to this reader's original fenced owner.
+    /// Returns `None` for a non-cons source without classifying that other
+    /// family. The caller must still qualify a terminal list tail. The inert
+    /// children remain bound to this reader's original fenced owner.
     ///
     /// # Errors
-    /// Rejects malformed source or child storage.
+    /// Rejects malformed cons geometry or child words. Byte classification
+    /// also validates the head's term family.
     #[doc(hidden)]
     #[allow(
         clippy::type_complexity,

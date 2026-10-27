@@ -209,3 +209,82 @@ taskset -c "$CONTROL_CPU" python3 scripts/perf-fixed-compare.py \
   run "$WORKDIR/etf_map_admission_control.beam" etf_map_admission_control:run/3 \
   8 20000 '[]' --pa "$WORKDIR"
 ```
+
+
+## Focused ETF list traversal
+
+A subsequent focused product reads both children of each list cell through one
+qualified owner loan. Byte eligibility, list termination, reductions and wire
+format retain their existing contracts. This comparison uses the frame-admission
+candidate above as parent and does not refresh the seventeen-row screen.
+
+The candidate is DREAM `7209259bfc2c0689a44d6a96f061436df2873e46`, with
+ordinary CLI SHA-256
+`3aee21b20bdf5be9e89120fb6fa3b4eb1073499dfccd889c665a487b3e97a3d3`.
+The products use the same erly, pinned toolchain, embedded runtimes and release
+build class. Each row uses the same comparator and controls described above:
+symmetric warmups, seven A/A and seven alternating A/B pairs, complete
+pinned-OTP stdout and 100% counter coverage. CPU includes the whole child;
+instructions include the common wrapper. Ranges are observed minima/maxima.
+
+| Workload | Parent CPU ms (range) | Candidate CPU ms (range) | CPU change | Instruction change |
+| --- | ---: | ---: | ---: | ---: |
+| Original `subsys_etf:run(500)` | 5,116.657 (5,102.091-5,124.466) | 4,527.460 (4,524.752-4,533.229) | -11.515% | -15.859% |
+| Byte list, 65,535 cells, 20 rounds | 726.554 (721.443-731.280) | 393.843 (391.186-401.891) | -45.793% | -46.474% |
+| Byte list, 65,536 cells, 20 rounds | 947.957 (944.137-960.479) | 584.316 (581.776-587.894) | -38.360% | -42.653% |
+
+Each CPU range is disjoint in the improving direction. The original ETF A/A
+CPU median difference is +0.059%; the byte controls are +0.057% and -0.491%.
+The byte controls include list construction, a first round trip and twenty
+encodings with CRC checks. They are whole-child workloads, not isolated BIF
+latency. Command peak RSS is not process density.
+
+A separate matched historical ETF comparison gives 717.049 ms for the
+reconstruction and 4,522.137 ms for this candidate, or 6.307x CPU and 7.166x
+instructions, with disjoint CPU ranges. This is whole-child CPU against the
+reconstructed historical executable, not the original startup-subtracted
+metric or unavailable original binary. It does not establish recovery.
+
+For the byte controls, compile the following source with pinned OTP and use the
+same fixed comparator and quiet-host method above. The source SHA-256 is
+`47426c58779c3efb03d4c34b1ef18a2726d19fa4993b2dff9240fbf645d34293`;
+the measured BEAM SHA-256 is
+`12f5544dc1483c87f7d9781bd48307fb0770d493aa33814faded59b5d0095ce7`.
+A rebuilt BEAM can differ in path-sensitive compiler metadata.
+
+```erlang
+-module(etf_byte_list_control).
+-export([run/2]).
+
+run(Length, Rounds) ->
+    List = lists:duplicate(Length, 42),
+    First = term_to_binary(List),
+    true = binary_to_term(First) =:= List,
+    Expected = erlang:crc32(First),
+    {Done, Valid} = loop(Rounds, List, Expected, 0, true),
+    {Length, byte_size(First), Expected, Done, Valid}.
+
+loop(0, _List, _Expected, Done, Valid) ->
+    {Done, Valid};
+loop(N, List, Expected, Done, Valid) ->
+    Bytes = term_to_binary(List),
+    loop(N - 1, List, Expected, Done + 1,
+         Valid andalso erlang:crc32(Bytes) =:= Expected).
+```
+
+Save it as `$WORKDIR/etf_byte_list_control.erl` and run both lengths with the
+same arguments on each product. For example:
+
+```bash
+oracle_bin="$(mise where erlang)/bin"
+"$oracle_bin/erlc" -o "$WORKDIR" "$WORKDIR/etf_byte_list_control.erl"
+"$oracle_bin/erl" +S 1:1 +sbwt none -noshell -pz "$WORKDIR" \
+  -eval 'io:format("~p~n", [etf_byte_list_control:run(65535,20)]), erlang:halt(0).' \
+  > "$WORKDIR/list.stdout"
+taskset -c "$CONTROL_CPU" python3 scripts/perf-fixed-compare.py \
+  --baseline "$BASELINE" --candidate "$CANDIDATE" --cpu "$MEASURE_CPU" \
+  --reps 7 --timeout 90 --task-cpu wait4-total --peak-rss \
+  --expected-stdout "$WORKDIR/list.stdout" --output "$WORKDIR/list.json" -- \
+  run "$WORKDIR/etf_byte_list_control.beam" etf_byte_list_control:run/2 \
+  65535 20 --pa "$WORKDIR"
+```
