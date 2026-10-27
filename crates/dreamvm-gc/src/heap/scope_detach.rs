@@ -2,6 +2,12 @@
 
 use super::*;
 
+#[path = "selected_owned_send.rs"]
+mod selected_owned_send;
+pub use selected_owned_send::{
+    ProcessSelectedOwnedSendPreparation, ProcessSelectedOwnedSendPreparationTransfer,
+};
+
 #[cfg(test)]
 thread_local! {
     static REJECT_COHORT_CORE_ADMISSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -296,6 +302,10 @@ pub struct ProcessOwnedTermCohortDetachCancellation {
 
 enum ProcessOwnedTermCohortDetachCancellationInner {
     Fragment(dreamvm_term::RegionSetFragmentDetachCancellation),
+    SelectedOwnedSend {
+        detach: dreamvm_term::RegionSetFragmentDetachCancellation,
+        core: Box<[selected_owned_send::ProcessSelectedOwnedSendCore; 1]>,
+    },
     Cohort {
         core: Box<[ProcessOwnedTermCohortDetachCore; 1]>,
         detach: Option<dreamvm_term::RegionSetFragmentDetachCancellation>,
@@ -316,9 +326,36 @@ impl ProcessOwnedTermCohortDetachCancellation {
     /// # Errors
     /// Returns the first panic after the remaining outputs retire.
     pub fn retire(self) -> std::thread::Result<()> {
+        let mut incident = None;
+        let mut record = |result: std::thread::Result<()>| {
+            if let Err(error) = result {
+                if incident.is_none() {
+                    incident = Some(error);
+                } else if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(error)))
+                {
+                    core::mem::forget(payload);
+                }
+            }
+        };
         let (core, detach) = match self.inner {
             ProcessOwnedTermCohortDetachCancellationInner::Fragment(detach) => {
                 return detach.retire();
+            }
+            ProcessOwnedTermCohortDetachCancellationInner::SelectedOwnedSend { detach, core } => {
+                let [selected_owned_send::ProcessSelectedOwnedSendCore { copy, previous }] = *core;
+                record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || {
+                        drop(copy);
+                    },
+                )));
+                record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || {
+                        drop(previous);
+                    },
+                )));
+                record(detach.retire());
+                return incident.map_or(Ok(()), Err);
             }
             ProcessOwnedTermCohortDetachCancellationInner::Cohort { core, detach } => {
                 (core, detach)
@@ -344,19 +381,11 @@ impl ProcessOwnedTermCohortDetachCancellation {
         ] = *core;
         drop(roots);
         drop(compound_roots);
-        drop(selected_copy);
-        let mut incident = None;
-        let mut record = |result: std::thread::Result<()>| {
-            if let Err(error) = result {
-                if incident.is_none() {
-                    incident = Some(error);
-                } else if let Err(payload) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(error)))
-                {
-                    core::mem::forget(payload);
-                }
-            }
-        };
+        record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || {
+                drop(selected_copy);
+            },
+        )));
         for role in roles {
             if let ProcessOwnedTermCohortProjection::Inline(owned) = role {
                 record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(

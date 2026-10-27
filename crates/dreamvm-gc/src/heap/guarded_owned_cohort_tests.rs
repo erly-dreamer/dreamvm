@@ -720,9 +720,96 @@ fn selected_send_invalidated_label_refuses_the_complete_paid_observation() {
     assert_eq!(
         heap.with_term_scope(|mut scope| scope
             .with_term_ref(label, |term| {
-                term.with_tuple_element(0, |child| child.as_small()).unwrap().unwrap()
+                term.with_tuple_element(0, |child| child.as_small())
+                    .unwrap()
+                    .unwrap()
             })
             .unwrap()),
         Some(31)
     );
+}
+
+#[test]
+fn selected_owned_send_preserves_inline_roles_and_transfer_custody() {
+    use dreamvm_term::SelectedSendCopyRole::{Ignore, Ordinary, PayloadLitopt};
+
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let mut roots = vec![
+        OwnedTerm::portable_nil(),
+        OwnedTerm::portable_small(73).unwrap(),
+    ];
+    let mut preparation = heap.with_term_scope(|mut scope| {
+        assert!(
+            scope
+                .start_selected_owned_send_preparation(&lease, &mut roots, vec![Ignore, Ordinary])
+                .is_err()
+        );
+        assert_eq!(roots.len(), 2);
+        assert!(roots[0].is_portable_nil());
+        assert_eq!(roots[1].as_portable_small(), Some(73));
+        scope
+            .start_selected_owned_send_preparation(
+                &lease,
+                &mut roots,
+                vec![PayloadLitopt, Ordinary],
+            )
+            .unwrap()
+    });
+    assert!(roots.is_empty());
+    assert!(core::mem::size_of::<ProcessSelectedOwnedSendPreparation>() <= 128);
+    assert!(core::mem::size_of::<ProcessOwnedTermCohortDetachCancellation>() <= 128);
+    let cancellation = heap.with_term_scope(|mut scope| {
+        let zero =
+            scope.advance_selected_owned_send_preparation_with_budget(&lease, &mut preparation, 0);
+        assert_eq!(zero.work_performed, 0);
+        assert!(matches!(
+            zero.result.unwrap(),
+            ProcessOwnedTermCohortDetachProgress::Pending
+        ));
+
+        let forward = preparation
+            .prepare_owner_transfer_storage(&mut scope, &lease)
+            .unwrap();
+        let inverse = preparation
+            .prepare_owner_rollback_storage(&mut scope, &lease)
+            .unwrap();
+        let transfer = preparation.into_prepared_owner_transfer(forward);
+        transfer.validate_owner_restore(&mut scope, &lease).unwrap();
+        preparation = transfer.into_prepared_owner_restore(inverse);
+
+        let mut ready = false;
+        for _ in 0..512 {
+            let step = scope.advance_selected_owned_send_preparation_with_budget(
+                &lease,
+                &mut preparation,
+                1,
+            );
+            assert!(step.work_performed <= 1);
+            if matches!(
+                step.result.unwrap(),
+                ProcessOwnedTermCohortDetachProgress::Ready
+            ) {
+                ready = true;
+                break;
+            }
+        }
+        assert!(
+            ready,
+            "an all-inline paid prefix completes without a compound root"
+        );
+        let (outputs, mut copy) = scope
+            .finish_selected_owned_send_preparation(&lease, &mut preparation)
+            .result
+            .unwrap();
+        assert_eq!(outputs.len(), 2);
+        assert!(outputs[0].is_portable_nil());
+        assert_eq!(outputs[1].as_portable_small(), Some(73));
+        assert_eq!(copy.paid_copy_words(), Some((0, Some(0))));
+        drop(copy.try_admit_literal_areas().unwrap());
+        preparation.retain_previous_observation(copy);
+        preparation.into_cancellation()
+    });
+    cancellation.retire().unwrap();
 }

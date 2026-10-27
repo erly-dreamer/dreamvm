@@ -102,7 +102,8 @@ pub use scope_detach::{
     ProcessOwnedTermCohortDetachProgress, ProcessOwnedTermCohortDetachSession,
     ProcessOwnedTermCohortDetachSessionTransfer, ProcessOwnedTermCohortDetachStep,
     ProcessOwnedTermDetachFailure, ProcessOwnedTermFanoutDetachFailure,
-    ProcessOwnedTupleElementDetachFailure, ProcessSelectedSendCopyObservation,
+    ProcessOwnedTupleElementDetachFailure, ProcessSelectedOwnedSendPreparation,
+    ProcessSelectedOwnedSendPreparationTransfer, ProcessSelectedSendCopyObservation,
     ReplacementOwnerExitFanoutFailure, ReplacementOwnerExitFanoutRejection,
     fanout_replacement_owner_exit_reason,
 };

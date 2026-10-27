@@ -135,9 +135,10 @@ pub use heap::{
     ProcessRegionWritableAppendFailure, ProcessRegionWritableAppendInstaller,
     ProcessRegionWritableAppendPreparationFailure, ProcessRegionYieldingMapSnapshotPostCollection,
     ProcessRegionYieldingSemanticPairPostCollection, ProcessSameOwnerMessageConversionAttempt,
-    ProcessSameOwnerMessageConversionFailure, ProcessSelectedSendCopyObservation, ProcessTermScope,
-    RegionSetGcCommit, ReplacementOwnerExitFanoutFailure, ReplacementOwnerExitFanoutRejection,
-    fanout_replacement_owner_exit_reason,
+    ProcessSameOwnerMessageConversionFailure, ProcessSelectedOwnedSendPreparation,
+    ProcessSelectedOwnedSendPreparationTransfer, ProcessSelectedSendCopyObservation,
+    ProcessTermScope, RegionSetGcCommit, ReplacementOwnerExitFanoutFailure,
+    ReplacementOwnerExitFanoutRejection, fanout_replacement_owner_exit_reason,
 };
 
 /// Clear the calling thread's young-generation allocation-pressure state.
