@@ -7838,12 +7838,6 @@ struct LiveB5Source<'owner> {
     domain_pinned: bool,
 }
 
-struct QualifiedResidentMapOrigin<'owner> {
-    source_index: usize,
-    descriptor: &'owner ResidentMapOriginDescriptor,
-    offset: u64,
-}
-
 impl<'owner> LiveB5Source<'owner> {
     fn open(owner: &'owner RegionSetOwner) -> Result<Self, B5RelocationRejection> {
         Self::open_region_set_detach(owner)
@@ -8648,52 +8642,6 @@ impl<'owner> LiveB5Source<'owner> {
             }
         }
         Ok(true)
-    }
-
-    fn qualify_resident_map_origin(
-        &'owner self,
-        enclosing: &HamtDescriptor,
-        token: ResidentMapOriginToken,
-        role: ResidentMapOriginRole,
-        location: RelocationWordLocation,
-    ) -> Result<QualifiedResidentMapOrigin<'owner>, B5RelocationRejection> {
-        enclosing
-            .validate_vm(self.marker())
-            .map_err(DescriptorPayloadRejection::HamtMap)?;
-        let reference = match token
-            .word
-            .decode()
-            .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
-        {
-            DecodedExecutionWord::External(reference)
-                if reference.kind() == ExternalKind::Boxed
-                    && reference.word_offset() == role.offset() =>
-            {
-                reference
-            }
-            _ => {
-                return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
-            }
-        };
-        let source_index = usize::try_from(reference.owner_slot() - 1)
-            .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
-        let (slot, plan, record) = self.record_pointer(source_index)?;
-        if plan.kind != DescriptorRecordKind::ResidentMapOrigin
-            || slot.generation != token.generation
-        {
-            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
-        }
-        // SAFETY: the exact private kind, checked slot generation, record
-        // extent, and still-live enclosing RegionSet qualify this payload.
-        let descriptor = record.map_origin();
-        if descriptor.child(reference.word_offset()).is_none() {
-            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
-        }
-        Ok(QualifiedResidentMapOrigin {
-            source_index,
-            descriptor,
-            offset: reference.word_offset(),
-        })
     }
 
     fn direct_coordinate(
@@ -15211,60 +15159,6 @@ impl RegionSetOwner {
     ) -> Result<B5BinaryVHeapScan, B5RelocationRejection> {
         let source = LiveB5Source::open(self)?;
         scan_reachable_binary_leases(&source, roots)
-    }
-
-    fn project_hamt_descriptor(
-        &self,
-        reference: DescriptorReference,
-    ) -> Result<&HamtDescriptor, B5ProjectionRejection> {
-        self.project_hamt_descriptor_in_source(reference, None)
-    }
-
-    fn project_hamt_descriptor_in_source(
-        &self,
-        reference: DescriptorReference,
-        source: Option<&LiveB5Source<'_>>,
-    ) -> Result<&HamtDescriptor, B5ProjectionRejection> {
-        let (owner_generation, scope_epoch) = self.owner_identity()?;
-        if owner_generation != reference.owner_generation {
-            return Err(B5ProjectionRejection::OwnerGenerationMismatch {
-                expected: reference.owner_generation,
-                observed: owner_generation,
-            });
-        }
-        if scope_epoch != reference.scope_epoch {
-            return Err(B5ProjectionRejection::ScopeEpochMismatch {
-                expected: reference.scope_epoch,
-                observed: scope_epoch,
-            });
-        }
-        let (slot, observed_kind, record) =
-            self.descriptor_locus_for_projection(reference.one_based_slot, source)?;
-        if slot.generation != reference.generation {
-            return Err(B5ProjectionRejection::SlotGenerationMismatch {
-                expected: reference.generation,
-                observed: slot.generation,
-            });
-        }
-        if observed_kind != reference.kind {
-            return Err(B5ProjectionRejection::RecordKindMismatch {
-                expected: reference.kind,
-                observed: observed_kind,
-            });
-        }
-        if observed_kind != DescriptorRecordKind::HamtMap {
-            return Err(B5ProjectionRejection::RecordKindMismatch {
-                expected: DescriptorRecordKind::HamtMap,
-                observed: observed_kind,
-            });
-        }
-        // SAFETY: the qualified slot kind, exact checked record start,
-        // alignment, and complete extent select this detached owner.
-        let descriptor = record.hamt();
-        descriptor
-            .validate_vm(self.publication_marker()?)
-            .map_err(DescriptorPayloadRejection::HamtMap)?;
-        Ok(descriptor)
     }
 
     // Semantic readers may reuse only a checked source of this exact immutable
@@ -23133,14 +23027,6 @@ fn write_resident_descriptor_record_at(
         return Err(B5BuildRejection::MissingDescriptorInput);
     }
     Ok(())
-}
-
-fn write_hamt_descriptor_record(
-    core: &mut RegionSetCore,
-    plan: DescriptorRecordPlan,
-    record: HamtDescriptor,
-) -> Result<(), B5BuildRejection> {
-    write_resident_descriptor_record_at(core, plan, ColdRecord::Hamt(record))
 }
 
 fn drop_cold_record(record: ColdRecord) {

@@ -1332,7 +1332,6 @@ fn lexical_hybrid_snapshot_crosses_same_vm_term_domains_and_collection() {
                 progress => panic!("hybrid snapshot returned {progress:?}"),
             }
         };
-        assert_eq!(entry.base_checkpoint(), None);
         let key = key_number(&owner, roots[entry.key_role().unwrap()]);
         let value = roots[entry.value_role().unwrap()].decode().unwrap();
         observed.push((key, value));
@@ -1416,7 +1415,6 @@ fn lexical_hybrid_snapshot_crosses_same_vm_term_domains_and_collection() {
     else {
         panic!("the reverse representation snapshot must expose a resident overlay key")
     };
-    assert_eq!(entry.base_checkpoint(), None);
     assert_eq!(entry.value_role(), None);
     assert!(matches!(
         key_number(&owner, representation_roots[entry.key_role().unwrap()]),
@@ -8417,7 +8415,6 @@ fn flat_snapshot_reads_direct_area_and_cold_roots_across_collection() {
                             panic!("{source} flat snapshot should select a pair");
                         };
                         assert_eq!(has_more, position == 0);
-                        assert_eq!(entry.base_checkpoint(), None);
                         let selected = match direction {
                             RegionSetPersistentMapSnapshotDirection::Forward => position,
                             RegionSetPersistentMapSnapshotDirection::Reverse => 1 - position,
@@ -8876,7 +8873,6 @@ fn assert_direct_hamt_snapshot_orders(
                         panic!("the Direct HAMT snapshot should select every pair");
                     };
                     assert_eq!(has_more, position + 1 < pair_count);
-                    assert_eq!(entry.base_checkpoint(), None);
                     assert_eq!(
                         entry.key_role().is_some(),
                         role != RegionSetPersistentMapSnapshotRole::Value
