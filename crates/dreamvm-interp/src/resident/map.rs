@@ -2035,7 +2035,7 @@ impl ProcessImpl {
                     Err(_) => Err(GetMapElementsSettlementFailure::StaleRequest),
                 }
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+            PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                 work_charged,
             } => {
                 charge_lexical_semantic_work(
@@ -3745,7 +3745,7 @@ impl ProcessImpl {
                         allocation_retry: false,
                     })
                 }
-                PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                     work_charged,
                 } => {
                     charge_lexical_semantic_work(
@@ -3991,7 +3991,7 @@ impl ProcessImpl {
                         Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                     }
                 }
-                PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                     work_charged,
                 } => {
                     charge_lexical_semantic_work(
@@ -4345,7 +4345,7 @@ impl ProcessImpl {
                         allocation_retry: false,
                     })
                 }
-                PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                     work_charged,
                 } => {
                     charge_lexical_semantic_work(
@@ -4689,7 +4689,7 @@ impl ProcessImpl {
                     allocation_retry: false,
                 })
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+            PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                 work_charged,
             } => {
                 charge_lexical_semantic_work(
@@ -4850,7 +4850,7 @@ impl ProcessImpl {
                     allocation_retry: retry,
                 })
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+            PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                 work_charged,
             } => {
                 charge_lexical_semantic_work(
@@ -6157,7 +6157,7 @@ impl ProcessImpl {
                     Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                 }
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+            PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                 work_charged,
             } => {
                 charge_lexical_semantic_work(
@@ -6549,7 +6549,7 @@ impl ProcessImpl {
                     Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                 }
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+            PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                 work_charged,
             } => {
                 charge_lexical_semantic_work(
@@ -7313,7 +7313,7 @@ impl ProcessImpl {
                     allocation_retry: false,
                 })
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+            PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                 work_charged,
             } => {
                 charge_lexical_semantic_work(
@@ -7570,7 +7570,7 @@ impl ProcessImpl {
                     Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                 }
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+            PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                 work_charged,
             } => {
                 charge_lexical_semantic_work(

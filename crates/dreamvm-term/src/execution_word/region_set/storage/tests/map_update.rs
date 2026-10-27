@@ -160,7 +160,7 @@ fn map_update_candidate_equality_binds_descendants_without_advancing_the_task() 
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot { .. }
-            | PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity { .. }
+            | PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
@@ -225,7 +225,7 @@ fn map_update_candidate_equality_binds_descendants_without_advancing_the_task() 
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot { .. }
-            | PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity { .. }
+            | PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
@@ -2799,7 +2799,7 @@ fn map_update_resident_semantic_root_survives_compaction_without_replay() {
             | PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair { .. }
             | PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot { .. }
-            | PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity { .. }
+            | PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }
@@ -2939,7 +2939,7 @@ fn map_update_resident_semantic_root_survives_compaction_without_replay() {
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot { .. }
-            | PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity { .. }
+            | PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. }

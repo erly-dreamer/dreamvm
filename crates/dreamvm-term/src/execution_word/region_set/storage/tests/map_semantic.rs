@@ -1798,7 +1798,7 @@ fn rooted_hash_for_detach_test(
                     .try_reserve_pending_resident_identity_capacity()
                     .unwrap();
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity { .. } => {
+            PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity { .. } => {
                 workspace
                     .try_reserve_pending_map_schedule_capacity()
                     .unwrap();
@@ -2216,7 +2216,7 @@ fn map_update_semantic_pair_orders_hybrid_entries_before_comparison() {
                     .try_reserve_pending_resident_identity_capacity()
                     .unwrap()
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+            PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                 work_charged,
             } => {
                 check_work_charged(work_charged, 0);
@@ -2904,7 +2904,7 @@ fn map_update_rooted_hash_streams_one_hybrid_overlay_transactionally() {
                     .try_reserve_pending_resident_identity_capacity()
                     .unwrap();
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+            PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                 work_charged,
             } => {
                 assert_eq!(work_charged, 0);
@@ -2922,7 +2922,7 @@ fn map_update_rooted_hash_streams_one_hybrid_overlay_transactionally() {
                     .unwrap();
                 assert!(matches!(
                     repeated,
-                    PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                    PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                         work_charged: 0,
                     }
                 ));
@@ -4481,7 +4481,7 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
                 Progress::NeedResidentIdentityCapacity { .. } => workspace
                     .try_reserve_pending_resident_identity_capacity()
                     .unwrap(),
-                Progress::NeedHybridScheduleCapacity { .. } => workspace
+                Progress::NeedMapScheduleCapacity { .. } => workspace
                     .try_reserve_pending_map_schedule_capacity()
                     .unwrap(),
                 Progress::NeedResidentSemanticRoot { need, .. } => {
@@ -9903,7 +9903,7 @@ fn direct_and_area_map_alias_queries_keep_the_original_candidate_after_collectio
                     } => workspace
                         .try_reserve_pending_resident_identity_capacity()
                         .unwrap(),
-                    PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                    PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                         ..
                     } => {
                         let unchanged = owner_projection_state(&owner);
@@ -9924,7 +9924,7 @@ fn direct_and_area_map_alias_queries_keep_the_original_candidate_after_collectio
                                 1,
                             )
                             .unwrap();
-                        assert!(matches!(repeated, PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity { .. }));
+                        assert!(matches!(repeated, PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity { .. }));
                         assert_eq!(owner_projection_state(&owner), unchanged);
                         workspace
                             .try_reserve_pending_map_schedule_capacity()
@@ -10561,7 +10561,7 @@ fn finish_direct_routed_value_for_test(
             Progress::NeedResidentIdentityCapacity { .. } => workspace
                 .try_reserve_pending_resident_identity_capacity()
                 .unwrap(),
-            Progress::NeedHybridScheduleCapacity { .. } => workspace
+            Progress::NeedMapScheduleCapacity { .. } => workspace
                 .try_reserve_pending_map_schedule_capacity()
                 .unwrap(),
             Progress::RetireDuplicateResidentRoot { duplicate_role, .. } => {

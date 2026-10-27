@@ -6796,7 +6796,7 @@ fn try_finish_map_update_semantic_pair_for_test(
             | PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                 work_charged,
             }
-            | PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+            | PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                 work_charged,
             }
             | PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
@@ -6855,7 +6855,7 @@ fn try_finish_map_update_semantic_pair_for_test(
             } => workspace
                 .try_reserve_pending_resident_identity_capacity()
                 .unwrap(),
-            PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+            PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                 work_charged: _,
             } => workspace
                 .try_reserve_pending_map_schedule_capacity()
@@ -7505,7 +7505,7 @@ fn run_yielding_semantic_pair_rebinds_distinct_children_after_collection(residen
                     .try_reserve_pending_resident_identity_capacity()
                     .unwrap();
             }
-            PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+            PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                 work_charged,
             } => {
                 assert!(work_charged <= work_budget);

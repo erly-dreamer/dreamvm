@@ -2970,7 +2970,7 @@ fn yielding_semantic_pair_root_bank_downgrades_on_capacity() {
                             super::YieldingSemanticPairReservation::ResidentIdentity,
                         )
                         .unwrap(),
-                    Progress::NeedHybridScheduleCapacity { .. } => process
+                    Progress::NeedMapScheduleCapacity { .. } => process
                         .reserve_resident_yielding_semantic_pair(
                             super::YieldingSemanticPairReservation::Schedule,
                         )

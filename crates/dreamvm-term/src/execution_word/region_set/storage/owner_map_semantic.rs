@@ -235,7 +235,7 @@ impl RegionSetOwner {
                 false,
             ) {
                 Ok(PreparedRootedSemanticChildPreflight::Ready) => {}
-                Ok(PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule) => {
+                Ok(PreparedRootedSemanticChildPreflight::AdvancedMapSchedule) => {
                     work_charged = work_charged.checked_add(1).ok_or_else(|| {
                         workspace.clear();
                         PreparedMapUpdateCandidateSemanticFailure {
@@ -264,9 +264,9 @@ impl RegionSetOwner {
                         },
                     );
                 }
-                Ok(PreparedRootedSemanticChildPreflight::NeedHybridScheduleCapacity) => {
+                Ok(PreparedRootedSemanticChildPreflight::NeedMapScheduleCapacity) => {
                     return Ok(
-                        PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                        PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                             work_charged,
                         },
                     );
@@ -2347,7 +2347,7 @@ impl RegionSetOwner {
                 wire_identity,
             ) {
                 Ok(PreparedRootedSemanticChildPreflight::Ready) => {}
-                Ok(PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule) => {
+                Ok(PreparedRootedSemanticChildPreflight::AdvancedMapSchedule) => {
                     work_charged = work_charged.checked_add(1).ok_or_else(|| {
                         workspace.clear();
                         PreparedMapUpdateCandidateSemanticFailure {
@@ -2376,9 +2376,9 @@ impl RegionSetOwner {
                         },
                     );
                 }
-                Ok(PreparedRootedSemanticChildPreflight::NeedHybridScheduleCapacity) => {
+                Ok(PreparedRootedSemanticChildPreflight::NeedMapScheduleCapacity) => {
                     return Ok(
-                        PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                        PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                             work_charged,
                         },
                     );

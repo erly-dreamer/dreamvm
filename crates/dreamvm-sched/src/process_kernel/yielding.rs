@@ -1108,7 +1108,7 @@ pub(crate) fn drive_running_yielding_semantic_pair(
                     Err(failure) => return Err(failure),
                 }
             }
-            Progress::NeedHybridScheduleCapacity { work_charged } => {
+            Progress::NeedMapScheduleCapacity { work_charged } => {
                 match task.interp.reserve_resident_yielding_semantic_pair(
                     dreamvm_interp::YieldingSemanticPairReservation::Schedule,
                 ) {
@@ -3138,7 +3138,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             Progress::NeedResidentIdentityCapacity { .. } => {
                 return reserve(dreamvm_interp::YieldingSemanticPairReservation::ResidentIdentity);
             }
-            Progress::NeedHybridScheduleCapacity { .. } => {
+            Progress::NeedMapScheduleCapacity { .. } => {
                 return reserve(dreamvm_interp::YieldingSemanticPairReservation::Schedule);
             }
             Progress::RetireDuplicateResidentRoot {

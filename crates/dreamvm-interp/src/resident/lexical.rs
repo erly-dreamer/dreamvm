@@ -946,7 +946,7 @@ pub(crate) fn shared_selected_semantic_pair(
                         },
                     )
                     | Ok(
-                        PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                        PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                             work_charged,
                         },
                     )
@@ -1185,7 +1185,7 @@ pub(crate) fn shared_selected_semantic_pair(
                     allocation_retry,
                 })
             }
-            Ok(PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+            Ok(PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                 work_charged,
             }) => {
                 charge_lexical_semantic_work(
@@ -1786,7 +1786,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         allocation_retry,
                     })
                 }
-                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedMapScheduleCapacity {
                     work_charged,
                 }) => {
                     charge_lexical_semantic_work(

@@ -405,7 +405,7 @@ pub(super) fn semantic_progress_receipt(
         | Progress::NeedResidentSemanticRoot { work_charged, .. }
         | Progress::NeedResidentSemanticRootPair { work_charged, .. }
         | Progress::NeedResidentIdentityCapacity { work_charged }
-        | Progress::NeedHybridScheduleCapacity { work_charged }
+        | Progress::NeedMapScheduleCapacity { work_charged }
         | Progress::RetireDuplicateResidentRoot { work_charged, .. } => (*work_charged).max(1),
     }
 }
@@ -1600,7 +1600,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             }
             self.pending_direct_hamt_snapshot = Some(request);
             return Ok(Some(
-                PreparedRootedSemanticChildPreflight::NeedHybridScheduleCapacity,
+                PreparedRootedSemanticChildPreflight::NeedMapScheduleCapacity,
             ));
         }
         self.pending_direct_hamt_snapshot = None;
@@ -1630,7 +1630,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 snapshot.representation_position = None;
                 snapshot.representation_entry = None;
                 return Ok(Some(
-                    PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule,
+                    PreparedRootedSemanticChildPreflight::AdvancedMapSchedule,
                 ));
             };
             snapshot.representation_position = Some(snapshot.discovered);
@@ -1653,7 +1653,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         }
         Ok(Some(
-            PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule,
+            PreparedRootedSemanticChildPreflight::AdvancedMapSchedule,
         ))
     }
 
@@ -2343,7 +2343,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         wire_identity,
                     )? {
                         PreparedRootedSemanticChildPreflight::Ready => {}
-                        PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule => {
+                        PreparedRootedSemanticChildPreflight::AdvancedMapSchedule => {
                             work_charged = work_charged
                                 .checked_add(1)
                                 .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
@@ -2364,7 +2364,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                 required_seen,
                             });
                         }
-                        PreparedRootedSemanticChildPreflight::NeedHybridScheduleCapacity => {
+                        PreparedRootedSemanticChildPreflight::NeedMapScheduleCapacity => {
                             return Ok(PreparedResidentMapSnapshotProgress::NeedScheduleCapacity {
                                 work_charged,
                             });
@@ -2719,7 +2719,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         if self.direct_snapshot(parent_role, order).is_none() {
                             self.pending_direct_hamt_snapshot = Some(request);
                             return Ok(
-                                PreparedRootedSemanticChildPreflight::NeedHybridScheduleCapacity,
+                                PreparedRootedSemanticChildPreflight::NeedMapScheduleCapacity,
                             );
                         }
                         // Admission reserves the cursor seat but retains its
@@ -2758,7 +2758,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                 });
                             if snapshot.representation_position != Some(pair) {
                                 return Ok(
-                                    PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule,
+                                    PreparedRootedSemanticChildPreflight::AdvancedMapSchedule,
                                 );
                             }
                         }
@@ -2788,7 +2788,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                             PreparedResidentMapSnapshotProgress::Ready { .. } => {}
                             PreparedResidentMapSnapshotProgress::Pending { .. } => {
                                 return Ok(
-                                    PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule,
+                                    PreparedRootedSemanticChildPreflight::AdvancedMapSchedule,
                                 );
                             }
                             PreparedResidentMapSnapshotProgress::NeedPairCapacity {
@@ -2824,7 +2824,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                             PreparedResidentMapSnapshotProgress::NeedScheduleCapacity {
                                 ..
                             } => return Ok(
-                                PreparedRootedSemanticChildPreflight::NeedHybridScheduleCapacity,
+                                PreparedRootedSemanticChildPreflight::NeedMapScheduleCapacity,
                             ),
                             _ => return Err(PreparedMapUpdateSemanticPlanRejection::Candidate),
                         }

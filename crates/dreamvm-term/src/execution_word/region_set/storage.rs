@@ -4511,7 +4511,7 @@ pub enum PreparedMapUpdateCandidateSemanticProgress {
     NeedResidentIdentityCapacity {
         work_charged: usize,
     },
-    NeedHybridScheduleCapacity {
+    NeedMapScheduleCapacity {
         work_charged: usize,
     },
     RetireDuplicateResidentRoot {
@@ -4910,12 +4910,12 @@ enum PreparedResidentRoleCanonicalization {
 
 enum PreparedRootedSemanticChildPreflight {
     Ready,
-    AdvancedHybridSchedule,
+    AdvancedMapSchedule,
     NeedPairCapacity {
         required_tasks: usize,
         required_seen: usize,
     },
-    NeedHybridScheduleCapacity,
+    NeedMapScheduleCapacity,
     NeedBindingCapacity(PreparedMapUpdateSemanticBindingCapacity),
     NeedResidentRoot(PreparedMapUpdateResidentSemanticRootNeed),
     NeedResidentRootPair([PreparedMapUpdateResidentSemanticRootNeed; 2]),
