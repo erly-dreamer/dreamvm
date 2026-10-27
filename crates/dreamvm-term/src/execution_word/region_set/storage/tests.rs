@@ -6451,7 +6451,7 @@ fn candidate_storage_buffers<D: PinCustody>(
     (
         storage.semantic.0.as_ptr().cast(),
         storage
-            .hybrid_semantics
+            .schedule_semantics
             .iter()
             .map(|values| values.0.as_ptr().cast())
             .collect(),

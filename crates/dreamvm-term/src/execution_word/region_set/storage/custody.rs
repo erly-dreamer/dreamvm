@@ -520,7 +520,7 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
 
     /// Validate, then admit empty storage for the destination side `D`.
     ///
-    /// Selected values and Hybrid-order values reserve by capacity or length
+    /// Selected values and map-order values reserve by capacity or length
     /// exactly as the converted source will fill them: canonical capacity is
     /// what lets a rollback reuse its preadmitted buffers.
     pub(super) fn custody_storage<D: PinCustody>(
@@ -533,16 +533,16 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
     > {
         validate_semantic_transfer_identity(owner, lease, self.resident_publication.as_ref())?;
         let semantic = self.semantic.custody_storage::<D>(owner, lease)?;
-        let mut hybrid_semantics = Vec::new();
+        let mut schedule_semantics = Vec::new();
         let mut map_schedules = Vec::new();
-        hybrid_semantics
+        schedule_semantics
             .try_reserve_exact(self.map_schedules.len())
             .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
         map_schedules
             .try_reserve_exact(self.map_schedules.capacity())
             .map_err(|_| RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
         for schedule in &self.map_schedules {
-            hybrid_semantics.push(
+            schedule_semantics.push(
                 schedule
                     .order_semantic()
                     .custody_storage::<D>(owner, lease)?,
@@ -550,7 +550,7 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
         }
         Ok(PreparedMapUpdateCandidateSemanticWorkspaceStorage {
             semantic,
-            hybrid_semantics,
+            schedule_semantics,
             map_schedules,
         })
     }
@@ -561,10 +561,10 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
     ) -> PreparedMapUpdateCandidateSemanticWorkspaceIn<C::Other> {
         let PreparedMapUpdateCandidateSemanticWorkspaceStorage {
             semantic: semantic_storage,
-            hybrid_semantics,
+            schedule_semantics,
             map_schedules: mut schedules,
         } = storage;
-        assert_eq!(hybrid_semantics.len(), self.map_schedules.len());
+        assert_eq!(schedule_semantics.len(), self.map_schedules.len());
         assert!(schedules.is_empty());
         assert!(schedules.capacity() >= self.map_schedules.len());
         let Self {
@@ -597,7 +597,7 @@ impl<C: PinCustody> PreparedMapUpdateCandidateSemanticWorkspaceIn<C> {
             semantic,
         } = self;
         let semantic = semantic.into_custody(semantic_storage);
-        for (schedule, values) in map_schedules.into_iter().zip(hybrid_semantics) {
+        for (schedule, values) in map_schedules.into_iter().zip(schedule_semantics) {
             schedules.push(schedule.into_custody(values));
         }
         let map_schedules = schedules;

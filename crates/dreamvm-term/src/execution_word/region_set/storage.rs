@@ -4090,7 +4090,7 @@ pub type PreparedLexicalSemanticWorkspaceOwnerRestoreStorage =
 #[must_use = "prepared custody storage must convert its unchanged source or retire"]
 pub struct PreparedMapUpdateCandidateSemanticWorkspaceStorage<D: PinCustody> {
     semantic: PreparedLexicalSemanticWorkspaceStorage<D>,
-    hybrid_semantics: Vec<PreparedLexicalSemanticWorkspaceStorage<D>>,
+    schedule_semantics: Vec<PreparedLexicalSemanticWorkspaceStorage<D>>,
     map_schedules: Vec<PreparedMapUpdateResidentMapScheduleIn<D>>,
 }
 
