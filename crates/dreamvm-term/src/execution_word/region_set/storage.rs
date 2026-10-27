@@ -250,7 +250,7 @@ use super::super::persistent_map_store::{
     LexicalSocketIovPrefix, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES, OwnedSemanticPairCursor,
     OwnedSemanticPairProgress, PERSISTENT_FLAT_MAP_LIMIT, PersistentLiteralProjection,
     PersistentMapRejection, PersistentMapSnapshotBorrowedSelection,
-    PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection, PersistentMapSnapshotImport,
+    PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection,
     PersistentMapSnapshotRole, PersistentMapSnapshotSelection, PersistentMapStore,
     PersistentMapUpdateQueryRoute, PersistentNestedStoreEdge, PersistentSemanticForest,
     PersistentSemanticPlan, PersistentSemanticPlanBindingSession, PreparedSemanticObject,
@@ -313,8 +313,7 @@ use super::super::{
 };
 use crate::otp_hamt::{
     MapKeyHash64, MapKeyHasher64,
-    OtpHamtConsumingVisitor, OtpHamtCursorCheckpoint, OtpHamtError, OtpHamtMap,
-    OtpHamtPhysicalEvent, OtpHamtQueryRoute, OtpHamtTopologyRewriteMemo,
+    OtpHamtError, OtpHamtPhysicalEvent,
 };
 
 const START_BITS: usize = 4;
