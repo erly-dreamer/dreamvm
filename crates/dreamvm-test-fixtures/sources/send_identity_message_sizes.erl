@@ -6,7 +6,7 @@
 %% total_heap_size after taking the first copy, and a second copy sent after
 %% that report must compare equal to the first.
 -module(send_identity_message_sizes).
--export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0, send_copy_destinations/0]).
+-export([run/0, receiver/1, send_copy_boundary/0, send_copy_shapes/0, send_copy_destinations/0, send_copy_traced_self/0]).
 
 run() ->
     P = self(),
@@ -175,3 +175,15 @@ send_copy_priority_measure(Target, Payload) ->
     ok = erlang:send(Target, Payload, [priority]),
     {reductions, After} = process_info(self(), reductions),
     After - Before.
+
+
+send_copy_traced_self() ->
+    Payload = list_to_tuple(lists:duplicate(64, 42)),
+    Tracer = spawn(fun copy_boundary_receiver/0),
+    process_flag(message_queue_data, on_heap),
+    1 = erlang:trace(self(), true, [send, {tracer, Tracer}]),
+    Delta = send_copy_delta(self(), Payload),
+    1 = erlang:trace(self(), false, [send]),
+    Tracer ! stop,
+    erase_copy_messages(),
+    [Delta].
