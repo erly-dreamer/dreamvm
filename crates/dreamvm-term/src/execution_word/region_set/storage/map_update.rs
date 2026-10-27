@@ -701,11 +701,9 @@ impl PreparedMapUpdateResidentSemanticRootNeed {
                 (
                     PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate {
                         receipt: left_receipt,
-                        candidate: left_candidate,
                     },
                     PreparedMapUpdateResidentSemanticRootLocus::DirectHamtCandidate {
                         receipt: right_receipt,
-                        candidate: right_candidate,
                     },
                 ) => left_receipt == right_receipt && left_candidate == right_candidate,
                 (
@@ -809,12 +807,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             routed_lookup: None,
             receipt_source: None,
             receipt_pair: None,
-            route_hash: None,
-            route_base_candidate_count: None,
-            route_base_depth: None,
-            route_overlay_candidate_count: None,
-            route_overlay_depth: None,
-            candidate: None,
             pending_resident_root: None,
             pending_resident_role: None,
             pending_resident_root_after_pair: None,
@@ -860,12 +852,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         self.receipt_update_generation = None;
         self.receipt_source = None;
         self.receipt_pair = None;
-        self.route_hash = None;
-        self.route_base_candidate_count = None;
-        self.route_base_depth = None;
-        self.route_overlay_candidate_count = None;
-        self.route_overlay_depth = None;
-        self.candidate = None;
         self.pending_resident_root = None;
         self.pending_resident_role = None;
         self.pending_resident_root_after_pair = None;
@@ -892,12 +878,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             && self.receipt_update_generation.is_none()
             && self.receipt_source.is_none()
             && self.receipt_pair.is_none()
-            && self.route_hash.is_none()
-            && self.route_base_candidate_count.is_none()
-            && self.route_base_depth.is_none()
-            && self.route_overlay_candidate_count.is_none()
-            && self.route_overlay_depth.is_none()
-            && self.candidate.is_none()
             && self.pending_resident_root.is_none()
             && self.pending_resident_role.is_none()
             && self.pending_resident_root_after_pair.is_none()
@@ -918,7 +898,6 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     }
 
     pub(super) fn clear_candidate_state(&mut self) {
-        self.candidate = None;
         self.pending_resident_root = None;
         self.pending_resident_role = None;
         self.pending_resident_root_after_pair = None;
@@ -3682,15 +3661,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         true
     }
 
-    #[cfg(test)]
-    pub(super) fn retained_state_for_test(&self) -> (bool, Option<usize>, usize) {
-        (
-            self.route_base_candidate_count.is_some()
-                || self.route_overlay_candidate_count.is_some(),
-            self.candidate,
-            self.bindings.bound_owner_count(),
-        )
-    }
+
 }
 
 impl Default for PreparedMapUpdateCandidateSemanticWorkspace {

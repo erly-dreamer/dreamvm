@@ -6117,7 +6117,6 @@ fn custody_candidate_workspace(
 ) -> PreparedMapUpdateCandidateSemanticWorkspace {
     let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
     workspace.receipt_update_generation = Some(3);
-    workspace.candidate = Some(7);
     workspace.resident_publication = Some(owner.root_scan_identity(lease).unwrap());
     workspace
         .semantic
@@ -6161,7 +6160,6 @@ fn assert_restored_candidate_workspace(
     qualification: &Arc<ModuleLiteralSourceQualification>,
 ) {
     assert_eq!(workspace.receipt_update_generation, Some(3));
-    assert_eq!(workspace.candidate, Some(7));
     assert!(matches!(
         workspace.semantic.hash_tasks.last(),
         Some(OtpHashTask::RootValue(OtpHashValueLocation::Source(
