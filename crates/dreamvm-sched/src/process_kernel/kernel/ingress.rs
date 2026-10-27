@@ -37,6 +37,24 @@ impl ProcessKernel {
         target: &DreamPid,
         intent: ResidentStagedDrainIntent,
     ) -> ResidentStagedDrainOutcome {
+        if self.gc_source_is_frozen(target) {
+            let terminal = matches!(intent, ResidentStagedDrainIntent::OwnerExit)
+                || self.resident_has_staged_high_priority_signal(target)
+                || self
+                    .with_resident(target, |process| {
+                        process.has_high_priority_signal() || process.has_pending_fatal_exit()
+                    })
+                    .unwrap_or(false);
+            if !terminal {
+                return ResidentStagedDrainOutcome::Parked;
+            }
+            if let Ok(Some(mut lease)) = self.residents.lease_pid(target) {
+                lease.body_mut().pending_gc.take();
+                lease
+                    .restore_origin()
+                    .expect("terminal cancels the original native GC seat");
+            }
+        }
         if matches!(intent, ResidentStagedDrainIntent::OwnerExit) {
             // The caller retains the selected terminal or its exact retry.
             // Retire conversion before intake withdraws any source row, even

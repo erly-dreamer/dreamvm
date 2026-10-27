@@ -232,6 +232,20 @@ impl ProcessKernel {
                 .unwrap_or(false)
     }
 
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn gc_source_is_frozen(&self, pid: &DreamPid) -> bool {
+        self.residents
+            .with_native_gc_seat(pid, |seat| {
+                matches!(
+                    seat,
+                    Some(dreamvm_gc::ProcessRegionCollectionAdmission::Resume(_))
+                )
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+    }
+
     /// The literal release has completed its frozen unread scan and semantic
     /// check, so the enclosing OTP signal pass may finish before its later GC
     /// continuation runs.
@@ -507,7 +521,6 @@ impl ProcessKernel {
     }
 
     /// Whether a staged direct kill must precede a semantic Service barrier.
-    #[cfg(any(feature = "beam", test))]
     pub(crate) fn resident_has_staged_high_priority_signal(&self, pid: &DreamPid) -> bool {
         self.with_resident(
             pid,

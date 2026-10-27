@@ -667,6 +667,12 @@ pub(crate) struct NativeSelectedResidentStoreRootAuthority<'scope> {
 
 #[cfg(not(feature = "beam"))]
 impl NativeSelectedResidentStoreRootAuthority<'_> {
+    pub(crate) fn reborrow(&mut self) -> NativeSelectedResidentStoreRootAuthority<'_> {
+        NativeSelectedResidentStoreRootAuthority {
+            _scope: PhantomData,
+        }
+    }
+
     pub(crate) fn retain(&self) {}
 }
 
@@ -6160,6 +6166,22 @@ impl ResidentStore {
         &self,
         pid: &Pid,
         read: impl FnOnce(&Option<crate::run_loop::GcRetrySeat>) -> R,
+    ) -> Result<Option<R>, ResidentSeatError> {
+        let Some(address) = self.observe(pid)? else {
+            return Ok(None);
+        };
+        let body = self.arena[address.slot.index()]
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        Ok(Some(read(&body.pending_gc)))
+    }
+
+    #[cfg(not(feature = "beam"))]
+    pub(crate) fn with_native_gc_seat<R>(
+        &self,
+        pid: &Pid,
+        read: impl FnOnce(&Option<dreamvm_gc::ProcessRegionCollectionAdmission>) -> R,
     ) -> Result<Option<R>, ResidentSeatError> {
         let Some(address) = self.observe(pid)? else {
             return Ok(None);
