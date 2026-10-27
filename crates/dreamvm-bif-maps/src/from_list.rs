@@ -260,11 +260,13 @@ impl YieldingBifContinuation for Construction {
                 Phase::ValidateMerge => {
                     // OTP erl_map.c::maps_merge_2 reports the first non-map
                     // operand before admitting either map snapshot.
-                    for map in self.maps.unwrap() {
-                        if !matches!(
-                            context.etf_term_class(map)?,
-                            dreamvm_term::LexicalTermClass::Map { .. }
-                        ) {
+                    let mut sizes = [0; 2];
+                    for (index, map) in self.maps.unwrap().into_iter().enumerate() {
+                        if let dreamvm_term::LexicalTermClass::Map { pairs } =
+                            context.etf_term_class(map)?
+                        {
+                            sizes[index] = pairs;
+                        } else {
                             context.raise_error(&[map], |builder, roots| {
                                 let badmap = builder.atom(erly_symbols::Atom::known("badmap"))?;
                                 let operand = builder.existing(roots.get(0).ok_or(
@@ -276,7 +278,11 @@ impl YieldingBifContinuation for Construction {
                             return Ok(YieldingBifStep::Complete { reductions: billed });
                         }
                     }
-                    self.phase = Phase::QualifyFlatMerge;
+                    self.phase = if sizes[0] != 0 && sizes[0] <= sizes[1] && sizes[1] <= 32 {
+                        Phase::QualifyFlatMerge
+                    } else {
+                        Phase::OpenMerge
+                    };
                 }
                 Phase::QualifyFlatMerge => {
                     let maps = self.maps.unwrap();
