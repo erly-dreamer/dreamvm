@@ -5022,11 +5022,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         words
                     };
                     let mut accepted = None;
+                    let mut claim_failure = None;
                     let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         self.context.commit_selected_message_with_pending_monitor(
                             delivery,
                             pending_monitor,
-                            || observation.try_admit_literal_areas().ok(),
+                            || match observation.try_admit_literal_areas() {
+                                Ok(claims) => Some(claims),
+                                Err(failure) => {
+                                    claim_failure = Some(failure);
+                                    None
+                                }
+                            },
                             &mut accepted,
                         )
                     }))
@@ -5043,6 +5050,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                     match committed {
                         Ok(Err(delivery)) => {
+                            if matches!(claim_failure, Some(dreamvm_term::SelectedSendLiteralAdmissionFailure::CounterOverflow)) {
+                                let mut retirement = Vec::new();
+                                if retirement.try_reserve_exact(1).is_err() {
+                                    drop(postpublication_containment);
+                                    return RunningResidentSendSettlement::Retry(
+                                        crate::task::PendingResidentSend::Prepared {
+                                            admission: None, completion,
+                                            ordinary: Default::default(), seq_trace: None,
+                                            payload: PendingResidentSendPayload::Ready(delivery, copy_observation),
+                                        },
+                                    );
+                                }
+                                retirement.push((delivery, copy_observation));
+                                task.interp.retain_resident_code_mutation_retirement(
+                                    dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(retirement),
+                                );
+                                let failure = self.abort_selected_send_completion(task, &mut completion, Failure::Detach);
+                                return RunningResidentSendSettlement::Fatal(failure);
+                            }
                             let mut retirement = Vec::new();
                             let dead = !self
                                 .context
