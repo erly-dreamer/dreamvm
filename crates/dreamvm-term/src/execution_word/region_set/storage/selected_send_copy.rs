@@ -244,25 +244,38 @@ pub(super) fn begin_node(
             }
             match plan.kind {
                 DescriptorRecordKind::ResidentLiteralArea => {
-                    let DecodedExecutionWord::External(reference) = node
-                        .selection
-                        .resident_word()?
-                        .decode()
-                        .map_err(|_| invalid())?
-                    else {
-                        return Err(invalid());
-                    };
                     let location = RelocationWordLocation::Root(0);
-                    let (_, area) = source
-                        .literal_area_binding(reference, location)
-                        .map_err(|_| invalid())?;
+                    let (reference, private_kind) = match node.selection {
+                        RegionSetDetachSelection::Resident(word) => {
+                            let DecodedExecutionWord::External(reference) =
+                                word.decode().map_err(|_| invalid())?
+                            else {
+                                return Err(invalid());
+                            };
+                            (reference, None)
+                        }
+                        RegionSetDetachSelection::PrivateMap(
+                            DirectMapAllocationLink::LiteralArea {
+                                reference, kind, ..
+                            },
+                        ) => (reference, Some(kind)),
+                        _ => return Err(invalid()),
+                    };
+                    let (_, area) = if let Some(kind) = private_kind {
+                        source.literal_area_map_binding(reference, kind, location)
+                    } else {
+                        source.literal_area_binding(reference, location)
+                    }
+                    .map_err(|_| invalid())?;
                     literal = observation.retain_area(area)?;
-                    let root = area.resolve_external_root(reference).ok_or_else(invalid)?;
-                    let edge = area.select_internal_root(root).ok_or_else(invalid)?;
-                    if let Some(kind) =
-                        LiteralAreaMapAllocationView::public_root_kind(source, reference, location)
-                            .map_err(|_| invalid())?
-                    {
+                    let kind = match private_kind {
+                        Some(kind) => Some(kind),
+                        None => LiteralAreaMapAllocationView::public_root_kind(
+                            source, reference, location,
+                        )
+                        .map_err(|_| invalid())?,
+                    };
+                    if let Some(kind) = kind {
                         usize::try_from(
                             LiteralAreaMapAllocationView::at(source, reference, kind, location)
                                 .map_err(|_| invalid())?
@@ -271,6 +284,8 @@ pub(super) fn begin_node(
                         )
                         .map_err(|_| invalid())?
                     } else {
+                        let root = area.resolve_external_root(reference).ok_or_else(invalid)?;
+                        let edge = area.select_internal_root(root).ok_or_else(invalid)?;
                         fragment_shell(node, &edge, root)?
                     }
                 }

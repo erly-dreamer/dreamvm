@@ -3429,3 +3429,76 @@ fn selected_send_literal_claims_are_final_and_retirement_invalidates_output() {
     drop(publication);
     owner.close();
 }
+
+#[test]
+fn selected_send_observer_prices_actual_literal_area_hamt_private_allocations() {
+    let domain = Domain::new();
+    let map = EtfTerm::Map(
+        (0..128)
+            .map(|value| {
+                (
+                    EtfTerm::SmallInteger(value),
+                    EtfTerm::SmallInteger(value + 1),
+                )
+            })
+            .collect(),
+    );
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&map)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let area = cohort.resident_literal_area().unwrap().clone();
+    area.enable_admission().unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let root = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    let expected = owner
+        .with_term_ref(&domain.lease, root, |term| term.flat_copy_words())
+        .unwrap()
+        .unwrap();
+    let mut session = owner
+        .start_selected_send_root_group_detach(
+            &domain.lease,
+            vec![root, root],
+            vec![
+                SelectedSendCopyRole::PayloadLitopt,
+                SelectedSendCopyRole::Ordinary,
+            ],
+        )
+        .unwrap();
+    loop {
+        let step = owner.advance_fragment_root_batch_detach(&domain.lease, &mut session);
+        assert!(step.work_performed <= 1);
+        assert_eq!(area.outstanding_admissions(), 0);
+        if step.result.unwrap() == RegionSetFragmentDetachProgress::Ready {
+            break;
+        }
+    }
+    let mut publication = owner
+        .prepare_fragment_root_batch_detach_publication(&domain.lease, session)
+        .unwrap();
+    assert!(publication.traversal.nodes.iter().any(|node| matches!(
+        node.selection,
+        RegionSetDetachSelection::PrivateMap(DirectMapAllocationLink::LiteralArea { .. })
+    )));
+    let mut copy = publication.take_selected_send_copy_observation().unwrap();
+    assert_eq!(copy.role_words(0), Some(0));
+    assert_eq!(copy.role_words(1), Some(expected as usize));
+    let claims = copy.try_admit_literal_areas().unwrap();
+    assert_eq!(area.outstanding_admissions(), 1);
+    drop(claims);
+    assert_eq!(area.outstanding_admissions(), 0);
+    drop(publication);
+    owner.close();
+}
