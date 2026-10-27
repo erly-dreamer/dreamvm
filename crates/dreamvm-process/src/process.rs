@@ -11840,10 +11840,12 @@ impl Process {
         // operation in every process home. Its semantic signal work does not
         // depend on whether the target currently has a BEAM Task.
         let literal_release = matches!(&request, PendingInternalSystemTask::LiteralRelease(_));
-        request.set_public_predecessors(
-            self.rare_opt()
-                .map_or(0, |rare| rare.pending_system_code_checks.len()),
-        );
+        if !matches!(&request, PendingInternalSystemTask::MessageQueueDataConversion(_)) {
+            request.set_public_predecessors(
+                self.rare_opt()
+                    .map_or(0, |rare| rare.pending_system_code_checks.len()),
+            );
+        }
         self.rare_mut().pending_internal_system_tasks.push(request);
         if literal_release {
             // handle_cla's entry and its enclosing incoming-signal arm each
@@ -13395,7 +13397,9 @@ impl Process {
             let mut after_release = false;
             for request in &mut rare.pending_internal_system_tasks {
                 after_release |= matches!(request, PendingInternalSystemTask::LiteralRelease(_));
-                if after_release {
+                if after_release
+                    && !matches!(request, PendingInternalSystemTask::MessageQueueDataConversion(_))
+                {
                     request.set_public_predecessors(
                         request
                             .public_predecessors()
