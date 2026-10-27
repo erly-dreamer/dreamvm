@@ -163,6 +163,9 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
     let sibling = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let session = start_midway_detach_session(&owner, &domain.lease, root);
     let marker = detach_progress_marker(&session);
+    let core_address = &session.core[0] as *const RegionSetFragmentDetachCore as usize;
+    assert_eq!(size_of::<RegionSetFragmentDetachSession>(), size_of::<ControlBox<[RegionSetFragmentDetachCore; 1], OriginAllocator>>());
+    assert_eq!(size_of::<RegionSetFragmentDetachCancellation>(), size_of::<RegionSetFragmentDetachSession>());
 
     assert_foreign_owner_refusal(session.prepare_owner_transfer_storage(&sibling, &domain.lease));
     assert_foreign_owner_refusal(session.prepare_owner_rollback_storage(&sibling, &domain.lease));
@@ -175,6 +178,7 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
         .prepare_owner_rollback_storage(&owner, &domain.lease)
         .unwrap();
     let transfer = session.into_prepared_owner_transfer(forward);
+    assert_eq!(&transfer.core[0] as *const RegionSetFragmentDetachCore as usize, core_address);
     assert_foreign_owner_refusal(transfer.prepare_owner_restore_storage(&sibling, &domain.lease));
     assert_foreign_owner_refusal(
         transfer
@@ -185,6 +189,7 @@ fn detach_session_custody_refuses_foreign_owner_and_resumes_across_threads() {
         .validate_owner_restore(&owner, &domain.lease)
         .unwrap();
     let session = transfer.into_prepared_owner_restore(inverse);
+    assert_eq!(&session.core[0] as *const RegionSetFragmentDetachCore as usize, core_address);
     assert_eq!(detach_progress_marker(&session), marker);
 
     let forward = session

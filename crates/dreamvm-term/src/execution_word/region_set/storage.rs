@@ -21149,6 +21149,13 @@ pub enum RegionSetFragmentDetachPreparationFailure {
 #[doc(hidden)]
 #[must_use = "a resumable session must resume, transfer, or retire"]
 pub struct RegionSetFragmentDetachSessionIn<C: PinCustody> {
+    core: ControlBox<[RegionSetFragmentDetachCore; 1], OriginAllocator>,
+    _custody: PhantomData<C>,
+}
+
+/// Private operation storage shared by seated, transferred and cancelled custody.
+#[doc(hidden)]
+pub struct RegionSetFragmentDetachCore {
     identity: RegionRootScanIdentity,
     roots: Vec<ExecutionWord>,
     completion: RegionSetFragmentDetachCompletion,
@@ -21169,7 +21176,20 @@ pub struct RegionSetFragmentDetachSessionIn<C: PinCustody> {
     publication_report: Option<RegionSetFragmentDetachReport>,
     publication: Option<RegionSetFragmentDetachPublication>,
     output_refresh: Option<RegionSetDetachOutputRefresh>,
-    _custody: PhantomData<C>,
+}
+
+impl<C: PinCustody> core::ops::Deref for RegionSetFragmentDetachSessionIn<C> {
+    type Target = RegionSetFragmentDetachCore;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core[0]
+    }
+}
+
+impl<C: PinCustody> core::ops::DerefMut for RegionSetFragmentDetachSessionIn<C> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core[0]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21463,24 +21483,7 @@ const _: () = {
 /// post-loan retirement.
 #[doc(hidden)]
 pub struct RegionSetFragmentDetachCancellation {
-    identity: RegionRootScanIdentity,
-    roots: Vec<ExecutionWord>,
-    traversal: Option<RegionSetDetachTraversal>,
-    output: Option<RegionSetDetachOutputPreparation>,
-    prepared_output: Option<RegionSetDetachPreparedSource>,
-    seal_storage: Option<FragmentStorageSealSessionStorage>,
-    backing_preparation: Option<FragmentBackingPreparationSession>,
-    proof_parts: Option<FragmentProofParts>,
-    manifest_preparation: Option<FragmentDetachManifestPreparation>,
-    manifest: Option<LocalFragmentManifest>,
-    local_preparation: Option<FragmentLocalPreparationSession>,
-    pending_building_retirement: Option<LocalFragmentBuildingRetirement>,
-    origin_install_storage: Option<FragmentDetachedOriginsPreparationStorage>,
-    pending_unique_fragment: Option<SealedUniqueFragment>,
-    structural_report: Option<StructuralFragmentSealReport>,
-    publication_report: Option<RegionSetFragmentDetachReport>,
-    publication: Option<RegionSetFragmentDetachPublication>,
-    output_refresh: Option<RegionSetDetachOutputRefresh>,
+    core: ControlBox<[RegionSetFragmentDetachCore; 1], OriginAllocator>,
 }
 
 #[derive(Clone, Copy)]

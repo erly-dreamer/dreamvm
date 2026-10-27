@@ -72,9 +72,18 @@ fn persistent_write_detach_keeps_inline_and_literal_roles_in_order() {
             [inline, compound]
         };
         let detached = heap.with_term_scope(|mut scope| {
-            let mut session = scope
+            let session = scope
                 .start_persistent_term_write_cohort_detach(&lease, roots.to_vec())
                 .unwrap();
+            assert!(core::mem::size_of::<ProcessOwnedTermCohortDetachSession>() <= 128);
+            assert!(core::mem::size_of::<ProcessOwnedTermCohortDetachCancellation>() <= 128);
+            let original_core = &session.core[0] as *const ProcessOwnedTermCohortDetachCore;
+            let forward = session.prepare_owner_transfer_storage(&mut scope, &lease).unwrap();
+            let inverse = session.prepare_owner_rollback_storage(&mut scope, &lease).unwrap();
+            let transfer = session.into_prepared_owner_transfer(forward);
+            assert_eq!(&transfer.core[0] as *const ProcessOwnedTermCohortDetachCore, original_core);
+            let mut session = transfer.into_prepared_owner_restore(inverse);
+            assert_eq!(&session.core[0] as *const ProcessOwnedTermCohortDetachCore, original_core);
             let initial =
                 scope.advance_owned_term_cohort_detach_with_budget(&lease, &mut session, 0);
             assert_eq!(initial.work_performed, 0);

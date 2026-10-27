@@ -190,7 +190,7 @@ impl RegionSetFragmentDetachCancellation {
     /// # Errors
     /// Returns the first retirement panic after all other sources retire.
     pub fn retire(self) -> std::thread::Result<()> {
-        let Self {
+        let [RegionSetFragmentDetachCore {
             identity,
             roots,
             traversal,
@@ -209,7 +209,9 @@ impl RegionSetFragmentDetachCancellation {
             publication_report,
             publication,
             output_refresh,
-        } = self;
+            completion: _,
+            retained_structural: _,
+        }] = ControlBox::into_inner(self.core);
         let mut incident = None;
         macro_rules! retire_field {
             ($value:expr) => {
@@ -257,49 +259,7 @@ impl RegionSetFragmentDetachSession {
     /// invariants are violated.
     #[must_use]
     pub fn into_cancellation(self) -> RegionSetFragmentDetachCancellation {
-        let Self {
-            identity,
-            roots,
-            traversal,
-            output,
-            prepared_output,
-            seal_storage,
-            backing_preparation,
-            proof_parts,
-            manifest_preparation,
-            manifest,
-            local_preparation,
-            pending_building_retirement,
-            origin_install_storage,
-            pending_unique_fragment,
-            structural_report,
-            publication_report,
-            publication,
-            output_refresh,
-            completion: _,
-            retained_structural: _,
-            _custody: _,
-        } = self;
-        RegionSetFragmentDetachCancellation {
-            identity,
-            roots,
-            traversal,
-            output,
-            prepared_output,
-            seal_storage,
-            backing_preparation,
-            proof_parts,
-            manifest_preparation,
-            manifest,
-            local_preparation,
-            pending_building_retirement,
-            origin_install_storage,
-            pending_unique_fragment,
-            structural_report,
-            publication_report,
-            publication,
-            output_refresh,
-        }
+        RegionSetFragmentDetachCancellation { core: self.core }
     }
 
     /// Visit every root retained by the suspended transaction.
@@ -307,17 +267,18 @@ impl RegionSetFragmentDetachSession {
         &'roots mut self,
         mut visit: impl FnMut(&'roots mut ExecutionWord),
     ) {
-        for root in &mut self.roots {
+        let core = &mut self.core[0];
+        for root in &mut core.roots {
             visit(root);
         }
-        if let Some(traversal) = &mut self.traversal {
+        if let Some(traversal) = &mut core.traversal {
             for node in &mut traversal.nodes {
                 if let Some(word) = node.selection.resident_word_mut() {
                     visit(word);
                 }
             }
         }
-        if let Some(output) = &mut self.output {
+        if let Some(output) = &mut core.output {
             let (traversal_nodes, literal_nodes) = output.source_node_batches_mut();
             for nodes in [traversal_nodes, literal_nodes].into_iter().flatten() {
                 for node in nodes {
@@ -327,14 +288,14 @@ impl RegionSetFragmentDetachSession {
                 }
             }
         }
-        if let Some(prepared) = &mut self.prepared_output {
+        if let Some(prepared) = &mut core.prepared_output {
             for node in &mut prepared.traversal.nodes {
                 if let Some(word) = node.selection.resident_word_mut() {
                     visit(word);
                 }
             }
         }
-        if let Some(publication) = &mut self.publication {
+        if let Some(publication) = &mut core.publication {
             publication.visit_roots_mut(visit);
         }
     }

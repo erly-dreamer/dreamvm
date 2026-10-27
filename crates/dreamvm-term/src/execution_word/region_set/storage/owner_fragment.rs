@@ -253,7 +253,7 @@ fn region_set_detach_report(
 fn refresh_detach_session_one(
     owner: &RegionSetOwner,
     lease: &SchedulerTermLease,
-    session: &mut RegionSetFragmentDetachSession,
+    session: &mut RegionSetFragmentDetachCore,
     observed: RegionRootScanIdentity,
     work_performed: &mut usize,
 ) -> Result<bool, RegionSetFragmentDetachRejection> {
@@ -679,7 +679,7 @@ impl RegionSetOwner {
             .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
         let traversal =
             new_region_set_detach_traversal(capture_allocator(), roots.len(), copy_literals);
-        Ok(RegionSetFragmentDetachSession {
+        let core = ControlBox::try_new_in([RegionSetFragmentDetachCore {
             identity,
             roots,
             completion,
@@ -700,8 +700,8 @@ impl RegionSetOwner {
             publication_report: None,
             publication: None,
             output_refresh: None,
-            _custody: PhantomData,
-        })
+        }], capture_allocator()).map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+        Ok(RegionSetFragmentDetachSession { core, _custody: PhantomData })
     }
 
     /// Detach a new persistent-term key/value area without inherited origins.
@@ -756,10 +756,11 @@ impl RegionSetOwner {
                 .root_scan_identity(lease)
                 .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
             let refreshed =
-                refresh_detach_session_one(self, lease, session, observed, &mut work_performed)?;
+                refresh_detach_session_one(self, lease, &mut session.core[0], observed, &mut work_performed)?;
             if !refreshed || work_performed != 0 {
                 return Ok(RegionSetFragmentDetachProgress::Pending);
             }
+            let session = &mut session.core[0];
 
             if let Some(publication) = &mut session.publication {
                 if publication.active_slots.capacity() != publication.active_carriers.len() {
@@ -1147,7 +1148,7 @@ impl RegionSetOwner {
             let observed = self
                 .root_scan_identity(lease)
                 .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
-            refresh_detach_session_one(self, lease, session, observed, &mut work_performed)
+            refresh_detach_session_one(self, lease, &mut session.core[0], observed, &mut work_performed)
         })();
         match result {
             Ok(refreshed) => RegionSetFragmentDetachStep {

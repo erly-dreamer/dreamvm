@@ -165,6 +165,13 @@ pub struct ProcessOwnedTermCohortDetachStep<T = ProcessOwnedTermCohortDetachProg
 /// Move-only process owner for one bounded immutable cohort detach.
 #[doc(hidden)]
 pub struct ProcessOwnedTermCohortDetachSession {
+    pub(super) core: Box<[ProcessOwnedTermCohortDetachCore; 1]>,
+    pub(super) detach: Option<RegionSetFragmentDetachSession>,
+}
+
+/// Custody-neutral storage admitted before the source transaction starts.
+#[doc(hidden)]
+pub struct ProcessOwnedTermCohortDetachCore {
     pub(super) roots: Vec<ExecutionWord>,
     pub(super) root_cursor: usize,
     pub(super) roles: Vec<ProcessOwnedTermCohortProjection>,
@@ -173,65 +180,48 @@ pub struct ProcessOwnedTermCohortDetachSession {
     pub(super) compound_count: usize,
     pub(super) copy_literals: bool,
     pub(super) detach_started: bool,
-    pub(super) detach: Option<RegionSetFragmentDetachSession>,
     pub(super) publication: Option<dreamvm_term::RegionSetFragmentDetachPublication>,
     pub(super) root_iter: Option<dreamvm_term::OwnedTermIter>,
     pub(super) role_cursor: usize,
     pub(super) cohort_preparation: Option<dreamvm_term::OwnedTermCohortPreparation>,
     pub(super) prepared_cohort: Option<OwnedTermCohort>,
+}
+
+impl core::ops::Deref for ProcessOwnedTermCohortDetachSession {
+    type Target = ProcessOwnedTermCohortDetachCore;
+    fn deref(&self) -> &Self::Target { &self.core[0] }
+}
+impl core::ops::DerefMut for ProcessOwnedTermCohortDetachSession {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.core[0] }
 }
 
 /// Inert custody of the original bounded source transaction and its outputs.
-/// Moving this carrier grants no root projection or destination authority.
 #[doc(hidden)]
 #[must_use = "source transaction custody must restore or retire"]
 pub struct ProcessOwnedTermCohortDetachSessionTransfer {
-    pub(super) roots: Vec<ExecutionWord>,
-    pub(super) root_cursor: usize,
-    pub(super) roles: Vec<ProcessOwnedTermCohortProjection>,
-    pub(super) compound_roots: Vec<ExecutionWord>,
-    pub(super) outputs: Vec<OwnedTerm>,
-    pub(super) compound_count: usize,
-    pub(super) copy_literals: bool,
-    pub(super) detach_started: bool,
+    pub(super) core: Box<[ProcessOwnedTermCohortDetachCore; 1]>,
     pub(super) detach: Option<dreamvm_term::RegionSetFragmentDetachSessionTransfer>,
-    pub(super) publication: Option<dreamvm_term::RegionSetFragmentDetachPublication>,
-    pub(super) root_iter: Option<dreamvm_term::OwnedTermIter>,
-    pub(super) role_cursor: usize,
-    pub(super) cohort_preparation: Option<dreamvm_term::OwnedTermCohortPreparation>,
-    pub(super) prepared_cohort: Option<OwnedTermCohort>,
 }
 
 /// Immutable outputs withdrawn from a cancelled process cohort detach.
-/// This owner has no execution seat or resume operation.
 #[doc(hidden)]
 pub struct ProcessOwnedTermCohortDetachCancellation {
-    roots: Vec<ExecutionWord>,
-    roles: Vec<ProcessOwnedTermCohortProjection>,
-    compound_roots: Vec<ExecutionWord>,
-    outputs: Vec<OwnedTerm>,
-    detach: Option<dreamvm_term::RegionSetFragmentDetachCancellation>,
-    publication: Option<dreamvm_term::RegionSetFragmentDetachPublication>,
-    root_iter: Option<dreamvm_term::OwnedTermIter>,
-    cohort_preparation: Option<dreamvm_term::OwnedTermCohortPreparation>,
-    prepared_cohort: Option<OwnedTermCohort>,
+    inner: ProcessOwnedTermCohortDetachCancellationInner,
+}
+
+enum ProcessOwnedTermCohortDetachCancellationInner {
+    Fragment(dreamvm_term::RegionSetFragmentDetachCancellation),
+    Cohort {
+        core: Box<[ProcessOwnedTermCohortDetachCore; 1]>,
+        detach: Option<dreamvm_term::RegionSetFragmentDetachCancellation>,
+    },
 }
 
 impl ProcessOwnedTermCohortDetachCancellation {
     pub(super) fn from_fragment_detach(
         detach: dreamvm_term::RegionSetFragmentDetachCancellation,
     ) -> Self {
-        Self {
-            roots: Vec::new(),
-            roles: Vec::new(),
-            compound_roots: Vec::new(),
-            outputs: Vec::new(),
-            detach: Some(detach),
-            publication: None,
-            root_iter: None,
-            cohort_preparation: None,
-            prepared_cohort: None,
-        }
+        Self { inner: ProcessOwnedTermCohortDetachCancellationInner::Fragment(detach) }
     }
 
     /// Retire all partial outputs, preserving the first cleanup incident.
@@ -239,17 +229,15 @@ impl ProcessOwnedTermCohortDetachCancellation {
     /// # Errors
     /// Returns the first panic after the remaining outputs retire.
     pub fn retire(self) -> std::thread::Result<()> {
-        let Self {
-            roots,
-            roles,
-            compound_roots,
-            outputs,
-            detach,
-            publication,
-            root_iter,
-            cohort_preparation,
-            prepared_cohort,
-        } = self;
+        let (core, detach) = match self.inner {
+            ProcessOwnedTermCohortDetachCancellationInner::Fragment(detach) => return detach.retire(),
+            ProcessOwnedTermCohortDetachCancellationInner::Cohort { core, detach } => (core, detach),
+        };
+        let [ProcessOwnedTermCohortDetachCore {
+            roots, roles, compound_roots, outputs, publication, root_iter,
+            cohort_preparation, prepared_cohort, root_cursor: _, compound_count: _,
+            copy_literals: _, detach_started: _, role_cursor: _,
+        }] = *core;
         drop(roots);
         drop(compound_roots);
         let mut incident = None;
@@ -299,48 +287,29 @@ impl ProcessOwnedTermCohortDetachSession {
     /// Consume execution seats locally and retain only immutable partial outputs.
     #[must_use]
     pub fn into_cancellation(self) -> ProcessOwnedTermCohortDetachCancellation {
-        let Self {
-            roots,
-            root_cursor: _,
-            roles,
-            compound_roots,
-            outputs,
-            compound_count: _,
-            copy_literals: _,
-            detach_started: _,
-            detach,
-            publication,
-            root_iter,
-            role_cursor: _,
-            cohort_preparation,
-            prepared_cohort,
-        } = self;
         ProcessOwnedTermCohortDetachCancellation {
-            roots,
-            roles,
-            compound_roots,
-            outputs,
-            detach: detach.map(RegionSetFragmentDetachSession::into_cancellation),
-            publication,
-            root_iter,
-            cohort_preparation,
-            prepared_cohort,
+            inner: ProcessOwnedTermCohortDetachCancellationInner::Cohort {
+                core: self.core,
+                detach: self.detach.map(RegionSetFragmentDetachSession::into_cancellation),
+            },
         }
     }
 
     /// Visit every source root retained by the suspended lower transaction.
     pub fn visit_roots_mut<'roots>(&'roots mut self, visit: impl FnMut(&'roots mut ExecutionWord)) {
         let mut visit = visit;
-        for root in &mut self.roots {
+        let Self { core, detach } = self;
+        let core = &mut core[0];
+        for root in &mut core.roots {
             visit(root);
         }
-        for root in &mut self.compound_roots {
+        for root in &mut core.compound_roots {
             visit(root);
         }
-        if let Some(detach) = &mut self.detach {
+        if let Some(detach) = detach {
             detach.visit_roots_mut(&mut visit);
         }
-        if let Some(publication) = &mut self.publication {
+        if let Some(publication) = &mut core.publication {
             publication.visit_roots_mut(visit);
         }
     }
@@ -889,7 +858,12 @@ impl ProcessTermScope<'_> {
         }
         let outputs = OwnedTermCohort::reserve_exact_storage(root_count)
             .map_err(ProcessOwnedTermCohortDetachFailure::Cohort)?;
-        Ok(ProcessOwnedTermCohortDetachSession {
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(1).map_err(|_| ProcessOwnedTermCohortDetachFailure::Scratch)?;
+        if storage.capacity() != 1 {
+            return Err(ProcessOwnedTermCohortDetachFailure::Scratch);
+        }
+        storage.push(ProcessOwnedTermCohortDetachCore {
             roots,
             root_cursor: 0,
             roles,
@@ -898,13 +872,15 @@ impl ProcessTermScope<'_> {
             compound_count: 0,
             copy_literals,
             detach_started: false,
-            detach: None,
             publication: None,
             root_iter: None,
             role_cursor: 0,
             cohort_preparation: None,
             prepared_cohort: None,
-        })
+        });
+        let core = storage.into_boxed_slice().try_into()
+            .map_err(|_| ProcessOwnedTermCohortDetachFailure::Scratch)?;
+        Ok(ProcessOwnedTermCohortDetachSession { core, detach: None })
     }
 
     /// Advance at most one charged unit of a bounded cohort detach.
@@ -914,6 +890,8 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         session: &mut ProcessOwnedTermCohortDetachSession,
     ) -> ProcessOwnedTermCohortDetachStep {
+        let ProcessOwnedTermCohortDetachSession { core, detach: detach_slot } = session;
+        let session = &mut core[0];
         let mut work_performed = 0usize;
         let result = (|| {
             let root_count = session.roots.len();
@@ -955,7 +933,7 @@ impl ProcessTermScope<'_> {
                             .start_owned_root_group_fragment_detach(lease, roots)
                     };
                     match detach {
-                        Ok(detach) => session.detach = Some(detach),
+                        Ok(detach) => *detach_slot = Some(detach),
                         Err(error) => {
                             session.roles.clear();
                             session.compound_count = 0;
@@ -1081,7 +1059,7 @@ impl ProcessTermScope<'_> {
                 return Ok(ProcessOwnedTermCohortDetachProgress::Pending);
             }
 
-            let Some(detach) = &mut session.detach else {
+            let Some(detach) = detach_slot.as_mut() else {
                 if session.role_cursor < session.roles.len() {
                     work_performed = work_performed.saturating_add(1);
                     let role = &mut session.roles[session.role_cursor];
@@ -1141,7 +1119,7 @@ impl ProcessTermScope<'_> {
                     Ok(ProcessOwnedTermCohortDetachProgress::Pending)
                 }
                 RegionSetFragmentDetachProgress::Ready => {
-                    let detach = session.detach.take().ok_or(
+                    let detach = detach_slot.take().ok_or(
                         ProcessOwnedTermCohortDetachFailure::Fragment(
                             RegionSetFragmentDetachRejection::OwnerStorageInvariant,
                         ),
@@ -1237,6 +1215,8 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         session: &mut ProcessOwnedTermCohortDetachSession,
     ) -> ProcessOwnedTermCohortDetachStep<OwnedTermCohort> {
+        let ProcessOwnedTermCohortDetachSession { core, detach } = session;
+        let session = &mut core[0];
         let mut work_performed = 0usize;
         let result = (|| {
             if session.prepared_cohort.is_none() {
@@ -1253,7 +1233,7 @@ impl ProcessTermScope<'_> {
                 pin.result
                     .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)?;
                 session.publication.take();
-            } else if session.detach.is_some() {
+            } else if detach.is_some() {
                 return Err(ProcessOwnedTermCohortDetachFailure::Fragment(
                     RegionSetFragmentDetachRejection::OwnerStorageInvariant,
                 ));

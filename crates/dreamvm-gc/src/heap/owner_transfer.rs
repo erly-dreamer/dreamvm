@@ -353,43 +353,12 @@ impl ProcessOwnedTermCohortDetachSession {
         self,
         storage: ProcessOwnedTermCohortDetachSessionOwnerTransferStorage,
     ) -> ProcessOwnedTermCohortDetachSessionTransfer {
-        let Self {
-            detach,
-            roots,
-            root_cursor,
-            roles,
-            compound_roots,
-            outputs,
-            compound_count,
-            copy_literals,
-            detach_started,
-            publication,
-            root_iter,
-            role_cursor,
-            cohort_preparation,
-            prepared_cohort,
-        } = self;
-        let detach = match (detach, storage.0) {
+        let detach = match (self.detach, storage.0) {
             (None, None) => None,
             (Some(detach), Some(storage)) => Some(detach.into_prepared_owner_transfer(storage)),
             _ => panic!("custody storage must match its unchanged source"),
         };
-        ProcessOwnedTermCohortDetachSessionTransfer {
-            detach,
-            roots,
-            root_cursor,
-            roles,
-            compound_roots,
-            outputs,
-            compound_count,
-            copy_literals,
-            detach_started,
-            publication,
-            root_iter,
-            role_cursor,
-            cohort_preparation,
-            prepared_cohort,
-        }
+        ProcessOwnedTermCohortDetachSessionTransfer { core: self.core, detach }
     }
 }
 
@@ -425,43 +394,12 @@ impl ProcessOwnedTermCohortDetachSessionTransfer {
         self,
         storage: ProcessOwnedTermCohortDetachSessionOwnerRestoreStorage,
     ) -> ProcessOwnedTermCohortDetachSession {
-        let Self {
-            detach,
-            roots,
-            root_cursor,
-            roles,
-            compound_roots,
-            outputs,
-            compound_count,
-            copy_literals,
-            detach_started,
-            publication,
-            root_iter,
-            role_cursor,
-            cohort_preparation,
-            prepared_cohort,
-        } = self;
-        let detach = match (detach, storage.0) {
+        let detach = match (self.detach, storage.0) {
             (None, None) => None,
             (Some(detach), Some(storage)) => Some(detach.into_prepared_owner_restore(storage)),
             _ => panic!("custody storage must match its unchanged source"),
         };
-        ProcessOwnedTermCohortDetachSession {
-            detach,
-            roots,
-            root_cursor,
-            roles,
-            compound_roots,
-            outputs,
-            compound_count,
-            copy_literals,
-            detach_started,
-            publication,
-            root_iter,
-            role_cursor,
-            cohort_preparation,
-            prepared_cohort,
-        }
+        ProcessOwnedTermCohortDetachSession { core: self.core, detach }
     }
 }
 
