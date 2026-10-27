@@ -97,7 +97,6 @@ enum RegionSetPortableHashRoot {
 
 enum RegionSetPortableHashEntryRoot {
     Resident(RegionSetPortableHashRoot),
-    Persistent(PersistentMapPairRoot),
 }
 
 struct RegionSetPortableHashMapEntry {
@@ -151,7 +150,6 @@ impl<C: PinCustody> RegionSetPortableHashMapFrameIn<C> {
 
 enum RegionSetPortableHashWork {
     Resident(RegionSetPortableHashRoot),
-    Persistent(PersistentMapPairRoot),
     Immutable(OwnedTermVisitCursor),
     ResidentChildren {
         source: RegionSetPortableHashRoot,
@@ -193,10 +191,6 @@ enum RegionSetPortableHashWork {
         frame: usize,
         next: usize,
         value_next: bool,
-    },
-    StoreMapPairs {
-        store: Arc<PersistentMapStore>,
-        checkpoint: PersistentMapSnapshotCheckpoint,
     },
     EndBigInt,
     EndBinary,
@@ -748,32 +742,6 @@ impl RegionSetOwner {
         semantic
             .resident_field_word(object, index)
             .map_err(portable_hash_projection)
-    }
-
-    fn portable_hash_base_entry(
-        &self,
-        source: ExecutionWord,
-        checkpoint: RegionSetPersistentMapSnapshotCheckpoint,
-    ) -> Result<(PersistentMapPairRoot, PersistentMapPairRoot), RegionSetPortableHashRejection>
-    {
-        let descriptor = self
-            .map_update_hamt_descriptor(source)
-            .ok_or(RegionSetPortableHashRejection::Projection)?;
-        let selection = descriptor
-            .store
-            .prepare_representation_snapshot_import(
-                checkpoint.inner,
-                PersistentMapSnapshotDirection::Forward,
-                PersistentMapSnapshotRole::Association,
-            )
-            .map_err(portable_hash_projection)?;
-        let PersistentMapSnapshotSelection::Selected { import, .. } = selection else {
-            return Err(RegionSetPortableHashRejection::Projection);
-        };
-        let PersistentMapSnapshotImport::Association { key, value } = import else {
-            return Err(RegionSetPortableHashRejection::Projection);
-        };
-        Ok((key, value))
     }
 
     /// Advance no more than `work_budget` source actions.
@@ -1785,73 +1753,6 @@ impl RegionSetOwner {
                         work_charged
                     );
                 }
-                RegionSetPortableHashWork::Persistent(root) => match root {
-                    PersistentMapPairRoot::Inline(value) => {
-                        if let Some(value) = value.as_small() {
-                            emit!(PortableHashEvent::Integer(value), work_charged);
-                        } else if let Some(atom) = value.as_atom() {
-                            emit!(PortableHashEvent::Atom(atom.as_bytes()), work_charged);
-                        } else if value.is_empty_tuple() {
-                            need_traversal!(
-                                1,
-                                RegionSetPortableHashWork::Persistent(
-                                    PersistentMapPairRoot::Inline(value)
-                                ),
-                                work_charged
-                            );
-                            session.work.push(RegionSetPortableHashWork::End);
-                            emit!(PortableHashEvent::BeginTuple { arity: 0 }, work_charged);
-                        } else if value.is_nil() {
-                            emit!(PortableHashEvent::Nil, work_charged);
-                        } else {
-                            return Err(RegionSetPortableHashRejection::Projection);
-                        }
-                    }
-                    PersistentMapPairRoot::Fragment(root) => {
-                        need_traversal!(
-                            1,
-                            RegionSetPortableHashWork::Persistent(PersistentMapPairRoot::Fragment(
-                                root
-                            )),
-                            work_charged
-                        );
-                        session.work.push(RegionSetPortableHashWork::Immutable(
-                            OwnedTermVisitCursor::new_for_portable_hash(
-                                OwnedTerm::from_persistent_map_pair_fragment(root),
-                            ),
-                        ));
-                        work_charged += 1;
-                    }
-                    PersistentMapPairRoot::NestedMap(edge) => {
-                        let store = edge.into_map_pair_store();
-                        let pair_count = store.len();
-                        let additional = 1 + usize::from(pair_count != 0);
-                        let required = session
-                            .work
-                            .len()
-                            .checked_add(additional)
-                            .ok_or(RegionSetPortableHashRejection::Capacity)?;
-                        if session.work.capacity() < required {
-                            session.work.push(RegionSetPortableHashWork::Persistent(
-                                PersistentMapPairRoot::NestedMap(
-                                    PersistentNestedStoreEdge::from_shared(store),
-                                ),
-                            ));
-                            return Ok(RegionSetPortableHashProgress::NeedCapacity {
-                                work_charged,
-                                need: RegionSetPortableHashCapacityNeed::Traversal { required },
-                            });
-                        }
-                        session.work.push(RegionSetPortableHashWork::End);
-                        if pair_count != 0 {
-                            session.work.push(RegionSetPortableHashWork::StoreMapPairs {
-                                store,
-                                checkpoint: PersistentMapSnapshotCheckpoint::Initial,
-                            });
-                        }
-                        emit!(PortableHashEvent::BeginMap { pair_count }, work_charged);
-                    }
-                },
                 RegionSetPortableHashWork::Immutable(mut cursor) => {
                     let progress = cursor
                         .resume(
@@ -1893,47 +1794,6 @@ impl RegionSetOwner {
                             work_charged += charged;
                         }
                     }
-                }
-                RegionSetPortableHashWork::StoreMapPairs { store, checkpoint } => {
-                    need_traversal!(
-                        3,
-                        RegionSetPortableHashWork::StoreMapPairs {
-                            store: Arc::clone(&store),
-                            checkpoint,
-                        },
-                        work_charged
-                    );
-                    let selection = store
-                        .prepare_representation_snapshot_import(
-                            checkpoint,
-                            PersistentMapSnapshotDirection::Forward,
-                            PersistentMapSnapshotRole::Association,
-                        )
-                        .map_err(portable_hash_projection)?;
-                    let PersistentMapSnapshotSelection::Selected {
-                        import,
-                        next_checkpoint,
-                        has_more,
-                    } = selection
-                    else {
-                        return Err(RegionSetPortableHashRejection::Projection);
-                    };
-                    let PersistentMapSnapshotImport::Association { key, value } = import else {
-                        return Err(RegionSetPortableHashRejection::Projection);
-                    };
-                    if has_more {
-                        session.work.push(RegionSetPortableHashWork::StoreMapPairs {
-                            store,
-                            checkpoint: next_checkpoint,
-                        });
-                    }
-                    session
-                        .work
-                        .push(RegionSetPortableHashWork::Persistent(value));
-                    session
-                        .work
-                        .push(RegionSetPortableHashWork::Persistent(key));
-                    work_charged += 1;
                 }
                 RegionSetPortableHashWork::ResidentMapCollect { frame: frame_index } => {
                     let source_root = session
@@ -2250,14 +2110,7 @@ impl RegionSetOwner {
                             entry,
                             ..
                         } => {
-                            let entry = if let Some(checkpoint) = entry.base_checkpoint() {
-                                let (key, value) =
-                                    self.portable_hash_base_entry(source, checkpoint)?;
-                                RegionSetPortableHashMapEntry {
-                                    key: Some(RegionSetPortableHashEntryRoot::Persistent(key)),
-                                    value: Some(RegionSetPortableHashEntryRoot::Persistent(value)),
-                                }
-                            } else {
+                            let entry = {
                                 let source_roots = [source];
                                 let roots = PreparedMapUpdateResidentRootSet::new(
                                     &source_roots,
@@ -2411,9 +2264,6 @@ impl RegionSetOwner {
                     session.work.push(match root {
                         RegionSetPortableHashEntryRoot::Resident(root) => {
                             RegionSetPortableHashWork::Resident(root)
-                        }
-                        RegionSetPortableHashEntryRoot::Persistent(root) => {
-                            RegionSetPortableHashWork::Persistent(root)
                         }
                     });
                     work_charged += 1;
