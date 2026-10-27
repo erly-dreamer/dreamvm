@@ -86,6 +86,18 @@ pub(crate) enum PendingSelectedRustHostSendState {
         request: dreamvm_process::ResidentSendSourceDetachRequest,
         retirement_incident: bool,
     },
+    PaidStart {
+        preflight: crate::task::PendingResidentSendPreflight,
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+        sources: dreamvm_process::ResidentSendSources,
+        retirement_incident: bool,
+    },
+    PaidProgress {
+        preflight: crate::task::PendingResidentSendPreflight,
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+        sources: dreamvm_process::ResidentNativeSendPaidSources,
+        retirement_incident: bool,
+    },
     Prepared(crate::task::PendingResidentSend),
 }
 
@@ -252,7 +264,11 @@ impl PendingSelectedRustHostSend {
         &self,
     ) -> Option<dreamvm_process::ResidentSendSourceDetachRequest> {
         match self.state.as_ref() {
-            Some(PendingSelectedRustHostSendState::Detaching { request, .. }) => Some(*request),
+            Some(
+                PendingSelectedRustHostSendState::Detaching { request, .. }
+                | PendingSelectedRustHostSendState::PaidStart { request, .. }
+                | PendingSelectedRustHostSendState::PaidProgress { request, .. },
+            ) => Some(*request),
             Some(
                 PendingSelectedRustHostSendState::Unprepared { .. }
                 | PendingSelectedRustHostSendState::Preflight { .. }

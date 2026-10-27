@@ -218,6 +218,34 @@ impl ProcessKernel {
                 },
                 self.vm_registries.clone(),
             ),
+            PendingSelectedRustHostSendState::PaidStart {
+                preflight,
+                request,
+                sources,
+                retirement_incident,
+            } => (
+                preflight,
+                EitherRustHostSource::PaidStart {
+                    request,
+                    sources,
+                    retirement_incident,
+                },
+                self.vm_registries.clone(),
+            ),
+            PendingSelectedRustHostSendState::PaidProgress {
+                preflight,
+                request,
+                sources,
+                retirement_incident,
+            } => (
+                preflight,
+                EitherRustHostSource::PaidProgress {
+                    request,
+                    sources,
+                    retirement_incident,
+                },
+                self.vm_registries.clone(),
+            ),
             other => {
                 let pending = PendingSelectedRustHostSend::from_state_for(purpose, other);
                 let incident = pending.retire_with_incident();
@@ -299,8 +327,83 @@ impl ProcessKernel {
         let term_lease = state_owner.term_domain_lease();
         let mut detach_started = false;
         let mut detach_retirement = None;
+        let mut paid_source_retirement = None;
         let prepared = lease.with_gc_scope(key, |process, mut heap_scope, mut store| {
             let start = match source_state {
+                EitherRustHostSource::PaidStart {
+                    request,
+                    sources,
+                    retirement_incident,
+                } => {
+                    let (mut roles, paid) = match sources.into_native_paid_roles() {
+                        Ok(parts) => parts,
+                        Err(sources) => {
+                            return RustHostSourceBuildPass::Retry(
+                                PendingSelectedRustHostSendState::PaidStart {
+                                    preflight,
+                                    request,
+                                    sources,
+                                    retirement_incident,
+                                },
+                            );
+                        }
+                    };
+                    let mut purposes = Vec::new();
+                    if purposes.try_reserve_exact(roles.len()).is_err() {
+                        return RustHostSourceBuildPass::Retry(
+                            PendingSelectedRustHostSendState::PaidStart {
+                                preflight,
+                                request,
+                                sources: paid.restore(roles),
+                                retirement_incident,
+                            },
+                        );
+                    }
+                    purposes.push(dreamvm_term::SelectedSendCopyRole::PayloadLitopt);
+                    if paid.has_label() {
+                        purposes.push(dreamvm_term::SelectedSendCopyRole::Ordinary);
+                    }
+                    let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+                    match term_context
+                        .start_selected_owned_send_preparation(term_lease, &mut roles, purposes)
+                    {
+                        Ok(preparation) => {
+                            process
+                                .with_resident_send_source_detach_mut(request, |session| {
+                                    session.install_native_owned_preparation(preparation)
+                                })
+                                .expect("the native source retains its exact Process slot");
+                            detach_started = true;
+                            return RustHostSourceBuildPass::Retry(
+                                PendingSelectedRustHostSendState::PaidProgress {
+                                    preflight,
+                                    request,
+                                    sources: paid,
+                                    retirement_incident,
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            let sources = paid.restore(roles);
+                            if crate::root_inventory::cohort_detach_allocation_failure(&error) {
+                                return RustHostSourceBuildPass::Retry(
+                                    PendingSelectedRustHostSendState::PaidStart {
+                                        preflight,
+                                        request,
+                                        sources,
+                                        retirement_incident,
+                                    },
+                                );
+                            }
+                            paid_source_retirement = Some(sources);
+                            return RustHostSourceBuildPass::Fatal {
+                                failure: Failure::Detach,
+                                retirement_incident,
+                                incident: None,
+                            };
+                        }
+                    }
+                }
                 EitherRustHostSource::Build {
                     owned,
                     plan,
@@ -426,7 +529,18 @@ impl ProcessKernel {
                                 crate::task::PendingResidentSendDestination::LocalPid { .. }
                                     | crate::task::PendingResidentSendDestination::LocalAlias { .. }
                             ) {
-                                preflight.completion = crate::task::PendingResidentSendCompletion::RustHost(Some(request));
+                                preflight.completion =
+                                    crate::task::PendingResidentSendCompletion::RustHost(Some(
+                                        request,
+                                    ));
+                                return RustHostSourceBuildPass::Retry(
+                                    PendingSelectedRustHostSendState::PaidStart {
+                                        preflight,
+                                        request,
+                                        sources,
+                                        retirement_incident,
+                                    },
+                                );
                             }
                             RustHostSourceBuildPass::Ready(
                                 crate::task::PendingResidentSend::rust_host_prepared(
@@ -505,6 +619,15 @@ impl ProcessKernel {
             }
         });
         lease.finish();
+        if let Some(source) = paid_source_retirement.take()
+            && let Some(incident) = retire_selected_send_values(source)
+        {
+            return RustHostSendSourceSettlement::Fatal {
+                failure: Failure::Detach,
+                retirement_incident: true,
+                incident: Some(incident),
+            };
+        }
         if let Some(cancellation) = detach_retirement.take()
             && let Err(incident) = cancellation.retire()
         {
@@ -1953,7 +2076,9 @@ impl ProcessKernel {
             },
             build @ (PendingSelectedRustHostSendState::Build { .. }
             | PendingSelectedRustHostSendState::Owned { .. }
-            | PendingSelectedRustHostSendState::Detaching { .. }) => {
+            | PendingSelectedRustHostSendState::Detaching { .. }
+            | PendingSelectedRustHostSendState::PaidStart { .. }
+            | PendingSelectedRustHostSendState::PaidProgress { .. }) => {
                 let pending = PendingSelectedRustHostSend::from_state_for(purpose, build);
                 match self.prepare_rust_host_selected_send_source(&pid, directory, key, pending) {
                     RustHostSendSourceSettlement::SystemLimit => {
