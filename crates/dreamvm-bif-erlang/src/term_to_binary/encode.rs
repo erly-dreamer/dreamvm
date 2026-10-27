@@ -10,7 +10,7 @@ use dreamvm_term::{
 
 mod sort;
 
-type MapCursor = Box<[RegionSetEtfEncodeMapCursor; 1]>;
+type MapCursor = Vec<RegionSetEtfEncodeMapCursor>;
 
 #[cfg(test)]
 thread_local! {
@@ -23,11 +23,9 @@ fn try_map_cursor() -> Option<MapCursor> {
         return None;
     }
     let mut storage = Vec::new();
-    if storage.try_reserve_exact(1).is_err() || storage.capacity() != 1 {
-        return None;
-    }
+    storage.try_reserve_exact(1).ok()?;
     storage.push(RegionSetEtfEncodeMapCursor::default());
-    storage.into_boxed_slice().try_into().ok()
+    Some(storage)
 }
 
 pub(super) enum Frame {
@@ -134,7 +132,8 @@ fn pay_map_internal(internal: &mut usize, size_only: bool, units: &mut i64) -> b
 }
 
 /// Advance one existing frame without installing anything in the process heap.
-/// Fallible scratch admission precedes withdrawal of the current frame.
+/// Frame-stack reservation precedes withdrawal. A refused map cursor
+/// admission restores the source before the stream receives its header.
 pub(super) fn advance(
     reader: &Reader<'_>,
     stream: &mut SelectedEtfEncodeStream,
