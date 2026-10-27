@@ -3855,8 +3855,7 @@ fn b5_borrowed_binary_lease_rejects_active_and_pinned_writer_epochs() {
 #[test]
 fn b5_binary_lease_scan_rejects_inexact_generation_totals() {
     for generation in [BinaryLeaseGeneration::Young, BinaryLeaseGeneration::Old] {
-        let mut visited = [0];
-        let mut report = match generation {
+        let report = match generation {
             BinaryLeaseGeneration::Young => B5BinaryVHeapScan {
                 young_words: 1,
                 ..B5BinaryVHeapScan::default()
@@ -3867,8 +3866,20 @@ fn b5_binary_lease_scan_rejects_inexact_generation_totals() {
             },
         };
         let before = report;
+        let mut descriptors = BuildVec::new_in(capture_allocator());
+        descriptors.push(0);
+        let mut trace = B5Reachability {
+            young_object_starts: BuildVec::new_in(capture_allocator()),
+            old_object_starts: BuildVec::new_in(capture_allocator()),
+            descriptors,
+            minor_cold: None,
+            binary_policy_credit: [0; 2],
+            binary_charge_descriptor_start: 0,
+            binary_vheap: report,
+            young_binary_survivors: B5BinaryVHeapScan::default(),
+        };
         assert!(matches!(
-            mark_reachable_binary_lease(
+            trace.mark_binary_lease(
                 ValidatedBinaryLease {
                     root_identity: 0,
                     writable_active: false,
@@ -3880,15 +3891,15 @@ fn b5_binary_lease_scan_rejects_inexact_generation_totals() {
                     generation,
                     age: HeapObjectAge::from_binary_generation(generation),
                 },
-                &mut visited,
-                &mut report,
-                &mut B5BinaryVHeapScan::default(),
             ),
             Err(B5RelocationRejection::BinaryVHeapAccountingOverflow {
                 generation: observed,
             }) if observed == generation,
         ));
-        assert_eq!(report, before, "overflow must not publish a partial total");
+        assert_eq!(
+            trace.binary_vheap, before,
+            "overflow must not publish a partial total"
+        );
     }
 }
 

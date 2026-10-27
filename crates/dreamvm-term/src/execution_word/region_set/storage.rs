@@ -21789,33 +21789,6 @@ fn reserve_b5_trace_work(
     Ok(())
 }
 
-fn mark_reachable_binary_lease(
-    lease: ValidatedBinaryLease,
-    descriptor_visited: &mut [u8],
-    report: &mut B5BinaryVHeapScan,
-    young_survivors: &mut B5BinaryVHeapScan,
-) -> Result<(), B5RelocationRejection> {
-    let visited = descriptor_visited
-        .get_mut(lease.slot_index)
-        .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-    if std::mem::replace(visited, 1) != 0 {
-        return Ok(());
-    }
-    if lease.borrowed_immutable {
-        return Ok(());
-    }
-    fold_binary_lease_charge(lease.generation, lease.retained_words, 1, report)?;
-    if lease.age == HeapObjectAge::Survivor {
-        fold_binary_lease_charge(
-            BinaryLeaseGeneration::Young,
-            lease.retained_words,
-            1,
-            young_survivors,
-        )?;
-    }
-    Ok(())
-}
-
 fn fold_binary_lease_charge(
     generation: BinaryLeaseGeneration,
     retained_words: usize,
