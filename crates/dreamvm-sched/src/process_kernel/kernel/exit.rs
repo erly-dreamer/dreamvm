@@ -2868,6 +2868,9 @@ impl ProcessKernel {
         else {
             return PendingWorkOverflowReasonBuild::Absent;
         };
+        // Selected owner exit supersedes any stopped collection before it
+        // builds a terminal reason under the same heap authority.
+        lease.body_mut().pending_gc.take();
         let Some(source) = *pending_work_overflow else {
             return PendingWorkOverflowReasonBuild::Absent;
         };

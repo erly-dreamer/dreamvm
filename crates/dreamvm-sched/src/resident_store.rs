@@ -563,6 +563,8 @@ pub(crate) enum ResidentRootAuthorityBlock {
     Execution(ResidentExecutionKind),
     #[cfg(feature = "beam")]
     LiteralRelease,
+    #[cfg(not(feature = "beam"))]
+    Collection,
 }
 
 /// Owner-minted proof for detached resident-store state.
@@ -9968,6 +9970,12 @@ impl<'store> RunLease<'store> {
             Option<CurrentPendingResidentAction<'scope>>,
         ) -> R,
     ) -> Result<R, ResidentRootAuthorityBlock> {
+        if matches!(
+            &self.body().pending_gc,
+            Some(dreamvm_gc::ProcessRegionCollectionAdmission::Resume(_))
+        ) {
+            return Err(ResidentRootAuthorityBlock::Collection);
+        }
         self.validate_gc_root_authority()?;
         let address = self.address;
         let store = self

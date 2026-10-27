@@ -4,6 +4,7 @@ use crate::process_kernel::*;
 
 // Standalone Rust hosts retain their existing soft GC threshold. They have no
 // BEAM continuation/native redzone contract; physical safety belongs to B5.
+#[cfg(feature = "beam")]
 const RUST_HOST_GC_RESERVED_WORDS: usize = 1;
 
 #[cfg(feature = "beam")]
