@@ -5305,7 +5305,6 @@ pub struct PreparedResidentScalarSnapshotBatch {
     reason = "the source-free cursor stays inline rather than allocating for each bounded prefix"
 )]
 enum PreparedResidentScalarSnapshotSource {
-    Overlay(Box<[PreparedMapUpdateResidentSemanticRootNeed]>),
     Direct {
         cursor: DirectHamtPairCursor,
         role: RegionSetPersistentMapSnapshotRole,

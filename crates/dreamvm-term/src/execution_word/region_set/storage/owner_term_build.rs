@@ -535,7 +535,6 @@ impl RegionSetOwner {
             .map_err(RegionSetTermBuildRejection::ExistingValue)?;
         let original_cursor = match &batch.source {
             PreparedResidentScalarSnapshotSource::Direct { cursor, .. } => Some(cursor.clone()),
-            PreparedResidentScalarSnapshotSource::Overlay(_) => None,
         };
         let mut heads = Vec::new();
         heads
@@ -558,28 +557,6 @@ impl RegionSetOwner {
             }
         };
         match &mut batch.source {
-            PreparedResidentScalarSnapshotSource::Overlay(needs) => {
-                let mut open_source = None;
-                for need in needs.iter() {
-                    if need.source_role() != batch.source_role {
-                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                    }
-                    let mut head = ExecutionWord::nil();
-                    self.fulfill_map_update_resident_semantic_root_with_identity(
-                        &identity,
-                        map,
-                        batch.source_role,
-                        need,
-                        &mut head,
-                        &mut open_source,
-                    )
-                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                    if !scalar(head)? {
-                        break;
-                    }
-                    heads.push(head);
-                }
-            }
             PreparedResidentScalarSnapshotSource::Direct {
                 cursor,
                 role,
