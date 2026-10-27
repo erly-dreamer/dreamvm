@@ -4948,6 +4948,45 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
                     && !copy_observation.is_empty()
                 {
+                    if !self
+                        .context
+                        .monitor_target_is_live(delivery.destination_pid())
+                    {
+                        let mut retirement = Vec::new();
+                        if retirement.try_reserve_exact(1).is_err() {
+                            drop(postpublication_containment);
+                            return RunningResidentSendSettlement::Retry(
+                                crate::task::PendingResidentSend::Prepared {
+                                    admission: None,
+                                    completion,
+                                    ordinary: Default::default(),
+                                    seq_trace: None,
+                                    payload: PendingResidentSendPayload::Ready(
+                                        delivery,
+                                        copy_observation,
+                                    ),
+                                },
+                            );
+                        }
+                        retirement.push((delivery, copy_observation));
+                        task.interp.retain_resident_code_mutation_retirement(
+                            dreamvm_interp::ResidentCodeMutationRetirement::SendDelivery(
+                                retirement,
+                            ),
+                        );
+                        task.interp.settle_selected_send_copy(request, 0);
+                        let crate::task::PendingResidentSendCompletion::Beam(request) = completion
+                        else {
+                            unreachable!("the dead local destination retains its BEAM send");
+                        };
+                        return self.finish_selected_beam_send_after_publication(
+                            task,
+                            heap_scope,
+                            request,
+                            beam_completion.expect("the send retains its result"),
+                            postpublication_containment,
+                        );
+                    }
                     let observation = &mut copy_observation[0];
                     let Some(words) = observation.role_words(0) else {
                         drop(postpublication_containment);
@@ -5018,6 +5057,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             task.interp.settle_selected_send_copy(request, 0);
                         }
                         Ok(Ok(_)) => {
+                            assert!(
+                                accepted.is_some(),
+                                "an accepted local send retains its mode receipt"
+                            );
                             task.interp.retain_resident_code_mutation_retirement(
                                 dreamvm_interp::ResidentCodeMutationRetirement::SendObservation(
                                     copy_observation,
@@ -5034,11 +5077,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 Err(incident),
                                 &mut postpublication_containment.terminal.holder_drop_panic,
                             );
-                            return self.finish_selected_beam_send_postpublication(
+                            if accepted.is_some() {
+                                let crate::task::PendingResidentSendCompletion::Beam(request) =
+                                    completion
+                                else {
+                                    unreachable!(
+                                        "an accepted selected send retains its BEAM completion"
+                                    );
+                                };
+                                return self.finish_selected_beam_send_after_publication(
+                                    task,
+                                    heap_scope,
+                                    request,
+                                    beam_completion.expect("the send retains its result"),
+                                    postpublication_containment,
+                                );
+                            }
+                            let failure = self.abort_selected_send_completion(
                                 task,
-                                heap_scope,
-                                postpublication_containment,
+                                &mut completion,
+                                Failure::Publication,
                             );
+                            return RunningResidentSendSettlement::Fatal(failure);
                         }
                     }
                 } else {
