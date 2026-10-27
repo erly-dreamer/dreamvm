@@ -824,6 +824,7 @@ pub(crate) struct PendingSystemTaskGc {
 )]
 pub(crate) enum PendingSystemTaskGcPurpose {
     Requests,
+    NativeLiteralRelease,
     LiteralRelease {
         request: Option<dreamvm_process::PendingPersistentLiteralRelease>,
         copied: bool,
@@ -853,7 +854,7 @@ impl PendingSystemTaskGcPurpose {
             Self::LiteralRelease { request, .. } => request
                 .take()
                 .map_or(Ok(()), retire_literal_release_request),
-            Self::Requests => Ok(()),
+            Self::Requests | Self::NativeLiteralRelease => Ok(()),
         }
     }
 
@@ -905,6 +906,12 @@ impl PendingGc {
         }
     }
 
+    pub(crate) fn is_native_literal_release(&self) -> bool {
+        matches!(self, Self::SystemTask(PendingSystemTaskGc {
+            purpose: PendingSystemTaskGcPurpose::NativeLiteralRelease, ..
+        }))
+    }
+
     pub(crate) fn is_literal_release(&self) -> bool {
         matches!(
             self,
@@ -928,7 +935,7 @@ impl PendingGc {
         }
         match self {
             Self::SystemTask(pending) => {
-                if matches!(pending.purpose, PendingSystemTaskGcPurpose::LiteralRelease { .. }) {
+                if matches!(pending.purpose, PendingSystemTaskGcPurpose::LiteralRelease { .. } | PendingSystemTaskGcPurpose::NativeLiteralRelease) {
                     !matches!(pending.phase, Some(PendingSelectedGcPhase::Cancelled))
                 } else {
                     pending.phase.as_ref().is_some_and(phase_freezes)

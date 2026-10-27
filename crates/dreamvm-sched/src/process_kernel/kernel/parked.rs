@@ -1709,10 +1709,11 @@ impl ProcessKernel {
 
     /// Advance the resident-owned taskless GC purpose through its original trace edges.
     #[cfg(feature = "beam")]
-    fn advance_taskless_system_gc(
+    pub(crate) fn advance_taskless_system_gc(
         &mut self,
         pid: &DreamPid,
         mut ports: Option<&mut dreamvm_port::PortTable>,
+        literal_release: bool,
     ) -> Result<(), SelectedSystemTaskService> {
         use crate::run_loop::{
             PendingGc, PendingSelectedGcPhase as Phase, PendingSystemTaskGc,
@@ -1728,13 +1729,16 @@ impl ProcessKernel {
             };
             let generation = lease.address().directory_generation();
             let initial = lease.with_taskless_gc_scope(|process, heap, _store| {
-                let requests = process.prepare_selected_pending_system_gc().ok()?;
-                if requests.is_empty() {
-                    return Some(None);
+                if !literal_release {
+                    let requests = process.prepare_selected_pending_system_gc().ok()?;
+                    if requests.is_empty() {
+                        return Some(None);
+                    }
                 }
                 let mode = process.flags.gc_request?;
                 let observation = heap.observation();
-                let kind = if mode == dreamvm_process::GcRequest::Minor
+                let kind = if !literal_release
+                    && mode == dreamvm_process::GcRequest::Minor
                     && observation.minor_gcs < observation.max_minor_gcs
                 {
                     dreamvm_term::RegionSetCollectionKind::Minor
@@ -1760,7 +1764,11 @@ impl ProcessKernel {
                 let traced = vm_present
                     && process.flags.effective_trace_flags() & dreamvm_trace::flags::TRACE_GC != 0;
                 Some(Some(PendingSystemTaskGc {
-                    purpose: Purpose::Requests,
+                    purpose: if literal_release {
+                        Purpose::NativeLiteralRelease
+                    } else {
+                        Purpose::Requests
+                    },
                     requested_mode: mode,
                     start_info: info,
                     generation,
@@ -1855,6 +1863,12 @@ impl ProcessKernel {
                     self.exit_process(pid, ExitReason::Killed);
                     return Err(SelectedSystemTaskService::Completed);
                 }
+                if literal_release {
+                    let seat = self.with_gc_seat_mut(pid, |seat| seat.take()).flatten();
+                    if let Some(incident) = seat.and_then(retire_selected_send_values) {
+                        return Err(SelectedSystemTaskService::Contained(incident));
+                    }
+                }
                 return Ok(());
             }
             let accounting = Arc::clone(&self.gc_accounting);
@@ -1939,6 +1953,13 @@ impl ProcessKernel {
                     Ok(dreamvm_gc::ProcessRegionCollectionOutcome::Completed(commit)) => {
                         process.take_gc_request();
                         process.inbox.collection_completed(off_heap);
+                        if literal_release {
+                            process.set_persistent_literal_release_native_phase(
+                                dreamvm_process::PersistentLiteralReleaseNativePhase::Copy {
+                                    max_heap_reported: false,
+                                },
+                            );
+                        }
                         let reductions = (commit.reduction_cost as u64)
                             .saturating_mul(dreamvm_interp::LatencyPolicy::COST_MULTIPLIER_NUMERATOR as u64)
                             / dreamvm_interp::LatencyPolicy::COST_MULTIPLIER_DENOMINATOR as u64;
@@ -1984,7 +2005,7 @@ impl ProcessKernel {
         pid: &DreamPid,
         ports: Option<&mut dreamvm_port::PortTable>,
     ) -> SelectedSystemTaskService {
-        if let Err(service) = self.advance_taskless_system_gc(pid, ports) {
+        if let Err(service) = self.advance_taskless_system_gc(pid, ports, false) {
             return service;
         }
         let retirement_incident = self

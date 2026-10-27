@@ -1478,6 +1478,15 @@ impl Scheduler {
                     process.has_high_priority_signal() || process.has_pending_fatal_exit()
                 }).unwrap_or(false);
             if !terminal {
+                let native_release = self.kernel.with_gc_seat(pid, |seat| {
+                    seat.as_ref().and_then(|seat| seat[0].as_ref())
+                        .is_some_and(crate::run_loop::PendingGc::is_native_literal_release)
+                }).unwrap_or(false);
+                if native_release {
+                    return self.kernel.complete_native_persistent_literal_release_with_ports(
+                        pid, Some(&mut self.io.port_table),
+                    ).unwrap_or(false);
+                }
                 return match self.kernel.complete_taskless_selected_system_tasks_with_ports(
                     pid, Some(&mut self.io.port_table),
                 ) {
@@ -2491,7 +2500,7 @@ impl Scheduler {
                     == Some(crate::resident_store::ResidentExecutionKind::Taskless)
                 {
                     self.kernel
-                        .complete_native_persistent_literal_release(pid)
+                        .complete_native_persistent_literal_release_with_ports(pid, Some(&mut self.io.port_table))
                         .unwrap_or(false)
                 } else {
                     self.service_selected_parked_system_tasks(pid, &mut service_progress)
@@ -2860,7 +2869,7 @@ impl Scheduler {
                 == Some(crate::resident_store::ResidentExecutionKind::Taskless)
             {
                 self.kernel
-                    .complete_native_persistent_literal_release(pid)
+                    .complete_native_persistent_literal_release_with_ports(pid, Some(&mut self.io.port_table))
                     .unwrap_or(false)
             } else {
                 self.service_selected_parked_system_tasks(pid, progress)
