@@ -10,26 +10,28 @@ and settings. Current pinned OTP separately owns semantic correctness.
 
 ## Latest focused comparison
 
-The [cold detach storage comparison](runs/cold-detach-operation-core-2026-10-27.md)
-measures the reviewed operation-storage candidate on its ordinary release.
-Against its published parent, ring uses 35.5% less whole-child CPU, gen_server
-15.6% less, external call 13.4% less and ETF 4.9% less. Short append improves
-4.3%; long append is effectively flat. The maintained native controls improve
-2.0% for a small compound and 6.5% for a 64 KiB binary batch, each with eight
-concurrent round trips. Their measured units and build class differ from CLI
-CPU and from serial request latency.
+The [Young-only collection control](runs/young-only-collection-2026-10-27.md)
+compares the published collector with its preceding ordinary release. For 256
+confirmed Minor requests with fixed 32-cell temporary batches, whole-child CPU
+falls 14.72%, 70.36% and 87.27% at 1,024, 32,768 and 262,144 retained Old
+list cells. The setup-control CPU ranges overlap. Candidate work still grows
+with the retained list; variable Young reservation, setup, allocation and
+counter observation prevent treating the result as isolated GC latency or
+Old-size independence. A separate profile identifies Young plan and buffer
+preparation as the next cost to investigate. This control does not establish
+recovery on the original benchmark basket.
 
-Ring command peak RSS falls from about 393 to 204 MiB; the other command peaks
-increase modestly. This is not a parked-process density result. Direct matched
-historical controls still cost 4.09x CPU for ring, 5.15x for gen_server, 8.73x
-for ETF, 2.47x for external call and 1.71x for long append. Short append costs
-5.91x. None reaches the historical CPU reference.
+The preceding [cold detach storage comparison](runs/cold-detach-operation-core-2026-10-27.md)
+found lower whole-child CPU for ring, gen_server, external call and ETF against
+its own parent, and lower native batch time on its maintained controls. Its
+matched historical controls still exceed the pre-C1/C3 CPU reference: ring
+4.09x, gen_server 5.15x, ETF 8.73x, external call 2.47x, long append 1.71x
+and short append 5.91x. These describe that older frozen product, not the new
+collector. Command peak RSS is not parked-process density.
 
-Source reviews, required gate stages and focused ownership controls pass.
-Workspace nextest finds one stale iterator fault-injection target; its repair
-passes the focused map family and preserves terminal-failure and live-GC
-controls. All other executed workspace tests pass. Local gains do not close full
-original metrics or final release checks.
+The published collection batch and subsequent workspace repairs passed their
+focused checks and reviews. The full workspace sweep has not been repeated on
+the corrected source; final DREAM and erly preflights remain outstanding.
 
 ## Latest complete CPU screen
 

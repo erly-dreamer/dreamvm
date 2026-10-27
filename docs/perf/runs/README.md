@@ -26,6 +26,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Young-only collection control, 2026-10-27](young-only-collection-2026-10-27.md)
+
 - [Cold detach operation storage, 2026-10-27](cold-detach-operation-core-2026-10-27.md)
 
 - [Published runtime CPU refresh, 2026-10-27](runtime-cost-refresh-2026-10-27.md)
