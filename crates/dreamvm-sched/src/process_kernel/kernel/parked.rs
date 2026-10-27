@@ -1726,7 +1726,7 @@ impl ProcessKernel {
             let Some(mut lease) = residents.lease_pid(pid).ok().flatten() else {
                 return Ok(true);
             };
-            let generation = lease.directory_generation();
+            let generation = lease.address().directory_generation();
             let initial = lease.with_taskless_gc_scope(|process, heap, _store| {
                 let requests = process.prepare_selected_pending_system_gc().ok()?;
                 if requests.is_empty() {
