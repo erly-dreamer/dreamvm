@@ -4,7 +4,6 @@ use crate::process_kernel::*;
 
 // Standalone Rust hosts retain their existing soft GC threshold. They have no
 // BEAM continuation/native redzone contract; physical safety belongs to B5.
-#[cfg(feature = "beam")]
 const RUST_HOST_GC_RESERVED_WORDS: usize = 1;
 
 #[cfg(feature = "beam")]
@@ -3923,7 +3922,11 @@ impl ProcessKernel {
                         dreamvm_gc::ProcessRegionCollectionRequest {
                             kind: dreamvm_term::RegionSetCollectionKind::Full,
                             min_heap_size: process.flags.min_heap_size,
-                            capacity: dreamvm_gc::ProcessRegionCollectionCapacity::default(),
+                            capacity: dreamvm_gc::ProcessRegionCollectionCapacity::new(
+                                RUST_HOST_GC_RESERVED_WORDS,
+                                RUST_HOST_GC_RESERVED_WORDS,
+                                0,
+                            ),
                             max_heap: dreamvm_gc::ProcessRegionMaxHeapPolicy {
                                 limit: process.flags.max_heap_size,
                                 kill: process.flags.max_heap_size_kill,
