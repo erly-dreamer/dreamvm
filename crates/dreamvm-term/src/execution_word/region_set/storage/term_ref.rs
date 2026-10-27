@@ -3417,8 +3417,9 @@ impl<'owner> RegionSetTermRef<'owner> {
                 {
                     return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
                 }
-                // A visible result must not inherit a zero-semantic private
-                // support shell. Its ordinary producer owns a fresh lease.
+                // A visible extraction aliases only an inactive ordinary
+                // lease. Match start can instead pin the original active
+                // ordinary lease at successful context publication.
                 root_alias_eligible = !descriptor.writable_active
                     && descriptor.purpose == BinaryLeasePurpose::Ordinary
                     && window.active_writable_epoch.is_none();

@@ -7371,11 +7371,13 @@ fn match_context_retains_its_source_after_original_root_dies() {
             })
             .unwrap();
         let inline_words = 2 + usize::try_from(source.bit_len.div_ceil(64)).unwrap();
-        let plan = PreparedTermBuildPlan::build(1, |builder, local| {
-            let context = builder.binary_match_context_from_root(local.get(0).unwrap(), &source)?;
-            builder.select_result(context)
+        let plan = PreparedTermBuildCohortPlan::build(1, |builder, local| {
+            let first = builder.binary_match_context_from_root(local.get(0).unwrap(), &source)?;
+            let second = builder.binary_match_context_from_root(local.get(0).unwrap(), &source)?;
+            builder.select_cohort_results(&[first, second])
         })
         .unwrap()
+        .into_transaction_plan()
         .prepare_same_vm_process_term_build(
             |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
             TermBuildRootMap::from_complete_inventory_ordinals(roots.len(), Box::new([ordinal]))
@@ -7401,47 +7403,46 @@ fn match_context_retains_its_source_after_original_root_dies() {
                 .rewritten_existing_roots
                 .as_ref()
                 .map_or(original_binary, |rewritten| rewritten[ordinal]);
-            let DecodedExecutionWord::External(context) = commit.exported_root.decode().unwrap()
-            else {
-                panic!("the result is a match context");
-            };
             let source = LiveB5Source::open(&owner).unwrap();
-            let (_, _, record) = source
-                .record_pointer(context.owner_slot() as usize - 1)
-                .unwrap();
-            let context_source = record.match_context().source;
-            if inline {
-                assert_eq!(context_source, original_binary);
-            } else {
-                let lease_slot = |word: ExecutionWord| {
-                    let DecodedExecutionWord::Direct(reference) = word.decode().unwrap() else {
-                        panic!("the binary source is direct");
-                    };
-                    let (space, index, _) = source
-                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                        .unwrap();
-                    let ObjectStorageControl::Header(header) =
-                        source.word(space, index).unwrap().decode_control().unwrap()
-                    else {
-                        panic!("the binary source has a header");
-                    };
-                    let lease = source
-                        .validate_binary_window(space, index, header)
-                        .unwrap()
-                        .lease
-                        .unwrap();
-                    (lease.slot_index, lease.slot_generation)
+            for context in commit.cohort_outputs.as_ref().unwrap().iter().copied() {
+                let DecodedExecutionWord::External(context) = context.decode().unwrap() else {
+                    panic!("the result is a match context");
                 };
-                assert_eq!(lease_slot(context_source), lease_slot(original_binary));
+                let (_, _, record) = source.record_pointer(context.owner_slot() as usize - 1).unwrap();
+                let context_source = record.match_context().source;
+                if inline {
+                    assert_eq!(context_source, original_binary);
+                } else {
+                    let lease_slot = |word: ExecutionWord| {
+                        let DecodedExecutionWord::Direct(reference) = word.decode().unwrap() else {
+                            panic!("the binary source is direct");
+                        };
+                        let (space, index, _) = source
+                            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                            .unwrap();
+                        let ObjectStorageControl::Header(header) =
+                            source.word(space, index).unwrap().decode_control().unwrap()
+                        else {
+                            panic!("the binary source has a header");
+                        };
+                        let lease = source
+                            .validate_binary_window(space, index, header)
+                            .unwrap()
+                            .lease
+                            .unwrap();
+                        (lease.slot_index, lease.slot_generation)
+                    };
+                    assert_eq!(lease_slot(context_source), lease_slot(original_binary));
+                }
             }
         }
         // Keep only the context so collection must retain its actual source,
         // rather than relying on the original binary or fixture roots.
-        roots = vec![commit.exported_root];
-        assert_eq!(commit.allocation_words, ERL_SUB_BITS_WORDS);
+        roots = commit.cohort_outputs.unwrap().into_vec();
+        assert_eq!(commit.allocation_words, 2 * ERL_SUB_BITS_WORDS);
         assert_eq!(
             owner.heap_word_observation().young_words,
-            before.young_words + ERL_SUB_BITS_WORDS
+            before.young_words + 2 * ERL_SUB_BITS_WORDS
         );
 
         for _ in 0..2 {
@@ -7479,7 +7480,7 @@ fn match_context_retains_its_source_after_original_root_dies() {
             );
             assert_eq!(
                 owner.heap_word_observation().young_words,
-                ERL_SUB_BITS_WORDS + if inline { inline_words } else { 3 }
+                2 * ERL_SUB_BITS_WORDS + if inline { inline_words } else { 3 }
             );
             assert_heap_stock_matches_census(&owner);
         }
