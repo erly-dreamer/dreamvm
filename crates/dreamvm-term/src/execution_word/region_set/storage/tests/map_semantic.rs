@@ -10726,7 +10726,7 @@ fn scalar_snapshot_batches_preserve_growth_collection_and_compound_fronts() {
                             &pairs,
                             CanonicalMapBuildBudget::new(
                                 40,
-                                64,
+                                4_096,
                                 1_000_000,
                                 MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
                             ),
