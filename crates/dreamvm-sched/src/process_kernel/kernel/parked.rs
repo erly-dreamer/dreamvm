@@ -1623,6 +1623,10 @@ impl ProcessKernel {
 
     /// Accept and settle one selected system task under a taskless heap owner.
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the original signal and service inputs remain explicit"
+    )]
     pub(crate) fn serve_taskless_system_task(
         &mut self,
         pid: &DreamPid,
@@ -2614,7 +2618,6 @@ impl ProcessKernel {
             .map(|_| ());
             retain_first_panic(publication, &mut first);
         }
-        drop(context);
         let mut seat = self.with_gc_seat_mut(pid, |seat| seat.take()).flatten();
         if let Some(trace) = seat
             .as_mut()

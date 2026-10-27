@@ -333,7 +333,7 @@ impl ProcessKernel {
             scheduler_doorbell,
             reply_scope,
             resource_owner_registry: _,
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "native-processes")]
                 gc_accounting: _,
             #[cfg(feature = "beam")]
             vm_registries,

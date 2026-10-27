@@ -3250,7 +3250,7 @@ impl ProcessKernel {
                 .unwrap_or(false);
         }
         #[cfg(feature = "beam")]
-        self.collect_drained_rust_host_heap(pid, ports.as_deref_mut());
+        self.collect_drained_rust_host_heap(pid, ports);
         #[cfg(not(feature = "beam"))]
         self.collect_drained_rust_host_heap(pid);
         retry |= self

@@ -3941,8 +3941,7 @@ impl BeamSlotDriver<'_> {
                 panic!("hibernate collection retired a contained destructor panic");
             }
             task.hibernated_continuation = Some(continuation);
-            let reductions = commit.hibernate_reduction_cost(capacity);
-            reductions
+            commit.hibernate_reduction_cost(capacity)
         };
         if hibernate_reductions > 0 {
             let scaled = (hibernate_reductions as u64)
@@ -16094,17 +16093,25 @@ mod suspended_signal_service_tests {
                     *seat = Some(Box::new([None]));
                 })
                 .is_some());
-            let _ = sched.kernel.drain_selected_signals_with_progress(
-                &target,
-                &mut sched.io.port_table,
-                &sched.env.socket_delivery_registry,
-                &mut false,
-            );
+            if start_edge {
+                // The prepared-route fixture publishes directly, so nominate
+                // the same Service normally coalesced by scheduler wakeup.
+                sched.kernel.nominate_pending_resident_service(
+                    &target, 0, dreamvm_timer::now_ms(),
+                ).expect("the original parked Service retains the request");
+            } else {
+                let _ = sched.kernel.drain_selected_signals_with_progress(
+                    &target,
+                    &mut sched.io.port_table,
+                    &sched.env.socket_delivery_registry,
+                    &mut false,
+                );
+            }
         }
         let completed_before = sched.env.vm_registries.gc_accounting.totals();
         let mut held = false;
         for _ in 0..OBSERVATION_BUDGET {
-            if running {
+            if running || start_edge {
                 let _ = sched.run_one();
             } else {
                 let outcome = sched
@@ -16253,6 +16260,12 @@ mod suspended_signal_service_tests {
                 sched.wake_for_signal(target.clone());
                 sched.drain_resident_signal_wakeups();
                 let _ = sched.run_one();
+                if let Some(deadline) = sched.kernel.residents.pending_service_earliest_deadline() {
+                    let wait = deadline.saturating_sub(dreamvm_timer::now_ms());
+                    if wait != 0 {
+                        sched.park_for_io_public(wait);
+                    }
+                }
                 sched.kernel.with_gc_seat(&target, |seat| {
                     if let Some(PendingGc::SystemTask(pending)) = seat.as_ref().and_then(|seat| seat[0].as_ref())
                         && matches!(pending.phase, Some(PendingSelectedGcPhase::Start(_)))
@@ -16269,11 +16282,24 @@ mod suspended_signal_service_tests {
             }
             assert!(!sched.kernel.has_pending_gc_purpose(&target));
             assert!(!sched.kernel.has_required_inbox_prefix(&target));
-            assert!(!sched.kernel.resident_has_staged_ingress(&target));
+            assert!(
+                !sched.kernel.resident_has_staged_ingress(&target),
+                "service={}, frozen={}, prefix={}",
+                sched.kernel.resident_has_pending_service(&target),
+                sched.kernel.gc_source_is_frozen(&target),
+                sched.kernel.has_required_inbox_prefix(&target),
+            );
             assert_eq!(sched.kernel.with_resident(&target, |process| process.inbox.message_len()), Some(1));
             let message = take_mailbox(&mut sched, &target).expect("the staged message is delivered after GC");
             assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), erly_etf::Term::Atom(Atom::known("late_message")));
             assert!(take_mailbox(&mut sched, &target).is_none());
+            let reply = take_mailbox(&mut sched, &requester).expect("the accepted GC request replies");
+            assert_eq!(dreamvm_etf::owned_to_etf(reply).unwrap(), erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(Atom::known("garbage_collect")),
+                erly_etf::Term::SmallInteger(42),
+                erly_etf::Term::Atom(Atom::known("true")),
+            ]));
+            assert!(take_mailbox(&mut sched, &requester).is_none());
             return;
         }
         let recipe = dreamvm_process::ResidentSignalPublicationRecipe::selected_local_exit(

@@ -2899,12 +2899,8 @@ pub struct ProcessKernel {
     scheduler_doorbell: Option<Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>>,
     reply_scope: ReplyScope,
     resource_owner_registry: Arc<ResourceOwnerRegistry>,
-    /// VM-wide collection totals used by BEAM-visible system GC requests.
-    ///
-    /// Native-only kernels cannot receive `erts_internal` system tasks. In a
-    /// BEAM scheduler this handle is replaced with the environment's shared
-    /// accounting object before the kernel is driven.
-    #[cfg(feature = "beam")]
+    /// Collection totals shared with the VM's BEAM scheduler when present.
+    #[cfg(feature = "native-processes")]
     gc_accounting: Arc<dreamvm_gc::GcAccounting>,
     /// Exact VM trace registries used by selected terminal route snapshots.
     #[cfg(feature = "beam")]
@@ -3284,7 +3280,7 @@ impl ProcessKernel {
             scheduler_doorbell: None,
             reply_scope,
             resource_owner_registry: Arc::new(ResourceOwnerRegistry::new(identity_domain)),
-            #[cfg(feature = "beam")]
+            #[cfg(feature = "native-processes")]
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
             #[cfg(feature = "beam")]
             vm_registries: None,
