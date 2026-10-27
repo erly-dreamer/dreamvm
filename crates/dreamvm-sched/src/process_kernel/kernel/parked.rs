@@ -2056,7 +2056,11 @@ impl ProcessKernel {
                 let request = dreamvm_gc::ProcessRegionCollectionRequest {
                     kind,
                     min_heap_size: process.flags.min_heap_size,
-                    capacity: dreamvm_gc::ProcessRegionCollectionCapacity::new(1, 1, 0),
+                    capacity: dreamvm_gc::ProcessRegionCollectionCapacity::new(
+                        super::rust_host::RUST_HOST_GC_RESERVED_WORDS,
+                        super::rust_host::RUST_HOST_GC_RESERVED_WORDS,
+                        0,
+                    ),
                     max_heap: dreamvm_gc::ProcessRegionMaxHeapPolicy {
                         limit: process.flags.max_heap_size,
                         kill: process.flags.max_heap_size_kill,
