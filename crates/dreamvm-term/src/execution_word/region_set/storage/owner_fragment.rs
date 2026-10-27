@@ -4193,12 +4193,14 @@ impl RegionSetOwner {
         }
         record_kinds.extend(source.record_kinds());
         for plan in &plans {
-            record_kinds.extend(plan.descriptor_inputs.iter().map(|input| {
-                input
+            for input in &plan.descriptor_inputs {
+                let kind = input
                     .as_ref()
                     .expect("planned descriptor is present")
                     .kind()
-            }));
+                    .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                record_kinds.push(kind);
+            }
         }
         match output_plan {
             MultiFragmentOutputPlan::ExportSelectedRoots { .. } => {}

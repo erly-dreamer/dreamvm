@@ -1028,12 +1028,12 @@ pub(super) enum PreparedFragmentDescriptor {
 }
 
 impl PreparedFragmentDescriptor {
-    pub(super) const fn kind(&self) -> DescriptorRecordKind {
+    pub(super) const fn kind(&self) -> Option<DescriptorRecordKind> {
         match self {
-            Self::Resident(input) => input.kind(),
-            Self::CopiedMap(_) => DescriptorRecordKind::HamtMap,
-            Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
-            Self::Fun(_) => DescriptorRecordKind::ResidentFun,
+            Self::Resident(input) => Some(input.kind()),
+            Self::CopiedMap(_) => None,
+            Self::NativeRecord(_) => Some(DescriptorRecordKind::ResidentNativeRecord),
+            Self::Fun(_) => Some(DescriptorRecordKind::ResidentFun),
         }
     }
 
