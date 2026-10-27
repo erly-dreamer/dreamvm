@@ -1384,6 +1384,15 @@ impl ProcessKernel {
     ) -> dreamvm_process::ResidentNativeMailboxTakeOutcome<
         Option<dreamvm_process::ResidentNativeOwnedMatch>,
     > {
+        // A matched request selects at most the payload and its live label.
+        // Leave room for that indivisible source admission before opening the
+        // resident loan, including when a previous match spent this turn.
+        if budget < 2 {
+            return dreamvm_process::ResidentNativeMailboxTakeOutcome {
+                work_performed: 0,
+                result: Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending),
+            };
+        }
         let Some(mut lease) = self
             .residents
             .lease_pid(caller)
