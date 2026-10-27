@@ -17715,49 +17715,6 @@ fn initialize_fragment_descriptor(
     ))
 }
 
-fn initialize_fragment_hamt_descriptor(
-    draft: &mut B5Draft,
-    index: usize,
-    imported_ordinal: usize,
-    record: HamtDescriptor,
-    copy_faults: &FragmentHeapCopyFaultSelector,
-) -> Result<(), FragmentHeapCopyRejection> {
-    let record_plan = draft
-        .plan
-        .records
-        .get(index)
-        .copied()
-        .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
-    if record_plan.kind != DescriptorRecordKind::HamtMap || index != draft.core().cold.len() {
-        return Err(FragmentHeapCopyRejection::InvalidReference);
-    }
-    // the complete descriptor layout fixes this slot as HamtMap, the
-    // initialized prefix proves one-time construction, and `record` owns the
-    // exact validated Store edge.
-    write_hamt_descriptor_record(draft.core_mut(), record_plan, record)
-        .expect("the private draft reserves the checked HAMT extent");
-    copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedRecord(
-        imported_ordinal,
-    ))?;
-    copy_faults.check(FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(
-        imported_ordinal,
-    ))?;
-    let placement = draft.new_object_placement;
-    initialize_relocated_descriptor_slot(
-        draft,
-        index,
-        DescriptorSlotGeneration::INITIAL,
-        HeapObjectAge::Fresh,
-        placement,
-        record_plan,
-        &RelocationFaultSelector::default(),
-    )
-    .map_err(map_fragment_relocation_rejection)?;
-    copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedSlot(
-        imported_ordinal,
-    ))
-}
-
 #[allow(
     clippy::too_many_arguments,
     reason = "binary initialization keeps every checked destination offset and fault boundary explicit"
@@ -20414,19 +20371,6 @@ fn initialize_fragment_copy_objects(
                     .and_then(|index| index.checked_add(1))
                     .ok_or(FragmentHeapCopyRejection::Capacity)?;
                 let prepared = plan.take_descriptor_input(zero_based_slot, descriptor_plan_base)?;
-                let prepared = match prepared {
-                    PreparedFragmentDescriptor::Hamt(record) => {
-                        initialize_fragment_hamt_descriptor(
-                            draft,
-                            zero_based_slot,
-                            imported_ordinal,
-                            record,
-                            copy_faults,
-                        )?;
-                        continue;
-                    }
-                    prepared => prepared,
-                };
                 let record = match prepared {
                     PreparedFragmentDescriptor::Resident(record) => record,
                     PreparedFragmentDescriptor::NativeRecord(mut record) => {
@@ -20510,7 +20454,7 @@ fn initialize_fragment_copy_objects(
                         })?;
                         ResidentDescriptorInput::Fun(descriptor)
                     }
-                    PreparedFragmentDescriptor::Hamt(_) => {
+                    PreparedFragmentDescriptor::CopiedMap(_) => {
                         return Err(FragmentHeapCopyRejection::InvalidReference);
                     }
                 };

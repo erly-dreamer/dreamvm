@@ -1022,7 +1022,7 @@ pub(super) struct PreparedFragmentFun {
 
 pub(super) enum PreparedFragmentDescriptor {
     Resident(ResidentDescriptorInput),
-    Hamt(HamtDescriptor),
+    CopiedMap(Arc<PersistentMapStore>),
     NativeRecord(PreparedFragmentNativeRecord),
     Fun(PreparedFragmentFun),
 }
@@ -1031,7 +1031,7 @@ impl PreparedFragmentDescriptor {
     pub(super) const fn kind(&self) -> DescriptorRecordKind {
         match self {
             Self::Resident(input) => input.kind(),
-            Self::Hamt(_) => DescriptorRecordKind::HamtMap,
+            Self::CopiedMap(_) => DescriptorRecordKind::HamtMap,
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
             Self::Fun(_) => DescriptorRecordKind::ResidentFun,
         }
@@ -2544,10 +2544,7 @@ impl FragmentCopyPlan {
                                     })?
                                 }
                             {
-                                PreparedFragmentDescriptor::Hamt(
-                                    HamtDescriptor::fresh(store)
-                                        .map_err(FragmentHeapCopyRejection::MapSemantics)?,
-                                )
+                                PreparedFragmentDescriptor::CopiedMap(store)
                             } else {
                                 let projection = source
                                     .storage()
@@ -2575,14 +2572,12 @@ impl FragmentCopyPlan {
                                     let (semantic, semantic_root) = source
                                         .module_literal_hamt_cohort()
                                         .and_then(|cohort| cohort.semantic(state_index))
-                                        .map(|(semantic, root)| (Arc::clone(semantic), root))
                                         .ok_or(FragmentHeapCopyRejection::MapSemantics(
                                             PersistentMapRejection::InvalidFragmentProjection,
                                         ))?;
-                                    PreparedFragmentDescriptor::Hamt(
-                                        HamtDescriptor::activated(store, semantic, semantic_root)
-                                            .map_err(FragmentHeapCopyRejection::MapSemantics)?,
-                                    )
+                                    semantic.validate_root(semantic_root)
+                                        .map_err(FragmentHeapCopyRejection::MapSemantics)?;
+                                    PreparedFragmentDescriptor::CopiedMap(store)
                                 } else {
                                     // Structural Flat maps and Store-backed maps already
                                     // have canonical direct placements in this plan.
@@ -4345,7 +4340,7 @@ impl FragmentCopyPlan {
             zero_based_slot
                 .checked_sub(first_descriptor)
                 .and_then(|index| self.descriptor_inputs.get(index))
-                .is_some_and(|input| matches!(input, Some(PreparedFragmentDescriptor::Hamt(_))))
+                .is_some_and(|input| matches!(input, Some(PreparedFragmentDescriptor::CopiedMap(_))))
         };
         let identity_template = |object: &PlannedFragmentObject| {
             let FragmentCopyPlacement::Cold { zero_based_slot } = object.placement else {
@@ -4361,15 +4356,14 @@ impl FragmentCopyPlan {
             let FragmentCopyPlacement::Cold { zero_based_slot } = object.placement else {
                 return Err(FragmentHeapCopyRejection::InvalidReference);
             };
-            let Some(Some(PreparedFragmentDescriptor::Hamt(descriptor))) = zero_based_slot
+            let Some(Some(PreparedFragmentDescriptor::CopiedMap(descriptor))) = zero_based_slot
                 .checked_sub(first_descriptor)
                 .and_then(|index| self.descriptor_inputs.get(index))
             else {
                 return Err(FragmentHeapCopyRejection::InvalidReference);
             };
             descriptor
-                .store
-                .flat_copy_hamt_words(descriptor.origins.entries().map(OtpHamtEntry::hash))
+                .flat_copy_hamt_words(core::iter::empty())
                 .map_err(FragmentHeapCopyRejection::MapSemantics)
                 .and_then(|words| {
                     usize::try_from(words).map_err(|_| FragmentHeapCopyRejection::Capacity)
@@ -4952,7 +4946,7 @@ impl FragmentCopyPlan {
                 let original_slot = zero_based_slot
                     .checked_sub(first_descriptor)
                     .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
-                let Some(Some(PreparedFragmentDescriptor::Hamt(descriptor))) =
+                let Some(Some(PreparedFragmentDescriptor::CopiedMap(descriptor))) =
                     self.descriptor_inputs.get(original_slot)
                 else {
                     return Err(FragmentHeapCopyRejection::InvalidReference);
@@ -4962,10 +4956,7 @@ impl FragmentCopyPlan {
                         .checked_add(descriptors.len())
                         .ok_or(FragmentHeapCopyRejection::Capacity)?,
                 };
-                descriptors.push(Some(PreparedFragmentDescriptor::Hamt(
-                    HamtDescriptor::fresh(Arc::clone(&descriptor.store))
-                        .map_err(FragmentHeapCopyRejection::MapSemantics)?,
-                )));
+                descriptors.push(Some(PreparedFragmentDescriptor::CopiedMap(Arc::clone(descriptor))));
             } else if object.reused.is_none() && identity_template(&object).is_some() {
                 let descriptor = identity_template(&object)
                     .and_then(PreparedFragmentDescriptor::duplicate_identity)
@@ -5182,19 +5173,18 @@ impl FragmentCopyPlan {
             let slot = zero_based_slot
                 .checked_sub(first_descriptor)
                 .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
-            let Some(Some(PreparedFragmentDescriptor::Hamt(descriptor))) =
+            let Some(Some(PreparedFragmentDescriptor::CopiedMap(descriptor))) =
                 self.descriptor_inputs.get(slot)
             else {
                 continue;
             };
             let previous_words = descriptor
-                .store
-                .flat_copy_hamt_words(descriptor.origins.entries().map(OtpHamtEntry::hash))
+                .flat_copy_hamt_words(core::iter::empty())
                 .map_err(FragmentHeapCopyRejection::MapSemantics)?;
             let graph = PreparedCopiedMapGraph::prepare(
                 new_cursor,
                 prepare(
-                    Arc::clone(&descriptor.store),
+                    Arc::clone(descriptor),
                     self.ref_event_store_maps
                         .contains_key(&FragmentLocus::from(object.root)),
                 )?,
@@ -5266,7 +5256,7 @@ impl FragmentCopyPlan {
             .try_reserve_exact(original.len())
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         for input in original {
-            if matches!(&input, Some(PreparedFragmentDescriptor::Hamt(_))) {
+            if matches!(&input, Some(PreparedFragmentDescriptor::CopiedMap(_))) {
                 remap.push(None);
             } else {
                 remap.push(Some(
@@ -5523,7 +5513,7 @@ impl FragmentCopyPlan {
             PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::BinaryLease(record)) => {
                 Ok(ResidentDescriptorInput::BinaryLease(record))
             }
-            PreparedFragmentDescriptor::Hamt(_)
+            PreparedFragmentDescriptor::CopiedMap(_)
             | PreparedFragmentDescriptor::NativeRecord(_)
             | PreparedFragmentDescriptor::Fun(_)
             | PreparedFragmentDescriptor::Resident(_) => {
