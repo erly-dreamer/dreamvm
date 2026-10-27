@@ -514,19 +514,11 @@ pub(super) fn advance(
             bytes,
             prefix,
         } => {
-            if project(reader.etf_encode_class(&cursor))? == Class::ListCell {
-                let head = project(reader.etf_encode_child(&cursor, 0))?;
-                let tail = project(reader.etf_encode_child(&cursor, 1))?;
-                let byte = bytes
-                    && count < u16::MAX as usize
-                    && project(reader.etf_encode_class(&head))? == Class::Integer
-                    && project(reader.etf_encode_small(&head))?
-                        .is_some_and(|value| (0..=255).contains(&value));
-                let prefix = if bytes
-                    && project(reader.etf_encode_class(&head))? == Class::Integer
-                    && project(reader.etf_encode_small(&head))?
-                        .is_some_and(|value| (0..=255).contains(&value))
-                {
+            if let Some((_head, tail, head_byte)) =
+                project(reader.etf_encode_list_cell(&cursor, bytes))?
+            {
+                let byte = bytes && count < u16::MAX as usize && head_byte.is_some();
+                let prefix = if bytes && head_byte.is_some() {
                     prefix + 1
                 } else {
                     prefix
@@ -543,7 +535,8 @@ pub(super) fn advance(
                 });
                 return Ok(SelectedEtfEncodeAdvance::Advanced);
             }
-            let bytes = bytes && project(reader.etf_encode_class(&cursor))? == Class::Nil;
+            let terminal_class = project(reader.etf_encode_class(&cursor))?;
+            let bytes = bytes && terminal_class == Class::Nil;
             let result = push(
                 stream,
                 if bytes {
@@ -613,12 +606,10 @@ pub(super) fn advance(
                     return Ok(SelectedEtfEncodeAdvance::Retry);
                 }
                 for _ in 0..count {
-                    let head = project(reader.etf_encode_child(&next, 0))?;
-                    chunk.push(
-                        u8::try_from(required(project(reader.etf_encode_small(&head))?)?)
-                            .map_err(|_| YieldingResumeFailure::Projection)?,
-                    );
-                    next = project(reader.etf_encode_child(&next, 1))?;
+                    let (_, tail, byte) =
+                        required(project(reader.etf_encode_list_cell(&next, true))?)?;
+                    chunk.push(required(byte)?);
+                    next = tail;
                 }
                 let result = push(stream, Event::StringChunk(chunk.into_boxed_slice()));
                 frames.push(Frame::ListEmit {
@@ -628,8 +619,7 @@ pub(super) fn advance(
                 });
                 return Ok(result);
             }
-            let head = project(reader.etf_encode_child(&cursor, 0))?;
-            let tail = project(reader.etf_encode_child(&cursor, 1))?;
+            let (head, tail, _) = required(project(reader.etf_encode_list_cell(&cursor, false))?)?;
             frames.push(Frame::ListEmit {
                 cursor: tail,
                 remaining: remaining - 1,

@@ -1091,6 +1091,9 @@ ordinary lexical stateless BIF entries that return a process-owned
 `YieldingBifStart`; they never enter the selected process-BIF registry.
 The selected `erlang:term_to_binary/{1,2}` callbacks are the sole BEAM
 encoder route; the old owning-term callbacks are retired.
+List traversal rejoins the original fenced source once per cons to capture both
+children and, when needed, byte eligibility. The original string-prefix debit
+and trap boundaries remain with the encoder continuation.
 Ordinary map encoding follows flat key-array order or reverse physical HAMT
 traversal. Disjoint resident and retained HAMT providers merge by their
 original routes. A Fragment whose retained storage is a pair array emits

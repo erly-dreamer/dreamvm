@@ -525,6 +525,44 @@ impl RegionSetTermReadLoan<'_> {
         })
     }
 
+    /// Read both cons children and optionally classify the head as a byte.
+    ///
+    /// Returns `None` for a non-cons source. The inert children remain bound
+    /// to this reader's original fenced owner.
+    ///
+    /// # Errors
+    /// Rejects malformed source or child storage.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "one checked cons supplies both coordinates and byte eligibility"
+    )]
+    pub fn etf_encode_list_cell(
+        &self,
+        value: &RegionSetEtfEncodeValue,
+        check_byte: bool,
+    ) -> Result<
+        Option<(RegionSetEtfEncodeValue, RegionSetEtfEncodeValue, Option<u8>)>,
+        RegionSetTermProjectionRejection,
+    > {
+        self.with_encode_read(value, |read| match read {
+            EncodeRead::Resident(term) => term
+                .with_cons(|head, tail| {
+                    let byte = if check_byte && head.class()? == LexicalTermClass::Integer {
+                        head.as_small().and_then(|value| u8::try_from(value).ok())
+                    } else {
+                        None
+                    };
+                    Ok((
+                        RegionSetEtfEncodeValue::resident(head.word),
+                        RegionSetEtfEncodeValue::resident(tail.word),
+                        byte,
+                    ))
+                })?
+                .transpose(),
+        })
+    }
+
     /// Capture a tuple, cons, fun or record child as inert encode progress.
     ///
     /// Cons children use head/tail ordinals zero and one; record children keep
