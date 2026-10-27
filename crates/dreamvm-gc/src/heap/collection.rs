@@ -878,7 +878,6 @@ impl ProcessTermScope<'_> {
                     Err(rejection) => {
                         Err(ProcessRegionCollectionFailure::LiteralMessageReferences {
                             rejection,
-                            reduction_cost: crate::gc_cost(moved, resized),
                             retirement_incident: commit.retirement_incident,
                             message_progress: commit.message_progress,
                         })
@@ -2277,6 +2276,7 @@ impl HeapParts<'_> {
                 old_dropped,
                 elapsed: started.elapsed(),
             },
+            reduction_cost: crate::gc_cost(moved, resized),
             retirement_incident: commit.retirement_incident,
             excluded: report.excluded,
             heap_before,
